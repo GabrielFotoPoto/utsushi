@@ -1,0 +1,22 @@
+[package]
+name = "utsushi-spike-s1-audio"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike S1 d'Utsushi : audio sans interface (code jetable, mesures)"
+
+[workspace]
+
+[dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "flac", "ogg", "vorbis", "mkv", "isomp4", "aac"] }
+ebur128 = "0.1.11"
+rubato = "5.1.1"
+cpal = "0.18.2"
+oxideav-ac3 = "0.0.12"
+# dependance directe imposee : oxideav-ac3 ne reexporte pas les types de son API (CodecParameters, Packet...)
+oxideav-core = "0.1"
+
+[profile.release]
+debug = 1
