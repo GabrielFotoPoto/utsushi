@@ -1,0 +1,16 @@
+schema = 1
+name = "Clair"
+
+[colors]
+background = "#f5f7fa"
+surface = "#e1e7ee"
+text = "#14181d"
+accent = "#0b5cad"
+focus_ring = "#7a3e00"
+
+[sizes]
+font_size = 16
+radius = 6
+spacing = 12
+control_height = 44
+focus_width = 3

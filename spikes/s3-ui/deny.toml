@@ -1,0 +1,25 @@
+# cargo-deny du spike S3. Cible Windows seulement (Windows d'abord, voir docs/CADRAGE.md).
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+ignore = []
+
+[licenses]
+# Licences permissives, plus GPL-3.0 (option choisie pour Slint). Toute autre licence est refusée jusqu'à décision.
+allow = [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense",
+    "CC0-1.0", "0BSD", "BSL-1.0",
+    "GPL-3.0-only",        # option GPL de Slint ; les licences LicenseRef-Slint-* restent refusées
+    "GPL-3.0-or-later",    # le crate du spike lui-même
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

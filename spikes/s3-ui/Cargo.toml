@@ -1,0 +1,31 @@
+[package]
+name = "utsushi-spike-s3-ui"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike S3 jetable : interface Slint, accessibilité (AccessKit), thème TOML, Fluent."
+
+# Crate autonome : le spike ne dépend d'aucun espace de travail du dépôt.
+[workspace]
+
+[features]
+default = ["gl"]
+gl = ["slint/renderer-femtovg"]
+software = ["slint/renderer-software"]
+wgpu = ["slint/renderer-femtovg-wgpu", "slint/unstable-wgpu-30"]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "accessibility", "compat-1-2"] }
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+toml = "0.9"
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

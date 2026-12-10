@@ -1,0 +1,16 @@
+schema = 1
+name = "Contraste élevé"
+
+[colors]
+background = "#000000"
+surface = "#262626"
+text = "#ffffff"
+accent = "#00ffff"
+focus_ring = "#ffff00"
+
+[sizes]
+font_size = 22
+radius = 0
+spacing = 16
+control_height = 56
+focus_width = 5
