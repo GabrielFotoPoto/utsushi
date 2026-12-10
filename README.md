@@ -13,6 +13,7 @@ Les objectifs, dans les mots de l'utilisateur :
 ## Documentation
 
 - [Cadrage](docs/CADRAGE.md) : besoins exprimés, piste technique, alternatives écartées, décisions ouvertes.
+- [Modèle de menace](docs/MODELE-MENACE.md) : actifs, entrées non fiables, frontières de confiance, mesures.
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
