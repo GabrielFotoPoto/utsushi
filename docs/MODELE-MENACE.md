@@ -25,12 +25,16 @@ Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile
 ## Frontières de confiance
 
 ```
-[Utilisateur] --> [Processus principal] --poignée en lecture seule, IPC borné--> [Processus média isolé] --> [Système : décodeurs, GPU]
+                          --poignée en lecture seule, IPC borné--> [Processus d'analyse, sans aucun droit]
+[Utilisateur] --> [Processus principal (broker)]
+                          --poignée en lecture seule, IPC borné--> [Processus de décodage matériel, restreint] --> [Système : décodeurs, GPU]
 ```
 
-- **Processus principal** : fenêtre, accessibilité, audio, préférences. Il est de confiance partielle : il ne lit jamais directement un fichier média, il l'ouvre et en transmet une poignée en lecture seule.
-- **Processus média isolé** (moteur) : démultiplexage, analyseurs, décodeurs logiciels, Media Foundation ; AppContainer sous Windows, service XPC sandboxé sous macOS, Landlock et seccomp sous Linux. Il est considéré comme **compromettable** : tout ce qu'il renvoie est revalidé par le principal.
-- **Nombre de processus** : deux au départ (principal ; média isolé) ou trois (analyse sans droits, décodage matériel, principal) : décision en attente de l'utilisateur (issue #16). Le contrat IPC est conçu pour trois dans les deux cas.
+Trois processus (décision du 2026-12-10, issue #16). Les contrats IPC des trois frontières existent dès le lot 1 ; le confinement par le système n'est activé qu'au lot 2 : **jusqu'au lot 2, les frontières sont des séparations de processus sans confinement du système d'exploitation, donc une compromission d'un fils n'est pas encore contenue par le système** (exigence de conception, à ne pas présenter comme une protection réalisée).
+
+- **Processus principal (broker)** : fenêtre, accessibilité, interface, horloge audio, rendu, préférences. Il est de confiance partielle : il ne lit jamais directement un fichier média, il l'ouvre et en transmet une poignée en lecture seule. C'est lui qui duplique les poignées de textures GPU entre processus.
+- **Processus d'analyse, sans aucun droit** : démultiplexage, analyseurs, sous-titres (dont ASS) et polices embarquées. Aucun droit réseau, aucun accès au système de fichiers hors de la poignée reçue. Il est considéré comme **compromettable** : tout ce qu'il renvoie est revalidé par le principal.
+- **Processus de décodage matériel, restreint** : Media Foundation (Windows), VideoToolbox (macOS), VA-API (Linux) ; il a accès au GPU et aux décodeurs système, donc des droits plus larges que le processus d'analyse. AppContainer sous Windows, service XPC sandboxé sous macOS, Landlock et seccomp sous Linux (au lot 2 pour Windows). Également **compromettable**.
 - **Système d'exploitation, pilotes graphiques, décodeurs système** : hors de notre contrôle ; on réduit leur exposition (voir mesures) mais on ne les considère pas comme dignes de confiance non plus.
 
 ## Menaces et mesures
@@ -44,10 +48,12 @@ Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile
 | 5 | Un thème exécute du code ou lit des fichiers | thèmes en jetons typés TOML validés par un schéma ; aucun `.slint` ni script chargé dynamiquement ; tout fichier non déclaratif est refusé |
 | 6 | Chargement d'un décodeur ou d'une DLL piégés (détournement de DLL) | `SetDefaultDllDirectories`, énumération explicite des transformations Media Foundation autorisées, aucun codec tiers chargé automatiquement |
 | 7 | Fuite de données personnelles par le réseau, les journaux ou les récents | aucun réseau ni télémétrie par défaut (test : zéro socket) ; journaux sans chemin ni titre ; historique désactivable et effaçable ; mode privé |
-| 8 | Divulgation par la perte ou le partage d'un contexte GPU (images de l'autre processus) | partage d'images limité à un adaptateur identique (LUID) et à des ressources créées par le principal ; recréation du rendu après perte du périphérique |
+| 8 | Divulgation par la perte ou le partage d'un contexte GPU (images de l'autre processus) | partage d'images limité à un adaptateur identique (LUID) et à des ressources créées par le principal ; pool de textures unitaires partagées dont les poignées sont dupliquées par le broker uniquement, fences validées (`slot` et `fence_val` bornés et revérifiés côté principal) ; recréation du rendu après perte du périphérique |
 | 9 | Dépendance vulnérable ou compromise | `cargo deny` et audit des dépendances dès le premier jour, analyse statique (Clippy, CodeQL), workflows sécurisés, versions verrouillées (notamment wgpu avec Slint) |
 | 10 | Binaire publié falsifié, mise à jour piégée | signature du code avant la version publique (SignPath pour l'open source ou signature équivalente à évaluer, issue #20) ; pas de mise à jour automatique ; vérification de mise à jour manuelle et opt-in, plus tard |
-| 11 | Déni de service par un fichier (le lecteur plante entièrement) | seul le processus isolé s'arrête ; le principal reste vivant et affiche l'erreur (critère du lot 1) |
+| 11 | Déni de service par un fichier (le lecteur plante entièrement) | seul le processus fils concerné s'arrête ; le principal reste vivant et affiche l'erreur (critère du lot 1) |
+| 12 | Les caches de sonie et de reprise révèlent l'historique des fichiers vus (vie privée) | identifiants de cache hachés (sel local propre à l'installation + BLAKE3), jamais de chemin ni de titre en clair ; effaçables en totalité ou sélectivement ; aucune écriture en mode privé (issue #32) |
+| 13 | Messages d'une ancienne époque (après un seek) acceptés comme actuels, ou files inter-processus saturées | `epoch_id` monotone incrémenté à chaque seek, messages d'une ancienne époque jetés par le principal ; files bornées |
 
 ## Hors périmètre de cette version
 
@@ -58,7 +64,8 @@ Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile
 ## Non vérifié
 
 - Le fonctionnement de Media Foundation et de Direct3D dans un AppContainer hors paquet MSIX.
-- Le partage d'images entre processus par poignée GPU via `wgpu-hal`, et son isolation réelle.
+- Le partage d'images entre processus par pool de textures `SHARED_NTHANDLE` avec fences et via `wgpu-hal`, et son isolation réelle (spike S2).
+- Le comportement du processus d'analyse sans aucun droit sous AppContainer (lot 2).
 - Le comportement de VideoToolbox sous le sandbox de macOS.
 - L'efficacité du fuzzing prévu : aucun analyseur n'existe encore.
 
