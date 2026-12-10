@@ -48,7 +48,7 @@ Le zero-copie divise le CPU par 2 environ en 1080p60 et par 4 a 5 en 4K30. La di
 pour l'issue #30 sans une machine au repos.** Le CPU du principal seul est de 0,1 a 3 %.
 
 Debit maximal (sans cadence, sans relecture) : H.264 1080p environ **2600 i/s** ; en 4K, **600 a 675 i/s** (HEVC 4K sur 6000 images :
-675 i/s), soit 20 fois le temps reel. Memoire : le principal reste a environ 380 Mo (pilote DX12 compris), sans croissance ; le fils a 135 Mo (1080p) a 325 Mo (4K) et 55 a 196 Mo de memoire video pour 5 textures et le decodeur.
+675 i/s), soit 20 fois le temps reel. Memoire (1080p H.264, `Get-Process`) : principal 145 Mo residents (381 Mo de memoire privee validee, pilote DX12 compris, sans croissance), fils 88 Mo residents (140 Mo prives) ; en 4K le fils prive passe a 255-325 Mo. Memoire video du fils : 55 Mo (1080p) a 196 Mo (4K) pour 5 textures et le decodeur.
 
 Fenetre (`--window`, winit + surface wgpu, present en Fifo) : 600 images H.264 1080p a 60,1 i/s, CPU total 4,5 %, sortie propre.
 L'affichage n'a pas ete regarde a l'ecran (le meme shader est controle par `--verify`).
@@ -73,7 +73,7 @@ L'affichage n'a pas ete regarde a l'ecran (le meme shader est controle par `--ve
 
 1. **Adopter le protocole du spike** dans `utsushi-ipc` (3 messages + `Eos`, 25 octets par image), y compris `epoch_id` deja prevu, avec un transport
    `FrameSource` double : poignees GPU (spike) et memoire partagee (repli). Les messages sont les memes ; seul le contenu des poignees change.
-2. Faire du zero-copie le transport par defaut **si** S3 confirme que Slint 1.19 expose son device wgpu 30 DX12 (sinon lot 2) ; sinon le repli memoire
+2. Faire du zero-copie le transport par defaut. Condition : le principal doit porter wgpu. S3 mesure le moteur wgpu de Slint (`unstable-wgpu-30`) a environ +80 Mo et +700 ms au lancement par rapport a femtovg, et recommande de ne pas l'activer avant S2 : S2 est un go, mais il faut trancher entre (a) le moteur wgpu de Slint partage avec la video, (b) une surface wgpu dediee a la video a cote d'une interface femtovg (ce que fait ce spike : son propre device, sans Slint). Aucun des deux n'est mesure ensemble ; sinon le repli memoire
    partagee coute environ 8 points de CPU de plus en 1080p60 et 12 en 4K30 (mesure minimale, sur medianes).
 3. Pool de 5 textures, profondeur de soumission 2, `FrameRelease` apres fin du travail GPU, attente de fence sur la file wgpu avant `submit`.
 4. Le principal choisit l'adaptateur, passe son LUID au fils et **refuse** un LUID different ; elargir aux machines a 2 GPU (testees : NVIDIA et AMD ici).
