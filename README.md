@@ -19,4 +19,4 @@ Les objectifs, dans les mots de l'utilisateur :
 
 ## Licence
 
-Non choisie à ce jour (voir « Décisions ouvertes » dans le cadrage). Le dépôt reste privé tant que ce choix n'est pas fait.
+Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt reste privé jusqu'à la publication.

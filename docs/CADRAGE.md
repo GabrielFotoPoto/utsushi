@@ -56,6 +56,17 @@ Moteur **hybride** :
 - **GStreamer** : lourd en dehors de Linux.
 - **Moteur 100 % maison avec codecs H.264/HEVC réécrits** : des années de travail et des brevets.
 
+## Décisions prises
+
+Décisions validées par l'utilisateur le 2026-12-10. Une issue par décision (milestone « Cadrage », libellé `decision`), fermée avec la décision citée.
+
+| Décision | Choix retenu | Date | Statut | Issue |
+|---|---|---|---|---|
+| Licence | GPL-3.0-or-later (cohérence avec Kikan) ; texte officiel dans `LICENSE` | 2026-12-10 | validée par l'utilisateur | [#13](https://github.com/GabrielFotoPoto/utsushi/issues/13) |
+| Ordre des systèmes | Windows d'abord, puis macOS, puis Linux | 2026-12-10 | validée par l'utilisateur | [#14](https://github.com/GabrielFotoPoto/utsushi/issues/14) |
+| Codecs à brevets (H.264, HEVC, etc.) | uniquement via le décodage du système ou un module optionnel que l'utilisateur installe lui-même, jamais téléchargé automatiquement ; avis juridique avant toute publication | 2026-12-10 | validée par l'utilisateur | [#15](https://github.com/GabrielFotoPoto/utsushi/issues/15) |
+| Données par défaut | reprise de lecture et fichiers récents activés, désactivables et effaçables ; aucun réseau ni télémétrie par défaut | 2026-12-10 | validée par l'utilisateur | [#19](https://github.com/GabrielFotoPoto/utsushi/issues/19) |
+
 ## Décisions ouvertes
 
 Une issue par décision (milestone « Cadrage », libellé `decision`). Recommandation de l'étude dans la deuxième colonne.
@@ -64,13 +75,9 @@ Une issue par décision (milestone « Cadrage », libellé `decision`). Recomman
 |---|---|---|
 | Moteur | hybride par étapes | [#11](https://github.com/GabrielFotoPoto/utsushi/issues/11) |
 | Interface | après le spike, a priori Slint | [#12](https://github.com/GabrielFotoPoto/utsushi/issues/12) |
-| Licence | GPL-3.0-or-later | [#13](https://github.com/GabrielFotoPoto/utsushi/issues/13) |
-| Ordre des systèmes | Windows, puis macOS, puis Linux | [#14](https://github.com/GabrielFotoPoto/utsushi/issues/14) |
-| Codecs à brevets | via l'OS ou module optionnel installé par l'utilisateur ; validation juridique avant publication | [#15](https://github.com/GabrielFotoPoto/utsushi/issues/15) |
 | Isolation | IPC et processus séparé dès le début | [#16](https://github.com/GabrielFotoPoto/utsushi/issues/16) |
 | Accessibilité | critères mesurables et testeur humain | [#17](https://github.com/GabrielFotoPoto/utsushi/issues/17) |
 | Audio par défaut | BS.775 neutre, « voix claires » en un clic, -23 LUFS | [#18](https://github.com/GabrielFotoPoto/utsushi/issues/18) |
-| Données par défaut | reprise et récents activés, désactivables | [#19](https://github.com/GabrielFotoPoto/utsushi/issues/19) |
 | Moyens | à définir (développeurs, signature de code, langues de départ) | [#20](https://github.com/GabrielFotoPoto/utsushi/issues/20) |
 
 Le périmètre de la première version se décide avec la feuille de route ci-dessous.
