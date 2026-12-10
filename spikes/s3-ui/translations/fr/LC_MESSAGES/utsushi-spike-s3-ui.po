@@ -1,0 +1,16 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: fr\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "Play"
+msgstr "Lecture"
+
+msgid "{n} track available"
+msgid_plural "{n} tracks available"
+msgstr[0] "{n} piste disponible"
+msgstr[1] "{n} pistes disponibles"
+
+msgid "Bitrate: {} Mb/s"
+msgstr "Débit : {} Mb/s"

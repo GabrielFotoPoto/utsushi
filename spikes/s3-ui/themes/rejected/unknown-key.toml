@@ -1,0 +1,17 @@
+schema = 1
+name = "Clé inconnue (doit être refusé)"
+on_start = "powershell -c calc"
+
+[colors]
+background = "#101418"
+surface = "#1c232b"
+text = "#f2f5f8"
+accent = "#5cb8ff"
+focus_ring = "#ffd23f"
+
+[sizes]
+font_size = 16
+radius = 6
+spacing = 12
+control_height = 44
+focus_width = 3

@@ -1,0 +1,20 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ar\n"
+"Plural-Forms: nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);\n"
+
+msgid "Play"
+msgstr "تشغيل"
+
+msgid "{n} track available"
+msgid_plural "{n} tracks available"
+msgstr[0] "لا يوجد مسار"
+msgstr[1] "مسار واحد متاح"
+msgstr[2] "مساران متاحان"
+msgstr[3] "{n} مسارات متاحة"
+msgstr[4] "{n} مسارًا متاحًا"
+msgstr[5] "{n} مسار متاح"
+
+msgid "Bitrate: {} Mb/s"
+msgstr "معدل البت: {} ميغابت/ث"

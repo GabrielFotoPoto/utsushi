@@ -1,0 +1,8 @@
+// Comparaison jetable : traductions intégrées de Slint (@tr, gettext) face à Fluent.
+export component TrCompare inherits Window {
+    in property <int> n: 1;
+    out property <string> simple: @tr("" => "Play");
+    out property <string> plural: @tr("" => "{n} track available" | "{n} tracks available" % n);
+    in property <float> rate: 4.25;
+    out property <string> with-arg: @tr("" => "Bitrate: {} Mb/s", rate);
+}
