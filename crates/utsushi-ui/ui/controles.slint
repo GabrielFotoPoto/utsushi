@@ -1,0 +1,109 @@
+// Controles du lecteur : un bouton et un curseur de position, avec les jetons de theme.
+// Ce fichier est le seul de l'interface a lire des touches (activation du controle qui a le focus : Espace ou
+// Entree sur un bouton). Toutes les autres touches remontent a la fenetre, puis a la table d'actions (C39).
+import { Theme } from "theme.slint";
+
+component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    border-width: root.shown ? Theme.focus-width : 0px;
+    border-color: Theme.focus;
+    border-radius: Theme.radius;
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    // Nom accessible (lu par la plate-forme) : le texte du bouton par defaut.
+    in property <string> label: root.text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    out property <bool> has-focus: fs.has-focus;
+    public function take-focus() { fs.focus(); }
+
+    min-width: max(Theme.control-height, caption.preferred-width + 2 * Theme.spacing);
+    height: Theme.control-height;
+    border-radius: Theme.radius;
+    border-width: 2px;
+    border-color: !root.enabled ? Theme.text-muted : root.primary ? Theme.accent : Theme.border;
+    background: !root.enabled ? transparent
+        : (ta.pressed || ta.has-hover) ? (root.primary ? Theme.accent.brighter(0.2) : Theme.surface-raised)
+        : root.primary ? Theme.accent : Theme.surface;
+
+    // Sous la zone tactile : un clic de souris ne prend pas le focus clavier (les raccourcis restent actifs).
+    fs := FocusScope {
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    caption := Text {
+        text: root.text;
+        color: !root.enabled ? Theme.text-muted : root.primary ? Theme.on-accent : Theme.text;
+        font-size: Theme.font-size;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    FocusRing { shown: fs.has-focus; }
+}
+
+// Curseur de position : un clic ou un glisser-relacher demande un seek. Les fleches ne sont pas lues ici : elles
+// remontent a la table d'actions (reculer, avancer, debut, fin).
+export component SeekBar inherits Rectangle {
+    in property <float> maximum: 1;
+    in property <float> value;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback seek-to(float);
+    out property <bool> has-focus: fs.has-focus;
+    public function take-focus() { fs.focus(); }
+
+    height: Theme.control-height;
+    min-width: 120px;
+
+    Rectangle {
+        y: parent.height / 2 - 4px;
+        height: 8px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface-raised;
+        Rectangle {
+            x: 0px;
+            width: root.maximum > 0 ? parent.width * Math.clamp(root.value / root.maximum, 0, 1) : 0px;
+            border-radius: 4px;
+            background: root.enabled ? Theme.accent : Theme.text-muted;
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.value;
+        accessible-value-minimum: 0;
+        accessible-value-maximum: root.maximum;
+        accessible-action-set-value(v) => { root.seek-to(Math.clamp(v.to-float(), 0, root.maximum)); }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.maximum > 0) {
+                root.seek-to(Math.clamp(self.mouse-x / root.width, 0, 1) * root.maximum);
+            }
+        }
+    }
+    FocusRing { shown: fs.has-focus; }
+}

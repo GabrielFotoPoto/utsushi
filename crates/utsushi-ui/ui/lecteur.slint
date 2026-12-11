@@ -1,0 +1,333 @@
+// Fenetre du lecteur (sous-lot 1.7) d'apres la maquette validee le 2026-12-11 (docs/maquette/lecteur.html), et
+// barre de commandes du plein ecran (C37 : une seconde fenetre Slint, possedee et creee sans activation).
+// Aucune touche n'est lue ici hors activation d'un controle (controles.slint) : tout part vers la table d'actions.
+import { Theme } from "theme.slint";
+import { Button, SeekBar } from "controles.slint";
+
+export { Theme }
+
+component Heading inherits Text {
+    color: Theme.text;
+    font-size: Theme.font-size * 1.4;
+    font-weight: 600;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+component Body inherits Text {
+    color: Theme.text;
+    font-size: Theme.font-size;
+    wrap: word-wrap;
+}
+
+export component MainWindow inherits Window {
+    title: "Utsushi";
+    min-width: 640px;
+    min-height: 420px;
+    preferred-width: 1000px;
+    preferred-height: 640px;
+    background: Theme.background;
+
+    // 0 : aucun fichier, 1 : ouverture, 2 : video, 3 : erreur.
+    in property <int> screen: 0;
+    in property <string> error-title;
+    in property <string> error-detail;
+    in property <bool> playing: false;
+    in property <bool> fullscreen: false;
+    in property <float> position-seconds: 0;
+    in property <float> duration-seconds: 0;
+    in property <string> position-text: "00:00";
+    in property <string> duration-text: "00:00";
+    in property <string> status-text;
+    in property <string> notice-text;
+    in property <bool> cursor-hidden: false;
+
+    // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj) ; vrai : l'evenement est traite.
+    callback key-event(string, bool, bool, bool) -> bool;
+    // Un bouton demande l'action de ce nom (ActionId::name).
+    callback action(string);
+    // Geste de la souris sur la zone video : "click", "double-click".
+    callback gesture(string);
+    // Defilement de la molette sur la zone video, en pixels logiques (positif : vers l'avant).
+    callback wheel(float);
+    callback seek-to(float);
+    // Zone video en pixels logiques (placement de la fenetre fille du rendu).
+    callback video-rect(length, length, length, length);
+    callback pointer-moved();
+
+    out property <length> vx: video-area.absolute-position.x;
+    out property <length> vy: video-area.absolute-position.y;
+    out property <length> vw: video-area.width;
+    out property <length> vh: video-area.height;
+    changed vx => { root.video-rect(vx, vy, vw, vh); }
+    changed vy => { root.video-rect(vx, vy, vw, vh); }
+    changed vw => { root.video-rect(vx, vy, vw, vh); }
+    changed vh => { root.video-rect(vx, vy, vw, vh); }
+
+    public function focus-window() { root-focus.focus(); }
+    init => { root-focus.focus(); }
+
+    root-focus := FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // --- Zone principale : etat vide, ouverture, erreur ou video ---
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 120px;
+
+                video-area := Rectangle {
+                    background: root.screen == 2 ? black : Theme.background;
+                    video-touch := TouchArea {
+                        enabled: root.screen == 2;
+                        mouse-cursor: root.cursor-hidden ? MouseCursor.none : MouseCursor.default;
+                        clicked => { root.gesture("click"); }
+                        double-clicked => { root.gesture("double-click"); }
+                        scroll-event(event) => {
+                            root.wheel(event.delta-y / 1px);
+                            accept
+                        }
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.move) {
+                                root.pointer-moved();
+                            }
+                        }
+                    }
+                }
+
+                if root.screen == 0 : VerticalLayout {
+                    alignment: center;
+                    padding: Theme.spacing * 2;
+                    spacing: Theme.spacing;
+                    Rectangle {
+                        border-width: 2px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius;
+                        VerticalLayout {
+                            padding: Theme.spacing * 2;
+                            spacing: Theme.spacing;
+                            Heading { text: @tr("" => "Aucun fichier ouvert"); }
+                            Body {
+                                text: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264).");
+                                horizontal-alignment: center;
+                            }
+                            Body {
+                                text: @tr("" => "Raccourci : Ctrl+O");
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Button {
+                                    text: @tr("" => "Ouvrir un fichier");
+                                    primary: true;
+                                    clicked => { root.action("open"); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.screen == 1 : VerticalLayout {
+                    alignment: center;
+                    Heading { text: @tr("" => "Ouverture du fichier..."); }
+                }
+
+                if root.screen == 3 : VerticalLayout {
+                    alignment: center;
+                    padding: Theme.spacing * 2;
+                    Rectangle {
+                        border-width: 2px;
+                        border-color: Theme.error;
+                        border-radius: Theme.radius;
+                        background: Theme.surface;
+                        VerticalLayout {
+                            padding: Theme.spacing * 2;
+                            spacing: Theme.spacing;
+                            Text {
+                                text: root.error-title;
+                                color: Theme.error;
+                                font-size: Theme.font-size * 1.4;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                            }
+                            Body { text: root.error-detail; }
+                            HorizontalLayout {
+                                spacing: Theme.spacing;
+                                alignment: start;
+                                Button {
+                                    text: @tr("" => "Ouvrir un autre fichier");
+                                    primary: true;
+                                    clicked => { root.action("open"); }
+                                }
+                                Button {
+                                    text: @tr("" => "Fermer");
+                                    clicked => { root.action("dismiss-error"); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Note sur la matrice de couleur devinee (C5) ---
+            if root.notice-text != "" && !root.fullscreen : Rectangle {
+                height: notice.preferred-height + Theme.spacing * 1.5;
+                border-width: 2px;
+                border-color: Theme.accent;
+                border-radius: Theme.radius;
+                background: Theme.surface;
+                notice := Body {
+                    x: Theme.spacing;
+                    width: parent.width - 2 * Theme.spacing;
+                    text: root.notice-text;
+                }
+            }
+
+            // --- Barre de commandes : fixe sous la video en fenetre (choix 1), absente en plein ecran ---
+            if !root.fullscreen : VerticalLayout {
+                padding: Theme.spacing;
+                spacing: Theme.spacing / 2;
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: root.position-text;
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        vertical-alignment: center;
+                        min-width: 4.5rem;
+                        accessible-role: none;
+                    }
+                    SeekBar {
+                        horizontal-stretch: 1;
+                        enabled: root.screen == 2;
+                        label: @tr("" => "Position de lecture");
+                        maximum: root.duration-seconds;
+                        value: root.position-seconds;
+                        seek-to(seconds) => { root.seek-to(seconds); }
+                    }
+                    Text {
+                        text: root.duration-text;
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        vertical-alignment: center;
+                        min-width: 4.5rem;
+                        accessible-role: none;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Button {
+                        text: @tr("" => "Ouvrir");
+                        clicked => { root.action("open"); }
+                    }
+                    Button {
+                        text: root.playing ? @tr("" => "Pause") : @tr("" => "Lecture");
+                        primary: true;
+                        enabled: root.screen == 2;
+                        clicked => { root.action("play-pause"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: @tr("" => "Plein écran");
+                        enabled: root.screen == 2;
+                        clicked => { root.action("toggle-fullscreen"); }
+                    }
+                }
+                Text {
+                    text: root.status-text;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
+// Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow et creee sans activation (C37).
+export component BarWindow inherits Window {
+    title: "Utsushi";
+    no-frame: true;
+    preferred-height: 72px;
+    background: Theme.surface;
+
+    in property <bool> playing: false;
+    in property <float> position-seconds: 0;
+    in property <float> duration-seconds: 0;
+    in property <string> position-text: "00:00";
+    in property <string> duration-text: "00:00";
+
+    callback key-event(string, bool, bool, bool) -> bool;
+    callback action(string);
+    callback seek-to(float);
+    // La souris bouge sur la barre : elle ne doit pas se masquer sous le pointeur.
+    callback pointer-moved();
+
+    // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || leave.has-focus;
+    public function focus-first() { play.take-focus(); }
+
+    root-focus := FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-width: 2px;
+            border-color: Theme.border;
+            border-radius: Theme.radius;
+            TouchArea {
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.move) {
+                        root.pointer-moved();
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.spacing;
+                play := Button {
+                    text: root.playing ? @tr("" => "Pause") : @tr("" => "Lecture");
+                    primary: true;
+                    clicked => { root.action("play-pause"); }
+                }
+                Text {
+                    text: root.position-text;
+                    color: Theme.text;
+                    font-size: Theme.font-size;
+                    vertical-alignment: center;
+                    min-width: 4.5rem;
+                    accessible-role: none;
+                }
+                seek := SeekBar {
+                    horizontal-stretch: 1;
+                    label: @tr("" => "Position de lecture");
+                    maximum: root.duration-seconds;
+                    value: root.position-seconds;
+                    seek-to(seconds) => { root.seek-to(seconds); }
+                }
+                Text {
+                    text: root.duration-text;
+                    color: Theme.text;
+                    font-size: Theme.font-size;
+                    vertical-alignment: center;
+                    min-width: 4.5rem;
+                    accessible-role: none;
+                }
+                leave := Button {
+                    text: @tr("" => "Quitter le plein écran");
+                    clicked => { root.action("exit-fullscreen"); }
+                }
+            }
+        }
+    }
+}

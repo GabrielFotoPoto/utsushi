@@ -15,6 +15,9 @@ Invoke-Step 'cargo test'   { cargo test --workspace --locked }
 Invoke-Step 'tests GPU'    { cargo test -p utsushi-render --locked -- --ignored }
 # Tests qui exigent un GPU (decodage, sous-lot 1.4) : marques `#[ignore]` parce que le runner de la CI n'en a pas.
 Invoke-Step 'tests GPU (locaux)' { cargo test -p utsushi-media --locked -- --ignored }
+# Moteur de lecture (sous-lot 1.7) : vrais fils et vrai GPU ; les fils sont des binaires d'autres crates, construits avant.
+Invoke-Step 'construction des fils' { cargo build --workspace --locked }
+Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     Invoke-Step 'cargo deny' { cargo deny --manifest-path Cargo.toml --all-features check }

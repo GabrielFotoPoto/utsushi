@@ -2,7 +2,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : cadrage et socle, rien n'est encore utilisable.** Le dépôt contient le cadrage, les spikes jetables (`spikes/`) et le squelette de l'espace de travail du lot 1 (`crates/`), sans logique.
+> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; la reprise, les récents, les préférences, les langues et l'audio ne sont pas faits.
 
 ## Objectifs
 
@@ -32,11 +32,13 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-media` | processus de décodage, Media Foundation (1.4) |
 | `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
-| `utsushi-ui` | interface Slint, clavier, langues (1.7, 1.8) |
-| `utsushi-app` | processus principal, `utsushi.exe` (1.7) |
+| `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes, anti-veille (1.7) ; langues (1.8) |
+| `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 
 Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+
+Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son.
 
 ## Licence
 
