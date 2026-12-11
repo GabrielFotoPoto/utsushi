@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use utsushi_store::{
-    ColorChoice, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme, default_dir,
-    resume::MAX_POSITION_SECS,
+    ColorChoice, Event, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme,
+    default_dir, resume::MAX_POSITION_SECS,
 };
 
 /// En deçà de cette position, une reprise n'est ni gardée ni proposée (le début du fichier suffit).
@@ -305,20 +305,33 @@ impl Data {
     }
 
     /// Un fichier vient de démarrer : il entre dans les récents, et la position où reprendre est rendue (C25).
-    /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin.
+    /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin, mais
+    /// un événement fixe va au journal.
     pub fn on_started(&mut self, path: &Path, duration_us: i64, now: u64) -> Option<i64> {
         let store = self.store.as_mut()?;
-        let _ = store.note_opened(path, now);
+        if store.note_opened(path, now).is_err() {
+            store.report(Event::OperationFailed("recent"));
+        }
         store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
     }
 
     /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.
     pub fn on_leave(&mut self, path: &Path, position_us: i64, duration_us: i64, ended: bool, now: u64) {
         let Some(store) = &mut self.store else { return };
-        let _ = match on_leave(position_us, duration_us, ended) {
-            Leave::Keep(secs) => store.save_position(path, secs, now).map(|_| ()),
-            Leave::Forget => store.clear_position(path),
+        let (what, done) = match on_leave(position_us, duration_us, ended) {
+            Leave::Keep(secs) => ("resume-save", store.save_position(path, secs, now).map(|_| ())),
+            Leave::Forget => ("resume-clear", store.clear_position(path)),
         };
+        if done.is_err() {
+            store.report(Event::OperationFailed(what));
+        }
+    }
+
+    /// La langue choisie n'a pas pu être appliquée : le texte courant reste, l'événement va au journal.
+    pub fn language_not_applied(&mut self) {
+        if let Some(store) = &self.store {
+            store.report(Event::LanguageNotApplied);
+        }
     }
 }
 
@@ -392,6 +405,56 @@ mod tests {
     fn contains(haystack: &[u8], needle: &str) -> bool {
         let lower: Vec<u8> = haystack.iter().map(u8::to_ascii_lowercase).collect();
         lower.windows(needle.len()).any(|w| w == needle.to_ascii_lowercase().as_bytes())
+    }
+
+    // --- Échecs signalés au journal, sans chemin (C29) ---
+
+    /// Un chemin avec un caractère de contrôle : le stockage refuse de l'enregistrer.
+    fn unrecordable() -> PathBuf {
+        PathBuf::from(format!(r"C:\Videos\{MARKER}") + "\n.mp4")
+    }
+
+    fn log_text(dir: &TempDir) -> String {
+        String::from_utf8_lossy(&dir.read("utsushi.log")).into_owned()
+    }
+
+    #[test]
+    fn given_a_recent_file_that_cannot_be_recorded_when_it_starts_then_a_fixed_event_is_logged_without_the_path() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        // Un caractère de contrôle : le stockage refuse ce chemin (le fichier se lit quand même).
+        let hostile = unrecordable();
+        assert_eq!(data.on_started(&hostile, DURATION, NOW), None);
+        let log = log_text(&dir);
+        assert!(log.contains("operation-failed recent"), "{log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+    }
+
+    #[test]
+    fn given_a_position_that_cannot_be_written_when_the_file_is_left_then_a_fixed_event_is_logged() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        // Un dossier à la place du fichier de reprise : l'écriture atomique échoue.
+        fs::create_dir_all(dir.0.join("resume.dat")).expect("dossier");
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        let log = log_text(&dir);
+        assert!(log.contains("operation-failed resume-save"), "{log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+    }
+
+    #[test]
+    fn given_a_language_that_cannot_be_applied_when_reported_then_a_fixed_event_is_logged_and_nothing_in_private_mode()
+    {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.language_not_applied();
+        assert!(log_text(&dir).contains("language-not-applied"));
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.language_not_applied();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 
     // --- Politique de reprise (C25) ---

@@ -443,6 +443,17 @@ mod tests {
         m
     }
 
+    #[test]
+    fn given_a_video_when_another_file_is_being_opened_or_fails_then_no_video_is_current_so_no_position_is_saved() {
+        let mut m = playing_model();
+        assert!(m.has_video());
+        m.opening();
+        assert!(!m.has_video(), "ouverture : plus de vidéo courante");
+        assert_eq!((m.position_us(), m.duration_us()), (0, 0));
+        m.failed(UserError::new(ErrorKind::Corrupt));
+        assert!(!m.has_video(), "erreur : plus de vidéo courante");
+    }
+
     fn t(ms: u64) -> Duration {
         Duration::from_millis(ms)
     }

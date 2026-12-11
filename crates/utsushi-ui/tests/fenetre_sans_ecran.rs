@@ -115,6 +115,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     keyboard_reaches_every_function(&main, &wiring);
     focus_survives_the_disappearance_of_a_control(&main, &wiring);
     the_video_area_is_never_a_focus_stop(&main);
+    clearing_the_recents_asks_first(&main);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     languages_switch_hot_and_never_show_an_empty_text(&main);
 }
@@ -228,6 +229,45 @@ fn the_video_area_is_never_a_focus_stop(main: &MainWindow) {
         }
     }
     main.set_screen(0);
+}
+
+/// « Effacer la liste » (écran vide) est une action destructrice : elle demande confirmation, comme le panneau.
+fn clearing_the_recents_asks_first(main: &MainWindow) {
+    let cleared = Rc::new(std::cell::Cell::new(0));
+    let counter = cleared.clone();
+    main.on_clear_recents(move || counter.set(counter.get() + 1));
+    let rows = [("a.mkv", "hier"), ("b.mkv", "aujourd'hui")]
+        .map(|(name, when)| utsushi_ui::RecentRow { name: name.into(), when: when.into() });
+    main.set_recents(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    main.set_screen(0);
+
+    let go_to = |stop: &str| {
+        main.invoke_focus_window();
+        for _ in 0..12 {
+            if focused_main(main) == stop {
+                return;
+            }
+            press(main.window(), Key::Tab);
+        }
+        panic!("arrêt « {stop} » introuvable");
+    };
+    // Un appui sur le bouton ne vide rien : la confirmation apparaît.
+    go_to("clear-recents");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 0, "effacé sans confirmation");
+    // Annuler ne vide rien non plus, et le bouton revient.
+    go_to("clear-cancel");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 0, "effacé après « Annuler »");
+    go_to("clear-recents");
+    press(main.window(), Key::Return);
+    // Confirmer vide, une seule fois.
+    go_to("clear-confirm");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 1, "« Effacer » n'a pas vidé la liste");
+    go_to("clear-recents");
+
+    main.set_recents(slint::ModelRc::default());
 }
 
 fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {

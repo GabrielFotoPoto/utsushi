@@ -613,7 +613,9 @@ impl App {
     /// On quitte le fichier courant (autre fichier, fin du flux, fermeture) : sa position est gardée ou oubliée.
     fn leave_current(&self) {
         let model = self.model.borrow();
-        let Some(path) = self.current.borrow().clone() else { return };
+        // Le chemin est repris une seule fois : jamais deux sauvegardes, et jamais la position d'un autre fichier
+        // si le moteur ne répond pas au nouveau (pendant l'ouverture, le modèle n'a plus de vidéo courante).
+        let Some(path) = self.current.borrow_mut().take() else { return };
         if !model.has_video() {
             return;
         }
@@ -737,7 +739,9 @@ impl App {
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
         // La langue change à chaud, sans redémarrage (C23) : en cas d'échec le texte courant reste lisible.
-        let _ = Language::resolve(language_of(prefs.language), system_language()).apply();
+        if Language::resolve(language_of(prefs.language), system_language()).apply().is_err() {
+            self.data.borrow_mut().language_not_applied();
+        }
     }
 
     /// Recopie l'état des données dans la fenêtre : réglages du panneau, mode privé, messages, liste des récents.

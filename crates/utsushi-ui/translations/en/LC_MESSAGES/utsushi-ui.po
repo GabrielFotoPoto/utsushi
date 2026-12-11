@@ -229,6 +229,9 @@ msgstr "Fewer files"
 msgid "Afficher les autres fichiers"
 msgstr "Show the other files"
 
+msgid "Effacer la liste des fichiers récents ? Les positions de reprise sont conservées."
+msgstr "Clear the list of recent files? The resume positions are kept."
+
 msgid "Effacer la liste"
 msgstr "Clear the list"
 

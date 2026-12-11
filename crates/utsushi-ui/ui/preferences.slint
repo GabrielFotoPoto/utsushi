@@ -457,6 +457,8 @@ export component RecentList inherits VerticalLayout {
     // Faux : option coupee ou mode prive (message « desactives »).
     in property <bool> enabled: true;
     in-out property <bool> expanded: false;
+    // « Effacer la liste » est destructrice : elle demande confirmation avant de rien vider.
+    in-out property <bool> asking-clear: false;
     callback open(int);
     callback clear();
     callback focused(length, length);
@@ -496,11 +498,47 @@ export component RecentList inherits VerticalLayout {
             clicked => { root.expanded = !root.expanded; }
         }
     }
-    if root.enabled && root.rows.length > 0 : HorizontalLayout {
+    if root.enabled && root.rows.length > 0 && !root.asking-clear : HorizontalLayout {
         alignment: start;
         Button {
+            name: "clear-recents";
             text: Texts.clear-list;
-            clicked => { root.clear(); }
+            clicked => { root.asking-clear = true; }
+        }
+    }
+    if root.enabled && root.rows.length > 0 && root.asking-clear : Rectangle {
+        border-width: 2px;
+        border-color: Theme.error;
+        border-radius: Theme.radius;
+        background: Theme.surface;
+        VerticalLayout {
+            padding: Theme.spacing;
+            spacing: Theme.spacing;
+            Text {
+                text: Texts.clear-confirm;
+                color: Theme.text;
+                font-size: Theme.font-size;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: Theme.spacing;
+                alignment: start;
+                Button {
+                    name: "clear-confirm";
+                    text: Texts.erase;
+                    primary: true;
+                    clicked => {
+                        root.asking-clear = false;
+                        root.clear();
+                    }
+                }
+                Button {
+                    name: "clear-cancel";
+                    text: Texts.cancel;
+                    clicked => { root.asking-clear = false; }
+                }
+            }
         }
     }
 }
