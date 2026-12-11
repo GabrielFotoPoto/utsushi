@@ -16,6 +16,7 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 
 - [Cadrage](docs/CADRAGE.md) : besoins exprimés, piste technique, alternatives écartées, décisions ouvertes.
 - [Comparaison avec MPC-HC](docs/COMPARAISON-MPC-HC.md) : fonctions retenues par lot et écartées (inspiration seulement). [Texte par-dessus la vidéo](docs/SUPERPOSITION.md) : note de conception.
+- [Données locales](docs/DONNEES-LOCALES.md) : préférences, reprise de lecture, fichiers récents, effacement, cinq questions de vie privée.
 - [Modèle de menace](docs/MODELE-MENACE.md) : actifs, entrées non fiables, frontières de confiance, mesures.
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
@@ -33,6 +34,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
 | `utsushi-ui` | interface Slint, clavier, langues (1.7, 1.8) |
 | `utsushi-app` | processus principal, `utsushi.exe` (1.7) |
+| `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 
 Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 

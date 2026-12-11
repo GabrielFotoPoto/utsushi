@@ -1,0 +1,434 @@
+//! Le stockage local : préférences, clé locale, reprise de lecture et fichiers récents.
+//!
+//! Toutes les opérations prennent l'heure en paramètre (secondes Unix) : aucune horloge cachée, tests exacts.
+//! Rien n'est écrit en mode privé, ni quand l'option correspondante est désactivée, ni tant qu'un fichier de
+//! préférences refusé attend la décision de l'utilisateur (C26, C31, C32, C43).
+
+use crate::cng;
+use crate::error::StoreError;
+use crate::fsio::{self, Loaded};
+use crate::identity::{ResumeId, identify};
+use crate::journal::{Event, Journal};
+use crate::prefs::{self, Preferences, PrefsFault, SCHEMA, Schema};
+use crate::recent::{self, RecentEntry, RecentList};
+use crate::resume::{self, ResumeCache, ResumeEntry};
+use std::path::{Path, PathBuf};
+
+const PREFS_FILE: &str = "preferences.toml";
+const RESUME_FILE: &str = "resume.dat";
+const RECENT_FILE: &str = "recent.dat";
+const KEY_FILE: &str = "resume.key";
+/// Noms de tous les fichiers de la crate : seuls ceux-là sont supprimés par l'effacement complet.
+const OWNED_FILES: [&str; 4] = [PREFS_FILE, RESUME_FILE, RECENT_FILE, KEY_FILE];
+
+/// Donnée de lecture jetée au démarrage parce qu'illisible ou hors bornes (le cache se reconstruit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheKind {
+    Resume,
+    Recents,
+    Key,
+}
+
+/// Pourquoi des réglages sont appliqués en mémoire sans être écrits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotWritten {
+    /// Mode privé : rien n'est écrit pendant la session (C31).
+    PrivateMode,
+    /// Le fichier de préférences refusé attend la décision de l'utilisateur (C32, C43).
+    FaultyFileKept,
+}
+
+/// Résultat d'un enregistrement de réglages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Written,
+    NotWritten(NotWritten),
+}
+
+/// Le dossier de données de l'utilisateur : `%LOCALAPPDATA%\Utsushi\`.
+pub fn default_dir() -> Result<PathBuf, StoreError> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or(StoreError::NoDataDir)?;
+    if !base.is_absolute() {
+        return Err(StoreError::NoDataDir);
+    }
+    Ok(base.join("Utsushi"))
+}
+
+#[derive(Debug)]
+pub struct Store {
+    dir: PathBuf,
+    schema: Schema<'static>,
+    journal: Journal,
+    clock: u64,
+    prefs: Preferences,
+    fault: Option<PrefsFault>,
+    first_use: bool,
+    key: Option<[u8; cng::KEY_LEN]>,
+    resume: ResumeCache,
+    recents: RecentList,
+    discarded: Vec<CacheKind>,
+}
+
+impl Store {
+    /// Ouvre le stockage dans le dossier par défaut de l'utilisateur.
+    pub fn open_default(now: u64) -> Result<Self, StoreError> {
+        Ok(Self::open(default_dir()?, now))
+    }
+
+    /// Ouvre le stockage dans `dir` : lit les préférences (valeurs par défaut si elles sont absentes ou
+    /// refusées), efface les données d'une fonction désactivée, charge la reprise et les récents, puis purge
+    /// (C28). Ne crée ni dossier ni fichier si rien n'est à écrire. Ne renvoie jamais d'erreur : une donnée
+    /// illisible est jetée et signalée par [`Store::prefs_fault`] ou [`Store::discarded`].
+    pub fn open(dir: PathBuf, now: u64) -> Self {
+        Self::open_with_schema(dir, now, SCHEMA)
+    }
+
+    /// Comme [`Store::open`] avec un autre schéma de préférences : sert à éprouver la migration de bout en bout
+    /// avec une version fictive (le programme n'a qu'une version au lot 1).
+    pub fn open_with_schema(dir: PathBuf, now: u64, schema: Schema<'static>) -> Self {
+        let mut store = Self {
+            schema,
+            journal: Journal::new(&dir),
+            dir,
+            clock: now,
+            prefs: Preferences::default(),
+            fault: None,
+            first_use: false,
+            key: None,
+            resume: ResumeCache::default(),
+            recents: RecentList::default(),
+            discarded: Vec::new(),
+        };
+        store.load_preferences();
+        store.load_data();
+        store
+    }
+
+    // ----- état -----
+
+    pub fn preferences(&self) -> &Preferences {
+        &self.prefs
+    }
+
+    /// Le fichier de préférences refusé, s'il y en a un : les valeurs par défaut s'appliquent, le fichier n'est
+    /// pas écrasé et rien n'est enregistré tant que l'utilisateur n'a pas décidé (C32, C43).
+    pub fn prefs_fault(&self) -> Option<PrefsFault> {
+        self.fault
+    }
+
+    /// Vrai tant que le message de première utilisation (C25) doit être montré : aucun fichier de préférences
+    /// n'existe encore. Il s'efface par [`Store::acknowledge_first_use`].
+    pub fn first_use_pending(&self) -> bool {
+        self.first_use && self.fault.is_none()
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.prefs.private_mode && self.fault.is_none()
+    }
+
+    /// Données jetées à l'ouverture parce qu'illisibles (à signaler une fois à l'utilisateur).
+    pub fn discarded(&self) -> &[CacheKind] {
+        &self.discarded
+    }
+
+    /// Les fichiers récents à montrer : vide si la fonction est désactivée, en mode privé ou tant que les
+    /// préférences sont refusées.
+    pub fn recents(&self) -> &[RecentEntry] {
+        if self.recents_active() { self.recents.entries() } else { &[] }
+    }
+
+    fn recording_allowed(&self) -> bool {
+        !self.is_private() && self.fault.is_none()
+    }
+
+    fn resume_active(&self) -> bool {
+        self.prefs.resume && self.recording_allowed()
+    }
+
+    fn recents_active(&self) -> bool {
+        self.prefs.recents && self.recording_allowed()
+    }
+
+    // ----- préférences -----
+
+    /// Applique ces réglages en mémoire et les écrit (atomiquement) sauf en mode privé ou tant qu'un fichier
+    /// refusé attend la décision. Désactiver la reprise ou les récents efface ses données (même en mode privé :
+    /// effacer n'écrit rien).
+    pub fn set_preferences(&mut self, new: Preferences) -> Result<SaveOutcome, StoreError> {
+        let old = std::mem::replace(&mut self.prefs, new);
+        if old.recents && !new.recents {
+            self.clear_recents()?;
+        }
+        if old.resume && !new.resume {
+            self.clear_resume()?;
+        }
+        if self.fault.is_some() {
+            return Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept));
+        }
+        if new.private_mode {
+            return Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode));
+        }
+        self.write_preferences()?;
+        self.first_use = false;
+        Ok(SaveOutcome::Written)
+    }
+
+    /// Acquitte le message de première utilisation : écrit le fichier de préférences (donc le message ne
+    /// revient plus). En mode privé rien n'est écrit : le message reviendra à la session suivante.
+    pub fn acknowledge_first_use(&mut self) -> Result<SaveOutcome, StoreError> {
+        let current = self.prefs;
+        self.set_preferences(current)
+    }
+
+    /// Décision de l'utilisateur : remplacer le fichier refusé par les réglages en cours (valeurs par défaut
+    /// ou réglages choisis depuis). Sans appel à cette méthode, le fichier refusé n'est jamais touché.
+    pub fn replace_faulty_preferences(&mut self, now: u64) -> Result<SaveOutcome, StoreError> {
+        self.clock = now;
+        if self.prefs.private_mode {
+            return Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode));
+        }
+        self.write_preferences()?;
+        self.fault = None;
+        self.first_use = false;
+        self.load_data();
+        Ok(SaveOutcome::Written)
+    }
+
+    /// « Réinitialiser les réglages » (C33), après confirmation : supprime le fichier de préférences et revient
+    /// aux valeurs par défaut sans redémarrage. Les données de reprise et de récents ne sont pas touchées.
+    pub fn reset_preferences(&mut self, now: u64) -> Result<(), StoreError> {
+        self.clock = now;
+        fsio::remove_if_exists(&self.dir.join(PREFS_FILE))?;
+        self.prefs = Preferences::default();
+        self.fault = None;
+        self.first_use = true;
+        self.load_data();
+        Ok(())
+    }
+
+    fn write_preferences(&mut self) -> Result<(), StoreError> {
+        let text = prefs::render_with(&self.prefs, self.schema.current);
+        self.write("preferences", PREFS_FILE, text.as_bytes())
+    }
+
+    fn load_preferences(&mut self) {
+        let fault = match fsio::read_bounded(&self.dir.join(PREFS_FILE), prefs::MAX_FILE_BYTES) {
+            Loaded::Absent => {
+                self.first_use = true;
+                return;
+            }
+            Loaded::Bytes(bytes) => match prefs::parse_with(&bytes, &self.schema) {
+                Ok(parsed) => {
+                    self.prefs = parsed;
+                    return;
+                }
+                Err(fault) => fault,
+            },
+            Loaded::TooLarge => PrefsFault::TooLarge,
+            Loaded::Unreadable => PrefsFault::Unreadable,
+        };
+        self.fault = Some(fault);
+        self.journal.record(Event::PreferencesRefused(fault), self.clock);
+    }
+
+    // ----- reprise de lecture -----
+
+    /// Position de reprise de ce fichier, en secondes. `None` si la reprise est désactivée, en mode privé,
+    /// ou si le fichier n'a pas d'entrée.
+    pub fn resume_position(&self, path: &Path) -> Option<u32> {
+        if !self.resume_active() {
+            return None;
+        }
+        let id = identify(self.key.as_ref()?, path).ok()?;
+        self.resume.get(&id).map(|e| e.position_secs)
+    }
+
+    /// Enregistre la position de ce fichier (à la fermeture). `Ok(false)` si rien n'a été écrit parce que la
+    /// reprise est désactivée, que le mode privé est actif ou que les préférences attendent une décision :
+    /// dans ce cas aucun fichier n'est créé ni modifié (C26).
+    pub fn save_position(&mut self, path: &Path, position_secs: u32, now: u64) -> Result<bool, StoreError> {
+        self.clock = now;
+        if !self.resume_active() {
+            return Ok(false);
+        }
+        if position_secs > resume::MAX_POSITION_SECS {
+            return Err(StoreError::OutOfRange);
+        }
+        let key = self.ensure_key()?;
+        let id = identify(&key, path).inspect_err(|_| self.journal.record(Event::CryptoFailed, now))?;
+        self.resume.upsert(ResumeEntry { id, position_secs, saved_at: now });
+        self.persist_resume()?;
+        Ok(true)
+    }
+
+    /// Oublie la position de ce fichier (fin de lecture atteinte, par exemple).
+    pub fn clear_position(&mut self, path: &Path) -> Result<(), StoreError> {
+        if !self.resume_active() {
+            return Ok(());
+        }
+        let Some(key) = self.key else { return Ok(()) };
+        let id: ResumeId = identify(&key, path)?;
+        if self.resume.remove(&id) {
+            self.persist_resume()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_key(&mut self) -> Result<[u8; cng::KEY_LEN], StoreError> {
+        if let Some(key) = self.key {
+            return Ok(key);
+        }
+        let key = cng::random_key().inspect_err(|_| self.journal.record(Event::CryptoFailed, self.clock))?;
+        self.write("key", KEY_FILE, &key)?;
+        self.key = Some(key);
+        Ok(key)
+    }
+
+    fn persist_resume(&mut self) -> Result<(), StoreError> {
+        if self.resume.is_empty() {
+            return fsio::remove_if_exists(&self.dir.join(RESUME_FILE));
+        }
+        let text = self.resume.render();
+        self.write("resume", RESUME_FILE, text.as_bytes())
+    }
+
+    // ----- récents -----
+
+    /// Ajoute ce fichier en tête des récents. `Ok(false)` si rien n'a été écrit (fonction désactivée, mode
+    /// privé, préférences en attente). `Err(NotRecordable)` pour un chemin vide, trop long ou illisible.
+    pub fn note_opened(&mut self, path: &Path, now: u64) -> Result<bool, StoreError> {
+        self.clock = now;
+        if !self.recents_active() {
+            return Ok(false);
+        }
+        self.recents.push(path, now)?;
+        self.persist_recents()?;
+        Ok(true)
+    }
+
+    fn persist_recents(&mut self) -> Result<(), StoreError> {
+        if self.recents.is_empty() {
+            return fsio::remove_if_exists(&self.dir.join(RECENT_FILE));
+        }
+        let text = self.recents.render();
+        self.write("recents", RECENT_FILE, text.as_bytes())
+    }
+
+    // ----- effacement -----
+
+    /// « Effacer les fichiers récents » : la liste et son fichier.
+    pub fn clear_recents(&mut self) -> Result<(), StoreError> {
+        self.recents = RecentList::default();
+        fsio::remove_if_exists(&self.dir.join(RECENT_FILE))
+    }
+
+    /// « Effacer la reprise » : les entrées **et la clé locale** (C27) ; une reprise ultérieure crée une
+    /// nouvelle clé.
+    pub fn clear_resume(&mut self) -> Result<(), StoreError> {
+        self.resume = ResumeCache::default();
+        self.key = None;
+        let first = fsio::remove_if_exists(&self.dir.join(RESUME_FILE));
+        let second = fsio::remove_if_exists(&self.dir.join(KEY_FILE));
+        first.and(second)
+    }
+
+    /// Entrées, liste et clé locale (C27).
+    pub fn erase_playback_data(&mut self) -> Result<(), StoreError> {
+        let recents = self.clear_recents();
+        recents.and(self.clear_resume())
+    }
+
+    /// Efface tout ce que la crate a écrit : réglages, reprise, récents, clé, journal, fichiers temporaires,
+    /// puis le dossier s'il est vide. Un fichier étranger dans le dossier n'est jamais supprimé.
+    pub fn erase_everything(self) -> Result<(), StoreError> {
+        let mut result = Ok(());
+        for name in OWNED_FILES {
+            result = result.and(fsio::remove_if_exists(&self.dir.join(name)));
+            result = result.and(fsio::remove_if_exists(&self.dir.join(format!("{name}.tmp"))));
+        }
+        self.journal.erase();
+        let _ = std::fs::remove_dir(&self.dir);
+        result
+    }
+
+    // ----- chargement et écriture -----
+
+    fn load_data(&mut self) {
+        self.recents = RecentList::default();
+        self.resume = ResumeCache::default();
+        self.key = None;
+        if self.fault.is_some() {
+            return;
+        }
+        self.load_recents();
+        self.load_resume();
+    }
+
+    fn load_recents(&mut self) {
+        let path = self.dir.join(RECENT_FILE);
+        if !self.prefs.recents {
+            let _ = fsio::remove_if_exists(&path);
+            return;
+        }
+        match fsio::read_bounded(&path, recent::MAX_FILE_BYTES) {
+            Loaded::Absent => {}
+            Loaded::Bytes(bytes) => match RecentList::parse(&bytes) {
+                Ok(list) => self.recents = list,
+                Err(_) => self.discard(CacheKind::Recents),
+            },
+            Loaded::TooLarge | Loaded::Unreadable => self.discard(CacheKind::Recents),
+        }
+        if self.recents.purge() && self.recording_allowed() {
+            let _ = self.persist_recents();
+        }
+    }
+
+    fn load_resume(&mut self) {
+        let path = self.dir.join(RESUME_FILE);
+        if !self.prefs.resume {
+            let _ = fsio::remove_if_exists(&path);
+            return;
+        }
+        match fsio::read_bounded(&self.dir.join(KEY_FILE), cng::KEY_LEN) {
+            Loaded::Absent => {}
+            Loaded::Bytes(bytes) => match <[u8; cng::KEY_LEN]>::try_from(bytes.as_slice()) {
+                Ok(key) => self.key = Some(key),
+                Err(_) => self.discard(CacheKind::Key),
+            },
+            Loaded::TooLarge | Loaded::Unreadable => self.discard(CacheKind::Key),
+        }
+        match fsio::read_bounded(&path, resume::MAX_FILE_BYTES) {
+            Loaded::Absent => {}
+            Loaded::Bytes(bytes) => match ResumeCache::parse(&bytes) {
+                // Des identifiants sans clé sont illisibles : on les jette plutôt que de les garder.
+                Ok(cache) if self.key.is_some() => self.resume = cache,
+                Ok(_) | Err(_) => self.discard(CacheKind::Resume),
+            },
+            Loaded::TooLarge | Loaded::Unreadable => self.discard(CacheKind::Resume),
+        }
+        if self.resume.purge(self.clock) && self.recording_allowed() {
+            let _ = self.persist_resume();
+        }
+    }
+
+    fn discard(&mut self, kind: CacheKind) {
+        self.discarded.push(kind);
+        let event = match kind {
+            CacheKind::Resume => Event::ResumeCacheDiscarded,
+            CacheKind::Recents => Event::RecentsDiscarded,
+            CacheKind::Key => Event::KeyDiscarded,
+        };
+        if self.recording_allowed() {
+            self.journal.record(event, self.clock);
+        }
+    }
+
+    /// Écriture atomique d'un fichier de données ; un échec est journalisé sans chemin.
+    fn write(&self, what: &'static str, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        fsio::write_atomic(&self.dir, name, bytes).inspect_err(|error| {
+            if let StoreError::Io(kind) = error {
+                self.journal.record(Event::WriteFailed(what, *kind), self.clock);
+            }
+        })
+    }
+}

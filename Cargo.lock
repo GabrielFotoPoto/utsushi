@@ -1598,6 +1598,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "utsushi-store"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "utsushi-ui"
 version = "0.0.0"
 
