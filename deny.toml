@@ -1,0 +1,43 @@
+# Audit des dependances de l'espace de travail (cargo deny check).
+# Windows d'abord (docs/CADRAGE.md) : seule la cible Windows est analysee.
+# Les spikes (spikes/*) ont chacun leur propre deny.toml.
+[graph]
+all-features = true
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# La liste anticipe les dependances des sous-lots suivants (Slint, wgpu) : pas d'avertissement tant qu'elles sont absentes.
+unused-allowed-license = "allow"
+# Licences permissives, plus GPL-3.0 (option GPL de Slint, projet sous GPL-3.0-or-later).
+# Toute autre licence est refusee jusqu'a decision, notamment les LicenseRef-Slint-*.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unlicense",
+  "CC0-1.0",
+  "0BSD",
+  "BSL-1.0",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

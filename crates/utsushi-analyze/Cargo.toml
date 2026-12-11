@@ -1,0 +1,8 @@
+[package]
+name = "utsushi-analyze"
+description = "Processus d'analyse sans droits : sonde bornée du conteneur MP4 (lot 1.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
