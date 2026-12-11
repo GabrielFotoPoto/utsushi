@@ -52,6 +52,8 @@ Moteur **hybride** :
 
 ## Alternatives écartées
 
+- **Fonctions de MPC-HC écartées** (comparaison du 2026-12-11, `docs/COMPARAISON-MPC-HC.md`) : serveur web, flux par URL et yt-dlp, téléchargement de sous-titres, filtres DirectShow et shaders externes, DVD, Blu-ray, télévision, archives RAR, extinction du poste en fin de lecture. Les autres fonctions utiles sont des issues des lots 2 à 4.
+
 - **libmpv / FFmpeg** : bibliothèques en C, surface d'attaque importante.
 - **GStreamer** : lourd en dehors de Linux.
 - **Moteur 100 % maison avec codecs H.264/HEVC réécrits** : des années de travail et des brevets.
