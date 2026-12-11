@@ -75,7 +75,7 @@ Une seconde fenêtre Slint **possédée** par celle du lecteur, créée **sans a
 
 ## Branchement du sous-lot 1.9 (préférences)
 
-Ce sous-lot **ne stocke rien**. Points de branchement : `app::Settings { theme, color }` (reçu par `app::run`, lu par 1.9 depuis `%LOCALAPPDATA%\Utsushi\` avant l'appel), `app::Hooks { open_preferences }` (appelé par l'action `preferences`), `Model::set_preferences_open` (la souris n'agit plus sur la zone tant que le panneau est ouvert) et `EngineConfig::color` (matrice choisie, appliquée au rendu créé pour la lecture suivante). Le panneau, le bouton « Préférences », les récents et le message de première utilisation sont à 1.9.
+Ce sous-lot **ne stocke rien**. Points de branchement : `app::Settings { theme, color }` (reçu par `app::run`, lu par 1.9 depuis `%LOCALAPPDATA%\Utsushi\` avant l'appel), `app::Hooks { open_preferences }` (appelé par l'action `preferences`), `Model::set_preferences_open` (la souris n'agit plus sur la zone tant que le panneau est ouvert) et `EngineConfig::color` (matrice choisie, appliquée au rendu créé pour la lecture suivante). Le stockage lui-même est la crate `utsushi-store` (sous-lot 1.9, déjà fusionnée) : son raccordement à `Settings` et à `Hooks` reste à faire côté 1.9 (interface). Le panneau, le bouton « Préférences », les récents et le message de première utilisation sont à 1.9.
 
 ## Thèmes (C22)
 
