@@ -1,0 +1,90 @@
+//! Causes d'arrêt d'un fils, avec un texte lisible pour l'utilisateur. Aucune cause ne porte de chemin
+//! ni de nom de fichier : le texte est choisi ici, pas par le fils.
+
+use std::fmt;
+
+use utsushi_ipc::{ErrorCode, IpcError};
+
+/// Pourquoi le principal a cessé de faire confiance à un fils (ou pourquoi le fils s'est arrêté).
+/// Après une défaillance le fils est tué et ne se réutilise pas : le principal en lance un autre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Trame illisible (longueur, type, version, troncature) ou message valide hors contrat (C15).
+    Ipc(IpcError),
+    /// Le fils a annoncé lui-même un échec.
+    Reported(ErrorCode),
+    /// Le fils s'est arrêté seul ; le code de sortie est conservé.
+    Exited(u32),
+    /// Le tube s'est fermé alors que le fils tournait encore : il a été tué.
+    Lost,
+    /// Pas de poignée de main dans le délai.
+    HandshakeTimeout,
+    /// Pas de sonde dans le délai (analyse).
+    ProbeTimeout,
+    /// Aucune image dans le délai alors que le principal en attendait une (C13).
+    NoFrame,
+    /// Une fence annoncée n'a pas été signalée dans le délai (C13).
+    FenceTimeout,
+    /// Le fils ne lit plus ses commandes : la file d'envoi est pleine.
+    Overloaded,
+}
+
+impl Failure {
+    /// Texte à afficher à l'utilisateur. Le détail technique reste dans `Debug` et le journal.
+    pub fn user_message(&self) -> &'static str {
+        match self {
+            Failure::Ipc(_) => "Le processus de lecture a envoyé des données invalides et a été arrêté.",
+            Failure::Reported(code) => reported_message(*code),
+            Failure::Exited(_) | Failure::Lost => "Le processus de lecture s'est arrêté de façon inattendue.",
+            Failure::HandshakeTimeout | Failure::ProbeTimeout => "Le processus de lecture ne répond pas.",
+            Failure::NoFrame => "La lecture est bloquée : aucune image reçue depuis trop longtemps.",
+            Failure::FenceTimeout => "La carte graphique ne termine pas une image : lecture arrêtée.",
+            Failure::Overloaded => "Le processus de lecture ne répond plus aux commandes.",
+        }
+    }
+}
+
+fn reported_message(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::OpenFailed => "Le fichier n'a pas pu être ouvert.",
+        ErrorCode::UnsupportedFormat => "Ce format de fichier n'est pas pris en charge.",
+        ErrorCode::CorruptMedia => "Le fichier est endommagé et ne peut pas être lu.",
+        ErrorCode::GpuMismatch => "La carte graphique du décodage ne correspond pas à celle de l'affichage.",
+        ErrorCode::GpuSharingUnsupported => "Cette carte graphique ne permet pas le partage d'images.",
+        ErrorCode::LimitExceeded => "Le fichier dépasse les limites prises en charge.",
+        ErrorCode::Internal => "Le processus de lecture a rencontré une erreur interne.",
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.user_message())
+    }
+}
+
+impl std::error::Error for Failure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_failure_has_a_message_without_path_separator() {
+        let mut all = vec![
+            Failure::Ipc(IpcError::Truncated),
+            Failure::Exited(3),
+            Failure::Lost,
+            Failure::HandshakeTimeout,
+            Failure::ProbeTimeout,
+            Failure::NoFrame,
+            Failure::FenceTimeout,
+            Failure::Overloaded,
+        ];
+        all.extend(ErrorCode::ALL.iter().map(|code| Failure::Reported(*code)));
+        for failure in all {
+            let text = failure.to_string();
+            assert!(!text.is_empty());
+            assert!(!text.contains(['\\', '/']), "{failure:?}");
+        }
+    }
+}
