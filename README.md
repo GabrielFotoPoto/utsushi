@@ -15,6 +15,7 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 ## Documentation
 
 - [Cadrage](docs/CADRAGE.md) : besoins exprimés, piste technique, alternatives écartées, décisions ouvertes.
+- [Comparaison avec MPC-HC](docs/COMPARAISON-MPC-HC.md) : fonctions retenues par lot et écartées (inspiration seulement). [Texte par-dessus la vidéo](docs/SUPERPOSITION.md) : note de conception.
 - [Modèle de menace](docs/MODELE-MENACE.md) : actifs, entrées non fiables, frontières de confiance, mesures.
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
