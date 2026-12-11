@@ -1,0 +1,29 @@
+[package]
+name = "utsushi-spike-c37"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike jetable C37 : seconde fenetre Slint possedee, sans activation, au-dessus de la video (barre du plein ecran)"
+
+# Crate autonome : le spike ne fait pas partie de l'espace de travail du depot.
+[workspace]
+
+# Aucune dependance nouvelle : Slint (S3, S4), utsushi-render (sous-lot 1.6) et ses versions de wgpu et windows.
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+  "std", "backend-winit", "accessibility", "compat-1-2",
+  "renderer-femtovg", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "unstable-winit-030",
+] }
+utsushi-render = { path = "../../crates/utsushi-render", version = "0.0.0" }
+utsushi-ipc = { path = "../../crates/utsushi-ipc", version = "0.0.0" }
+# Les memes fonctionnalites que utsushi-render et son producteur de synthese (tests/support).
+windows = { version = "0.62", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+  "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
