@@ -8,6 +8,8 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod clock;
+pub mod data;
 pub mod dialog;
 pub mod engine;
 pub mod map;

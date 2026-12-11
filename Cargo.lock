@@ -4558,6 +4558,7 @@ dependencies = [
  "utsushi-media",
  "utsushi-process",
  "utsushi-render",
+ "utsushi-store",
  "utsushi-ui",
  "windows",
 ]

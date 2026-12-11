@@ -1,6 +1,6 @@
 # Données locales : préférences, reprise de lecture, fichiers récents (sous-lot 1.9)
 
-Statut : **partie stockage et logique du sous-lot 1.9**, sans interface (2026-12-11). Elle vit dans la crate `utsushi-store`. Le branchement à la fenêtre du lecteur (panneau des préférences, message de première utilisation, liste des récents, câblage de l'ouverture et de la fermeture d'un fichier) vient après la fusion du sous-lot 1.7 : voir « Reste à brancher ». Critères : C25 à C29, C31 à C33, C43 de [LOT-1.md](LOT-1.md) ; menaces 7 et 12 de [MODELE-MENACE.md](MODELE-MENACE.md) ; décision D5.
+Statut : **sous-lot 1.9 complet** (2026-12-11). Le stockage et sa logique vivent dans la crate `utsushi-store` (PR #85) ; le branchement à la fenêtre du lecteur (panneau des préférences, messages, liste des récents, reprise à l'ouverture et à la fermeture) est dans `utsushi-app` (`data.rs`, `app.rs`) et `utsushi-ui` (`ui/preferences.slint`) : voir « Branchement dans l'interface ». Critères : C25 à C29, C31 à C33, C43 de [LOT-1.md](LOT-1.md) ; menaces 7 et 12 de [MODELE-MENACE.md](MODELE-MENACE.md) ; décision D5.
 
 ## Fichiers
 
@@ -93,13 +93,28 @@ Autres limites connues (second avis, 2026-12-11) :
 - **Repli de casse** : la normalisation du chemin utilise `to_lowercase` de Rust, qui diffère de la comparaison de Windows (table de majuscules du volume) : la reprise peut être perdue pour quelques chemins exotiques (lettres hors ASCII dont le repli diffère).
 - **`Debug` de `Store`** écrit à la main : seuls des états et des compteurs, ni la clé locale, ni les chemins des récents, ni le dossier (test `le_debug_du_store_ne_montre_ni_la_cle_ni_un_chemin`).
 
-## Reste à brancher après la fusion de 1.7
+## Branchement dans l'interface (1.9, partie interface)
 
-- ouverture du stockage au démarrage de `utsushi.exe` (`Store::open_default`) et application de la langue, du thème et de la matrice de couleur (C5, C22, C23) ;
-- **message de première utilisation à l'écran** (C25) : annonce de la reprise et des récents avec le moyen de les désactiver, puis `acknowledge_first_use` ;
-- **message « préférences illisibles » à l'écran** (C32, C43) avec le choix de remplacer le fichier ;
-- **panneau des préférences** (pause automatique, F11 et Ctrl+, de la maquette) branché sur `set_preferences`, `reset_preferences` (avec confirmation) et les boutons d'effacement ;
-- **liste des récents** sur l'écran vide (4 visibles, 10 au plus, chaque ligne est un bouton) ;
-- appels à `note_opened`, `resume_position`, `save_position` et `clear_position` aux bons moments de la lecture (ouverture, fermeture du fichier ou de la fenêtre, fin du flux) ;
-- dialogue d'ouverture avec `FOS_DONTADDTORECENT` (D6) et le test « le dossier `Recent` de Windows est identique avant et après » **de bout en bout** (le test actuel ne contrôle que la crate) ;
-- journal : brancher les fautes du principal sur `Event` si besoin (aujourd'hui seul le stockage écrit).
+Fait, avec le vrai `utsushi.exe` :
+
+- **Démarrage** : `app::open_data` (`Store::open_default`) puis `app::run(command, data)`. Le thème et la matrice de couleur choisis sont appliqués avant la première fenêtre ; le dossier des données introuvable (`%LOCALAPPDATA%` absent ou relatif) n'empêche pas le démarrage : `Data::from_dir(Err(..))` donne une session **en mode privé** (réglages par défaut en mémoire, rien n'est écrit, le mode privé ne se quitte pas, aucune erreur ni journal) et un message dit que le dossier est introuvable et que rien n'est enregistré (« Compris » le masque pour la session).
+- **Panneau des préférences** (maquette, choix 5) : Ctrl+virgule ou bouton « Préférences » ; il remplace la zone vidéo, la lecture est mise en pause (et le reste à la fermeture), le plein écran est quitté, la fenêtre vidéo est masquée ; Échap le ferme (`close-preferences`). Chaque choix est appliqué à la session puis enregistré si les règles le permettent : le panneau dit « mode privé : ce réglage ne sera pas conservé », « fichier illisible : réglage non enregistré tant que vous ne l'avez pas remplacé » ou « n'a pas pu être enregistré » (codes 1 à 3, jamais un chemin).
+- **Thème** à chaud (fenêtre et barre du plein écran) ; **matrice de couleur** à chaud : `Command::SetColor` du moteur, appliquée à l'image affichée et aux fichiers suivants (la maquette disait « à la lecture suivante » : l'application immédiate est un peu plus que le cadrage, sans coût : la zone vidéo est masquée pendant le panneau).
+- **Langue** : « langue du système », français ou anglais ; appliquée au démarrage et **à chaud** quand on la change dans le panneau (`app::language_of`, `Language::apply`, sous-lot 1.8) ; le nom des langues s'écrit dans la langue elle-même.
+- **Récents** sur l'écran vide (maquette, choix 4) : 4 lignes, « Afficher les autres fichiers » jusqu'à 10, chaque ligne est un bouton (nom du fichier, date locale), « Effacer la liste » (avec confirmation, comme « Effacer l'historique... ») ; « Les fichiers récents sont désactivés » si l'option est coupée ou en mode privé, « Aucun fichier récent » sinon. Un fichier entre dans la liste à sa **première image** : un fichier en échec n'y entre pas.
+- **Reprise** (`data::resume_target_us`, `data::on_leave`) : à la première image, la lecture saute à la position gardée si elle est à 5 s au moins du début et à 5 s au moins de la fin (une note « Lecture reprise à mm:ss » le dit) ; en quittant un fichier (autre fichier ouvert, fermeture de la fenêtre) la position est gardée dans la même plage, sinon oubliée ; en fin de flux, oubliée. Un fichier en échec ne touche pas à l'ancienne position. Les écritures qui échouent ne gênent pas la lecture et ne s'affichent pas (aucun chemin dans une erreur).
+- **Message de première utilisation** (C25) : « Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur... », boutons « Préférences » et « Compris » ; « Compris » écrit le fichier de préférences (le message ne revient plus ; en mode privé il se tait pour la session et reviendra). Tout réglage enregistré l'acquitte aussi.
+- **Message « préférences illisibles »** (C32, C43) : raison traduisible par un code stable (1 à 10, jamais le contenu du fichier), « Remplacer le fichier » (`replace_faulty_preferences`) ou « Fermer » (le message se tait pour la session, le fichier reste intact et rien n'est enregistré).
+- **Effacer l'historique...** (panneau, après confirmation : liste des récents, positions de reprise **et clé locale** ; les réglages restent ; `Data::erase_history` = `erase_playback_data`), **Effacer la liste** (écran vide, avec la liste), **Réinitialiser les réglages** (après confirmation dans le panneau, C33). Le bouton d'historique est un écart de la maquette validée, voulu pour la vie privée.
+
+Tests : `data.rs` (26, sans fenêtre : C25 à C29, C31 à C33, C43, fichiers hostiles, mode privé, fonctions coupées, purge à 365 jours, 10 récents, effacement, échec d'écriture), `tests/donnees.rs` (4, le vrai `utsushi.exe`, `%LOCALAPPDATA%` redirigé, fenêtre fermée par `WM_CLOSE` : reprise retrouvée à la deuxième lecture, fonctions coupées = aucun fichier, mode privé = aucun fichier, préférences illisibles = fichier conservé et journal sans chemin ; `#[ignore]`, `scripts/verify.ps1`), `tests/dialogue_recent.rs` (C26 de bout en bout, voir plus bas).
+
+### La liste « Documents récents » de Windows (C26)
+
+`FOS_DONTADDTORECENT` est posé par le dialogue (test des options). Le test de bout en bout (`tests/dialogue_recent.rs`, `#[ignore]`) pilote sa propre fenêtre de dialogue (messages à une fenêtre du processus, masquée dès qu'elle apparaît), choisit un fichier fictif `ZZ-TEST-c26-*` et compare le dossier `Recent` de l'utilisateur avant et après ; un **témoin** (le même dialogue sans `FOS_DONTADDTORECENT`) doit, lui, y laisser un raccourci (supprimé ensuite), sinon le test ne prouverait rien. **Sur le poste de développement le réglage Windows « Afficher les fichiers récemment utilisés » est coupé** (`Start_TrackDocs = 0`) : le témoin ne peut pas réussir, le test le dit (« NON VÉRIFIÉ ») et sort sans rien prouver. À rejouer sur un poste où ce réglage est actif.
+
+### Reste
+
+- **journal** : seules les fautes du stockage s'écrivent ; brancher celles du principal sur `Event` si besoin (aucune ne porte de chemin) ;
+- **« Tout effacer »** (`erase_everything`, qui supprime aussi le journal et le dossier) n'a pas de bouton : l'historique, la clé et les réglages s'effacent par les trois boutons du panneau, le journal reste (64 Kio, sans chemin) ;
+- **test de C26 de bout en bout** sur un poste dont le suivi des documents récents est actif (voir plus haut).

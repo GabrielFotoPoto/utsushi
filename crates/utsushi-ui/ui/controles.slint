@@ -9,7 +9,7 @@ export global Focus {
     in-out property <string> current;
 }
 
-component FocusRing inherits Rectangle {
+export component FocusRing inherits Rectangle {
     in property <bool> shown;
     border-width: root.shown ? Theme.focus-width : 0px;
     border-color: Theme.focus;

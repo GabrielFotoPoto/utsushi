@@ -43,7 +43,7 @@ pub struct EngineConfig {
     pub decode_exe: PathBuf,
     pub analyze_exe: PathBuf,
     pub timeouts: Timeouts,
-    /// Réglage de matrice de couleur : point de branchement des préférences (sous-lot 1.9, C31).
+    /// Réglage de matrice de couleur de départ (préférences, C31) ; `Command::SetColor` le change ensuite.
     pub color: ColorSetting,
     pub window: Option<VideoTarget>,
 }
@@ -66,6 +66,8 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    /// Matrice de couleur choisie dans les préférences (C31) : appliquée à l'image affichée et aux lectures suivantes.
+    SetColor(ColorSetting),
     /// Fermer le fichier (sans erreur).
     Close,
     Shutdown,
@@ -255,6 +257,14 @@ impl Worker {
                 self.size = (width, height);
                 if let Some(renderer) = &mut self.renderer
                     && let Err(error) = renderer.resize(width, height)
+                {
+                    self.fail_render(&error);
+                }
+            }
+            Command::SetColor(setting) => {
+                self.config.color = setting;
+                if let Some(renderer) = &mut self.renderer
+                    && let Err(error) = renderer.set_color_setting(setting)
                 {
                     self.fail_render(&error);
                 }
