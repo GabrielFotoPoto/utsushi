@@ -2,9 +2,10 @@
 // barre de commandes du plein ecran (C37 : une seconde fenetre Slint, possedee et creee sans activation).
 // Aucune touche n'est lue ici hors activation d'un controle (controles.slint) : tout part vers la table d'actions.
 import { Theme } from "theme.slint";
-import { Button, SeekBar } from "controles.slint";
+import { Button, Focus, SeekBar } from "controles.slint";
+import { Texts } from "texts.slint";
 
-export { Theme }
+export { Focus, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -21,7 +22,7 @@ component Body inherits Text {
 }
 
 export component MainWindow inherits Window {
-    title: "Utsushi";
+    title: Texts.app-title;
     min-width: 640px;
     min-height: 420px;
     preferred-width: 1000px;
@@ -30,16 +31,19 @@ export component MainWindow inherits Window {
 
     // 0 : aucun fichier, 1 : ouverture, 2 : video, 3 : erreur.
     in property <int> screen: 0;
-    in property <string> error-title;
-    in property <string> error-detail;
+    // Identifiant stable du genre d'erreur (`ErrorKind::id`) : les textes sont traduits ici, pas par Rust.
+    in property <string> error-kind;
     in property <bool> playing: false;
     in property <bool> fullscreen: false;
     in property <float> position-seconds: 0;
     in property <float> duration-seconds: 0;
     in property <string> position-text: "00:00";
     in property <string> duration-text: "00:00";
-    in property <string> status-text;
-    in property <string> notice-text;
+    // 0 aucun fichier, 1 ouverture, 2 lecture, 3 fin, 4 pause, 5 erreur (`Texts.status`).
+    in property <int> status: 0;
+    // Matrice de couleur devinee (C5) : vide si elle est declaree par le fichier.
+    in property <string> notice-matrix;
+    in property <int> notice-lines: 0;
     in property <bool> cursor-hidden: false;
 
     // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj) ; vrai : l'evenement est traite.
@@ -66,8 +70,13 @@ export component MainWindow inherits Window {
 
     public function focus-window() { root-focus.focus(); }
     init => { root-focus.focus(); }
+    // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran) ou se
+    // desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune touche (C21).
+    changed screen => { root-focus.focus(); }
+    changed fullscreen => { root-focus.focus(); }
 
     root-focus := FocusScope {
+        changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
         key-pressed(event) => {
             if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
                 return accept;
@@ -111,20 +120,21 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: Theme.spacing * 2;
                             spacing: Theme.spacing;
-                            Heading { text: @tr("" => "Aucun fichier ouvert"); }
+                            Heading { text: Texts.empty-title; }
                             Body {
-                                text: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264).");
+                                text: Texts.empty-hint;
                                 horizontal-alignment: center;
                             }
                             Body {
-                                text: @tr("" => "Raccourci : Ctrl+O");
+                                text: Texts.empty-shortcut;
                                 color: Theme.text-muted;
                                 horizontal-alignment: center;
                             }
                             HorizontalLayout {
                                 alignment: center;
                                 Button {
-                                    text: @tr("" => "Ouvrir un fichier");
+                                    name: "open-file";
+                                    text: Texts.open-file;
                                     primary: true;
                                     clicked => { root.action("open"); }
                                 }
@@ -135,7 +145,7 @@ export component MainWindow inherits Window {
 
                 if root.screen == 1 : VerticalLayout {
                     alignment: center;
-                    Heading { text: @tr("" => "Ouverture du fichier..."); }
+                    Heading { text: Texts.opening; }
                 }
 
                 if root.screen == 3 : VerticalLayout {
@@ -150,24 +160,26 @@ export component MainWindow inherits Window {
                             padding: Theme.spacing * 2;
                             spacing: Theme.spacing;
                             Text {
-                                text: root.error-title;
+                                text: Texts.error-title(root.error-kind);
                                 color: Theme.error;
                                 font-size: Theme.font-size * 1.4;
                                 font-weight: 600;
                                 wrap: word-wrap;
                                 accessible-role: text;
                             }
-                            Body { text: root.error-detail; }
+                            Body { text: Texts.error-detail(root.error-kind); }
                             HorizontalLayout {
                                 spacing: Theme.spacing;
                                 alignment: start;
                                 Button {
-                                    text: @tr("" => "Ouvrir un autre fichier");
+                                    name: "open-other";
+                                    text: Texts.open-other;
                                     primary: true;
                                     clicked => { root.action("open"); }
                                 }
                                 Button {
-                                    text: @tr("" => "Fermer");
+                                    name: "dismiss-error";
+                                    text: Texts.close;
                                     clicked => { root.action("dismiss-error"); }
                                 }
                             }
@@ -177,7 +189,7 @@ export component MainWindow inherits Window {
             }
 
             // --- Note sur la matrice de couleur devinee (C5) ---
-            if root.notice-text != "" && !root.fullscreen : Rectangle {
+            if root.notice-matrix != "" && !root.fullscreen : Rectangle {
                 height: notice.preferred-height + Theme.spacing * 1.5;
                 border-width: 2px;
                 border-color: Theme.accent;
@@ -186,7 +198,7 @@ export component MainWindow inherits Window {
                 notice := Body {
                     x: Theme.spacing;
                     width: parent.width - 2 * Theme.spacing;
-                    text: root.notice-text;
+                    text: Texts.matrix-notice(root.notice-matrix, root.notice-lines);
                 }
             }
 
@@ -205,9 +217,10 @@ export component MainWindow inherits Window {
                         accessible-role: none;
                     }
                     SeekBar {
+                        name: "position";
                         horizontal-stretch: 1;
                         enabled: root.screen == 2;
-                        label: @tr("" => "Position de lecture");
+                        label: Texts.position;
                         maximum: root.duration-seconds;
                         value: root.position-seconds;
                         seek-to(seconds) => { root.seek-to(seconds); }
@@ -224,24 +237,27 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: Theme.spacing;
                     Button {
-                        text: @tr("" => "Ouvrir");
+                        name: "open";
+                        text: Texts.open;
                         clicked => { root.action("open"); }
                     }
                     Button {
-                        text: root.playing ? @tr("" => "Pause") : @tr("" => "Lecture");
+                        name: "play-pause";
+                        text: root.playing ? Texts.pause : Texts.play;
                         primary: true;
                         enabled: root.screen == 2;
                         clicked => { root.action("play-pause"); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Button {
-                        text: @tr("" => "Plein écran");
+                        name: "fullscreen";
+                        text: Texts.fullscreen;
                         enabled: root.screen == 2;
                         clicked => { root.action("toggle-fullscreen"); }
                     }
                 }
                 Text {
-                    text: root.status-text;
+                    text: Texts.status(root.status);
                     color: Theme.text-muted;
                     font-size: Theme.font-size;
                     accessible-role: none;
@@ -253,7 +269,7 @@ export component MainWindow inherits Window {
 
 // Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow et creee sans activation (C37).
 export component BarWindow inherits Window {
-    title: "Utsushi";
+    title: Texts.app-title;
     no-frame: true;
     preferred-height: 72px;
     background: Theme.surface;
@@ -296,7 +312,8 @@ export component BarWindow inherits Window {
                 padding: 10px;
                 spacing: Theme.spacing;
                 play := Button {
-                    text: root.playing ? @tr("" => "Pause") : @tr("" => "Lecture");
+                    name: "bar-play-pause";
+                    text: root.playing ? Texts.pause : Texts.play;
                     primary: true;
                     clicked => { root.action("play-pause"); }
                 }
@@ -309,8 +326,9 @@ export component BarWindow inherits Window {
                     accessible-role: none;
                 }
                 seek := SeekBar {
+                    name: "bar-position";
                     horizontal-stretch: 1;
-                    label: @tr("" => "Position de lecture");
+                    label: Texts.position;
                     maximum: root.duration-seconds;
                     value: root.position-seconds;
                     seek-to(seconds) => { root.seek-to(seconds); }
@@ -324,7 +342,8 @@ export component BarWindow inherits Window {
                     accessible-role: none;
                 }
                 leave := Button {
-                    text: @tr("" => "Quitter le plein écran");
+                    name: "bar-exit-fullscreen";
+                    text: Texts.exit-fullscreen;
                     clicked => { root.action("exit-fullscreen"); }
                 }
             }

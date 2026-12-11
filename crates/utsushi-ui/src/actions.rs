@@ -202,6 +202,8 @@ pub enum Context {
     Always,
     ErrorShown,
     Fullscreen,
+    /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
+    FullscreenOutsideBar,
 }
 
 /// L'état qui sélectionne les liaisons actives. Priorité : erreur, puis plein écran, puis toujours.
@@ -209,12 +211,15 @@ pub enum Context {
 pub struct ContextState {
     pub error_shown: bool,
     pub fullscreen: bool,
+    /// Un contrôle de la barre du plein écran a le focus clavier (C37).
+    pub bar_focused: bool,
 }
 
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
             self.error_shown.then_some(Context::ErrorShown),
+            (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             Some(Context::Always),
         ]
@@ -279,7 +284,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
-pub const FULLSCREEN_BINDINGS: [Entry<'static>; 1] = [("Tab", Context::Fullscreen, "focus-bar")];
+pub const FULLSCREEN_BINDINGS: [Entry<'static>; 1] = [("Tab", Context::FullscreenOutsideBar, "focus-bar")];
 
 impl ActionTable {
     /// Construit la table ; refuse une entrée illisible, un identifiant inconnu, une touche réservée au système
@@ -375,7 +380,7 @@ mod tests {
     use super::*;
 
     fn state(error_shown: bool, fullscreen: bool) -> ContextState {
-        ContextState { error_shown, fullscreen }
+        ContextState { error_shown, fullscreen, bar_focused: false }
     }
 
     fn table() -> ActionTable {
@@ -436,6 +441,25 @@ mod tests {
         let tab = Input::key(KeyCode::Tab);
         assert_eq!(table.resolve(tab, state(false, true)), Some(ActionId::FocusBar));
         assert_eq!(table.resolve(tab, state(false, false)), None);
+    }
+
+    #[test]
+    fn given_the_focus_inside_the_bar_when_tab_is_pressed_then_the_table_leaves_it_to_the_toolkit() {
+        // Sinon Tab ramènerait toujours au premier contrôle et les autres seraient hors d'atteinte (C21).
+        let table = table();
+        let in_bar = ContextState { error_shown: false, fullscreen: true, bar_focused: true };
+        assert_eq!(table.resolve(Input::key(KeyCode::Tab), in_bar), None);
+        assert_eq!(table.resolve(Input::key(KeyCode::Escape), in_bar), Some(ActionId::ExitFullscreen));
+    }
+
+    #[test]
+    fn given_every_action_when_the_table_is_read_then_each_has_a_keyboard_binding() {
+        // C21 : toutes les fonctions du lot sont atteignables sans souris.
+        let table = ActionTable::standard().unwrap();
+        for action in ActionId::ALL {
+            let inputs = table.inputs_of(action);
+            assert!(inputs.iter().any(|input| matches!(input, Input::Key(..))), "{action:?} n'a aucune touche");
+        }
     }
 
     #[test]

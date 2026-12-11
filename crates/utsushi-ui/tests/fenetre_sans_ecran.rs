@@ -1,0 +1,372 @@
+//! Les vraies fenêtres Slint (celles du programme), sans écran : une plateforme logicielle sans fenêtre système
+//! reçoit les touches et rend les textes. Couvre C21 (ordre de focus, focus jamais perdu ni pris par la vidéo,
+//! toutes les fonctions au clavier) et C23 (langue du système, repli, changement de langue à chaud, texte jamais
+//! vide), sur les composants de `ui/*.slint`, pas sur une copie.
+//!
+//! Slint garde sa plateforme et sa langue dans le fil courant : un seul test, qui déroule les scénarios dans
+//! l'ordre (la langue choisie par l'un est rétablie avant le suivant).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, PhysicalSize, SharedString};
+use utsushi_ui::actions::{ActionTable, Modifiers, input_from_slint};
+use utsushi_ui::view::Focus;
+use utsushi_ui::{BarWindow, ErrorKind, Language, MainWindow, Model, Status, Texts, UserError};
+
+struct Headless;
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+fn press(window: &slint::Window, key: impl Into<SharedString>) {
+    let text = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// Maj+Tab : Slint le reconnaît à la touche Tab avec la touche Maj enfoncée (ou au code Backtab).
+fn press_back_tab(window: &slint::Window) {
+    press(window, Key::Backtab);
+}
+
+/// Laisse Slint exécuter les gestionnaires `changed` (retour du focus à la fenêtre) : en vrai, c'est la boucle d'événements.
+fn settle() {
+    slint::platform::update_timers_and_animations();
+}
+
+fn focused_main(main: &MainWindow) -> String {
+    settle();
+    main.global::<Focus>().get_current().to_string()
+}
+
+fn focused_bar(bar: &BarWindow) -> String {
+    settle();
+    bar.global::<Focus>().get_current().to_string()
+}
+
+/// Les touches reçues par la fenêtre, comme `app.rs` les traite : seule la table décide, un événement non lié
+/// remonte à Slint (qui s'en sert pour Tab).
+struct Wiring {
+    model: Rc<RefCell<Model>>,
+    received: Rc<RefCell<Vec<String>>>,
+}
+
+impl Wiring {
+    fn new() -> Wiring {
+        let table = ActionTable::standard().expect("table standard");
+        Wiring { model: Rc::new(RefCell::new(Model::new(table))), received: Rc::default() }
+    }
+
+    fn key_handler(&self) -> impl Fn(SharedString, bool, bool, bool) -> bool + 'static {
+        let (model, received) = (self.model.clone(), self.received.clone());
+        move |text, ctrl, alt, shift| {
+            received.borrow_mut().push(text.to_string());
+            let Some(input) = input_from_slint(&text, Modifiers { ctrl, alt, shift }) else { return false };
+            let bound = model.borrow().is_bound(input);
+            if bound {
+                model.borrow_mut().handle(input, std::time::Duration::ZERO);
+            }
+            bound
+        }
+    }
+}
+
+fn show_main() -> (MainWindow, Wiring) {
+    let main = MainWindow::new().expect("fenêtre du lecteur");
+    main.window().set_size(PhysicalSize::new(1000, 640));
+    main.show().expect("show");
+    main.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let wiring = Wiring::new();
+    main.on_key_event(wiring.key_handler());
+    (main, wiring)
+}
+
+/// Les arrêts de focus rencontrés par Tab, en repartant de la fenêtre, jusqu'au retour au point de départ.
+fn tab_cycle(main: &MainWindow, limit: usize) -> Vec<String> {
+    main.invoke_focus_window();
+    let mut stops = Vec::new();
+    for _ in 0..limit {
+        press(main.window(), Key::Tab);
+        let now = focused_main(main);
+        if now == "window" {
+            break;
+        }
+        stops.push(now);
+    }
+    stops
+}
+
+#[test]
+fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_then_c21_and_c23_hold() {
+    slint::platform::set_platform(Box::new(Headless)).expect("plateforme sans écran");
+
+    let (main, wiring) = show_main();
+    // Slint choisit de lui-même la langue du système à la création de la première fenêtre (anglais sur le poste de
+    // la CI, français ici) : l'application la fixe donc explicitement, et le test aussi.
+    Language::French.apply().expect("français");
+    texts_start_in_french(&main);
+    focus_order_of_the_main_window(&main);
+    keyboard_reaches_every_function(&main, &wiring);
+    focus_survives_the_disappearance_of_a_control(&main, &wiring);
+    the_video_area_is_never_a_focus_stop(&main);
+    the_fullscreen_bar_is_walkable_by_tab(&wiring);
+    languages_switch_hot_and_never_show_an_empty_text(&main);
+}
+
+// --- C21 ---------------------------------------------------------------------------------------------------------
+
+fn focus_order_of_the_main_window(main: &MainWindow) {
+    // Aucun fichier : le bouton du centre, puis « Ouvrir » de la barre du bas ; lecture, position et plein écran
+    // sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
+    main.set_screen(0);
+    assert_eq!(tab_cycle(main, 10), ["open-file", "open"], "état vide");
+
+    // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
+    main.set_screen(2);
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "fullscreen"], "vidéo");
+
+    // Maj+Tab parcourt le même ordre à l'envers, depuis la fenêtre jusqu'au dernier arrêt.
+    main.invoke_focus_window();
+    let mut backwards = Vec::new();
+    for _ in 0..4 {
+        press_back_tab(main.window());
+        backwards.push(focused_main(main));
+    }
+    assert_eq!(backwards, ["fullscreen", "play-pause", "open", "position"], "Maj+Tab");
+
+    // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
+    main.set_screen(3);
+    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open"], "erreur");
+
+    // L'ordre est stable : deux tours donnent la même suite.
+    main.set_screen(2);
+    assert_eq!(tab_cycle(main, 10), tab_cycle(main, 10));
+    main.set_screen(0);
+}
+
+fn keyboard_reaches_every_function(main: &MainWindow, wiring: &Wiring) {
+    // Sur chaque arrêt de focus, les touches de la table arrivent encore à la fenêtre : lecture et pause (Espace),
+    // seek (flèches, Début, Fin), plein écran (F11), ouvrir (Ctrl+O), préférences (Ctrl+virgule).
+    main.set_screen(2);
+    wiring.model.borrow_mut().started(60_000_000);
+    for stop in ["position", "open", "play-pause", "fullscreen"] {
+        main.invoke_focus_window();
+        while focused_main(main) != stop {
+            press(main.window(), Key::Tab);
+        }
+        for (text, ctrl) in [
+            (SharedString::from(Key::LeftArrow), false),
+            (SharedString::from(Key::RightArrow), false),
+            (SharedString::from(Key::Home), false),
+            (SharedString::from(Key::End), false),
+            (SharedString::from(Key::F11), false),
+            (SharedString::from(Key::F11), false),
+            (SharedString::from(","), true),
+        ] {
+            wiring.received.borrow_mut().clear();
+            if ctrl {
+                main.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+            }
+            press(main.window(), text.clone());
+            if ctrl {
+                main.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+            }
+            assert!(
+                wiring.received.borrow().iter().any(|received| *received == text.as_str()),
+                "arrêt « {stop} » : la touche {text:?} n'est pas arrivée à la table"
+            );
+        }
+    }
+    wiring.model.borrow_mut().closed();
+    main.set_screen(0);
+}
+
+fn focus_survives_the_disappearance_of_a_control(main: &MainWindow, wiring: &Wiring) {
+    // Une erreur s'affiche, Tab jusqu'à « Fermer », le bouton la ferme : ses boutons disparaissent. Le focus doit
+    // revenir à la fenêtre (sinon plus aucune touche n'atteindrait la table : ni Ctrl+O ni Espace).
+    main.set_error_kind(ErrorKind::Corrupt.id().into());
+    main.set_screen(3);
+    main.invoke_focus_window();
+    while focused_main(main) != "dismiss-error" {
+        press(main.window(), Key::Tab);
+    }
+    main.set_screen(0);
+    settle();
+    assert_eq!(focused_main(main), "window", "le focus doit revenir à la fenêtre après la fermeture de l'erreur");
+    wiring.received.borrow_mut().clear();
+    press(main.window(), Key::Space);
+    assert_eq!(wiring.received.borrow().len(), 1, "la touche doit encore arriver à la table");
+
+    // Même chose quand le plein écran masque la barre du bas alors que « Plein écran » avait le focus.
+    main.set_screen(2);
+    main.invoke_focus_window();
+    while focused_main(main) != "fullscreen" {
+        press(main.window(), Key::Tab);
+    }
+    main.set_fullscreen(true);
+    settle();
+    assert_eq!(focused_main(main), "window", "le focus doit revenir à la fenêtre en plein écran");
+    wiring.received.borrow_mut().clear();
+    press(main.window(), Key::Escape);
+    assert_eq!(wiring.received.borrow().len(), 1, "Échap doit encore arriver à la table en plein écran");
+    main.set_fullscreen(false);
+    main.set_screen(0);
+}
+
+fn the_video_area_is_never_a_focus_stop(main: &MainWindow) {
+    // La zone vidéo n'est ni un contrôle ni un arrêt de focus : aucun état ne l'expose dans l'ordre de Tab.
+    for screen in 0..=3 {
+        main.set_screen(screen);
+        for stop in tab_cycle(main, 12) {
+            assert!(!stop.contains("video"), "écran {screen} : arrêt « {stop} »");
+        }
+    }
+    main.set_screen(0);
+}
+
+fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
+    // La barre du plein écran : Tab la parcourt de bout en bout (lecture, position, quitter) sans retomber sur le
+    // premier contrôle, Échap quitte le plein écran. C'est la table qui décide si Tab est « lié » : dans la barre,
+    // elle le laisse à Slint.
+    let bar = BarWindow::new().expect("barre");
+    bar.window().set_size(PhysicalSize::new(900, 72));
+    bar.show().expect("show");
+    bar.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let model = wiring.model.clone();
+    {
+        let mut model = model.borrow_mut();
+        model.started(60_000_000);
+        model.perform(utsushi_ui::ActionId::ToggleFullscreen);
+    }
+    let handler = wiring.key_handler();
+    let bar_weak = bar.as_weak();
+    let sync = model.clone();
+    bar.on_key_event(move |text, ctrl, alt, shift| {
+        if let Some(bar) = bar_weak.upgrade() {
+            sync.borrow_mut().set_bar_focused(bar.get_controls_focused());
+        }
+        handler(text, ctrl, alt, shift)
+    });
+
+    bar.invoke_focus_first();
+    assert_eq!(focused_bar(&bar), "bar-play-pause");
+    let mut stops = vec![focused_bar(&bar)];
+    for _ in 0..2 {
+        press(bar.window(), Key::Tab);
+        stops.push(focused_bar(&bar));
+    }
+    assert_eq!(stops, ["bar-play-pause", "bar-position", "bar-exit-fullscreen"], "Tab dans la barre");
+    press_back_tab(bar.window());
+    assert_eq!(focused_bar(&bar), "bar-position", "Maj+Tab dans la barre");
+
+    press(bar.window(), Key::Escape);
+    assert!(!model.borrow().is_fullscreen(), "Échap dans la barre quitte le plein écran");
+    bar.hide().expect("hide");
+    wiring.model.borrow_mut().closed();
+}
+
+// --- C23 ---------------------------------------------------------------------------------------------------------
+
+fn texts_start_in_french(main: &MainWindow) {
+    let texts = main.global::<Texts>();
+    assert_eq!(texts.get_open(), "Ouvrir");
+    assert_eq!(texts.get_empty_title(), "Aucun fichier ouvert");
+    // Le numéro d'état que le modèle donne désigne le bon texte.
+    let expected = [
+        "Aucun fichier ouvert",
+        "Ouverture du fichier...",
+        "Lecture en cours",
+        "Lecture terminée",
+        "En pause",
+        "Erreur",
+    ];
+    for (status, text) in Status::ALL.iter().zip(expected) {
+        assert_eq!(texts.invoke_status(status.code()), text, "{status:?}");
+    }
+}
+
+fn every_text(main: &MainWindow) -> Vec<String> {
+    let texts = main.global::<Texts>();
+    let mut all: Vec<String> = [
+        texts.get_app_title(),
+        texts.get_empty_title(),
+        texts.get_empty_hint(),
+        texts.get_empty_shortcut(),
+        texts.get_open_file(),
+        texts.get_opening(),
+        texts.get_open_other(),
+        texts.get_close(),
+        texts.get_open(),
+        texts.get_play(),
+        texts.get_pause(),
+        texts.get_fullscreen(),
+        texts.get_exit_fullscreen(),
+        texts.get_position(),
+        texts.get_dialog_videos(),
+        texts.get_dialog_all_files(),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    for status in 0..=6 {
+        all.push(texts.invoke_status(status).to_string());
+    }
+    all.push(texts.invoke_matrix_notice("BT.709".into(), 1080).to_string());
+    for kind in ErrorKind::ALL {
+        all.push(texts.invoke_error_title(kind.id().into()).to_string());
+        all.push(texts.invoke_error_detail(kind.id().into()).to_string());
+    }
+    all.push(texts.invoke_error_title("genre-inconnu".into()).to_string());
+    all.push(texts.invoke_error_detail("".into()).to_string());
+    all
+}
+
+fn languages_switch_hot_and_never_show_an_empty_text(main: &MainWindow) {
+    let bar = BarWindow::new().expect("barre");
+    let french = every_text(main);
+    assert!(french.iter().all(|text| !text.trim().is_empty()), "texte vide en français");
+
+    // Changement à chaud : la fenêtre déjà affichée change de langue sans être recréée, la barre aussi.
+    Language::English.apply().expect("anglais");
+    let english = every_text(main);
+    assert_eq!(main.global::<Texts>().get_open(), "Open");
+    assert_eq!(bar.global::<Texts>().get_exit_fullscreen(), "Exit full screen");
+    assert!(english.iter().all(|text| !text.trim().is_empty()), "texte vide en anglais");
+    let same = french.iter().zip(&english).filter(|(f, e)| f == e).count();
+    assert!(same <= 4, "trop de textes identiques en anglais ({same}) : traduction manquante ?");
+    assert_eq!(
+        main.global::<Texts>().invoke_matrix_notice("BT.709".into(), 1080).as_str(),
+        "Colours: BT.709 matrix chosen from the picture size (1080 lines), the file does not declare one."
+    );
+
+    // Un genre d'erreur inconnu retombe sur l'erreur interne, lisible dans les deux langues.
+    let unknown = main.global::<Texts>().invoke_error_title("genre-inconnu".into());
+    assert_eq!(unknown, main.global::<Texts>().invoke_error_title(ErrorKind::Internal.id().into()));
+
+    // Retour au français à chaud : les textes d'origine reviennent à l'identique.
+    Language::French.apply().expect("français");
+    assert_eq!(every_text(main), french);
+
+    // Une langue inconnue de Slint est refusée et ne change rien (la langue système autre que fr ou en donne
+    // l'anglais avant d'arriver ici : `Language::from_tag`).
+    assert!(slint::select_bundled_translation("de").is_err());
+    assert_eq!(every_text(main), french);
+
+    // Langue du système : français ou anglais, sinon anglais ; appliquée au démarrage.
+    for (tag, expected_open) in
+        [("fr-FR", "Ouvrir"), ("en-US", "Open"), ("de-DE", "Open"), ("", "Open"), ("fr_CA", "Ouvrir")]
+    {
+        Language::from_tag(tag).apply().expect("langue du système");
+        assert_eq!(main.global::<Texts>().get_open(), expected_open, "{tag:?}");
+    }
+    Language::French.apply().expect("français");
+
+    // Les erreurs de l'interface (UserError) gardent leur texte source français, la traduction passe par l'identifiant.
+    assert_eq!(UserError::new(ErrorKind::Missing).kind.id(), "missing");
+}
