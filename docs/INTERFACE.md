@@ -89,7 +89,7 @@ Ce sous-lot **ne stocke rien**. Points de branchement : `app::Settings { theme, 
 
 ## Vérifié à la main sur le poste de développement
 
-Exécution réelle de `utsushi.exe` avec une vidéo de synthèse, pilotée par messages postés sur ses seules fenêtres (jamais d'entrée globale) et lue par PrintWindow, UI Automation et `CallNtPowerInformation` : espace, flèches, Début et Fin, clic, double clic, molette (un cran, puis 20 en 100 ms), F11, barre au bas de l'écran (jamais au premier plan sans Tab, masquée après 3 s, réapparue au mouvement), Tab donne le premier plan à la barre qui reste alors affichée, Échap la ferme, anti-veille (état d'exécution du système : écran demandé en lecture, rendu en pause, à la fin du flux, à la fermeture et sur fenêtre vide), dialogue d'ouverture natif affiché, erreur de format affichée.
+Exécution réelle de `utsushi.exe` avec une vidéo de synthèse, pilotée par messages postés sur ses seules fenêtres (jamais d'entrée globale) et lue par PrintWindow, UI Automation et `CallNtPowerInformation` : espace, flèches, Début et Fin, clic, double clic, molette (un cran, puis 20 en 100 ms), F11, barre au bas de l'écran (jamais au premier plan sans Tab, masquée après 3 s, réapparue au mouvement), Tab donne le premier plan à la barre qui reste alors affichée, Échap la ferme, anti-veille (état d'exécution du système : écran et poste demandés en lecture (état 3), rendu en pause, à la fin du flux, à la fermeture et sur fenêtre vide), dialogue d'ouverture natif affiché, erreur de format affichée.
 
 ## Non vérifié
 
@@ -107,4 +107,7 @@ Exécution réelle de `utsushi.exe` avec une vidéo de synthèse, pilotée par m
 2. Le paramètre « transparente » de la fabrique de fenêtre possédée (SUPERPOSITION.md) n'est pas codé : il n'y a qu'une fenêtre possédée, la barre ; il s'ajoute avec la superposition du lot 2.
 3. `utsushi-render` : ajout de `Renderer::fence_completed` (lecture non bloquante de la fence) pour le contrat de `Child::fence_signaled`.
 4. Pas de bouton « Préférences », de récents ni de bouton de débit (1.9 et lot 2) ; l'état vide ne montre que le dépôt et le bouton d'ouverture.
-5. `--fullscreen` sans fichier : fenêtre vide, sans plein écran (le plein écran exige une vidéo, comme le bouton).
+5. `--fullscreen` sans fichier : fenêtre vide, sans plein écran (le plein écran exige une vidéo, comme le bouton). Idem avec un fichier en échec.
+6. C41 : `ES_SYSTEM_REQUIRED` en plus de `ES_DISPLAY_REQUIRED` (état d'exécution lu : 3 en lecture, 0 sinon) ; l'effet sur une vraie mise en veille du poste n'est pas éprouvé.
+7. Glisser-déposer et dialogue passent par `cmdline::checked_path` comme la ligne de commande (C42).
+8. Les 16 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.

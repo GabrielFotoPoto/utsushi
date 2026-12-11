@@ -90,3 +90,13 @@ fn given_the_slint_windows_when_read_then_every_key_goes_to_the_table_through_on
     assert_eq!(main.matches("key-pressed(event)").count(), 2);
     assert_eq!(main.matches("root.key-event(event.text").count(), 2);
 }
+
+#[test]
+fn given_the_bar_window_when_read_then_its_root_focus_counts_as_a_focused_control() {
+    // C37 : le focus sur la fenêtre de la barre (Tab, clic) ne doit pas la laisser se masquer.
+    let main = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/lecteur.slint")).expect("lecture");
+    let line = main.lines().find(|l| l.contains("out property <bool> controls-focused")).expect("propriété");
+    for part in ["root-focus.has-focus", "play.has-focus", "seek.has-focus", "leave.has-focus"] {
+        assert!(line.contains(part), "{part} absent : {line}");
+    }
+}

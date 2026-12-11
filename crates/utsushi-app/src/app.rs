@@ -21,7 +21,7 @@ use slint::winit_030::winit::window::WindowAttributes;
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
-use utsushi_ui::cmdline::Command;
+use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
@@ -30,8 +30,8 @@ use utsushi_ui::wheel::WheelAccumulator;
 use utsushi_ui::{BarWindow, MainWindow, apply_theme_to_bar, apply_theme_to_main, format_time};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow,
+    GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow,
 };
 
 use crate::dialog;
@@ -465,6 +465,12 @@ impl App {
     /// Ouvre un fichier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin. Le chemin va au
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_path(&self, path: PathBuf) {
+        // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
+        let Ok(path) = checked_path(path.into_os_string()) else {
+            let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
+            self.apply(effects);
+            return;
+        };
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
             let effects = model.opening();
@@ -728,8 +734,14 @@ impl App {
         let now = self.now();
         let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
         if self.bar_idle.borrow_mut().poll(now, bar_focused) {
+            // Si la barre avait le premier plan, il revient à la fenêtre du lecteur (sinon un autre programme le prendrait) ;
+            // rien n'est activé si la barre ne l'avait pas : pas de vol de focus.
+            let had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
             self.hide_bar();
-            // Le focus revient à la fenêtre du lecteur : les raccourcis restent actifs.
+            if had_foreground {
+                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur interagissait avec ce processus.
+                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            }
             self.main.invoke_focus_window();
         }
         if self.cursor_idle.borrow_mut().poll(now, false) {

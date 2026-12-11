@@ -86,7 +86,9 @@ fn set_once(flag: &mut bool) -> Result<(), UsageError> {
     if std::mem::replace(flag, true) { Err(UsageError::RepeatedOption) } else { Ok(()) }
 }
 
-fn checked_path(path: OsString) -> Result<PathBuf, UsageError> {
+/// Contrôle commun à la ligne de commande, au glisser-déposer et au dialogue d'ouverture (C42) : un chemin vide ou de plus
+/// de 32 767 unités UTF-16 est refusé, sans jamais l'écrire dans un message.
+pub fn checked_path(path: OsString) -> Result<PathBuf, UsageError> {
     if path.is_empty() {
         return Err(UsageError::EmptyPath);
     }
@@ -220,6 +222,14 @@ mod tests {
             assert!(!text.contains("secret") && !text.contains(".mp4") && !text.contains("aaaa"), "{text}");
             assert!(text.contains("Usage"), "{text}");
         }
+    }
+
+    #[test]
+    fn given_a_path_from_a_drop_or_the_dialog_when_checked_then_the_same_rules_as_the_command_line_apply() {
+        assert_eq!(checked_path(OsString::from("DEMO.mp4")), Ok(PathBuf::from("DEMO.mp4")));
+        assert_eq!(checked_path(OsString::new()), Err(UsageError::EmptyPath));
+        assert_eq!(checked_path(OsString::from("a".repeat(MAX_PATH_UNITS + 1))), Err(UsageError::PathTooLong));
+        assert!(checked_path(OsString::from("a".repeat(MAX_PATH_UNITS))).is_ok());
     }
 
     #[test]

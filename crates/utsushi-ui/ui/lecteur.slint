@@ -271,7 +271,7 @@ export component BarWindow inherits Window {
     callback pointer-moved();
 
     // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
-    out property <bool> controls-focused: play.has-focus || seek.has-focus || leave.has-focus;
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || leave.has-focus;
     public function focus-first() { play.take-focus(); }
 
     root-focus := FocusScope {

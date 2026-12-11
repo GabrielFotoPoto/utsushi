@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 /// Ce qu'on demande au système.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Lecture : écran et poste ne se mettent pas en veille (`ES_CONTINUOUS | ES_DISPLAY_REQUIRED`).
+    /// Lecture : écran et poste ne se mettent pas en veille (`ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`).
     KeepAwake,
     /// Tout autre cas : seul `ES_CONTINUOUS` est rétabli, c'est-à-dire plus aucune demande.
     Release,
@@ -64,9 +64,11 @@ pub struct WindowsExecutionState;
 #[allow(unsafe_code)]
 impl ExecutionState for WindowsExecutionState {
     fn set(&mut self, mode: Mode) {
-        use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
         let flags = match mode {
-            Mode::KeepAwake => ES_CONTINUOUS | ES_DISPLAY_REQUIRED,
+            Mode::KeepAwake => ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
             Mode::Release => ES_CONTINUOUS,
         };
         // SAFETY : appel sans pointeur, qui agit sur le fil appelant ; la valeur rendue (ancien état) ne sert pas.
