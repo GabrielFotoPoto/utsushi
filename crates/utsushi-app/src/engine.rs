@@ -1,0 +1,623 @@
+//! Moteur de lecture : un fil qui possède les processus fils, le rendu et toute la séquence d'une lecture (analyse,
+//! décodage, présentation cadencée, pause, seek). Il ne connaît ni Slint ni le clavier : l'interface lui envoie des
+//! [`Command`] et reçoit des [`Event`].
+//!
+//! Déroulé : `Open` (le fichier est ouvert ici, par le principal) → fils d'analyse (sonde revalidée, C19) → fils de
+//! décodage (poignée en lecture seule, jamais un chemin, C14) → `PoolInit` importé par le rendu → images présentées
+//! selon leur horodatage. Toute faute (fils tué, trame invalide, fence, GPU) remonte comme **une** erreur lisible
+//! et le moteur reste prêt pour un nouveau fichier (C8). Un seek recrée le lecteur côté décodage : les demandes
+//! rapprochées sont fusionnées (C40) et les textures tenues sont abandonnées avant l'`Open` (`docs/RENDU.md`).
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo};
+use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
+use utsushi_render::{
+    ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, SourceProcess, WindowTarget,
+};
+use utsushi_ui::seek::SeekGate;
+use utsushi_ui::{ErrorKind, UserError};
+
+use crate::map;
+
+/// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
+const POLL: Duration = Duration::from_millis(5);
+/// Une nouvelle position est annoncée à l'interface au plus tous les quarts de seconde de vidéo.
+const POSITION_STEP_US: i64 = 250_000;
+
+/// Fenêtre sur laquelle présenter (pixels physiques). `None` dans les tests : rendu hors écran.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoTarget {
+    pub hwnd: isize,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub decode_exe: PathBuf,
+    pub analyze_exe: PathBuf,
+    pub timeouts: Timeouts,
+    /// Réglage de matrice de couleur : point de branchement des préférences (sous-lot 1.9, C31).
+    pub color: ColorSetting,
+    pub window: Option<VideoTarget>,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    /// Ouvrir et lire ce fichier. `serial` est celui du modèle de l'interface (positions périmées ignorées).
+    Open {
+        path: PathBuf,
+        serial: u32,
+    },
+    Pause,
+    Resume,
+    Seek {
+        target_us: i64,
+        serial: u32,
+    },
+    /// Nouvelle taille de la zone vidéo, en pixels physiques.
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    /// Fermer le fichier (sans erreur).
+    Close,
+    Shutdown,
+}
+
+/// Ce que le moteur annonce à l'interface.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// La première image est affichée.
+    Started(Started),
+    /// Position de lecture (horodatage de l'image montrée).
+    Position { us: i64, serial: u32 },
+    /// Fin du flux : la dernière image a été montrée.
+    Ended,
+    /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
+    Failed(UserError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Started {
+    pub duration_us: i64,
+    pub width: u32,
+    pub height: u32,
+    pub matrix: Matrix,
+    /// La matrice est une supposition (aucune dans le flux) : l'interface le signale (C5).
+    pub matrix_guessed: bool,
+}
+
+pub struct Engine {
+    commands: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    /// Lance le fil du moteur. `sink` est appelé **depuis ce fil** pour chaque événement.
+    pub fn start(config: EngineConfig, sink: impl Fn(Event) + Send + 'static) -> std::io::Result<Engine> {
+        let supervisor = Supervisor::new()?;
+        let (commands, inbox) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("utsushi-engine".into())
+            .spawn(move || Worker::new(config, Box::new(sink), supervisor).run(&inbox))?;
+        Ok(Engine { commands, thread: Some(thread) })
+    }
+
+    /// Envoie une commande ; sans effet si le moteur est arrêté.
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Arrête le moteur et attend la fin de son fil (fils tués, rendu libéré).
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// --- Le fil -----------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Frame {
+    slot: u32,
+    fence_val: u64,
+    pts_us: i64,
+}
+
+struct Analysis {
+    child: Child,
+    file: File,
+    probe: Option<ProbeInfo>,
+}
+
+struct Play {
+    child: Child,
+    _file: File,
+    epoch: u32,
+    duration_us: i64,
+    queue: VecDeque<Frame>,
+    pacer: Pacer,
+    paused: bool,
+    pool_ready: bool,
+    eos: bool,
+    ended_sent: bool,
+    started: bool,
+    gate: SeekGate,
+    /// Un seek est parti : on attend la première image (ou la fin) de la nouvelle époque.
+    seeking: bool,
+    /// Après un seek en pause : la première image est montrée quand même (on voit où l'on est).
+    show_one: bool,
+    last_position_sent: Option<i64>,
+    announce_position: bool,
+    /// Plus haute fence que le GPU a atteinte et que le superviseur connaît (C13).
+    confirmed_fence: u64,
+    /// Largeur, hauteur, matrice appliquée et « devinée » : lus à l'import du pool, annoncés avec la première image.
+    matrix: Option<(u32, u32, Matrix, bool)>,
+}
+
+enum Phase {
+    Idle,
+    Analyzing(Box<Analysis>),
+    Playing(Box<Play>),
+}
+
+type Sink = Box<dyn Fn(Event) + Send>;
+
+struct Worker {
+    config: EngineConfig,
+    sink: Sink,
+    supervisor: Supervisor,
+    renderer: Option<Renderer>,
+    size: (u32, u32),
+    phase: Phase,
+    serial: u32,
+    origin: Instant,
+}
+
+impl Worker {
+    fn new(config: EngineConfig, sink: Sink, supervisor: Supervisor) -> Worker {
+        let size = config.window.map_or((1280, 720), |w| (w.width, w.height));
+        Worker { config, sink, supervisor, renderer: None, size, phase: Phase::Idle, serial: 0, origin: Instant::now() }
+    }
+
+    fn run(mut self, inbox: &Receiver<Command>) {
+        loop {
+            let command = if matches!(self.phase, Phase::Idle) {
+                match inbox.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => break,
+                }
+            } else {
+                match inbox.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            };
+            if let Some(command) = command {
+                if !self.handle(command) {
+                    break;
+                }
+                continue;
+            }
+            self.step();
+        }
+        self.close_session();
+    }
+
+    /// `false` : arrêt demandé.
+    fn handle(&mut self, command: Command) -> bool {
+        match command {
+            Command::Open { path, serial } => {
+                self.close_session();
+                self.serial = serial;
+                if let Err(kind) = self.begin_analysis(&path) {
+                    self.fail(kind);
+                }
+            }
+            Command::Pause => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.paused = true;
+                }
+            }
+            Command::Resume => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.paused = false;
+                    play.pacer.reset();
+                }
+            }
+            Command::Seek { target_us, serial } => {
+                self.serial = serial;
+                if let Err(kind) = self.request_seek(target_us) {
+                    self.fail(kind);
+                }
+            }
+            Command::Resize { width, height } => {
+                self.size = (width, height);
+                if let Some(renderer) = &mut self.renderer
+                    && let Err(error) = renderer.resize(width, height)
+                {
+                    self.fail_render(&error);
+                }
+            }
+            Command::Close => self.close_session(),
+            Command::Shutdown => return false,
+        }
+        true
+    }
+
+    // --- Ouverture ---------------------------------------------------------------------------------------------
+
+    fn begin_analysis(&mut self, path: &std::path::Path) -> Result<(), ErrorKind> {
+        let file = open_file(path)?;
+        let spec = ChildSpec {
+            exe: self.config.analyze_exe.clone(),
+            args: Vec::new(),
+            work_dir: None,
+            policies: Policies::STRICT,
+        };
+        let child =
+            self.supervisor.spawn(&spec, Peer::Analyze, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None }));
+        Ok(())
+    }
+
+    fn step_analysis(&mut self) {
+        let Phase::Analyzing(analysis) = &mut self.phase else { return };
+        let outcome = match analysis.child.next_event(POLL) {
+            None => return,
+            // Poignée de main du fils : seulement alors le principal peut lui envoyer l'`Open` (sinon hors séquence).
+            Some(ChildEvent::Message(Message::Hello { .. })) => {
+                if let Err(error) = analysis.child.open(&analysis.file, 1, 0) {
+                    Err(map::kind_of_send(&error))
+                } else {
+                    return;
+                }
+            }
+            Some(ChildEvent::Message(Message::Probe(info))) => {
+                analysis.probe = Some(info);
+                return;
+            }
+            // Le fils sort seul après sa réponse : `Probe` puis `Exited(0)` est la fin normale (docs/PROCESSUS.md).
+            Some(ChildEvent::Failed(Failure::Exited(0))) => match analysis.probe.take() {
+                Some(info) => map::check_probe(&info).map(|()| info),
+                None => Err(ErrorKind::DecoderStopped),
+            },
+            Some(ChildEvent::Failed(failure)) => Err(map::kind_of_failure(&failure)),
+            Some(ChildEvent::Message(_)) => Err(ErrorKind::DecoderFault),
+        };
+        let Phase::Analyzing(analysis) = std::mem::replace(&mut self.phase, Phase::Idle) else { return };
+        let started = outcome.and_then(|info| self.begin_decode(*analysis, &info));
+        if let Err(kind) = started {
+            self.fail(kind);
+        }
+    }
+
+    fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
+        drop(analysis.child);
+        let luid = self.ensure_renderer()?.luid();
+        let spec = ChildSpec {
+            exe: self.config.decode_exe.clone(),
+            args: vec!["--luid".into(), format!("{luid:x}")],
+            work_dir: None,
+            policies: Policies::STRICT,
+        };
+        let child =
+            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
+        self.phase = Phase::Playing(Box::new(Play {
+            child,
+            _file: analysis.file,
+            epoch: 1,
+            duration_us,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            paused: false,
+            pool_ready: false,
+            eos: false,
+            ended_sent: false,
+            started: false,
+            gate: SeekGate::new(),
+            seeking: false,
+            show_one: false,
+            last_position_sent: None,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: None,
+        }));
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn ensure_renderer(&mut self) -> Result<&mut Renderer, ErrorKind> {
+        if self.renderer.is_none() {
+            // SAFETY : la fenêtre fille de la vidéo vit sur le fil de l'interface et survit au moteur : l'interface
+            // arrête le moteur (jointure) avant de la détruire.
+            let window = self
+                .config
+                .window
+                .map(|target| unsafe { WindowTarget::from_hwnd(target.hwnd, self.size.0.max(1), self.size.1.max(1)) });
+            let config = RendererConfig { color: self.config.color, ..RendererConfig::default() };
+            self.renderer = Some(Renderer::new(config, window).map_err(|e| map::kind_of_render(&e))?);
+        }
+        self.renderer.as_mut().ok_or(ErrorKind::Internal)
+    }
+
+    // --- Lecture -----------------------------------------------------------------------------------------------
+
+    fn step(&mut self) {
+        match &self.phase {
+            Phase::Idle => {}
+            Phase::Analyzing(_) => self.step_analysis(),
+            Phase::Playing(_) => self.step_play(),
+        }
+    }
+
+    fn step_play(&mut self) {
+        let Worker { phase, renderer, sink, serial, origin, .. } = self;
+        let (Phase::Playing(play), Some(renderer)) = (phase, renderer.as_mut()) else { return };
+        let ready = !play.paused && !play.queue.is_empty();
+        let wait = if ready { Duration::from_millis(1) } else { POLL };
+        let result = match play.child.next_event(wait) {
+            None => Ok(()),
+            Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
+            Some(ChildEvent::Message(message)) => play.on_message(message, renderer),
+        }
+        .map(|()| play.confirm_fences(renderer))
+        .and_then(|()| play.present(renderer, sink, *serial, *origin))
+        .and_then(|()| play.release_done(renderer));
+        if let Err(stop) = result {
+            self.fail_play(stop);
+        }
+    }
+
+    fn request_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+        let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
+        play.request_seek(target_us, renderer).map_err(Stop::kind)
+    }
+
+    // --- Fin de session et erreurs -----------------------------------------------------------------------------
+
+    /// Libère le fils courant et le pool du rendu (sans événement).
+    fn close_session(&mut self) {
+        self.phase = Phase::Idle;
+        if let Some(renderer) = &mut self.renderer {
+            let _ = renderer.release_pool();
+        }
+    }
+
+    fn fail(&mut self, kind: ErrorKind) {
+        self.close_session();
+        (self.sink)(Event::Failed(UserError::new(kind)));
+    }
+
+    fn fail_render(&mut self, error: &RenderError) {
+        let kind = map::kind_of_render(error);
+        if matches!(error, RenderError::DeviceLost(_) | RenderError::Gpu(_)) {
+            // Le périphérique est perdu : le prochain fichier recrée le rendu.
+            self.phase = Phase::Idle;
+            self.renderer = None;
+            (self.sink)(Event::Failed(UserError::new(kind)));
+        } else {
+            self.fail(kind);
+        }
+    }
+
+    fn fail_play(&mut self, stop: Stop) {
+        match stop {
+            Stop::Kind(kind) => self.fail(kind),
+            Stop::Render(error) => self.fail_render(&error),
+        }
+    }
+}
+
+/// Pourquoi la lecture s'arrête.
+enum Stop {
+    Kind(ErrorKind),
+    Render(RenderError),
+}
+
+impl Stop {
+    fn kind(self) -> ErrorKind {
+        match self {
+            Stop::Kind(kind) => kind,
+            Stop::Render(error) => map::kind_of_render(&error),
+        }
+    }
+}
+
+impl From<RenderError> for Stop {
+    fn from(error: RenderError) -> Stop {
+        Stop::Render(error)
+    }
+}
+
+impl From<utsushi_process::SendError> for Stop {
+    fn from(error: utsushi_process::SendError) -> Stop {
+        Stop::Kind(map::kind_of_send(&error))
+    }
+}
+
+impl Play {
+    fn on_message(&mut self, message: Message, renderer: &mut Renderer) -> Result<(), Stop> {
+        match message {
+            Message::Hello { .. } => {
+                self.child.open(&self._file, 1, 0)?;
+                Ok(())
+            }
+            Message::PoolInit(pool) => self.on_pool(&pool, renderer),
+            Message::FrameReady { slot, fence_val, pts_us, .. } => {
+                self.on_frame(Frame { slot, fence_val, pts_us }, renderer)
+            }
+            Message::Eos { .. } => self.on_eos(renderer),
+            // Le contrat n'en laisse passer aucun autre : la session les a déjà refusés.
+            _ => Err(Stop::Kind(ErrorKind::DecoderFault)),
+        }
+    }
+
+    fn on_pool(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
+        let report = renderer.import_pool(pool, SourceProcess::Child(&self.child))?;
+        self.pool_ready = true;
+        self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
+        Ok(())
+    }
+
+    fn on_frame(&mut self, frame: Frame, renderer: &mut Renderer) -> Result<(), Stop> {
+        if self.seeking {
+            self.seeking = false;
+            if let Some(next) = self.gate.completed() {
+                // Une demande plus récente attend : cette image est inutile, on la rend et on repart.
+                self.release(frame)?;
+                return self.begin_seek(next, renderer);
+            }
+            self.show_one = self.paused;
+        }
+        self.queue.push_back(frame);
+        Ok(())
+    }
+
+    fn on_eos(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+        self.eos = true;
+        if self.seeking {
+            self.seeking = false;
+            if let Some(next) = self.gate.completed() {
+                return self.begin_seek(next, renderer);
+            }
+        }
+        Ok(())
+    }
+
+    fn request_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
+        if !self.pool_ready {
+            return Ok(());
+        }
+        match self.gate.request(target_us) {
+            Some(target) => self.begin_seek(target, renderer),
+            None => Ok(()),
+        }
+    }
+
+    /// Abandonne les textures tenues puis demande la nouvelle position au décodeur (C3 : il jette ses images
+    /// antérieures à la cible, et le principal jette celles de l'époque précédente).
+    fn begin_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
+        renderer.quiesce_for_seek()?;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.child.seek(self.epoch, target_us)?;
+        self.queue.clear();
+        self.eos = false;
+        self.ended_sent = false;
+        self.pacer.reset();
+        self.seeking = true;
+        self.show_one = false;
+        self.announce_position = true;
+        Ok(())
+    }
+
+    fn release(&mut self, frame: Frame) -> Result<(), Stop> {
+        self.child.send(Message::FrameRelease { epoch: self.epoch, slot: frame.slot, fence_val: frame.fence_val })?;
+        Ok(())
+    }
+
+    /// Dit au superviseur jusqu'où le GPU est arrivé : le délai de 2 s de C13 court de l'arrivée d'un `FrameReady`
+    /// à la fence atteinte, pas jusqu'à la présentation (une image peut attendre longtemps en pause).
+    fn confirm_fences(&mut self, renderer: &Renderer) {
+        if let Some(value) = renderer.fence_completed()
+            && value > self.confirmed_fence
+        {
+            self.confirmed_fence = value;
+            self.child.fence_signaled(value);
+        }
+    }
+
+    /// Rend au décodeur les emplacements que le GPU a fini de lire.
+    fn release_done(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+        for release in renderer.take_releasable()? {
+            self.child.send(Message::FrameRelease {
+                epoch: self.epoch,
+                slot: release.slot,
+                fence_val: release.fence_val,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
+        while let Some(frame) = self.queue.front().copied() {
+            if self.paused && !self.show_one {
+                break;
+            }
+            let decision = if self.paused {
+                Decision::Show
+            } else {
+                let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.pacer.decide(frame.pts_us, now_us)
+            };
+            match decision {
+                Decision::Wait(_) => break,
+                Decision::Drop => {
+                    self.queue.pop_front();
+                    self.release(frame)?;
+                }
+                Decision::Show => {
+                    self.queue.pop_front();
+                    renderer.show(frame.slot, frame.fence_val)?;
+                    self.show_one = false;
+                    self.after_show(frame, sink, serial);
+                }
+            }
+        }
+        if self.eos && self.queue.is_empty() && !self.ended_sent && !self.seeking {
+            self.ended_sent = true;
+            sink(Event::Ended);
+        }
+        Ok(())
+    }
+
+    fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32) {
+        if !self.started {
+            self.started = true;
+            let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
+            sink(Event::Started(Started { duration_us: self.duration_us, width, height, matrix, matrix_guessed }));
+        }
+        let moved = self.last_position_sent.is_none_or(|last| (frame.pts_us - last).abs() >= POSITION_STEP_US);
+        if moved || self.announce_position {
+            self.announce_position = false;
+            self.last_position_sent = Some(frame.pts_us);
+            sink(Event::Position { us: frame.pts_us, serial });
+        }
+    }
+}
+
+/// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction : ni message, ni journal.
+fn open_file(path: &std::path::Path) -> Result<File, ErrorKind> {
+    match File::open(path) {
+        Ok(file) => match file.metadata() {
+            Ok(meta) if meta.is_file() => Ok(file),
+            _ => Err(ErrorKind::OpenFailed),
+        },
+        // Ouvrir un dossier échoue en « accès refusé » : ce n'est pas un droit manquant.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir() => {
+            Err(ErrorKind::OpenFailed)
+        }
+        Err(error) => Err(map::kind_of_io(&error)),
+    }
+}

@@ -1,0 +1,218 @@
+//! Aides des tests du moteur : vrais fils (décodage et analyse) construits par cargo si besoin, vidéos de synthèse
+//! générées par l'encodeur de Media Foundation (aucun fichier personnel), mesure des événements du moteur.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use utsushi_app::engine::{Command, Engine, EngineConfig, Event};
+use utsushi_media::Runtime;
+use utsushi_media::synth::{Spec, VideoCodec, generate};
+use utsushi_process::Timeouts;
+use utsushi_render::ColorSetting;
+
+/// Attente maximale d'un événement dans les tests.
+pub const WAIT: Duration = Duration::from_secs(30);
+
+/// H.264 de synthèse de 10 s à 30 i/s, 640 x 360.
+pub const SHORT: Spec = Spec::new(VideoCodec::H264, 640, 360, 30, 300);
+/// H.264 de synthèse de 20 s à 30 i/s.
+pub const LONG: Spec = Spec::new(VideoCodec::H264, 640, 360, 30, 600);
+pub const HEVC: Spec = Spec::new(VideoCodec::Hevc, 640, 360, 30, 60);
+
+fn target_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("exécutable du test");
+    // L'exécutable de test est rangé sous target/<profil>/ (deps/ ou build/<crate>/<hash>/ selon la version de cargo) :
+    // on remonte jusqu'au dossier du profil.
+    exe.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "debug" || n == "release"))
+        .expect("dossier du profil de build")
+        .to_path_buf()
+}
+
+/// Construit les deux fils s'ils manquent (le test ne les reçoit pas de cargo : ce sont les binaires d'autres crates).
+pub fn child_exe(name: &str) -> PathBuf {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let dir = target_dir();
+    let path = dir.join(format!("{name}.exe"));
+    let _guard = BUILD.lock().unwrap_or_else(|p| p.into_inner());
+    if !path.exists() {
+        let release = dir.ends_with("release");
+        let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        build.args(["build", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze"]);
+        if release {
+            build.arg("--release");
+        }
+        assert!(build.status().expect("cargo").success(), "construction des fils impossible");
+    }
+    assert!(path.exists(), "{} introuvable : lancer `cargo build --workspace` d'abord", path.display());
+    path
+}
+
+/// Vidéo de synthèse décrite par `spec`, générée au premier besoin et gardée dans le dossier de build.
+pub fn video(spec: Spec) -> PathBuf {
+    static GENERATION: Mutex<()> = Mutex::new(());
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("utsushi-app-videos");
+    let path = dir.join(spec.file_name());
+    let _guard = GENERATION.lock().unwrap_or_else(|p| p.into_inner());
+    if path.exists() {
+        return path;
+    }
+    std::fs::create_dir_all(&dir).expect("dossier des vidéos");
+    let partial = dir.join(format!("partial-{}-{}", std::process::id(), spec.file_name()));
+    let _runtime = Runtime::start().expect("Media Foundation");
+    generate(&partial, &spec).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::rename(&partial, &path).expect("rangement");
+    path
+}
+
+/// Dossier de travail d'un test, supprimé à la fin (sauf échec).
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Scratch {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier de travail");
+        Scratch(dir)
+    }
+
+    pub fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).expect("écriture");
+        path
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    pub fn copy_of(&self, name: &str, source: &Path) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::copy(source, &path).expect("copie");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Un moteur et ses événements.
+pub struct Harness {
+    pub engine: Engine,
+    pub events: Receiver<Event>,
+    serial: u32,
+}
+
+impl Harness {
+    pub fn new() -> Harness {
+        Harness::with_decoder(child_exe("utsushi-decode"))
+    }
+
+    /// `decoder` : l'exécutable du fils de décodage (une copie renommée permet de le tuer sans toucher aux autres tests).
+    pub fn with_decoder(decoder: PathBuf) -> Harness {
+        let config = EngineConfig {
+            decode_exe: decoder,
+            analyze_exe: child_exe("utsushi-analyze-child"),
+            timeouts: Timeouts::default(),
+            color: ColorSetting::Auto,
+            window: None,
+        };
+        let (tx, events) = mpsc::channel();
+        let engine = Engine::start(config, move |event| {
+            let _ = tx.send(event);
+        })
+        .expect("moteur");
+        Harness { engine, events, serial: 0 }
+    }
+
+    pub fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        self.serial += 1;
+        self.engine.send(Command::Open { path: path.to_path_buf(), serial: self.serial });
+    }
+
+    pub fn seek(&mut self, target_us: i64) {
+        self.serial += 1;
+        self.engine.send(Command::Seek { target_us, serial: self.serial });
+    }
+
+    /// Prochain événement, au plus `limit` d'attente.
+    pub fn next(&self, limit: Duration) -> Option<Event> {
+        self.events.recv_timeout(limit).ok()
+    }
+
+    /// Attend un événement qui satisfait `wanted` ; les autres sont rendus dans l'ordre avec lui.
+    pub fn wait_for(&self, limit: Duration, mut wanted: impl FnMut(&Event) -> bool) -> Vec<Event> {
+        let end = Instant::now() + limit;
+        let mut seen = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(event) => {
+                    let hit = wanted(&event);
+                    seen.push(event);
+                    if hit {
+                        return seen;
+                    }
+                }
+                Err(_) => panic!("événement attendu non reçu en {limit:?} ; reçus : {seen:?}"),
+            }
+        }
+    }
+
+    /// Les événements reçus pendant `duration`.
+    pub fn collect(&self, duration: Duration) -> Vec<Event> {
+        let end = Instant::now() + duration;
+        let mut seen = Vec::new();
+        while let Ok(event) = self.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            seen.push(event);
+        }
+        seen
+    }
+}
+
+pub fn positions(events: &[Event]) -> Vec<i64> {
+    events.iter().filter_map(|e| if let Event::Position { us, .. } = e { Some(*us) } else { None }).collect()
+}
+
+pub fn is_started(event: &Event) -> bool {
+    matches!(event, Event::Started(_))
+}
+
+pub fn is_failed(event: &Event) -> bool {
+    matches!(event, Event::Failed(_))
+}
+
+pub fn failure_kind(events: &[Event]) -> Option<utsushi_ui::ErrorKind> {
+    events.iter().rev().find_map(|e| if let Event::Failed(error) = e { Some(error.kind) } else { None })
+}
+
+/// Un nom d'exécutable de décodage unique pour ce test.
+pub fn unique_decoder(scratch: &Scratch, tag: &str) -> (PathBuf, String) {
+    let name = format!("utsushi-decode-{tag}-{}.exe", std::process::id());
+    let copy = scratch.copy_of(&name, &child_exe("utsushi-decode"));
+    (copy, name)
+}
+
+pub fn taskkill(image: &str) -> bool {
+    std::process::Command::new("taskkill")
+        .args(["/F", "/IM", image])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}

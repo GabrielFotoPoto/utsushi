@@ -359,6 +359,14 @@ impl Renderer {
         Ok(presented)
     }
 
+    /// Dernière valeur de fence atteinte par le GPU, sans attendre : le principal la donne à `Child::fence_signaled`
+    /// dès l'arrivée d'un `FrameReady`, pour que le délai de C13 ne court pas pendant qu'une image attend sa
+    /// présentation (pause). `None` sans pool importé, ou si le périphérique est retiré.
+    pub fn fence_completed(&self) -> Option<u64> {
+        let value = d3d::completed_value(&self.pool.as_ref()?.fence);
+        (value != u64::MAX).then_some(value)
+    }
+
     /// Redessine l'image courante (redimensionnement, fenêtre exposée, pause), ou du noir s'il n'y en a pas.
     pub fn redraw(&mut self) -> Result<Presented, RenderError> {
         self.check_device()?;

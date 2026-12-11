@@ -1,0 +1,22 @@
+# Theme integre « Contraste eleve » : bordures pleines, focus epais, texte plus grand. Schema : docs/INTERFACE.md.
+schema = 1
+name = "Contraste élevé"
+
+[colors]
+background = "#000000"
+surface = "#1a1a1a"
+surface_raised = "#333333"
+text = "#ffffff"
+text_muted = "#e0e0e0"
+accent = "#00ffff"
+on_accent = "#000000"
+focus = "#ffff00"
+border = "#ffffff"
+error = "#ff9a9a"
+
+[sizes]
+font_size = 20
+radius = 0
+spacing = 16
+control_height = 56
+focus_width = 5

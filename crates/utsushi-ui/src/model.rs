@@ -1,0 +1,635 @@
+//! Modèle de la fenêtre du lecteur : l'état que l'interface montre et **l'unique chemin** par lequel une action
+//! s'exécute (C39). Logique pure, sans fenêtre ni processus : clavier, souris et boutons produisent tous une
+//! [`ActionId`] (par la table pour le clavier et la souris, directement pour un bouton) qui passe par
+//! [`Model::perform`] ; le modèle répond par des [`Effect`] que le programme exécute (commande au moteur de
+//! lecture, dialogue, plein écran).
+
+use std::time::Duration;
+
+use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
+use crate::errors::UserError;
+
+/// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
+pub const STEP_US: i64 = 5_000_000;
+/// Un seek ne vise jamais exactement la fin : une cible à la durée donne `Eos` sans image. La dernière image
+/// reste atteignable à 100 ms près.
+pub const END_GUARD_US: i64 = 100_000;
+/// Deux clics espacés d'au plus ce délai forment un double clic (valeur courante de Windows : 500 ms).
+pub const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+
+/// Ce que la zone principale montre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    /// Aucun fichier : zone de dépôt et bouton d'ouverture.
+    Empty,
+    /// Fichier en cours d'analyse ou de démarrage : la première image n'est pas encore là.
+    Opening,
+    /// Une vidéo est ouverte (en lecture, en pause ou terminée).
+    Video,
+    /// Une erreur lisible remplace la zone vidéo (C8 à C11).
+    Error(UserError),
+}
+
+/// Ce que le programme doit faire en réponse à une action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Dialogue d'ouverture natif (D6).
+    OpenDialog,
+    Pause,
+    Resume,
+    /// Se placer à `target_us`. `serial` identifie la demande : le moteur le rend avec les positions qu'il
+    /// annonce ensuite, et le modèle ignore celles d'avant ce seek.
+    Seek {
+        target_us: i64,
+        serial: u32,
+    },
+    SetFullscreen(bool),
+    /// Point de branchement du sous-lot 1.9 (panneau des préférences) : sans effet tant qu'il n'est pas branché.
+    OpenPreferences,
+    /// Donne le focus clavier à la barre du plein écran (C37).
+    FocusBar,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClickSnapshot {
+    at: Duration,
+    /// La lecture avançait-elle avant le premier clic de la paire ?
+    was_playing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Model {
+    table: ActionTable,
+    screen: Screen,
+    /// La lecture est voulue (faux : pause). Indépendant de la fin du flux.
+    wants_playing: bool,
+    ended: bool,
+    position_us: i64,
+    duration_us: i64,
+    fullscreen: bool,
+    preferences_open: bool,
+    seek_serial: u32,
+    click: Option<ClickSnapshot>,
+}
+
+impl Model {
+    pub fn new(table: ActionTable) -> Model {
+        Model {
+            table,
+            screen: Screen::Empty,
+            wants_playing: false,
+            ended: false,
+            position_us: 0,
+            duration_us: 0,
+            fullscreen: false,
+            preferences_open: false,
+            seek_serial: 0,
+            click: None,
+        }
+    }
+
+    // --- Lecture de l'état ---------------------------------------------------------------------------------
+
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.screen == Screen::Video
+    }
+
+    /// La lecture avance : sert à l'anti-veille (C41). Faux en pause, à la fin du flux, sur erreur, sans fichier.
+    pub fn is_playing(&self) -> bool {
+        self.has_video() && self.wants_playing && !self.ended
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn position_us(&self) -> i64 {
+        self.position_us
+    }
+
+    pub fn duration_us(&self) -> i64 {
+        self.duration_us
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
+    pub fn seek_serial(&self) -> u32 {
+        self.seek_serial
+    }
+
+    pub fn error(&self) -> Option<&UserError> {
+        match &self.screen {
+            Screen::Error(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn table(&self) -> &ActionTable {
+        &self.table
+    }
+
+    /// Branchement du sous-lot 1.9 : tant que le panneau est ouvert, la souris sur la zone n'a aucun effet (C40).
+    pub fn set_preferences_open(&mut self, open: bool) {
+        self.preferences_open = open;
+    }
+
+    fn context(&self) -> ContextState {
+        ContextState { error_shown: self.error().is_some(), fullscreen: self.fullscreen }
+    }
+
+    // --- Entrées : un seul chemin ----------------------------------------------------------------------------
+
+    /// Une touche ou un geste. La table seule le traduit en action ; une entrée non liée ne fait rien. `now` est
+    /// la durée écoulée depuis l'origine de l'horloge de l'appelant (double clic).
+    pub fn handle(&mut self, input: Input, now: Duration) -> Vec<Effect> {
+        if let Input::Gesture(gesture) = input {
+            // C40 : la souris sur la zone n'agit que sur une vidéo ouverte, sans panneau par-dessus.
+            if !self.has_video() || self.preferences_open {
+                return Vec::new();
+            }
+            self.note_click(gesture, now);
+        }
+        let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
+        let before_double_click = match input {
+            Input::Gesture(Gesture::DoubleClick) => self.click.take().map(|click| click.was_playing),
+            _ => None,
+        };
+        let mut effects = self.perform(action);
+        if let Some(was_playing) = before_double_click {
+            effects.extend(self.restore_playback(was_playing));
+        }
+        effects
+    }
+
+    /// L'unique exécution d'une action, quelle que soit son origine (touche, geste, bouton).
+    pub fn perform(&mut self, action: ActionId) -> Vec<Effect> {
+        match action {
+            ActionId::Open => vec![Effect::OpenDialog],
+            ActionId::PlayPause => self.play_pause(),
+            ActionId::Back => self.seek_by(-STEP_US),
+            ActionId::Forward => self.seek_by(STEP_US),
+            ActionId::Start => self.seek_to(0),
+            ActionId::End => self.seek_to(self.last_target()),
+            ActionId::ToggleFullscreen => {
+                if self.has_video() {
+                    self.fullscreen = !self.fullscreen;
+                    vec![Effect::SetFullscreen(self.fullscreen)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::ExitFullscreen => {
+                if self.fullscreen {
+                    self.fullscreen = false;
+                    vec![Effect::SetFullscreen(false)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::Preferences => vec![Effect::OpenPreferences],
+            ActionId::DismissError => {
+                if self.error().is_some() {
+                    self.screen = Screen::Empty;
+                }
+                Vec::new()
+            }
+            ActionId::FocusBar => {
+                if self.fullscreen {
+                    vec![Effect::FocusBar]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    // --- Événements venus du moteur de lecture -----------------------------------------------------------------
+
+    /// Un fichier est donné au moteur : analyse puis démarrage.
+    pub fn opening(&mut self) -> Vec<Effect> {
+        let leave = self.reset_for_new_file();
+        self.screen = Screen::Opening;
+        leave
+    }
+
+    /// La première image est affichée : la lecture commence. `duration_us` vient de la sonde (revalidée).
+    pub fn started(&mut self, duration_us: i64) {
+        self.screen = Screen::Video;
+        self.duration_us = duration_us.max(0);
+        self.wants_playing = true;
+        self.ended = false;
+        self.position_us = 0;
+    }
+
+    /// Position annoncée par le moteur après le seek `serial` : ignorée si elle précède le dernier seek demandé.
+    pub fn position(&mut self, position_us: i64, serial: u32) {
+        if serial >= self.seek_serial {
+            self.position_us = position_us.clamp(0, self.duration_us.max(0));
+        }
+    }
+
+    /// Fin du flux (`Eos`).
+    pub fn ended(&mut self) {
+        if self.has_video() {
+            self.ended = true;
+            self.position_us = self.duration_us;
+        }
+    }
+
+    /// Une erreur lisible remplace la vidéo ; le plein écran est quitté pour que l'erreur se voie (C8 à C13).
+    pub fn failed(&mut self, error: UserError) -> Vec<Effect> {
+        let leave = self.reset_for_new_file();
+        self.screen = Screen::Error(error);
+        leave
+    }
+
+    /// Plus de fichier (fermeture).
+    pub fn closed(&mut self) -> Vec<Effect> {
+        let leave = self.reset_for_new_file();
+        self.screen = Screen::Empty;
+        leave
+    }
+
+    fn reset_for_new_file(&mut self) -> Vec<Effect> {
+        self.wants_playing = false;
+        self.ended = false;
+        self.position_us = 0;
+        self.duration_us = 0;
+        self.click = None;
+        self.seek_serial = self.seek_serial.wrapping_add(1);
+        if std::mem::replace(&mut self.fullscreen, false) { vec![Effect::SetFullscreen(false)] } else { Vec::new() }
+    }
+
+    // --- Détail des actions ------------------------------------------------------------------------------------
+
+    fn play_pause(&mut self) -> Vec<Effect> {
+        if !self.has_video() || self.preferences_open {
+            return Vec::new();
+        }
+        if self.ended {
+            // Relecture depuis le début.
+            self.ended = false;
+            self.wants_playing = true;
+            let mut effects = self.seek_to(0);
+            effects.push(Effect::Resume);
+            return effects;
+        }
+        self.wants_playing = !self.wants_playing;
+        vec![if self.wants_playing { Effect::Resume } else { Effect::Pause }]
+    }
+
+    fn seek_by(&mut self, delta_us: i64) -> Vec<Effect> {
+        // Base : la dernière cible demandée (la position suit le seek tout de suite), donc les crans s'additionnent.
+        self.seek_to(self.position_us.saturating_add(delta_us))
+    }
+
+    fn seek_to(&mut self, target_us: i64) -> Vec<Effect> {
+        if !self.has_video() || self.preferences_open {
+            return Vec::new();
+        }
+        let target_us = target_us.clamp(0, self.last_target());
+        self.position_us = target_us;
+        self.ended = false;
+        self.seek_serial = self.seek_serial.wrapping_add(1);
+        vec![Effect::Seek { target_us, serial: self.seek_serial }]
+    }
+
+    fn last_target(&self) -> i64 {
+        (self.duration_us - END_GUARD_US).max(0)
+    }
+
+    /// Mémorise l'état de lecture d'avant le premier clic d'une paire, pour que le double clic le rétablisse.
+    fn note_click(&mut self, gesture: Gesture, now: Duration) {
+        if gesture != Gesture::Click {
+            return;
+        }
+        let in_pair = self.click.is_some_and(|click| now.saturating_sub(click.at) <= DOUBLE_CLICK_WINDOW);
+        if !in_pair {
+            self.click = Some(ClickSnapshot { at: now, was_playing: self.wants_playing });
+        }
+    }
+
+    /// Après un double clic : l'état lecture ou pause redevient celui d'avant le premier clic (C40).
+    fn restore_playback(&mut self, was_playing: bool) -> Vec<Effect> {
+        if self.ended || self.wants_playing == was_playing {
+            return Vec::new();
+        }
+        self.wants_playing = was_playing;
+        vec![if was_playing { Effect::Resume } else { Effect::Pause }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::{KeyCode, Modifiers};
+    use crate::errors::ErrorKind;
+
+    const DURATION: i64 = 60_000_000;
+
+    fn model() -> Model {
+        Model::new(ActionTable::standard().unwrap())
+    }
+
+    fn playing_model() -> Model {
+        let mut m = model();
+        m.opening();
+        m.started(DURATION);
+        m
+    }
+
+    fn t(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn key(code: KeyCode) -> Input {
+        Input::key(code)
+    }
+
+    fn seeks(effects: &[Effect]) -> Vec<i64> {
+        effects
+            .iter()
+            .filter_map(|e| if let Effect::Seek { target_us, .. } = e { Some(*target_us) } else { None })
+            .collect()
+    }
+
+    // --- C2, C21 : lecture, pause, clavier ---
+
+    #[test]
+    fn given_a_playing_video_when_space_is_pressed_then_it_pauses_and_the_next_press_resumes() {
+        let mut m = playing_model();
+        assert!(m.is_playing());
+        assert_eq!(m.handle(key(KeyCode::Space), t(0)), [Effect::Pause]);
+        assert!(!m.is_playing());
+        assert_eq!(m.handle(key(KeyCode::Space), t(1)), [Effect::Resume]);
+        assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_the_keyboard_the_mouse_and_a_button_when_play_pause_is_asked_then_all_take_the_same_path() {
+        let by_key = playing_model().handle(key(KeyCode::Space), t(0));
+        let by_click = playing_model().handle(Input::Gesture(Gesture::Click), t(0));
+        let by_button = playing_model().perform(ActionId::PlayPause);
+        assert_eq!(by_key, by_click);
+        assert_eq!(by_key, by_button);
+    }
+
+    #[test]
+    fn given_the_arrows_when_pressed_then_the_position_moves_by_5_seconds_within_bounds() {
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        assert_eq!(seeks(&m.handle(key(KeyCode::Right), t(0))), [35_000_000]);
+        assert_eq!(seeks(&m.handle(key(KeyCode::Left), t(1))), [30_000_000]);
+        assert_eq!(seeks(&m.handle(key(KeyCode::Home), t(2))), [0]);
+        assert_eq!(seeks(&m.handle(key(KeyCode::Left), t(3))), [0], "borné au début");
+        assert_eq!(seeks(&m.handle(key(KeyCode::End), t(4))), [DURATION - END_GUARD_US]);
+        assert_eq!(seeks(&m.handle(key(KeyCode::Right), t(5))), [DURATION - END_GUARD_US], "borné à la fin");
+    }
+
+    #[test]
+    fn given_an_unbound_key_when_pressed_then_nothing_happens() {
+        let mut m = playing_model();
+        for input in [key(KeyCode::Char('f')), Input::Key(KeyCode::Char('q'), Modifiers::CTRL), key(KeyCode::Up)] {
+            assert!(m.handle(input, t(0)).is_empty());
+        }
+        assert!(m.is_playing());
+    }
+
+    // --- C40 : souris ---
+
+    #[test]
+    fn given_a_click_on_the_video_when_it_comes_then_playback_pauses_and_the_next_click_resumes() {
+        let mut m = playing_model();
+        assert_eq!(m.handle(Input::Gesture(Gesture::Click), t(0)), [Effect::Pause]);
+        assert_eq!(m.handle(Input::Gesture(Gesture::Click), t(2_000)), [Effect::Resume]);
+    }
+
+    #[test]
+    fn given_a_double_click_when_playing_then_fullscreen_toggles_and_playback_is_as_before() {
+        let mut m = playing_model();
+        let mut effects = m.handle(Input::Gesture(Gesture::Click), t(0));
+        effects.extend(m.handle(Input::Gesture(Gesture::Click), t(120)));
+        effects.extend(m.handle(Input::Gesture(Gesture::DoubleClick), t(125)));
+        assert!(effects.contains(&Effect::SetFullscreen(true)));
+        assert!(m.is_fullscreen());
+        assert!(m.is_playing(), "l'état d'avant le double clic est la lecture");
+    }
+
+    #[test]
+    fn given_a_double_click_when_paused_then_fullscreen_toggles_and_it_stays_paused() {
+        let mut m = playing_model();
+        m.handle(Input::Gesture(Gesture::Click), t(0)); // pause
+        assert!(!m.is_playing());
+        m.handle(Input::Gesture(Gesture::Click), t(2_000));
+        m.handle(Input::Gesture(Gesture::Click), t(2_100));
+        let effects = m.handle(Input::Gesture(Gesture::DoubleClick), t(2_105));
+        assert!(effects.contains(&Effect::SetFullscreen(true)));
+        assert!(!m.is_playing(), "pause avant, pause après");
+    }
+
+    #[test]
+    fn given_a_double_click_reported_after_only_one_click_when_it_comes_then_playback_is_still_restored() {
+        let mut m = playing_model();
+        m.handle(Input::Gesture(Gesture::Click), t(0)); // pause
+        let effects = m.handle(Input::Gesture(Gesture::DoubleClick), t(100));
+        assert_eq!(effects, [Effect::SetFullscreen(true), Effect::Resume]);
+        assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_the_wheel_when_turned_then_the_position_moves_by_5_seconds_and_stays_within_bounds() {
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(0))), [35_000_000]);
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward), t(1))), [30_000_000]);
+        m.position(2_000_000, m.seek_serial());
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward), t(2))), [0]);
+        m.position(DURATION, m.seek_serial());
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(3))), [DURATION - END_GUARD_US]);
+    }
+
+    #[test]
+    fn given_20_notches_in_a_burst_when_turned_then_targets_accumulate_before_the_engine_answers() {
+        let mut m = playing_model();
+        m.position(0, m.seek_serial());
+        let mut last = Vec::new();
+        for notch in 0..20 {
+            last = seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(notch * 5)));
+        }
+        assert_eq!(last, [(20 * STEP_US).min(DURATION - END_GUARD_US)]);
+    }
+
+    #[test]
+    fn given_a_stale_position_when_a_seek_is_pending_then_it_is_ignored() {
+        let mut m = playing_model();
+        let effects = m.handle(Input::Gesture(Gesture::WheelForward), t(0));
+        let Effect::Seek { serial, .. } = effects[0] else { panic!("seek attendu") };
+        m.position(1_000_000, serial.wrapping_sub(1));
+        assert_eq!(m.position_us(), STEP_US, "position d'avant le seek ignorée");
+        m.position(5_100_000, serial);
+        assert_eq!(m.position_us(), 5_100_000);
+    }
+
+    #[test]
+    fn given_no_file_an_error_or_the_preferences_panel_when_clicked_or_scrolled_then_nothing_happens() {
+        let gestures = [Gesture::Click, Gesture::DoubleClick, Gesture::WheelForward, Gesture::WheelBackward];
+        let mut empty = model();
+        let mut opening = model();
+        opening.opening();
+        let mut error = playing_model();
+        error.failed(UserError::new(ErrorKind::Corrupt));
+        let mut prefs = playing_model();
+        prefs.set_preferences_open(true);
+        for (label, m) in [
+            ("aucun fichier", &mut empty),
+            ("ouverture", &mut opening),
+            ("erreur", &mut error),
+            ("préférences", &mut prefs),
+        ] {
+            for gesture in gestures {
+                assert!(m.handle(Input::Gesture(gesture), t(0)).is_empty(), "{label} {gesture:?}");
+            }
+        }
+        assert_eq!(error.screen().clone(), Screen::Error(UserError::new(ErrorKind::Corrupt)));
+        assert!(prefs.is_playing(), "le panneau n'a pas changé la lecture");
+    }
+
+    #[test]
+    fn given_a_button_when_pressed_then_only_the_action_of_that_control_runs() {
+        // Un bouton appelle `perform` : aucun geste de la zone vidéo (pas de pause en plus d'une ouverture).
+        let mut m = playing_model();
+        assert_eq!(m.perform(ActionId::Open), [Effect::OpenDialog]);
+        assert!(m.is_playing());
+    }
+
+    // --- C37, plein écran ---
+
+    #[test]
+    fn given_a_video_when_f11_or_alt_enter_is_pressed_then_fullscreen_toggles_and_escape_leaves_it() {
+        let mut m = playing_model();
+        assert_eq!(m.handle(key(KeyCode::F(11)), t(0)), [Effect::SetFullscreen(true)]);
+        assert_eq!(m.handle(Input::Key(KeyCode::Enter, Modifiers::ALT), t(1)), [Effect::SetFullscreen(false)]);
+        m.handle(key(KeyCode::F(11)), t(2));
+        assert_eq!(m.handle(key(KeyCode::Escape), t(3)), [Effect::SetFullscreen(false)]);
+        assert!(!m.is_fullscreen());
+        assert!(m.handle(key(KeyCode::Escape), t(4)).is_empty(), "Échap hors plein écran ne fait rien");
+    }
+
+    #[test]
+    fn given_no_video_when_fullscreen_is_asked_then_nothing_happens() {
+        let mut m = model();
+        assert!(m.handle(key(KeyCode::F(11)), t(0)).is_empty());
+        assert!(!m.is_fullscreen());
+    }
+
+    #[test]
+    fn given_fullscreen_when_tab_is_pressed_then_the_bar_takes_the_focus_and_otherwise_nothing_is_asked() {
+        let mut m = playing_model();
+        assert!(m.handle(key(KeyCode::Tab), t(0)).is_empty());
+        m.handle(key(KeyCode::F(11)), t(1));
+        assert_eq!(m.handle(key(KeyCode::Tab), t(2)), [Effect::FocusBar]);
+    }
+
+    // --- C8 à C11 : erreurs ---
+
+    #[test]
+    fn given_an_error_when_escape_is_pressed_then_it_closes_and_the_player_accepts_a_new_file() {
+        let mut m = playing_model();
+        m.failed(UserError::new(ErrorKind::DecoderStopped));
+        assert!(!m.is_playing());
+        assert_eq!(m.error().map(|e| e.kind), Some(ErrorKind::DecoderStopped));
+        assert!(m.handle(key(KeyCode::Escape), t(0)).is_empty());
+        assert_eq!(*m.screen(), Screen::Empty);
+        assert_eq!(m.perform(ActionId::Open), [Effect::OpenDialog]);
+        m.opening();
+        m.started(DURATION);
+        assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_an_error_in_fullscreen_when_it_arrives_then_fullscreen_is_left_so_the_error_can_be_read() {
+        let mut m = playing_model();
+        m.handle(key(KeyCode::F(11)), t(0));
+        let effects = m.failed(UserError::new(ErrorKind::Corrupt));
+        assert_eq!(effects, [Effect::SetFullscreen(false)]);
+        assert!(!m.is_fullscreen());
+    }
+
+    #[test]
+    fn given_an_error_when_play_or_seek_keys_are_pressed_then_nothing_happens() {
+        let mut m = playing_model();
+        m.failed(UserError::new(ErrorKind::Unsupported));
+        for input in
+            [key(KeyCode::Space), key(KeyCode::Left), key(KeyCode::Right), key(KeyCode::Home), key(KeyCode::End)]
+        {
+            assert!(m.handle(input, t(0)).is_empty());
+        }
+    }
+
+    // --- C41 : l'état « lecture » qui pilote l'anti-veille ---
+
+    #[test]
+    fn given_the_life_of_a_file_when_it_goes_through_each_state_then_is_playing_is_true_only_while_playing() {
+        let mut m = model();
+        let mut states = vec![m.is_playing()];
+        m.opening();
+        states.push(m.is_playing()); // ouverture : pas encore de lecture
+        m.started(DURATION);
+        states.push(m.is_playing()); // lecture
+        m.handle(key(KeyCode::Space), t(0));
+        states.push(m.is_playing()); // pause
+        m.handle(key(KeyCode::Space), t(1));
+        states.push(m.is_playing()); // reprise
+        m.ended();
+        states.push(m.is_playing()); // Eos
+        m.handle(key(KeyCode::Space), t(2));
+        states.push(m.is_playing()); // relecture
+        m.failed(UserError::new(ErrorKind::DecoderStopped));
+        states.push(m.is_playing()); // fils tué
+        m.closed();
+        states.push(m.is_playing()); // fermeture
+        assert_eq!(states, [false, false, true, false, true, false, true, false, false]);
+    }
+
+    #[test]
+    fn given_a_finished_video_when_play_is_asked_then_it_restarts_from_the_beginning() {
+        let mut m = playing_model();
+        m.ended();
+        assert!(m.is_ended() && !m.is_playing());
+        let effects = m.handle(key(KeyCode::Space), t(0));
+        assert_eq!(seeks(&effects), [0]);
+        assert!(effects.contains(&Effect::Resume));
+        assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_a_new_file_when_it_opens_in_fullscreen_then_the_old_session_state_is_forgotten() {
+        let mut m = playing_model();
+        m.handle(key(KeyCode::F(11)), t(0));
+        m.position(20_000_000, m.seek_serial());
+        let effects = m.opening();
+        assert_eq!(effects, [Effect::SetFullscreen(false)]);
+        assert_eq!((m.position_us(), m.duration_us()), (0, 0));
+        assert_eq!(*m.screen(), Screen::Opening);
+    }
+
+    #[test]
+    fn given_every_action_when_performed_on_an_empty_player_then_nothing_but_open_and_preferences_does_anything() {
+        let mut m = model();
+        for action in ActionId::ALL {
+            let effects = m.perform(action);
+            match action {
+                ActionId::Open => assert_eq!(effects, [Effect::OpenDialog]),
+                ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
+                other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
+            }
+        }
+    }
+}

@@ -1,3 +1,98 @@
-//! Interface Slint du lecteur : fenêtre, thèmes, accessibilité, langues (lots 1.7 et 1.8).
+//! Interface du lecteur (sous-lot 1.7) : ce qui se décide **sans fenêtre** (table d'actions, ligne de commande,
+//! modèle d'état, thèmes, anti-veille, fusion des seeks, masquage après inactivité) et les vues Slint
+//! (fenêtre du lecteur, barre du plein écran). Les langues arrivent au sous-lot 1.8 (`@tr` est déjà en place).
 //!
-//! Squelette du sous-lot 1.1 : aucune logique avant le sous-lot indiqué.
+//! Tout le code qui décide est pur et testé sans écran ; le programme principal (`utsushi-app`) relie ce modèle au
+//! moteur de lecture, aux fenêtres Win32 et aux processus fils.
+
+#![deny(unsafe_code)]
+
+pub mod actions;
+pub mod cmdline;
+pub mod errors;
+pub mod idle;
+pub mod model;
+pub mod power;
+pub mod seek;
+pub mod theme;
+pub mod wheel;
+
+pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, KeyCode, Modifiers};
+pub use cmdline::Command;
+pub use errors::{ErrorKind, UserError};
+pub use model::{Effect, Model, Screen};
+pub use theme::{Theme, ThemeId};
+
+/// Les vues compilées depuis `ui/*.slint`.
+#[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs, unused_qualifications)]
+pub mod view {
+    slint::include_modules!();
+}
+
+pub use view::{BarWindow, MainWindow};
+
+use slint::{Color, ComponentHandle};
+
+fn color(rgb: theme::Rgb) -> Color {
+    Color::from_rgb_u8(rgb[0], rgb[1], rgb[2])
+}
+
+fn px(value: u32) -> f32 {
+    // Les tailles de thème sont bornées (96 au plus) : la conversion est exacte.
+    value as f32
+}
+
+/// Pose les jetons d'un thème sur une fenêtre (chaque fenêtre Slint a sa propre instance du global `Theme`).
+macro_rules! apply_theme_to {
+    ($window:expr, $theme:expr) => {{
+        let tokens = $window.global::<view::Theme>();
+        let (colors, sizes) = (&$theme.colors, &$theme.sizes);
+        tokens.set_background(color(colors.background));
+        tokens.set_surface(color(colors.surface));
+        tokens.set_surface_raised(color(colors.surface_raised));
+        tokens.set_text(color(colors.text));
+        tokens.set_text_muted(color(colors.text_muted));
+        tokens.set_accent(color(colors.accent));
+        tokens.set_on_accent(color(colors.on_accent));
+        tokens.set_focus(color(colors.focus));
+        tokens.set_border(color(colors.border));
+        tokens.set_error(color(colors.error));
+        tokens.set_font_size(px(sizes.font_size));
+        tokens.set_radius(px(sizes.radius));
+        tokens.set_spacing(px(sizes.spacing));
+        tokens.set_control_height(px(sizes.control_height));
+        tokens.set_focus_width(px(sizes.focus_width));
+    }};
+}
+
+/// Applique `theme` à la fenêtre du lecteur.
+pub fn apply_theme_to_main(window: &MainWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la barre du plein écran.
+pub fn apply_theme_to_bar(window: &BarWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Un temps affiché `mm:ss`, ou `h:mm:ss` au-delà d'une heure.
+pub fn format_time(us: i64) -> String {
+    let total = us.max(0) / 1_000_000;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes:02}:{seconds:02}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_times_when_formatted_then_minutes_seconds_and_hours_are_shown() {
+        assert_eq!(format_time(0), "00:00");
+        assert_eq!(format_time(-5), "00:00");
+        assert_eq!(format_time(59_999_999), "00:59");
+        assert_eq!(format_time(61_000_000), "01:01");
+        assert_eq!(format_time(3_599_000_000), "59:59");
+        assert_eq!(format_time(3_661_000_000), "1:01:01");
+    }
+}

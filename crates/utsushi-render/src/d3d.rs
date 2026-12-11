@@ -152,6 +152,12 @@ fn abandon_event(event: &mut Option<Event>) {
     }
 }
 
+/// Dernière valeur atteinte par `fence`, sans attendre (`u64::MAX` : périphérique retiré).
+pub fn completed_value(fence: &ID3D12Fence) -> u64 {
+    // SAFETY : `fence` est vivante ; lecture seule, sans effet de bord.
+    unsafe { fence.GetCompletedValue() }
+}
+
 /// Attend que `fence` atteigne `value`, au plus `timeout` (C13). `GetCompletedValue` renvoie `u64::MAX` si
 /// le périphérique a été retiré : l'échec se manifeste alors à l'image suivante (perte du périphérique).
 pub fn wait_fence(

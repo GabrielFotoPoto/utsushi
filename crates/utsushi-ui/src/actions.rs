@@ -1,0 +1,531 @@
+//! Table d'actions nommées (C39) : l'**unique** endroit du code qui connaît une touche ou un geste.
+//!
+//! Une touche, un clic, un double clic ou un cran de molette devient une [`Input`] ; la table la traduit en
+//! [`ActionId`] ; l'action s'exécute ensuite par un seul chemin (`Model::perform`, module `model`), que le geste
+//! vienne du clavier, de la souris ou d'un bouton. La table est une **donnée** (liste de couples entrée et
+//! identifiant, avec un contexte) : le réglage par l'utilisateur est hors lot 1, mais rien n'est à refaire pour
+//! l'ajouter. Les tests de `tests/table_unique.rs` cherchent les codes de touche hors de ce fichier.
+
+use std::collections::HashMap;
+use std::fmt;
+
+/// Les actions du lecteur. Un identifiant de plus ne se crée qu'ici (liste fermée de C39, plus `FocusBar`,
+/// nécessaire à C37 : la barre du plein écran doit être atteignable au clavier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionId {
+    Open,
+    PlayPause,
+    Back,
+    Forward,
+    Start,
+    End,
+    ToggleFullscreen,
+    ExitFullscreen,
+    Preferences,
+    DismissError,
+    FocusBar,
+}
+
+impl ActionId {
+    pub const ALL: [ActionId; 11] = [
+        ActionId::Open,
+        ActionId::PlayPause,
+        ActionId::Back,
+        ActionId::Forward,
+        ActionId::Start,
+        ActionId::End,
+        ActionId::ToggleFullscreen,
+        ActionId::ExitFullscreen,
+        ActionId::Preferences,
+        ActionId::DismissError,
+        ActionId::FocusBar,
+    ];
+
+    /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
+    pub fn name(self) -> &'static str {
+        match self {
+            ActionId::Open => "open",
+            ActionId::PlayPause => "play-pause",
+            ActionId::Back => "back",
+            ActionId::Forward => "forward",
+            ActionId::Start => "start",
+            ActionId::End => "end",
+            ActionId::ToggleFullscreen => "toggle-fullscreen",
+            ActionId::ExitFullscreen => "exit-fullscreen",
+            ActionId::Preferences => "preferences",
+            ActionId::DismissError => "dismiss-error",
+            ActionId::FocusBar => "focus-bar",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ActionId> {
+        ActionId::ALL.into_iter().find(|id| id.name() == name)
+    }
+}
+
+/// Touche physique ou logique reconnue par la table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Space,
+    Enter,
+    Escape,
+    Tab,
+    /// Touche de fonction, de 1 à 24.
+    F(u8),
+    /// Caractère imprimable, en minuscule.
+    Char(char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Modifiers {
+    pub const NONE: Modifiers = Modifiers { ctrl: false, alt: false, shift: false };
+    pub const CTRL: Modifiers = Modifiers { ctrl: true, alt: false, shift: false };
+    pub const ALT: Modifiers = Modifiers { ctrl: false, alt: true, shift: false };
+}
+
+/// Geste de souris sur la zone vidéo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gesture {
+    Click,
+    DoubleClick,
+    /// Un cran de molette vers l'avant (loin de l'utilisateur).
+    WheelForward,
+    /// Un cran de molette vers l'arrière.
+    WheelBackward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Input {
+    Key(KeyCode, Modifiers),
+    Gesture(Gesture),
+}
+
+impl Input {
+    pub const fn key(code: KeyCode) -> Input {
+        Input::Key(code, Modifiers::NONE)
+    }
+
+    /// Lit « Ctrl+O », « Alt+Enter », « F11 », « Click »... (casse libre). Le séparateur est `+` ; la virgule
+    /// s'écrit « Comma » pour ne pas être confondue avec un séparateur.
+    pub fn parse(text: &str) -> Option<Input> {
+        let gesture = match text.to_ascii_lowercase().as_str() {
+            "click" => Some(Gesture::Click),
+            "doubleclick" => Some(Gesture::DoubleClick),
+            "wheelforward" => Some(Gesture::WheelForward),
+            "wheelbackward" => Some(Gesture::WheelBackward),
+            _ => None,
+        };
+        if let Some(gesture) = gesture {
+            return Some(Input::Gesture(gesture));
+        }
+        let mut modifiers = Modifiers::NONE;
+        let mut parts = text.split('+').peekable();
+        let mut code = None;
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            match (part.to_ascii_lowercase().as_str(), is_last) {
+                ("ctrl", false) => modifiers.ctrl = true,
+                ("alt", false) => modifiers.alt = true,
+                ("shift", false) => modifiers.shift = true,
+                (_, true) => code = parse_key(part),
+                _ => return None,
+            }
+        }
+        code.map(|code| Input::Key(code, modifiers))
+    }
+}
+
+fn parse_key(name: &str) -> Option<KeyCode> {
+    let lower = name.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "space" => KeyCode::Space,
+        "enter" => KeyCode::Enter,
+        "escape" => KeyCode::Escape,
+        "tab" => KeyCode::Tab,
+        "comma" => KeyCode::Char(','),
+        _ => {
+            if let Some(number) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+                return (1..=24).contains(&number).then_some(KeyCode::F(number));
+            }
+            let mut chars = lower.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_alphanumeric() => Some(KeyCode::Char(c)),
+                _ => None,
+            };
+        }
+    };
+    Some(code)
+}
+
+impl fmt::Display for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Input::Gesture(gesture) => write!(f, "{gesture:?}"),
+            Input::Key(code, modifiers) => {
+                for (on, name) in [(modifiers.ctrl, "Ctrl"), (modifiers.alt, "Alt"), (modifiers.shift, "Maj")] {
+                    if on {
+                        write!(f, "{name}+")?;
+                    }
+                }
+                match code {
+                    KeyCode::F(n) => write!(f, "F{n}"),
+                    KeyCode::Char(c) => write!(f, "{}", c.to_uppercase()),
+                    other => write!(f, "{other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Quand une liaison s'applique. Une même touche peut ainsi servir deux actions sans ambiguïté (Échap ferme
+/// l'erreur affichée, sinon quitte le plein écran).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    Always,
+    ErrorShown,
+    Fullscreen,
+}
+
+/// L'état qui sélectionne les liaisons actives. Priorité : erreur, puis plein écran, puis toujours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextState {
+    pub error_shown: bool,
+    pub fullscreen: bool,
+}
+
+impl ContextState {
+    fn active(self) -> impl Iterator<Item = Context> {
+        [
+            self.error_shown.then_some(Context::ErrorShown),
+            self.fullscreen.then_some(Context::Fullscreen),
+            Some(Context::Always),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Entrées que le système se réserve : refusées à la construction (C39).
+const RESERVED: [&str; 3] = ["Alt+F4", "Alt+Tab", "Ctrl+Shift+Escape"];
+
+/// Une ligne de la table.
+pub type Entry<'a> = (&'a str, Context, &'a str);
+
+/// Pourquoi une table est refusée. Le message dit laquelle des liaisons est en cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableError {
+    UnreadableInput(String),
+    UnknownAction(String),
+    Reserved(String),
+    Duplicate { input: String, context: Context },
+}
+
+impl fmt::Display for TableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TableError::UnreadableInput(input) => write!(f, "touche ou geste illisible « {input} »"),
+            TableError::UnknownAction(name) => write!(f, "action inconnue « {name} »"),
+            TableError::Reserved(input) => write!(f, "« {input} » est réservé au système"),
+            TableError::Duplicate { input, context } => {
+                write!(f, "« {input} » est lié deux fois (contexte {context:?})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TableError {}
+
+/// La table : entrée, contexte, action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionTable {
+    bindings: HashMap<(Input, Context), ActionId>,
+}
+
+/// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
+pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
+    ("Ctrl+O", Context::Always, "open"),
+    ("Space", Context::Always, "play-pause"),
+    ("Click", Context::Always, "play-pause"),
+    ("Left", Context::Always, "back"),
+    ("WheelBackward", Context::Always, "back"),
+    ("Right", Context::Always, "forward"),
+    ("WheelForward", Context::Always, "forward"),
+    ("Home", Context::Always, "start"),
+    ("End", Context::Always, "end"),
+    ("F11", Context::Always, "toggle-fullscreen"),
+    ("Alt+Enter", Context::Always, "toggle-fullscreen"),
+    ("DoubleClick", Context::Always, "toggle-fullscreen"),
+    ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Escape", Context::ErrorShown, "dismiss-error"),
+    ("Escape", Context::Fullscreen, "exit-fullscreen"),
+];
+
+/// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
+pub const FULLSCREEN_BINDINGS: [Entry<'static>; 1] = [("Tab", Context::Fullscreen, "focus-bar")];
+
+impl ActionTable {
+    /// Construit la table ; refuse une entrée illisible, un identifiant inconnu, une touche réservée au système
+    /// et une liaison en double (même entrée, même contexte).
+    pub fn new(entries: &[Entry<'_>]) -> Result<ActionTable, TableError> {
+        let reserved: Vec<Input> = RESERVED.iter().filter_map(|text| Input::parse(text)).collect();
+        let mut bindings = HashMap::new();
+        for (text, context, name) in entries {
+            let input = Input::parse(text).ok_or_else(|| TableError::UnreadableInput((*text).to_owned()))?;
+            let action = ActionId::from_name(name).ok_or_else(|| TableError::UnknownAction((*name).to_owned()))?;
+            if reserved.contains(&input) {
+                return Err(TableError::Reserved(input.to_string()));
+            }
+            if bindings.insert((input, *context), action).is_some() {
+                return Err(TableError::Duplicate { input: input.to_string(), context: *context });
+            }
+        }
+        Ok(ActionTable { bindings })
+    }
+
+    /// La table livrée.
+    pub fn standard() -> Result<ActionTable, TableError> {
+        let all: Vec<Entry<'static>> = DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()).copied().collect();
+        ActionTable::new(&all)
+    }
+
+    /// L'action liée à `input` dans l'état `state`, la liaison du contexte le plus prioritaire d'abord. Une entrée
+    /// non liée ne donne rien : rien ne se passe.
+    pub fn resolve(&self, input: Input, state: ContextState) -> Option<ActionId> {
+        state.active().find_map(|context| self.bindings.get(&(input, context)).copied())
+    }
+
+    pub fn len(&self) -> usize {
+        self.bindings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    /// Les touches liées à une action (texte lisible, pour les infobulles et la documentation).
+    pub fn inputs_of(&self, action: ActionId) -> Vec<Input> {
+        let mut inputs: Vec<Input> =
+            self.bindings.iter().filter(|(_, bound)| **bound == action).map(|((input, _), _)| *input).collect();
+        inputs.sort_by_key(ToString::to_string);
+        inputs.dedup();
+        inputs
+    }
+}
+
+// --- Du texte de Slint vers une entrée -----------------------------------------------------------------------
+
+/// Convertit l'événement de touche de Slint (texte et modificateurs) en [`Input`]. `None` : touche sans effet
+/// pour la table (modificateur seul, caractère de contrôle inconnu).
+pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
+    use slint::platform::Key;
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    let special = [
+        (Key::LeftArrow, KeyCode::Left),
+        (Key::RightArrow, KeyCode::Right),
+        (Key::UpArrow, KeyCode::Up),
+        (Key::DownArrow, KeyCode::Down),
+        (Key::Home, KeyCode::Home),
+        (Key::End, KeyCode::End),
+        (Key::Space, KeyCode::Space),
+        (Key::Return, KeyCode::Enter),
+        (Key::Escape, KeyCode::Escape),
+        (Key::Tab, KeyCode::Tab),
+    ];
+    if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
+        return Some(Input::Key(*code, modifiers));
+    }
+    let function =
+        [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
+    if let Some(index) = function.iter().position(|key| char::from(*key) == c) {
+        let number = u8::try_from(index + 1).ok()?;
+        return Some(Input::Key(KeyCode::F(number), modifiers));
+    }
+    // Avec Ctrl, Windows peut livrer le caractère de contrôle (Ctrl+O donne U+000F) : on le ramène à la lettre.
+    if modifiers.ctrl && ('\u{1}'..='\u{1a}').contains(&c) {
+        let letter = char::from(b'a' + u8::try_from(u32::from(c) - 1).ok()?);
+        return Some(Input::Key(KeyCode::Char(letter), modifiers));
+    }
+    if c.is_alphanumeric() || c.is_ascii_punctuation() {
+        return Some(Input::Key(KeyCode::Char(c.to_lowercase().next().unwrap_or(c)), modifiers));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(error_shown: bool, fullscreen: bool) -> ContextState {
+        ContextState { error_shown, fullscreen }
+    }
+
+    fn table() -> ActionTable {
+        ActionTable::standard().expect("la table livrée est valide")
+    }
+
+    #[test]
+    fn given_the_standard_table_when_built_then_it_is_valid_and_has_no_single_letter_binding() {
+        let table = table();
+        assert_eq!(table.len(), DEFAULT_BINDINGS.len() + FULLSCREEN_BINDINGS.len());
+        for entry in DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()) {
+            let Some(Input::Key(KeyCode::Char(_), modifiers)) = Input::parse(entry.0) else { continue };
+            assert!(modifiers != Modifiers::NONE, "lettre seule liée : {}", entry.0);
+        }
+    }
+
+    #[test]
+    fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {
+        let table = table();
+        for action in ActionId::ALL {
+            assert!(!table.inputs_of(action).is_empty(), "{} n'a aucune entrée", action.name());
+        }
+    }
+
+    #[test]
+    fn given_keys_and_gestures_when_resolved_then_the_table_alone_translates_them() {
+        let table = table();
+        let none = state(false, false);
+        let key = |code, modifiers| Input::Key(code, modifiers);
+        assert_eq!(table.resolve(key(KeyCode::Char('o'), Modifiers::CTRL), none), Some(ActionId::Open));
+        assert_eq!(table.resolve(key(KeyCode::Space, Modifiers::NONE), none), Some(ActionId::PlayPause));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::Click), none), Some(ActionId::PlayPause));
+        assert_eq!(table.resolve(key(KeyCode::Left, Modifiers::NONE), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelBackward), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(key(KeyCode::Right, Modifiers::NONE), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelForward), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(key(KeyCode::Home, Modifiers::NONE), none), Some(ActionId::Start));
+        assert_eq!(table.resolve(key(KeyCode::End, Modifiers::NONE), none), Some(ActionId::End));
+        assert_eq!(table.resolve(key(KeyCode::F(11), Modifiers::NONE), none), Some(ActionId::ToggleFullscreen));
+        assert_eq!(table.resolve(key(KeyCode::Enter, Modifiers::ALT), none), Some(ActionId::ToggleFullscreen));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
+        assert_eq!(table.resolve(key(KeyCode::Char(','), Modifiers::CTRL), none), Some(ActionId::Preferences));
+    }
+
+    #[test]
+    fn given_escape_when_the_context_changes_then_the_most_urgent_action_wins() {
+        let table = table();
+        let escape = Input::key(KeyCode::Escape);
+        assert_eq!(table.resolve(escape, state(false, false)), None);
+        assert_eq!(table.resolve(escape, state(false, true)), Some(ActionId::ExitFullscreen));
+        assert_eq!(table.resolve(escape, state(true, false)), Some(ActionId::DismissError));
+        assert_eq!(table.resolve(escape, state(true, true)), Some(ActionId::DismissError));
+    }
+
+    #[test]
+    fn given_tab_when_in_fullscreen_then_it_enters_the_bar_and_otherwise_is_left_to_the_toolkit() {
+        let table = table();
+        let tab = Input::key(KeyCode::Tab);
+        assert_eq!(table.resolve(tab, state(false, true)), Some(ActionId::FocusBar));
+        assert_eq!(table.resolve(tab, state(false, false)), None);
+    }
+
+    #[test]
+    fn given_an_unbound_key_or_gesture_when_resolved_then_nothing_happens() {
+        let table = table();
+        let none = state(false, false);
+        for text in ["A", "F", "D", "Ctrl+Q", "Shift+Left", "Ctrl+Left", "F5", "Up"] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, none), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn given_a_duplicate_binding_when_built_then_the_table_is_refused_with_a_message() {
+        let error = ActionTable::new(&[("Space", Context::Always, "play-pause"), ("space", Context::Always, "open")])
+            .unwrap_err();
+        assert!(matches!(error, TableError::Duplicate { .. }));
+        assert!(error.to_string().contains("lié deux fois"), "{error}");
+        // Même entrée dans deux contextes différents : permis.
+        assert!(
+            ActionTable::new(&[
+                ("Escape", Context::ErrorShown, "dismiss-error"),
+                ("Escape", Context::Fullscreen, "exit-fullscreen")
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_an_unknown_action_when_built_then_the_table_is_refused_with_a_message() {
+        let error = ActionTable::new(&[("Space", Context::Always, "lancer-les-missiles")]).unwrap_err();
+        assert_eq!(error, TableError::UnknownAction("lancer-les-missiles".into()));
+        assert!(error.to_string().contains("action inconnue"), "{error}");
+    }
+
+    #[test]
+    fn given_a_key_reserved_by_the_system_when_built_then_the_table_is_refused() {
+        for text in ["Alt+F4", "alt+f4", "Alt+Tab", "Ctrl+Shift+Escape"] {
+            let error = ActionTable::new(&[(text, Context::Always, "open")]).unwrap_err();
+            assert!(matches!(error, TableError::Reserved(_)), "{text} : {error}");
+            assert!(error.to_string().contains("réservé au système"), "{error}");
+        }
+    }
+
+    #[test]
+    fn given_an_unreadable_input_when_built_then_the_table_is_refused() {
+        for text in ["", "Ctrl+", "+O", "Ctrl+Ctrl", "Hyper+O", "F25", "F0", "OO", "Ctrl+O+P"] {
+            assert!(
+                matches!(ActionTable::new(&[(text, Context::Always, "open")]), Err(TableError::UnreadableInput(_))),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_the_names_of_the_actions_when_round_tripped_then_they_are_stable_and_distinct() {
+        for action in ActionId::ALL {
+            assert_eq!(ActionId::from_name(action.name()), Some(action));
+        }
+        let mut names: Vec<_> = ActionId::ALL.iter().map(|a| a.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ActionId::ALL.len());
+        assert_eq!(ActionId::from_name("Open"), None);
+    }
+
+    #[test]
+    fn given_slint_key_texts_when_converted_then_the_inputs_match() {
+        use slint::platform::Key;
+        let none = Modifiers::NONE;
+        let text = |key: Key| char::from(key).to_string();
+        assert_eq!(input_from_slint(&text(Key::LeftArrow), none), Some(Input::key(KeyCode::Left)));
+        assert_eq!(input_from_slint(&text(Key::RightArrow), none), Some(Input::key(KeyCode::Right)));
+        assert_eq!(input_from_slint(&text(Key::Home), none), Some(Input::key(KeyCode::Home)));
+        assert_eq!(input_from_slint(&text(Key::End), none), Some(Input::key(KeyCode::End)));
+        assert_eq!(input_from_slint(&text(Key::Space), none), Some(Input::key(KeyCode::Space)));
+        assert_eq!(input_from_slint(&text(Key::Escape), none), Some(Input::key(KeyCode::Escape)));
+        assert_eq!(
+            input_from_slint(&text(Key::Return), Modifiers::ALT),
+            Some(Input::Key(KeyCode::Enter, Modifiers::ALT))
+        );
+        assert_eq!(input_from_slint(&text(Key::F11), none), Some(Input::key(KeyCode::F(11))));
+        assert_eq!(input_from_slint("o", Modifiers::CTRL), Some(Input::Key(KeyCode::Char('o'), Modifiers::CTRL)));
+        assert_eq!(input_from_slint("O", Modifiers::CTRL), Some(Input::Key(KeyCode::Char('o'), Modifiers::CTRL)));
+        // Ctrl+O livré comme caractère de contrôle.
+        assert_eq!(input_from_slint("\u{f}", Modifiers::CTRL), Some(Input::Key(KeyCode::Char('o'), Modifiers::CTRL)));
+        assert_eq!(input_from_slint(",", Modifiers::CTRL), Some(Input::Key(KeyCode::Char(','), Modifiers::CTRL)));
+        // Modificateur seul, texte vide, plusieurs caractères : sans effet.
+        assert_eq!(input_from_slint(&text(Key::Control), none), None);
+        assert_eq!(input_from_slint("", none), None);
+        assert_eq!(input_from_slint("ab", none), None);
+    }
+}

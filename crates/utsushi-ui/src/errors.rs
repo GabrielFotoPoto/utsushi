@@ -1,0 +1,174 @@
+//! Erreurs lisibles de l'interface (C8 à C11, maquette validée le 2026-12-11) : un genre stable, un titre et une
+//! explication. Aucun texte ne contient de chemin, de nom de fichier, de valeur brute ni de code (C29, C10). Les
+//! textes sont en français ; la traduction (`@tr`, sous-lot 1.8) s'appuie sur [`ErrorKind`], qui ne change pas.
+
+use std::fmt;
+
+/// Le genre d'erreur, identifiant stable (traductions, tests, journal sans donnée personnelle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Fichier incomplet ou abîmé (C9, C10).
+    Corrupt,
+    /// GPU qui ne partage pas ses textures, ou autre GPU que celui du décodeur (C12, D2).
+    GpuUnsuitable,
+    /// Autre conteneur ou codec : MKV, HEVC... (C11).
+    Unsupported,
+    /// Fichier déplacé, renommé ou supprimé (C11).
+    Missing,
+    /// Fichier sans droit de lecture (C11).
+    Denied,
+    /// Le fichier n'a pas pu être ouvert pour une autre raison.
+    OpenFailed,
+    /// Fichier au-delà des limites prises en charge (dimensions, pistes).
+    LimitExceeded,
+    /// Le processus de décodage s'est arrêté (C8).
+    DecoderStopped,
+    /// Aucune image depuis trop longtemps (C13).
+    Timeout,
+    /// Le processus de décodage ou d'analyse a violé le contrat : arrêté (C15, C16).
+    DecoderFault,
+    /// Erreur de l'affichage (GPU perdu, surface) : rouvrir le fichier.
+    DisplayFault,
+    /// Faute interne du lecteur.
+    Internal,
+}
+
+impl ErrorKind {
+    pub const ALL: [ErrorKind; 12] = [
+        ErrorKind::Corrupt,
+        ErrorKind::GpuUnsuitable,
+        ErrorKind::Unsupported,
+        ErrorKind::Missing,
+        ErrorKind::Denied,
+        ErrorKind::OpenFailed,
+        ErrorKind::LimitExceeded,
+        ErrorKind::DecoderStopped,
+        ErrorKind::Timeout,
+        ErrorKind::DecoderFault,
+        ErrorKind::DisplayFault,
+        ErrorKind::Internal,
+    ];
+
+    /// Titre court et explication, en français.
+    pub fn texts(self) -> (&'static str, &'static str) {
+        match self {
+            ErrorKind::Corrupt => (
+                "Ce fichier est abîmé",
+                "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau.",
+            ),
+            ErrorKind::GpuUnsuitable => (
+                "Cette carte graphique ne convient pas",
+                "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant.",
+            ),
+            ErrorKind::Unsupported => (
+                "Format non pris en charge",
+                "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC).",
+            ),
+            ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
+            ErrorKind::Denied => (
+                "Accès refusé",
+                "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier.",
+            ),
+            ErrorKind::OpenFailed => (
+                "Ouverture impossible",
+                "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible.",
+            ),
+            ErrorKind::LimitExceeded => (
+                "Fichier hors limites",
+                "Les dimensions ou le contenu de ce fichier dépassent ce que cette version peut lire.",
+            ),
+            ErrorKind::DecoderStopped => (
+                "La lecture s'est arrêtée",
+                "Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre.",
+            ),
+            ErrorKind::Timeout => (
+                "La vidéo ne démarre pas",
+                "Le décodage ne produit aucune image depuis trop longtemps : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre.",
+            ),
+            ErrorKind::DecoderFault => (
+                "La lecture a été arrêtée",
+                "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre.",
+            ),
+            ErrorKind::DisplayFault => (
+                "L'affichage a rencontré une erreur",
+                "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture.",
+            ),
+            ErrorKind::Internal => (
+                "Erreur interne",
+                "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.",
+            ),
+        }
+    }
+}
+
+/// L'erreur telle que l'interface l'affiche.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserError {
+    pub kind: ErrorKind,
+}
+
+impl UserError {
+    pub fn new(kind: ErrorKind) -> UserError {
+        UserError { kind }
+    }
+
+    pub fn title(&self) -> &'static str {
+        self.kind.texts().0
+    }
+
+    pub fn detail(&self) -> &'static str {
+        self.kind.texts().1
+    }
+}
+
+impl From<ErrorKind> for UserError {
+    fn from(kind: ErrorKind) -> UserError {
+        UserError::new(kind)
+    }
+}
+
+impl fmt::Display for UserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} : {}", self.title(), self.detail())
+    }
+}
+
+impl std::error::Error for UserError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_every_kind_when_displayed_then_title_and_detail_exist_and_are_distinct() {
+        let mut titles = Vec::new();
+        for kind in ErrorKind::ALL {
+            let (title, detail) = kind.texts();
+            assert!(!title.is_empty() && detail.ends_with('.'), "{kind:?}");
+            titles.push(title);
+        }
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), ErrorKind::ALL.len(), "deux genres partagent un titre");
+    }
+
+    #[test]
+    fn given_every_kind_when_displayed_then_no_path_code_or_raw_value_appears() {
+        for kind in ErrorKind::ALL {
+            let error = UserError::new(kind);
+            let text = format!("{} {}", error.title(), error.detail());
+            assert!(!text.contains(['\\', '/']), "{text}");
+            assert!(!text.contains("0x") && !text.contains(".mp4") && !text.contains("HRESULT"), "{text}");
+            assert!(!text.replace("H.264", "").replace("MP4", "").chars().any(|c| c.is_ascii_digit()), "{text}");
+        }
+    }
+
+    #[test]
+    fn given_the_kinds_of_c11_when_compared_then_missing_denied_and_unsupported_say_different_things() {
+        let a = UserError::new(ErrorKind::Missing).detail();
+        let b = UserError::new(ErrorKind::Denied).detail();
+        let c = UserError::new(ErrorKind::Unsupported).detail();
+        assert!(a != b && b != c && a != c);
+        assert!(c.contains("MKV") && c.contains("HEVC"));
+    }
+}
