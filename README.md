@@ -26,7 +26,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 |---|---|
 | `utsushi-ipc` | contrats IPC versionnés (1.2) |
 | `utsushi-media` | processus de décodage, Media Foundation (1.4) |
-| `utsushi-analyze` | processus d'analyse sans droits, sonde bornée (1.5) |
+| `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
 | `utsushi-ui` | interface Slint, accessibilité, langues (1.7, 1.8) |
 | `utsushi-app` | processus principal, `utsushi.exe` (1.7) |

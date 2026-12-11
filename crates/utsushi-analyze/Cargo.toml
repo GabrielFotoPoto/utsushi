@@ -18,9 +18,18 @@ name = "utsushi-analyze"
 path = "src/main.rs"
 required-features = ["dev-cli"]
 
+# Le processus d'analyse livré : parle IPC sur ses tubes, reçoit le fichier par poignée, aucun argument.
+[[bin]]
+name = "utsushi-analyze-child"
+path = "src/child_main.rs"
+
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
+
+[target.'cfg(windows)'.dependencies]
+# Crate du même espace de travail : recherche de DLL fermée et prise de la poignée de fichier (C14, C17).
+utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
 
 [dev-dependencies]
 # Active le générateur de corpus pour les tests d'intégration sans l'exposer par défaut.
