@@ -6,6 +6,8 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 - Micro-spike 1.2a (jetable, `spikes/s12a-poignee/`, issue #50) : ouverture Media Foundation par poignée dupliquée (`IStream` sur `HANDLE`), sans chemin, en processus fils, y compris en AppContainer sans capacité ; mesures H.264 et HEVC, seeks et fuite ; verdict et coût pour 1.3 et 1.4 dans son `RAPPORT.md` ; CI du spike.
 
+- Socle du lot 1 (sous-lot 1.1, issue #40) : espace de travail Cargo avec six crates squelettes (`utsushi-ipc`, `-media`, `-analyze`, `-render`, `-ui`, `-app`), `deny.toml` commun (licences compatibles GPL-3.0-or-later, avis, sources), CI Windows (`fmt`, `clippy -D warnings`, tests, construction) et `cargo deny`, `scripts/verify.ps1`. Aucune dépendance, aucune logique. CodeQL et les contrôles propres aux sous-lots suivants (cohérence `windows` / `wgpu-hal`, UI Automation, fuzz) restent à ajouter.
+
 - Cadrage du lot 1 (`docs/LOT-1.md`) : intention, critères GIVEN / WHEN / THEN, sous-lots 1.0 à 1.10 (25 jours, non mesurés), CI à compléter, cinq questions de vie privée. Spike S4 (jetable, `spikes/s4-composition/`) : mesure des deux compositions de la vidéo et de l'interface (moteur wgpu de Slint contre surface wgpu dédiée), recommandation de la surface dédiée ; CI du spike S4.
 
 - Spike S3 (jetable, `spikes/s3-ui/`) : interface Slint 1.19 avec accessibilité, thème TOML et textes Fluent, mesures d'empreinte et verdict sur l'issue #12 (voir `spikes/s3-ui/README.md`).

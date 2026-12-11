@@ -1,0 +1,8 @@
+[package]
+name = "utsushi-render"
+description = "Rendu : surface wgpu dédiée à la vidéo dans une fenêtre fille (lot 1.6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

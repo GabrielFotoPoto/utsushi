@@ -1,0 +1,21 @@
+﻿# Verification locale de l'espace de travail : memes controles que la CI (.github/workflows/ci.yml).
+# S'arrete au premier echec. Les tests GPU et le test des sockets s'ajouteront avec les sous-lots concernes.
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path -Parent $PSScriptRoot)
+
+function Invoke-Step([string]$Name, [scriptblock]$Command) {
+    Write-Host "==> $Name"
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "Echec : $Name (code $LASTEXITCODE)" }
+}
+
+Invoke-Step 'cargo fmt'    { cargo fmt --all --check }
+Invoke-Step 'cargo clippy' { cargo clippy --workspace --all-targets --locked -- -D warnings }
+Invoke-Step 'cargo test'   { cargo test --workspace --locked }
+Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
+if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+    Invoke-Step 'cargo deny' { cargo deny --manifest-path Cargo.toml --all-features check }
+} else {
+    Write-Warning 'cargo-deny absent : controle des dependances ignore (cargo install cargo-deny --locked).'
+}
+Write-Host 'verify.ps1 : tout est vert.'
