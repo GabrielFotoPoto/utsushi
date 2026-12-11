@@ -4702,10 +4702,19 @@ name = "utsushi-ipc"
 version = "0.0.0"
 
 [[package]]
+name = "utsushi-process"
+version = "0.0.0"
+dependencies = [
+ "utsushi-ipc",
+ "windows",
+]
+
+[[package]]
 name = "utsushi-render"
 version = "0.0.0"
 dependencies = [
  "utsushi-ipc",
+ "utsushi-process",
  "wgpu",
  "windows",
 ]
