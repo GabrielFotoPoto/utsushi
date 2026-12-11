@@ -28,7 +28,7 @@ Chaque besoin a une issue dans le dépôt (milestone « Cadrage »).
    - un mode « nuit » (compression de la dynamique) ;
    - la prise en compte des métadonnées de volume des fichiers ;
    - une normalisation du volume entre fichiers.
-7. **Accessibilité** : ergonomie très accessible, y compris aux technologies d'assistance (lecteurs d'écran), au clavier seul et aux contrastes élevés.
+7. **Ergonomie accessible** : simple à utiliser, au clavier seul, avec des contrastes lisibles. *Décision du 2026-12-11 : la conformité RGAA, les lecteurs d'écran (NVDA) et leurs tests ne sont pas une priorité ; seules les bases à coût quasi nul sont gardées (voir `docs/LOT-1.md`, « Décision du 2026-12-11 »).*
 8. **Sécurité** : décodage de fichiers non fiables isolé, surface d'attaque minimale.
 9. **Vie privée** : aucune télémétrie, aucun réseau par défaut, pas de donnée personnelle dans les journaux.
 
@@ -80,7 +80,7 @@ Une issue par décision (milestone « Cadrage », libellé `decision`). Recomman
 | Décision | Recommandation | Issue |
 |---|---|---|
 | Moteur | hybride : assemblage de crates Rust et de décodeurs système, sans décodeurs H.264/HEVC maison (les trois relectures concordent) | [#11](https://github.com/GabrielFotoPoto/utsushi/issues/11) |
-| Accessibilité | critères mesurables : contrôle automatique de l'arbre d'accessibilité à chaque PR, test humain (NVDA) aux jalons | [#17](https://github.com/GabrielFotoPoto/utsushi/issues/17) |
+| Accessibilité | **remplacée le 2026-12-11** : pas de conformité RGAA, pas de contrôle de l'arbre d'accessibilité ni de test NVDA ; clavier seul et contrastes lisibles de texte en version simple (`docs/LOT-1.md`, C21 et C22). Proposition initiale : contrôle automatique à chaque PR et test humain aux jalons | [#17](https://github.com/GabrielFotoPoto/utsushi/issues/17) |
 | Moyens | à définir (développeurs, signature de code ; langues de départ : français et anglais, voir #20) | [#20](https://github.com/GabrielFotoPoto/utsushi/issues/20) |
 | Licence de rav1d-safe et ASM de rav1d | vérifier avant tout AV1 (voir « Relectures croisées ») | [#33](https://github.com/GabrielFotoPoto/utsushi/issues/33) |
 
@@ -255,7 +255,7 @@ Trois relectures seniors indépendantes du cadrage ont été croisées : Claude-
 - **Sonie** : -23 LUFS trop bas ; métadonnées (dialnorm, ReplayGain, R128) d'abord, mesure en tâche de fond.
 - **Fichier transmis aux processus isolés par poignée en lecture seule**, jamais par chemin.
 - **Lots à critère exécutable** plutôt que des durées en semaines ; `cargo deny` dès le premier jour.
-- **Accessibilité** : contrôle automatique de l'arbre d'accessibilité (AccessKit) à chaque PR en intégration continue, recette NVDA aux jalons.
+- **Accessibilité** : *remplacé le 2026-12-11* : plus de contrôle de l'arbre d'accessibilité (AccessKit) en CI ni de recette NVDA (proposition initiale des relectures croisées) ; clavier et contrastes lisibles seulement.
 - **Signature de code** : pas de signature payante avant une pré-version publique ; SignPath (gratuit pour l'open source) à évaluer ; zéro budget de signature tant que le dépôt est privé (Gemini-Carbon).
 - **Moteur hybride** confirmé (les trois relectures), abandon des décodeurs H.264/HEVC maison.
 - **Langues** : français et anglais dès l'écran 0 (Gemini-Carbon).
