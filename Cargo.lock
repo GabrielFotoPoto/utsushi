@@ -40,6 +40,10 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "utsushi-analyze"
 version = "0.0.0"
+dependencies = [
+ "utsushi-analyze",
+ "utsushi-ipc",
+]
 
 [[package]]
 name = "utsushi-app"
