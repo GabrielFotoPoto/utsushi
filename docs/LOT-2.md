@@ -177,7 +177,7 @@ Dépend de 2.3 (affichage du temps, actions) et de 2.4 (« fichier suivant »). 
 
 ### 2.8 Superposition de texte et OSD (#73, 4 j après le spike, maquette : OSD)
 
-Mise en oeuvre de la recommandation de [SUPERPOSITION.md](SUPERPOSITION.md) : **une** fenêtre Slint possédée, transparente, sans activation, insensible à la souris, posée sur la zone vidéo (rectangle `fit_rect`, `geometry.rs:15`), pour l'OSD (« +5 s », vitesse, volume), puis l'indicateur de débit (2.16) et, au lot 3, les sous-titres texte (#5). **Le micro-spike de l'issue #73 tranche si c'est faisable** : voir « Résultat du spike » plus bas.
+Mise en oeuvre de la recommandation de [SUPERPOSITION.md](SUPERPOSITION.md) : **une** fenêtre Slint possédée, transparente, sans activation, insensible à la souris, posée sur la zone vidéo (rectangle `fit_rect`, `geometry.rs:15`), pour l'OSD (« +5 s », vitesse, volume), puis l'indicateur de débit (2.16) et, au lot 3, les sous-titres texte (#5). **Le micro-spike de l'issue #73 a tranché : GO sous conditions** (voir « Résultat du spike » plus bas).
 
 - **C61** GIVEN la fenêtre de superposition WHEN la fenêtre du lecteur est déplacée, redimensionnée ou passée en plein écran THEN elle suit sans décalage visible (seuil mesuré par le spike) et ne prend **jamais** le focus (`GetForegroundWindow` inchangé).
 - **C62** *(erreur)* GIVEN un échec de création de la fenêtre transparente THEN le lecteur continue sans OSD et le dit au journal (message discret non bloquant, à maquetter).
@@ -187,7 +187,7 @@ Mise en oeuvre de la recommandation de [SUPERPOSITION.md](SUPERPOSITION.md) : **
 
 Menaces : le texte affiché peut venir du fichier (titres de piste ou de chapitre, plus tard sous-titres) : toujours via Slint (pas de balisage interprété), jamais journalisé. **Dépendance** : aucune si l'option B tient. Si le spike conclut NO GO, option A (couche dans la passe wgpu) avec décision sur une bibliothèque de texte : candidate **`cosmic-text`** (déjà citée par S4 ; licence, maintenance et audit **à vérifier** avant de la proposer ; **non vérifié ici**).
 Hors périmètre : sous-titres (#5), indicateur de débit (2.16), OSD du volume (2.13), animations. Alternatives écartées : texte dessiné par Slint dans la fenêtre principale (impossible : la fenêtre fille wgpu est toujours au-dessus, `SUPERPOSITION.md`) ; couche wgpu d'emblée (dépendance de texte et deux rendus du texte).
-Dépend du spike #73 (GO) et de 2.0. Le sous-lot **débloque** 2.11, 2.13, 2.16.
+Dépend de 2.0 ; le spike #73 est en GO (PR #90). Le sous-lot **débloque** 2.11, 2.13, 2.16.
 
 ### 2.9 Image par image vers l'avant (#66, 2 j, pas de maquette)
 
@@ -320,7 +320,16 @@ Sans maquette : 2.0, 2.1, 2.2, 2.4 (hors messages), 2.9, 2.10. Contrainte déjà
 
 ## Résultat du spike #73
 
-À remplir avec le verdict de la PR du spike (branche `spike/73-superposition`) avant toute décision sur 2.8 : GO ou NO GO pour l'option B de [SUPERPOSITION.md](SUPERPOSITION.md), avec ses mesures.
+Spike de l'issue #73 (PR #90, branche `spike/73-superposition`, `spikes/s73-superposition-transparente/RAPPORT.md`, non fusionné) : **GO pour l'option B de [SUPERPOSITION.md](SUPERPOSITION.md), sous six conditions**. Poste partagé, un seul poste, 1080p60 de synthèse (sans le décodeur Media Foundation).
+
+- **Rendu** : alpha par pixel correct avec le moteur logiciel (texte anticrénelé, fond semi-transparent, centre à alpha 0), vérifié sans capturer le bureau (capture d'une seule fenêtre par Windows.Graphics.Capture, composition avec la vidéo hors ligne). Condition : `with_transparent(true)` dans le hook d'attributs winit ; Slint ne le demande pas sous Windows (sans cela, fond noir opaque).
+- **Souris et focus** : clic traversant par `set_cursor_hittest(false)` (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) posé après la création ; premier plan jamais pris (0 fois sur 696 contrôles).
+- **Coût** : CPU non distinguable du témoin pour une superposition masquée, statique ou changeant toutes les 500 ms ; **+2,3 à +3,1 points d'un cœur** au pire cas (redessin à chaque image) ; **+5 Mo** résidents en fenêtre, **+19 Mo en plein écran** ; 60 i/s, 0 image jetée.
+- **Suivi** : superposition rejointe à 0 µs au déplacement, à 2,5 ms au plus au redimensionnement (un quart de période de DWM), 0 fond opaque sur 600 images composées ; plein écran fenêtré sans bordure et second écran suivis ; le plein écran **exclusif** rendrait la superposition invisible : à ne pas introduire.
+- **Piège pour 2.8** : masquer et remontrer par `ShowWindow` (`SW_SHOWNOACTIVATE`), pas par `hide()` et `show()` de Slint (styles perdus). **Échec de création** : `show()` rend `Ok`, l'erreur arrive dans la boucle d'événements qui s'arrête avec `Err` : le lecteur **ne continue pas seul** ; reprise validée en relançant `slint::run_event_loop()` ; le critère C62 et le test de 2.0 (C103) doivent le couvrir.
+- **Non vérifié par le spike** : la vue finale de la vidéo avec le texte à l'écran (une minute de vérification visuelle par l'utilisateur), un vrai changement de DPI entre deux écrans, un vrai clic de souris, le décodeur dans la mesure de CPU.
+
+Conséquence : 2.8 peut partir en vague 2 sans dépendance de texte ; l'option A et `cosmic-text` ne servent que si la vérification visuelle montre un défaut.
 
 ## Non vérifié
 

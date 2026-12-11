@@ -38,3 +38,7 @@ Statut : note de conception, **aucun code** (2026-12-11). Elle répond au point 
 - Le rendu hors écran d'un composant Slint vers un tampon de pixels : connu de la documentation de Slint, non essayé ici.
 - Les coûts d'exécution ci-dessus sont des ordres de grandeur, aucune mesure.
 - Le comportement de MPC-HC n'a pas été relu dans son code : les trois rapports de comparaison s'appuient sur sa documentation et ses ressources d'interface.
+
+## Verdict du spike #73 (2026-12-11)
+
+**GO pour l'option B** : une fenêtre Slint possédée, transparente, sans activation et insensible à la souris tient au-dessus de la fenêtre fille DX12 avec le moteur logiciel (PR #90, `spikes/s73-superposition-transparente/RAPPORT.md`). Conditions : `with_transparent(true)` dans le hook d'attributs winit, `set_cursor_hittest(false)` pour le clic traversant, masquage par `ShowWindow` (pas par `hide()` de Slint), suivi de la fenêtre fille à chaque déplacement, redimensionnement et changement d'échelle, et reprise de la boucle d'événements si la création échoue. Mesures : coût CPU non distinguable du témoin hors pire cas (+2,3 à +3,1 points d'un cœur), +19 Mo en plein écran, suivi à 2,5 ms au plus, premier plan jamais pris. **Non vérifié** : la composition finale vue à l'écran (une vérification visuelle de l'utilisateur, commande dans le rapport), un vrai changement de densité d'écran. Plein écran exclusif : incompatible, non utilisé. Détail et cadrage de la mise en oeuvre : [LOT-2.md](LOT-2.md), sous-lot 2.8.
