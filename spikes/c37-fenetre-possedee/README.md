@@ -42,3 +42,7 @@ S4 a mesuré (+5 points de CPU, +577 ms, +80 Mo). Le sous-lot 1.7 ne devrait pas
 Fluidité du redimensionnement, changement d'écran à densité différente, masquage après inactivité, Échap,
 lecteur d'écran réel, comportement avec plusieurs écrans, clic sur la barre (la souris n'a pas été utilisée), et
 le coût CPU du moteur logiciel. Les mesures viennent d'un seul poste, partagé.
+
+## Mesure des moteurs et choix (2e passe)
+
+Voir [MESURES-MOTEURS.md](MESURES-MOTEURS.md) : médiane de 5 exécutions en 1080p60 (CPU, mémoire, apparition de la barre, images perdues) pour le moteur logiciel, `femtovg-wgpu` et femtovg OpenGL, recommandation, option mixte (impossible : une boucle winit par processus) et cause du blanc (non établie, mais **non propre à la fenêtre possédée** : la fenêtre du lecteur seule est blanche aussi en femtovg OpenGL sur ce poste, comme le binaire S4 d'origine). La phrase « la fenêtre principale du même processus s'affiche », plus haut, n'est pas vérifiée et est contredite par cette mesure. Outils : `C37_BENCH=1` (`tools/bench.ps1`), `C37_GLTEST=<variante>`, `C37_GL`, `C37_NOHOOK`, `C37_MIXED`.

@@ -1,0 +1,19 @@
+option | phase | cpu_pct | ws_mb | priv_mb | dropped | slow | max_gap_ms | n
+software | windowed.no_bar | 7,2 | 119,2 | 354,2 | 0 | 0 | 19 | 5
+software | windowed.bar_shown | 8,1 | 119,5 | 354,5 | 0 | 0 | 18,9 | 5
+software | fullscreen.bar_shown | 6,3 | 138,4 | 373,6 | 0 | 0 | 19,5 | 5
+software | fullscreen.bar_hidden | 7,2 | 138,4 | 373,6 | 0 | 0 | 19,4 | 5
+software | apparition first | mediane 115 ms sur 5 mesures (112 114 115 117 118); autres : 
+software | apparition reshow | mediane 27 ms sur 5 mesures (23 27 27 28 30); autres : 
+femtovg-wgpu | windowed.no_bar | 8,1 | 206,6 | 460,9 | 0 | 0 | 20 | 5
+femtovg-wgpu | windowed.bar_shown | 7,5 | 262,4 | 545,6 | 0 | 0 | 19,3 | 5
+femtovg-wgpu | fullscreen.bar_shown | 8,1 | 264,5 | 548,2 | 0 | 0 | 20 | 5
+femtovg-wgpu | fullscreen.bar_hidden | 8,1 | 264,5 | 548,1 | 0 | 0 | 19,2 | 5
+femtovg-wgpu | apparition first | mediane 337 ms sur 5 mesures (331 336 337 350 353); autres : 
+femtovg-wgpu | apparition reshow | mediane 14 ms sur 5 mesures (11 13 14 17 21); autres : 
+femtovg | windowed.no_bar | 5,9 | 155,9 | 420 | 0 | 0 | 19,4 | 5
+femtovg | windowed.bar_shown | 6,6 | 165,5 | 432,8 | 0 | 0 | 19 | 5
+femtovg | fullscreen.bar_shown | 7,2 | 166,4 | 493,9 | 0 | 0 | 18,9 | 5
+femtovg | fullscreen.bar_hidden | 7,2 | 166,5 | 494 | 0 | 0 | 18,9 | 5
+femtovg | apparition first | aucune apparition : blanche,blanche,blanche,blanche,blanche
+femtovg | apparition reshow | aucune apparition : blanche,blanche,blanche,blanche,blanche
