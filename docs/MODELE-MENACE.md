@@ -52,7 +52,7 @@ Trois processus (décision du 2026-12-10, issue #16). Les contrats IPC des trois
 | 9 | Dépendance vulnérable ou compromise | `cargo deny` et audit des dépendances dès le premier jour, analyse statique (Clippy, CodeQL), workflows sécurisés, versions verrouillées (notamment wgpu avec Slint) |
 | 10 | Binaire publié falsifié, mise à jour piégée | signature du code avant la version publique (SignPath pour l'open source ou signature équivalente à évaluer, issue #20) ; pas de mise à jour automatique ; vérification de mise à jour manuelle et opt-in, plus tard |
 | 11 | Déni de service par un fichier (le lecteur plante entièrement) | seul le processus fils concerné s'arrête ; le principal reste vivant et affiche l'erreur (critère du lot 1) |
-| 12 | Les caches de sonie et de reprise révèlent l'historique des fichiers vus (vie privée) | identifiants de cache hachés (sel local propre à l'installation + BLAKE3), jamais de chemin ni de titre en clair ; effaçables en totalité ou sélectivement ; aucune écriture en mode privé (issue #32) |
+| 12 | Les caches de sonie et de reprise révèlent l'historique des fichiers vus (vie privée) | identifiants de cache calculés par **HMAC-SHA256 (Windows CNG) avec une clé aléatoire de 32 octets propre à l'installation** (un simple hachage salé se retrouve par force brute sur les chemins probables ; décision D5 du lot 1, sans BLAKE3), jamais de chemin ni de titre en clair ; effaçables en totalité ou sélectivement ; aucune écriture en mode privé (issue #32) |
 | 13 | Messages d'une ancienne époque (après un seek) acceptés comme actuels, ou files inter-processus saturées | `epoch_id` monotone incrémenté à chaque seek, messages d'une ancienne époque jetés par le principal ; files bornées |
 
 ## Hors périmètre de cette version
