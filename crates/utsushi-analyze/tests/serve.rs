@@ -1,0 +1,130 @@
+//! Boucle du processus d'analyse, sans processus ni tube : des tampons en mémoire tiennent lieu d'entrée et
+//! de sortie (les tests avec de vrais processus sont dans `processus.rs`).
+
+use std::io::{self, Cursor};
+
+use utsushi_analyze::corpus::{reference_file, reference_info};
+use utsushi_analyze::{ServeError, serve};
+use utsushi_ipc::{ErrorCode, IpcError, Message, Role, encode_frame, read_message};
+
+fn frames(messages: &[Message]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        encode_frame(message, &mut bytes).expect("trame valide");
+    }
+    bytes
+}
+
+fn open(file_handle: u64) -> Message {
+    Message::Open { epoch: 1, file_handle, start_us: 0 }
+}
+
+fn hello_main() -> Message {
+    Message::Hello { role: Role::Main }
+}
+
+/// Les messages que l'analyse a écrits.
+fn sent(output: &[u8]) -> Vec<Message> {
+    let mut reader = output;
+    let mut messages = Vec::new();
+    while let Some(message) = read_message(&mut reader).expect("sortie lisible") {
+        messages.push(message);
+    }
+    messages
+}
+
+#[test]
+fn given_un_mp4_valide_when_le_principal_ouvre_then_hello_puis_sonde() {
+    let input = frames(&[hello_main(), open(7)]);
+    let mut output = Vec::new();
+    let mut opened = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |handle| {
+        opened.push(handle);
+        Ok(Cursor::new(reference_file()))
+    });
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(opened, [7], "la valeur reçue du principal est la seule chose utilisée pour ouvrir");
+    assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }, Message::Probe(reference_info())]);
+}
+
+#[test]
+fn given_un_fichier_corrompu_when_le_principal_ouvre_then_erreur_typee_sans_texte() {
+    let input = frames(&[hello_main(), open(7)]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(vec![0u8; 3])));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sent(&output),
+        [Message::Hello { role: Role::Analyze }, Message::Error { code: ErrorCode::CorruptMedia }]
+    );
+}
+
+#[test]
+fn given_une_poignee_inutilisable_when_le_principal_ouvre_then_erreur_open_failed() {
+    let input = frames(&[hello_main(), open(7)]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| -> io::Result<Cursor<Vec<u8>>> {
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    });
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }, Message::Error { code: ErrorCode::OpenFailed }]);
+}
+
+#[test]
+fn given_un_autre_message_que_hello_when_le_fils_demarre_then_refus_sans_rien_ecrire() {
+    let input = frames(&[open(7)]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Unexpected(_))), "{result:?}");
+    assert!(output.is_empty());
+}
+
+#[test]
+fn given_un_hello_d_un_autre_role_when_le_fils_demarre_then_refus() {
+    let input = frames(&[Message::Hello { role: Role::Decode }]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Unexpected(_))), "{result:?}");
+    assert!(output.is_empty());
+}
+
+#[test]
+fn given_un_tube_ferme_avant_l_open_when_le_fils_attend_then_il_s_arrete_proprement() {
+    let input = frames(&[hello_main()]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Disconnected)), "{result:?}");
+    assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }]);
+}
+
+#[test]
+fn given_un_tube_vide_when_le_fils_demarre_then_deconnexion() {
+    let mut output = Vec::new();
+    let result = serve(&mut io::empty(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Disconnected)), "{result:?}");
+}
+
+#[test]
+fn given_une_trame_illisible_when_le_fils_lit_then_erreur_ipc_sans_plantage() {
+    // Longueur annoncée supérieure à la borne du contrat.
+    let input = 1_000_000u32.to_le_bytes();
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Ipc(IpcError::FrameTooLarge(_)))), "{result:?}");
+}
+
+#[test]
+fn given_un_tube_de_sortie_rompu_when_le_fils_repond_then_erreur_d_ecriture() {
+    struct Broken;
+    impl io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let input = frames(&[hello_main(), open(7)]);
+    let result = serve(&mut input.as_slice(), &mut Broken, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Ipc(IpcError::Io(io::ErrorKind::BrokenPipe)))), "{result:?}");
+}

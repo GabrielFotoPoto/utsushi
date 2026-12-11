@@ -16,8 +16,10 @@
 //!   d'autre valeur), sans erreur ; un fichier fragmenté sans durée dans `mvhd` donne aussi 0 ;
 //! - toute erreur est typée ([`ProbeError`]), sans chemin ni texte venu du fichier ; aucun panic.
 //!
-//! Le branchement au tube du processus d'analyse (`Open` avec poignée, réponse `Probe` ou `Error`)
-//! dépend du sous-lot 1.3 ; [`reply`] fait la correspondance avec les messages du contrat.
+//! Le processus d'analyse réel (`utsushi-analyze-child`, Windows) branche [`serve`] sur son entrée et sa sortie
+//! standard : poignée de main, `Open` avec la poignée du fichier, réponse `Probe` ou `Error` ; [`reply`] fait la
+//! correspondance avec les messages du contrat. Le `unsafe` nécessaire pour prendre possession de la poignée
+//! reçue reste dans `utsushi-process` : cette crate l'interdit.
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +28,8 @@ pub mod corpus;
 mod error;
 pub mod limits;
 mod probe;
+mod serve;
 
 pub use error::ProbeError;
 pub use probe::{probe, reply};
+pub use serve::{ServeError, serve};
