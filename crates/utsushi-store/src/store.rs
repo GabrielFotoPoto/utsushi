@@ -54,7 +54,6 @@ pub fn default_dir() -> Result<PathBuf, StoreError> {
     Ok(base.join("Utsushi"))
 }
 
-#[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
     schema: Schema<'static>,
@@ -67,6 +66,22 @@ pub struct Store {
     resume: ResumeCache,
     recents: RecentList,
     discarded: Vec<CacheKind>,
+}
+
+/// Debug sans la clé locale, sans les chemins des récents ni celui du dossier : seuls des états et des
+/// compteurs, pour qu'un `{:?}` ou un `unwrap` qui échoue ne divulgue rien (C27, C29).
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("preferences", &self.prefs)
+            .field("prefs_fault", &self.fault)
+            .field("first_use", &self.first_use)
+            .field("has_key", &self.key.is_some())
+            .field("resume_entries", &self.resume.len())
+            .field("recent_entries", &self.recents.entries().len())
+            .field("discarded", &self.discarded)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {

@@ -557,3 +557,21 @@ fn c29_aucun_journal_en_mode_prive_ni_sans_faute() {
     store.note_opened(a(), NOW).expect("récent");
     assert!(!clean.exists(JOURNAL_FILE_NAME), "pas d'erreur, pas de journal");
 }
+
+// ----- Debug du Store : ni clé ni chemin -----
+
+#[test]
+fn le_debug_du_store_ne_montre_ni_la_cle_ni_un_chemin() {
+    let dir = TempDir::new();
+    let mut store = Store::open(dir.path(), NOW);
+    store.note_opened(a(), NOW).expect("récent");
+    store.save_position(a(), 754, NOW).expect("reprise");
+    let key: [u8; 32] = dir.read("resume.key").as_slice().try_into().expect("32 octets");
+
+    let shown = format!("{store:?} {store:#?}");
+    assert!(!shown.contains(&format!("{key:?}")), "la clé locale apparaît dans Debug");
+    for marker in ["ZZ-TEST", "film", "secret", "Videos"] {
+        assert!(!contains_ci(shown.as_bytes(), marker), "Debug contient {marker:?}");
+    }
+    assert!(!contains_ci(shown.as_bytes(), &dir.path().to_string_lossy()), "le dossier de données apparaît");
+}
