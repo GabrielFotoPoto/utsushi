@@ -6,3 +6,42 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# Générateur de vidéos de synthèse et motif de contrôle (tests uniquement, absent du binaire livré).
+synth = []
+
+[[bin]]
+name = "utsushi-decode"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+utsushi-ipc = { version = "0.0.0", path = "../utsushi-ipc" }
+# Le fils appelle `child_side::restrict_dll_search` (C17) sans dépendre du principal.
+utsushi-process = { version = "0.0.0", path = "../utsushi-process" }
+# Imposée par la macro `implement` (elle écrit `::windows_core`) pour l'`IStream` sur la poignée :
+# déjà dans l'arbre par `windows`, même dépôt et même version (voir spikes/s12a-poignee/RAPPORT.md).
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Active le générateur de vidéos de synthèse pour les tests d'intégration sans l'exposer par défaut.
+utsushi-media = { path = ".", version = "0.0.0", features = ["synth"] }
+# Corpus de fichiers MP4 corrompus généré par du code (1.5), rejoué contre le décodeur (C10).
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
+windows = { version = "0.62", features = ["Win32_System_ProcessStatus"] }

@@ -1,0 +1,101 @@
+# Processus de décodage d'Utsushi : Media Foundation par poignée, pool de textures, seek
+
+Sous-lot 1.4 du [lot 1](LOT-1.md) (issue #43). Code : `crates/utsushi-media`, binaire `utsushi-decode`. Le contrat des messages est dans [IPC.md](IPC.md), le lancement et la supervision dans [PROCESSUS.md](PROCESSUS.md) ; les menaces visées sont celles de [MODELE-MENACE.md](MODELE-MENACE.md) (2, 3, 8 et 13 : le décodeur est **compromettable**, il parle à un fichier hostile).
+
+## Ce que fait le processus
+
+| Étape | Ce qui se passe | Où |
+|---|---|---|
+| Démarrage | `restrict_dll_search` (C17) en première instruction ; arguments : `--luid <hex>` seulement (jamais un chemin ; tout autre argument est refusé, code 2) ; COM et Media Foundation démarrés | `main.rs`, `lib.rs` |
+| Poignée de main | lit `Hello` du principal, répond `Hello` en rôle décodage | `decoder.rs` |
+| Premier `Open` | adopte la poignée du fichier (refus `OpenFailed` si ce n'est pas un fichier sur disque), ouvre l'adaptateur par LUID (`GpuMismatch` s'il n'existe pas), ouvre le lecteur, **lit la première image**, crée le pool de 5 textures NV12 partagées et la fence, annonce `PoolInit` **une seule fois** | `decoder.rs`, `gpu.rs`, `source.rs` |
+| Image | copie **sur le GPU** la zone affichée vers un emplacement libre (aucun `Map`, le processeur ne voit jamais un pixel), signale la fence, annonce `FrameReady` (fence strictement croissante, toutes époques confondues) | `gpu.rs`, `decoder.rs` |
+| Pool plein | plus d'emplacement libre : le décodeur attend un `FrameRelease` ou un `Open` (le délai d'image du principal est alors suspendu, C13) | `decoder.rs` |
+| Seek | nouvel `Open` (même poignée, époque supérieure) : **le lecteur est recréé**, tous les emplacements sont rendus, les images antérieures à la cible que le lecteur décode depuis l'image clé précédente sont **jetées** (C3) | `decoder.rs`, `source.rs` |
+| Fin | `Eos` ; le lecteur est libéré aussitôt ; un seek ultérieur rejoue. Un seek après la fin de la vidéo donne `Eos` sans image, pas une erreur | `decoder.rs`, `source.rs` |
+| Faute | un seul `Error { code }` typé, puis arrêt (code de sortie 1). Aucun texte, chemin ni code brut ne sort du processus | `error.rs`, `decoder.rs` |
+| Principal parti | tube fermé ou trame illisible : arrêt silencieux (code 0) | `decoder.rs` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> AwaitHello
+    AwaitHello --> AwaitOpen: Hello du principal, réponse Hello
+    AwaitOpen --> Streaming: premier Open (GPU, lecteur, pool, PoolInit)
+    Streaming --> Streaming: image décodée, FrameReady ; FrameRelease ; Open (seek, lecteur recréé)
+    Streaming --> Waiting: aucun emplacement libre
+    Waiting --> Streaming: FrameRelease ou Open
+    Streaming --> Ended: fin du flux, Eos
+    Ended --> Streaming: Open (seek)
+    AwaitHello --> Failed: message inattendu (Internal)
+    AwaitOpen --> Failed: OpenFailed, GpuMismatch, GpuSharingUnsupported...
+    Streaming --> Failed: CorruptMedia, UnsupportedFormat, LimitExceeded...
+    Failed --> [*]: Error annoncé, code de sortie 1
+    Ended --> [*]: tube fermé
+    Streaming --> [*]: tube fermé
+```
+
+Version BPMN 2.0 : [`diagrammes/decodage-boucle.drawio`](diagrammes/decodage-boucle.drawio) (séquence nominale et fautes ; le Mermaid ci-dessus décrit les états exacts).
+
+## Choix et pourquoi
+
+- **Poignée, pas chemin** (C14, C38) : un `IStream` en lecture seule sur la poignée (`handle_stream.rs`, porté du spike 1.2a) enveloppé par `MFCreateMFByteStreamOnStreamEx`. Dépendance directe `windows-core` 0.62 (la macro `#[implement]` écrit `::windows_core`) : déjà dans l'arbre par `windows`, validée au micro-spike.
+- **La première image est lue avant d'annoncer le pool.** Le type de sortie du lecteur change avec la première image décodée (taille d'affichage, matrice) : annoncer avant, c'est annoncer une taille fausse (premier essai : 1920 x 1088 annoncé, 1920 x 1080 réel, détecté par le contrôle de changement de taille). L'ouverture lit donc jusqu'au premier échantillon (au plus 10 000 trous, sinon `CorruptMedia`). Un changement de taille **après** la première image est refusé (`UnsupportedFormat`) : le pool est fixé.
+- **Taille d'affichage** (C6) : l'ouverture d'affichage du type (`MF_MT_MINIMUM_DISPLAY_APERTURE`) si elle tient dans l'image, sinon l'image entière, ramenée à des bords pairs (NV12) en restant à l'intérieur. Mesuré : H.264 et HEVC 1080p décodent dans des textures de **1920 x 1088**, la zone copiée et annoncée est **1920 x 1080**. Bornes : 8192 de côté et 8192 x 4608 pixels (`LimitExceeded`), plus étroites que celles du contrat (16 384).
+- **Matrice et plage** (C5) : lues dans le type décodé, à défaut dans le type natif. Les fichiers de synthèse déclarent leur matrice ; un H.264 sans matrice déclarée donne `Unknown` et c'est au principal d'appliquer son heuristique par hauteur (moins de 720 lignes : BT.601, sinon BT.709, spike S2), de la **signaler** et de la rendre réglable (1.6 et 1.7, #25). Le spike S2 disait que MF n'expose jamais la matrice H.264 : c'était **avant la première image** ; après, les fichiers de synthèse H.264 l'exposent (mesuré). Un H.264 d'un autre encodeur sans VUI reste à essayer.
+- **Pas de repli mémoire** (D2) : un échantillon qui n'est pas dans une texture GPU (décodeur logiciel) est refusé (`UnsupportedFormat`). Un adaptateur qui refuse le partage par poignée NT (WARP, mesuré) donne `GpuSharingUnsupported`.
+- **Lecteur recréé à chaque seek** : `SetCurrentPosition` répété fuit en HEVC (11 à 37 Mio par seek, spikes S2 et 1.2a). Un lecteur neuf, positionné une seule fois, ne fuit pas (mesure ci-dessous). Le lecteur ne sélectionne que le flux vidéo (les autres pistes s'accumuleraient sans être lues).
+- **Un seul fil lit le tube** : le décodage et l'attente d'un emplacement ne cachent jamais un seek ou la fermeture du tube au décodeur.
+- **Diagnostic** : `--diag <fichier>` (développement : tests et mise au point) ajoute une ligne `code= at= hresult=` (aucun chemin, aucun nom) **avant** d'annoncer `Error`, car le principal tue le fils à la lecture de l'`Error`. La sortie d'erreur du fils est fermée par le lanceur.
+- **Codes d'erreur** (`error.rs`) : conteneur ou codec que MF ne prend pas en charge : `UnsupportedFormat` (un en-tête assez abîmé pour n'être plus reconnu donne la même réponse, MF ne les distingue pas) ; lecture refusée par la poignée : `OpenFailed` ; le reste à l'ouverture ou à la lecture : `CorruptMedia` ; adaptateur introuvable : `GpuMismatch` ; périphérique, texture partagée ou fence refusés : `GpuSharingUnsupported` ; image démesurée : `LimitExceeded`.
+
+## Mesures (PC fixe, Windows 11, RTX 5070 Ti et Radeon intégré, 2026-12-11)
+
+Le décodage tourne sous `Policies::STRICT` (pas de processus fils, pas de DLL distante, CFG) et `SetDefaultDllDirectories` dans **tous** les tests de `decodage.rs` : **Media Foundation, D3D11, DXVA et le partage de textures par poignée NT fonctionnent sous les trois politiques** (complète la mesure de 1.3, qui ne couvrait pas D3D11 ni le partage ; wgpu / D3D12 reste pour 1.6).
+
+### C4 : 1000 seeks (`given_1000_seeks_on_*`)
+
+Positions pseudo-aléatoires (graine fixe) dans 600 images 1080p60 ; chaque seek attend, contrôle (numéro d'image et couleurs relus sur le GPU) puis rend la première image de la nouvelle époque. Mémoire privée validée (`PagefileUsage`) et poignées du **fils**, après 20 seeks d'échauffement.
+
+| | H.264 1080p60 | HEVC 1080p60 |
+|---|---|---|
+| Durée des 1000 seeks | 23 s | 19 s |
+| Mémoire après 20 seeks | 215,0 Mio | 202,6 Mio |
+| Mémoire après 1000 seeks | 222,3 Mio (+7,3) | 204,2 Mio (+1,6) |
+| Poignées après 20 seeks | 689 | 714 |
+| Poignées après 1000 seeks | 693 (+4) | 1701 (+987) |
+| Pour comparaison (S2, `SetCurrentPosition`) | +18 à +25 Mio par 100 boucles | +11 Mio par seek |
+
+- **Seuils des tests** : H.264, croissance mémoire inférieure à **16 Mio** (4 passes : +4,5 à +9,4) et poignées **+12 au plus** (4 passes : +1 à +6, le bruit des fils de Media Foundation) ; HEVC, mémoire inférieure à **16 Mio** (mesuré 1,6) et poignées **1,2 par seek au plus**.
+- **Fuite de poignées en HEVC, non corrigée** : exactement une poignée perdue par seek (987 pour 980), comme au micro-spike 1.2a. La cause est dans Media Foundation ou l'extension HEVC, pas dans notre `IStream` (le compteur de flux vivants revient à zéro) ni dans le pool. À une poignée par seek, 16 millions de seeks seraient nécessaires pour atteindre la limite de Windows : sans conséquence pratique, mais le principal pourra relancer le décodeur après quelques milliers de seeks (décision de 1.7).
+
+### Fichiers corrompus (C9, C10)
+
+- **Troncatures** d'une vraie vidéo (un octet en moins, 90 %, 50 %, 10 %, 32 octets, vide) : 6 sur 6 donnent une erreur typée (`CorruptMedia` ou `UnsupportedFormat`), jamais un blocage. Le `moov` est à la fin du fichier : sans lui, rien ne se lit.
+- **Corpus de 1.5** (`utsushi-analyze`, feature `corpus`) : 748 fichiers générés (le défaut rejoue un échantillon sur quatre, 187 fichiers, 40 s ; `UTSUSHI_CORPUS_ALL=1` les rejoue tous). **Les 747 fichiers rejoués donnent 747 erreurs typées** (157 s), aucun blocage, aucun décodeur sorti sans erreur annoncée ; un fichier fabriqué (`stsd` de 4 Gio) a été retiré par l'antivirus du poste dès son écriture : le test le signale et en tolère au plus 5.
+- **60 mutations à graine fixe** d'une vraie vidéo H.264 : 37 erreurs typées, 23 lectures menées au bout (Media Foundation relit des images abîmées sans rien annoncer : le contenu d'une image décodée n'est pas garanti, seule la sécurité du processus l'est), 0 blocage, 0 sortie sans erreur.
+
+### Adaptateurs (C12)
+
+- LUID inconnu : `GpuMismatch`, sans toucher au fichier (test de CI).
+- Les deux adaptateurs matériels du poste (RTX 5070 Ti, Radeon intégré) décodent, partagent et annoncent leur LUID, images justes.
+- WARP (adaptateur logiciel de Windows) : `GpuSharingUnsupported` (partage par poignée NT refusé), pas de repli (D2). Le contrôle du LUID du **principal** et la comparaison de la description réelle des textures relèvent de 1.6.
+
+## Tests
+
+| Fichier | Nombre | Où |
+|---|---|---|
+| `src/**` (unitaires : `IStream`, classement des erreurs, taille d'affichage, arguments) | 23 | CI |
+| `tests/protocole.rs` (arguments, poignée de main, bruit sur le tube, poignée invalide, message inattendu) | 6 | CI |
+| `tests/decodage.rs` (C1, C3, C4, C5, C6, C12, pool plein) | 16, dont 1 (LUID inconnu) en CI | **local** pour les 15 autres (`#[ignore]`) |
+| `tests/corrompus.rs` (C9, C10) | 3 | **local** (`#[ignore]`) |
+
+Les tests marqués `#[ignore]` exigent un GPU, que le runner GitHub n'a pas (décision de moyens : #20). Ils tournent avec `scripts/verify.ps1` (étape « tests GPU (locaux) », `cargo test -p utsushi-media -- --ignored`). Les vidéos de synthèse (H.264 et HEVC, 640 x 360 à 3840 x 2160) sont encodées par Media Foundation au premier besoin et gardées dans `target/tmp` : aucun fichier dans le dépôt, aucun média réel. Le principal de test lance le vrai `utsushi-decode` par le vrai superviseur, duplique les poignées de textures et de fence depuis le fils, relit les pixels pour les comparer au motif de synthèse (couleurs de référence à 14 niveaux, numéro d'image dans les 16 cases du bas) : une image fausse, une matrice fausse ou une zone décalée fait échouer le test (contrôle vérifié par `…the_announced_matrix_reproduces_the_reference_colors`, qui exige que la mauvaise matrice soit détectée).
+
+## Non vérifié
+
+- **Contenu réel** : seulement des vidéos de synthèse encodées par Media Foundation (GOP, B-frames et débit non maîtrisés, faciles à coder) ; ni MP4 réel d'un autre encodeur (x264, x265, caméra), ni fragmenté, ni 10 bits (P010), HDR, entrelacé, fréquence variable, rotation ou changement de résolution en cours de flux (refusé : `UnsupportedFormat`).
+- **Matrice H.264 sans VUI d'un autre encodeur** : le cas `Unknown` est éprouvé avec un fichier de synthèse sans matrice déclarée, pas avec un vrai fichier.
+- **Autres GPU et pilotes** (Intel, anciennes générations), poste sans extension HEVC, Windows 10, perte du périphérique GPU (TDR, #26).
+- **C17 sur le vrai décodeur** : `restrict_dll_search` est la première instruction de `main` (relu), mais le test de la DLL canari de 1.3 tourne sur le faux fils, pas sur `utsushi-decode`.
+- **Fence en `GENERIC_ALL`** (comme S2, ouverte par D3D12) : non resserrée ; à voir avec 1.6.
+- **AppContainer** (lot 2), attente de la fence côté GPU et import dans wgpu / D3D12 (1.6), fuite de poignées HEVC (cause non cherchée).
