@@ -115,6 +115,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     keyboard_reaches_every_function(&main, &wiring);
     focus_survives_the_disappearance_of_a_control(&main, &wiring);
     the_video_area_is_never_a_focus_stop(&main);
+    clearing_the_recents_asks_first(&main);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     languages_switch_hot_and_never_show_an_empty_text(&main);
 }
@@ -122,27 +123,27 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
 // --- C21 ---------------------------------------------------------------------------------------------------------
 
 fn focus_order_of_the_main_window(main: &MainWindow) {
-    // Aucun fichier : le bouton du centre, puis « Ouvrir » de la barre du bas ; lecture, position et plein écran
-    // sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
+    // Aucun fichier : le bouton du centre, puis « Ouvrir » et « Préférences » de la barre du bas ; lecture, position
+    // et plein écran sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
     main.set_screen(0);
-    assert_eq!(tab_cycle(main, 10), ["open-file", "open"], "état vide");
+    assert_eq!(tab_cycle(main, 10), ["open-file", "open", "preferences"], "état vide");
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);
-    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "fullscreen"], "vidéo");
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"], "vidéo");
 
     // Maj+Tab parcourt le même ordre à l'envers, depuis la fenêtre jusqu'au dernier arrêt.
     main.invoke_focus_window();
     let mut backwards = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         press_back_tab(main.window());
         backwards.push(focused_main(main));
     }
-    assert_eq!(backwards, ["fullscreen", "play-pause", "open", "position"], "Maj+Tab");
+    assert_eq!(backwards, ["fullscreen", "preferences", "play-pause", "open", "position"], "Maj+Tab");
 
     // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
     main.set_screen(3);
-    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open"], "erreur");
+    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open", "preferences"], "erreur");
 
     // L'ordre est stable : deux tours donnent la même suite.
     main.set_screen(2);
@@ -155,7 +156,7 @@ fn keyboard_reaches_every_function(main: &MainWindow, wiring: &Wiring) {
     // seek (flèches, Début, Fin), plein écran (F11), ouvrir (Ctrl+O), préférences (Ctrl+virgule).
     main.set_screen(2);
     wiring.model.borrow_mut().started(60_000_000);
-    for stop in ["position", "open", "play-pause", "fullscreen"] {
+    for stop in ["position", "open", "play-pause", "preferences", "fullscreen"] {
         main.invoke_focus_window();
         while focused_main(main) != stop {
             press(main.window(), Key::Tab);
@@ -228,6 +229,45 @@ fn the_video_area_is_never_a_focus_stop(main: &MainWindow) {
         }
     }
     main.set_screen(0);
+}
+
+/// « Effacer la liste » (écran vide) est une action destructrice : elle demande confirmation, comme le panneau.
+fn clearing_the_recents_asks_first(main: &MainWindow) {
+    let cleared = Rc::new(std::cell::Cell::new(0));
+    let counter = cleared.clone();
+    main.on_clear_recents(move || counter.set(counter.get() + 1));
+    let rows = [("a.mkv", "hier"), ("b.mkv", "aujourd'hui")]
+        .map(|(name, when)| utsushi_ui::RecentRow { name: name.into(), when: when.into() });
+    main.set_recents(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    main.set_screen(0);
+
+    let go_to = |stop: &str| {
+        main.invoke_focus_window();
+        for _ in 0..12 {
+            if focused_main(main) == stop {
+                return;
+            }
+            press(main.window(), Key::Tab);
+        }
+        panic!("arrêt « {stop} » introuvable");
+    };
+    // Un appui sur le bouton ne vide rien : la confirmation apparaît.
+    go_to("clear-recents");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 0, "effacé sans confirmation");
+    // Annuler ne vide rien non plus, et le bouton revient.
+    go_to("clear-cancel");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 0, "effacé après « Annuler »");
+    go_to("clear-recents");
+    press(main.window(), Key::Return);
+    // Confirmer vide, une seule fois.
+    go_to("clear-confirm");
+    press(main.window(), Key::Return);
+    assert_eq!(cleared.get(), 1, "« Effacer » n'a pas vidé la liste");
+    go_to("clear-recents");
+
+    main.set_recents(slint::ModelRc::default());
 }
 
 fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
@@ -327,6 +367,32 @@ fn every_text(main: &MainWindow) -> Vec<String> {
     all
 }
 
+/// Le panneau des préférences, les messages de données et la note de reprise (1.9) suivent la langue, à chaud.
+fn panel_texts_follow_the_language(main: &MainWindow) {
+    let texts = main.global::<Texts>();
+    // Les noms des langues s'écrivent dans leur propre langue, quelle que soit celle de l'interface.
+    assert_eq!((texts.get_language_french().as_str(), texts.get_language_english().as_str()), ("Français", "English"));
+    assert_eq!(texts.get_preferences(), "Preferences");
+    assert_eq!(texts.invoke_notice("".into(), 0, "".into()), "");
+    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into()), "Playback resumed at 00:08.");
+    let both = texts.invoke_notice("BT.601".into(), 480, "00:08".into());
+    assert!(both.contains("BT.601") && both.ends_with(" Playback resumed at 00:08."), "{both}");
+    // Chaque code de panneau et de faute dit quelque chose de différent (le dernier sert de repli).
+    let notes: Vec<_> = (1..=5).map(|code| texts.invoke_pref_note(code).to_string()).collect();
+    let faults: Vec<_> = (1..=10).map(|code| texts.invoke_fault(code).to_string()).collect();
+    for list in [&notes, &faults] {
+        let distinct: std::collections::BTreeSet<_> = list.iter().collect();
+        assert_eq!(distinct.len(), list.len(), "{list:?}");
+        assert!(list.iter().all(|text| !text.trim().is_empty()));
+    }
+    // Aucun chemin ni contenu de fichier : ces textes sont ceux du catalogue, sans paramètre.
+    assert!(notes.iter().chain(&faults).all(|text| !text.contains('{') && !text.contains('\\')));
+    Language::French.apply().expect("français");
+    assert_eq!(texts.get_preferences(), "Préférences");
+    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into()), "Lecture reprise à 00:08.");
+    Language::English.apply().expect("anglais");
+}
+
 fn languages_switch_hot_and_never_show_an_empty_text(main: &MainWindow) {
     let bar = BarWindow::new().expect("barre");
     let french = every_text(main);
@@ -344,6 +410,8 @@ fn languages_switch_hot_and_never_show_an_empty_text(main: &MainWindow) {
         main.global::<Texts>().invoke_matrix_notice("BT.709".into(), 1080).as_str(),
         "Colours: BT.709 matrix chosen from the picture size (1080 lines), the file does not declare one."
     );
+
+    panel_texts_follow_the_language(main);
 
     // Un genre d'erreur inconnu retombe sur l'erreur interne, lisible dans les deux langues.
     let unknown = main.global::<Texts>().invoke_error_title("genre-inconnu".into());

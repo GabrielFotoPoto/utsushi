@@ -74,4 +74,85 @@ export global Texts {
         if (kind == "display-fault") { return @tr("" => "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
+
+    // --- Preferences, reprise, recents (sous-lot 1.9) ---
+    // Les noms des langues sont ecrits dans leur propre langue : ils ne se traduisent pas.
+    out property <string> language-french: "Français";
+    out property <string> language-english: "English";
+    // Symbole de la case cochée : pas un mot, il ne se traduit pas.
+    out property <string> check-mark: "✓";
+    out property <string> preferences: @tr("" => "Préférences");
+    out property <string> pref-language: @tr("" => "Langue");
+    out property <string> language-system: @tr("" => "Langue du système");
+    out property <string> pref-theme: @tr("" => "Thème");
+    out property <string> theme-dark: @tr("" => "Sombre");
+    out property <string> theme-light: @tr("" => "Clair");
+    out property <string> theme-high-contrast: @tr("" => "Contraste élevé");
+    out property <string> pref-matrix: @tr("" => "Matrice de couleur");
+    out property <string> matrix-auto: @tr("" => "Automatique (d'après la taille de l'image)");
+    out property <string> matrix-601: @tr("" => "BT.601 (définition standard)");
+    out property <string> matrix-709: @tr("" => "BT.709 (haute définition)");
+    out property <string> matrix-hint: @tr("" => "S'applique à la lecture en cours et aux suivantes.");
+    out property <string> pref-privacy: @tr("" => "Vie privée");
+    out property <string> pref-resume: @tr("" => "Reprendre la lecture là où elle s'est arrêtée");
+    out property <string> pref-recents: @tr("" => "Garder la liste des fichiers récents");
+    out property <string> pref-private: @tr("" => "Mode privé");
+    out property <string> private-hint: @tr("" => "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session.");
+    out property <string> erase-history: @tr("" => "Effacer l'historique...");
+    out property <string> erase-confirm: @tr("" => "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés.");
+    out property <string> erase: @tr("" => "Effacer");
+    out property <string> cancel: @tr("" => "Annuler");
+    out property <string> reset-settings: @tr("" => "Réinitialiser les réglages...");
+    out property <string> reset-confirm: @tr("" => "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?");
+    out property <string> reset: @tr("" => "Réinitialiser");
+    out property <string> close-preferences: @tr("" => "Fermer les préférences");
+    out property <string> recents-disabled: @tr("" => "Les fichiers récents sont désactivés.");
+    out property <string> recents-none: @tr("" => "Aucun fichier récent.");
+    out property <string> recents-title: @tr("" => "Fichiers récents");
+    out property <string> fewer-files: @tr("" => "Moins de fichiers");
+    out property <string> more-files: @tr("" => "Afficher les autres fichiers");
+    out property <string> clear-confirm: @tr("" => "Effacer la liste des fichiers récents ? Les positions de reprise sont conservées.");
+    out property <string> clear-list: @tr("" => "Effacer la liste");
+    out property <string> first-use: @tr("" => "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences.");
+    out property <string> understood: @tr("" => "Compris");
+    out property <string> storage-notice: @tr("" => "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents.");
+    out property <string> faulty-notice: @tr("" => "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé.");
+    out property <string> replace-file: @tr("" => "Remplacer le fichier");
+    out property <string> private-badge: @tr("" => "Mode privé : rien n'est enregistré");
+
+    // Reponse du panneau a un reglage ou un effacement : 1 mode prive, 2 fichier illisible conserve,
+    // 3 ecriture impossible, 4 donnees effacees, 5 reglages reinitialises.
+    public pure function pref-note(code: int) -> string {
+        if (code == 1) { return @tr("" => "Mode privé : ce réglage ne sera pas conservé."); }
+        if (code == 2) { return @tr("" => "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé."); }
+        if (code == 3) { return @tr("" => "Les réglages n'ont pas pu être enregistrés."); }
+        if (code == 4) { return @tr("" => "Les données ont été effacées."); }
+        return @tr("" => "Les réglages ont été réinitialisés.");
+    }
+
+    // Raison pour laquelle le fichier de preferences est illisible (code stable `fault_code`, jamais son contenu).
+    public pure function fault(code: int) -> string {
+        if (code == 1) { return @tr("" => "Le fichier de préférences est trop gros."); }
+        if (code == 2) { return @tr("" => "Le fichier de préférences n'a pas pu être lu."); }
+        if (code == 3) { return @tr("" => "Le fichier de préférences n'est pas du texte."); }
+        if (code == 4) { return @tr("" => "Le fichier de préférences est mal formé ou tronqué."); }
+        if (code == 5) { return @tr("" => "Le fichier de préférences répète un réglage."); }
+        if (code == 6) { return @tr("" => "Le fichier de préférences n'indique pas sa version."); }
+        if (code == 7) { return @tr("" => "La version du fichier de préférences est illisible."); }
+        if (code == 8) { return @tr("" => "Le fichier de préférences vient d'une autre version d'Utsushi."); }
+        if (code == 9) { return @tr("" => "Le fichier de préférences contient un réglage inconnu."); }
+        return @tr("" => "Le fichier de préférences contient une valeur hors des bornes.");
+    }
+
+    // Note sous la zone video : matrice devinee (C5) et/ou reprise de la lecture (C25), a la suite l'une de l'autre.
+    public pure function notice(matrix: string, lines: int, resume: string) -> string {
+        if (matrix == "" && resume == "") { return ""; }
+        if (matrix == "") { return resume-notice(resume); }
+        if (resume == "") { return matrix-notice(matrix, lines); }
+        return matrix-notice(matrix, lines) + " " + resume-notice(resume);
+    }
+
+    pure function resume-notice(time: string) -> string {
+        return @tr("" => "Lecture reprise à {}.", time);
+    }
 }

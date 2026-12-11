@@ -1,0 +1,886 @@
+//! Données locales de l'application (sous-lot 1.9, branchement) : relie le stockage (`utsushi-store`) à ce que la
+//! fenêtre décide et montre, **sans fenêtre** (testé avec un dossier temporaire).
+//!
+//! Ce module tient les règles de l'interface qui ne sont pas celles du stockage : quand une reprise est proposée,
+//! quand une position est gardée ou oubliée, comment un réglage du panneau devient un réglage enregistré, quels codes
+//! de message la fenêtre traduit. Aucun chemin n'y entre dans un message : seuls des codes et des noms de fichier
+//! affichés à l'utilisateur lui-même (liste des récents), jamais journalisés (C29).
+
+use std::path::{Path, PathBuf};
+
+use utsushi_store::{
+    ColorChoice, Event, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme,
+    default_dir, resume::MAX_POSITION_SECS,
+};
+
+/// En deçà de cette position, une reprise n'est ni gardée ni proposée (le début du fichier suffit).
+pub const RESUME_MIN_SECS: u32 = 5;
+/// À moins de cette durée de la fin, la lecture est considérée comme terminée : la position est oubliée.
+pub const RESUME_END_MARGIN_SECS: u32 = 5;
+
+const MICROS: i64 = 1_000_000;
+
+/// Position où reprendre un fichier de `duration_us`, d'après la position gardée. `None` : repartir du début.
+pub fn resume_target_us(saved_secs: u32, duration_us: i64) -> Option<i64> {
+    let target = i64::from(saved_secs) * MICROS;
+    let usable = saved_secs >= RESUME_MIN_SECS && target + i64::from(RESUME_END_MARGIN_SECS) * MICROS <= duration_us;
+    usable.then_some(target)
+}
+
+/// Ce qu'il faut faire de la position d'un fichier qu'on quitte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// Garder cette position (secondes).
+    Keep(u32),
+    /// Oublier la position : fin du flux, début ou fin du fichier, durée inconnue.
+    Forget,
+}
+
+/// Décide de la position à garder en quittant un fichier (fermeture, autre fichier, fin du flux).
+pub fn on_leave(position_us: i64, duration_us: i64, ended: bool) -> Leave {
+    let secs = u32::try_from(position_us.max(0) / MICROS).unwrap_or(u32::MAX);
+    let near_end = position_us + i64::from(RESUME_END_MARGIN_SECS) * MICROS > duration_us;
+    if ended || duration_us <= 0 || near_end || !(RESUME_MIN_SECS..=MAX_POSITION_SECS).contains(&secs) {
+        Leave::Forget
+    } else {
+        Leave::Keep(secs)
+    }
+}
+
+/// Un réglage modifié dans le panneau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Language(Language),
+    Theme(Theme),
+    Color(ColorChoice),
+    Resume(bool),
+    Recents(bool),
+    Private(bool),
+}
+
+impl Change {
+    /// Traduit ce que le panneau envoie (nom du réglage, valeur) ; `None` pour un nom ou une valeur inconnus.
+    pub fn from_panel(name: &str, value: i32) -> Option<Change> {
+        let flag = || match value {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        match name {
+            "language" => Some(Change::Language(match value {
+                0 => Language::Auto,
+                1 => Language::French,
+                2 => Language::English,
+                _ => return None,
+            })),
+            "theme" => Some(Change::Theme(match value {
+                0 => Theme::Dark,
+                1 => Theme::Light,
+                2 => Theme::HighContrast,
+                _ => return None,
+            })),
+            "matrix" => Some(Change::Color(match value {
+                0 => ColorChoice::Auto,
+                1 => ColorChoice::Bt601,
+                2 => ColorChoice::Bt709,
+                _ => return None,
+            })),
+            "resume" => flag().map(Change::Resume),
+            "recents" => flag().map(Change::Recents),
+            "private" => flag().map(Change::Private),
+            _ => None,
+        }
+    }
+
+    fn apply_to(self, prefs: &mut Preferences) {
+        match self {
+            Change::Language(language) => prefs.language = language,
+            Change::Theme(theme) => prefs.theme = theme,
+            Change::Color(color) => prefs.color_matrix = color,
+            Change::Resume(on) => prefs.resume = on,
+            Change::Recents(on) => prefs.recents = on,
+            Change::Private(on) => prefs.private_mode = on,
+        }
+    }
+}
+
+/// Pourquoi un réglage appliqué n'a pas été écrit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSaved {
+    /// Mode privé : rien n'est écrit pendant la session.
+    PrivateMode,
+    /// Le fichier de préférences refusé attend la décision de l'utilisateur.
+    FaultyFile,
+}
+
+/// Résultat d'une modification de réglage : toujours appliquée à la session, écrite ou non.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    Written,
+    NotSaved(NotSaved),
+    /// L'écriture a échoué (disque plein, droits...) : le réglage reste appliqué à la session.
+    Failed,
+}
+
+/// Retour affiché dans le panneau (code traduit par la fenêtre, 0 : rien). Aucun texte ne porte de chemin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelNote {
+    None,
+    PrivateNotKept,
+    FaultyFileKept,
+    SaveFailed,
+    Erased,
+    Reset,
+}
+
+impl PanelNote {
+    pub fn code(self) -> i32 {
+        match self {
+            PanelNote::None => 0,
+            PanelNote::PrivateNotKept => 1,
+            PanelNote::FaultyFileKept => 2,
+            PanelNote::SaveFailed => 3,
+            PanelNote::Erased => 4,
+            PanelNote::Reset => 5,
+        }
+    }
+}
+
+impl From<Saved> for PanelNote {
+    fn from(saved: Saved) -> Self {
+        match saved {
+            Saved::Written => PanelNote::None,
+            Saved::NotSaved(NotSaved::PrivateMode) => PanelNote::PrivateNotKept,
+            Saved::NotSaved(NotSaved::FaultyFile) => PanelNote::FaultyFileKept,
+            Saved::Failed => PanelNote::SaveFailed,
+        }
+    }
+}
+
+/// Code de message d'un fichier de préférences refusé (la fenêtre le traduit ; 1 à 10, 0 : aucun).
+pub fn fault_code(fault: Option<PrefsFault>) -> i32 {
+    match fault {
+        None => 0,
+        Some(PrefsFault::TooLarge) => 1,
+        Some(PrefsFault::Unreadable) => 2,
+        Some(PrefsFault::NotText) => 3,
+        Some(PrefsFault::Malformed) => 4,
+        Some(PrefsFault::DuplicateKey) => 5,
+        Some(PrefsFault::VersionMissing) => 6,
+        Some(PrefsFault::VersionInvalid) => 7,
+        Some(PrefsFault::VersionOther) => 8,
+        Some(PrefsFault::UnknownKey) => 9,
+        Some(PrefsFault::OutOfRange) => 10,
+    }
+}
+
+/// Une ligne de la liste des récents, telle que l'écran vide la montre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentItem {
+    pub path: PathBuf,
+    /// Nom du fichier seul (affiché à l'utilisateur, jamais journalisé).
+    pub name: String,
+    pub opened_at: u64,
+}
+
+/// Le stockage et les règles de l'interface qui s'y appliquent.
+pub struct Data {
+    /// `None` : le dossier des données est introuvable, la session est en mode privé et rien n'est écrit.
+    store: Option<Store>,
+    /// Réglages de la session quand il n'y a pas de stockage (le mode privé y reste vrai).
+    memory: Preferences,
+}
+
+impl Data {
+    pub fn new(store: Store) -> Data {
+        Data { store: Some(store), memory: Preferences::default() }
+    }
+
+    /// Sans dossier de données : réglages par défaut en mémoire, mode privé pour la session, rien n'est écrit.
+    fn unavailable() -> Data {
+        Data { store: None, memory: Preferences { private_mode: true, ..Preferences::default() } }
+    }
+
+    /// Ouvre le stockage dans `dir` (aucun dossier ni fichier créé tant que rien n'est à écrire). Un dossier
+    /// introuvable (`Err`) ne bloque pas le démarrage : voir [`Data::storage_unavailable`].
+    pub fn from_dir(dir: Result<PathBuf, StoreError>, now: u64) -> Data {
+        dir.map_or_else(|_| Data::unavailable(), |dir| Data::new(Store::open(dir, now)))
+    }
+
+    /// Ouvre le stockage dans `%LOCALAPPDATA%\Utsushi\`.
+    pub fn open_default(now: u64) -> Data {
+        Data::from_dir(default_dir(), now)
+    }
+
+    /// Le dossier des données est introuvable : la session est en mode privé, l'interface le dit.
+    pub fn storage_unavailable(&self) -> bool {
+        self.store.is_none()
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        self.store.as_ref().map_or(self.memory, |store| *store.preferences())
+    }
+
+    /// Le message de première utilisation (C25) doit s'afficher.
+    pub fn first_use_pending(&self) -> bool {
+        self.store.as_ref().is_some_and(Store::first_use_pending)
+    }
+
+    /// Le fichier de préférences a été refusé : valeurs par défaut en mémoire, rien d'enregistré (C32, C43).
+    pub fn fault(&self) -> Option<PrefsFault> {
+        self.store.as_ref().and_then(Store::prefs_fault)
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.store.as_ref().is_none_or(Store::is_private)
+    }
+
+    /// La liste des récents a un sens (option active, hors mode privé) : sinon l'écran dit qu'elle est désactivée.
+    pub fn recents_enabled(&self) -> bool {
+        self.preferences().recents && !self.is_private()
+    }
+
+    pub fn recents(&self) -> Vec<RecentItem> {
+        let Some(store) = &self.store else { return Vec::new() };
+        store
+            .recents()
+            .iter()
+            .map(|entry| {
+                let path = PathBuf::from(&entry.path);
+                let name = path.file_name().map_or_else(|| entry.path.clone(), |n| n.to_string_lossy().into_owned());
+                RecentItem { path, name, opened_at: entry.opened_at }
+            })
+            .collect()
+    }
+
+    /// Applique un réglage à la session et l'écrit si les règles le permettent (C31).
+    pub fn apply(&mut self, change: Change) -> Saved {
+        let mut prefs = self.preferences();
+        change.apply_to(&mut prefs);
+        let Some(store) = &mut self.store else {
+            // Sans dossier, le mode privé ne se quitte pas : sinon on laisserait croire que quelque chose est gardé.
+            self.memory = Preferences { private_mode: true, ..prefs };
+            return Saved::NotSaved(NotSaved::PrivateMode);
+        };
+        match store.set_preferences(prefs) {
+            Ok(outcome) => saved(outcome),
+            Err(_) => Saved::Failed,
+        }
+    }
+
+    /// « Compris » : le message de première utilisation ne reviendra plus (le fichier de préférences est écrit).
+    pub fn acknowledge_first_use(&mut self) -> Saved {
+        self.with_store(|store| store.acknowledge_first_use().map_or(Saved::Failed, saved))
+    }
+
+    /// Décision de l'utilisateur : remplacer le fichier refusé par les réglages en cours (C32).
+    pub fn replace_faulty_file(&mut self, now: u64) -> Saved {
+        self.with_store(|store| store.replace_faulty_preferences(now).map_or(Saved::Failed, saved))
+    }
+
+    /// Ce que fait une opération d'écriture quand il n'y a pas de dossier de données : rien, en mode privé.
+    fn with_store(&mut self, operation: impl FnOnce(&mut Store) -> Saved) -> Saved {
+        self.store.as_mut().map_or(Saved::NotSaved(NotSaved::PrivateMode), operation)
+    }
+
+    /// « Réinitialiser les réglages », après confirmation (C33). `false` : le fichier n'a pas pu être supprimé.
+    pub fn reset(&mut self, now: u64) -> bool {
+        match &mut self.store {
+            Some(store) => store.reset_preferences(now).is_ok(),
+            None => {
+                self.memory = Data::unavailable().memory;
+                true
+            }
+        }
+    }
+
+    pub fn clear_recents(&mut self) -> bool {
+        self.store.as_mut().is_none_or(|store| store.clear_recents().is_ok())
+    }
+
+    /// « Effacer l'historique », après confirmation : la liste des récents, les positions de reprise **et la clé
+    /// locale** (C27, C28). Les réglages restent. `false` : un fichier n'a pas pu être supprimé.
+    pub fn erase_history(&mut self) -> bool {
+        self.store.as_mut().is_none_or(|store| store.erase_playback_data().is_ok())
+    }
+
+    /// Un fichier vient de démarrer : il entre dans les récents, et la position où reprendre est rendue (C25).
+    /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin, mais
+    /// un événement fixe va au journal.
+    pub fn on_started(&mut self, path: &Path, duration_us: i64, now: u64) -> Option<i64> {
+        let store = self.store.as_mut()?;
+        if store.note_opened(path, now).is_err() {
+            store.report(Event::OperationFailed("recent"));
+        }
+        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+    }
+
+    /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.
+    pub fn on_leave(&mut self, path: &Path, position_us: i64, duration_us: i64, ended: bool, now: u64) {
+        let Some(store) = &mut self.store else { return };
+        let (what, done) = match on_leave(position_us, duration_us, ended) {
+            Leave::Keep(secs) => ("resume-save", store.save_position(path, secs, now).map(|_| ())),
+            Leave::Forget => ("resume-clear", store.clear_position(path)),
+        };
+        if done.is_err() {
+            store.report(Event::OperationFailed(what));
+        }
+    }
+
+    /// La langue choisie n'a pas pu être appliquée : le texte courant reste, l'événement va au journal.
+    pub fn language_not_applied(&mut self) {
+        if let Some(store) = &self.store {
+            store.report(Event::LanguageNotApplied);
+        }
+    }
+}
+
+fn saved(outcome: SaveOutcome) -> Saved {
+    match outcome {
+        SaveOutcome::Written => Saved::Written,
+        SaveOutcome::NotWritten(NotWritten::PrivateMode) => Saved::NotSaved(NotSaved::PrivateMode),
+        SaveOutcome::NotWritten(NotWritten::FaultyFileKept) => Saved::NotSaved(NotSaved::FaultyFile),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Heure fixe des tests (secondes Unix, janvier 2027).
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 24 * 3600;
+    const SECOND: i64 = 1_000_000;
+    const DURATION: i64 = 600 * SECOND;
+    /// Chemin fictif : son nom est un marqueur qu'aucun fichier de données ni message ne doit contenir en clair
+    /// (hors liste des récents, qui le contient par nature).
+    const MARKER: &str = "ZZ-TEST-film-secret";
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("utsushi-data-test-{}-{n}", std::process::id())).join("Utsushi"))
+        }
+
+        fn data(&self, now: u64) -> Data {
+            Data::new(Store::open(self.0.clone(), now))
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .map(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        fn read(&self, name: &str) -> Vec<u8> {
+            fs::read(self.0.join(name)).expect("lecture")
+        }
+
+        fn put(&self, name: &str, bytes: &[u8]) {
+            fs::create_dir_all(&self.0).expect("dossier");
+            fs::write(self.0.join(name), bytes).expect("écriture");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Some(root) = self.0.parent() {
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    fn film() -> PathBuf {
+        PathBuf::from(format!(r"C:\Videos\{MARKER}.mp4"))
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        let lower: Vec<u8> = haystack.iter().map(u8::to_ascii_lowercase).collect();
+        lower.windows(needle.len()).any(|w| w == needle.to_ascii_lowercase().as_bytes())
+    }
+
+    // --- Échecs signalés au journal, sans chemin (C29) ---
+
+    /// Un chemin avec un caractère de contrôle : le stockage refuse de l'enregistrer.
+    fn unrecordable() -> PathBuf {
+        PathBuf::from(format!(r"C:\Videos\{MARKER}") + "\n.mp4")
+    }
+
+    fn log_text(dir: &TempDir) -> String {
+        String::from_utf8_lossy(&dir.read("utsushi.log")).into_owned()
+    }
+
+    #[test]
+    fn given_a_recent_file_that_cannot_be_recorded_when_it_starts_then_a_fixed_event_is_logged_without_the_path() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        // Un caractère de contrôle : le stockage refuse ce chemin (le fichier se lit quand même).
+        let hostile = unrecordable();
+        assert_eq!(data.on_started(&hostile, DURATION, NOW), None);
+        let log = log_text(&dir);
+        assert!(log.contains("operation-failed recent"), "{log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+    }
+
+    #[test]
+    fn given_a_position_that_cannot_be_written_when_the_file_is_left_then_a_fixed_event_is_logged() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        // Un dossier à la place du fichier de reprise : l'écriture atomique échoue.
+        fs::create_dir_all(dir.0.join("resume.dat")).expect("dossier");
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        let log = log_text(&dir);
+        assert!(log.contains("operation-failed resume-save"), "{log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+    }
+
+    #[test]
+    fn given_a_language_that_cannot_be_applied_when_reported_then_a_fixed_event_is_logged_and_nothing_in_private_mode()
+    {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.language_not_applied();
+        assert!(log_text(&dir).contains("language-not-applied"));
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.language_not_applied();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    // --- Politique de reprise (C25) ---
+
+    #[test]
+    fn given_a_saved_position_when_the_file_starts_then_playback_resumes_there_unless_it_is_too_close_to_an_end() {
+        assert_eq!(resume_target_us(120, DURATION), Some(120 * SECOND));
+        assert_eq!(resume_target_us(RESUME_MIN_SECS, DURATION), Some(5 * SECOND));
+        assert_eq!(resume_target_us(RESUME_MIN_SECS - 1, DURATION), None, "début : rien à reprendre");
+        assert_eq!(resume_target_us(595, DURATION), Some(595 * SECOND), "5 s avant la fin : encore proposé");
+        assert_eq!(resume_target_us(596, DURATION), None, "à moins de 5 s de la fin");
+        assert_eq!(resume_target_us(120, 60 * SECOND), None, "fichier devenu plus court que la position gardée");
+        assert_eq!(resume_target_us(120, 0), None);
+        assert_eq!(resume_target_us(120, -1), None);
+    }
+
+    #[test]
+    fn given_a_position_when_the_file_is_left_then_it_is_kept_only_in_the_middle_of_the_video() {
+        assert_eq!(on_leave(120 * SECOND, DURATION, false), Leave::Keep(120));
+        assert_eq!(on_leave(120_900_000, DURATION, false), Leave::Keep(120), "secondes entières");
+        assert_eq!(on_leave(3 * SECOND, DURATION, false), Leave::Forget, "au début");
+        assert_eq!(on_leave(596 * SECOND, DURATION, false), Leave::Forget, "à la fin");
+        assert_eq!(on_leave(120 * SECOND, DURATION, true), Leave::Forget, "fin du flux atteinte");
+        assert_eq!(on_leave(120 * SECOND, 0, false), Leave::Forget, "durée inconnue");
+        assert_eq!(on_leave(-5, DURATION, false), Leave::Forget);
+        let week = i64::from(MAX_POSITION_SECS) * SECOND;
+        assert_eq!(on_leave(week + 60 * SECOND, week * 2, false), Leave::Forget, "au-delà de la borne du stockage");
+    }
+
+    // --- Réglages du panneau (C31) ---
+
+    #[test]
+    fn given_the_panel_values_when_translated_then_each_known_setting_is_found_and_the_rest_is_refused() {
+        assert_eq!(Change::from_panel("language", 1), Some(Change::Language(Language::French)));
+        assert_eq!(Change::from_panel("theme", 2), Some(Change::Theme(Theme::HighContrast)));
+        assert_eq!(Change::from_panel("matrix", 1), Some(Change::Color(ColorChoice::Bt601)));
+        assert_eq!(Change::from_panel("resume", 0), Some(Change::Resume(false)));
+        assert_eq!(Change::from_panel("recents", 1), Some(Change::Recents(true)));
+        assert_eq!(Change::from_panel("private", 1), Some(Change::Private(true)));
+        for (name, value) in [("language", 3), ("theme", -1), ("matrix", 9), ("resume", 2), ("volume", 0), ("", 0)] {
+            assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
+        }
+    }
+
+    #[test]
+    fn given_a_first_run_when_the_player_starts_then_the_defaults_apply_and_no_file_exists() {
+        let dir = TempDir::new();
+        let data = dir.data(NOW);
+        let prefs = data.preferences();
+        assert_eq!(prefs, Preferences::default());
+        assert!(prefs.resume && prefs.recents && !prefs.private_mode);
+        assert!(data.first_use_pending() && data.fault().is_none());
+        assert!(dir.names().is_empty(), "ouvrir ne crée rien : {:?}", dir.names());
+    }
+
+    #[test]
+    fn given_settings_changed_when_the_player_is_relaunched_then_the_choices_are_found() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        for change in [
+            Change::Language(Language::English),
+            Change::Theme(Theme::Light),
+            Change::Color(ColorChoice::Bt709),
+            Change::Resume(false),
+            Change::Recents(false),
+        ] {
+            assert_eq!(data.apply(change), Saved::Written, "{change:?}");
+        }
+        let again = dir.data(NOW + DAY).preferences();
+        assert_eq!(again.language, Language::English);
+        assert_eq!(again.theme, Theme::Light);
+        assert_eq!(again.color_matrix, ColorChoice::Bt709);
+        assert!(!again.resume && !again.recents && !again.private_mode);
+    }
+
+    #[test]
+    fn given_the_private_mode_when_settings_change_then_nothing_is_written_and_the_user_is_told() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.apply(Change::Private(true)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(data.is_private());
+        assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.preferences().theme, Theme::Light, "appliqué à la session");
+        let _ = data.on_started(&film(), DURATION, NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert!(dir.names().is_empty(), "mode privé : aucun fichier, trouvé {:?}", dir.names());
+        assert!(!data.recents_enabled() && data.recents().is_empty());
+        assert_eq!(PanelNote::from(Saved::NotSaved(NotSaved::PrivateMode)), PanelNote::PrivateNotKept);
+    }
+
+    #[test]
+    fn given_the_private_mode_left_when_a_setting_changes_then_the_current_settings_are_written_again() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Private(true));
+        data.apply(Change::Theme(Theme::Light));
+        assert_eq!(data.apply(Change::Private(false)), Saved::Written);
+        assert_eq!(dir.data(NOW).preferences().theme, Theme::Light);
+    }
+
+    // --- Premier lancement (C25) ---
+
+    #[test]
+    fn given_the_first_use_message_when_acknowledged_then_the_file_is_written_and_the_message_never_returns() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(data.first_use_pending());
+        assert_eq!(data.acknowledge_first_use(), Saved::Written);
+        assert!(!data.first_use_pending());
+        assert_eq!(dir.names(), ["preferences.toml"]);
+        assert!(!dir.data(NOW + DAY).first_use_pending());
+    }
+
+    #[test]
+    fn given_the_first_use_message_in_private_mode_when_acknowledged_then_nothing_is_written_and_it_comes_back() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Private(true));
+        assert_eq!(data.acknowledge_first_use(), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(dir.names().is_empty());
+        assert!(dir.data(NOW + DAY).first_use_pending());
+    }
+
+    // --- Lecture : récents et reprise (C25 à C28) ---
+
+    #[test]
+    fn given_a_default_install_when_a_file_is_played_and_closed_then_resume_and_recent_are_kept_without_a_clear_path() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.on_started(&film(), DURATION, NOW), None, "première fois : pas de reprise");
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 150);
+        let mut names = dir.names();
+        names.sort();
+        assert_eq!(names, ["recent.dat", "resume.dat", "resume.key"]);
+        assert!(!contains(&dir.read("resume.dat"), MARKER), "C27 : aucun nom en clair dans la reprise");
+        assert!(!contains(&dir.read("resume.key"), MARKER));
+        let mut again = dir.data(NOW + DAY);
+        let recents = again.recents();
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].name, format!("{MARKER}.mp4"));
+        assert_eq!(recents[0].path, film());
+        assert_eq!(again.on_started(&film(), DURATION, NOW + DAY), Some(120 * SECOND), "reprise à l'ouverture");
+    }
+
+    #[test]
+    fn given_the_end_of_the_stream_when_the_file_is_left_then_its_position_is_forgotten() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW);
+        assert_eq!(data.on_started(&film(), DURATION, NOW), Some(120 * SECOND));
+        data.on_leave(&film(), DURATION, DURATION, true, NOW + 10);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 20), None, "relu jusqu'au bout : on repart du début");
+    }
+
+    #[test]
+    fn given_resume_off_when_a_file_is_played_then_no_resume_file_or_key_is_created_but_recents_still_work() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Resume(false));
+        let _ = data.on_started(&film(), DURATION, NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert_eq!(dir.names(), ["preferences.toml", "recent.dat"]);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None);
+    }
+
+    #[test]
+    fn given_recents_off_when_a_file_is_played_then_no_recent_file_exists_and_the_list_says_it_is_disabled() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Recents(false));
+        let _ = data.on_started(&film(), DURATION, NOW);
+        assert_eq!(dir.names(), ["preferences.toml"]);
+        assert!(!data.recents_enabled() && data.recents().is_empty());
+    }
+
+    #[test]
+    fn given_recents_turned_off_when_the_list_was_full_then_the_file_is_erased_at_once() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let _ = data.on_started(&film(), DURATION, NOW);
+        assert!(dir.names().contains(&"recent.dat".to_owned()));
+        data.apply(Change::Recents(false));
+        assert!(!dir.names().contains(&"recent.dat".to_owned()));
+    }
+
+    #[test]
+    fn given_old_entries_when_the_player_starts_then_resume_older_than_365_days_is_not_offered() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW);
+        let mut later = dir.data(NOW + 366 * DAY);
+        assert_eq!(later.on_started(&film(), DURATION, NOW + 366 * DAY), None, "C28 : purgée au démarrage");
+    }
+
+    #[test]
+    fn given_twelve_files_when_opened_then_ten_recents_are_kept_most_recent_first() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        for n in 0..12u64 {
+            let _ = data.on_started(Path::new(&format!(r"C:\Videos\ZZ-TEST-{n:02}.mp4")), DURATION, NOW + n);
+        }
+        let names: Vec<String> = data.recents().into_iter().map(|r| r.name).collect();
+        assert_eq!(names.len(), 10);
+        assert_eq!(names[0], "ZZ-TEST-11.mp4");
+        assert_eq!(names[9], "ZZ-TEST-02.mp4");
+    }
+
+    #[test]
+    fn given_an_unrecordable_path_when_the_file_starts_then_playback_goes_on_and_nothing_is_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let long = PathBuf::from(format!(r"C:\{}.mp4", "a".repeat(2000)));
+        assert_eq!(data.on_started(&long, DURATION, NOW), None);
+        assert!(data.recents().is_empty());
+        assert!(!dir.names().contains(&"recent.dat".to_owned()));
+    }
+
+    // --- Effacement ---
+
+    #[test]
+    fn given_the_clear_buttons_when_pressed_then_the_list_the_resume_entries_and_the_key_are_gone() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let _ = data.on_started(&film(), DURATION, NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert!(data.clear_recents());
+        assert_eq!(dir.names(), ["resume.dat", "resume.key"], "la liste seule est effacée");
+        assert!(data.erase_history());
+        assert!(!dir.names().iter().any(|n| n.starts_with("resume") || n == "recent.dat"), "{:?}", dir.names());
+        assert!(data.recents().is_empty());
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None);
+    }
+
+    // --- Préférences refusées (C32, C43) et réinitialisation (C33) ---
+
+    #[test]
+    fn given_a_hostile_preferences_file_when_the_player_starts_then_defaults_apply_nothing_is_recorded_and_the_file_stays()
+     {
+        let hostile: [(&[u8], i32); 5] = [
+            (b"version = 1\ntheme = \"neon\"\n", 10),
+            (b"version = 1\nsurprise = 3\n", 9),
+            (b"theme = \"dark\"\n", 6),
+            (b"version = 99\n", 8),
+            (b"version = 1\ntheme = \"da", 4),
+        ];
+        for (bytes, code) in hostile {
+            let dir = TempDir::new();
+            dir.put("preferences.toml", bytes);
+            let mut data = dir.data(NOW);
+            assert_eq!(fault_code(data.fault()), code, "{bytes:?}");
+            assert_eq!(data.preferences(), Preferences::default());
+            let _ = data.on_started(&film(), DURATION, NOW);
+            data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+            assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::NotSaved(NotSaved::FaultyFile));
+            assert_eq!(dir.read("preferences.toml"), bytes, "le fichier fautif n'est pas écrasé");
+            assert_eq!(dir.names(), ["preferences.toml", "utsushi.log"], "rien n'est enregistré avant la décision");
+            assert!(!contains(&dir.read("utsushi.log"), MARKER), "C29 : le journal ne porte aucun chemin");
+        }
+    }
+
+    #[test]
+    fn given_a_too_big_preferences_file_when_the_player_starts_then_it_is_refused_with_the_matching_code() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", &vec![b'#'; 17 * 1024]);
+        assert_eq!(fault_code(dir.data(NOW).fault()), 1);
+    }
+
+    #[test]
+    fn given_the_faulty_file_when_the_user_decides_to_replace_it_then_it_is_written_and_recording_resumes() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 99\n");
+        let mut data = dir.data(NOW);
+        assert_eq!(data.replace_faulty_file(NOW), Saved::Written);
+        assert_eq!(fault_code(data.fault()), 0);
+        assert!(contains(&dir.read("preferences.toml"), "version = 1"));
+        let _ = data.on_started(&film(), DURATION, NOW);
+        assert!(dir.names().contains(&"recent.dat".to_owned()));
+    }
+
+    #[test]
+    fn given_a_faulty_file_when_the_message_is_closed_without_deciding_then_the_file_is_still_not_overwritten() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"n'importe quoi");
+        let mut data = dir.data(NOW);
+        let _ = data.acknowledge_first_use();
+        assert_eq!(dir.read("preferences.toml"), b"n'importe quoi");
+        assert!(data.fault().is_some(), "la décision reste à prendre");
+    }
+
+    #[test]
+    fn given_the_reset_when_confirmed_then_the_file_is_deleted_and_the_defaults_return_without_restart() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Theme(Theme::Light));
+        data.apply(Change::Color(ColorChoice::Bt601));
+        assert!(dir.names().contains(&"preferences.toml".to_owned()));
+        assert!(data.reset(NOW));
+        assert_eq!(data.preferences(), Preferences::default());
+        assert!(!dir.names().contains(&"preferences.toml".to_owned()));
+        assert!(data.first_use_pending());
+    }
+
+    #[test]
+    fn given_a_faulty_file_when_reset_then_the_file_is_deleted_and_the_fault_is_gone() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 99\n");
+        let mut data = dir.data(NOW);
+        assert!(data.reset(NOW));
+        assert_eq!(fault_code(data.fault()), 0);
+        assert_eq!(dir.names(), ["utsushi.log"], "seul le journal du refus reste (sans chemin)");
+    }
+
+    // --- C29 : aucun chemin dans les messages ---
+
+    #[test]
+    fn given_every_code_when_listed_then_the_codes_are_distinct_and_no_text_carries_a_path() {
+        use std::collections::HashSet;
+        let faults = [
+            PrefsFault::TooLarge,
+            PrefsFault::Unreadable,
+            PrefsFault::NotText,
+            PrefsFault::Malformed,
+            PrefsFault::DuplicateKey,
+            PrefsFault::VersionMissing,
+            PrefsFault::VersionInvalid,
+            PrefsFault::VersionOther,
+            PrefsFault::UnknownKey,
+            PrefsFault::OutOfRange,
+        ];
+        let codes: HashSet<i32> = faults.iter().map(|f| fault_code(Some(*f))).collect();
+        assert_eq!(codes.len(), faults.len());
+        assert!(codes.iter().all(|c| (1..=10).contains(c)));
+        let notes = [
+            PanelNote::None,
+            PanelNote::PrivateNotKept,
+            PanelNote::FaultyFileKept,
+            PanelNote::SaveFailed,
+            PanelNote::Erased,
+            PanelNote::Reset,
+        ];
+        assert_eq!(notes.iter().map(|n| n.code()).collect::<HashSet<_>>().len(), notes.len());
+        // Les messages venus du stockage restent des textes fixes, sans chemin.
+        for error in [StoreError::NotRecordable, StoreError::OutOfRange, StoreError::NoDataDir] {
+            assert!(!error.to_string().contains(MARKER));
+        }
+    }
+
+    // --- Effacer l'historique (RGPD) ---
+
+    #[test]
+    fn given_a_full_history_when_it_is_erased_then_the_list_the_resume_entries_and_the_key_are_gone_but_not_the_settings()
+     {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Theme(Theme::Light));
+        let _ = data.on_started(&film(), DURATION, NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert!(dir.names().contains(&"resume.key".to_owned()));
+        assert!(data.erase_history());
+        assert_eq!(dir.names(), ["preferences.toml"], "tout l'historique, la clé comprise, et rien d'autre");
+        assert!(data.recents().is_empty());
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None, "plus de reprise");
+        assert_eq!(data.preferences().theme, Theme::Light, "les réglages restent");
+    }
+
+    #[test]
+    fn given_an_empty_history_when_it_is_erased_then_nothing_fails_and_no_file_is_created() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(data.erase_history());
+        assert!(dir.names().is_empty());
+    }
+
+    // --- Dossier de données introuvable : mode privé pour la session ---
+
+    #[test]
+    fn given_no_data_folder_when_the_player_starts_then_it_runs_in_private_mode_and_says_so() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert!(data.storage_unavailable() && data.is_private());
+        assert!(data.preferences().private_mode);
+        assert!(!data.first_use_pending(), "rien ne pourrait être acquitté");
+        assert_eq!(fault_code(data.fault()), 0);
+        assert!(!data.recents_enabled() && data.recents().is_empty());
+        let dir = TempDir::new();
+        let usable = Data::from_dir(Ok(dir.0.clone()), NOW);
+        assert!(!usable.storage_unavailable());
+        // Un fichier lu et fermé : rien n'est écrit, rien n'est repris, la lecture n'est pas gênée.
+        assert_eq!(data.on_started(&film(), DURATION, NOW), None);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None);
+        assert!(data.recents().is_empty());
+    }
+
+    #[test]
+    fn given_no_data_folder_when_settings_change_then_they_apply_to_the_session_only_and_the_private_mode_stays() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.preferences().theme, Theme::Light);
+        assert_eq!(data.apply(Change::Private(false)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(
+            data.is_private(),
+            "sans dossier, quitter le mode privé ferait croire que quelque chose est enregistré"
+        );
+        assert_eq!(data.acknowledge_first_use(), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.replace_faulty_file(NOW), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(data.reset(NOW) && data.erase_history() && data.clear_recents());
+        assert_eq!(data.preferences().theme, Theme::Dark, "la réinitialisation revient aux défauts, en mode privé");
+        assert!(data.is_private());
+    }
+
+    #[test]
+    fn given_the_unavailable_storage_when_its_state_is_shown_then_nothing_carries_a_path() {
+        let data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        let shown = format!("{:?}", data.preferences());
+        assert!(!shown.contains('\\') && !shown.contains("Users"), "{shown}");
+        assert!(!StoreError::NoDataDir.to_string().contains('\\'));
+    }
+
+    #[test]
+    fn given_a_failing_store_when_a_setting_changes_then_it_is_applied_to_the_session_and_reported_as_failed() {
+        // Le « dossier » de données est un fichier : toute écriture échoue.
+        let dir = TempDir::new();
+        dir.put("occupe", b"x");
+        let mut data = Data::new(Store::open(dir.0.join("occupe"), NOW));
+        assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::Failed);
+        assert_eq!(data.preferences().theme, Theme::Light);
+        assert_eq!(PanelNote::from(Saved::Failed), PanelNote::SaveFailed);
+    }
+}

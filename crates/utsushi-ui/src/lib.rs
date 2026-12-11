@@ -31,7 +31,7 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, Texts};
+pub use view::{BarWindow, MainWindow, RecentRow, Texts};
 
 use slint::{Color, ComponentHandle};
 
