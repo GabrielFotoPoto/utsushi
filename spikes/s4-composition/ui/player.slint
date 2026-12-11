@@ -1,0 +1,169 @@
+// Spike S4 : fenêtre de lecteur avec une zone vidéo. Jetable, ce n'est PAS la maquette de l'interface finale.
+// Composants (Theme, FocusRing, Button, Bar) repris de S3 (spikes/s3-ui/ui/player.slint), liste des pistes retirée.
+
+export global Theme {
+    in property <color> background: #101418;
+    in property <color> surface: #1c232b;
+    in property <color> text: #f2f5f8;
+    in property <color> accent: #5cb8ff;
+    in property <color> focus-ring: #ffd23f;
+    in property <length> font-size: 16px;
+    in property <length> radius: 6px;
+    in property <length> spacing: 12px;
+    in property <length> control-height: 44px;
+    in property <length> focus-width: 3px;
+}
+
+component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    border-width: root.shown ? Theme.focus-width : 0px;
+    border-color: Theme.focus-ring;
+    border-radius: Theme.radius;
+}
+
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    in property <string> caption: label;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    callback clicked();
+    callback expand-requested();
+    public function take-focus() { fs.focus(); }
+    min-width: max(Theme.control-height, t.preferred-width + 2 * Theme.spacing);
+    height: Theme.control-height;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    t := Text { text: root.caption; color: Theme.text; font-size: Theme.font-size; accessible-role: none; }
+    TouchArea { clicked => { root.clicked(); } }
+    fs := FocusScope {
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-description: root.description;
+        accessible-expandable: root.expandable;
+        accessible-expanded: root.expanded;
+        accessible-action-default => { root.clicked(); }
+        accessible-action-expand => { root.expand-requested(); }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    FocusRing { shown: fs.has-focus; }
+}
+
+// Curseur : valeur 0..1 exposée par accessible-value (Slint la convertit en valeur numérique).
+component Bar inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in-out property <float> value;
+    in property <float> step: 1;
+    callback changed(float);
+    height: Theme.control-height;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    Rectangle {
+        y: parent.height / 2 - 4px; height: 8px; border-radius: 4px;
+        width: parent.width * (root.value - root.minimum) / (root.maximum - root.minimum);
+        background: Theme.accent;
+    }
+    ta := TouchArea { clicked => { root.changed(root.minimum + max(0, min(1, ta.mouse-x / root.width)) * (root.maximum - root.minimum)); } }
+    fs := FocusScope {
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-description: root.description;
+        accessible-value: root.value;
+        accessible-value-minimum: root.minimum;
+        accessible-value-maximum: root.maximum;
+        accessible-value-step: root.step;
+        accessible-action-set-value(v) => { root.changed(max(root.minimum, min(root.maximum, v.to-float()))); }
+        accessible-action-increment => { root.changed(min(root.maximum, root.value + root.step)); }
+        accessible-action-decrement => { root.changed(max(root.minimum, root.value - root.step)); }
+        key-pressed(e) => {
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.changed(min(root.maximum, root.value + root.step)); return accept; }
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.changed(max(root.minimum, root.value - root.step)); return accept; }
+            if (e.text == Key.Home) { root.changed(root.minimum); return accept; }
+            if (e.text == Key.End) { root.changed(root.maximum); return accept; }
+            reject
+        }
+    }
+    FocusRing { shown: fs.has-focus; }
+}
+
+export component PlayerWindow inherits Window {
+    title: "Utsushi S4 (spike)";
+    min-width: 640px;
+    min-height: 360px;
+    preferred-width: 1000px;
+    preferred-height: 640px;
+    background: Theme.background;
+
+    in-out property <bool> playing: true;
+    in-out property <float> position;
+    in-out property <float> volume: 80;
+    // Option (a) : l'image vient d'une texture wgpu dans la scène Slint. Option (b) : fenêtre fille native par-dessus.
+    in property <bool> native-video;
+    in property <image> video-frame;
+    in property <string> info: "Débit : 1,2 Mb/s";
+    callback toggle-play();
+    callback seek(float);
+    callback set-volume(float);
+    // Rectangle de la zone vidéo en pixels logiques (utile à l'option b pour placer la fenêtre fille).
+    callback video-rect(length, length, length, length);
+
+    out property <length> vx: video-area.absolute-position.x;
+    out property <length> vy: video-area.absolute-position.y;
+    out property <length> vw: video-area.width;
+    out property <length> vh: video-area.height;
+    changed vx => { root.video-rect(vx, vy, vw, vh); }
+    changed vy => { root.video-rect(vx, vy, vw, vh); }
+    changed vw => { root.video-rect(vx, vy, vw, vh); }
+    changed vh => { root.video-rect(vx, vy, vw, vh); }
+
+    VerticalLayout {
+        padding: Theme.spacing;
+        spacing: Theme.spacing;
+
+        Text { text: "Utsushi S4 (spike)"; color: Theme.text; font-size: Theme.font-size * 1.4; accessible-role: text; }
+        // Zone vidéo : décorative pour l'accessibilité (le titre et les contrôles portent le sens).
+        video-area := Rectangle {
+            background: black;
+            border-radius: Theme.radius;
+            vertical-stretch: 1;
+            if !root.native-video: Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.video-frame;
+                image-fit: contain;
+            }
+        }
+        Text { text: root.info; color: Theme.text; font-size: Theme.font-size; accessible-role: text; accessible-live-region: polite; }
+        Bar {
+            label: "Position de lecture";
+            description: "00:03 sur 04:00";
+            maximum: 240;
+            step: 5;
+            value: root.position;
+            changed(v) => { root.seek(v); }
+        }
+        HorizontalLayout {
+            spacing: Theme.spacing;
+            Button {
+                label: root.playing ? "Pause" : "Lecture";
+                caption: root.playing ? "||" : "|>";
+                clicked => { root.toggle-play(); }
+            }
+            Bar {
+                horizontal-stretch: 1;
+                label: "Volume";
+                description: "80 %";
+                maximum: 100;
+                step: 5;
+                value: root.volume;
+                changed(v) => { root.set-volume(v); }
+            }
+        }
+    }
+}
