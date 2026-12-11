@@ -1,0 +1,586 @@
+//! Le rendu : importe le pool de textures NV12 et la fence du décodeur dans wgpu DX12, convertit en RGB avec la
+//! matrice voulue et présente sur une surface dédiée (fenêtre fille) ou, sans fenêtre, sur une cible hors écran
+//! relisible (tests, `--verify`).
+//!
+//! **Qui tient quoi** : une texture montrée (`show`) reste tenue tant qu'elle peut être redessinée (pause,
+//! redimensionnement) ; elle n'est rendue (`take_releasable`) qu'une fois remplacée **et** lue en entier par le
+//! GPU. Un seek (`quiesce_for_seek`) abandonne tout avant l'`Open` (`docs/IPC.md`).
+
+use crate::d3d::{self, Event, SourceProcess};
+use crate::error::RenderError;
+use crate::geometry::{Rect, fit_rect};
+use crate::gpu::{AdapterChoice, Gpu, new_instance};
+use crate::matrix::{ColorSetting, ResolvedMatrix, resolve, shader_params};
+use crate::validate::{check_luid, check_slot, check_texture};
+use std::num::NonZeroIsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use utsushi_ipc::{ColorMatrix, Message, PoolInit};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+
+/// Format de sortie unique : tous les chemins (fenêtre, hors écran) utilisent le même pipeline.
+pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// Délai d'attente d'une fence (C13).
+pub const FENCE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug)]
+pub struct RendererConfig {
+    pub adapter: AdapterChoice,
+    /// Réglage de matrice des préférences (C31).
+    pub color: ColorSetting,
+    pub fence_timeout: Duration,
+}
+
+impl Default for RendererConfig {
+    fn default() -> Self {
+        RendererConfig { adapter: AdapterChoice::Auto, color: ColorSetting::Auto, fence_timeout: FENCE_TIMEOUT }
+    }
+}
+
+/// Fenêtre sur laquelle présenter, en pixels physiques.
+pub struct WindowTarget {
+    hwnd: isize,
+    width: u32,
+    height: u32,
+}
+
+impl WindowTarget {
+    /// # Safety
+    /// `hwnd` doit désigner une fenêtre vivante, qui survit au [`Renderer`] (détruire la fenêtre avant le
+    /// rendu laisse la surface pendante). Voir [`crate::VideoWindow`].
+    #[allow(unsafe_code)]
+    pub unsafe fn from_hwnd(hwnd: isize, width: u32, height: u32) -> WindowTarget {
+        WindowTarget { hwnd, width, height }
+    }
+}
+
+/// Résultat de l'import d'un pool.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolReport {
+    pub width: u32,
+    pub height: u32,
+    pub slots: usize,
+    /// Matrice appliquée et son origine : si [`ResolvedMatrix::must_be_reported`], l'interface le dit (C5).
+    pub matrix: ResolvedMatrix,
+    pub full_range: bool,
+}
+
+/// Emplacement que le principal peut rendre au décodeur par `FrameRelease`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub slot: u32,
+    pub fence_val: u64,
+}
+
+/// Issue d'un `show` ou d'un `redraw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presented {
+    /// Image présentée (ou rendue hors écran quand il n'y a pas de fenêtre).
+    Yes,
+    /// Surface indisponible (fenêtre réduite ou masquée) : rien n'a été dessiné, l'image reste tenue.
+    Skipped,
+}
+
+/// Image relue du GPU : pixels BGRA, lignes jointives.
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Capture {
+    /// Composantes RGB du pixel (x, y).
+    pub fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
+        let o = ((y * self.width + x) * 4) as usize;
+        [self.bgra[o + 2], self.bgra[o + 1], self.bgra[o]]
+    }
+}
+
+struct Slot {
+    /// Garde la texture vivante : wgpu en est propriétaire.
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+struct Pool {
+    slots: Vec<Slot>,
+    fence: ID3D12Fence,
+    width: u32,
+    height: u32,
+    announced: ColorMatrix,
+    full_range: bool,
+    /// Cible hors écran de la taille de la vidéo (capture).
+    target: wgpu::Texture,
+}
+
+/// Image tenue : montrée, pas encore rendue au décodeur.
+struct Held {
+    slot: u32,
+    fence_val: u64,
+    /// Vrai quand le GPU a fini toutes les lectures de la texture.
+    done: Arc<AtomicBool>,
+}
+
+struct Surface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+}
+
+pub struct Renderer {
+    // Ordre des champs = ordre de destruction : la surface avant le périphérique.
+    surface: Option<Surface>,
+    pool: Option<Pool>,
+    current: Option<Held>,
+    retired: Vec<Held>,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params: wgpu::Buffer,
+    color: ColorSetting,
+    fence_timeout: Duration,
+    event: Option<Event>,
+    gpu: Gpu,
+}
+
+fn gpu_error(what: &str, e: impl std::fmt::Display) -> RenderError {
+    RenderError::Gpu(format!("{what} : {e}"))
+}
+
+impl Renderer {
+    /// Ouvre le GPU et, si `window` est donnée, la surface. Sans fenêtre : rendu hors écran (tests).
+    pub fn new(config: RendererConfig, window: Option<WindowTarget>) -> Result<Renderer, RenderError> {
+        let instance = new_instance();
+        let surface = window.map(|w| create_surface(&instance, &w).map(|s| (s, w.width, w.height))).transpose()?;
+        let gpu = Gpu::open(instance, config.adapter)?;
+        let surface = surface
+            .map(|(s, width, height)| -> Result<Surface, RenderError> {
+                let mut cfg = s
+                    .get_default_config(&gpu.adapter, width.max(1), height.max(1))
+                    .ok_or_else(|| RenderError::Gpu("la surface n'est pas compatible avec ce GPU".into()))?;
+                if !s.get_capabilities(&gpu.adapter).formats.contains(&OUTPUT_FORMAT) {
+                    return Err(RenderError::Gpu("la surface n'accepte pas le format BGRA".into()));
+                }
+                cfg.format = OUTPUT_FORMAT;
+                cfg.view_formats.clear();
+                cfg.present_mode = wgpu::PresentMode::Fifo;
+                s.configure(&gpu.device, &cfg);
+                Ok(Surface { surface: s, config: cfg })
+            })
+            .transpose()?;
+
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nv12"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(OUTPUT_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut renderer = Renderer {
+            surface,
+            pool: None,
+            current: None,
+            retired: Vec::new(),
+            pipeline,
+            layout,
+            sampler,
+            params,
+            color: config.color,
+            fence_timeout: config.fence_timeout,
+            event: None,
+            gpu,
+        };
+        // Première image : noire, tout de suite (une fenêtre fille neuve resterait blanche, piège 1 de S4).
+        renderer.redraw()?;
+        Ok(renderer)
+    }
+
+    /// LUID de l'adaptateur retenu : le principal le donne au décodeur (C12).
+    pub fn luid(&self) -> u64 {
+        self.gpu.luid
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.gpu.name
+    }
+
+    /// Importe le pool annoncé : refuse un autre adaptateur avant toute duplication (C12), ouvre la fence et
+    /// chaque texture, compare chaque description réelle à l'annonce (C16), puis résout la matrice (C5).
+    pub fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
+        self.check_device()?;
+        if self.pool.is_some() {
+            return Err(RenderError::PoolAlreadyImported);
+        }
+        check_luid(pool.luid, self.gpu.luid)?;
+        // Les bornes du contrat s'appliquent aussi à cet appelant : le pool vient du fils.
+        Message::PoolInit(pool.clone()).validate().map_err(|e| RenderError::InvalidAnnouncement(e.to_string()))?;
+
+        let size = wgpu::Extent3d { width: pool.width, height: pool.height, depth_or_array_layers: 1 };
+        let texture_desc = wgpu::TextureDescriptor {
+            label: Some("pool"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::NV12,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let (fence, slots) = self
+            .gpu
+            .with_raw_device(|raw| -> Result<(ID3D12Fence, Vec<Slot>), RenderError> {
+                let fence = d3d::import_fence(raw, source, pool.fence)?;
+                let mut slots = Vec::with_capacity(pool.handles.len());
+                for (i, handle) in pool.handles.iter().enumerate() {
+                    let (resource, desc) = d3d::import_texture(raw, source, i, *handle)?;
+                    check_texture(i, pool.width, pool.height, &desc)?;
+                    let texture = self.gpu.texture_from_shared(resource, &texture_desc);
+                    let view = |aspect, format| {
+                        texture.create_view(&wgpu::TextureViewDescriptor {
+                            aspect,
+                            format: Some(format),
+                            ..Default::default()
+                        })
+                    };
+                    let luma = view(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
+                    let chroma = view(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+                    let bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&luma) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma) },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                            wgpu::BindGroupEntry { binding: 3, resource: self.params.as_entire_binding() },
+                        ],
+                    });
+                    slots.push(Slot { _texture: texture, bind_group });
+                }
+                Ok((fence, slots))
+            })
+            .ok_or_else(|| RenderError::Gpu("pas de périphérique DX12".into()))??;
+        self.take_gpu_error()?;
+
+        let target = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OUTPUT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let report_slots = slots.len();
+        self.pool = Some(Pool {
+            slots,
+            fence,
+            width: pool.width,
+            height: pool.height,
+            announced: pool.matrix,
+            full_range: pool.full_range,
+            target,
+        });
+        let matrix = self.apply_color();
+        Ok(PoolReport {
+            width: pool.width,
+            height: pool.height,
+            slots: report_slots,
+            matrix,
+            full_range: pool.full_range,
+        })
+    }
+
+    /// Change le réglage de matrice (préférences) ; l'image courante est redessinée avec. Renvoie la matrice
+    /// appliquée, ou `None` s'il n'y a pas de pool.
+    pub fn set_color_setting(&mut self, setting: ColorSetting) -> Result<Option<ResolvedMatrix>, RenderError> {
+        self.color = setting;
+        if self.pool.is_none() {
+            return Ok(None);
+        }
+        let resolved = self.apply_color();
+        self.redraw()?;
+        Ok(Some(resolved))
+    }
+
+    fn apply_color(&mut self) -> ResolvedMatrix {
+        let pool = self.pool.as_ref().expect("pool importé");
+        let resolved = resolve(pool.announced, self.color, pool.width, pool.height);
+        let bytes = shader_params(resolved.matrix, pool.full_range);
+        self.gpu.queue.write_buffer(&self.params, 0, &bytes);
+        resolved
+    }
+
+    /// Montre l'image de l'emplacement `slot` : attend sa fence au plus [`FENCE_TIMEOUT`] (C13), la dessine
+    /// et la présente. L'image précédemment montrée est mise de côté pour être rendue (`take_releasable`).
+    pub fn show(&mut self, slot: u32, fence_val: u64) -> Result<Presented, RenderError> {
+        self.check_device()?;
+        let pool = self.pool.as_ref().ok_or(RenderError::SlotOutOfPool { slot, pool_len: 0 })?;
+        let index = check_slot(slot, pool.slots.len())?;
+        d3d::wait_fence(&pool.fence, fence_val, self.fence_timeout, &mut self.event)?;
+        let (presented, done) = self.draw(Some(index))?;
+        let held = Held { slot, fence_val, done };
+        if let Some(old) = self.current.replace(held) {
+            self.retired.push(old);
+        }
+        Ok(presented)
+    }
+
+    /// Redessine l'image courante (redimensionnement, fenêtre exposée, pause), ou du noir s'il n'y en a pas.
+    pub fn redraw(&mut self) -> Result<Presented, RenderError> {
+        self.check_device()?;
+        let index = self.current.as_ref().map(|c| c.slot as usize);
+        let (presented, done) = self.draw(index)?;
+        if let Some(current) = self.current.as_mut() {
+            // Les lectures se terminent dans l'ordre de la file : la dernière soumission suffit.
+            current.done = done;
+        }
+        Ok(presented)
+    }
+
+    /// Nouvelle taille de la surface, en pixels physiques ; sans effet à taille nulle (fenêtre réduite).
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if let Some(s) = self.surface.as_mut()
+            && (s.config.width, s.config.height) != (width, height)
+        {
+            (s.config.width, s.config.height) = (width, height);
+            s.surface.configure(&self.gpu.device, &s.config);
+        }
+        self.redraw().map(drop)
+    }
+
+    /// Emplacements dont le GPU a fini de lire la texture : à rendre au décodeur (`FrameRelease`).
+    pub fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError> {
+        self.check_device()?;
+        self.gpu.device.poll(wgpu::PollType::Poll).map_err(|e| gpu_error("sondage du GPU", e))?;
+        let mut out = Vec::new();
+        self.retired.retain(|h| {
+            let done = h.done.load(Ordering::Acquire);
+            if done {
+                out.push(Release { slot: h.slot, fence_val: h.fence_val });
+            }
+            !done
+        });
+        Ok(out)
+    }
+
+    /// À appeler **avant** d'émettre l'`Open` d'un seek (`docs/IPC.md`) : attend la fin de tout rendu en cours,
+    /// puis oublie toutes les images tenues, que le fils peut réécrire dès qu'il traite l'`Open`. L'écran reste
+    /// noir jusqu'à la première image de la nouvelle époque.
+    pub fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
+        self.check_device()?;
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+        self.current = None;
+        self.retired.clear();
+        self.redraw().map(drop)
+    }
+
+    /// Abandonne le pool (fin de session ou nouveau fichier) : le prochain `import_pool` est permis.
+    pub fn release_pool(&mut self) -> Result<(), RenderError> {
+        self.quiesce_for_seek()?;
+        self.pool = None;
+        Ok(())
+    }
+
+    /// Relit l'image courante à la taille de la vidéo (vérification, tests) : la dessine hors écran avec le
+    /// même pipeline, donc le même shader et la même matrice qu'à l'écran.
+    pub fn capture(&mut self) -> Result<Capture, RenderError> {
+        self.check_device()?;
+        let pool = self.pool.as_ref().ok_or(RenderError::NothingToShow)?;
+        let current = self.current.as_ref().ok_or(RenderError::NothingToShow)?;
+        let (width, height) = (pool.width, pool.height);
+        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relecture"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view = pool.target.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(Rect { x: 0, y: 0, width, height }),
+            Some(&pool.slots[current.slot as usize].bind_group),
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pool.target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+        rx.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {
+            bgra.extend_from_slice(&row[..(width * 4) as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        self.take_gpu_error()?;
+        Ok(Capture { width, height, bgra })
+    }
+
+    /// Détruit le périphérique : simule une perte (test de l'erreur lisible).
+    #[doc(hidden)]
+    pub fn destroy_device_for_test(&self) {
+        self.gpu.device.destroy();
+    }
+
+    fn check_device(&self) -> Result<(), RenderError> {
+        match self.gpu.faults.lost() {
+            Some(why) => Err(RenderError::DeviceLost(why)),
+            None => self.take_gpu_error(),
+        }
+    }
+
+    fn take_gpu_error(&self) -> Result<(), RenderError> {
+        match self.gpu.faults.take_error() {
+            Some(why) => Err(RenderError::Gpu(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Dessine `slot` (ou du noir) sur la surface. Sans surface : rien à dessiner, la lecture est immédiate.
+    fn draw(&mut self, slot: Option<usize>) -> Result<(Presented, Arc<AtomicBool>), RenderError> {
+        let finished = || Arc::new(AtomicBool::new(true));
+        let Some(surface) = self.surface.as_ref() else {
+            return Ok((Presented::Yes, finished()));
+        };
+        let frame = match surface.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // Surface périmée (changement d'écran, mode d'affichage) : une seule reconfiguration.
+                surface.surface.configure(&self.gpu.device, &surface.config);
+                match surface.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                    _ => return Ok((Presented::Skipped, finished())),
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok((Presented::Skipped, finished()));
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(RenderError::Gpu("surface invalide".into()));
+            }
+        };
+        let (bind_group, viewport) = match (&self.pool, slot) {
+            (Some(pool), Some(i)) => (
+                Some(&pool.slots[i].bind_group),
+                fit_rect(pool.width, pool.height, surface.config.width, surface.config.height),
+            ),
+            _ => (None, None),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.encode_pass(&mut encoder, &view, viewport, bind_group);
+        self.gpu.queue.submit([encoder.finish()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = done.clone();
+        self.gpu.queue.on_submitted_work_done(move || signal.store(true, Ordering::Release));
+        drop(view);
+        self.gpu.queue.present(frame);
+        self.take_gpu_error()?;
+        Ok((Presented::Yes, done))
+    }
+
+    /// Une passe : fond noir, puis la vidéo dans `viewport` (bandes noires autour, C7).
+    fn encode_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        viewport: Option<Rect>,
+        bind_group: Option<&wgpu::BindGroup>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let (Some(r), Some(bind_group)) = (viewport, bind_group) {
+            pass.set_viewport(r.x as f32, r.y as f32, r.width as f32, r.height as f32, 0.0, 1.0);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+fn create_surface(instance: &wgpu::Instance, window: &WindowTarget) -> Result<wgpu::Surface<'static>, RenderError> {
+    use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
+    let handle = Win32WindowHandle::new(
+        NonZeroIsize::new(window.hwnd).ok_or_else(|| RenderError::Gpu("fenêtre de la vidéo nulle".into()))?,
+    );
+    // SAFETY : le contrat de `WindowTarget::from_hwnd` impose une fenêtre vivante qui survit au rendu.
+    #[allow(unsafe_code)]
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
+            raw_window_handle: RawWindowHandle::Win32(handle),
+        })
+    }
+    .map_err(|e| gpu_error("surface", e))
+}
