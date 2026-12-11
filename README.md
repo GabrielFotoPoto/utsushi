@@ -10,6 +10,8 @@ Les objectifs, dans les mots de l'utilisateur :
 
 > « Un player simple à utiliser, peu de consommation en ressources, une ergonomie très accessible et le max de sécurité et de respect des données à caractère personnel. Usage perso et pro, licence open source. S'il faut recréer un moteur de A à Z, c'est aussi l'opportunité. »
 
+Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilité RGAA ». Pas de conformité RGAA ni de test avec un lecteur d'écran ; restent les bases utiles à tous (tout au clavier, contrastes lisibles, textes traduits).
+
 ## Documentation
 
 - [Cadrage](docs/CADRAGE.md) : besoins exprimés, piste technique, alternatives écartées, décisions ouvertes.
@@ -28,7 +30,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-media` | processus de décodage, Media Foundation (1.4) |
 | `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
-| `utsushi-ui` | interface Slint, accessibilité, langues (1.7, 1.8) |
+| `utsushi-ui` | interface Slint, clavier, langues (1.7, 1.8) |
 | `utsushi-app` | processus principal, `utsushi.exe` (1.7) |
 
 Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
