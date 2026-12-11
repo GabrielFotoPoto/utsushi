@@ -368,3 +368,16 @@ fn la_surface_d_une_fenetre_fille_affiche_et_suit_les_redimensionnements() {
     drop(child);
     let _ = pattern::BITS;
 }
+
+#[test]
+#[ignore = "GPU matériel requis"]
+fn un_luid_nul_est_refuse_avant_toute_ouverture() {
+    let mut r = renderer(RendererConfig::default());
+    let p = Producer::new(r.luid(), Spec::default()).unwrap();
+    let mut announce = p.pool_init(r.luid());
+    announce.luid = 0;
+    announce.handles = vec![0x7fff_fff0; 1];
+    announce.fence = 0x7fff_fff4;
+    let err = r.import_pool(&announce, SourceProcess::Current).unwrap_err();
+    assert!(matches!(err, RenderError::AdapterMismatch { announced: 0, .. }), "{err}");
+}

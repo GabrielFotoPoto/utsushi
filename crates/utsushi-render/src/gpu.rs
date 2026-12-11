@@ -59,16 +59,23 @@ pub struct Gpu {
     pub faults: Faults,
 }
 
-/// LUID de l'adaptateur DXGI sous-jacent (0 si inconnu).
-pub fn luid_of(adapter: &wgpu::Adapter) -> u64 {
+/// LUID de l'adaptateur DXGI sous-jacent. Une description illisible est une erreur, jamais un LUID de repli : 0
+/// serait pris pour un identifiant valide par une comparaison avec une annonce du fils.
+pub fn luid_of(adapter: &wgpu::Adapter) -> Result<u64, RenderError> {
     // SAFETY : `as_hal` rend la référence DX12 de l'adaptateur, valide tant que `adapter` l'est ; lecture seule.
-    unsafe {
+    let desc = unsafe {
         adapter
             .as_hal::<Dx12>()
-            .and_then(|hal| hal.raw_adapter().GetDesc().ok())
-            .map(|d| (u64::from(d.AdapterLuid.HighPart as u32) << 32) | u64::from(d.AdapterLuid.LowPart))
-            .unwrap_or(0)
+            .ok_or_else(|| RenderError::Gpu("pas d'adaptateur DX12".into()))?
+            .raw_adapter()
+            .GetDesc()
+            .map_err(|e| RenderError::Gpu(format!("description de l'adaptateur : {e}")))?
+    };
+    let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart);
+    if luid == 0 {
+        return Err(RenderError::Gpu("l'adaptateur n'a pas d'identifiant".into()));
     }
+    Ok(luid)
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -102,7 +109,7 @@ impl Gpu {
         let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
         let hardware = |a: &wgpu::Adapter| a.get_info().device_type != wgpu::DeviceType::Cpu;
         let pick = match choice {
-            AdapterChoice::Luid(luid) => adapters.iter().position(|a| luid_of(a) == luid),
+            AdapterChoice::Luid(luid) => adapters.iter().position(|a| luid_of(a).is_ok_and(|l| l == luid)),
             AdapterChoice::Auto => adapters
                 .iter()
                 .position(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
@@ -149,7 +156,7 @@ impl Gpu {
         };
         sharing.map_err(|why| RenderError::GpuSharingUnsupported(format!("{} : {why}", info.name)))?;
 
-        let luid = luid_of(&adapter);
+        let luid = luid_of(&adapter)?;
         Ok(Gpu { instance, adapter, device, queue, luid, name: info.name, faults })
     }
 }

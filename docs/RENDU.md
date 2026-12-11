@@ -34,6 +34,13 @@ La fenêtre fille se crée, se place et se détruit sur le fil de l'interface ; 
 - Fence jamais signalée : `FenceTimeout` après 2 s, l'état du rendu est intact. L'événement armé est abandonné (pas fermé) après un délai dépassé : D3D12 pourrait le signaler plus tard et fausser l'attente suivante (défaut trouvé par un test).
 - Emplacement hors du pool, second pool : refusés.
 - Aucun message d'erreur n'affiche de valeur brute du fils (LUID, valeurs de poignées).
+- Un LUID nul est refusé (c'est la valeur d'un identifiant absent) ; un adaptateur dont le LUID est illisible fait échouer l'ouverture du rendu au lieu de rendre 0.
+- Le délai d'attente passé à Windows est borné à `u32::MAX - 1` ms : aucune durée ne devient `INFINITE`.
+
+## Limites connues
+
+- **Chaque attente de fence avortée (délai dépassé ou échec d'attente) fuit une poignée** d'événement, volontairement : `SetEventOnCompletion` reste armée et D3D12 pourrait la signaler après une fermeture. L'appelant doit donc arrêter la session sur toute erreur d'attente (`FenceTimeout` ou `Gpu`) : le fils est tué. À vérifier au sous-lot 1.7, qui ne doit jamais réessayer en boucle sur le même rendu.
+- **La fence partagée est signalable par le fils** avant que le GPU ait fini d'écrire la texture. Pire cas : une image déchirée ou mélangée, sans atteinte à la mémoire du principal (il ne fait que lire la texture). Accepté au lot 1.
 
 ## Essai C37 : barre du plein écran dans une fenêtre Slint possédée
 

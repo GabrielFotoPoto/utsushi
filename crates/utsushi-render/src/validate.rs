@@ -68,7 +68,8 @@ pub fn check_texture(slot: usize, width: u32, height: u32, actual: &ResourceDesc
 
 /// Le décodeur doit travailler sur l'adaptateur du principal : sinon refus avant toute ouverture (C12).
 pub fn check_luid(announced: u64, own: u64) -> Result<(), RenderError> {
-    if announced == own { Ok(()) } else { Err(RenderError::AdapterMismatch { announced, own }) }
+    // 0 n'est jamais un LUID valide : c'est la valeur d'un identifiant absent ou illisible.
+    if announced != 0 && announced == own { Ok(()) } else { Err(RenderError::AdapterMismatch { announced, own }) }
 }
 
 /// Un emplacement hors du pool importé est refusé sans être utilisé (C16, défense en profondeur : l'automate
@@ -163,5 +164,19 @@ mod tests {
             assert!(matches!(check_slot(slot, 5), Err(RenderError::SlotOutOfPool { pool_len: 5, .. })), "{slot}");
         }
         assert!(check_slot(0, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests_luid_nul {
+    use super::*;
+
+    #[test]
+    fn le_luid_zero_est_toujours_refuse() {
+        // 0 est la valeur de repli d'un LUID illisible : un décodeur qui l'annonce ne doit jamais passer, même
+        // si le LUID du principal est lui aussi 0 par erreur.
+        assert!(matches!(check_luid(0, 0), Err(RenderError::AdapterMismatch { announced: 0, .. })));
+        assert!(matches!(check_luid(0, 0x1_0000_ABCD), Err(RenderError::AdapterMismatch { .. })));
+        assert!(matches!(check_luid(0x1_0000_ABCD, 0), Err(RenderError::AdapterMismatch { .. })));
     }
 }

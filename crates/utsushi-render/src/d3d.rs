@@ -124,6 +124,22 @@ impl Event {
     }
 }
 
+/// Délai en millisecondes pour `WaitForSingleObject`, jamais `INFINITE` (`u32::MAX`) : une durée démesurée est
+/// ramenée à `u32::MAX - 1` (environ 49 jours) au lieu de bloquer sans fin.
+fn wait_millis(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).min(u32::MAX - 1)
+}
+
+/// Retire l'événement d'une attente qui n'a pas abouti, sans fermer sa poignée. `SetEventOnCompletion` reste armée :
+/// si la fence atteignait `value` plus tard, elle signalerait cet événement et fausserait l'attente suivante, et
+/// D3D12 pourrait le signaler après une fermeture. **Chaque attente avortée fuit donc une poignée** : l'appelant
+/// arrête la session (le fils est tué sur `FenceTimeout`), sans quoi la fuite s'accumulerait.
+fn abandon_event(event: &mut Option<Event>) {
+    if let Some(stale) = event.take() {
+        std::mem::forget(stale);
+    }
+}
+
 /// Attend que `fence` atteigne `value`, au plus `timeout` (C13). `GetCompletedValue` renvoie `u64::MAX` si
 /// le périphérique a été retiré : l'échec se manifeste alors à l'image suivante (perte du périphérique).
 pub fn wait_fence(
@@ -142,19 +158,17 @@ pub fn wait_fence(
         }
         let handle = HANDLE(event.as_ref().map_or(std::ptr::null_mut(), |e| e.0.as_raw_handle()));
         fence.SetEventOnCompletion(value, handle).map_err(|e| RenderError::Gpu(format!("fence : {e}")))?;
-        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        match WaitForSingleObject(handle, millis) {
+        match WaitForSingleObject(handle, wait_millis(timeout)) {
             WAIT_OBJECT_0 => Ok(()),
             WAIT_TIMEOUT => {
-                // `SetEventOnCompletion` reste armée : si la fence atteignait `value` plus tard, elle signalerait cet
-                // événement et fausserait l'attente suivante. On l'abandonne sans fermer sa poignée (D3D12 pourrait
-                // la signaler après coup) ; un délai dépassé arrête la session, la fuite est d'une poignée.
-                if let Some(stale) = event.take() {
-                    std::mem::forget(stale);
-                }
+                abandon_event(event);
                 Err(RenderError::FenceTimeout { fence_val: value, waited: timeout })
             }
-            other => Err(RenderError::Gpu(format!("attente de fence : code {}", other.0))),
+            other => {
+                // `WAIT_FAILED` : `SetEventOnCompletion` est restée armée, comme après un délai dépassé.
+                abandon_event(event);
+                Err(RenderError::Gpu(format!("attente de fence : code {}", other.0)))
+            }
         }
     }
 }
@@ -206,5 +220,73 @@ pub fn probe_nt_sharing(device: &ID3D12Device) -> Result<(), String> {
             .map_err(|e| format!("poignée de fence : {e}"))?;
         drop(OwnedHandle::from_raw_handle(handle.0));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+    #[test]
+    fn le_delai_n_est_jamais_infini() {
+        assert_eq!(wait_millis(Duration::from_secs(2)), 2000);
+        assert_eq!(wait_millis(Duration::ZERO), 0);
+        // INFINITE vaut u32::MAX : aucune durée, même démesurée, ne doit y mener.
+        for huge in [
+            Duration::from_millis(u64::from(u32::MAX)),
+            Duration::from_millis(u64::from(u32::MAX) + 1),
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            let ms = wait_millis(huge);
+            assert_ne!(ms, u32::MAX, "{huge:?}");
+            assert_eq!(ms, u32::MAX - 1, "{huge:?}");
+        }
+    }
+
+    #[test]
+    fn abandonner_l_evenement_le_retire_sans_fermer_sa_poignee() {
+        let mut event = Some(Event::new().unwrap());
+        abandon_event(&mut event);
+        assert!(event.is_none());
+        abandon_event(&mut event);
+        assert!(event.is_none());
+    }
+
+    /// Une attente en échec (`WAIT_FAILED`) laisse l'événement armé comme un délai dépassé : il doit être
+    /// abandonné aussi. Échec provoqué par une poignée sans le droit SYNCHRONIZE.
+    #[test]
+    fn une_attente_en_echec_abandonne_aussi_l_evenement() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY : adaptateur WARP vivant pendant l'appel ; fence et poignées locales.
+        let (fence, event) = unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>()
+                .unwrap()
+                .EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>()
+                .unwrap();
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let fence: ID3D12Fence = device.unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let full = Event::new().unwrap();
+            let mut limited = HANDLE::default();
+            // EVENT_MODIFY_STATE seul : `SetEventOnCompletion` l'accepte, `WaitForSingleObject` non.
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(full.0.as_raw_handle()),
+                GetCurrentProcess(),
+                &mut limited,
+                0x0002,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+            .unwrap();
+            (fence, Event(OwnedHandle::from_raw_handle(limited.0)))
+        };
+        let mut event = Some(event);
+        let err = wait_fence(&fence, 1, Duration::from_millis(100), &mut event).unwrap_err();
+        assert!(matches!(err, RenderError::Gpu(_)), "{err}");
+        assert!(event.is_none(), "l'événement armé doit être retiré après une attente en échec");
     }
 }
