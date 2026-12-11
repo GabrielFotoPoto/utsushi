@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
     FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::{HRESULT, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 /// Options ajoutées à celles du système : jamais dans la liste des documents récents de Windows, uniquement des
 /// fichiers du système de fichiers qui existent.
@@ -37,8 +37,15 @@ impl std::fmt::Display for DialogError {
 
 impl std::error::Error for DialogError {}
 
+/// Les noms des deux filtres du dialogue, dans la langue de l'interface (`Texts` de `ui/texts.slint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterNames {
+    pub videos: String,
+    pub all_files: String,
+}
+
 /// Affiche le dialogue, modal par rapport à `owner`. `Ok(None)` : l'utilisateur a annulé.
-pub fn pick_file(owner: Option<HWND>) -> Result<Option<PathBuf>, DialogError> {
+pub fn pick_file(owner: Option<HWND>, names: &FilterNames) -> Result<Option<PathBuf>, DialogError> {
     // SAFETY : COM est initialisé (ou l'était déjà, S_FALSE ; ou l'est autrement, RPC_E_CHANGED_MODE : sans suite
     // ici) pour ce fil, qui est celui de l'interface. Les objets COM sont locaux ; la chaîne rendue par le système
     // est copiée puis libérée.
@@ -48,9 +55,10 @@ pub fn pick_file(owner: Option<HWND>) -> Result<Option<PathBuf>, DialogError> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(DialogError)?;
         let current = dialog.GetOptions().map_err(DialogError)?;
         dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | REQUIRED_OPTIONS.0)).map_err(DialogError)?;
+        let (videos, all_files) = (HSTRING::from(names.videos.as_str()), HSTRING::from(names.all_files.as_str()));
         let filters = [
-            COMDLG_FILTERSPEC { pszName: w!("Vidéos MP4 (*.mp4)"), pszSpec: w!("*.mp4") },
-            COMDLG_FILTERSPEC { pszName: w!("Tous les fichiers (*.*)"), pszSpec: w!("*.*") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(videos.as_ptr()), pszSpec: w!("*.mp4") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all_files.as_ptr()), pszSpec: w!("*.*") },
         ];
         dialog.SetFileTypes(&filters).map_err(DialogError)?;
         dialog.SetFileTypeIndex(1).map_err(DialogError)?;

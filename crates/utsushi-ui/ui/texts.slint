@@ -1,0 +1,77 @@
+// Tous les textes de l'interface (sous-lot 1.8, C23) : un seul endroit, traduits par `@tr` d'apres les fichiers
+// `translations/<langue>/LC_MESSAGES/utsushi-ui.po`. La langue source est le francais ; un identifiant sans
+// traduction affiche le texte source (jamais un texte vide). Contexte vide (`""`) : sans cela Slint prendrait le
+// nom du composant (piege de S3). Le texte change a chaud avec `slint::select_bundled_translation`.
+//
+// Les textes que le programme principal affiche (erreurs, note de matrice, filtres du dialogue) passent par ici
+// aussi : Rust ne transmet qu'un identifiant stable (`ErrorKind::id`), jamais un texte.
+export global Texts {
+    out property <string> app-title: "Utsushi";
+
+    // --- Etat vide, ouverture, erreur ---
+    out property <string> empty-title: @tr("" => "Aucun fichier ouvert");
+    out property <string> empty-hint: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264).");
+    out property <string> empty-shortcut: @tr("" => "Raccourci : Ctrl+O");
+    out property <string> open-file: @tr("" => "Ouvrir un fichier");
+    out property <string> opening: @tr("" => "Ouverture du fichier...");
+    out property <string> open-other: @tr("" => "Ouvrir un autre fichier");
+    out property <string> close: @tr("" => "Fermer");
+
+    // --- Commandes ---
+    out property <string> open: @tr("" => "Ouvrir");
+    out property <string> play: @tr("" => "Lecture");
+    out property <string> pause: @tr("" => "Pause");
+    out property <string> fullscreen: @tr("" => "Plein écran");
+    out property <string> exit-fullscreen: @tr("" => "Quitter le plein écran");
+    out property <string> position: @tr("" => "Position de lecture");
+
+    // --- Dialogue d'ouverture de Windows (lu par le programme principal) ---
+    out property <string> dialog-videos: @tr("" => "Vidéos MP4 (*.mp4)");
+    out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
+
+    // Etat de la lecture sous la barre : 0 aucun fichier, 1 ouverture, 2 lecture, 3 fin, 4 pause, 5 erreur.
+    public pure function status(code: int) -> string {
+        if (code == 0) { return @tr("" => "Aucun fichier ouvert"); }
+        if (code == 1) { return @tr("" => "Ouverture du fichier..."); }
+        if (code == 2) { return @tr("" => "Lecture en cours"); }
+        if (code == 3) { return @tr("" => "Lecture terminée"); }
+        if (code == 4) { return @tr("" => "En pause"); }
+        return @tr("" => "Erreur");
+    }
+
+    // Matrice de couleur devinee (C5) : jamais silencieuse.
+    public pure function matrix-notice(matrix: string, lines: int) -> string {
+        return @tr("" => "Couleurs : matrice {} choisie d'après la taille de l'image ({} lignes), le fichier n'en déclare pas.", matrix, lines);
+    }
+
+    // Erreurs lisibles (C8 a C11) : l'identifiant est `ErrorKind::id`. Sans titre connu, l'erreur interne.
+    public pure function error-title(kind: string) -> string {
+        if (kind == "corrupt") { return @tr("" => "Ce fichier est abîmé"); }
+        if (kind == "gpu-unsuitable") { return @tr("" => "Cette carte graphique ne convient pas"); }
+        if (kind == "unsupported") { return @tr("" => "Format non pris en charge"); }
+        if (kind == "missing") { return @tr("" => "Fichier introuvable"); }
+        if (kind == "denied") { return @tr("" => "Accès refusé"); }
+        if (kind == "open-failed") { return @tr("" => "Ouverture impossible"); }
+        if (kind == "limit-exceeded") { return @tr("" => "Fichier hors limites"); }
+        if (kind == "decoder-stopped") { return @tr("" => "La lecture s'est arrêtée"); }
+        if (kind == "timeout") { return @tr("" => "La vidéo ne démarre pas"); }
+        if (kind == "decoder-fault") { return @tr("" => "La lecture a été arrêtée"); }
+        if (kind == "display-fault") { return @tr("" => "L'affichage a rencontré une erreur"); }
+        return @tr("" => "Erreur interne");
+    }
+
+    public pure function error-detail(kind: string) -> string {
+        if (kind == "corrupt") { return @tr("" => "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."); }
+        if (kind == "gpu-unsuitable") { return @tr("" => "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."); }
+        if (kind == "unsupported") { return @tr("" => "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."); }
+        if (kind == "missing") { return @tr("" => "Le fichier a été déplacé, renommé ou supprimé."); }
+        if (kind == "denied") { return @tr("" => "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."); }
+        if (kind == "open-failed") { return @tr("" => "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible."); }
+        if (kind == "limit-exceeded") { return @tr("" => "Les dimensions ou le contenu de ce fichier dépassent ce que cette version peut lire."); }
+        if (kind == "decoder-stopped") { return @tr("" => "Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."); }
+        if (kind == "timeout") { return @tr("" => "Le décodage ne produit aucune image depuis trop longtemps : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre."); }
+        if (kind == "decoder-fault") { return @tr("" => "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."); }
+        if (kind == "display-fault") { return @tr("" => "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."); }
+        return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
+    }
+}

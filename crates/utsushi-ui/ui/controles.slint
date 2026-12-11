@@ -3,6 +3,12 @@
 // Entree sur un bouton). Toutes les autres touches remontent a la fenetre, puis a la table d'actions (C39).
 import { Theme } from "theme.slint";
 
+// Quel controle a le focus clavier (nom du controle, "window" pour la fenetre, vide si aucun) : lu par les tests
+// de l'ordre de focus (C21) et par aucune autre logique. Un global par fenetre.
+export global Focus {
+    in-out property <string> current;
+}
+
 component FocusRing inherits Rectangle {
     in property <bool> shown;
     border-width: root.shown ? Theme.focus-width : 0px;
@@ -16,8 +22,11 @@ export component Button inherits Rectangle {
     in property <string> label: root.text;
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    // Nom du controle dans l'ordre de focus (tests, documentation).
+    in property <string> name;
     callback clicked();
     out property <bool> has-focus: fs.has-focus;
+    changed has-focus => { Focus.current = root.has-focus ? root.name : (Focus.current == root.name ? "" : Focus.current); }
     public function take-focus() { fs.focus(); }
 
     min-width: max(Theme.control-height, caption.preferred-width + 2 * Theme.spacing);
@@ -67,8 +76,10 @@ export component SeekBar inherits Rectangle {
     in property <float> value;
     in property <bool> enabled: true;
     in property <string> label;
+    in property <string> name;
     callback seek-to(float);
     out property <bool> has-focus: fs.has-focus;
+    changed has-focus => { Focus.current = root.has-focus ? root.name : (Focus.current == root.name ? "" : Focus.current); }
     public function take-focus() { fs.focus(); }
 
     height: Theme.control-height;

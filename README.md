@@ -2,7 +2,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; la reprise, les récents, les préférences, les langues et l'audio ne sont pas faits.
+> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; le clavier (ordre de focus) et les langues (français et anglais, à chaud) sont en place (sous-lot 1.8) ; la reprise, les récents, les préférences et l'audio ne sont pas faits.
 
 ## Objectifs
 
@@ -32,7 +32,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-media` | processus de décodage, Media Foundation (1.4) |
 | `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
-| `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes, anti-veille (1.7) ; langues (1.8) |
+| `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes, anti-veille (1.7) ; langues `@tr` et `.po` fr et en, clavier (1.8) |
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 

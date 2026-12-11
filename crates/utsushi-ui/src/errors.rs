@@ -49,7 +49,26 @@ impl ErrorKind {
         ErrorKind::Internal,
     ];
 
-    /// Titre court et explication, en français.
+    /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
+    /// leur contenu. Ne change pas d'une version à l'autre.
+    pub fn id(self) -> &'static str {
+        match self {
+            ErrorKind::Corrupt => "corrupt",
+            ErrorKind::GpuUnsuitable => "gpu-unsuitable",
+            ErrorKind::Unsupported => "unsupported",
+            ErrorKind::Missing => "missing",
+            ErrorKind::Denied => "denied",
+            ErrorKind::OpenFailed => "open-failed",
+            ErrorKind::LimitExceeded => "limit-exceeded",
+            ErrorKind::DecoderStopped => "decoder-stopped",
+            ErrorKind::Timeout => "timeout",
+            ErrorKind::DecoderFault => "decoder-fault",
+            ErrorKind::DisplayFault => "display-fault",
+            ErrorKind::Internal => "internal",
+        }
+    }
+
+    /// Titre court et explication, en français (langue source : la version traduite est dans `ui/texts.slint`).
     pub fn texts(self) -> (&'static str, &'static str) {
         match self {
             ErrorKind::Corrupt => (
@@ -150,6 +169,15 @@ mod tests {
         titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), ErrorKind::ALL.len(), "deux genres partagent un titre");
+    }
+
+    #[test]
+    fn given_every_kind_when_identified_then_the_ids_are_distinct_lowercase_words() {
+        let mut ids: Vec<_> = ErrorKind::ALL.iter().map(|kind| kind.id()).collect();
+        assert!(ids.iter().all(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c == '-')));
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), ErrorKind::ALL.len());
     }
 
     #[test]
