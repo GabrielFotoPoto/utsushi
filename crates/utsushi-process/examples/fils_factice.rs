@@ -1,0 +1,293 @@
+//! Faux fils des tests de 1.3 : un seul exécutable, plusieurs comportements (`--mode`), dont des fils
+//! fautifs ou hostiles. Il parle le vrai protocole de `utsushi-ipc` sur son entrée et sa sortie standard.
+//! Le décodage réel relève de 1.4 : ici, aucune image n'est décodée.
+//!
+//! Options : `--mode <comportement>`, `--role analyze|decode` (défaut decode), `--report <fichier>`
+//! (rapport `clé=valeur` écrit **avant** de répondre au principal, pour que le test le lise sans course),
+//! `--probe <valeurs>` (poignées du principal à chercher), `--harden 0|1` (défaut 1).
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+use std::time::Duration;
+
+use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PoolInit, Role, encode_frame, read_message, write_message};
+use utsushi_process::child_side;
+use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::core::w;
+
+/// Plafond de l'exploration des valeurs de poignées (les poignées d'un processus sont de petits multiples de 4).
+const HANDLE_SCAN_LIMIT: usize = 0x10000;
+
+struct Options {
+    mode: String,
+    kind: String,
+    role: Role,
+    report: Option<String>,
+    probes: Vec<usize>,
+    harden: bool,
+}
+
+fn options() -> Options {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    Options {
+        mode: value("--mode").unwrap_or_else(|| "idle".into()),
+        kind: value("--kind").unwrap_or_default(),
+        role: if value("--role").as_deref() == Some("analyze") { Role::Analyze } else { Role::Decode },
+        report: value("--report"),
+        probes: value("--probe")
+            .map(|list| list.split(',').filter_map(|v| v.parse().ok()).collect())
+            .unwrap_or_default(),
+        harden: value("--harden").as_deref() != Some("0"),
+    }
+}
+
+/// Lit tout ce qui arrive sur l'entrée standard et le garde : le test vérifie ce que le principal envoie.
+struct Tee<R> {
+    inner: R,
+    seen: Vec<u8>,
+}
+
+impl<R: Read> Read for Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.seen.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn park() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn expect(message: Option<Message>) -> Message {
+    message.expect("message attendu")
+}
+
+fn main() {
+    let options = options();
+    if let Some(path) = &options.report {
+        let path = format!("{path}.panic");
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = std::fs::write(&path, info.to_string());
+        }));
+    }
+    // Première instruction utile, comme le feront les vrais fils : fermer la recherche de DLL (C17).
+    if options.harden {
+        child_side::restrict_dll_search().expect("SetDefaultDllDirectories");
+    }
+    let mut input = Tee { inner: io::stdin().lock(), seen: Vec::new() };
+    let mut output = io::stdout().lock();
+    let mut report = Report::new(options.report.clone());
+
+    if options.mode == "silent-handshake" {
+        park();
+    }
+    // Poignée de main : on lit celle du principal avant de répondre.
+    let hello = expect(read_message(&mut input).expect("lecture du Hello"));
+    assert_eq!(hello, Message::Hello { role: Role::Main });
+
+    match options.mode.as_str() {
+        "inspect" => inspect(&options, &mut report),
+        "load-canary" => load_canary(&mut report),
+        _ => {}
+    }
+    if options.mode == "hostile" && options.kind == "version" {
+        raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', 2, 0, options.role as u8]);
+        park();
+    }
+    if options.mode == "hostile" && options.kind == "badrole" {
+        send(
+            &mut output,
+            Message::Hello { role: if options.role == Role::Decode { Role::Analyze } else { Role::Decode } },
+        );
+        park();
+    }
+    report.write();
+    send(&mut output, Message::Hello { role: options.role });
+
+    if options.mode == "idle" || options.mode == "inspect" || options.mode == "load-canary" {
+        // Reste vivant jusqu'à la fermeture du tube ou de la mort du principal.
+        while let Ok(Some(_)) = read_message(&mut input) {}
+        return;
+    }
+
+    let Message::Open { epoch, file_handle, .. } = expect(read_message(&mut input).expect("lecture de l'Open")) else {
+        panic!("Open attendu");
+    };
+    match options.mode.as_str() {
+        "crash" => std::process::exit(7),
+        "report-error" => send(&mut output, Message::Error { code: ErrorCode::CorruptMedia }),
+        "no-pool" => park(),
+        "read-file" => {
+            read_file(file_handle, &mut input, &mut report);
+            report.write();
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            send(&mut output, Message::Eos { epoch });
+            while let Ok(Some(_)) = read_message(&mut input) {}
+        }
+        "hostile" => hostile(&options.kind, epoch, &mut output),
+        "silent-decoder" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            park();
+        }
+        "mute-fence" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us: 0 });
+            // Reste à l'écoute : un fils vivant qui ne signale jamais la fence.
+            while let Ok(Some(_)) = read_message(&mut input) {}
+        }
+        "deaf" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            park();
+        }
+        other => panic!("mode inconnu : {other}"),
+    }
+    // Les modes qui n'ont pas terminé par `park` attendent la mort annoncée par le principal.
+    park();
+}
+
+fn send(output: &mut impl Write, message: Message) {
+    write_message(output, &message).expect("écriture");
+}
+
+fn raw(output: &mut impl Write, bytes: &[u8]) {
+    output.write_all(bytes).and_then(|()| output.flush()).expect("écriture brute");
+}
+
+fn pool(epoch: u32) -> PoolInit {
+    PoolInit {
+        epoch,
+        luid: 1,
+        width: 64,
+        height: 64,
+        matrix: ColorMatrix::Bt709,
+        full_range: false,
+        handles: vec![101, 102],
+        fence: 200,
+        decoder: "Fils factice".into(),
+    }
+}
+
+/// Trames fautives (C15). Le fils reste ensuite en vie : c'est au principal de le tuer.
+fn hostile(kind: &str, epoch: u32, output: &mut impl Write) -> ! {
+    let frame = |msg: Message| {
+        let mut bytes = Vec::new();
+        encode_frame(&msg, &mut bytes).expect("trame valide");
+        bytes
+    };
+    match kind {
+        "oversize" => raw(output, &1_000_000u32.to_le_bytes()),
+        "empty" => raw(output, &0u32.to_le_bytes()),
+        "tag" => raw(output, &[2, 0, 0, 0, 99, 0]),
+        "trailing" => {
+            // Eos (9 octets) avec un octet de trop.
+            raw(output, &[6, 0, 0, 0, 7, 1, 0, 0, 0, 0]);
+        }
+        "truncated" => {
+            let full = frame(Message::Eos { epoch });
+            raw(output, &full[..full.len() - 2]);
+            std::process::exit(0);
+        }
+        // Messages valides, hors séquence.
+        "frame-before-pool" => send(output, Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us: 0 }),
+        "two-pools" => {
+            send(output, Message::PoolInit(pool(epoch)));
+            send(output, Message::PoolInit(pool(epoch)));
+        }
+        "frame-after-eos" => {
+            send(output, Message::PoolInit(pool(epoch)));
+            send(output, Message::Eos { epoch });
+            send(output, Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us: 0 });
+        }
+        "wrong-direction" => {
+            send(output, Message::PoolInit(pool(epoch)));
+            send(output, Message::FrameRelease { epoch, slot: 0, fence_val: 1 });
+        }
+        other => panic!("sorte hostile inconnue : {other}"),
+    }
+    park()
+}
+
+/// C14 : lit la poignée reçue, tente d'y écrire, note ses indicateurs.
+fn read_file(value: u64, input: &mut Tee<io::StdinLock<'_>>, report: &mut Report) {
+    let handle = value as usize as RawHandle;
+    // SAFETY : `value` est la valeur de la poignée que le principal vient de dupliquer dans ce processus.
+    let mut file = unsafe { File::from_raw_handle(handle) };
+    let mut head = [0u8; 8];
+    let read = file.read(&mut head).map(|n| head[..n].to_vec());
+    report.put("read_head", format!("{:?}", read.ok()));
+    // Écriture d'essai : elle doit échouer (poignée en lecture seule).
+    let write = file.write(b"x");
+    report.put("write_denied", write.is_err().to_string());
+    report.put("write_code", write.err().and_then(|e| e.raw_os_error()).unwrap_or(0).to_string());
+    report.put("handle_inheritable", is_inheritable(value as usize).to_string());
+    report.put("command_line", std::env::args().collect::<Vec<_>>().join(" "));
+    report.put("stdin_bytes", format!("{:?}", input.seen));
+}
+
+/// C35 et C36 : poignées héritées, poignées du principal connues, politiques, création de processus.
+fn inspect(options: &Options, report: &mut Report) {
+    let inherited: Vec<usize> = (4..HANDLE_SCAN_LIMIT).step_by(4).filter(|v| is_inheritable(*v)).collect();
+    report.put("inherited", format!("{inherited:?}"));
+    let (stdin, stdout) = (io::stdin().as_raw_handle() as usize, io::stdout().as_raw_handle() as usize);
+    report.put("stdin", stdin.to_string());
+    report.put("stdout", stdout.to_string());
+    for probe in &options.probes {
+        report.put(&format!("probe_{probe}"), is_valid(*probe).to_string());
+    }
+    let policies = child_side::current_policies().expect("politiques");
+    report.put("no_child_process", policies.no_child_process.to_string());
+    report.put("no_remote_images", policies.no_remote_images.to_string());
+    report.put("control_flow_guard", policies.control_flow_guard.to_string());
+    let spawn = std::process::Command::new("C:\\Windows\\System32\\cmd.exe").args(["/c", "exit", "0"]).status();
+    report.put("child_process_created", spawn.is_ok().to_string());
+}
+
+/// C17 : charge par un nom seul une DLL placée dans le dossier de travail.
+fn load_canary(report: &mut Report) {
+    // SAFETY : chargement d'essai d'une DLL de test ; la recherche large est précisément ce qu'on éprouve.
+    let loaded = unsafe { LoadLibraryW(w!("utsushi-canary.dll")) };
+    report.put("canary_loaded", loaded.is_ok().to_string());
+}
+
+fn is_valid(value: usize) -> bool {
+    let mut flags = 0u32;
+    // SAFETY : interrogation d'une valeur de poignée quelconque ; `flags` est une sortie locale.
+    unsafe { GetHandleInformation(HANDLE(value as RawHandle), &mut flags) }.is_ok()
+}
+
+fn is_inheritable(value: usize) -> bool {
+    let mut flags = 0u32;
+    // SAFETY : comme `is_valid`.
+    unsafe { GetHandleInformation(HANDLE(value as RawHandle), &mut flags) }.is_ok()
+        && flags & HANDLE_FLAG_INHERIT.0 != 0
+}
+
+/// Rapport `clé=valeur`, une ligne par entrée.
+struct Report {
+    path: Option<String>,
+    lines: Vec<String>,
+}
+
+impl Report {
+    fn new(path: Option<String>) -> Report {
+        Report { path, lines: Vec::new() }
+    }
+
+    fn put(&mut self, key: &str, value: String) {
+        self.lines.push(format!("{key}={value}"));
+    }
+
+    fn write(&self) {
+        if let Some(path) = &self.path {
+            std::fs::write(path, self.lines.join("\n")).expect("rapport");
+        }
+    }
+}

@@ -1,0 +1,295 @@
+//! Un fils supervisé : la session IPC, les délais, deux fils d'exécution pour les tubes, et l'arrêt du
+//! processus à la première faute.
+//!
+//! Règle unique : **le principal ne s'arrête jamais à cause d'un fils**. Toute erreur de décodage IPC (C15),
+//! tout message hors séquence, tout silence au-delà d'un délai (C13) ou toute sortie du fils tue le
+//! processus, ferme la session et remonte une [`Failure`] lisible ; le principal reste libre d'en lancer un autre.
+//!
+//! Les écritures vers le fils passent par une file bornée : un fils qui ne lit plus ne bloque jamais
+//! l'appelant, il est tué quand la file est pleine.
+
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::os::windows::io::OwnedHandle;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use utsushi_ipc::{IpcError, Message, Peer, Role, Session, Verdict, encode_frame, read_message};
+
+use crate::failure::Failure;
+use crate::job::Job;
+use crate::launch::{self, ChildSpec};
+use crate::watchdog::{Timeouts, Trigger, Watchdog};
+
+/// Messages en attente d'écriture vers un fils. Les commandes sont rares (un `FrameRelease` par image) :
+/// 256 en retard signifie un fils bloqué.
+const OUTBOX_LEN: usize = 256;
+/// Attente de l'arrêt effectif d'un processus tué.
+const KILL_WAIT_MS: u32 = 5_000;
+/// Attente du code de sortie d'un fils dont le tube vient de se fermer.
+const EXIT_WAIT_MS: u32 = 500;
+
+/// Le principal : son job object (C34) et les fils qu'il lance.
+#[derive(Debug)]
+pub struct Supervisor {
+    job: Job,
+}
+
+impl Supervisor {
+    pub fn new() -> io::Result<Supervisor> {
+        Ok(Supervisor { job: Job::new()? })
+    }
+
+    /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
+    /// un événement ([`Child::next_event`]).
+    pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> io::Result<Child> {
+        let launched = launch::launch(&self.job, spec)?;
+        let (events_tx, events) = mpsc::channel();
+        let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        thread::spawn(move || read_loop(launched.from_child, events_tx));
+        thread::spawn(move || write_loop(launched.to_child, outbox_rx));
+
+        let mut child = Child {
+            process: launched.process,
+            pid: launched.pid,
+            session: Session::new(peer),
+            watchdog: Watchdog::new(peer, timeouts),
+            events,
+            outbox,
+            remote_file: None,
+            failure: None,
+            stopped: false,
+        };
+        if let Err(error) = child.send(Message::Hello { role: Role::Main }) {
+            child.stop();
+            return Err(io::Error::other(format!("poignée de main impossible : {error}")));
+        }
+        Ok(child)
+    }
+}
+
+/// Ce qui sort d'un fils.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Message valide, dans la séquence, à traiter.
+    Message(Message),
+    /// Le fils est arrêté (il a été tué si besoin) ; plus aucun événement ne viendra.
+    Failed(Failure),
+}
+
+/// Pourquoi un envoi n'a pas eu lieu.
+#[derive(Debug)]
+pub enum SendError {
+    /// Le message est hors contrat (faute du principal) : rien n'est parti, le fils continue.
+    Refused(IpcError),
+    /// Le fils est déjà arrêté (ou vient de l'être pendant l'envoi).
+    Dead(Failure),
+    /// La poignée du fichier n'a pas pu être dupliquée dans le fils.
+    Handoff(io::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Refused(error) => write!(f, "message refusé : {error}"),
+            SendError::Dead(failure) => write!(f, "{failure}"),
+            SendError::Handoff(error) => write!(f, "poignée de fichier non transmise : {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+#[derive(Debug)]
+enum ReaderEvent {
+    Message(Message, Instant),
+    /// Erreur de lecture ou de décodage ; `Io` ou fin de flux signifie que le tube est fermé.
+    Broken(IpcError),
+    Eof,
+}
+
+#[derive(Debug)]
+pub struct Child {
+    process: OwnedHandle,
+    pid: u32,
+    session: Session,
+    watchdog: Watchdog,
+    events: Receiver<ReaderEvent>,
+    outbox: SyncSender<Vec<u8>>,
+    /// Valeur, dans le fils, de la poignée du fichier : la même pour tous les `Open` (seek).
+    remote_file: Option<u64>,
+    failure: Option<Failure>,
+    stopped: bool,
+}
+
+impl Child {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// `true` tant que le fils n'a ni échoué ni été arrêté.
+    pub fn is_running(&self) -> bool {
+        self.failure.is_none() && !self.stopped
+    }
+
+    /// La cause de l'arrêt, si le fils a échoué.
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    /// Premier `Open` : duplique la poignée de `file` dans le fils en lecture seule (C14), puis envoie
+    /// l'`Open` avec sa valeur. Aucun chemin n'est transmis, ni dans la ligne de commande ni dans l'IPC.
+    pub fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.remote_file.is_some() {
+            return Err(SendError::Refused(IpcError::DifferentFile));
+        }
+        let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        let sent = self.send(Message::Open { epoch, file_handle: handle, start_us });
+        if sent.is_ok() {
+            self.remote_file = Some(handle);
+        }
+        sent
+    }
+
+    /// Seek : nouvel `Open` avec la même poignée et une époque supérieure.
+    pub fn seek(&mut self, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        let file_handle = self.remote_file.ok_or(SendError::Refused(IpcError::OutOfSequence {
+            message: utsushi_ipc::Kind::Open,
+            state: self.session.state(),
+        }))?;
+        self.send(Message::Open { epoch, file_handle, start_us })
+    }
+
+    /// Envoie un message du principal vers le fils, après l'avoir fait passer par l'automate.
+    pub fn send(&mut self, msg: Message) -> Result<(), SendError> {
+        self.check_running()?;
+        self.session.send(&msg).map_err(SendError::Refused)?;
+        let mut frame = Vec::new();
+        encode_frame(&msg, &mut frame).map_err(SendError::Refused)?;
+        match self.outbox.try_send(frame) {
+            Ok(()) => {
+                self.watchdog.observe(Trigger::Sent(&msg), &self.session, Instant::now());
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(SendError::Dead(self.fail(Failure::Overloaded))),
+            Err(TrySendError::Disconnected(_)) => Err(SendError::Dead(self.lost())),
+        }
+    }
+
+    /// Le GPU a atteint `fence_val` (le rendu l'a vu sur l'événement de la fence) : le délai de C13 cesse
+    /// pour cette fence et les précédentes. À appeler dès que la fence est atteinte, pas à l'affichage.
+    pub fn fence_signaled(&mut self, fence_val: u64) {
+        self.watchdog.fence_signaled(fence_val);
+    }
+
+    /// Prochain événement, au plus `wait` d'attente. `None` si rien n'est arrivé (ou si le fils est déjà
+    /// arrêté : la cause est dans [`Child::failure`]). Les échéances sont vérifiées ici : appeler souvent.
+    pub fn next_event(&mut self, wait: Duration) -> Option<Event> {
+        let limit = Instant::now() + wait;
+        loop {
+            if !self.is_running() {
+                return None;
+            }
+            let now = Instant::now();
+            if let Some(failure) = self.watchdog.expired(now) {
+                return Some(Event::Failed(self.fail(failure)));
+            }
+            let until = self.watchdog.next_deadline().map_or(limit, |deadline| deadline.min(limit));
+            match self.events.recv_timeout(until.saturating_duration_since(now)) {
+                Ok(ReaderEvent::Message(msg, at)) => match self.session.receive(&msg) {
+                    Err(error) => return Some(Event::Failed(self.fail(Failure::Ipc(error)))),
+                    Ok(Verdict::Stale) => {}
+                    Ok(Verdict::Deliver) => {
+                        self.watchdog.observe(Trigger::Received(&msg), &self.session, at);
+                        if let Message::Error { code } = msg {
+                            return Some(Event::Failed(self.fail(Failure::Reported(code))));
+                        }
+                        return Some(Event::Message(msg));
+                    }
+                },
+                Ok(ReaderEvent::Broken(error)) if !matches!(error, IpcError::Io(_)) => {
+                    // Trame illisible : la session n'a rien vu, on la ferme (C15).
+                    return Some(Event::Failed(self.fail(Failure::Ipc(error))));
+                }
+                Ok(ReaderEvent::Broken(_) | ReaderEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                    return Some(Event::Failed(self.lost()));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= limit {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Arrête le fils à la demande du principal (fermeture, nouveau fichier). Sans effet s'il est arrêté.
+    pub fn stop(&mut self) {
+        if self.is_running() {
+            self.session.close();
+            launch::terminate(&self.process, KILL_WAIT_MS);
+        }
+        self.stopped = true;
+    }
+
+    fn check_running(&self) -> Result<(), SendError> {
+        match &self.failure {
+            Some(failure) => Err(SendError::Dead(failure.clone())),
+            None if self.stopped => Err(SendError::Dead(Failure::Lost)),
+            None => Ok(()),
+        }
+    }
+
+    /// Enregistre la défaillance, ferme la session et tue le fils.
+    fn fail(&mut self, failure: Failure) -> Failure {
+        self.session.close();
+        launch::terminate(&self.process, KILL_WAIT_MS);
+        self.failure = Some(failure.clone());
+        failure
+    }
+
+    /// Le tube est fermé : le fils s'est arrêté (code de sortie), ou il tourne encore (tué).
+    fn lost(&mut self) -> Failure {
+        let failure = match launch::exit_code(&self.process, EXIT_WAIT_MS) {
+            Some(code) => Failure::Exited(code),
+            None => Failure::Lost,
+        };
+        self.fail(failure)
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn read_loop(pipe: File, events: mpsc::Sender<ReaderEvent>) {
+    let mut reader = BufReader::new(pipe);
+    loop {
+        let event = match read_message(&mut reader) {
+            Ok(Some(msg)) => ReaderEvent::Message(msg, Instant::now()),
+            Ok(None) => ReaderEvent::Eof,
+            Err(error) => ReaderEvent::Broken(error),
+        };
+        let last = !matches!(event, ReaderEvent::Message(..));
+        if events.send(event).is_err() || last {
+            return;
+        }
+    }
+}
+
+fn write_loop(mut pipe: File, outbox: Receiver<Vec<u8>>) {
+    use std::io::Write;
+    while let Ok(frame) = outbox.recv() {
+        if pipe.write_all(&frame).and_then(|()| pipe.flush()).is_err() {
+            return;
+        }
+    }
+}

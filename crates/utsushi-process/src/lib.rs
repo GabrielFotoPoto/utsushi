@@ -1,0 +1,34 @@
+//! Lancement, confinement par le système et supervision des deux processus fils (sous-lot 1.3 du lot 1).
+//!
+//! Le principal ([`Supervisor`]) lance chaque fils ([`Child`]) avec :
+//! - une **liste explicite de poignées héritées** : les deux extrémités des tubes, rien d'autre (C35) ;
+//! - un **job object** `KILL_ON_JOB_CLOSE` : si le principal meurt, les fils meurent (C34) ;
+//! - des **politiques d'atténuation** posées à la création (C36) : pas de processus fils, pas de DLL
+//!   distante, CFG ;
+//! - la poignée du fichier **dupliquée en lecture seule** après le lancement, jamais un chemin (C14).
+//!
+//! Il tient ensuite l'automate de session de `utsushi-ipc` et des délais (C13) : toute trame illisible
+//! ou hors séquence, tout silence trop long ou toute sortie du fils tue le processus et remonte une
+//! [`Failure`] lisible, sans jamais arrêter le principal (C8, C15).
+//!
+//! Côté fils, [`child_side`] ferme la recherche de DLL (C17) et relit les politiques reçues.
+//!
+//! Windows seulement (lot 1). Le code `unsafe` tient dans `job`, `launch` et `child_side`, commenté.
+
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+mod child;
+#[allow(unsafe_code)]
+pub mod child_side;
+mod failure;
+#[allow(unsafe_code)]
+mod job;
+#[allow(unsafe_code)]
+mod launch;
+mod watchdog;
+
+pub use child::{Child, Event, SendError, Supervisor};
+pub use failure::Failure;
+pub use launch::{ChildSpec, Policies};
+pub use watchdog::Timeouts;

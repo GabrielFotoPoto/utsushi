@@ -1,0 +1,385 @@
+//! Délais de la supervision (C13), sans horloge ni processus : le temps est un paramètre, ce qui rend
+//! chaque délai testable à la milliseconde. Le chien de garde observe les messages que la `Session`
+//! vient d'accepter et décide quelle échéance court ; il ne décide jamais de tuer, il dit seulement
+//! laquelle est dépassée.
+//!
+//! - poignée de main : le fils doit répondre `Hello` ;
+//! - sonde (analyse) : une sonde doit arriver ;
+//! - image (décodage) : tant que le principal **attend** une image (pool pas encore annoncé, ou au moins
+//!   un emplacement libre), une image doit arriver avant `frame` ; un pool plein ou un `Eos` suspend ce délai
+//!   (pause de l'utilisateur) ;
+//! - fence : chaque `FrameReady` démarre un délai `fence` ; le rendu signale la fence dès que le GPU l'a
+//!   atteinte (`fence_signaled`), indépendamment de l'affichage.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use utsushi_ipc::{Message, Peer, Session, State};
+
+use crate::failure::Failure;
+
+/// Délais de la supervision. Les valeurs par défaut sont celles de C13.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Entre l'envoi du `Hello` du principal et celui du fils.
+    pub handshake: Duration,
+    /// Entre l'`Open` et la sonde (analyse).
+    pub probe: Duration,
+    /// Sans image alors que le principal en attend une (décodage).
+    pub frame: Duration,
+    /// Entre un `FrameReady` et la signalisation de sa fence.
+    pub fence: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            handshake: Duration::from_secs(10),
+            probe: Duration::from_secs(10),
+            frame: Duration::from_secs(20),
+            fence: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Ce qui vient de se passer sur la session, après qu'elle a accepté le message.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Trigger<'a> {
+    Sent(&'a Message),
+    /// Message reçu et livré (jamais un message périmé : il est jeté sans effet).
+    Received(&'a Message),
+}
+
+#[derive(Debug)]
+pub(crate) struct Watchdog {
+    peer: Peer,
+    timeouts: Timeouts,
+    phase: Option<(Instant, Failure)>,
+    fences: VecDeque<(u64, Instant)>,
+}
+
+impl Watchdog {
+    pub(crate) fn new(peer: Peer, timeouts: Timeouts) -> Watchdog {
+        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new() }
+    }
+
+    /// À appeler après chaque message accepté par `session`.
+    pub(crate) fn observe(&mut self, trigger: Trigger<'_>, session: &Session, now: Instant) {
+        match trigger {
+            Trigger::Sent(Message::Hello { .. }) => self.arm(now, self.timeouts.handshake, Failure::HandshakeTimeout),
+            Trigger::Sent(Message::Open { .. }) => {
+                // Un seek rend tous les emplacements : les fences de l'ancienne époque ne comptent plus.
+                self.fences.clear();
+                match self.peer {
+                    Peer::Analyze => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
+                    Peer::Decode => self.arm(now, self.timeouts.frame, Failure::NoFrame),
+                }
+            }
+            Trigger::Sent(Message::FrameRelease { .. }) => {
+                if self.phase.is_none() && expecting_frame(session) {
+                    self.arm(now, self.timeouts.frame, Failure::NoFrame);
+                }
+            }
+            Trigger::Received(Message::FrameReady { fence_val, .. }) => {
+                self.fences.push_back((*fence_val, now + self.timeouts.fence));
+                self.rearm_for_frames(session, now);
+            }
+            Trigger::Received(Message::PoolInit(_)) => self.rearm_for_frames(session, now),
+            Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
+            Trigger::Received(Message::Error { .. }) => {
+                self.phase = None;
+                self.fences.clear();
+            }
+            Trigger::Sent(_) | Trigger::Received(_) => {}
+        }
+    }
+
+    /// Le GPU a atteint `fence_val` : cette fence et les précédentes ne sont plus surveillées.
+    pub(crate) fn fence_signaled(&mut self, fence_val: u64) {
+        self.fences.retain(|(fence, _)| *fence > fence_val);
+    }
+
+    /// Prochaine échéance, pour borner une attente.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let fence = self.fences.front().map(|(_, at)| *at);
+        let phase = self.phase.as_ref().map(|(at, _)| *at);
+        fence.into_iter().chain(phase).min()
+    }
+
+    /// La défaillance de la première échéance dépassée à `now`, s'il y en a une.
+    pub(crate) fn expired(&self, now: Instant) -> Option<Failure> {
+        let fence = self.fences.iter().find(|(_, at)| *at <= now).map(|_| Failure::FenceTimeout);
+        let phase = self.phase.as_ref().filter(|(at, _)| *at <= now).map(|(_, failure)| failure.clone());
+        match (fence, phase) {
+            (Some(fence), Some(phase)) => {
+                // Les deux sont dépassées : la plus ancienne est la cause.
+                let fence_at = self.fences.iter().map(|(_, at)| *at).min();
+                let phase_at = self.phase.as_ref().map(|(at, _)| *at);
+                if fence_at <= phase_at { Some(fence) } else { Some(phase) }
+            }
+            (fence, phase) => fence.or(phase),
+        }
+    }
+
+    fn arm(&mut self, now: Instant, after: Duration, failure: Failure) {
+        self.phase = Some((now + after, failure));
+    }
+
+    fn rearm_for_frames(&mut self, session: &Session, now: Instant) {
+        self.phase = None;
+        if expecting_frame(session) {
+            self.arm(now, self.timeouts.frame, Failure::NoFrame);
+        }
+    }
+}
+
+/// Le principal attend-il une image ? Oui tant que le pool n'est pas annoncé ou qu'un emplacement est libre.
+fn expecting_frame(session: &Session) -> bool {
+    match session.state() {
+        State::AwaitPoolInit => true,
+        State::Streaming => session.held_count() < session.pool_len(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use utsushi_ipc::{ColorMatrix, ErrorCode, PoolInit, ProbeInfo, Role};
+
+    use super::*;
+
+    const SLOTS: usize = 2;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn millis(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Session et chien de garde avancés ensemble, comme le fait le superviseur.
+    struct Rig {
+        session: Session,
+        dog: Watchdog,
+        start: Instant,
+    }
+
+    impl Rig {
+        fn new(peer: Peer) -> Rig {
+            let session = Session::new(peer);
+            Rig { session, dog: Watchdog::new(peer, Timeouts::default()), start: Instant::now() }
+        }
+
+        fn at(&self, offset: Duration) -> Instant {
+            self.start + offset
+        }
+
+        fn send(&mut self, msg: Message, at: Duration) {
+            self.session.send(&msg).expect("envoi accepté");
+            self.dog.observe(Trigger::Sent(&msg), &self.session, self.at(at));
+        }
+
+        fn receive(&mut self, msg: Message, at: Duration) {
+            self.session.receive(&msg).expect("réception acceptée");
+            self.dog.observe(Trigger::Received(&msg), &self.session, self.at(at));
+        }
+
+        fn failure_at(&self, at: Duration) -> Option<Failure> {
+            self.dog.expired(self.at(at))
+        }
+
+        /// Poignées de main puis `Open` à t = 0 ; le pool n'est pas encore annoncé.
+        fn decoder_opened() -> Rig {
+            let mut rig = Rig::new(Peer::Decode);
+            rig.send(Message::Hello { role: Role::Main }, secs(0));
+            rig.receive(Message::Hello { role: Role::Decode }, secs(0));
+            rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(0));
+            rig
+        }
+
+        fn decoder_streaming() -> Rig {
+            let mut rig = Rig::decoder_opened();
+            rig.receive(Message::PoolInit(pool(1)), secs(1));
+            rig
+        }
+
+        fn frame(&mut self, slot: u32, fence_val: u64, at: Duration) {
+            self.receive(Message::FrameReady { epoch: 1, slot, fence_val, pts_us: 0 }, at);
+        }
+    }
+
+    fn pool(epoch: u32) -> PoolInit {
+        PoolInit {
+            epoch,
+            luid: 1,
+            width: 64,
+            height: 64,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            handles: (0..SLOTS as u64).map(|i| 100 + i).collect(),
+            fence: 200,
+            decoder: "Test".into(),
+        }
+    }
+
+    #[test]
+    fn default_timeouts_are_those_of_c13() {
+        let t = Timeouts::default();
+        assert_eq!(t.frame, secs(20));
+        assert_eq!(t.fence, secs(2));
+    }
+
+    // GIVEN un fils qui ne répond pas à la poignée de main WHEN le délai est dépassé THEN HandshakeTimeout.
+    #[test]
+    fn silent_handshake_expires() {
+        let mut rig = Rig::new(Peer::Decode);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        assert_eq!(rig.failure_at(secs(9)), None);
+        assert_eq!(rig.failure_at(secs(10)), Some(Failure::HandshakeTimeout));
+    }
+
+    // GIVEN une poignée de main faite WHEN aucun Open n'est envoyé THEN rien n'expire (le principal n'attend rien).
+    #[test]
+    fn idle_session_never_expires() {
+        let mut rig = Rig::new(Peer::Decode);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Decode }, secs(1));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+        assert_eq!(rig.dog.next_deadline(), None);
+    }
+
+    // GIVEN un Open d'analyse sans sonde WHEN 10 s passent THEN ProbeTimeout ; avec la sonde, plus rien.
+    #[test]
+    fn probe_deadline() {
+        let mut rig = Rig::new(Peer::Analyze);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+        rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
+        assert_eq!(rig.failure_at(secs(10)), None);
+        assert_eq!(rig.failure_at(secs(11)), Some(Failure::ProbeTimeout));
+        let probe = ProbeInfo { duration_ms: 1, width: 0, height: 0, codec: utsushi_ipc::Codec::Unknown, tracks: 0 };
+        rig.receive(Message::Probe(probe), secs(5));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN un décodage sans aucune image WHEN 20 s passent après l'Open THEN NoFrame (C13).
+    #[test]
+    fn no_pool_within_frame_timeout() {
+        let rig = Rig::decoder_opened();
+        assert_eq!(rig.failure_at(secs(19)), None);
+        assert_eq!(rig.failure_at(secs(20)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un pool annoncé mais aucune image WHEN 20 s passent après le PoolInit THEN NoFrame.
+    #[test]
+    fn no_frame_after_pool_init() {
+        let rig = Rig::decoder_streaming();
+        assert_eq!(rig.failure_at(secs(20)), None, "le délai repart au PoolInit (t = 1 s)");
+        assert_eq!(rig.failure_at(secs(21)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN des images qui arrivent régulièrement WHEN chacune relance le délai THEN NoFrame seulement 20 s après la dernière.
+    #[test]
+    fn each_frame_restarts_the_delay() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(10));
+        rig.send(Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }, secs(10));
+        rig.dog.fence_signaled(1);
+        assert_eq!(rig.failure_at(secs(29)), None);
+        assert_eq!(rig.failure_at(secs(30)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un pool plein (pause : le principal ne rend rien) WHEN une heure passe THEN aucun NoFrame ;
+    // WHEN un emplacement est rendu THEN le délai repart.
+    #[test]
+    fn full_pool_suspends_the_frame_delay_until_a_release() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(2));
+        rig.frame(1, 2, secs(2));
+        rig.dog.fence_signaled(2);
+        assert_eq!(rig.failure_at(secs(3600)), None);
+        rig.send(Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }, secs(3600));
+        assert_eq!(rig.failure_at(secs(3619)), None);
+        assert_eq!(rig.failure_at(secs(3620)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un Eos WHEN du temps passe THEN plus de délai d'image.
+    #[test]
+    fn end_of_stream_suspends_the_frame_delay() {
+        let mut rig = Rig::decoder_streaming();
+        rig.receive(Message::Eos { epoch: 1 }, secs(3));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN un seek (nouvel Open) WHEN le fils ne produit rien THEN NoFrame 20 s après le seek.
+    #[test]
+    fn seek_restarts_the_frame_delay_and_forgets_old_fences() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(2));
+        rig.send(Message::Open { epoch: 2, file_handle: 77, start_us: 5 }, secs(100));
+        assert_eq!(rig.failure_at(secs(100)), None, "la fence 1 de l'ancienne époque n'est plus surveillée");
+        assert_eq!(rig.failure_at(secs(119)), None);
+        assert_eq!(rig.failure_at(secs(120)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un FrameReady dont la fence n'est pas signalée WHEN 2 s passent THEN FenceTimeout (C13).
+    #[test]
+    fn unsignaled_fence_expires_after_two_seconds() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(5));
+        assert_eq!(rig.failure_at(millis(6999)), None);
+        assert_eq!(rig.failure_at(secs(7)), Some(Failure::FenceTimeout));
+    }
+
+    // GIVEN une fence signalée à temps WHEN le délai passe THEN rien ; signaler N libère aussi les fences précédentes.
+    #[test]
+    fn signaled_fence_is_forgotten_with_the_previous_ones() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(5));
+        rig.frame(1, 2, secs(5));
+        rig.dog.fence_signaled(2);
+        assert_eq!(rig.failure_at(secs(60)), None);
+        assert_eq!(rig.dog.next_deadline(), None);
+    }
+
+    // GIVEN deux fences dont seule la première est signalée WHEN la seconde dépasse son délai THEN FenceTimeout.
+    #[test]
+    fn a_later_fence_is_still_watched() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(5));
+        rig.dog.fence_signaled(1);
+        rig.frame(1, 2, secs(6));
+        assert_eq!(rig.failure_at(millis(7999)), None);
+        assert_eq!(rig.failure_at(secs(8)), Some(Failure::FenceTimeout));
+    }
+
+    // GIVEN une fence et un délai d'image dépassés WHEN on regarde THEN la plus ancienne est la cause.
+    #[test]
+    fn the_oldest_expired_deadline_is_the_cause() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(2));
+        assert_eq!(rig.failure_at(secs(3600)), Some(Failure::FenceTimeout));
+        rig.dog.fence_signaled(1);
+        assert_eq!(rig.failure_at(secs(3600)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN une erreur annoncée par le fils WHEN elle est livrée THEN plus aucune échéance (le fils est tué à part).
+    #[test]
+    fn child_error_clears_all_deadlines() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(2));
+        let error = Message::Error { code: ErrorCode::Internal };
+        rig.session.receive(&error).expect("Error est livré");
+        rig.dog.observe(Trigger::Received(&error), &rig.session, rig.at(secs(3)));
+        assert_eq!(rig.dog.next_deadline(), None);
+    }
+
+    // GIVEN la prochaine échéance WHEN deux sont armées THEN c'est la plus proche (borne d'attente du superviseur).
+    #[test]
+    fn next_deadline_is_the_earliest() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(5));
+        assert_eq!(rig.dog.next_deadline(), Some(rig.at(secs(7))));
+    }
+}

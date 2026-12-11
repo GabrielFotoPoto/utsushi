@@ -1,0 +1,477 @@
+//! Tests d'intégration du sous-lot 1.3 : de vrais processus (le faux fils `fils_factice`) et le vrai
+//! protocole de `utsushi-ipc`. Chaque test est un scénario GIVEN / WHEN / THEN ; le critère visé est en tête.
+//! Données fictives uniquement (fichiers temporaires, octets constants).
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+mod commun;
+
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::os::windows::io::AsRawHandle;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use commun::{Scratch, collect_until_failed, expect_message, process_gone, spawn, spawn_with, supervisor};
+use utsushi_ipc::{ErrorCode, IpcError, Kind, Message, Peer, Role};
+use utsushi_process::{Failure, Policies, SendError, Timeouts};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::Threading::CreateEventW;
+
+const OPEN: Message = Message::Open { epoch: 1, file_handle: 77, start_us: 0 };
+
+fn short(frame: u64, fence: u64, handshake: u64) -> Timeouts {
+    Timeouts {
+        handshake: Duration::from_millis(handshake),
+        probe: Duration::from_secs(10),
+        frame: Duration::from_millis(frame),
+        fence: Duration::from_millis(fence),
+    }
+}
+
+fn long_wait() -> Duration {
+    Duration::from_secs(15)
+}
+
+/// Lit le rapport `clé=valeur` écrit par le faux fils.
+fn report_value(report: &str, key: &str) -> String {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("clé {key} absente du rapport :\n{report}"))
+        .to_string()
+}
+
+fn list_value(text: &str) -> Vec<usize> {
+    text.trim_matches(['[', ']']).split(',').filter_map(|v| v.trim().parse().ok()).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// C35 : poignées héritées
+// ---------------------------------------------------------------------------------------------
+
+/// Poignées héritables que le principal détient pendant le lancement : un fichier et un événement.
+/// Aucune ne doit exister dans le fils.
+struct Decoys {
+    _file: File,
+    _event: windows::Win32::Foundation::HANDLE,
+    values: [usize; 2],
+}
+
+fn inheritable_decoys(scratch: &Scratch) -> Decoys {
+    let file = File::open(scratch.file("leurre.bin")).expect("leurre");
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY : poignée valide que nous possédons ; on la rend héritable pour piéger le lancement.
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.expect("héritable");
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: true.into(),
+        ..Default::default()
+    };
+    // SAFETY : événement anonyme, héritable, créé pour ce test (jamais fermé : le processus de test est court).
+    let event =
+        unsafe { CreateEventW(Some(&attributes), false, false, windows::core::PCWSTR::null()) }.expect("événement");
+    let values = [file.as_raw_handle() as usize, event.0 as usize];
+    Decoys { _file: file, _event: event, values }
+}
+
+// GIVEN un principal qui détient des poignées héritables (un fichier, un événement)
+// WHEN il lance un fils THEN le fils ne détient comme poignées héritables que ses deux extrémités de tube
+//      (son entrée et sa sortie standard) et ne connaît aucune des poignées du principal.
+#[test]
+fn child_inherits_only_its_two_pipe_ends() {
+    let scratch = Scratch::new("heritage");
+    scratch.write("leurre.bin", b"leurre");
+    let decoys = inheritable_decoys(&scratch);
+    let report = scratch.file("rapport.txt");
+    let probes = format!("{},{}", decoys.values[0], decoys.values[1]);
+    let mut child = spawn(
+        "inspect",
+        &["--report", report.to_str().unwrap(), "--probe", &probes],
+        Peer::Decode,
+        Timeouts::default(),
+    );
+    expect_message(&mut child, Kind::Hello);
+    let text = std::fs::read_to_string(&report).expect("rapport du fils");
+
+    let stdin: usize = report_value(&text, "stdin").parse().unwrap();
+    let stdout: usize = report_value(&text, "stdout").parse().unwrap();
+    let mut inherited = list_value(&report_value(&text, "inherited"));
+    inherited.sort_unstable();
+    let mut expected = vec![stdin, stdout];
+    expected.sort_unstable();
+    assert_eq!(inherited, expected, "poignées héritables du fils : seulement son entrée et sa sortie");
+    for value in decoys.values {
+        assert_eq!(report_value(&text, &format!("probe_{value}")), "false", "la poignée {value} du principal fuit");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// C36 : politiques d'atténuation
+// ---------------------------------------------------------------------------------------------
+
+fn policies_report(policies: Policies) -> String {
+    let scratch = Scratch::new(&format!(
+        "politiques-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let report = scratch.file("rapport.txt");
+    let mut child = spawn_with(
+        "inspect",
+        &["--report", report.to_str().unwrap()],
+        Peer::Decode,
+        Timeouts::default(),
+        policies,
+        None,
+    );
+    expect_message(&mut child, Kind::Hello);
+    std::fs::read_to_string(&report).expect("rapport du fils")
+}
+
+// GIVEN un fils lancé avec les politiques strictes WHEN il lit ses politiques THEN la création de
+// processus fils est interdite (et échoue vraiment), le chargement de DLL distantes est refusé et CFG est actif.
+#[test]
+fn strict_policies_are_in_force_in_the_child() {
+    let text = policies_report(Policies::STRICT);
+    assert_eq!(report_value(&text, "no_child_process"), "true");
+    assert_eq!(report_value(&text, "no_remote_images"), "true");
+    assert_eq!(report_value(&text, "control_flow_guard"), "true");
+    assert_eq!(report_value(&text, "child_process_created"), "false", "le fils a pu lancer un processus");
+}
+
+// GIVEN le même fils lancé sans politique (témoin) WHEN il lit ses politiques THEN rien n'est actif et il
+// lance un processus : le test précédent mesure donc bien l'effet de la création, pas un réglage ambiant.
+#[test]
+fn without_policies_the_child_is_unrestricted() {
+    let none = Policies { no_child_process: false, no_remote_images: false, control_flow_guard: false };
+    let text = policies_report(none);
+    assert_eq!(report_value(&text, "no_child_process"), "false");
+    assert_eq!(report_value(&text, "no_remote_images"), "false");
+    assert_eq!(report_value(&text, "control_flow_guard"), "false");
+    assert_eq!(report_value(&text, "child_process_created"), "true");
+}
+
+// ---------------------------------------------------------------------------------------------
+// C14 : poignée de fichier en lecture seule, jamais un chemin
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un fichier ouvert par le principal WHEN il est transmis au fils THEN le fils le lit, ne peut pas y
+// écrire (accès refusé), la poignée n'est pas héritable, et ni la ligne de commande ni les octets reçus
+// ne contiennent le chemin ; un seek réutilise la même poignée, un second fichier est refusé.
+#[test]
+fn file_arrives_as_a_read_only_handle_and_never_as_a_path() {
+    let scratch = Scratch::new("poignee");
+    let path = scratch.write("film-fictif-xyz.mp4", b"OCTETS-FICTIFS");
+    let report = scratch.file("rapport.txt");
+    let mut child = spawn("read-file", &["--report", report.to_str().unwrap()], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+
+    let file = File::open(&path).expect("fichier");
+    child.open(&file, 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    expect_message(&mut child, Kind::Eos);
+    let text = std::fs::read_to_string(&report).expect("rapport du fils");
+
+    assert_eq!(report_value(&text, "read_head"), "Some([79, 67, 84, 69, 84, 83, 45, 70])", "le fils lit \"OCTETS-F\"");
+    assert_eq!(report_value(&text, "write_denied"), "true", "le fils a pu écrire dans le fichier");
+    assert_eq!(report_value(&text, "write_code"), "5", "ERROR_ACCESS_DENIED attendu");
+    assert_eq!(report_value(&text, "handle_inheritable"), "false");
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    for key in ["command_line", "stdin_bytes"] {
+        let value = report_value(&text, key);
+        assert!(!value.contains(&name), "{key} contient le nom du fichier");
+        assert!(!value.contains(&*path.to_string_lossy()), "{key} contient le chemin du fichier");
+    }
+    let raw: Vec<u8> = report_value(&text, "stdin_bytes")
+        .trim_matches(['[', ']'])
+        .split(", ")
+        .filter_map(|b| b.parse().ok())
+        .collect();
+    assert!(!raw.windows(name.len()).any(|w| w == name.as_bytes()), "le nom du fichier est dans les octets IPC");
+
+    // Seek : même poignée, époque supérieure. Un deuxième `open` (autre fichier) est refusé, le fils continue.
+    child.seek(2, 1_000).expect("seek");
+    assert!(matches!(child.open(&file, 3, 0), Err(SendError::Refused(IpcError::DifferentFile))));
+    assert!(child.is_running());
+}
+
+// ---------------------------------------------------------------------------------------------
+// C34 : si le principal meurt, les fils meurent
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un principal qui a lancé deux fils WHEN il est tué brutalement THEN les deux fils disparaissent.
+#[test]
+fn children_die_with_the_main_process() {
+    let exe = commun::example("principal_factice");
+    let mut main = Command::new(exe).stdout(Stdio::piped()).spawn().expect("faux principal");
+    let mut line = String::new();
+    BufReader::new(main.stdout.take().unwrap()).read_line(&mut line).expect("identifiants des fils");
+    let pids: Vec<u32> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "ligne reçue : {line:?}");
+    assert!(pids.iter().all(|pid| !process_gone(*pid)), "les fils devraient tourner avant la mort du principal");
+
+    main.kill().expect("tuer le principal");
+    main.wait().expect("fin du principal");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pids.iter().all(|pid| process_gone(*pid)) {
+        assert!(Instant::now() < deadline, "un fils survit à la mort du principal : {pids:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// C15 : trames hostiles
+// ---------------------------------------------------------------------------------------------
+
+fn hostile_case(kind: &str, expected: IpcError) {
+    eprintln!("sorte hostile : {kind}");
+    let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    if !matches!(kind, "version" | "badrole") {
+        expect_message(&mut child, Kind::Hello);
+        child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    }
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Ipc(expected), "sorte hostile : {kind}");
+    assert!(!child.is_running());
+    assert!(process_gone(pid), "le fils hostile ({kind}) est encore vivant");
+    assert!(matches!(child.send(OPEN), Err(SendError::Dead(_))), "la session doit être fermée");
+}
+
+// GIVEN un fils compromis WHEN il envoie une trame trop longue, vide, de type inconnu, avec des octets en trop,
+// tronquée, ou une poignée de main de version ou de rôle inattendus THEN le principal arrête le fils (il est
+// vraiment mort), remonte l'erreur typée et reste vivant.
+#[test]
+fn hostile_frames_kill_the_child() {
+    hostile_case("oversize", IpcError::FrameTooLarge(1_000_000));
+    hostile_case("empty", IpcError::EmptyFrame);
+    hostile_case("tag", IpcError::UnknownTag(99));
+    hostile_case("trailing", IpcError::TrailingBytes(Kind::Eos));
+    hostile_case("truncated", IpcError::Truncated);
+    hostile_case("version", IpcError::UnsupportedVersion(2));
+    hostile_case("badrole", IpcError::RoleMismatch);
+}
+
+// GIVEN un fils compromis WHEN il envoie un message valide mais hors séquence (image avant le pool, deux pools,
+// image après la fin, message du mauvais sens) THEN il est arrêté de la même façon.
+#[test]
+fn out_of_sequence_messages_kill_the_child() {
+    let streaming = utsushi_ipc::State::AwaitPoolInit;
+    hostile_case("frame-before-pool", IpcError::OutOfSequence { message: Kind::FrameReady, state: streaming });
+    hostile_case(
+        "two-pools",
+        IpcError::OutOfSequence { message: Kind::PoolInit, state: utsushi_ipc::State::Streaming },
+    );
+    hostile_case(
+        "frame-after-eos",
+        IpcError::OutOfSequence { message: Kind::FrameReady, state: utsushi_ipc::State::EndOfStream },
+    );
+    hostile_case("wrong-direction", IpcError::WrongDirection(Kind::FrameRelease));
+}
+
+// ---------------------------------------------------------------------------------------------
+// C13 : délais
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un fils qui annonce une image mais ne signale jamais sa fence WHEN le délai de fence est dépassé
+// THEN le fils est tué et FenceTimeout est remonté, pas avant le délai.
+#[test]
+fn mute_fence_kills_the_child() {
+    let mut child = spawn("mute-fence", &[], Peer::Decode, short(60_000, 400, 10_000));
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    expect_message(&mut child, Kind::FrameReady);
+    let announced = Instant::now();
+
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::FenceTimeout);
+    assert!(announced.elapsed() >= Duration::from_millis(350), "tué trop tôt : {:?}", announced.elapsed());
+    assert!(process_gone(pid));
+}
+
+// GIVEN la même image dont la fence est signalée à temps WHEN le délai passe THEN le fils reste en vie.
+#[test]
+fn signaled_fence_keeps_the_child_alive() {
+    let mut child = spawn("mute-fence", &[], Peer::Decode, short(60_000, 400, 10_000));
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    expect_message(&mut child, Kind::FrameReady);
+    child.fence_signaled(1);
+    assert_eq!(child.next_event(Duration::from_millis(900)), None, "aucun événement attendu");
+    assert!(child.is_running());
+}
+
+// GIVEN un décodage qui annonce son pool puis ne produit aucune image WHEN le délai d'image est dépassé
+// THEN NoFrame ; même chose s'il n'annonce même pas son pool.
+#[test]
+fn silent_decoder_is_killed_after_the_frame_delay() {
+    for mode in ["silent-decoder", "no-pool"] {
+        let mut child = spawn(mode, &[], Peer::Decode, short(400, 2_000, 10_000));
+        let pid = child.pid();
+        expect_message(&mut child, Kind::Hello);
+        child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert_eq!(failure, Failure::NoFrame, "mode {mode}");
+        assert!(process_gone(pid));
+    }
+}
+
+// GIVEN un fils qui ne répond pas à la poignée de main WHEN le délai est dépassé THEN HandshakeTimeout.
+#[test]
+fn silent_handshake_is_killed() {
+    let mut child = spawn("silent-handshake", &[], Peer::Decode, short(60_000, 2_000, 400));
+    let pid = child.pid();
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::HandshakeTimeout);
+    assert!(process_gone(pid));
+}
+
+// ---------------------------------------------------------------------------------------------
+// C8 : fils tué ou en échec, le principal reste vivant et accepte une nouvelle commande
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un fils qui s'arrête en cours de route WHEN le principal le détecte THEN Exited(code) avec un texte
+// lisible, et le même principal lance aussitôt un autre fils qui répond.
+#[test]
+fn crashed_child_is_reported_and_main_can_start_another() {
+    let supervisor = supervisor();
+    let mut child = commun::spawn_on(supervisor, "crash", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Exited(7));
+    assert!(!failure.user_message().is_empty());
+
+    let mut next = commun::spawn_on(supervisor, "idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut next, Kind::Hello);
+    assert!(next.is_running());
+}
+
+// GIVEN un fils qui annonce une erreur WHEN le principal la lit THEN le fils est arrêté et la cause est typée.
+#[test]
+fn child_reported_error_stops_it() {
+    let mut child = spawn("report-error", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Reported(ErrorCode::CorruptMedia));
+    assert_eq!(failure.user_message(), "Le fichier est endommagé et ne peut pas être lu.");
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils qui a échoué WHEN le principal lui envoie une commande THEN refus avec la cause, sans panique.
+#[test]
+fn dead_child_refuses_commands_with_its_cause() {
+    let mut child = spawn("crash", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    match child.seek(2, 0) {
+        Err(SendError::Dead(cause)) => assert_eq!(cause, failure),
+        other => panic!("refus attendu, obtenu {other:?}"),
+    }
+    assert_eq!(child.next_event(Duration::from_millis(10)), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Supervision de l'envoi
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un message hors contrat du principal (faute du principal) WHEN il l'envoie THEN rien ne part,
+// le fils n'est pas tué et la session continue.
+#[test]
+fn a_refused_send_does_not_harm_the_child() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let release = Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 };
+    assert!(matches!(child.send(release), Err(SendError::Refused(_))));
+    assert!(child.is_running());
+    assert_eq!(child.next_event(Duration::from_millis(100)), None);
+}
+
+// GIVEN un fils qui ne lit plus ses commandes WHEN le principal en envoie des milliers THEN il n'est jamais
+// bloqué : la file se remplit, le fils est tué et Overloaded est remonté.
+#[test]
+fn a_deaf_child_is_killed_instead_of_blocking_the_main_process() {
+    let mut child = spawn("deaf", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+
+    let started = Instant::now();
+    let mut outcome = None;
+    for epoch in 2..200_000u32 {
+        if let Err(error) = child.seek(epoch, 0) {
+            outcome = Some(error);
+            break;
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(30), "l'envoi a bloqué");
+    assert!(matches!(outcome, Some(SendError::Dead(Failure::Overloaded))), "obtenu {outcome:?}");
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils actif WHEN le principal l'arrête THEN il disparaît et ses commandes sont refusées.
+#[test]
+fn stop_kills_the_child() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.stop();
+    assert!(process_gone(pid));
+    assert!(!child.is_running());
+    assert!(matches!(child.send(Message::Hello { role: Role::Main }), Err(SendError::Dead(_))));
+}
+
+// ---------------------------------------------------------------------------------------------
+// C17 : DLL canari
+// ---------------------------------------------------------------------------------------------
+
+fn canary_run(harden: bool) -> (String, bool) {
+    let scratch = Scratch::new(if harden { "canari-ferme" } else { "canari-ouvert" });
+    // La DLL canari à côté du fichier ouvert, qui est aussi le dossier de travail du fils.
+    std::fs::copy(commun::example("utsushi_canary.dll"), scratch.file("utsushi-canary.dll")).expect("DLL canari");
+    scratch.write("film-fictif.mp4", b"x");
+    let report = scratch.file("rapport.txt");
+    let harden = if harden { "1" } else { "0" };
+    let mut child = spawn_with(
+        "load-canary",
+        &["--report", report.to_str().unwrap(), "--harden", harden],
+        Peer::Decode,
+        Timeouts::default(),
+        Policies::STRICT,
+        Some(scratch.dir().to_path_buf()),
+    );
+    expect_message(&mut child, Kind::Hello);
+    let text = std::fs::read_to_string(&report).expect("rapport du fils");
+    let witness = scratch.file("utsushi-canary-temoin.txt").exists();
+    child.stop();
+    (report_value(&text, "canary_loaded"), witness)
+}
+
+// GIVEN une DLL canari dans le dossier de travail et à côté du fichier ouvert
+// WHEN le fils, qui a restreint sa recherche de DLL, la charge par son nom seul THEN le chargement échoue et le
+//      fichier témoin n'existe pas ; GIVEN le même fils sans la restriction (témoin) THEN la DLL se charge et le
+//      fichier témoin existe : le test éprouve bien la restriction.
+#[test]
+fn canary_dll_is_not_loaded_once_the_search_is_restricted() {
+    let (loaded, witness) = canary_run(true);
+    assert_eq!((loaded.as_str(), witness), ("false", false), "la DLL canari a été chargée malgré la restriction");
+    let (loaded, witness) = canary_run(false);
+    assert_eq!((loaded.as_str(), witness), ("true", true), "sans restriction la DLL canari devrait se charger");
+}
+
+// L'événement attendu par `expect_message` est vérifié ici une fois pour toutes : un message d'un autre type
+// est une erreur de test, pas un succès.
+#[test]
+#[should_panic(expected = "attendu")]
+fn expect_message_fails_on_a_different_kind() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Eos);
+}
