@@ -6,12 +6,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_HANDLES, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::core::PCWSTR;
 
-/// Job anonyme, non héritable, configuré `KILL_ON_JOB_CLOSE`. La poignée appartient au principal seul :
+/// Job anonyme, non héritable, configuré `KILL_ON_JOB_CLOSE` et `JOB_OBJECT_UILIMIT_HANDLES`. La poignée appartient au principal seul :
 /// un fils ne la reçoit jamais (elle n'est pas dans sa liste de poignées héritées).
 #[derive(Debug)]
 pub struct Job(OwnedHandle);
@@ -33,6 +34,20 @@ impl Job {
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .map_err(io::Error::from)?;
+
+        // Les fils ne peuvent pas manipuler les objets d'interface (fenêtres, presse-papiers, etc.) des processus
+        // hors du job, donc pas ceux du principal.
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES };
+        // SAFETY : structure complète qui vit pendant l'appel ; la taille est la sienne.
+        unsafe {
+            SetInformationJobObject(
+                HANDLE(owned.as_raw_handle()),
+                JobObjectBasicUIRestrictions,
+                (&raw const ui).cast(),
+                size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
             )
         }
         .map_err(io::Error::from)?;

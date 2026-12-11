@@ -7,7 +7,7 @@ Sous-lot 1.3 du [lot 1](LOT-1.md) (issue #42). Code : `crates/utsushi-process`. 
 | Critère | Mécanisme | Où |
 |---|---|---|
 | C35 | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` : seules les deux extrémités de tube du fils sont héritées (entrée et sortie standard). La poignée du fichier n'en fait **pas** partie : elle arrive par `DuplicateHandle` après le lancement (conclusion du spike 1.2a). Un verrou sérialise les lancements, le temps que les poignées sont héritables. | `launch.rs` |
-| C34 | Un job object par principal, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, donné à la création par `PROC_THREAD_ATTRIBUTE_JOB_LIST` (le fils est dans le job dès sa première instruction, sans fenêtre entre création et affectation). La poignée du job n'est jamais héritée. | `job.rs`, `launch.rs` |
+| C34 | Un job object par principal, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, donné à la création par `PROC_THREAD_ATTRIBUTE_JOB_LIST` (le fils est dans le job dès sa première instruction, sans fenêtre entre création et affectation). La poignée du job n'est jamais héritée. `JOB_OBJECT_UILIMIT_HANDLES` : les fils n'accèdent pas aux objets d'interface (fenêtres, etc.) du principal. | `job.rs`, `launch.rs` |
 | C36 | `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` (pas de processus fils) et `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (`CONTROL_FLOW_GUARD_ALWAYS_ON`, `IMAGE_LOAD_NO_REMOTE_ALWAYS_ON`). `Policies::STRICT` par défaut ; un champ à `false` doit être justifié par écrit. Le code dynamique n'est pas interdit (pilotes graphiques). | `launch.rs` |
 | C14 | `DuplicateHandle` en `FILE_READ_DATA \| FILE_READ_ATTRIBUTES \| SYNCHRONIZE`, sans héritage ; `Open` ne porte que la valeur de la poignée. Aucun chemin dans la ligne de commande ni dans l'IPC. | `launch.rs`, `child.rs` |
 | C17 | Côté fils, `child_side::restrict_dll_search()` (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`) est à appeler en **première** instruction de `main` de chaque fils. | `child_side.rs` |
@@ -34,7 +34,7 @@ Le chien de garde (`watchdog.rs`) ne connaît pas l'horloge : le temps est un pa
 
 **Contrat avec le rendu (1.6)** : la fence se surveille à l'arrivée du `FrameReady`, pas à l'affichage. Le rendu arme un événement sur la fence et appelle `Child::fence_signaled(valeur)` dès que le GPU l'atteint ; sinon, 2 s après, le fils est tué. Signaler la fence N libère aussi les fences inférieures ; un seek oublie les fences de l'époque précédente. L'attente GPU elle-même (événement sur la fence D3D12) relève de 1.6.
 
-Les écritures vers le fils passent par une file bornée (256 messages) : le principal n'est jamais bloqué par un fils sourd.
+Les écritures vers le fils passent par une file bornée (256 messages) : le principal n'est jamais bloqué par un fils sourd. Les messages d'une époque périmée (images en route au moment d'un seek) sont jetés, mais l'automate de `utsushi-ipc` en tolère 64 par `Open` : au-delà, `Ipc(StaleFlood)` tue le fils (test `a_stale_flood_kills_the_child`).
 
 ```mermaid
 stateDiagram-v2
@@ -52,15 +52,19 @@ Méthode : le fils du spike 1.2a (copie hors dépôt, décodage H.264 720p et HE
 
 - **Résultat : aucune politique n'empêche Media Foundation de fonctionner.** Sans politique, avec chacune seule, avec les trois et avec la restriction des DLL : code de sortie 0, image dans une texture D3D11 (décodeur D3D11-aware), **même empreinte de première image** que sans politique (H.264 `6c39411e...`, HEVC `e95d9258...`), mêmes nombres d'images, fuite HEVC inchangée (environ 11 Mo par seek, déjà connue). Toutes les combinaisons ont été essayées en H.264 ; en HEVC, seulement « tout » contre « rien ».
 - **Piège trouvé : `CREATE_NO_WINDOW` est incompatible avec « pas de processus fils ».** Un exécutable console démarre alors un hôte de console (`conhost.exe`), qui est un processus fils : le fils meurt à l'initialisation (`0xC0000142`, `STATUS_DLL_INIT_FAILED`) avant sa première instruction, même pour un programme vide. Le lanceur utilise donc `DETACHED_PROCESS` (aucune console). Cela se voit dans `strict_policies_are_in_force_in_the_child`.
+- Après la revue : mesure refaite avec `JOB_OBJECT_UILIMIT_HANDLES` au job (H.264 et HEVC, code 0, mêmes empreintes de première image).
 - Le chargement d'un pilote GPU **dans le moteur wgpu / D3D12** (partage des textures, fence) sous ces politiques n'est pas mesuré ici : c'est le travail de 1.4 et 1.6.
 
 ## Tests
 
-`cargo test -p utsushi-process` : 22 tests unitaires (chien de garde, citation de ligne de commande, politiques, messages d'échec) et 19 tests d'intégration avec de vrais processus (`examples/fils_factice.rs` joue le fils, `examples/principal_factice.rs` le principal, `examples/utsushi_canary.rs` la DLL canari). Les exemples sont construits par `cargo test` ; lancer un test seul avec `--test processus` ne les reconstruit pas (faire `cargo build -p utsushi-process --examples` avant).
+`cargo test -p utsushi-process` : 22 tests unitaires (chien de garde, citation de ligne de commande, politiques, messages d'échec) et 25 tests d'intégration avec de vrais processus (`examples/fils_factice.rs` joue le fils, `examples/principal_factice.rs` le principal, `examples/utsushi_canary.rs` la DLL canari). Les exemples sont construits par `cargo test` ; lancer un test seul avec `--test processus` ne les reconstruit pas (faire `cargo build -p utsushi-process --examples` avant).
+
+## Portée réelle de C14 (poignée en lecture seule)
+
+**Au lot 1, C14 n'est pas un confinement.** Elle garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le fichier par cette poignée. Un fils compromis, qui tourne avec le même compte et la même intégrité que le principal, peut retrouver le chemin par `GetFinalPathNameByHandle` sur la poignée reçue, puis rouvrir le fichier (et tout autre fichier de l'utilisateur) ou re-dupliquer la poignée. Le confinement qui l'empêche (AppContainer sans accès au système de fichiers) est celui du lot 2 : voir `docs/MODELE-MENACE.md:33` (jusqu'au lot 2, les frontières sont des séparations de processus sans confinement du système). Le test `file_arrives_as_a_read_only_handle_and_never_as_a_path` vérifie le contrat (aucun chemin transmis, écriture refusée), pas cette limite.
 
 ## Limites connues
 
 - Le fils hérite de l'environnement du principal (variables comprises) : à restreindre avec l'AppContainer (lot 2).
 - Les autres créations de processus du principal (autre module, bibliothèque) ne passent pas par le verrou de lancement : tout lancement de fils doit passer par `Supervisor`.
-- CFG est actif à la création (`ALWAYS_ON`), mais les exécutables du dépôt ne sont pas compilés avec `-C control-flow-guard` : la protection n'est effective que pour les modules du système. À décider en 1.4 / 1.5.
-- C35 de LOT-1.md cite la poignée du fichier dans la liste héritée ; depuis le spike 1.2a elle est dupliquée après le lancement (la liste ne contient que les deux tubes). Le texte du critère reste à corriger par le principal.
+- **CFG est partiel.** La politique `CONTROL_FLOW_GUARD_ALWAYS_ON` est posée à la création, et `.cargo/config.toml` compile les exécutables avec `-C control-flow-guard` (le test `child_executables_are_built_with_control_flow_guard` lit le drapeau Guard CF de l'en-tête PE). Mais la bibliothèque standard de Rust est livrée précompilée **sans** instrumentation CFG : les appels indirects dans son code ne sont pas vérifiés. Une variable `RUSTFLAGS` dans l'environnement remplace cette configuration : le test échoue alors, ce qui est voulu.

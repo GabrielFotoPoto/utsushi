@@ -148,7 +148,8 @@ fn without_policies_the_child_is_unrestricted() {
     let text = policies_report(none);
     assert_eq!(report_value(&text, "no_child_process"), "false");
     assert_eq!(report_value(&text, "no_remote_images"), "false");
-    assert_eq!(report_value(&text, "control_flow_guard"), "false");
+    // CFG n'est pas testé ici : l'exécutable est instrumenté (`.cargo/config.toml`), donc CFG est actif
+    // même sans la politique de création.
     assert_eq!(report_value(&text, "child_process_created"), "true");
 }
 
@@ -159,6 +160,9 @@ fn without_policies_the_child_is_unrestricted() {
 // GIVEN un fichier ouvert par le principal WHEN il est transmis au fils THEN le fils le lit, ne peut pas y
 // écrire (accès refusé), la poignée n'est pas héritable, et ni la ligne de commande ni les octets reçus
 // ne contiennent le chemin ; un seek réutilise la même poignée, un second fichier est refusé.
+// Portée : c'est le contrat de C14, pas un confinement. Un fils compromis de même intégrité peut retrouver
+// le chemin par `GetFinalPathNameByHandle` et rouvrir le fichier ; seul l'AppContainer du lot 2 l'en empêche
+// (`docs/MODELE-MENACE.md:33`, `docs/PROCESSUS.md`).
 #[test]
 fn file_arrives_as_a_read_only_handle_and_never_as_a_path() {
     let scratch = Scratch::new("poignee");
@@ -474,4 +478,141 @@ fn canary_dll_is_not_loaded_once_the_search_is_restricted() {
 fn expect_message_fails_on_a_different_kind() {
     let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
     expect_message(&mut child, Kind::Eos);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revue Fable de #56 : fuite de poignée, trames périmées, tube fermé, échec de duplication, job, CFG
+// ---------------------------------------------------------------------------------------------
+
+/// Dernière liste de poignées valides écrite par le faux fils (`watch-handles`).
+fn handles_snapshot(path: &std::path::Path) -> Option<Vec<usize>> {
+    std::fs::read_to_string(path).ok().map(|text| list_value(&text))
+}
+
+/// Liste de poignées stable : deux relevés identiques à 150 ms d'intervalle (le fils finit de démarrer).
+fn stable_snapshot(path: &std::path::Path) -> Vec<usize> {
+    let mut previous = wait_for_snapshot(path, |_| true);
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(150));
+        let current = wait_for_snapshot(path, |_| true);
+        if current == previous {
+            return current;
+        }
+        previous = current;
+    }
+    panic!("la liste de poignées du fils ne se stabilise pas");
+}
+
+fn wait_for_snapshot(path: &std::path::Path, accept: impl Fn(&[usize]) -> bool) -> Vec<usize> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(list) = handles_snapshot(path).filter(|list| accept(list)) {
+            return list;
+        }
+        assert!(Instant::now() < deadline, "la liste de poignées du fils n'a pas atteint l'état attendu");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// GIVEN un `Open` que l'automate refuse (la poignée de main du fils n'est pas encore lue)
+// WHEN le principal réessaie plusieurs fois THEN aucune poignée n'est dupliquée dans le fils ;
+// WHEN l'`Open` est enfin accepté THEN exactement une poignée apparaît (le témoin éprouve la mesure).
+#[test]
+fn a_refused_open_does_not_leak_a_handle_into_the_child() {
+    let scratch = Scratch::new("fuite");
+    let path = scratch.write("film-fictif.mp4", b"x");
+    let report = scratch.file("rapport.txt");
+    let handles = scratch.file("rapport.txt.handles");
+    let mut child = spawn("watch-handles", &["--report", report.to_str().unwrap()], Peer::Decode, Timeouts::default());
+    let baseline = stable_snapshot(&handles);
+
+    let file = File::open(&path).expect("fichier");
+    for _ in 0..5 {
+        assert!(matches!(child.open(&file, 1, 0), Err(SendError::Refused(IpcError::OutOfSequence { .. }))));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(handles_snapshot(&handles), Some(baseline.clone()), "un Open refusé a laissé une poignée dans le fils");
+
+    expect_message(&mut child, Kind::Hello);
+    // Un `Open` invalide (position négative) est aussi refusé avant toute duplication.
+    assert!(matches!(child.open(&file, 1, -1), Err(SendError::Refused(IpcError::InvalidField("start_us")))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        handles_snapshot(&handles),
+        Some(baseline.clone()),
+        "un Open invalide a laissé une poignée dans le fils"
+    );
+    child.open(&file, 1, 0).expect("open accepté");
+    let after = wait_for_snapshot(&handles, |list| list.len() > baseline.len());
+    assert_eq!(after.len(), baseline.len() + 1, "une seule poignée attendue après l'Open accepté");
+}
+
+// GIVEN un fils qui, après un seek, envoie en masse des images de l'époque précédente
+// WHEN le principal en reçoit plus que la borne THEN le fils est tué (StaleFlood) ; il ne peut pas inonder
+// le principal de messages périmés sans jamais être sanctionné.
+#[test]
+fn a_stale_flood_kills_the_child() {
+    let mut child = spawn("stale-flood", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    child.seek(2, 0).expect("seek");
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Ipc(IpcError::StaleFlood));
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils qui ferme son tube de sortie mais reste vivant WHEN le principal le détecte
+// THEN `Lost` : le fils est tué (il ne s'est pas arrêté seul).
+#[test]
+fn a_closed_pipe_on_a_live_child_is_lost_and_the_child_is_killed() {
+    let mut child = spawn("close-pipe", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Lost);
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fichier ouvert sans droit de lecture (la duplication en lecture seule est refusée par Windows)
+// WHEN le principal le transmet THEN `Handoff`, le fils n'est pas touché et un fichier lisible passe ensuite.
+#[test]
+fn a_failed_handoff_is_reported_and_the_child_survives() {
+    let scratch = Scratch::new("echec-poignee");
+    let path = scratch.write("film-fictif.mp4", b"x");
+    let write_only = std::fs::OpenOptions::new().write(true).open(&path).expect("fichier en écriture");
+    let mut child = spawn(
+        "read-file",
+        &["--report", scratch.file("rapport.txt").to_str().unwrap()],
+        Peer::Decode,
+        Timeouts::default(),
+    );
+    expect_message(&mut child, Kind::Hello);
+
+    assert!(matches!(child.open(&write_only, 1, 0), Err(SendError::Handoff(_))));
+    assert!(child.is_running());
+    assert_eq!(child.session().state(), utsushi_ipc::State::Idle);
+    child.open(&File::open(&path).unwrap(), 1, 0).expect("un fichier lisible passe ensuite");
+    expect_message(&mut child, Kind::PoolInit);
+}
+
+// GIVEN le job du principal WHEN le fils interroge le sien THEN l'accès aux objets d'interface des autres
+// processus (fenêtres du principal) est limité (`JOB_OBJECT_UILIMIT_HANDLES`).
+#[test]
+fn the_job_limits_access_to_user_handles_of_other_processes() {
+    let text = policies_report(Policies::STRICT);
+    assert_eq!(report_value(&text, "job_ui_handles"), "true");
+}
+
+// GIVEN les exécutables de fils du dépôt WHEN on lit leur en-tête PE THEN le drapeau « Guard CF » est posé
+// (`.cargo/config.toml`) : sans lui, la politique CFG posée à la création ne protégerait que le système.
+#[test]
+fn child_executables_are_built_with_control_flow_guard() {
+    const GUARD_CF: u16 = 0x4000;
+    let bytes = std::fs::read(commun::example("fils_factice")).expect("exécutable");
+    let pe = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
+    let characteristics = u16::from_le_bytes(bytes[pe + 24 + 70..pe + 24 + 72].try_into().unwrap());
+    assert_ne!(characteristics & GUARD_CF, 0, "DllCharacteristics = {characteristics:#06x} : Guard CF absent");
 }

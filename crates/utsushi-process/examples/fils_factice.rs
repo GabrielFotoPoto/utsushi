@@ -15,7 +15,11 @@ use std::time::Duration;
 
 use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PoolInit, Role, encode_frame, read_message, write_message};
 use utsushi_process::child_side;
-use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Foundation::{CloseHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::System::JobObjects::{
+    JOB_OBJECT_UILIMIT_HANDLES, JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
+    QueryInformationJobObject,
+};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::core::w;
 
@@ -96,6 +100,7 @@ fn main() {
     match options.mode.as_str() {
         "inspect" => inspect(&options, &mut report),
         "load-canary" => load_canary(&mut report),
+        "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
     if options.mode == "hostile" && options.kind == "version" {
@@ -112,10 +117,16 @@ fn main() {
     report.write();
     send(&mut output, Message::Hello { role: options.role });
 
-    if options.mode == "idle" || options.mode == "inspect" || options.mode == "load-canary" {
+    if matches!(options.mode.as_str(), "idle" | "inspect" | "load-canary" | "watch-handles") {
         // Reste vivant jusqu'à la fermeture du tube ou de la mort du principal.
         while let Ok(Some(_)) = read_message(&mut input) {}
         return;
+    }
+    if options.mode == "close-pipe" {
+        // Ferme sa sortie (le principal voit la fin du flux) mais reste vivant.
+        // SAFETY : la sortie standard n'est plus utilisée ensuite.
+        unsafe { CloseHandle(HANDLE(io::stdout().as_raw_handle())) }.expect("fermeture");
+        park();
     }
 
     let Message::Open { epoch, file_handle, .. } = expect(read_message(&mut input).expect("lecture de l'Open")) else {
@@ -142,6 +153,17 @@ fn main() {
             send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us: 0 });
             // Reste à l'écoute : un fils vivant qui ne signale jamais la fence.
             while let Ok(Some(_)) = read_message(&mut input) {}
+        }
+        "stale-flood" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            // Attend le seek, puis envoie en masse des images de l'époque précédente.
+            let Some(Message::Open { .. }) = read_message(&mut input).expect("lecture du seek") else {
+                panic!("Open attendu");
+            };
+            for fence_val in 1..=500 {
+                send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 });
+            }
+            park();
         }
         "deaf" => {
             send(&mut output, Message::PoolInit(pool(epoch)));
@@ -248,6 +270,7 @@ fn inspect(options: &Options, report: &mut Report) {
     report.put("control_flow_guard", policies.control_flow_guard.to_string());
     let spawn = std::process::Command::new("C:\\Windows\\System32\\cmd.exe").args(["/c", "exit", "0"]).status();
     report.put("child_process_created", spawn.is_ok().to_string());
+    report.put("job_ui_handles", job_ui_handles_limited().to_string());
 }
 
 /// C17 : charge par un nom seul une DLL placée dans le dossier de travail.
@@ -290,4 +313,35 @@ impl Report {
             std::fs::write(path, self.lines.join("\n")).expect("rapport");
         }
     }
+}
+
+/// Écrit en boucle la liste des poignées valides de ce processus dans `<rapport>.handles` (écriture
+/// atomique par renommage) : le test y lit les poignées que le principal a pu dupliquer ici.
+fn watch_handles(report: String) {
+    std::thread::spawn(move || {
+        let (path, temporary) = (format!("{report}.handles"), format!("{report}.handles.tmp"));
+        loop {
+            let handles: Vec<usize> = (4..HANDLE_SCAN_LIMIT).step_by(4).filter(|v| is_valid(*v)).collect();
+            if std::fs::write(&temporary, format!("{handles:?}")).is_ok() {
+                let _ = std::fs::rename(&temporary, &path);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+/// Le job du processus limite-t-il l'accès aux objets d'interface des autres processus ?
+fn job_ui_handles_limited() -> bool {
+    let mut limits = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+    // SAFETY : sans poignée, la requête porte sur le job du processus courant ; la sortie est locale et dimensionnée.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectBasicUIRestrictions,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            None,
+        )
+    };
+    queried.is_ok() && limits.UIRestrictionsClass.0 & JOB_OBJECT_UILIMIT_HANDLES.0 != 0
 }

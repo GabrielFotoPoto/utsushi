@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{IpcError, Message, Peer, Role, Session, Verdict, encode_frame, read_message};
+use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, Session, State, Verdict, encode_frame, read_message};
 
 use crate::failure::Failure;
 use crate::job::Job;
@@ -149,6 +149,13 @@ impl Child {
         if self.remote_file.is_some() {
             return Err(SendError::Refused(IpcError::DifferentFile));
         }
+        // Tout refus prévisible se décide AVANT de dupliquer : une poignée dupliquée dans le fils n'est
+        // jamais reprise, un refus suivi d'un nouvel essai en laisserait une de plus.
+        let state = self.session.state();
+        if state != State::Idle {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state }));
+        }
+        Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
         let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
         let sent = self.send(Message::Open { epoch, file_handle: handle, start_us });
         if sent.is_ok() {
@@ -159,10 +166,9 @@ impl Child {
 
     /// Seek : nouvel `Open` avec la même poignée et une époque supérieure.
     pub fn seek(&mut self, epoch: u32, start_us: i64) -> Result<(), SendError> {
-        let file_handle = self.remote_file.ok_or(SendError::Refused(IpcError::OutOfSequence {
-            message: utsushi_ipc::Kind::Open,
-            state: self.session.state(),
-        }))?;
+        let file_handle = self
+            .remote_file
+            .ok_or(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state: self.session.state() }))?;
         self.send(Message::Open { epoch, file_handle, start_us })
     }
 
