@@ -11,7 +11,7 @@ Code : `crates/utsushi-render` (issue #45, [lot 1](LOT-1.md), D1 option b). Le r
 | `pacer` | présentation cadencée : montrer, attendre ou jeter selon `pts_us` | non |
 | `validate` | LUID, emplacement dans le pool, description réelle d'une texture contre l'annonce | non |
 | `error` | erreurs lisibles ; `blames_child()` dit si le principal doit arrêter le fils | non |
-| `d3d` | duplication des poignées du fils, `OpenSharedHandle`, description réelle, attente de fence avec délai, sonde du partage NT | oui, commenté par bloc |
+| `d3d` | duplication des poignées du fils (`Child::import_handle`, accès explicite), `OpenSharedHandle`, description réelle, attente de fence avec délai, sonde du partage NT | oui, commenté par bloc |
 | `gpu` | choix de l'adaptateur, périphérique, perte et erreurs non rattrapées | oui (`as_hal`) |
 | `window` | fenêtre fille Win32 (`STATIC`, la souris la traverse) | oui |
 | `renderer` | `Renderer` : import, `show`, `redraw`, `resize`, `take_releasable`, `quiesce_for_seek`, `capture` | surface seulement |
@@ -54,7 +54,7 @@ Voir `spikes/c37-fenetre-possedee/README.md`. Résumé : **possédée et sans ac
 
 ## Non vérifié
 
-- Le décodeur réel (sous-lot 1.4) : les textures viennent d'un producteur D3D11 de synthèse dans le même processus ; la duplication depuis un **autre** processus (`SourceProcess::Child`) suit le code de S2 mais n'est pas testée ici.
+- Le décodeur réel (sous-lot 1.4) : les textures viennent d'un producteur D3D11 de synthèse dans le même processus ; la duplication depuis un **autre** processus (`SourceProcess::Child`) passe par `Child::import_handle` de `utsushi-process` (accès explicite `GENERIC_READ`, jamais `DUPLICATE_SAME_ACCESS`), testé par 1.3 et 1.4 ; ici, le même accès explicite est testé sur le processus courant (texture et fence ouvertes par D3D12), mais pas encore avec le vrai décodeur de bout en bout (1.7).
 - Le chemin d'échec de la sonde `probe_nt_sharing` sur un GPU matériel : aucun GPU matériel sans partage NT sous la main ; seul le refus d'un adaptateur logiciel est testé.
 - Le GPU intégré (Radeon) : les tests ont tourné sur la RTX 5070 Ti seule.
 - Mode HDR, plage complète en vrai, 10 bits, rognage de 1088 à 1080 lignes (C6 : l'annonce ne porte qu'une taille ; relève de 1.4 et du contrat), DPI à plusieurs écrans, perte réelle du GPU (TDR) : seule la destruction du périphérique est simulée.

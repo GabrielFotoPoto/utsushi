@@ -1,3 +1,128 @@
-//! Processus de décodage : Media Foundation par poignée de fichier, pool de textures (lot 1.4).
+//! Processus de décodage : Media Foundation par poignée de fichier, pool de textures partagées (lot 1.4).
 //!
-//! Squelette du sous-lot 1.1 : aucune logique avant le sous-lot indiqué.
+//! Le binaire `utsushi-decode` est le fils de décodage du lecteur. Il parle le contrat de `utsushi-ipc` sur son
+//! entrée et sa sortie standard (tubes donnés par `utsushi-process`) :
+//!
+//! - il reçoit la **poignée** du fichier (jamais un chemin) et l'ouvre avec Media Foundation (`IStream` sur la
+//!   poignée, [`handle_stream`]) ;
+//! - il décode en DXVA vers un **pool de 5 textures NV12 partagées** et les annonce avec une fence ([`gpu`]) ;
+//! - un **seek** est un nouvel `Open` (même poignée, époque supérieure) qui **recrée le lecteur** ([`source`]) ;
+//! - toute faute est annoncée par un `Error` typé, puis le processus s'arrête ([`decoder`], [`error`]).
+//!
+//! Détails, mesures et pièges : `docs/DECODAGE.md`. Windows seulement (lot 1). Le code `unsafe` tient dans
+//! `handle_stream`, `gpu`, `source` et `synth`, commenté ; le reste est du Rust sûr.
+
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+pub mod decoder;
+pub mod error;
+#[allow(unsafe_code)]
+pub mod gpu;
+#[allow(unsafe_code)]
+pub mod handle_stream;
+#[allow(unsafe_code)]
+pub mod source;
+/// Vidéos de synthèse et motif de contrôle (tests uniquement).
+#[cfg(feature = "synth")]
+#[allow(unsafe_code)]
+pub mod synth;
+
+use utsushi_ipc::ErrorCode;
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+use crate::error::Fail;
+
+/// COM et Media Foundation démarrés pour la durée de vie du processus (ou du test).
+#[derive(Debug)]
+pub struct Runtime(());
+
+impl Runtime {
+    pub fn start() -> Result<Runtime, Fail> {
+        // SAFETY : initialisation de COM puis de Media Foundation, défaites dans l'ordre inverse par `Drop`.
+        #[allow(unsafe_code)]
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| Fail::internal("com init", &e))?;
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                CoUninitialize();
+                return Err(Fail { code: ErrorCode::UnsupportedFormat, at: "mf startup", hresult: Some(e.code().0) });
+            }
+        }
+        Ok(Runtime(()))
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // SAFETY : défait exactement ce que `start` a fait.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+/// Arguments du processus : `--luid <hexadécimal>` (obligatoire) et `--diag <fichier>` (développement : une ligne
+/// de diagnostic sans chemin ni nom de la vidéo est ajoutée au fichier quand le décodeur échoue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub luid: u64,
+    pub diag: Option<std::path::PathBuf>,
+}
+
+/// Lit les arguments ; tout ce qui n'est pas connu est refusé (le principal est le seul à lancer ce processus).
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'static str> {
+    let mut args = args.into_iter();
+    let (mut luid, mut diag) = (None, None);
+    while let Some(name) = args.next() {
+        let value = args.next().ok_or("missing value")?;
+        match name.as_str() {
+            "--luid" => {
+                let digits = !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_hexdigit());
+                luid = Some(u64::from_str_radix(&value, 16).ok().filter(|_| digits).ok_or("bad --luid")?);
+            }
+            "--diag" => diag = Some(std::path::PathBuf::from(value)),
+            _ => return Err("unknown argument"),
+        }
+    }
+    Ok(Args { luid: luid.ok_or("missing --luid")?, diag })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, &'static str> {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn given_a_luid_when_parsed_then_it_is_read_as_hexadecimal() {
+        assert_eq!(parse(&["--luid", "1f2a"]).unwrap(), Args { luid: 0x1f2a, diag: None });
+        assert_eq!(parse(&["--luid", "ffffffffffffffff"]).unwrap().luid, u64::MAX);
+    }
+
+    #[test]
+    fn given_bad_arguments_when_parsed_then_refused() {
+        for bad in [
+            &[][..],
+            &["--luid"][..],
+            &["--luid", ""][..],
+            &["--luid", "xyz"][..],
+            &["--luid", "+1"][..],
+            &["--luid", "10000000000000000"][..],
+            &["--luid", "1", "--file", "a.mp4"][..],
+            &["--diag", "d.txt"][..],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_diag_file_when_parsed_then_it_is_kept() {
+        let args = parse(&["--luid", "1", "--diag", "d.txt"]).unwrap();
+        assert_eq!(args.diag.as_deref(), Some(std::path::Path::new("d.txt")));
+    }
+}

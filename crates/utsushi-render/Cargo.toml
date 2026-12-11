@@ -1,6 +1,6 @@
 [package]
 name = "utsushi-render"
-description = "Rendu : surface wgpu dÃ©diÃ©e Ã  la vidÃ©o dans une fenÃªtre fille (lot 1.6)."
+description = "Rendu : surface wgpu dédiée à la vidéo dans une fenêtre fille (lot 1.6)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
+utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std"] }
 # `windows` doit suivre la version de wgpu-hal (0.62 pour wgpu 30).
 windows = { version = "0.62", features = [
@@ -19,7 +20,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-# FenÃªtre nue de l'exemple `fenetre_nue` ; D3D11 sert au producteur de synthÃ¨se des tests (il joue le fils de dÃ©codage).
+# Fenêtre nue de l'exemple `fenetre_nue` ; D3D11 sert au producteur de synthèse des tests (il joue le fils de décodage).
 winit = "0.30"
 windows = { version = "0.62", features = [
   "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",

@@ -5,9 +5,11 @@
 
 use crate::error::{RenderError, SharedObject};
 use crate::validate::ResourceDesc;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
-use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use utsushi_process::{Child, access};
+use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
@@ -16,40 +18,48 @@ use windows::core::{Interface, PCWSTR};
 /// `GENERIC_ALL` : droits demandés pour la poignée de la sonde (elle n'est jamais transmise).
 const GENERIC_ALL: u32 = 0x1000_0000;
 
+/// Plus grande valeur de poignée acceptée (même borne que `utsushi-ipc` et `utsushi-process`).
+const MAX_HANDLE: u64 = 0xFFFF_FFFE;
+
 /// Processus qui possède les poignées annoncées.
 #[derive(Clone, Copy)]
 pub enum SourceProcess<'a> {
     /// Le processus courant : tests et exemple, où le producteur de synthèse tourne dans le même processus.
     Current,
-    /// Le fils de décodage (poignée de processus avec le droit `PROCESS_DUP_HANDLE`, que le principal a
-    /// parce qu'il l'a lancé).
-    Child(BorrowedHandle<'a>),
+    /// Le fils de décodage : la duplication passe par `Child::import_handle` (poignée du processus lancé, accès
+    /// explicite, jamais celui de la source).
+    Child(&'a Child),
 }
 
-/// Copie dans notre processus une poignée du fils. La valeur est celle de la table du fils : étendue par
-/// zéro depuis 32 bits par le contrat (`docs/IPC.md`). Une valeur qui ne désigne rien donne une erreur.
-pub fn duplicate_handle(source: SourceProcess<'_>, raw: u64) -> windows::core::Result<OwnedHandle> {
-    let mut out = HANDLE::default();
-    // SAFETY : `GetCurrentProcess` renvoie un pseudo-handle toujours valide ; la poignée de processus du fils
-    // est empruntée (donc ouverte) pendant l'appel ; `out` est local. Le fils choisit `raw` mais ne peut pas
-    // en faire plus que « dupliquer une de ses poignées chez nous » : on la ferme aussitôt après usage, et
-    // `OpenSharedHandle` refuse tout ce qui n'est pas une ressource D3D partagée.
-    unsafe {
-        let from = match source {
-            SourceProcess::Current => GetCurrentProcess(),
-            SourceProcess::Child(p) => HANDLE(p.as_raw_handle()),
-        };
-        DuplicateHandle(
-            from,
-            HANDLE(raw as usize as *mut _),
-            GetCurrentProcess(),
-            &mut out,
-            0,
-            false,
-            DUPLICATE_SAME_ACCESS,
-        )?;
-        // SAFETY : la poignée vient d'être créée pour nous et personne d'autre n'en est propriétaire.
-        Ok(OwnedHandle::from_raw_handle(out.0))
+/// Copie dans notre processus une poignée du fils, avec **exactement** l'accès `access` : la valeur vient du fils
+/// (compromettable) et ne décide pas des droits obtenus (jamais `DUPLICATE_SAME_ACCESS`). La valeur est celle de
+/// la table du fils, étendue par zéro depuis 32 bits par le contrat (`docs/IPC.md`) : nulle, hors bornes ou ne
+/// désignant rien, elle est refusée.
+pub fn duplicate_handle(source: SourceProcess<'_>, raw: u64, access: u32) -> io::Result<OwnedHandle> {
+    match source {
+        SourceProcess::Child(child) => child.import_handle(raw, access),
+        SourceProcess::Current => {
+            if raw == 0 || raw > MAX_HANDLE {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let mut out = HANDLE::default();
+            // SAFETY : `GetCurrentProcess` renvoie un pseudo-handle toujours valide ; `raw` désigne une poignée de
+            // ce processus ou rien (Windows refuse alors, sans effet) ; `out` est local et confié aussitôt à un
+            // `OwnedHandle`, seul propriétaire de la copie.
+            unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    HANDLE(raw as usize as *mut _),
+                    GetCurrentProcess(),
+                    &mut out,
+                    access,
+                    false,
+                    DUPLICATE_HANDLE_OPTIONS(0),
+                )
+                .map_err(io::Error::from)?;
+                Ok(OwnedHandle::from_raw_handle(out.0))
+            }
+        }
     }
 }
 
@@ -65,7 +75,8 @@ pub fn open_shared<T: Interface>(device: &ID3D12Device, handle: &OwnedHandle) ->
 /// Duplique puis ouvre une fence partagée.
 pub fn import_fence(device: &ID3D12Device, source: SourceProcess<'_>, raw: u64) -> Result<ID3D12Fence, RenderError> {
     let reject = |detail: String| RenderError::HandleRejected { object: SharedObject::Fence, detail };
-    let handle = duplicate_handle(source, raw).map_err(|e| reject(format!("duplication : {e}")))?;
+    let handle =
+        duplicate_handle(source, raw, access::SHARED_FENCE_READ).map_err(|e| reject(format!("duplication : {e}")))?;
     open_shared::<ID3D12Fence>(device, &handle).map_err(|e| reject(format!("ouverture : {e}")))
 }
 
@@ -77,7 +88,8 @@ pub fn import_texture(
     raw: u64,
 ) -> Result<(ID3D12Resource, ResourceDesc), RenderError> {
     let reject = |detail: String| RenderError::HandleRejected { object: SharedObject::Texture(slot), detail };
-    let handle = duplicate_handle(source, raw).map_err(|e| reject(format!("duplication : {e}")))?;
+    let handle =
+        duplicate_handle(source, raw, access::SHARED_TEXTURE_READ).map_err(|e| reject(format!("duplication : {e}")))?;
     let resource = open_shared::<ID3D12Resource>(device, &handle).map_err(|e| reject(format!("ouverture : {e}")))?;
     let desc = read_desc(device, &resource);
     Ok((resource, desc))
@@ -245,6 +257,26 @@ mod tests {
             assert_ne!(ms, u32::MAX, "{huge:?}");
             assert_eq!(ms, u32::MAX - 1, "{huge:?}");
         }
+    }
+
+    /// La valeur vient du fils : la duplication donne exactement l'accès demandé, jamais celui de la source
+    /// (`DUPLICATE_SAME_ACCESS`). Un événement à tous les droits, dupliqué en `SYNCHRONIZE` seul : on peut l'attendre,
+    /// on ne peut plus le signaler.
+    #[test]
+    fn la_duplication_donne_exactement_l_acces_demande() {
+        use windows::Win32::System::Threading::SetEvent;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let full = Event::new().unwrap();
+        let dup =
+            duplicate_handle(SourceProcess::Current, full.0.as_raw_handle() as usize as u64, SYNCHRONIZE).unwrap();
+        let h = HANDLE(dup.as_raw_handle());
+        // SAFETY : poignées locales valides pendant les appels.
+        unsafe {
+            assert_eq!(WaitForSingleObject(h, 0), WAIT_TIMEOUT, "attente permise (SYNCHRONIZE)");
+            assert!(SetEvent(h).is_err(), "signal refusé : l'accès de la source n'a pas été repris");
+        }
+        assert!(duplicate_handle(SourceProcess::Current, 0, SYNCHRONIZE).is_err(), "valeur nulle refusée");
+        assert!(duplicate_handle(SourceProcess::Current, 0x1_0000_0000, SYNCHRONIZE).is_err(), "hors des bornes");
     }
 
     #[test]

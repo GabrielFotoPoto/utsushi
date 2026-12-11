@@ -13,6 +13,8 @@ Invoke-Step 'cargo fmt'    { cargo fmt --all --check }
 Invoke-Step 'cargo clippy' { cargo clippy --workspace --all-targets --locked -- -D warnings }
 Invoke-Step 'cargo test'   { cargo test --workspace --locked }
 Invoke-Step 'tests GPU'    { cargo test -p utsushi-render --locked -- --ignored }
+# Tests qui exigent un GPU (decodage, sous-lot 1.4) : marques `#[ignore]` parce que le runner de la CI n'en a pas.
+Invoke-Step 'tests GPU (locaux)' { cargo test -p utsushi-media --locked -- --ignored }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     Invoke-Step 'cargo deny' { cargo deny --manifest-path Cargo.toml --all-features check }
