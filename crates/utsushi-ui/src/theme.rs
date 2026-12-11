@@ -313,8 +313,9 @@ fn quoted(value: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn dark() -> &'static str {
-        ThemeId::Dark.source()
+    /// Le fichier du thème sombre, fins de ligne normalisées (le dépôt peut être extrait en CRLF).
+    fn dark() -> String {
+        ThemeId::Dark.source().replace("\r\n", "\n")
     }
 
     #[test]
