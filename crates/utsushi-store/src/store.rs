@@ -426,6 +426,14 @@ impl Store {
         }
     }
 
+    /// Signale un événement fixe au journal (jamais en mode privé ni avec un fichier de préférences fautif : rien
+    /// n'est écrit alors). Pour les échecs que le programme ne peut pas montrer à l'utilisateur.
+    pub fn report(&self, event: Event) {
+        if self.recording_allowed() {
+            self.journal.record(event, self.clock);
+        }
+    }
+
     fn discard(&mut self, kind: CacheKind) {
         self.discarded.push(kind);
         let event = match kind {

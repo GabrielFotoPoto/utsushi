@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `dismiss-error`, plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -40,7 +40,8 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Droite, cran de molette avant | avancer de 5 s | toujours |
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
-| Ctrl+virgule | préférences (point de branchement de 1.9) | toujours |
+| Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
+| Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
 | Échap | quitte le plein écran | plein écran |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
@@ -71,8 +72,8 @@ Le focus est visible partout (anneau de `Theme.focus`, épaisseur du thème ; co
 
 Langue source : le français. Tous les textes sont dans `ui/texts.slint` (`@tr("" => "...")`, **contexte vide** : sinon Slint prend le nom du composant) et les traductions dans `translations/{fr,en}/LC_MESSAGES/utsushi-ui.po`, **embarquées à la compilation** (aucune lecture de fichier à l'exécution, aucune dépendance de plus). Le programme principal ne transmet aucun texte : seulement des identifiants (`ErrorKind::id`, code d'état `Status::code`, nom et hauteur de la matrice devinée), que `Texts` met en phrase ; les filtres du dialogue d'ouverture sont lus dans `Texts` à chaque ouverture.
 
-- **Au démarrage** : le réglage (`Settings::language`, `None` = système, branché par 1.9), sinon la langue d'affichage de Windows (`GetUserDefaultUILanguage`) : français si sa langue primaire est le français, **anglais pour toute autre**.
-- **À chaud** : `Language::apply()` (à appeler depuis le fil de l'interface, par exemple depuis le futur sélecteur de 1.9) change le texte de toutes les fenêtres, barre comprise, sans les recréer ; les erreurs, l'état, la note de matrice et le dialogue suivent.
+- **Au démarrage** : le réglage enregistré (`app::language_of` : « langue du système » = `None`, branché par 1.9), sinon la langue d'affichage de Windows (`GetUserDefaultUILanguage`) : français si sa langue primaire est le français, **anglais pour toute autre**.
+- **À chaud** : `Language::apply()` (fil de l'interface) change le texte de toutes les fenêtres, barre comprise, sans les recréer ; les erreurs, l'état, la note de matrice et le dialogue suivent.
 - **Identifiant sans traduction** : Slint affiche le texte source français, jamais un texte vide (vérifié, voir plus bas). Un genre d'erreur inconnu retombe sur l'erreur interne, un état inconnu sur « Erreur ».
 - **Ajouter un texte** : l'écrire dans `texts.slint`, ajouter le même `msgid` dans les deux `.po` ; les tests de `tests/traductions.rs` échouent sinon (texte sans traduction, traduction orpheline, `@tr` sans contexte vide, nombre de `{}` différent, texte français écrit en dur dans un `.slint`, texte d'erreur de `ErrorKind::texts` absent du catalogue).
 - Les textes de `ErrorKind::texts` (français) restent dans Rust pour `Display` et les journaux : un test les compare au catalogue.
@@ -105,9 +106,9 @@ stateDiagram-v2
 
 Une seconde fenêtre Slint **possédée** par celle du lecteur, créée **sans activation** (`with_owner_window`, `with_active(false)`, comme l'essai C37), **une seule fois** au premier passage en plein écran puis masquée (`SW_HIDE`) et remontrée (`SW_SHOWNOACTIVATE`), jamais recréée. Placée au bas de l'écran par `SetWindowPos` après le premier tour de la boucle (Slint la dimensionne d'abord à la taille préférée de son contenu). Le paramètre « transparente » de [SUPERPOSITION.md](SUPERPOSITION.md) **n'est pas ajouté** : une fabrique à un seul usage n'existe pas encore (voir « Écarts »). Elle apparaît au mouvement de souris ou à une touche, se masque après 3 s d'inactivité sauf si un de ses contrôles a le focus clavier, Tab (en plein écran) lui donne le focus, Échap quitte le plein écran. Le curseur est masqué après 3 s d'immobilité sur la zone vidéo.
 
-## Branchement du sous-lot 1.9 (préférences)
+## Préférences, récents, reprise (sous-lot 1.9)
 
-Ce sous-lot **ne stocke rien**. Points de branchement : `app::Settings { theme, color }` (reçu par `app::run`, lu par 1.9 depuis `%LOCALAPPDATA%\Utsushi\` avant l'appel), `app::Hooks { open_preferences }` (appelé par l'action `preferences`), `Model::set_preferences_open` (la souris n'agit plus sur la zone tant que le panneau est ouvert) et `EngineConfig::color` (matrice choisie, appliquée au rendu créé pour la lecture suivante). Le stockage lui-même est la crate `utsushi-store` (sous-lot 1.9, déjà fusionnée) : son raccordement à `Settings` et à `Hooks` reste à faire côté 1.9 (interface). Le panneau, le bouton « Préférences », les récents et le message de première utilisation sont à 1.9.
+Le stockage est la crate `utsushi-store` ; ses règles côté interface sont dans `utsushi-app::data` (testées sans fenêtre) ; le raccordement est dans `app.rs` (`open_data`, `run(command, data)`, `sync_data`, `apply_preferences`, `on_file_started`, `leave_current`) ; les vues sont dans `ui/preferences.slint` (panneau, liste des récents, messages, zone défilante dont le focus clavier ramène le contrôle à l'écran). Le modèle gère l'ouverture du panneau (`Model::perform(Preferences)` : plein écran quitté, pause si la lecture avançait, effets `SetFullscreen(false)`, `Pause`, `OpenPreferences`) et sa fermeture (`ClosePreferences`, contexte « panneau ouvert » de la table d'actions) ; tant qu'il est ouvert, la souris, la lecture, les flèches et le plein écran n'ont aucun effet, et ouvrir un fichier le ferme. La fenêtre vidéo est masquée pendant le panneau et redessinée à sa fermeture (`Command::Resize`). `EngineConfig::color` donne la matrice de départ et `Command::SetColor` la change à chaud. Détail, comportements et ce qui reste : [DONNEES-LOCALES.md](DONNEES-LOCALES.md).
 
 ## Thèmes (C22)
 
@@ -118,7 +119,8 @@ Ce sous-lot **ne stocke rien**. Points de branchement : `app::Settings { theme, 
 - `cargo test -p utsushi-ui` : modèle (clavier, souris, plein écran, erreurs, cycle de vie), table d'actions, ligne de commande, thèmes, anti-veille avec faux, fusion des seeks, masquage, molette ; `tests/table_unique.rs` lit les sources et échoue si un code de touche apparaît hors de `actions.rs` (hors l'activation d'un bouton).
 - `cargo test -p utsushi-ui --test fenetre_sans_ecran` : **les vraies fenêtres** (`MainWindow`, `BarWindow`) sur une plateforme Slint logicielle sans fenêtre système : ordre de Tab et de Maj+Tab dans chaque état, touches de la table à chaque arrêt, focus rendu à la fenêtre après la disparition d'un contrôle, Tab dans la barre, langues (fr, en, repli, bascule à chaud, retour au français, aucun texte vide, genre inconnu). `tests/traductions.rs` : catalogues contre sources.
 - `cargo test -p utsushi-app` : correspondances d'erreurs, options du dialogue, `tests/ligne_de_commande.rs` sur le vrai exécutable (code 2, usage, chemin jamais affiché).
-- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 16 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture).
+- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 17 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture, matrice de couleur choisie).
+- `cargo test -p utsushi-app --test donnees -- --ignored --test-threads=1` (le vrai `utsushi.exe`, `%LOCALAPPDATA%` redirigé, `scripts/verify.ps1`) : 4 tests de bout en bout du sous-lot 1.9 (reprise retrouvée, fonctions coupées, mode privé, préférences illisibles) ; `--test dialogue_recent -- --ignored` : C26 avec le dialogue et le dossier `Recent` de Windows (voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md)). `cargo test -p utsushi-app --lib` : `data` (26 tests, sans fenêtre) et `clock`.
 
 ## Vérifié à la main sur le poste de développement
 
@@ -129,11 +131,11 @@ Ajouts de 1.8 : sur l'exécutable réel (même méthode), Tab de la fenêtre (po
 ## Non vérifié
 
 - Glisser-déposer d'un fichier (gestionnaire `DroppedFile` de winit) : le chemin d'ouverture est le même que celui de la ligne de commande, mais aucun glisser réel n'a été simulé.
-- Choix d'un fichier dans le dialogue d'ouverture et liste « Documents récents » de Windows inchangée (C26, sous-lot 1.9) : le dialogue s'affiche, la saisie automatisée du nom a expiré.
+- Choix d'un fichier dans le dialogue d'ouverture : pilotable depuis 1.9 (`tests/dialogue_recent.rs`, messages à la fenêtre du dialogue) ; la liste « Documents récents » de Windows inchangée (C26) reste **à éprouver** sur un poste dont le suivi des documents récents est actif (voir DONNEES-LOCALES.md).
 - `powercfg /requests` (droits administrateur) : remplacé par la lecture de l'état d'exécution du système, qui dépend des autres applications du poste.
 - Curseur effectivement masqué en plein écran (la logique de délai est testée, pas le pointeur système), plusieurs écrans, échelle d'affichage autre que 100 %, fluidité du redimensionnement à la souris.
 - Règle de bascule de D1 (interface animée en plein écran au-dessus de 15 % d'un cœur) : non mesurée ; consommation de C30 : sous-lot 1.10.
-- Anglais et bascule à chaud **dans l'exécutable réel** : aucun sélecteur de langue avant 1.9, et le poste de développement est en français ; couverts par le test des vraies fenêtres sans écran. Une langue de Windows autre que le français ou l'anglais : seulement par `Language::from_langid` (test).
+- Anglais et bascule à chaud **dans l'exécutable réel** : vérifiés en 1.9 avec le sélecteur du panneau (fichier de préférences en anglais, clic sur « Français » : textes et fichier changent) ; l'anglais **d'un Windows en anglais** (langue du système) reste couvert seulement par le test des vraies fenêtres sans écran. Une langue de Windows autre que le français ou l'anglais : seulement par `Language::from_langid` (test).
 - Maj+Tab dans l'exécutable réel (la touche Maj enfoncée ne se simule pas par message posté ; testé sur les fenêtres sans écran avec `Key::Backtab`), plusieurs claviers ou dispositions, saisie par méthode de saisie (IME).
 - Lecteurs d'écran (non prioritaire).
 - Diagramme BPMN 2.0 du moteur : seul le Mermaid ci-dessus est fourni.
@@ -143,10 +145,10 @@ Ajouts de 1.8 : sur l'exécutable réel (même méthode), Tab de la fenêtre (po
 1. Action `focus-bar` en plus de la liste de C39 (C37 : barre atteignable au clavier).
 2. Le paramètre « transparente » de la fabrique de fenêtre possédée (SUPERPOSITION.md) n'est pas codé : il n'y a qu'une fenêtre possédée, la barre ; il s'ajoute avec la superposition du lot 2.
 3. `utsushi-render` : ajout de `Renderer::fence_completed` (lecture non bloquante de la fence) pour le contrat de `Child::fence_signaled`.
-4. Pas de bouton « Préférences », de récents ni de bouton de débit (1.9 et lot 2) ; l'état vide ne montre que le dépôt et le bouton d'ouverture.
+4. Pas de bouton de débit (lot 2). Le bouton « Préférences », les récents et le message de première utilisation sont livrés avec 1.9.
 5. `--fullscreen` sans fichier : fenêtre vide, sans plein écran (le plein écran exige une vidéo, comme le bouton). Idem avec un fichier en échec.
 6. C41 : `ES_SYSTEM_REQUIRED` en plus de `ES_DISPLAY_REQUIRED` (état d'exécution lu : 3 en lecture, 0 sinon) ; l'effet sur une vraie mise en veille du poste n'est pas éprouvé.
 7. Glisser-déposer et dialogue passent par `cmdline::checked_path` comme la ligne de commande (C42).
 8. Les 16 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.
 9. 1.8 : le `Texts` d'`ui/texts.slint` remplace les textes en dur de `lecteur.slint` et de `app.rs` ; `UserError::title` et `detail` restent le texte français source (journal, `Display`), l'affichage passe par `ErrorKind::id`. Le contexte `Context::FullscreenOutsideBar` est ajouté à la table (écart à C39 : un contexte de plus, Tab dans la barre).
-10. 1.8 : pas de Ctrl+I (débit, lot 2) ; pas de sélecteur de langue (1.9 : `Settings::language` et `Language::apply` sont ses points de branchement).
+10. 1.8 : pas de Ctrl+I (débit, lot 2) ; le sélecteur de langue est livré en 1.9 (panneau des préférences : `app::language_of`, `Language::apply`, bascule à chaud ; les textes du panneau, des récents et des messages de données sont dans `ui/texts.slint` et les deux `.po`).

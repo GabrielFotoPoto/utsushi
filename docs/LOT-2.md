@@ -1,6 +1,6 @@
 # Lot 2 : proposition de cadrage (fonctions de lecture, superposition, instance unique)
 
-Statut : **proposition de cadrage, aucun code de lot, non validée** (2026-12-11). C'est **l'utilisateur qui choisit le périmètre, point par point, et peut refuser** : chaque piste ci-dessous est un bloc indépendant à accepter, reporter ou écarter. Elle découle du [cadrage initial](CADRAGE.md) (`docs/CADRAGE.md:187` range l'audio, la synchronisation et l'AppContainer dans la 2e étape de la feuille de route ; `docs/LOT-1.md:45-46` les renvoie au lot 2), de [LOT-1.md](LOT-1.md), de la [comparaison avec MPC-HC](COMPARAISON-MPC-HC.md) (issues #63 à #73) et de la [note de superposition](SUPERPOSITION.md). Document vivant : mis à jour par PR si le périmètre bouge. L'état du code cité vient de `main` au commit 918d5a2 (sous-lot 1.8) ; la PR #88 (1.9, interface) n'est **pas** fusionnée et modifie plusieurs fichiers que ce lot touchera (voir « Fichiers chauds »).
+Statut : **proposition de cadrage, aucun code de lot, non validée** (2026-12-11). C'est **l'utilisateur qui choisit le périmètre, point par point, et peut refuser** : chaque piste ci-dessous est un bloc indépendant à accepter, reporter ou écarter. Elle découle du [cadrage initial](CADRAGE.md) (`docs/CADRAGE.md:187` range l'audio, la synchronisation et l'AppContainer dans la 2e étape de la feuille de route ; `docs/LOT-1.md:45-46` les renvoie au lot 2), de [LOT-1.md](LOT-1.md), de la [comparaison avec MPC-HC](COMPARAISON-MPC-HC.md) (issues #63 à #73) et de la [note de superposition](SUPERPOSITION.md). Document vivant : mis à jour par PR si le périmètre bouge. L'état du code a été relevé sur `main` au commit 918d5a2 (sous-lot 1.8) ; la PR #88 (1.9, interface), fusionnée depuis (a38a8ff), a modifié plusieurs fichiers cités : **les numéros de ligne de `app.rs`, `engine.rs`, `model.rs`, `actions.rs` et `texts.slint` peuvent avoir bougé** (voir « Non vérifié »).
 
 ## Intention
 
@@ -22,11 +22,11 @@ Efforts en **jours d'un développeur** (ordre de grandeur, **non mesuré**, rele
 
 | Classe | Sous-lot | Issue | Effort | Maquette | Dépend de |
 |---|---|---|---|---|---|
-| Prérequis | **2.0** Socle (fabrique de fenêtre, entrées avec modificateurs, chemin courant) | - | 1,5 j | non | PR #88 fusionnée |
+| Prérequis | **2.0** Socle (fabrique de fenêtre, entrées avec modificateurs, chemin courant) | - | 1,5 j | non | PR #88 (fusionnée) |
 | Gain rapide | **2.3** Navigation dans le temps | #65 | 2,5 j | oui (aller à un temps) | 2.0 |
 | Gain rapide | **2.4** Fichier suivant et précédent, ouvrir l'emplacement, fermer | #67 | 3 j | non (messages seulement) | 2.0 |
-| Gain rapide | **2.6** Fenêtre : au-dessus, position et taille, plein écran au démarrage, vue minimale | #71 | 3 j | oui | 2.0, PR #88 |
-| Gain rapide | **2.7** Filtre d'exclusion de vie privée | #72 | 3 j | oui | 2.0, PR #88 |
+| Gain rapide | **2.6** Fenêtre : au-dessus, position et taille, plein écran au démarrage, vue minimale | #71 | 3 j | oui | 2.0 |
+| Gain rapide | **2.7** Filtre d'exclusion de vie privée | #72 | 3 j | oui | 2.0 |
 | Gain rapide | **2.10** Touches multimédia (SMTC), sans le volume | #70 (partie 1) | 3 j | non | 2.0, 2.4 (suivant et précédent) |
 | Moyen terme | **2.1** IPC version 2 | #63 | 5 j | non | lot 1 (1.2, 1.4, 1.5) |
 | Moyen terme | **2.2** Instance unique | #64 | 4 j | non | lot 1 (C42) |
@@ -64,9 +64,9 @@ Total des fonctions de lecture sans le son (2.0 à 2.11 et 2.16) : environ **39 
 
 Retire les conflits entre les sous-lots suivants : un seul sous-lot touche les points partagés.
 
-- **Fabrique de fenêtre possédée généralisée** : le crochet `window_attributes` (`crates/utsushi-app/src/app.rs:103-117`) suppose aujourd'hui une seule fenêtre possédée (la barre du plein écran) et lit deux `thread_local` ; il prend les paramètres propriétaire, rectangle, **transparente** (demandé par `SUPERPOSITION.md:29`, non fait) et position mémorisée.
+- **Fabrique de fenêtre possédée généralisée** : le crochet `window_attributes` (`crates/utsushi-app/src/app.rs:118-133`) suppose aujourd'hui une seule fenêtre possédée (la barre du plein écran) et lit deux `thread_local` ; il prend les paramètres propriétaire, rectangle, **transparente** (demandé par `SUPERPOSITION.md:29`, non fait) et position mémorisée.
 - **`Input` avec modificateurs** pour les gestes (`actions.rs:109-113` : `Input::Gesture` sans modificateur), nécessaire à `Ctrl+molette`.
-- **Chemin du fichier courant** dans `App` (`app.rs:277-296` ne le garde pas), nécessaire à 2.4 et 2.7, avec la règle C29 (jamais journalisé).
+- **Chemin du fichier courant** dans `App` (`app.rs:314-340` ne le garde pas), nécessaire à 2.4 et 2.7, avec la règle C29 (jamais journalisé).
 - **Touches** : `KeyCode`, `parse_key` et `Display` étendus comme dit sous D15.
 - **C76** GIVEN les actions nouvelles de ce lot WHEN la table est construite THEN chacune a une touche et un nom stable (`ActionId::name`, `actions.rs:45`), sans doublon ni touche réservée, et `parse` relit ce que `Display` écrit.
 - **C103** *(erreur)* GIVEN un échec de création d'une fenêtre possédée (transparente ou non) THEN la fabrique rend une erreur typée, le lecteur continue sans cette fenêtre et ne plante pas.
@@ -101,12 +101,12 @@ Hors périmètre : liste de lecture (#77, lot 3), tri configurable, lecture réc
 - **C86** *(erreur)* GIVEN une position mémorisée hors de tout écran WHEN le lecteur démarre THEN la fenêtre s'ouvre sur l'écran principal, à une taille dans les bornes (minimum 640 x 420, `lecteur.slint:25-29`).
 - **C87** *(vie privée)* GIVEN le mode privé WHEN la fenêtre est déplacée puis fermée THEN rien n'est écrit (`recording_allowed`, `store.rs:155`).
 - **C88** GIVEN « toujours au-dessus » WHEN activé THEN la fenêtre passe au-dessus des autres et la barre du plein écran (C37) et la superposition (2.8) restent au-dessus de la vidéo.
-- **C89** GIVEN « plein écran au démarrage » THEN le lecteur s'ouvre en plein écran (comme `--fullscreen`, `app.rs:262`) ; la ligne de commande l'emporte sur la préférence.
+- **C89** GIVEN « plein écran au démarrage » THEN le lecteur s'ouvre en plein écran (comme `--fullscreen`, `app.rs:299`) ; la ligne de commande l'emporte sur la préférence.
 - **C90** GIVEN la vue minimale WHEN activée THEN ni barre ni panneau, la vidéo seule, et une action au clavier la quitte ; une erreur reste affichée.
 - **C91** GIVEN un fichier de préférences v1 WHEN le lecteur v2 démarre THEN la migration est sans perte (`prefs.rs:194`, table de migrations aujourd'hui vide) ; un fichier v2 lu par un lecteur v1 est refusé par la règle de version existante.
 
-Points techniques : les entiers des préférences sont non signés sur 10 chiffres (`prefs.rs:23`, `:231`, `:276`) : une position négative (écran à gauche du principal) demande un encodage signé. Le crochet de fenêtre (2.0) est l'endroit où la position est appliquée (`app.rs:106-109`).
-Hors périmètre : mémorisation par fichier, positions par écran, disposition de plusieurs fenêtres. Alternatives écartées : mémoriser dans le registre (hors du dossier de données effaçable, `DONNEES-LOCALES.md`) ; une montée de version par fonctionnalité (D12). Dépend de 2.0 et de la fusion de la PR #88 (préférences branchées).
+Points techniques : les entiers des préférences sont non signés sur 10 chiffres (`prefs.rs:23`, `:231`, `:276`) : une position négative (écran à gauche du principal) demande un encodage signé. Le crochet de fenêtre (2.0) est l'endroit où la position est appliquée (`app.rs:119-122`).
+Hors périmètre : mémorisation par fichier, positions par écran, disposition de plusieurs fenêtres. Alternatives écartées : mémoriser dans le registre (hors du dossier de données effaçable, `DONNEES-LOCALES.md`) ; une montée de version par fonctionnalité (D12). Dépend de 2.0 (la PR #88, qui branche les préférences, est fusionnée).
 
 ### 2.7 Filtre d'exclusion de vie privée (#72, 3 j, maquette : liste dans les préférences)
 
@@ -121,7 +121,7 @@ Une liste de dossiers dont les fichiers ne laissent **aucune trace** : ni récen
 
 Le nouveau fichier est ajouté à la liste des fichiers du lot de données (`OWNED_FILES`, `store.rs:22`) pour l'effacement (C96). Points d'entrée : `note_opened`, `save_position`, `resume_position` (`store.rs:314`, `:264`, `:253`) reçoivent le chemin ; le garde commun `recents_active` ne le connaît pas.
 Hors périmètre : exclusion par motif ou par extension, exclusion de réseau, purge rétroactive de la reprise. Alternatives écartées : stocker la liste dans `preferences.toml` (format sans chemin par construction, `prefs.rs:345`, et cela forcerait une montée de version en conflit avec 2.6) ; hacher la liste (impossible : il faut comparer des préfixes de chemin).
-Dépend de 2.0 (chemin courant) et de la PR #88. RGPD : voir le tableau.
+Dépend de 2.0 (chemin courant) ; les préférences et la reprise sont raccordées depuis la PR #88. RGPD : voir le tableau.
 
 ### 2.10 Touches multimédia et contrôles système (#70, partie 1 : lecture, pause, suivant, précédent, 3 j)
 
@@ -131,7 +131,7 @@ Dépend de 2.0 (chemin courant) et de la PR #88. RGPD : voir le tableau.
 - **C100** *(vie privée)* GIVEN les contrôles système affichés (verrouillage, panneau du volume) THEN ils ne montrent ni nom de fichier ni vignette (titre générique), et sont **absents** en mode privé (D16).
 - **C101** GIVEN l'échec d'initialisation des contrôles système THEN le lecteur continue sans eux et le journal le dit (sans chemin).
 
-Dépendance : aucune crate (features `Media` et `Win32_System_WinRT` de `windows` 0.62.2, `ISystemMediaTransportControlsInterop` sur le `HWND` existant, `app.rs:213-216`). **Non vérifié** : l'initialisation WinRT sous winit et Slint : commencer par un essai d'une heure dans le sous-lot. Hors périmètre : volume (2.13, après le son), pochette, liste de lecture. Alternatives écartées : crochet clavier global `WH_KEYBOARD_LL` (capte toutes les frappes du poste : vie privée et antivirus) ; `RegisterHotKey` (prend la touche aux autres lecteurs) ; seulement `WM_APPCOMMAND` (ne marche que fenêtre active, pas depuis le verrouillage).
+Dépendance : aucune crate (features `Media` et `Win32_System_WinRT` de `windows` 0.62.2, `ISystemMediaTransportControlsInterop` sur le `HWND` existant, `app.rs:242-244`). **Non vérifié** : l'initialisation WinRT sous winit et Slint : commencer par un essai d'une heure dans le sous-lot. Hors périmètre : volume (2.13, après le son), pochette, liste de lecture. Alternatives écartées : crochet clavier global `WH_KEYBOARD_LL` (capte toutes les frappes du poste : vie privée et antivirus) ; `RegisterHotKey` (prend la touche aux autres lecteurs) ; seulement `WM_APPCOMMAND` (ne marche que fenêtre active, pas depuis le verrouillage).
 
 ## Pistes : moyen terme
 
@@ -263,12 +263,12 @@ flowchart TD
 
 | Vague | Sous-lots lancés ensemble | Bots | Condition de départ |
 |---|---|---|---|
-| 1 | **2.0**, **2.1**, **2.2** (trois domaines disjoints : socle de l'interface, crates IPC, démarrage et canal) | 3 | PR #88 fusionnée pour 2.0 ; 2.1 et 2.2 peuvent partir **avant** ; maquettes 2.3, 2.5, 2.6, 2.7, 2.8, 2.11, 2.16 validées en parallèle par l'utilisateur |
+| 1 | **2.0**, **2.1**, **2.2** (trois domaines disjoints : socle de l'interface, crates IPC, démarrage et canal) | 3 | PR #88 fusionnée (fait) ; 2.1 et 2.2 n'en dépendent pas ; maquettes 2.3, 2.5, 2.6, 2.7, 2.8, 2.11, 2.16 validées en parallèle par l'utilisateur |
 | 2 | **2.3**, **2.4**, **2.6**, **2.7**, **2.8** | 5 | 2.0 fusionné ; maquette de chacun validée (2.4 n'en a pas) ; **spike #73 en GO** pour 2.8 |
 | 3 | **2.5**, **2.9**, **2.10**, **2.11**, **2.16** | 5 | 2.3 et 2.4 (pour 2.5), 2.4 (pour 2.10), 2.1 (pour 2.9, 2.16), 2.8 (pour 2.11, 2.16) fusionnés |
 | 4 | Bloc son (après 2.1, 2.8 et 2.11) ; confinement (après 2.1, indépendant du son) | à cadrer | D9 et D10 tranchés |
 
-**Fichiers chauds** (touchés par presque tous les sous-lots, donc conflits textuels certains) : `crates/utsushi-ui/src/actions.rs` (table), `model.rs` (`Effect`, `Model::perform`, `match` exhaustif), `crates/utsushi-ui/ui/texts.slint` et les deux `.po` (44 entrées chacun aujourd'hui ; la PR #88 en ajoute, 53 textes d'après sa description), `lecteur.slint`, `crates/utsushi-app/src/engine.rs` et `app.rs`, `CHANGELOG.md`. Règles : chaque sous-lot ajoute ses lignes dans **un bloc à lui** (pas de réordonnancement), **rebase avant la PR**, fusions **une à la fois** par le coordinateur, le test de cohérence des traductions (`tests/traductions.rs`) et `table_unique` servent de garde. 2.0 existe pour sortir les conflits de structure ; les conflits d'ajout restent à gérer.
+**Fichiers chauds** (touchés par presque tous les sous-lots, donc conflits textuels certains) : `crates/utsushi-ui/src/actions.rs` (table), `model.rs` (`Effect`, `Model::perform`, `match` exhaustif), `crates/utsushi-ui/ui/texts.slint` et les deux `.po` (44 entrées avant la PR #88, qui en a ajouté : 53 textes d'après sa description), `lecteur.slint`, `crates/utsushi-app/src/engine.rs` et `app.rs`, `CHANGELOG.md`. Règles : chaque sous-lot ajoute ses lignes dans **un bloc à lui** (pas de réordonnancement), **rebase avant la PR**, fusions **une à la fois** par le coordinateur, le test de cohérence des traductions (`tests/traductions.rs`) et `table_unique` servent de garde. 2.0 existe pour sortir les conflits de structure ; les conflits d'ajout restent à gérer.
 
 ## Sécurité par conception
 
@@ -334,7 +334,7 @@ Conséquence : 2.8 peut partir en vague 2 sans dépendance de texte ; l'option A
 ## Non vérifié
 
 - **Aucun effort n'est mesuré** : ce sont des ordres de grandeur d'après la taille des sous-lots du lot 1 ; le total et le calendrier avec des bots en parallèle supposent qu'un sous-lot ne bloque pas un autre au-delà des dépendances du diagramme.
-- L'état du code vient de `main` au commit 918d5a2 ; la PR #88 le change (53 textes, panneau, récents, reprise, `engine.rs`, `actions.rs`, `model.rs`). Le cadrage doit être relu après sa fusion.
+- L'état du code a été relevé au commit 918d5a2 ; la PR #88 (fusionnée ensuite) l'a changé (53 textes, panneau, récents, reprise, `engine.rs`, `actions.rs`, `model.rs`) : les **numéros de ligne cités sont à revérifier** au démarrage de chaque sous-lot, et le tableau des préférences (clés, version) est à relire.
 - Les **candidats de dépendance** (hauteur du son, `cosmic-text`) : licence, maintenance et audit ne sont **pas vérifiés** ici, sauf ce que les rapports de S1 et la page `docs.rs` de `wsola` en disent.
 - Que le **tube nommé**, les **contrôles système (SMTC)** et `SHOpenFolderAndSelectItems` s'initialisent sous winit et Slint, et que la liste de contrôle d'accès du tube refuse bien un processus de niveau d'intégrité inférieur : à essayer au début de 2.2 et 2.10.
 - Que les variantes `Ctrl+Maj+lettre` arrivent correctement de Slint sous Windows (seules `Ctrl+I`, `Ctrl+J`, `Ctrl+M` et `Ctrl+H` sont connues pour entrer en conflit avec Tab, Entrée et Retour arrière ; à tester dans 2.0).

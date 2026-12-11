@@ -138,3 +138,165 @@ msgstr "The graphics card could not display the picture. Reopen the file to resu
 
 msgid "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
 msgstr "Utsushi ran into an unexpected error. Reopen the file or choose another one."
+
+msgid "Préférences"
+msgstr "Preferences"
+
+msgid "Langue"
+msgstr "Language"
+
+msgid "Langue du système"
+msgstr "System language"
+
+msgid "Thème"
+msgstr "Theme"
+
+msgid "Sombre"
+msgstr "Dark"
+
+msgid "Clair"
+msgstr "Light"
+
+msgid "Contraste élevé"
+msgstr "High contrast"
+
+msgid "Matrice de couleur"
+msgstr "Colour matrix"
+
+msgid "Automatique (d'après la taille de l'image)"
+msgstr "Automatic (from the picture size)"
+
+msgid "BT.601 (définition standard)"
+msgstr "BT.601 (standard definition)"
+
+msgid "BT.709 (haute définition)"
+msgstr "BT.709 (high definition)"
+
+msgid "S'applique à la lecture en cours et aux suivantes."
+msgstr "Applies to the current playback and to the next ones."
+
+msgid "Vie privée"
+msgstr "Privacy"
+
+msgid "Reprendre la lecture là où elle s'est arrêtée"
+msgstr "Resume playback where it stopped"
+
+msgid "Garder la liste des fichiers récents"
+msgstr "Keep the list of recent files"
+
+msgid "Mode privé"
+msgstr "Private mode"
+
+msgid "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."
+msgstr "No setting or playback data is saved during this session."
+
+msgid "Effacer l'historique..."
+msgstr "Clear history..."
+
+msgid "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés."
+msgstr "Clear the list of recent files and the resume positions? Your settings are kept."
+
+msgid "Effacer"
+msgstr "Clear"
+
+msgid "Annuler"
+msgstr "Cancel"
+
+msgid "Réinitialiser les réglages..."
+msgstr "Reset settings..."
+
+msgid "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
+msgstr "Delete the preferences file and go back to the default values?"
+
+msgid "Réinitialiser"
+msgstr "Reset"
+
+msgid "Fermer les préférences"
+msgstr "Close preferences"
+
+msgid "Les fichiers récents sont désactivés."
+msgstr "Recent files are turned off."
+
+msgid "Aucun fichier récent."
+msgstr "No recent file."
+
+msgid "Fichiers récents"
+msgstr "Recent files"
+
+msgid "Moins de fichiers"
+msgstr "Fewer files"
+
+msgid "Afficher les autres fichiers"
+msgstr "Show the other files"
+
+msgid "Effacer la liste des fichiers récents ? Les positions de reprise sont conservées."
+msgstr "Clear the list of recent files? The resume positions are kept."
+
+msgid "Effacer la liste"
+msgstr "Clear the list"
+
+msgid "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences."
+msgstr "Utsushi remembers the playback position and the last files opened, on this computer only. You can turn this off or clear everything in the preferences."
+
+msgid "Compris"
+msgstr "Got it"
+
+msgid "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents."
+msgstr "Utsushi's data folder cannot be found: the player runs in private mode for this session. Nothing is saved: no settings, no resume position, no recent files."
+
+msgid "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé."
+msgstr "Your preferences could not be read: the default values are used. The file has not been changed and nothing is saved until you decide."
+
+msgid "Remplacer le fichier"
+msgstr "Replace the file"
+
+msgid "Mode privé : rien n'est enregistré"
+msgstr "Private mode: nothing is saved"
+
+msgid "Mode privé : ce réglage ne sera pas conservé."
+msgstr "Private mode: this setting will not be kept."
+
+msgid "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé."
+msgstr "The preferences file is unreadable: this setting is not saved until you replace the file."
+
+msgid "Les réglages n'ont pas pu être enregistrés."
+msgstr "The settings could not be saved."
+
+msgid "Les données ont été effacées."
+msgstr "The data has been cleared."
+
+msgid "Les réglages ont été réinitialisés."
+msgstr "The settings have been reset."
+
+msgid "Le fichier de préférences est trop gros."
+msgstr "The preferences file is too large."
+
+msgid "Le fichier de préférences n'a pas pu être lu."
+msgstr "The preferences file could not be read."
+
+msgid "Le fichier de préférences n'est pas du texte."
+msgstr "The preferences file is not text."
+
+msgid "Le fichier de préférences est mal formé ou tronqué."
+msgstr "The preferences file is malformed or truncated."
+
+msgid "Le fichier de préférences répète un réglage."
+msgstr "The preferences file repeats a setting."
+
+msgid "Le fichier de préférences n'indique pas sa version."
+msgstr "The preferences file does not state its version."
+
+msgid "La version du fichier de préférences est illisible."
+msgstr "The version of the preferences file is unreadable."
+
+msgid "Le fichier de préférences vient d'une autre version d'Utsushi."
+msgstr "The preferences file comes from another version of Utsushi."
+
+msgid "Le fichier de préférences contient un réglage inconnu."
+msgstr "The preferences file contains an unknown setting."
+
+msgid "Le fichier de préférences contient une valeur hors des bornes."
+msgstr "The preferences file contains an out-of-range value."
+
+msgid "Lecture reprise à {}."
+msgstr "Playback resumed at {}."

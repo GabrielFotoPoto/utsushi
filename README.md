@@ -2,7 +2,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; le clavier (ordre de focus) et les langues (français et anglais, à chaud) sont en place (sous-lot 1.8) ; la reprise, les récents, les préférences et l'audio ne sont pas faits.
+> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; le clavier (ordre de focus) et les langues (français et anglais, à chaud) sont en place (sous-lot 1.8) ; la reprise de lecture, les fichiers récents et les préférences (panneau, langue, thèmes, matrice de couleur, mode privé) sont branchés (sous-lot 1.9) ; l'audio n'est pas fait.
 
 ## Objectifs
 

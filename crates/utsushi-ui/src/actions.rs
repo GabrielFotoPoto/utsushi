@@ -22,12 +22,13 @@ pub enum ActionId {
     ToggleFullscreen,
     ExitFullscreen,
     Preferences,
+    ClosePreferences,
     DismissError,
     FocusBar,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 11] = [
+    pub const ALL: [ActionId; 12] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -37,6 +38,7 @@ impl ActionId {
         ActionId::ToggleFullscreen,
         ActionId::ExitFullscreen,
         ActionId::Preferences,
+        ActionId::ClosePreferences,
         ActionId::DismissError,
         ActionId::FocusBar,
     ];
@@ -53,6 +55,7 @@ impl ActionId {
             ActionId::ToggleFullscreen => "toggle-fullscreen",
             ActionId::ExitFullscreen => "exit-fullscreen",
             ActionId::Preferences => "preferences",
+            ActionId::ClosePreferences => "close-preferences",
             ActionId::DismissError => "dismiss-error",
             ActionId::FocusBar => "focus-bar",
         }
@@ -200,15 +203,17 @@ impl fmt::Display for Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Context {
     Always,
+    PreferencesShown,
     ErrorShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
 }
 
-/// L'état qui sélectionne les liaisons actives. Priorité : erreur, puis plein écran, puis toujours.
+/// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
+    pub preferences_shown: bool,
     pub error_shown: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
@@ -218,6 +223,7 @@ pub struct ContextState {
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
+            self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
@@ -265,7 +271,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 16] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -279,6 +285,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
     ("Alt+Enter", Context::Always, "toggle-fullscreen"),
     ("DoubleClick", Context::Always, "toggle-fullscreen"),
     ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
     ("Escape", Context::Fullscreen, "exit-fullscreen"),
 ];
@@ -380,7 +387,7 @@ mod tests {
     use super::*;
 
     fn state(error_shown: bool, fullscreen: bool) -> ContextState {
-        ContextState { error_shown, fullscreen, bar_focused: false }
+        ContextState { preferences_shown: false, error_shown, fullscreen, bar_focused: false }
     }
 
     fn table() -> ActionTable {
@@ -436,6 +443,17 @@ mod tests {
     }
 
     #[test]
+    fn given_the_preferences_panel_when_escape_is_pressed_then_it_closes_the_panel_before_anything_else() {
+        let table = table();
+        let escape = Input::key(KeyCode::Escape);
+        for (error_shown, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shown = ContextState { preferences_shown: true, error_shown, fullscreen, bar_focused: false };
+            assert_eq!(table.resolve(escape, shown), Some(ActionId::ClosePreferences));
+        }
+        assert_eq!(table.resolve(escape, state(false, false)), None, "hors panneau, Échap ne ferme rien");
+    }
+
+    #[test]
     fn given_tab_when_in_fullscreen_then_it_enters_the_bar_and_otherwise_is_left_to_the_toolkit() {
         let table = table();
         let tab = Input::key(KeyCode::Tab);
@@ -447,7 +465,7 @@ mod tests {
     fn given_the_focus_inside_the_bar_when_tab_is_pressed_then_the_table_leaves_it_to_the_toolkit() {
         // Sinon Tab ramènerait toujours au premier contrôle et les autres seraient hors d'atteinte (C21).
         let table = table();
-        let in_bar = ContextState { error_shown: false, fullscreen: true, bar_focused: true };
+        let in_bar = ContextState { preferences_shown: false, error_shown: false, fullscreen: true, bar_focused: true };
         assert_eq!(table.resolve(Input::key(KeyCode::Tab), in_bar), None);
         assert_eq!(table.resolve(Input::key(KeyCode::Escape), in_bar), Some(ActionId::ExitFullscreen));
     }
