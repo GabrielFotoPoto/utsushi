@@ -4,6 +4,8 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+- Cadrage du lot 1 (`docs/LOT-1.md`) : intention, critères GIVEN / WHEN / THEN, sous-lots 1.0 à 1.10 (25 jours, non mesurés), CI à compléter, cinq questions de vie privée. Spike S4 (jetable, `spikes/s4-composition/`) : mesure des deux compositions de la vidéo et de l'interface (moteur wgpu de Slint contre surface wgpu dédiée), recommandation de la surface dédiée ; CI du spike S4.
+
 - Spike S3 (jetable, `spikes/s3-ui/`) : interface Slint 1.19 avec accessibilité, thème TOML et textes Fluent, mesures d'empreinte et verdict sur l'issue #12 (voir `spikes/s3-ui/README.md`).
 - Spike S1 (audio sans interface) : `spikes/s1-audio/` (downmix BS.775, sonie EBU R128, limiteur vraie crête, rééchantillonnage, décodeurs multicanal, sortie Windows) et son rapport de mesures ; code jetable.
 - Spike S2 (jetable, `spikes/s2-gpu/`) : décodage Media Foundation H.264 et HEVC dans un processus fils, partage GPU zéro-copie (poignées NT + fence) vers wgpu DX12, mesures et rapport ; CI Windows (format, clippy, tests, construction) et audit des dépendances.

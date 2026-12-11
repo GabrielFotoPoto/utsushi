@@ -1,0 +1,35 @@
+[package]
+name = "utsushi-spike-s4"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike jetable S4 : composition video + interface (moteur wgpu de Slint contre surface wgpu dediee)"
+
+# Crate autonome : le spike ne dépend d'aucun espace de travail du dépôt.
+[workspace]
+
+# Aucune dépendance nouvelle : toutes viennent de S2 (wgpu, windows) et de S3 (slint).
+# `winit` et `raw-window-handle` s'utilisent par les ré-exportations de Slint et de wgpu.
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+  "std", "backend-winit", "accessibility", "compat-1-2",
+  "renderer-femtovg", "renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030",
+] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+  "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Com_StructuredStorage", "Win32_System_ProcessStatus", "Win32_UI_Shell_PropertiesSystem",
+  "Win32_System_Performance", "Win32_System_IO",
+  "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

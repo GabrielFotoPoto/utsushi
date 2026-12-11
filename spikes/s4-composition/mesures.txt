@@ -1,0 +1,7 @@
+﻿mode | cas | t_window_ms | t_video_ms | frames | dropped | fps | cpu_parent_pct | cpu_child_pct | cpu_total_pct | parent_ws_mb | parent_priv_mb | child_ws_mb | child_priv_mb
+a | interface seule | 727 | -1 | 0 | 0 | 0 | 0,2 | 0 | 0,2 | 98 | 323 | 0 | 0 | (n=5)
+b | interface seule | 150 | -1 | 0 | 0 | 0 | 0,2 | 0 | 0,2 | 73 | 76 | 0 | 0 | (n=5)
+a | H.264 1080p60 | 749 | 767 | 604 | 18 | 60,4 | 7,8 | 3,3 | 11,1 | 104 | 328 | 95 | 146 | (n=5)
+b | H.264 1080p60 | 144 | 682 | 605 | 11 | 60,5 | 2,8 | 3,6 | 5,8 | 139 | 390 | 97 | 147 | (n=5)
+a | H.264 4K30 | 746 | 764 | 303 | 9 | 30,3 | 6,6 | 1,1 | 7,7 | 104 | 328 | 192 | 365 | (n=5)
+b | H.264 4K30 | 159 | 701 | 303 | 6 | 30,3 | 1,1 | 1,4 | 2,3 | 139 | 390 | 218 | 390 | (n=5)

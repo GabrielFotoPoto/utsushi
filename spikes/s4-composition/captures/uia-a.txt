@@ -1,0 +1,6 @@
+﻿50020  name='Utsushi S4 (spike)' fullDescription='' liveSetting=0 help='' ariaRole='' focusable=False
+50006  name='' fullDescription='' liveSetting=0 help='' ariaRole='img' focusable=False
+50020  name='Débit : 1,2 Mb/s' fullDescription='' liveSetting=1 help='' ariaRole='' focusable=False
+50015  name='Position de lecture' fullDescription='00:03 sur 04:00' liveSetting=0 help='' ariaRole='slider' focusable=True
+50000  name='Pause' fullDescription='' liveSetting=0 help='' ariaRole='button' focusable=True
+50015  name='Volume' fullDescription='80 %' liveSetting=0 help='' ariaRole='slider' focusable=True

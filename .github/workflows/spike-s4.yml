@@ -1,0 +1,45 @@
+name: spike-s4
+
+# Verifie ce qui peut l'etre sans GPU : format, clippy, tests, construction, audit des dependances.
+# Le decodage materiel et le partage GPU ne sont PAS testes ici (runner sans GPU) : voir le rapport du spike.
+on:
+  pull_request:
+    paths:
+      - "spikes/s4-composition/**"
+      - "spikes/s2-gpu/src/**"
+      - ".github/workflows/spike-s4.yml"
+  push:
+    branches: [main]
+    paths:
+      - "spikes/s4-composition/**"
+      - "spikes/s2-gpu/src/**"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: spikes/s4-composition
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: spikes/s4-composition/Cargo.toml
+          command: check
+          arguments: --all-features
