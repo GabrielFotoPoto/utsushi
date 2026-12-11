@@ -616,3 +616,45 @@ fn child_executables_are_built_with_control_flow_guard() {
     let characteristics = u16::from_le_bytes(bytes[pe + 24 + 70..pe + 24 + 72].try_into().unwrap());
     assert_ne!(characteristics & GUARD_CF, 0, "DllCharacteristics = {characteristics:#06x} : Guard CF absent");
 }
+
+// GIVEN un fils qui détient la poignée d'un fichier reçue du principal (sa valeur est lue dans la liste du fils)
+// WHEN le principal l'importe avec un accès explicite THEN il obtient exactement cet accès (lecture des données,
+// mais pas des attributs : jamais « le même accès que la source »), jamais plus que le fils n'en a (écriture
+// refusée), et une valeur qui n'est la poignée d'aucun objet du fils est refusée. Le principal ne passe jamais
+// par un PID : il utilise la poignée du processus qu'il a lancé (un PID peut être réutilisé).
+#[test]
+fn an_imported_handle_has_exactly_the_requested_access_and_never_more_than_the_child_has() {
+    use std::io::Read;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let scratch = Scratch::new("import");
+    let path = scratch.write("film-fictif.mp4", b"x");
+    let report = scratch.file("rapport.txt");
+    let handles = scratch.file("rapport.txt.handles");
+    let mut child = spawn("watch-handles", &["--report", report.to_str().unwrap()], Peer::Decode, Timeouts::default());
+    let baseline = stable_snapshot(&handles);
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(&path).expect("fichier"), 1, 0).expect("open accepté");
+    let after = wait_for_snapshot(&handles, |list| list.len() > baseline.len());
+    let value = *after.iter().find(|h| !baseline.contains(h)).expect("la poignée du fichier") as u64;
+
+    let imported = child.import_handle(value, FILE_READ_DATA | SYNCHRONIZE).expect("import en lecture");
+    // SAFETY : la poignée vient d'être importée, elle nous appartient et n'est confiée qu'à ce `File`.
+    let mut file = unsafe { File::from_raw_handle(imported.into_raw_handle()) };
+    let mut text = String::new();
+    file.read_to_string(&mut text).expect("lecture par la poignée importée");
+    assert_eq!(text, "x");
+    assert!(file.metadata().is_err(), "l'accès aux attributs n'a pas été demandé : il ne doit pas être donné");
+
+    assert!(
+        child.import_handle(value, FILE_WRITE_DATA).is_err(),
+        "le fils n'a pas le droit d'écrire : le principal non plus"
+    );
+    for bogus in [0, u64::from(u32::MAX), u64::MAX, 0x7777_7770] {
+        assert!(child.import_handle(bogus, FILE_READ_DATA).is_err(), "{bogus:#x}");
+    }
+}

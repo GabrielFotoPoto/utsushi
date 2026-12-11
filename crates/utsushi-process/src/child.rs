@@ -128,6 +128,15 @@ impl Child {
         self.pid
     }
 
+    /// Importe dans le principal une poignée du fils (texture ou fence annoncées par `PoolInit`, 1.6), avec
+    /// **exactement** l'accès `access` (jamais l'accès de la source : la valeur vient du fils, compromettable).
+    /// Passe par la poignée du processus lancé, pas par un PID (un PID peut être réutilisé). Refus : valeur hors
+    /// bornes, qui n'est pas une poignée du fils, ou accès supérieur à celui que le fils a lui-même.
+    /// Le principal doit ensuite vérifier ce que la poignée désigne (C16) : ici, rien n'est supposé.
+    pub fn import_handle(&self, value: u64, access: u32) -> io::Result<OwnedHandle> {
+        launch::import_handle(&self.process, value, access)
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }

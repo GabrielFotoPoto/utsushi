@@ -85,9 +85,19 @@ impl Frame {
             if desc.Format != DXGI_FORMAT_NV12 || !inside {
                 return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
             }
+            // L'indice vient du décodeur de Media Foundation, qui lit un flux hostile : jamais hors du tableau.
+            if !subresource_in_bounds(subresource, desc.ArraySize, desc.MipLevels) {
+                return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
+            }
             Ok((texture, subresource))
         }
     }
+}
+
+/// L'indice de sous-ressource (`élément * niveaux + niveau`) tient dans une texture de `array_size` éléments et
+/// `mip_levels` niveaux.
+fn subresource_in_bounds(subresource: u32, array_size: u32, mip_levels: u32) -> bool {
+    u64::from(subresource) < u64::from(array_size) * u64::from(mip_levels.max(1))
 }
 
 pub struct Source {
@@ -402,6 +412,16 @@ mod tests {
         assert_eq!(sanitize_decoder_name(&"a".repeat(200)).len(), 64);
     }
 
+    #[test]
+    fn given_a_subresource_index_when_checked_against_the_texture_then_out_of_range_is_refused() {
+        assert!(subresource_in_bounds(0, 1, 1));
+        assert!(subresource_in_bounds(7, 8, 1), "dernier élément d'un tableau de 8");
+        assert!(!subresource_in_bounds(8, 8, 1), "un de trop");
+        assert!(!subresource_in_bounds(u32::MAX, 8, 1));
+        assert!(!subresource_in_bounds(0, 0, 1), "texture sans élément");
+        assert!(subresource_in_bounds(3, 2, 2), "indice = élément x niveaux + niveau");
+        assert!(!subresource_in_bounds(4, 2, 2));
+    }
     #[test]
     fn given_matrix_values_when_mapped_then_only_601_and_709_are_known() {
         assert_eq!(matrix_from_mf(MFVideoTransferMatrix_BT709.0 as u32), ColorMatrix::Bt709);

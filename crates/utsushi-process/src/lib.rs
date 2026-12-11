@@ -32,3 +32,13 @@ pub use child::{Child, Event, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Policies};
 pub use watchdog::Timeouts;
+
+/// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne
+/// demande que ce qu'il utilise, jamais l'accès de la source.
+pub mod access {
+    /// Texture partagée : lecture seule (`DXGI_SHARED_RESOURCE_READ`, créée ainsi par le décodeur).
+    pub const SHARED_TEXTURE_READ: u32 = 0x8000_0000;
+    /// Fence partagée : lecture (`GENERIC_READ`) ; mesuré en D3D11 : ouvre et s'attend, alors que `SYNCHRONIZE` seul,
+    /// avec ou sans `EVENT_MODIFY_STATE` ou `EVENT_QUERY_STATE`, n'ouvre pas. À confirmer avec D3D12 en 1.6.
+    pub const SHARED_FENCE_READ: u32 = 0x8000_0000;
+}

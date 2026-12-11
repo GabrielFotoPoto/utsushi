@@ -6,14 +6,16 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref, reason = "signatures imposées par les traits COM de windows-core")]
 
 use std::ffi::c_void;
+use std::os::windows::io::IntoRawHandle;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use utsushi_ipc::ErrorCode;
+use utsushi_process::child_side;
 use windows::Win32::Foundation::{
     CloseHandle, E_NOTIMPL, E_POINTER, ERROR_HANDLE_EOF, HANDLE, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
 };
-use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileSizeEx, GetFileType, ReadFile};
+use windows::Win32::Storage::FileSystem::{GetFileSizeEx, ReadFile};
 use windows::Win32::System::Com::{
     ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK,
     STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
@@ -41,16 +43,13 @@ impl OwnedFile {
     }
 
     /// Adopte la poignée dont le principal a donné la valeur (`Open`, déjà dupliquée dans ce processus).
-    /// Refus (`OpenFailed`) si ce n'est pas un fichier sur disque : une valeur quelconque ne doit jamais
-    /// faire fermer ou lire un tube, un événement ou une poignée de texture de ce processus.
+    /// Un seul point de vérité : `utsushi_process::child_side::take_handed_file` refuse une valeur qui n'est pas un
+    /// fichier sur disque, l'entrée, la sortie et l'erreur standard, et toute seconde adoption (`OpenFailed`) : une
+    /// valeur quelconque ne doit jamais faire fermer ou lire un tube, un événement ou une texture de ce processus.
     pub fn adopt(value: u64) -> Result<Arc<Self>, Fail> {
-        let handle = HANDLE(value as usize as *mut c_void);
-        // SAFETY : `GetFileType` n'a pas d'effet de bord ; une valeur invalide renvoie `FILE_TYPE_UNKNOWN`.
-        let kind = unsafe { GetFileType(handle) };
-        if kind != FILE_TYPE_DISK {
-            return Err(Fail::new(ErrorCode::OpenFailed, "handle is not a disk file"));
-        }
-        let file = OwnedFile::new(handle);
+        let file = child_side::take_handed_file(value)
+            .map_err(|_| Fail::new(ErrorCode::OpenFailed, "handle refused by take_handed_file"))?;
+        let file = OwnedFile::new(HANDLE(file.into_raw_handle()));
         file.size().map_err(|e| Fail::from_windows(Stage::OpenReader, "file size", &e))?;
         Ok(file)
     }

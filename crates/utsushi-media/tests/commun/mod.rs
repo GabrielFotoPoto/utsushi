@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use std::os::windows::io::AsRawHandle;
 use utsushi_ipc::{ErrorCode, Kind, Message, Peer, PoolInit};
 use utsushi_media::Runtime;
 use utsushi_media::synth::pattern::{self, BARS, Matrix};
 use utsushi_media::synth::{Spec, generate};
 use utsushi_process::{Child, ChildSpec, Event, Failure, Policies, SendError, Supervisor, Timeouts};
-use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -29,8 +31,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    CreateEventW, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
 use windows::core::Interface;
 
@@ -38,6 +39,10 @@ use windows::core::Interface;
 pub const COLOR_TOLERANCE: u8 = 14;
 /// Attente maximale d'un événement du fils dans les tests.
 pub const WAIT: Duration = Duration::from_secs(30);
+/// Accès demandé à l'import d'une texture : lecture seule (`DXGI_SHARED_RESOURCE_READ`), jamais l'accès de la source.
+pub const TEXTURE_ACCESS: u32 = utsushi_process::access::SHARED_TEXTURE_READ;
+/// Accès demandé à l'import de la fence : lecture.
+pub const FENCE_ACCESS: u32 = utsushi_process::access::SHARED_FENCE_READ;
 
 // --- Vidéos de synthèse ------------------------------------------------------------------------
 
@@ -151,7 +156,7 @@ impl Player {
     pub fn expect_pool(&mut self) -> PoolInit {
         match self.child.next_event(WAIT) {
             Some(Event::Message(Message::PoolInit(pool))) => {
-                self.viewer = Some(Viewer::open(&pool, self.child.pid()));
+                self.viewer = Some(Viewer::try_open(&pool, &self.child, FENCE_ACCESS).expect("pool partagé"));
                 self.pool = Some(pool.clone());
                 pool
             }
@@ -362,9 +367,12 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    fn open(pool: &PoolInit, child_pid: u32) -> Viewer {
-        // SAFETY : COM ; les poignées dupliquées sont fermées juste après leur ouverture (les objets ouverts en
-        // gardent leur propre référence) ; toutes les sorties sont locales.
+    /// Ouvre le pool annoncé par `child`. Les poignées sont importées par `Child::import_handle` (poignée du
+    /// processus, jamais un PID) avec un accès explicite : lecture seule pour les textures, `fence_access` pour la fence.
+    /// Renvoie l'erreur au lieu de paniquer : un test vérifie qu'une poignée qui n'est pas une ressource D3D est refusée.
+    pub fn try_open(pool: &PoolInit, child: &Child, fence_access: u32) -> Result<Viewer, String> {
+        // SAFETY : COM ; les poignées importées sont possédées (`OwnedHandle`) et fermées après leur ouverture (les
+        // objets ouverts en gardent leur propre référence) ; toutes les sorties sont locales.
         unsafe {
             let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 = CreateDXGIFactory1().expect("fabrique DXGI");
             let adapter: IDXGIAdapter1 = factory
@@ -389,33 +397,22 @@ impl Viewer {
             let (device, context) = (device.unwrap(), context.unwrap());
             let device1: ID3D11Device1 = device.cast().unwrap();
             let device5: ID3D11Device5 = device.cast().unwrap();
-            let child = OpenProcess(PROCESS_DUP_HANDLE, false, child_pid).expect("OpenProcess du fils");
-            let duplicate = |value: u64| -> HANDLE {
-                let mut mine = HANDLE::default();
-                DuplicateHandle(
-                    child,
-                    HANDLE(value as usize as *mut _),
-                    GetCurrentProcess(),
-                    &mut mine,
-                    0,
-                    false,
-                    DUPLICATE_SAME_ACCESS,
-                )
-                .expect("duplication d'une poignée du fils");
-                mine
-            };
             let mut textures = Vec::new();
             for value in &pool.handles {
-                let handle = duplicate(*value);
-                textures.push(device1.OpenSharedResource1::<ID3D11Texture2D>(handle).expect("texture partagée"));
-                CloseHandle(handle).ok();
+                let handle =
+                    child.import_handle(*value, TEXTURE_ACCESS).map_err(|e| format!("import texture : {e}"))?;
+                let texture = device1
+                    .OpenSharedResource1::<ID3D11Texture2D>(HANDLE(handle.as_raw_handle()))
+                    .map_err(|e| format!("ouverture texture : {e}"))?;
+                textures.push(texture);
             }
-            let handle = duplicate(pool.fence);
+            let handle = child.import_handle(pool.fence, fence_access).map_err(|e| format!("import fence : {e}"))?;
             let mut fence: Option<ID3D11Fence> = None;
-            device5.OpenSharedFence(handle, &mut fence).expect("fence partagée");
-            let fence = fence.expect("fence partagée");
-            CloseHandle(handle).ok();
-            CloseHandle(child).ok();
+            device5
+                .OpenSharedFence(HANDLE(handle.as_raw_handle()), &mut fence)
+                .map_err(|e| format!("ouverture fence : {e}"))?;
+            let fence = fence.ok_or("fence absente")?;
+            drop(handle);
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             textures[0].GetDesc(&mut desc);
@@ -431,7 +428,7 @@ impl Viewer {
             };
             let mut staging = None;
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).expect("texture de transfert");
-            Viewer {
+            Ok(Viewer {
                 device,
                 context,
                 textures,
@@ -439,7 +436,7 @@ impl Viewer {
                 staging: staging.unwrap(),
                 width: pool.width,
                 height: pool.height,
-            }
+            })
         }
     }
 

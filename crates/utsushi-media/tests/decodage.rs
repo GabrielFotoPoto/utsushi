@@ -380,3 +380,35 @@ fn given_an_unknown_luid_when_opened_then_gpu_mismatch() {
     let outcome = run_to_outcome(&path, 0x00de_ad00_beef, quick());
     assert_eq!(outcome, Outcome::Reported(utsushi_ipc::ErrorCode::GpuMismatch));
 }
+
+/// C16 (côté principal). GIVEN un pool annoncé WHEN le principal importe une poignée qui n'est pas une ressource
+/// D3D du bon type (la fence comme texture, une texture comme fence) ou qui n'est la poignée de rien dans le fils
+/// THEN l'import ou l'ouverture est refusé : le principal n'utilise jamais ce que le fils lui désigne sans l'avoir vérifié.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_handle_that_is_not_the_announced_d3d_resource_when_imported_then_it_is_refused() {
+    let spec = Spec::new(VideoCodec::H264, 1280, 720, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    let pool = player.expect_pool();
+    let fence_access = commun::FENCE_ACCESS;
+
+    // La fence présentée comme première texture.
+    let mut swapped = pool.clone();
+    swapped.handles[0] = pool.fence;
+    let error =
+        commun::Viewer::try_open(&swapped, &player.child, fence_access).err().expect("fence prise pour une texture");
+    assert!(error.contains("ouverture texture"), "{error}");
+
+    // Une texture présentée comme fence.
+    let mut swapped = pool.clone();
+    swapped.fence = pool.handles[0];
+    let error =
+        commun::Viewer::try_open(&swapped, &player.child, fence_access).err().expect("texture prise pour une fence");
+    assert!(error.contains("ouverture fence"), "{error}");
+
+    // Une valeur qui n'est la poignée de rien dans le fils.
+    let mut bogus = pool.clone();
+    bogus.handles[0] = 0x7777_7770;
+    let error = commun::Viewer::try_open(&bogus, &player.child, fence_access).err().expect("poignée inexistante");
+    assert!(error.contains("import texture"), "{error}");
+}
