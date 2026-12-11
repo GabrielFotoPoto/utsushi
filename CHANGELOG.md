@@ -4,6 +4,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+- Sous-lot 1.0 du lot 1 : maquette HTML autonome de la fenêtre du lecteur (`docs/maquette/lecteur.html`), à valider par l'utilisateur avant tout code d'interface : états, trois thèmes, français et anglais, plein écran avec barre en surimpression, préférences, accessibilité mesurée, six choix à valider. Données fictives, aucune ressource externe.
 - Cadrage du lot 1 (`docs/LOT-1.md`) : intention, critères GIVEN / WHEN / THEN, sous-lots 1.0 à 1.10 (25 jours, non mesurés), CI à compléter, cinq questions de vie privée. Spike S4 (jetable, `spikes/s4-composition/`) : mesure des deux compositions de la vidéo et de l'interface (moteur wgpu de Slint contre surface wgpu dédiée), recommandation de la surface dédiée ; CI du spike S4.
 
 - Spike S3 (jetable, `spikes/s3-ui/`) : interface Slint 1.19 avec accessibilité, thème TOML et textes Fluent, mesures d'empreinte et verdict sur l'issue #12 (voir `spikes/s3-ui/README.md`).
