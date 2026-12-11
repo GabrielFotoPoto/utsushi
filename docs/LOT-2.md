@@ -1,6 +1,6 @@
 # Lot 2 : proposition de cadrage (fonctions de lecture, superposition, instance unique)
 
-Statut : **proposition de cadrage, aucun code de lot, non validée** (2026-12-11). C'est **l'utilisateur qui choisit le périmètre, point par point, et peut refuser** : chaque piste ci-dessous est un bloc indépendant à accepter, reporter ou écarter. Elle découle du [cadrage initial](CADRAGE.md) (`docs/CADRAGE.md:187` : le lot 2 y contient l'audio, la synchronisation et l'AppContainer), de [LOT-1.md](LOT-1.md), de la [comparaison avec MPC-HC](COMPARAISON-MPC-HC.md) (issues #63 à #73) et de la [note de superposition](SUPERPOSITION.md). Document vivant : mis à jour par PR si le périmètre bouge. L'état du code cité vient de `main` au commit 918d5a2 (sous-lot 1.8) ; la PR #88 (1.9, interface) n'est **pas** fusionnée et modifie plusieurs fichiers que ce lot touchera (voir « Fichiers chauds »).
+Statut : **proposition de cadrage, aucun code de lot, non validée** (2026-12-11). C'est **l'utilisateur qui choisit le périmètre, point par point, et peut refuser** : chaque piste ci-dessous est un bloc indépendant à accepter, reporter ou écarter. Elle découle du [cadrage initial](CADRAGE.md) (`docs/CADRAGE.md:187` range l'audio, la synchronisation et l'AppContainer dans la 2e étape de la feuille de route ; `docs/LOT-1.md:45-46` les renvoie au lot 2), de [LOT-1.md](LOT-1.md), de la [comparaison avec MPC-HC](COMPARAISON-MPC-HC.md) (issues #63 à #73) et de la [note de superposition](SUPERPOSITION.md). Document vivant : mis à jour par PR si le périmètre bouge. L'état du code cité vient de `main` au commit 918d5a2 (sous-lot 1.8) ; la PR #88 (1.9, interface) n'est **pas** fusionnée et modifie plusieurs fichiers que ce lot touchera (voir « Fichiers chauds »).
 
 ## Intention
 
@@ -12,7 +12,7 @@ Un sous-lot = un résultat observable, petit, relu et fusionné seul. **Le but e
 
 - **Pas de conformité RGAA** (2026-12-11) : on garde **tout au clavier** et des **contrastes lisibles** (couleurs des thèmes, [theme.rs:22](../crates/utsushi-ui/src/theme.rs) : couleurs opaques). Aucun travail d'accessibilité au-delà.
 - **Aucune touche de raccourci à une seule lettre.** Toute action a au moins une touche (`docs/INTERFACE.md:61`) et passe par la table d'actions (`crates/utsushi-ui/src/actions.rs`, C39).
-- **Aucune dépendance nouvelle sans l'accord de l'utilisateur.** Quand une piste en exige une, elle est **nommée** ici avec licence, maintenance et audit ; les pistes sans dépendance le disent. État : seul le sous-lot 2.12 (son) et, au choix, 2.14 (hauteur) en demandent.
+- **Aucune dépendance nouvelle sans l'accord de l'utilisateur.** Quand une piste en exige une, elle est **nommée** ici avec licence, maintenance et audit ; les pistes sans dépendance le disent. État : le sous-lot 2.12 (son), au choix 2.14 (hauteur) et, seulement si le spike #73 conclut NO GO, 2.8 (texte dans la passe wgpu) en demandent.
 - Aucun réseau (C18), aucun chemin dans les journaux (C29), aucun code de MPC-HC repris (GPL).
 - « Les 4 points structurants + souris de base, le reste en issues lots 2 à 4 » : les issues #63 à #73 sont les candidates ; #74 à #84 restent aux lots 3 et 4.
 
@@ -27,7 +27,7 @@ Efforts en **jours d'un développeur** (ordre de grandeur, **non mesuré**, rele
 | Gain rapide | **2.4** Fichier suivant et précédent, ouvrir l'emplacement, fermer | #67 | 3 j | non (messages seulement) | 2.0 |
 | Gain rapide | **2.6** Fenêtre : au-dessus, position et taille, plein écran au démarrage, vue minimale | #71 | 3 j | oui | 2.0, PR #88 |
 | Gain rapide | **2.7** Filtre d'exclusion de vie privée | #72 | 3 j | oui | 2.0, PR #88 |
-| Gain rapide | **2.10** Touches multimédia (SMTC), sans le volume | #70 (partie 1) | 3 j | non | 2.0 |
+| Gain rapide | **2.10** Touches multimédia (SMTC), sans le volume | #70 (partie 1) | 3 j | non | 2.0, 2.4 (suivant et précédent) |
 | Moyen terme | **2.1** IPC version 2 | #63 | 5 j | non | lot 1 (1.2, 1.4, 1.5) |
 | Moyen terme | **2.2** Instance unique | #64 | 4 j | non | lot 1 (C42) |
 | Moyen terme | **2.5** Boucle A-B, boucle du fichier, action de fin | #68 | 3 j | oui | 2.3, 2.4 |
@@ -35,26 +35,28 @@ Efforts en **jours d'un développeur** (ordre de grandeur, **non mesuré**, rele
 | Moyen terme | **2.9** Image par image vers l'avant | #66 | 2 j | non | 2.1 |
 | Moyen terme | **2.11** Vitesse de lecture, partie vidéo | #69 (partie 1) | 2,5 j | oui | 2.0, 2.8 |
 | Moyen terme | **2.16** Indicateur de débit | #4 | 2,5 j | oui | 2.1, 2.8 |
-| Gros chantier | **Bloc son** : 2.12 audio et horloge maître (#24, #7), 2.13 volume (#70 partie 2), 2.14 hauteur (#69 partie 2), 2.15 pistes (#6) | #24, #7, #70, #69, #6 | 12 à 18 j + 2 + 3,5 + 3 | oui | 2.1, 2.0, 2.8 |
+| Gros chantier | **Bloc son** : 2.12 audio et horloge maître (#24, #7), 2.13 volume (#70 partie 2), 2.14 hauteur (#69 partie 2), 2.15 pistes (#6) | #24, #7, #70, #69, #6 | 12 à 18 j + 2 + 3,5 + 3 | oui | 2.1, 2.0, 2.8 ; 2.14 aussi 2.11 |
 | Gros chantier | **Confinement AppContainer** (#9, #27) | #9, #27 | 8 à 12 j | non | 2.1 (contrat final) |
 
-Total des fonctions de lecture sans le son (2.0 à 2.11 et 2.16) : environ **39 jours** de travail, soit **8 à 10 jours calendaires avec 5 à 6 bots en parallèle** (chemin critique : 2.0 puis 2.8 puis 2.11, ou 2.1 puis 2.9). Le bloc son ajoute environ 21 à 27 jours (chemin critique : 2.1 puis 2.12 puis 2.14).
+Total des fonctions de lecture sans le son (2.0 à 2.11 et 2.16) : environ **39 jours** de travail (le spike #73, une demi-journée, est à part), soit **8 à 10 jours calendaires avec jusqu'à 5 bots en parallèle** (chemin critique : 2.0 puis 2.8 puis 2.11, ou 2.1 puis 2.9). Le bloc son ajoute environ 21 à 27 jours (chemin critique : 2.1 puis 2.12 puis 2.14).
 
 ## Décisions à valider (D9 et suivantes ; D1 à D8 sont celles du lot 1)
 
 | # | Question | Recommandation | Bloque |
 |---|---|---|---|
 | D9 | Le **son** est-il dans ce lot ? Le cadrage initial l'y met, mais #24 n'a pas de critères complets et #69, #70, #6 en dépendent | Cadrer le son à part (lot 2b) et fermer le lot 2 sans son ; 2.10, 2.11 (vidéo) et 2.16 n'attendent pas le son | 2.12 à 2.15 |
-| D10 | Le **confinement AppContainer** est-il dans ce lot (`docs/CADRAGE.md:187`) ? | Lot 2c séparé, **après** 2.1 (contrat IPC final) : il touche tous les processus et les tests ; le micro-spike 1.2a a prouvé l'ouverture par poignée dans un AppContainer sans capacité | C (confinement) |
+| D10 | Le **confinement AppContainer** est-il dans ce lot (`docs/CADRAGE.md:187`) ? | Lot 2c séparé, **après** 2.1 (contrat IPC final) : il touche tous les processus et les tests ; le micro-spike 1.2a a fait décoder H.264 et HEVC par un fils dans un AppContainer sans capacité (`spikes/s12a-poignee/RAPPORT.md:8-9`), alors que `MODELE-MENACE.md:66` garde « hors paquet MSIX » en non vérifié : à réconcilier | le confinement |
 | D11 | **Négociation de version IPC** (`UnsupportedVersion` aujourd'hui) | Aucune négociation : version **exacte**, les trois binaires sont livrés ensemble ; une différence est une erreur typée (C44). `MAX_FRAME_LEN` relevé selon la taille réelle de `PoolInit` et des pistes (`limits.rs:5`, 256 octets aujourd'hui, `PoolInit` presque plein) | 2.1 |
 | D12 | **Préférences** : une seule montée de version (v2) portée par 2.6, avec les clés `window_*`, `always_on_top`, `start_fullscreen` et les clés `volume` et `muted` réservées pour 2.13 ; le **filtre d'exclusion** dans un **fichier séparé** (chemins, interdits dans `preferences.toml` : `prefs.rs:21-23`, `:345`) | Oui : évite deux montées concurrentes de `CURRENT_VERSION` et ne mêle pas des chemins aux préférences | 2.6, 2.7, 2.13 |
 | D13 | Le canal de l'instance unique ne transporte **que** la `Command` figée par C42 (ouvrir, plein écran, nouvelle fenêtre), **jamais** un pilotage (lecture, volume, quitter) | Oui. C'est une **exclusion de sécurité** à la règle « pilotable par API » : un canal local de pilotage serait une frontière de plus. Un pilotage complet est un autre chantier, à cadrer avec son propre modèle de menace | 2.2 |
 | D14 | Sauts de temps : trois pas **fixes** (5 s, 30 s, 5 min), pas de réglage de leur valeur au lot 2 | Oui ; le réglage relève des raccourcis et gestes réglables (#78, lot 3) | 2.3 |
-| D15 | Touches proposées (jamais une lettre seule), à valider sur la maquette : voir le tableau ci-dessous | Oui | 2.3, 2.5, 2.9, 2.11 |
+| D15 | Touches proposées (jamais une lettre seule), à valider sur la maquette : voir le tableau ci-dessous | Oui | 2.3 à 2.11, 2.13, 2.16 |
 | D16 | Contrôles système (SMTC) : **aucune métadonnée publiée** (ni nom de fichier, ni vignette), désactivés en mode privé | Oui (vie privée) | 2.10 |
 | D17 | **Dépendance de hauteur du son** (2.14) : maison, `wsola` ou autre | Micro-spike de qualité avant le choix ; voir 2.14 | 2.14 |
 
-**Touches proposées (D15).** Les liaisons existantes ne bougent pas (`actions.rs:268-287`). Nouvelles : `Maj+Droite` / `Maj+Gauche` saut de 30 s ; `Ctrl+Maj+Droite` / `Ctrl+Maj+Gauche` saut de 5 min ; `Ctrl+T` aller à un temps ; `Ctrl+Droite` image suivante (usage de MPC-HC) ; `Ctrl+PageSuivante` / `Ctrl+PagePrécédente` fichier suivant et précédent ; `Ctrl+B` et `Ctrl+Maj+B` repères A et B (touche avec modificateur, donc pas une lettre seule) ; `Ctrl+Haut` / `Ctrl+Bas` volume ; `Ctrl+M` muet ; `Ctrl+Maj+<` et `Ctrl+Maj+>` ralentir et accélérer (à ajuster selon la disposition du clavier) ; `Ctrl+I` débit (déjà réservé, `INTERFACE.md:61`). Le test `tests/table_unique.rs` garde qu'aucune touche n'apparaît hors de `actions.rs` ; la table refuse les doublons et `Alt+F4`, `Alt+Tab`, `Ctrl+Maj+Échap`.
+**Touches proposées (D15).** Les liaisons existantes ne bougent pas (`actions.rs:268-287`). **Toute action nouvelle reçoit une touche** (le test existant « chaque action a une touche », `actions.rs`, doit rester vert, et `INTERFACE.md:61` le demande). Nouvelles, à valider sur les maquettes : `Maj+Droite` / `Maj+Gauche` saut de 30 s ; `Ctrl+Maj+Droite` / `Ctrl+Maj+Gauche` saut de 5 min ; `Ctrl+T` aller à un temps ; `Ctrl+Maj+T` temps restant ; `Ctrl+Droite` image suivante (usage de MPC-HC) ; `Ctrl+PageSuivante` / `Ctrl+PagePrécédente` fichier suivant et précédent ; `Ctrl+E` ouvrir l'emplacement ; `Ctrl+W` fermer ; `Ctrl+B` et `Ctrl+Maj+B` repères A et B ; `Ctrl+L` boucle du fichier ; `Ctrl+Maj+L` action de fin suivante (cycle) ; `Ctrl+Haut` / `Ctrl+Bas` volume ; `F8` muet ; `Ctrl+Maj+Haut` / `Ctrl+Maj+Bas` vitesse plus et moins, `Ctrl+Maj+Entrée` retour à 1x ; `Ctrl+Maj+D` débit ; `Ctrl+Maj+A` toujours au-dessus ; `Ctrl+Maj+V` vue minimale. Ce sont toutes des touches avec modificateur ou des touches de fonction, jamais une lettre seule.
+
+**Pièges de la table (relevés à la relecture, à traiter dans 2.0).** (1) `KeyCode` n'a ni PageUp ni PageDown et `parse_key` n'accepte que flèches, Début, Fin, Espace, Entrée, Échap, Tab, virgule, F1 à F24 et un caractère alphanumérique (`actions.rs:68-81`, `:150-176`, `:337-373`) : 2.0 les ajoute. (2) `Display` écrit « Maj+ » et `parse` lit « Shift+ » (`:141` contre `:183`) : 2.0 fait relire à `parse` ce que `Display` écrit. (3) Sous Windows `Ctrl+I`, `Ctrl+J`, `Ctrl+M` et `Ctrl+H` arrivent comme des caractères de contrôle (Tab, Entrée, Retour arrière) et seraient lus comme ces touches (`input_from_slint` teste la liste des touches spéciales avant de convertir les caractères de contrôle, `:337-358`) : elles sont **évitées** ici (le débit n'est donc plus sur `Ctrl+I`) ; le comportement des variantes avec Maj est à tester. Le test `tests/table_unique.rs` garde qu'aucune touche n'apparaît hors de `actions.rs` ; la table refuse les doublons et `Alt+F4`, `Alt+Tab`, `Ctrl+Maj+Échap`.
 
 ## Pistes : gains rapides
 
@@ -65,9 +67,11 @@ Retire les conflits entre les sous-lots suivants : un seul sous-lot touche les p
 - **Fabrique de fenêtre possédée généralisée** : le crochet `window_attributes` (`crates/utsushi-app/src/app.rs:103-117`) suppose aujourd'hui une seule fenêtre possédée (la barre du plein écran) et lit deux `thread_local` ; il prend les paramètres propriétaire, rectangle, **transparente** (demandé par `SUPERPOSITION.md:29`, non fait) et position mémorisée.
 - **`Input` avec modificateurs** pour les gestes (`actions.rs:109-113` : `Input::Gesture` sans modificateur), nécessaire à `Ctrl+molette`.
 - **Chemin du fichier courant** dans `App` (`app.rs:277-296` ne le garde pas), nécessaire à 2.4 et 2.7, avec la règle C29 (jamais journalisé).
-- **C76** : un test garantit que chaque action nouvelle a une touche et un nom stable (`ActionId::name`, `actions.rs:45`).
+- **Touches** : `KeyCode`, `parse_key` et `Display` étendus comme dit sous D15.
+- **C76** GIVEN les actions nouvelles de ce lot WHEN la table est construite THEN chacune a une touche et un nom stable (`ActionId::name`, `actions.rs:45`), sans doublon ni touche réservée, et `parse` relit ce que `Display` écrit.
+- **C103** *(erreur)* GIVEN un échec de création d'une fenêtre possédée (transparente ou non) THEN la fabrique rend une erreur typée, le lecteur continue sans cette fenêtre et ne plante pas.
 
-Hors périmètre : toute action nouvelle. Alternative écartée : laisser chaque sous-lot ajouter son crochet (quatre conflits sur `app.rs` garantis).
+Hors périmètre : toute action nouvelle (chaque sous-lot ajoute les siennes). Alternative écartée : laisser chaque sous-lot ajouter son crochet (quatre conflits sur `app.rs` garantis).
 
 ### 2.3 Navigation dans le temps (#65, 2,5 j, maquette : boîte « Aller à un temps »)
 
@@ -101,7 +105,7 @@ Hors périmètre : liste de lecture (#77, lot 3), tri configurable, lecture réc
 - **C90** GIVEN la vue minimale WHEN activée THEN ni barre ni panneau, la vidéo seule, et une action au clavier la quitte ; une erreur reste affichée.
 - **C91** GIVEN un fichier de préférences v1 WHEN le lecteur v2 démarre THEN la migration est sans perte (`prefs.rs:194`, table de migrations aujourd'hui vide) ; un fichier v2 lu par un lecteur v1 est refusé par la règle de version existante.
 
-Points techniques : les entiers des préférences sont non signés sur 10 chiffres (`prefs.rs:23`, `:272`) : une position négative (écran à gauche du principal) demande un encodage signé. Le crochet de fenêtre (2.0) est l'endroit où la position est appliquée (`app.rs:106-109`).
+Points techniques : les entiers des préférences sont non signés sur 10 chiffres (`prefs.rs:23`, `:231`, `:276`) : une position négative (écran à gauche du principal) demande un encodage signé. Le crochet de fenêtre (2.0) est l'endroit où la position est appliquée (`app.rs:106-109`).
 Hors périmètre : mémorisation par fichier, positions par écran, disposition de plusieurs fenêtres. Alternatives écartées : mémoriser dans le registre (hors du dossier de données effaçable, `DONNEES-LOCALES.md`) ; une montée de version par fonctionnalité (D12). Dépend de 2.0 et de la fusion de la PR #88 (préférences branchées).
 
 ### 2.7 Filtre d'exclusion de vie privée (#72, 3 j, maquette : liste dans les préférences)
@@ -113,15 +117,16 @@ Une liste de dossiers dont les fichiers ne laissent **aucune trace** : ni récen
 - **C94** *(droits et contournements)* GIVEN le dossier `D` exclu WHEN le fichier est atteint par un sous-dossier, un chemin avec `..`, une casse différente, une jonction ou un nom court 8.3 THEN il est exclu (comparaison sur le chemin canonique) ; un dossier voisin au préfixe commun (`D2` pour `D`) **n'est pas** exclu.
 - **C95** GIVEN un dossier ajouté à la liste alors que des récents en viennent THEN ils sont retirés immédiatement ; l'interface dit que la **reprise** (identifiants hachés par HMAC, sans chemin) ne peut pas être purgée dossier par dossier et propose « Effacer la reprise » (`clear_resume`, `store.rs:342`).
 - **C96** GIVEN « Effacer toutes les données » (`erase_everything`, `store.rs:358`) THEN la liste d'exclusion est effacée aussi.
+- **C102** *(erreur, vie privée)* GIVEN un fichier d'exclusion illisible, corrompu, trop gros (bornes proposées : 64 entrées, 64 Kio) ou d'une version inconnue THEN, **contrairement aux autres caches qu'on jette** (`DONNEES-LOCALES.md`), rien n'est enregistré tant qu'il n'est pas réparé (comme le mode privé), l'interface le dit et le fichier n'est **jamais écrasé** : jeter la liste ferait enregistrer des dossiers que l'utilisateur voulait exclure.
 
-Points d'entrée : `note_opened`, `save_position`, `resume_position` (`store.rs:314`, `:264`, `:253`) reçoivent le chemin ; le garde commun `recents_active` ne le connaît pas.
+Le nouveau fichier est ajouté à la liste des fichiers du lot de données (`OWNED_FILES`, `store.rs:22`) pour l'effacement (C96). Points d'entrée : `note_opened`, `save_position`, `resume_position` (`store.rs:314`, `:264`, `:253`) reçoivent le chemin ; le garde commun `recents_active` ne le connaît pas.
 Hors périmètre : exclusion par motif ou par extension, exclusion de réseau, purge rétroactive de la reprise. Alternatives écartées : stocker la liste dans `preferences.toml` (format sans chemin par construction, `prefs.rs:345`, et cela forcerait une montée de version en conflit avec 2.6) ; hacher la liste (impossible : il faut comparer des préfixes de chemin).
 Dépend de 2.0 (chemin courant) et de la PR #88. RGPD : voir le tableau.
 
 ### 2.10 Touches multimédia et contrôles système (#70, partie 1 : lecture, pause, suivant, précédent, 3 j)
 
 - **C97** GIVEN la lecture WHEN la touche multimédia « pause » est pressée THEN la lecture se met en pause **comme l'action nommée** (même `ActionId`, table de C39).
-- **C98** GIVEN « suivant » sans fichier suivant THEN rien ne se passe et aucune erreur n'est affichée.
+- **C98** GIVEN « suivant » (action de 2.4, d'où la dépendance) sans fichier suivant THEN rien ne se passe et aucune erreur n'est affichée.
 - **C99** *(droits)* GIVEN une commande de contrôle système inconnue ou qui demande d'ouvrir un fichier THEN elle est ignorée : le canal n'a que lecture, pause, suivant, précédent.
 - **C100** *(vie privée)* GIVEN les contrôles système affichés (verrouillage, panneau du volume) THEN ils ne montrent ni nom de fichier ni vignette (titre générique), et sont **absents** en mode privé (D16).
 - **C101** GIVEN l'échec d'initialisation des contrôles système THEN le lecteur continue sans eux et le journal le dit (sans chemin).
@@ -208,7 +213,7 @@ Hors périmètre : correction de hauteur (2.14), accélération au-delà de 4x. 
 
 ### 2.16 Indicateur continu du débit (#4, 2,5 j, maquette : bloc de débit)
 
-Débits vidéo et (après le son) audio, à la demande, mis à jour chaque seconde, affichés par la superposition ; `Ctrl+I` (`INTERFACE.md:61`, « lot 2 »).
+Débits vidéo et (après le son) audio, à la demande, mis à jour chaque seconde, affichés par la superposition ; `Ctrl+Maj+D` (D15 ; `Ctrl+I` est évité, voir plus haut ; `INTERFACE.md:61` dit seulement que la touche du débit n'est pas liée, et `LOT-1.md:146` et `:152` la renvoient au lot 2).
 
 - **C74** GIVEN une lecture WHEN l'indicateur est activé THEN le débit vidéo est affiché et mis à jour chaque seconde ; désactivé, il n'a **aucun coût** mesurable.
 - **C75** *(erreur)* GIVEN un débit inconnu (flux sans taille d'échantillon) THEN « - » est affiché, sans erreur.
@@ -219,12 +224,12 @@ Dépend de 2.1 (message `Stats` réservé) et de 2.8. Hors périmètre : débit 
 
 ### Le son et le confinement (hors des fonctions MPC-HC, à cadrer à part : D9 et D10)
 
-**Le cadrage initial les place dans le lot 2** (`docs/CADRAGE.md:187`). Ils ne sont **pas** des issues #63 à #73 et chacun est assez gros pour avoir son propre document :
+**Le cadrage initial les place dans le lot 2** (`docs/CADRAGE.md:187`, `docs/LOT-1.md:45-46`). Ils ne sont **pas** des issues #63 à #73 et chacun est assez gros pour avoir son propre document :
 
 - **Son (lot 2b)** : 2.12 décodage audio, sortie WASAPI, **horloge audio maître** (#24 : dérive A/V sous un seuil, proposition 40 ms ; aucune image antérieure à la cible après seek) et chaîne de sonie de #7 (downmix, voix claires, mode nuit, -18 LUFS : tout validé par S1) ; 2.13 volume et muet (`Ctrl+molette` ou `Ctrl+Haut` et `Ctrl+Bas`, volume hors bornes ramené à la borne, clés `volume` et `muted` des préférences v2) ; 2.14 vitesse avec **hauteur corrigée** ; 2.15 choix de la piste audio (#6, changement sans redémarrage, piste non décodable : message et piste courante conservée, **mémoire du choix à cadrer avec les cinq questions RGPD**, par exemple une langue préférée dans les préférences plutôt qu'un choix par fichier). Effort : 12 à 18 j pour 2.12, puis 2, 3,5 et 3 j.
 - **Dépendances du son** : celles de S1, déjà passées au `cargo deny` du spike mais **jamais validées par l'utilisateur** : `symphonia` (MPL-2.0), `ebur128`, `rubato`, `cpal` 0.18 (WASAPI), `oxideav-ac3` 0.0.12 (MIT, très jeune : fuzzing exigé, `s1-audio/RAPPORT.md:67`) et `oxideav-core`. Licences, comptes de `unsafe` et maintenance : `spikes/s1-audio/RAPPORT.md:64-67` et `deny.toml`. **Aucune n'est ajoutée sans l'accord de l'utilisateur.** Hors du son : AAC plus de deux canaux, DTS, TrueHD, Opus (no-go de S1).
 - **Hauteur du son (2.14, D17)** : `rubato` ne fait pas de changement de durée. Pistes : (a) algorithme maison (WSOLA, environ 300 lignes, testé par mesure de hauteur), **sans dépendance** ; (b) crate `wsola` (Rust pur, MIT d'après sa page docs.rs, très jeune) ; (c) `signalsmith-stretch` ou `ssstretch` (liaisons à une bibliothèque C++, licence de la bibliothèque amont **non vérifiée**, compilateur C++ dans la chaîne). Maintenance et audit **non vérifiés** pour (b) et (c). Recommandation : un micro-spike de qualité (voix à 0,5x, 1,5x et 2x) avant de choisir.
-- **Confinement AppContainer (lot 2c, #9, #27)** : décodeur dans un AppContainer sans capacité, liste blanche des MFT. Le micro-spike 1.2a a prouvé l'ouverture par poignée (pas par chemin) dans un AppContainer ; Media Foundation hors paquet MSIX **reste non vérifié** (`MODELE-MENACE.md:66`). À faire **après** 2.1. Effort : 8 à 12 j (non mesuré).
+- **Confinement AppContainer (lot 2c, #9, #27)** : décodeur dans un AppContainer sans capacité, liste blanche des MFT. Le micro-spike 1.2a a fait décoder par un fils dans un AppContainer sans capacité, ouverture par poignée seulement (`spikes/s12a-poignee/RAPPORT.md:8-9`) ; Media Foundation **hors paquet MSIX** reste noté « non vérifié » par `MODELE-MENACE.md:66` : à réconcilier avant le sous-lot. À faire **après** 2.1. Effort : 8 à 12 j (non mesuré).
 
 ## Dépendances entre sous-lots
 
@@ -236,6 +241,7 @@ flowchart TD
   S0 --> S6[2.6 Fenetre]
   S0 --> S7[2.7 Exclusion]
   S0 --> S10[2.10 Touches multimedia]
+  S4 --> S10
   S0 --> S8[2.8 OSD]
   SP[Spike 73 GO] --> S8
   S3 --> S5[2.5 Boucle A-B]
@@ -246,6 +252,7 @@ flowchart TD
   S1 --> S16
   S1 --> SON[Bloc son 2.12 a 2.15]
   S8 --> SON
+  S11 --> SON
   S1 --> C[Confinement AppContainer]
   S2[2.2 Instance unique]
 ```
@@ -257,11 +264,11 @@ flowchart TD
 | Vague | Sous-lots lancés ensemble | Bots | Condition de départ |
 |---|---|---|---|
 | 1 | **2.0**, **2.1**, **2.2** (trois domaines disjoints : socle de l'interface, crates IPC, démarrage et canal) | 3 | PR #88 fusionnée pour 2.0 ; 2.1 et 2.2 peuvent partir **avant** ; maquettes 2.3, 2.5, 2.6, 2.7, 2.8, 2.11, 2.16 validées en parallèle par l'utilisateur |
-| 2 | **2.3**, **2.4**, **2.6**, **2.7**, **2.8**, **2.10** | 6 | 2.0 fusionné ; maquette de chacun validée (2.4 et 2.10 n'en ont pas) |
-| 3 | **2.5**, **2.9**, **2.11**, **2.16** | 4 | 2.3 et 2.4 (pour 2.5), 2.1 (pour 2.9, 2.16), 2.8 (pour 2.11, 2.16) fusionnés |
-| 4 | Bloc son, puis confinement | à cadrer | D9 et D10 tranchés ; 2.1 fusionné |
+| 2 | **2.3**, **2.4**, **2.6**, **2.7**, **2.8** | 5 | 2.0 fusionné ; maquette de chacun validée (2.4 n'en a pas) ; **spike #73 en GO** pour 2.8 |
+| 3 | **2.5**, **2.9**, **2.10**, **2.11**, **2.16** | 5 | 2.3 et 2.4 (pour 2.5), 2.4 (pour 2.10), 2.1 (pour 2.9, 2.16), 2.8 (pour 2.11, 2.16) fusionnés |
+| 4 | Bloc son (après 2.1, 2.8 et 2.11) ; confinement (après 2.1, indépendant du son) | à cadrer | D9 et D10 tranchés |
 
-**Fichiers chauds** (touchés par presque tous les sous-lots, donc conflits textuels certains) : `crates/utsushi-ui/src/actions.rs` (table), `model.rs` (`Effect`, `Model::perform`, `match` exhaustif), `crates/utsushi-ui/ui/texts.slint` et les deux `.po` (45 entrées chacun aujourd'hui, 53 avec la PR #88), `lecteur.slint`, `crates/utsushi-app/src/engine.rs` et `app.rs`, `CHANGELOG.md`. Règles : chaque sous-lot ajoute ses lignes dans **un bloc à lui** (pas de réordonnancement), **rebase avant la PR**, fusions **une à la fois** par le coordinateur, le test de cohérence des traductions (`tests/traductions.rs`) et `table_unique` servent de garde. 2.0 existe pour sortir les conflits de structure ; les conflits d'ajout restent à gérer.
+**Fichiers chauds** (touchés par presque tous les sous-lots, donc conflits textuels certains) : `crates/utsushi-ui/src/actions.rs` (table), `model.rs` (`Effect`, `Model::perform`, `match` exhaustif), `crates/utsushi-ui/ui/texts.slint` et les deux `.po` (44 entrées chacun aujourd'hui ; la PR #88 en ajoute, 53 textes d'après sa description), `lecteur.slint`, `crates/utsushi-app/src/engine.rs` et `app.rs`, `CHANGELOG.md`. Règles : chaque sous-lot ajoute ses lignes dans **un bloc à lui** (pas de réordonnancement), **rebase avant la PR**, fusions **une à la fois** par le coordinateur, le test de cohérence des traductions (`tests/traductions.rs`) et `table_unique` servent de garde. 2.0 existe pour sortir les conflits de structure ; les conflits d'ajout restent à gérer.
 
 ## Sécurité par conception
 
@@ -280,10 +287,11 @@ Menaces touchées de `MODELE-MENACE.md` : 2, 3, 7, 12, 13 ; **une menace 14 à a
 | Traitement | Quelle donnée | Pourquoi | Qui la voit | Combien de temps | Comment l'effacer |
 |---|---|---|---|---|---|
 | Filtre d'exclusion (2.7) | chemins de dossiers **en clair** (donnée personnelle locale) | ne laisser aucune trace de certains dossiers | l'utilisateur, localement ; aucun journal ni réseau | jusqu'à suppression d'un dossier de la liste | suppression ligne à ligne ; « Effacer toutes les données » (C96) ; fichier dans le dossier de données |
-| Position et taille de la fenêtre (2.6) | quatre entiers | retrouver la fenêtre | l'utilisateur | jusqu'à effacement des préférences | effacement des préférences ; **rien n'est écrit en mode privé** (C87) |
+| Fenêtre (2.6) : position, taille, « toujours au-dessus », « plein écran au démarrage » | quatre entiers et deux booléens | retrouver la fenêtre | l'utilisateur | jusqu'à effacement des préférences | effacement des préférences ; **rien n'est écrit en mode privé** (C87) |
 | Fichier suivant et précédent (2.4) | chemin du dossier, en mémoire seulement | passer au fichier voisin | le processus principal | durée du fichier ouvert | fermeture du fichier ; jamais écrit, jamais journalisé (C29) |
 | Instance unique (2.2) | chemin d'ouverture **en transit** dans le tube | transmettre la commande | l'instance destinataire seulement | le temps du message | aucun stockage ; jamais journalisé |
 | Contrôles système (2.10) | aucune métadonnée (D16) | commandes multimédia | le système, qui n'en reçoit pas | sans objet | sans objet ; désactivés en mode privé |
+| Journal local (2.2, 2.4, 2.8, 2.10) | événements fixes **sans chemin ni titre** (`journal.rs:19-26`, énumération fermée) : instance non jointe, tube refusé, fenêtre transparente non créée, contrôles système indisponibles | diagnostiquer sans exposer d'information | l'utilisateur | rotation du journal existant (32 Kio) | effacement du journal ; **jamais écrit en mode privé** ; `DONNEES-LOCALES.md` à mettre à jour avec les nouveaux événements |
 | Volume et muet (2.13, lot 2b) | deux réglages, non personnels | retrouver le réglage | l'utilisateur | jusqu'à effacement des préférences | effacement des préférences |
 | Choix de piste audio (2.15, lot 2b) | à cadrer (langue préférée plutôt que choix par fichier) | piste retrouvée | l'utilisateur | à cadrer | à cadrer |
 
@@ -320,6 +328,8 @@ Sans maquette : 2.0, 2.1, 2.2, 2.4 (hors messages), 2.9, 2.10. Contrainte déjà
 - L'état du code vient de `main` au commit 918d5a2 ; la PR #88 le change (53 textes, panneau, récents, reprise, `engine.rs`, `actions.rs`, `model.rs`). Le cadrage doit être relu après sa fusion.
 - Les **candidats de dépendance** (hauteur du son, `cosmic-text`) : licence, maintenance et audit ne sont **pas vérifiés** ici, sauf ce que les rapports de S1 et la page `docs.rs` de `wsola` en disent.
 - Que le **tube nommé**, les **contrôles système (SMTC)** et `SHOpenFolderAndSelectItems` s'initialisent sous winit et Slint, et que la liste de contrôle d'accès du tube refuse bien un processus de niveau d'intégrité inférieur : à essayer au début de 2.2 et 2.10.
+- Que les variantes `Ctrl+Maj+lettre` arrivent correctement de Slint sous Windows (seules `Ctrl+I`, `Ctrl+J`, `Ctrl+M` et `Ctrl+H` sont connues pour entrer en conflit avec Tab, Entrée et Retour arrière ; à tester dans 2.0).
+- Issues à **mettre à jour après le choix** : #65 (D14 réduit « sauts réglables » à trois pas fixes ; `COMPARAISON-MPC-HC.md` dit aussi « sauts réglables »), #70 et #69 (scindées en deux parties par D9).
 - Que la partie vidéo de la vitesse n'exige aucun message IPC (inférence d'après `pacer.rs`).
 - Que `Ctrl+Maj+<` et `Ctrl+Maj+>` existent sur toutes les dispositions de clavier (D15) : à vérifier avec la table d'actions.
 - Le comportement de MPC-HC n'a pas été relu dans son code (comme les trois rapports de comparaison).
