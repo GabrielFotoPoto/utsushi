@@ -43,6 +43,7 @@ version = "0.0.0"
 dependencies = [
  "utsushi-analyze",
  "utsushi-ipc",
+ "utsushi-process",
 ]
 
 [[package]]

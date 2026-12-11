@@ -46,6 +46,14 @@ stateDiagram-v2
     Stopped --> [*]
 ```
 
+## Le processus d'analyse réel (`utsushi-analyze-child`, sous-lot 1.5)
+
+Binaire livré de la crate `utsushi-analyze` (sans fonctionnalité : `cargo build --release` le construit ; le mode par chemin `utsushi-analyze`, derrière `dev-cli`, n'est pas livré). Il est lancé par `Supervisor::spawn` avec `Peer::Analyze`, **sans aucun argument** (avec un argument il sort avec le code 2 : aucun chemin ne passe par la ligne de commande).
+
+Déroulement : `restrict_dll_search` (C17), puis `Hello` du principal, `Hello(Analyze)`, `Open` (le principal a dupliqué la poignée du fichier avec `Child::open` ; la valeur est dans le message), sonde par cette poignée seulement, réponse `Probe` ou `Error` (code seul), sortie avec le code 0. La boucle est `utsushi_analyze::serve` (entrée, sortie et ouverture du fichier en paramètres, testée en mémoire) ; `child_side::take_handed_file` (dans `utsushi-process`, seul `unsafe`) prend possession de la poignée après avoir refusé une valeur invalide, qui n'est pas un fichier sur disque, l'entrée ou la sortie standard, ou une seconde prise.
+
+Après la réponse, le fils sort seul : `Child::next_event` remonte alors `Failed(Exited(0))` (le tube se ferme). Pour le principal, `Probe` suivi de `Exited(0)` est la fin normale de l'analyse ; un `Exited` avec un autre code, ou toute autre `Failure`, est un échec. Codes de sortie : 0 analyse servie (sonde ou erreur typée envoyée), 2 arguments reçus, 3 faute de protocole ou tube rompu, 4 recherche de DLL non restreinte.
+
 ## Mesure : les politiques et Media Foundation (risque de LOT-1.md)
 
 Méthode : le fils du spike 1.2a (copie hors dépôt, décodage H.264 720p et HEVC 1080p par poignée, `--hw 1`, 3 seeks) lancé par ce lanceur avec chaque combinaison de politiques, et avec `SetDefaultDllDirectories(SYSTEM32)` en première instruction. PC fixe, Windows 11, adaptateur par défaut. Le code de mesure était temporaire et n'est pas dans le dépôt.
