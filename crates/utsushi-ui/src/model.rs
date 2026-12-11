@@ -168,6 +168,16 @@ impl Model {
         effects
     }
 
+    /// Vrai si la table lie `input` dans l'état courant (la fenêtre accepte alors l'événement ; sinon il remonte).
+    pub fn is_bound(&self, input: Input) -> bool {
+        self.table.resolve(input, self.context()).is_some()
+    }
+
+    /// Seek demandé par le curseur de position (clic ou glisser-relâcher) : même chemin que les flèches et la molette.
+    pub fn seek_absolute(&mut self, target_us: i64) -> Vec<Effect> {
+        self.seek_to(target_us)
+    }
+
     /// L'unique exécution d'une action, quelle que soit son origine (touche, geste, bouton).
     pub fn perform(&mut self, action: ActionId) -> Vec<Effect> {
         match action {

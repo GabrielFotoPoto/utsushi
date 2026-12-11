@@ -1,0 +1,86 @@
+//! Dialogue d'ouverture natif de Windows (D6) : `IFileOpenDialog`, sans crate de dialogue.
+//!
+//! L'option `FOS_DONTADDTORECENT` est indispensable : sans elle Windows alimente sa liste « Documents récents » avec
+//! chaque fichier choisi, ce qui ruine C26 (aucune trace hors du dossier de l'application quand la reprise et les
+//! récents sont désactivés). Le chemin choisi reste une entrée non fiable : il n'est ni journalisé ni transmis aux fils.
+#![allow(unsafe_code)]
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FILEOPENDIALOGOPTIONS, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+};
+use windows::core::{HRESULT, w};
+
+/// Options ajoutées à celles du système : jamais dans la liste des documents récents de Windows, uniquement des
+/// fichiers du système de fichiers qui existent.
+pub const REQUIRED_OPTIONS: FILEOPENDIALOGOPTIONS =
+    FILEOPENDIALOGOPTIONS(FOS_DONTADDTORECENT.0 | FOS_FORCEFILESYSTEM.0 | FOS_FILEMUSTEXIST.0 | FOS_PATHMUSTEXIST.0);
+
+/// Pourquoi le dialogue n'a pas pu s'ouvrir (jamais pour une annulation, qui n'est pas une erreur).
+#[derive(Debug)]
+pub struct DialogError(pub windows::core::Error);
+
+impl std::fmt::Display for DialogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "le dialogue d'ouverture n'a pas pu s'afficher ({})", self.0.code())
+    }
+}
+
+impl std::error::Error for DialogError {}
+
+/// Affiche le dialogue, modal par rapport à `owner`. `Ok(None)` : l'utilisateur a annulé.
+pub fn pick_file(owner: Option<HWND>) -> Result<Option<PathBuf>, DialogError> {
+    // SAFETY : COM est initialisé (ou l'était déjà, S_FALSE ; ou l'est autrement, RPC_E_CHANGED_MODE : sans suite
+    // ici) pour ce fil, qui est celui de l'interface. Les objets COM sont locaux ; la chaîne rendue par le système
+    // est copiée puis libérée.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(DialogError)?;
+        let current = dialog.GetOptions().map_err(DialogError)?;
+        dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | REQUIRED_OPTIONS.0)).map_err(DialogError)?;
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: w!("Vidéos MP4 (*.mp4)"), pszSpec: w!("*.mp4") },
+            COMDLG_FILTERSPEC { pszName: w!("Tous les fichiers (*.*)"), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filters).map_err(DialogError)?;
+        dialog.SetFileTypeIndex(1).map_err(DialogError)?;
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            Err(error) => return Err(DialogError(error)),
+        }
+        let item = dialog.GetResult().map_err(DialogError)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(DialogError)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast_const().cast()));
+        Ok(Some(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_the_dialog_options_when_read_then_the_recent_documents_list_is_never_fed() {
+        // C26 : sans cette option, Windows ajoute chaque fichier ouvert à « Documents récents ».
+        assert_ne!(REQUIRED_OPTIONS.0 & FOS_DONTADDTORECENT.0, 0);
+    }
+
+    #[test]
+    fn given_the_dialog_options_when_read_then_only_existing_files_of_the_file_system_are_accepted() {
+        for option in [FOS_FORCEFILESYSTEM, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST] {
+            assert_ne!(REQUIRED_OPTIONS.0 & option.0, 0);
+        }
+    }
+}
