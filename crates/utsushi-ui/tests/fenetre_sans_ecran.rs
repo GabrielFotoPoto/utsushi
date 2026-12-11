@@ -107,7 +107,9 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     slint::platform::set_platform(Box::new(Headless)).expect("plateforme sans écran");
 
     let (main, wiring) = show_main();
-    // La langue de départ est le français (langue source) ; `apply` exige qu'une fenêtre existe déjà.
+    // Slint choisit de lui-même la langue du système à la création de la première fenêtre (anglais sur le poste de
+    // la CI, français ici) : l'application la fixe donc explicitement, et le test aussi.
+    Language::French.apply().expect("français");
     texts_start_in_french(&main);
     focus_order_of_the_main_window(&main);
     keyboard_reaches_every_function(&main, &wiring);
