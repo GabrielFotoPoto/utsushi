@@ -32,10 +32,10 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | Champ | Borne |
 |---|---|
 | Trame | 1 à 256 octets |
-| Poignée (`file_handle`, textures, fence) | 1 à 4 294 967 295 (une poignée Windows tient sur 32 bits) ; poignées d'un pool toutes distinctes |
+| Poignée (`file_handle`, textures, fence) | 1 à 4 294 967 294 : une poignée Windows tient sur 32 bits, étendue **par zéro** (pas par signe) par le fils ; 4 294 967 295 est refusé car c'est INVALID_HANDLE_VALUE (-1) tronqué ; poignées d'un pool toutes distinctes |
 | Pool | 1 à 16 poignées, dimensions de 1 à 16 384 |
 | `slot` | inférieur à 16, puis inférieur à la taille du pool annoncé (automate) |
-| `fence_val` | non nul, puis strictement croissant (automate) |
+| `fence_val` | non nul, puis strictement croissant (automate) ; `u64::MAX` est accepté une fois, après quoi plus aucune image ne peut passer et le fils est arrêté |
 | `start_us`, `pts_us` | 0 à 7 jours, ou -7 jours à 7 jours pour `pts_us` |
 | Sonde | durée au plus 7 jours, dimensions au plus 16 384 (toutes deux nulles ou toutes deux non nulles), au plus 64 pistes |
 | Énumérations | toute valeur inconnue est refusée (rôle, codec, matrice, code d'erreur, plage) |
@@ -53,7 +53,9 @@ Le principal tient une `Session` par fils et y fait passer chaque message envoy�
 - à la **réception**, la session passe à `Closed` : le principal arrête le fils (le principal reste vivant) ;
 - à l'**envoi**, l'erreur est une faute du principal : rien n'est émis, l'état ne change pas.
 
-Un message `Error` du fils est livré puis ferme la session (un fils en échec est relancé, pas réutilisé).
+Un message `Error` du fils est livré puis ferme la session (un fils en échec est relancé, pas réutilisé). Un `Error` reçu avant la poignée de main est livré aussi (un fils qui échoue à démarrer peut le dire).
+
+**Toute erreur de décodage arrête le fils (C15, à appliquer en 1.3).** Une erreur de `read_message` (longueur, étiquette inconnue, version, troncature, rupture du tube) n'est pas vue par la `Session`, qui ne reçoit que des messages décodés. L'appelant doit alors appeler `Session::close()` et tuer le fils, comme après un refus de `receive`.
 
 ```mermaid
 stateDiagram-v2
@@ -86,6 +88,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 - **Sens** : le fils n'envoie jamais `Open` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos` ni `Error` (`WrongDirection`).
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : le premier `Open` fixe l'époque ; `PoolInit` doit la porter. Un seek est un nouvel `Open` avec **la même poignée de fichier** et une époque **strictement supérieure** ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Open` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
+- **Seek et textures tenues** : `Open` (seek) rend tous les emplacements **sans `FrameRelease`**. Avant de l'émettre, le principal doit avoir cessé de lire les textures qu'il tient (rendu en cours terminé ou abandonné), car le fils peut les réécrire dès qu'il traite l'`Open`. À reporter dans le sous-lot 1.6 (rendu).
 - **Pool** : `slot` inférieur à la taille annoncée (`SlotOutOfPool`), emplacement pas déjà tenu (`SlotBusy`), `fence_val` strictement supérieure à la précédente, toutes époques confondues (`FenceRegression`). `FrameRelease` rend un emplacement tenu avec la fence de son image (`SlotNotHeld`, `FenceMismatch`).
 - **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence.
 

@@ -418,3 +418,43 @@ fn given_un_analyseur_when_open_est_renvoye_then_refuse() {
     let mut s = session_en(Peer::Analyze, State::AwaitProbe);
     assert!(matches!(s.send(&open(2)), Err(IpcError::OutOfSequence { .. })));
 }
+
+// ---- Erreurs de décodage et cas limites ----------------------------------------------------------
+
+#[test]
+fn given_une_trame_hostile_refusee_par_read_message_when_la_session_est_fermee_then_plus_rien_ne_passe() {
+    // C15 : toute erreur de décodage arrête le fils ; l'appelant ferme la session et le tue.
+    let mut s = decodeur();
+    let hostiles =
+        [(u32::MAX).to_le_bytes().to_vec(), trame_brute(99, &[0]), trame(&exemple(Kind::FrameReady))[..10].to_vec()];
+    for octets in hostiles {
+        let erreur = read_message(&mut &octets[..]).unwrap_err();
+        assert!(matches!(erreur, IpcError::FrameTooLarge(_) | IpcError::UnknownTag(99) | IpcError::Truncated));
+    }
+    s.close();
+    assert_eq!(s.state(), State::Closed);
+    assert_eq!(s.receive(&ready(1, 0, 1)), Err(IpcError::SessionClosed));
+    assert_eq!(s.send(&release(1, 0, 1)), Err(IpcError::SessionClosed));
+    s.close(); // idempotent
+    assert_eq!(s.state(), State::Closed);
+}
+
+#[test]
+fn given_une_erreur_du_fils_avant_la_poignee_de_main_when_recue_then_livree_et_session_fermee() {
+    // Comportement voulu : un fils qui échoue à démarrer peut le dire avant toute poignée de main.
+    for peer in [Peer::Analyze, Peer::Decode] {
+        let mut s = Session::new(peer);
+        assert_eq!(s.receive(&Message::Error { code: ErrorCode::Internal }), Ok(Verdict::Deliver));
+        assert_eq!(s.state(), State::Closed);
+        assert_eq!(s.send(&Message::Hello { role: Role::Main }), Err(IpcError::SessionClosed));
+    }
+}
+
+#[test]
+fn given_un_frame_ready_de_fence_maximale_when_recu_then_accepte_puis_plus_aucune_image_ne_passe() {
+    let mut s = decodeur();
+    assert_eq!(s.receive(&ready(1, 0, u64::MAX)), Ok(Verdict::Deliver));
+    s.send(&release(1, 0, u64::MAX)).unwrap();
+    assert_eq!(s.receive(&ready(1, 1, u64::MAX)), Err(IpcError::FenceRegression { last: u64::MAX, got: u64::MAX }));
+    assert_eq!(s.state(), State::Closed, "une fence saturée ne peut plus croître : le fils est arrêté");
+}

@@ -197,9 +197,10 @@ fn check(ok: bool, field: &'static str) -> Result<(), IpcError> {
     if ok { Ok(()) } else { Err(IpcError::InvalidField(field)) }
 }
 
-/// Une poignée Windows tient sur 32 bits significatifs (interopérabilité 32 et 64 bits) ; 0 et -1 sont invalides.
+/// Une poignée Windows tient sur 32 bits significatifs, que le fils étend par zéro (jamais par signe).
+/// 0 est invalide, et `u32::MAX` aussi : c'est INVALID_HANDLE_VALUE (-1) tronqué à 32 bits.
 fn is_handle(value: u64) -> bool {
-    (1..=u32::MAX as u64).contains(&value)
+    (1..u32::MAX as u64).contains(&value)
 }
 
 /// Lettres, chiffres, espace et `. _ - ( ) +` : aucun séparateur de chemin (`\`, `/`, `:`), aucun contrôle.

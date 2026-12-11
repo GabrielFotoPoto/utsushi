@@ -100,9 +100,9 @@ pub fn charge_hello(version: u16, role: u8) -> Vec<u8> {
     p
 }
 
-/// Poignée valide : 1 ..= u32::MAX.
+/// Poignée valide : 1 ..= u32::MAX - 1.
 pub fn poignee_aleatoire(rng: &mut Rng) -> u64 {
-    rng.range(1, u32::MAX as u64)
+    rng.range(1, u32::MAX as u64 - 1)
 }
 
 pub fn pool_aleatoire(rng: &mut Rng) -> PoolInit {

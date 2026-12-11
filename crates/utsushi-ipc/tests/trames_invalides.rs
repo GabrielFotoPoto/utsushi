@@ -161,6 +161,8 @@ fn given_un_pool_hors_bornes_when_valide_then_refuse_avec_le_champ() {
     refuse(&pool_avec(|p| p.handles[1] = 0), "handles");
     refuse(&pool_avec(|p| p.handles[1] = u64::MAX), "handles");
     refuse(&pool_avec(|p| p.handles[1] = u32::MAX as u64 + 1), "handles");
+    refuse(&pool_avec(|p| p.handles[1] = u32::MAX as u64), "handles");
+    refuse(&pool_avec(|p| p.fence = u32::MAX as u64), "fence");
     refuse(&pool_avec(|p| p.handles[2] = p.handles[0]), "handles");
     refuse(&pool_avec(|p| p.fence = 0), "fence");
     refuse(&pool_avec(|p| p.fence = p.handles[3]), "fence");
@@ -176,7 +178,7 @@ fn given_un_pool_aux_bornes_exactes_when_valide_then_accepte() {
         (|p: &mut PoolInit| p.width = MAX_DIMENSION) as fn(&mut PoolInit),
         |p| p.height = 1,
         |p| p.handles = (1..=MAX_POOL_SLOTS as u64).collect(),
-        |p| p.handles = vec![u32::MAX as u64],
+        |p| p.handles = vec![u32::MAX as u64 - 1],
         |p| p.decoder = "x".repeat(MAX_DECODER_NAME),
     ] {
         let mut p = exemple_pool();
@@ -216,7 +218,8 @@ fn given_un_open_hors_bornes_when_valide_then_refuse() {
     refuse(&open(10, -1), "start_us");
     refuse(&open(10, MAX_POSITION_US + 1), "start_us");
     refuse(&open(10, i64::MIN), "start_us");
-    assert_eq!(open(u32::MAX as u64, MAX_POSITION_US).validate(), Ok(()));
+    refuse(&open(u32::MAX as u64, 0), "file_handle"); // INVALID_HANDLE_VALUE (-1) tronqué à 32 bits
+    assert_eq!(open(u32::MAX as u64 - 1, MAX_POSITION_US).validate(), Ok(()));
 }
 
 #[test]

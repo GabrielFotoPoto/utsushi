@@ -103,6 +103,12 @@ impl Session {
         self.held.iter().flatten().count()
     }
 
+    /// Ferme la session. À appeler quand `read_message` échoue (longueur, étiquette, troncature, rupture
+    /// du tube) : toute erreur de décodage arrête le fils (C15), comme un refus de `receive`.
+    pub fn close(&mut self) {
+        self.state = State::Closed;
+    }
+
     /// Message du principal vers le fils. Un refus ne change rien et le message ne doit pas être émis.
     pub fn send(&mut self, msg: &Message) -> Result<(), IpcError> {
         if self.state == State::Closed {
@@ -243,6 +249,8 @@ impl Session {
                     return Err(IpcError::DifferentFile);
                 }
                 self.epoch = Some(epoch);
+                // Les emplacements sont rendus sans `FrameRelease` : le principal doit avoir cessé de lire
+                // les textures tenues avant d'émettre cet `Open` (à respecter par le rendu, sous-lot 1.6).
                 self.held = [None; MAX_POOL_SLOTS];
                 self.stale = 0;
                 self.state = State::Streaming;
