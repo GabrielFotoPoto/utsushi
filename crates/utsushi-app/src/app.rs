@@ -28,8 +28,11 @@ use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::WheelAccumulator;
-use utsushi_ui::{BarWindow, MainWindow, RecentRow, apply_theme_to_bar, apply_theme_to_main, format_time};
+use utsushi_ui::{
+    BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
+};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowPos, ShowWindow,
@@ -37,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::data::{Change, Data, PanelNote, fault_code};
-use crate::dialog;
+use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
@@ -54,6 +57,15 @@ pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
         utsushi_store::Theme::Dark => ThemeId::Dark,
         utsushi_store::Theme::Light => ThemeId::Light,
         utsushi_store::Theme::HighContrast => ThemeId::HighContrast,
+    }
+}
+
+/// La langue que choisit le réglage enregistré : `None` pour « langue du système » (C23, C31).
+pub fn language_of(setting: utsushi_store::Language) -> Option<Language> {
+    match setting {
+        utsushi_store::Language::Auto => None,
+        utsushi_store::Language::French => Some(Language::French),
+        utsushi_store::Language::English => Some(Language::English),
     }
 }
 
@@ -74,6 +86,7 @@ pub enum StartError {
     Child(&'static str),
     Window(String),
     Engine(String),
+    Language(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -84,6 +97,7 @@ impl std::fmt::Display for StartError {
             StartError::Child(name) => write!(f, "composant introuvable à côté du programme : {name}"),
             StartError::Window(why) => write!(f, "fenêtre impossible : {why}"),
             StartError::Engine(why) => write!(f, "moteur de lecture impossible : {why}"),
+            StartError::Language(why) => write!(f, "{why}"),
         }
     }
 }
@@ -133,11 +147,24 @@ fn rect_of(hwnd: HWND) -> Rect {
     (r.left, r.top, u32::try_from(r.right - r.left).unwrap_or(0), u32::try_from(r.bottom - r.top).unwrap_or(0))
 }
 
+/// La langue d'affichage de Windows pour l'utilisateur : le français, sinon l'anglais (C23).
+pub fn system_language() -> Language {
+    // SAFETY : appel système sans argument ni pointeur.
+    Language::from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
 /// Les composants livrés à côté de `utsushi.exe`.
 pub fn sibling_exe(name: &'static str) -> Result<PathBuf, StartError> {
     let exe = std::env::current_exe().map_err(|_| StartError::Child(name))?;
     let path = exe.parent().ok_or(StartError::Child(name))?.join(format!("{name}.exe"));
     if path.is_file() { Ok(path) } else { Err(StartError::Child(name)) }
+}
+
+/// Applique la langue du réglage enregistré, sinon celle du système (exigence de Slint : après la première fenêtre).
+fn apply_language(data: &Data) -> Result<(), StartError> {
+    Language::resolve(language_of(data.preferences().language), system_language())
+        .apply()
+        .map_err(|e| StartError::Language(e.to_string()))
 }
 
 /// Ouvre les données locales de l'utilisateur (`%LOCALAPPDATA%\Utsushi\`) : préférences, reprise, récents (C25 à C33).
@@ -166,6 +193,8 @@ pub fn run(command: Command, data: Data) -> Result<(), StartError> {
         .map_err(|e| StartError::Window(e.to_string()))?;
 
     let main = MainWindow::new().map_err(|e| StartError::Window(e.to_string()))?;
+    // La langue se choisit après la première fenêtre (exigence de Slint) : celle du réglage, sinon celle du système.
+    apply_language(&data)?;
     apply_theme_to_main(&main, &theme);
     main.show().map_err(|e| StartError::Window(e.to_string()))?;
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
@@ -324,7 +353,7 @@ impl App {
         let with_app = |weak: &Weak<App>| weak.upgrade();
         self.main.on_key_event({
             let weak = weak.clone();
-            move |text, ctrl, alt, shift| with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift))
+            move |text, ctrl, alt, shift| with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, false))
         });
         self.main.on_action({
             let weak = weak.clone();
@@ -409,9 +438,12 @@ impl App {
 
     // --- Entrées ------------------------------------------------------------------------------------------------
 
-    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+    /// `from_bar` : la touche vient de la barre du plein écran. Tab y parcourt alors ses contrôles (le modèle ne le
+    /// lie pas), au lieu de ramener au premier (C21).
+    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
+        self.model.borrow_mut().set_bar_focused(from_bar);
         let bound = self.model.borrow().is_bound(input);
         if bound {
             self.on_input(input);
@@ -483,7 +515,13 @@ impl App {
     }
 
     fn open_dialog(&self) {
-        match dialog::pick_file(Some(self.main_hwnd)) {
+        // Les noms des filtres sont dans la langue courante de l'interface.
+        let texts = self.main.global::<Texts>();
+        let names = FilterNames {
+            videos: texts.get_dialog_videos().to_string(),
+            all_files: texts.get_dialog_all_files().to_string(),
+        };
+        match dialog::pick_file(Some(self.main_hwnd), &names) {
             Ok(Some(path)) => self.open_path(path),
             Ok(None) => {}
             Err(_) => {
@@ -528,15 +566,11 @@ impl App {
         match event {
             Event::Started(started) => {
                 self.model.borrow_mut().started(started.duration_us);
-                let mut notice = notice_text(&started);
-                if let Some(target_us) = self.on_file_started(started.duration_us) {
+                let resume = self.on_file_started(started.duration_us);
+                if let Some(target_us) = resume {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
-                    if !notice.is_empty() {
-                        notice.push(' ');
-                    }
-                    notice.push_str(&format!("Lecture reprise à {}.", format_time(target_us)));
                 }
-                self.main.set_notice_text(notice.into());
+                self.set_notice(matrix_notice(&started), resume.map(format_time));
                 if self.fullscreen_on_start.replace(false) {
                     effects.extend(self.model.borrow_mut().perform(ActionId::ToggleFullscreen));
                 }
@@ -557,7 +591,7 @@ impl App {
                 self.current.borrow_mut().take();
                 self.pending.borrow_mut().take();
                 effects = self.model.borrow_mut().failed(error);
-                self.main.set_notice_text("".into());
+                self.set_notice(None, None);
             }
         }
         self.apply(effects);
@@ -702,6 +736,8 @@ impl App {
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
+        // La langue change à chaud, sans redémarrage (C23) : en cas d'échec le texte courant reste lisible.
+        let _ = Language::resolve(language_of(prefs.language), system_language()).apply();
     }
 
     /// Recopie l'état des données dans la fenêtre : réglages du panneau, mode privé, messages, liste des récents.
@@ -747,16 +783,16 @@ impl App {
     /// Pousse l'état du modèle vers les fenêtres et l'anti-veille.
     fn refresh(&self) {
         let model = self.model.borrow();
-        let (screen, title, detail) = match model.screen() {
-            Screen::Empty => (0, "", ""),
-            Screen::Opening => (1, "", ""),
-            Screen::Video => (2, "", ""),
-            Screen::Error(error) => (3, error.title(), error.detail()),
+        let (screen, error_kind) = match model.screen() {
+            Screen::Empty => (0, ""),
+            Screen::Opening => (1, ""),
+            Screen::Video => (2, ""),
+            Screen::Error(error) => (3, error.kind.id()),
         };
         let main = &self.main;
         main.set_screen(screen);
-        main.set_error_title(title.into());
-        main.set_error_detail(detail.into());
+        // Les textes sont traduits par l'interface (`ui/texts.slint`) : le programme ne donne que des identifiants.
+        main.set_error_kind(error_kind.into());
         main.set_playing(model.is_playing());
         main.set_fullscreen(model.is_fullscreen());
         let (position, duration) = (model.position_us(), model.duration_us());
@@ -764,17 +800,7 @@ impl App {
         main.set_duration_seconds(seconds(duration));
         main.set_position_text(format_time(position).into());
         main.set_duration_text(format_time(duration).into());
-        main.set_status_text(
-            match model.screen() {
-                Screen::Empty => "Aucun fichier ouvert",
-                Screen::Opening => "Ouverture du fichier...",
-                Screen::Video if model.is_playing() => "Lecture en cours",
-                Screen::Video if model.is_ended() => "Lecture terminée",
-                Screen::Video => "En pause",
-                Screen::Error(_) => "Erreur",
-            }
-            .into(),
-        );
+        main.set_status(model.status().code());
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.set_playing(model.is_playing());
             bar.set_position_seconds(seconds(position));
@@ -794,6 +820,15 @@ impl App {
             }
         }
         self.guard.borrow_mut().update(model.is_playing());
+    }
+
+    /// Note sur la matrice de couleur devinée (C5) : le nom de la matrice et le nombre de lignes, ou rien.
+    /// `resume` : la position de reprise en mm:ss ; les deux notes se suivent, l'interface les met en phrase.
+    fn set_notice(&self, matrix: Option<(&'static str, i32)>, resume: Option<String>) {
+        let (matrix, lines) = matrix.unwrap_or(("", 0));
+        self.main.set_notice_matrix(matrix.into());
+        self.main.set_notice_lines(lines);
+        self.main.set_notice_resume(resume.unwrap_or_default().into());
     }
 
     fn show_video(&self, visible: bool) {
@@ -839,7 +874,14 @@ impl App {
             });
         } else {
             self.idle_timer.stop();
+            // Quitté depuis la barre (Échap) : elle avait le premier plan, il revient à la fenêtre du lecteur, sinon
+            // le clavier n'atteindrait plus ses raccourcis (C21). Rien n'est activé si la barre ne l'avait pas.
+            let bar_had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
             self.hide_bar();
+            if bar_had_foreground {
+                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'appuyer sur une touche dans ce processus.
+                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            }
             self.main.set_cursor_hidden(false);
         }
     }
@@ -897,7 +939,7 @@ impl App {
         bar.on_key_event({
             let weak = weak.clone();
             move |text, ctrl, alt, shift| {
-                weak.as_ref().and_then(Weak::upgrade).is_some_and(|app| app.on_key(&text, ctrl, alt, shift))
+                weak.as_ref().and_then(Weak::upgrade).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, true))
             }
         });
         bar.on_action({
@@ -1008,19 +1050,17 @@ fn seconds(us: i64) -> f32 {
     (us.max(0) as f64 / 1_000_000.0) as f32
 }
 
-/// Note affichée quand la matrice de couleur est une supposition (C5) : jamais silencieuse.
-fn notice_text(started: &Started) -> String {
+/// Matrice de couleur devinée (C5) : jamais silencieuse. `None` quand le fichier la déclare ; sinon le nom de la
+/// matrice et la hauteur de l'image, que l'interface met en phrase dans la langue courante.
+fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
     if !started.matrix_guessed {
-        return String::new();
+        return None;
     }
     let name = match started.matrix {
         utsushi_render::Matrix::Bt601 => "BT.601",
         utsushi_render::Matrix::Bt709 => "BT.709",
     };
-    format!(
-        "Couleurs : matrice {name} choisie d'après la taille de l'image ({} lignes), le fichier n'en déclare pas.",
-        started.height
-    )
+    Some((name, i32::try_from(started.height).unwrap_or(i32::MAX)))
 }
 
 #[cfg(test)]
@@ -1034,10 +1074,23 @@ mod tests {
 
     #[test]
     fn given_a_guessed_matrix_when_started_then_the_user_is_told_and_otherwise_nothing_is_shown() {
-        let text = notice_text(&started(true, Matrix::Bt709));
-        assert!(text.contains("BT.709") && text.contains("1080") && text.contains("n'en déclare pas"), "{text}");
-        assert!(notice_text(&started(true, Matrix::Bt601)).contains("BT.601"));
-        assert_eq!(notice_text(&started(false, Matrix::Bt709)), "");
+        assert_eq!(matrix_notice(&started(true, Matrix::Bt709)), Some(("BT.709", 1080)));
+        assert_eq!(matrix_notice(&started(true, Matrix::Bt601)), Some(("BT.601", 1080)));
+        assert_eq!(matrix_notice(&started(false, Matrix::Bt709)), None);
+    }
+
+    #[test]
+    fn given_the_stored_language_when_read_then_auto_follows_the_system_and_the_others_are_fixed() {
+        use utsushi_store::Language as Stored;
+        assert_eq!(language_of(Stored::Auto), None);
+        assert_eq!(language_of(Stored::French), Some(Language::French));
+        assert_eq!(language_of(Stored::English), Some(Language::English));
+    }
+
+    #[test]
+    fn given_the_system_language_when_read_then_it_is_french_or_english_whatever_the_machine() {
+        // Le poste décide laquelle : le test garantit qu'il y en a toujours une, dont le code existe dans les traductions.
+        assert!(Language::ALL.contains(&system_language()));
     }
 
     #[test]

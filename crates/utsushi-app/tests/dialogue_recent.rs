@@ -195,7 +195,10 @@ fn given_a_file_picked_in_the_player_dialog_then_the_windows_recent_documents_li
     }
 
     // Le dialogue du lecteur : rien ne doit apparaître.
-    let picked = drive_dialog(&file, || utsushi_app::dialog::pick_file(None).expect("dialogue"));
+    let picked = drive_dialog(&file, || {
+        let names = utsushi_app::dialog::FilterNames { videos: "Videos".into(), all_files: "All".into() };
+        utsushi_app::dialog::pick_file(None, &names).expect("dialogue")
+    });
     assert!(same_file(picked, &file), "le dialogue du lecteur a choisi le fichier fictif");
     let entries = wait_for_entry(&marker, Duration::from_secs(5));
     assert!(entries.is_empty(), "C26 : le dialogue a alimenté « Documents récents » : {entries:?}");

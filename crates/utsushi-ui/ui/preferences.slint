@@ -4,6 +4,7 @@
 // Comme controles.slint, il ne lit que Espace et Entree (activation du controle qui a le focus) : toute autre touche
 // remonte a la fenetre, puis a la table d'actions (C39).
 import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
 import { Button, FocusRing } from "controles.slint";
 
 export struct RecentRow { name: string, when: string }
@@ -108,7 +109,7 @@ component Toggle inherits Rectangle {
             border-color: Theme.border;
             background: root.checked ? Theme.accent : Theme.surface;
             if root.checked : Text {
-                text: "✓";
+                text: Texts.check-mark;
                 color: Theme.on-accent;
                 font-size: 18px;
                 font-weight: 700;
@@ -188,7 +189,7 @@ export component PreferencesPanel inherits Rectangle {
             padding: Theme.spacing * 1.5;
             spacing: Theme.spacing;
             Text {
-                text: @tr("" => "Préférences");
+                text: Texts.preferences;
                 color: Theme.text;
                 font-size: Theme.font-size * 1.5;
                 font-weight: 600;
@@ -200,23 +201,23 @@ export component PreferencesPanel inherits Rectangle {
                     horizontal-stretch: 1;
                     spacing: Theme.spacing;
                     Group {
-                        title: @tr("" => "Langue");
+                        title: Texts.pref-language;
                         HorizontalLayout {
                             spacing: Theme.spacing;
                             language-system := Choice {
-                                text: @tr("" => "Langue du système");
+                                text: Texts.language-system;
                                 selected: root.language == 0;
                                 chosen => { root.set("language", 0); }
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                             Choice {
-                                text: @tr("" => "Français");
+                                text: Texts.language-french;
                                 selected: root.language == 1;
                                 chosen => { root.set("language", 1); }
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                             Choice {
-                                text: @tr("" => "English");
+                                text: Texts.language-english;
                                 selected: root.language == 2;
                                 chosen => { root.set("language", 2); }
                                 focused(y, h) => { scroller.reveal(y, h); }
@@ -224,23 +225,23 @@ export component PreferencesPanel inherits Rectangle {
                         }
                     }
                     Group {
-                        title: @tr("" => "Thème");
+                        title: Texts.pref-theme;
                         HorizontalLayout {
                             spacing: Theme.spacing;
                             Choice {
-                                text: @tr("" => "Sombre");
+                                text: Texts.theme-dark;
                                 selected: root.theme == 0;
                                 chosen => { root.set("theme", 0); }
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                             Choice {
-                                text: @tr("" => "Clair");
+                                text: Texts.theme-light;
                                 selected: root.theme == 1;
                                 chosen => { root.set("theme", 1); }
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                             Choice {
-                                text: @tr("" => "Contraste élevé");
+                                text: Texts.theme-high-contrast;
                                 selected: root.theme == 2;
                                 chosen => { root.set("theme", 2); }
                                 focused(y, h) => { scroller.reveal(y, h); }
@@ -248,26 +249,26 @@ export component PreferencesPanel inherits Rectangle {
                         }
                     }
                     Group {
-                        title: @tr("" => "Matrice de couleur");
+                        title: Texts.pref-matrix;
                         Choice {
-                            text: @tr("" => "Automatique (d'après la taille de l'image)");
+                            text: Texts.matrix-auto;
                             selected: root.matrix == 0;
                             chosen => { root.set("matrix", 0); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Choice {
-                            text: @tr("" => "BT.601 (définition standard)");
+                            text: Texts.matrix-601;
                             selected: root.matrix == 1;
                             chosen => { root.set("matrix", 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Choice {
-                            text: @tr("" => "BT.709 (haute définition)");
+                            text: Texts.matrix-709;
                             selected: root.matrix == 2;
                             chosen => { root.set("matrix", 2); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
-                        Hint { text: @tr("" => "S'applique à la lecture en cours et aux suivantes."); }
+                        Hint { text: Texts.matrix-hint; }
                     }
                 }
                 VerticalLayout {
@@ -275,31 +276,31 @@ export component PreferencesPanel inherits Rectangle {
                     spacing: Theme.spacing;
                     alignment: start;
                     Group {
-                        title: @tr("" => "Vie privée");
+                        title: Texts.pref-privacy;
                         Toggle {
-                            text: @tr("" => "Reprendre la lecture là où elle s'est arrêtée");
+                            text: Texts.pref-resume;
                             checked: root.resume;
                             toggled => { root.set("resume", root.resume ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Toggle {
-                            text: @tr("" => "Garder la liste des fichiers récents");
+                            text: Texts.pref-recents;
                             checked: root.recents;
                             toggled => { root.set("recents", root.recents ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Toggle {
-                            text: @tr("" => "Mode privé");
+                            text: Texts.pref-private;
                             checked: root.private-mode;
                             toggled => { root.set("private", root.private-mode ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
-                        Hint { text: @tr("" => "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."); }
+                        Hint { text: Texts.private-hint; }
                         HorizontalLayout {
                             spacing: Theme.spacing;
                             alignment: start;
                             if !root.asking-erase : Button {
-                                text: @tr("" => "Effacer l'historique...");
+                                text: Texts.erase-history;
                                 clicked => { root.asking-erase = true; }
                             }
                         }
@@ -312,7 +313,7 @@ export component PreferencesPanel inherits Rectangle {
                                 padding: Theme.spacing;
                                 spacing: Theme.spacing;
                                 Text {
-                                    text: @tr("" => "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés.");
+                                    text: Texts.erase-confirm;
                                     color: Theme.text;
                                     font-size: Theme.font-size;
                                     wrap: word-wrap;
@@ -322,7 +323,7 @@ export component PreferencesPanel inherits Rectangle {
                                     spacing: Theme.spacing;
                                     alignment: start;
                                     Button {
-                                        text: @tr("" => "Effacer");
+                                        text: Texts.erase;
                                         primary: true;
                                         clicked => {
                                             root.asking-erase = false;
@@ -330,7 +331,7 @@ export component PreferencesPanel inherits Rectangle {
                                         }
                                     }
                                     Button {
-                                        text: @tr("" => "Annuler");
+                                        text: Texts.cancel;
                                         clicked => { root.asking-erase = false; }
                                     }
                                 }
@@ -340,7 +341,7 @@ export component PreferencesPanel inherits Rectangle {
                     if !root.asking-reset : HorizontalLayout {
                         alignment: start;
                         Button {
-                            text: @tr("" => "Réinitialiser les réglages...");
+                            text: Texts.reset-settings;
                             clicked => { root.asking-reset = true; }
                         }
                     }
@@ -353,7 +354,7 @@ export component PreferencesPanel inherits Rectangle {
                             padding: Theme.spacing;
                             spacing: Theme.spacing;
                             Text {
-                                text: @tr("" => "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?");
+                                text: Texts.reset-confirm;
                                 color: Theme.text;
                                 font-size: Theme.font-size;
                                 wrap: word-wrap;
@@ -363,7 +364,7 @@ export component PreferencesPanel inherits Rectangle {
                                 spacing: Theme.spacing;
                                 alignment: start;
                                 Button {
-                                    text: @tr("" => "Réinitialiser");
+                                    text: Texts.reset;
                                     primary: true;
                                     clicked => {
                                         root.asking-reset = false;
@@ -371,18 +372,14 @@ export component PreferencesPanel inherits Rectangle {
                                     }
                                 }
                                 Button {
-                                    text: @tr("" => "Annuler");
+                                    text: Texts.cancel;
                                     clicked => { root.asking-reset = false; }
                                 }
                             }
                         }
                     }
                     if root.note-code != 0 : Text {
-                        text: root.note-code == 1 ? @tr("" => "Mode privé : ce réglage ne sera pas conservé.")
-                            : root.note-code == 2 ? @tr("" => "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé.")
-                            : root.note-code == 3 ? @tr("" => "Les réglages n'ont pas pu être enregistrés.")
-                            : root.note-code == 4 ? @tr("" => "Les données ont été effacées.")
-                            : @tr("" => "Les réglages ont été réinitialisés.");
+                        text: Texts.pref-note(root.note-code);
                         color: Theme.text;
                         font-size: Theme.font-size;
                         wrap: word-wrap;
@@ -393,7 +390,7 @@ export component PreferencesPanel inherits Rectangle {
             HorizontalLayout {
                 alignment: start;
                 Button {
-                    text: @tr("" => "Fermer les préférences");
+                    text: Texts.close-preferences;
                     primary: true;
                     clicked => { root.close(); }
                 }
@@ -467,18 +464,18 @@ export component RecentList inherits VerticalLayout {
     spacing: Theme.spacing / 3;
 
     if !root.enabled : Text {
-        text: @tr("" => "Les fichiers récents sont désactivés.");
+        text: Texts.recents-disabled;
         color: Theme.text-muted;
         font-size: Theme.font-size;
         wrap: word-wrap;
     }
     if root.enabled && root.rows.length == 0 : Text {
-        text: @tr("" => "Aucun fichier récent.");
+        text: Texts.recents-none;
         color: Theme.text-muted;
         font-size: Theme.font-size;
     }
     if root.enabled && root.rows.length > 0 : Text {
-        text: @tr("" => "Fichiers récents");
+        text: Texts.recents-title;
         color: Theme.text;
         font-size: Theme.font-size;
         font-weight: 600;
@@ -495,14 +492,14 @@ export component RecentList inherits VerticalLayout {
     if root.enabled && root.rows.length > 4 : HorizontalLayout {
         alignment: start;
         Button {
-            text: root.expanded ? @tr("" => "Moins de fichiers") : @tr("" => "Afficher les autres fichiers");
+            text: root.expanded ? Texts.fewer-files : Texts.more-files;
             clicked => { root.expanded = !root.expanded; }
         }
     }
     if root.enabled && root.rows.length > 0 : HorizontalLayout {
         alignment: start;
         Button {
-            text: @tr("" => "Effacer la liste");
+            text: Texts.clear-list;
             clicked => { root.clear(); }
         }
     }

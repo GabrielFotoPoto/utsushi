@@ -1,0 +1,299 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: utsushi-ui\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Aucun fichier ouvert"
+msgstr "No file open"
+
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264)."
+msgstr "Drag a video file here, or open one. Format played: MP4 (H.264)."
+
+msgid "Raccourci : Ctrl+O"
+msgstr "Shortcut: Ctrl+O"
+
+msgid "Ouvrir un fichier"
+msgstr "Open a file"
+
+msgid "Ouverture du fichier..."
+msgstr "Opening the file..."
+
+msgid "Ouvrir un autre fichier"
+msgstr "Open another file"
+
+msgid "Fermer"
+msgstr "Close"
+
+msgid "Ouvrir"
+msgstr "Open"
+
+msgid "Lecture"
+msgstr "Play"
+
+msgid "Pause"
+msgstr "Pause"
+
+msgid "Plein écran"
+msgstr "Full screen"
+
+msgid "Quitter le plein écran"
+msgstr "Exit full screen"
+
+msgid "Position de lecture"
+msgstr "Playback position"
+
+msgid "Vidéos MP4 (*.mp4)"
+msgstr "MP4 videos (*.mp4)"
+
+msgid "Tous les fichiers (*.*)"
+msgstr "All files (*.*)"
+
+msgid "Lecture en cours"
+msgstr "Playing"
+
+msgid "Lecture terminée"
+msgstr "Playback finished"
+
+msgid "En pause"
+msgstr "Paused"
+
+msgid "Erreur"
+msgstr "Error"
+
+msgid "Couleurs : matrice {} choisie d'après la taille de l'image ({} lignes), le fichier n'en déclare pas."
+msgstr "Colours: {} matrix chosen from the picture size ({} lines), the file does not declare one."
+
+msgid "Ce fichier est abîmé"
+msgstr "This file is damaged"
+
+msgid "Cette carte graphique ne convient pas"
+msgstr "This graphics card is not suitable"
+
+msgid "Format non pris en charge"
+msgstr "Unsupported format"
+
+msgid "Fichier introuvable"
+msgstr "File not found"
+
+msgid "Accès refusé"
+msgstr "Access denied"
+
+msgid "Ouverture impossible"
+msgstr "Cannot open the file"
+
+msgid "Fichier hors limites"
+msgstr "File beyond the supported limits"
+
+msgid "La lecture s'est arrêtée"
+msgstr "Playback stopped"
+
+msgid "La vidéo ne démarre pas"
+msgstr "The video does not start"
+
+msgid "La lecture a été arrêtée"
+msgstr "Playback was stopped"
+
+msgid "L'affichage a rencontré une erreur"
+msgstr "The display ran into an error"
+
+msgid "Erreur interne"
+msgstr "Internal error"
+
+msgid "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."
+msgstr "It is incomplete or corrupted, so Utsushi cannot play it. Try copying or downloading it again."
+
+msgid "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
+msgstr "Utsushi must share pictures with the video decoder, which your display does not allow (remote desktop, basic display driver or two different graphics cards). Try on the computer itself, with the manufacturer's driver."
+
+msgid "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."
+msgstr "This version plays MP4 files with H.264 video. This file uses another format (for example MKV or HEVC)."
+
+msgid "Le fichier a été déplacé, renommé ou supprimé."
+msgstr "The file was moved, renamed or deleted."
+
+msgid "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."
+msgstr "You are not allowed to read this file. Check its permissions or choose another file."
+
+msgid "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible."
+msgstr "The file could not be opened. It may be in use by another program or on an unavailable disk."
+
+msgid "Les dimensions ou le contenu de ce fichier dépassent ce que cette version peut lire."
+msgstr "The size or content of this file goes beyond what this version can play."
+
+msgid "Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+msgstr "The module that decodes the video stopped unexpectedly. Utsushi is still usable: reopen the file or choose another one."
+
+msgid "Le décodage ne produit aucune image depuis trop longtemps : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Decoding has produced no picture for too long: it was stopped. Reopen the file or choose another one."
+
+msgid "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+msgstr "The decoding module sent invalid data: it was stopped for safety. Utsushi is still usable: reopen the file or choose another one."
+
+msgid "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."
+msgstr "The graphics card could not display the picture. Reopen the file to resume playback."
+
+msgid "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Utsushi ran into an unexpected error. Reopen the file or choose another one."
+
+msgid "Préférences"
+msgstr "Preferences"
+
+msgid "Langue"
+msgstr "Language"
+
+msgid "Langue du système"
+msgstr "System language"
+
+msgid "Thème"
+msgstr "Theme"
+
+msgid "Sombre"
+msgstr "Dark"
+
+msgid "Clair"
+msgstr "Light"
+
+msgid "Contraste élevé"
+msgstr "High contrast"
+
+msgid "Matrice de couleur"
+msgstr "Colour matrix"
+
+msgid "Automatique (d'après la taille de l'image)"
+msgstr "Automatic (from the picture size)"
+
+msgid "BT.601 (définition standard)"
+msgstr "BT.601 (standard definition)"
+
+msgid "BT.709 (haute définition)"
+msgstr "BT.709 (high definition)"
+
+msgid "S'applique à la lecture en cours et aux suivantes."
+msgstr "Applies to the current playback and to the next ones."
+
+msgid "Vie privée"
+msgstr "Privacy"
+
+msgid "Reprendre la lecture là où elle s'est arrêtée"
+msgstr "Resume playback where it stopped"
+
+msgid "Garder la liste des fichiers récents"
+msgstr "Keep the list of recent files"
+
+msgid "Mode privé"
+msgstr "Private mode"
+
+msgid "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."
+msgstr "No setting or playback data is saved during this session."
+
+msgid "Effacer l'historique..."
+msgstr "Clear history..."
+
+msgid "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés."
+msgstr "Clear the list of recent files and the resume positions? Your settings are kept."
+
+msgid "Effacer"
+msgstr "Clear"
+
+msgid "Annuler"
+msgstr "Cancel"
+
+msgid "Réinitialiser les réglages..."
+msgstr "Reset settings..."
+
+msgid "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
+msgstr "Delete the preferences file and go back to the default values?"
+
+msgid "Réinitialiser"
+msgstr "Reset"
+
+msgid "Fermer les préférences"
+msgstr "Close preferences"
+
+msgid "Les fichiers récents sont désactivés."
+msgstr "Recent files are turned off."
+
+msgid "Aucun fichier récent."
+msgstr "No recent file."
+
+msgid "Fichiers récents"
+msgstr "Recent files"
+
+msgid "Moins de fichiers"
+msgstr "Fewer files"
+
+msgid "Afficher les autres fichiers"
+msgstr "Show the other files"
+
+msgid "Effacer la liste"
+msgstr "Clear the list"
+
+msgid "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences."
+msgstr "Utsushi remembers the playback position and the last files opened, on this computer only. You can turn this off or clear everything in the preferences."
+
+msgid "Compris"
+msgstr "Got it"
+
+msgid "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents."
+msgstr "Utsushi's data folder cannot be found: the player runs in private mode for this session. Nothing is saved: no settings, no resume position, no recent files."
+
+msgid "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé."
+msgstr "Your preferences could not be read: the default values are used. The file has not been changed and nothing is saved until you decide."
+
+msgid "Remplacer le fichier"
+msgstr "Replace the file"
+
+msgid "Mode privé : rien n'est enregistré"
+msgstr "Private mode: nothing is saved"
+
+msgid "Mode privé : ce réglage ne sera pas conservé."
+msgstr "Private mode: this setting will not be kept."
+
+msgid "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé."
+msgstr "The preferences file is unreadable: this setting is not saved until you replace the file."
+
+msgid "Les réglages n'ont pas pu être enregistrés."
+msgstr "The settings could not be saved."
+
+msgid "Les données ont été effacées."
+msgstr "The data has been cleared."
+
+msgid "Les réglages ont été réinitialisés."
+msgstr "The settings have been reset."
+
+msgid "Le fichier de préférences est trop gros."
+msgstr "The preferences file is too large."
+
+msgid "Le fichier de préférences n'a pas pu être lu."
+msgstr "The preferences file could not be read."
+
+msgid "Le fichier de préférences n'est pas du texte."
+msgstr "The preferences file is not text."
+
+msgid "Le fichier de préférences est mal formé ou tronqué."
+msgstr "The preferences file is malformed or truncated."
+
+msgid "Le fichier de préférences répète un réglage."
+msgstr "The preferences file repeats a setting."
+
+msgid "Le fichier de préférences n'indique pas sa version."
+msgstr "The preferences file does not state its version."
+
+msgid "La version du fichier de préférences est illisible."
+msgstr "The version of the preferences file is unreadable."
+
+msgid "Le fichier de préférences vient d'une autre version d'Utsushi."
+msgstr "The preferences file comes from another version of Utsushi."
+
+msgid "Le fichier de préférences contient un réglage inconnu."
+msgstr "The preferences file contains an unknown setting."
+
+msgid "Le fichier de préférences contient une valeur hors des bornes."
+msgstr "The preferences file contains an out-of-range value."
+
+msgid "Lecture reprise à {}."
+msgstr "Playback resumed at {}."

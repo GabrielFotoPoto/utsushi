@@ -1,0 +1,299 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: utsushi-ui\n"
+"Language: fr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Aucun fichier ouvert"
+msgstr "Aucun fichier ouvert"
+
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264)."
+msgstr "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264)."
+
+msgid "Raccourci : Ctrl+O"
+msgstr "Raccourci : Ctrl+O"
+
+msgid "Ouvrir un fichier"
+msgstr "Ouvrir un fichier"
+
+msgid "Ouverture du fichier..."
+msgstr "Ouverture du fichier..."
+
+msgid "Ouvrir un autre fichier"
+msgstr "Ouvrir un autre fichier"
+
+msgid "Fermer"
+msgstr "Fermer"
+
+msgid "Ouvrir"
+msgstr "Ouvrir"
+
+msgid "Lecture"
+msgstr "Lecture"
+
+msgid "Pause"
+msgstr "Pause"
+
+msgid "Plein écran"
+msgstr "Plein écran"
+
+msgid "Quitter le plein écran"
+msgstr "Quitter le plein écran"
+
+msgid "Position de lecture"
+msgstr "Position de lecture"
+
+msgid "Vidéos MP4 (*.mp4)"
+msgstr "Vidéos MP4 (*.mp4)"
+
+msgid "Tous les fichiers (*.*)"
+msgstr "Tous les fichiers (*.*)"
+
+msgid "Lecture en cours"
+msgstr "Lecture en cours"
+
+msgid "Lecture terminée"
+msgstr "Lecture terminée"
+
+msgid "En pause"
+msgstr "En pause"
+
+msgid "Erreur"
+msgstr "Erreur"
+
+msgid "Couleurs : matrice {} choisie d'après la taille de l'image ({} lignes), le fichier n'en déclare pas."
+msgstr "Couleurs : matrice {} choisie d'après la taille de l'image ({} lignes), le fichier n'en déclare pas."
+
+msgid "Ce fichier est abîmé"
+msgstr "Ce fichier est abîmé"
+
+msgid "Cette carte graphique ne convient pas"
+msgstr "Cette carte graphique ne convient pas"
+
+msgid "Format non pris en charge"
+msgstr "Format non pris en charge"
+
+msgid "Fichier introuvable"
+msgstr "Fichier introuvable"
+
+msgid "Accès refusé"
+msgstr "Accès refusé"
+
+msgid "Ouverture impossible"
+msgstr "Ouverture impossible"
+
+msgid "Fichier hors limites"
+msgstr "Fichier hors limites"
+
+msgid "La lecture s'est arrêtée"
+msgstr "La lecture s'est arrêtée"
+
+msgid "La vidéo ne démarre pas"
+msgstr "La vidéo ne démarre pas"
+
+msgid "La lecture a été arrêtée"
+msgstr "La lecture a été arrêtée"
+
+msgid "L'affichage a rencontré une erreur"
+msgstr "L'affichage a rencontré une erreur"
+
+msgid "Erreur interne"
+msgstr "Erreur interne"
+
+msgid "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."
+msgstr "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."
+
+msgid "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
+msgstr "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
+
+msgid "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."
+msgstr "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."
+
+msgid "Le fichier a été déplacé, renommé ou supprimé."
+msgstr "Le fichier a été déplacé, renommé ou supprimé."
+
+msgid "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."
+msgstr "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."
+
+msgid "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible."
+msgstr "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible."
+
+msgid "Les dimensions ou le contenu de ce fichier dépassent ce que cette version peut lire."
+msgstr "Les dimensions ou le contenu de ce fichier dépassent ce que cette version peut lire."
+
+msgid "Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+msgstr "Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+
+msgid "Le décodage ne produit aucune image depuis trop longtemps : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Le décodage ne produit aucune image depuis trop longtemps : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre."
+
+msgid "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+msgstr "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
+
+msgid "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."
+msgstr "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."
+
+msgid "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
+
+msgid "Préférences"
+msgstr "Préférences"
+
+msgid "Langue"
+msgstr "Langue"
+
+msgid "Langue du système"
+msgstr "Langue du système"
+
+msgid "Thème"
+msgstr "Thème"
+
+msgid "Sombre"
+msgstr "Sombre"
+
+msgid "Clair"
+msgstr "Clair"
+
+msgid "Contraste élevé"
+msgstr "Contraste élevé"
+
+msgid "Matrice de couleur"
+msgstr "Matrice de couleur"
+
+msgid "Automatique (d'après la taille de l'image)"
+msgstr "Automatique (d'après la taille de l'image)"
+
+msgid "BT.601 (définition standard)"
+msgstr "BT.601 (définition standard)"
+
+msgid "BT.709 (haute définition)"
+msgstr "BT.709 (haute définition)"
+
+msgid "S'applique à la lecture en cours et aux suivantes."
+msgstr "S'applique à la lecture en cours et aux suivantes."
+
+msgid "Vie privée"
+msgstr "Vie privée"
+
+msgid "Reprendre la lecture là où elle s'est arrêtée"
+msgstr "Reprendre la lecture là où elle s'est arrêtée"
+
+msgid "Garder la liste des fichiers récents"
+msgstr "Garder la liste des fichiers récents"
+
+msgid "Mode privé"
+msgstr "Mode privé"
+
+msgid "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."
+msgstr "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."
+
+msgid "Effacer l'historique..."
+msgstr "Effacer l'historique..."
+
+msgid "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés."
+msgstr "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés."
+
+msgid "Effacer"
+msgstr "Effacer"
+
+msgid "Annuler"
+msgstr "Annuler"
+
+msgid "Réinitialiser les réglages..."
+msgstr "Réinitialiser les réglages..."
+
+msgid "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
+msgstr "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
+
+msgid "Réinitialiser"
+msgstr "Réinitialiser"
+
+msgid "Fermer les préférences"
+msgstr "Fermer les préférences"
+
+msgid "Les fichiers récents sont désactivés."
+msgstr "Les fichiers récents sont désactivés."
+
+msgid "Aucun fichier récent."
+msgstr "Aucun fichier récent."
+
+msgid "Fichiers récents"
+msgstr "Fichiers récents"
+
+msgid "Moins de fichiers"
+msgstr "Moins de fichiers"
+
+msgid "Afficher les autres fichiers"
+msgstr "Afficher les autres fichiers"
+
+msgid "Effacer la liste"
+msgstr "Effacer la liste"
+
+msgid "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences."
+msgstr "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences."
+
+msgid "Compris"
+msgstr "Compris"
+
+msgid "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents."
+msgstr "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents."
+
+msgid "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé."
+msgstr "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé."
+
+msgid "Remplacer le fichier"
+msgstr "Remplacer le fichier"
+
+msgid "Mode privé : rien n'est enregistré"
+msgstr "Mode privé : rien n'est enregistré"
+
+msgid "Mode privé : ce réglage ne sera pas conservé."
+msgstr "Mode privé : ce réglage ne sera pas conservé."
+
+msgid "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé."
+msgstr "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé."
+
+msgid "Les réglages n'ont pas pu être enregistrés."
+msgstr "Les réglages n'ont pas pu être enregistrés."
+
+msgid "Les données ont été effacées."
+msgstr "Les données ont été effacées."
+
+msgid "Les réglages ont été réinitialisés."
+msgstr "Les réglages ont été réinitialisés."
+
+msgid "Le fichier de préférences est trop gros."
+msgstr "Le fichier de préférences est trop gros."
+
+msgid "Le fichier de préférences n'a pas pu être lu."
+msgstr "Le fichier de préférences n'a pas pu être lu."
+
+msgid "Le fichier de préférences n'est pas du texte."
+msgstr "Le fichier de préférences n'est pas du texte."
+
+msgid "Le fichier de préférences est mal formé ou tronqué."
+msgstr "Le fichier de préférences est mal formé ou tronqué."
+
+msgid "Le fichier de préférences répète un réglage."
+msgstr "Le fichier de préférences répète un réglage."
+
+msgid "Le fichier de préférences n'indique pas sa version."
+msgstr "Le fichier de préférences n'indique pas sa version."
+
+msgid "La version du fichier de préférences est illisible."
+msgstr "La version du fichier de préférences est illisible."
+
+msgid "Le fichier de préférences vient d'une autre version d'Utsushi."
+msgstr "Le fichier de préférences vient d'une autre version d'Utsushi."
+
+msgid "Le fichier de préférences contient un réglage inconnu."
+msgstr "Le fichier de préférences contient un réglage inconnu."
+
+msgid "Le fichier de préférences contient une valeur hors des bornes."
+msgstr "Le fichier de préférences contient une valeur hors des bornes."
+
+msgid "Lecture reprise à {}."
+msgstr "Lecture reprise à {}."

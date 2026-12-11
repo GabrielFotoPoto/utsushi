@@ -1,6 +1,6 @@
 //! Interface du lecteur (sous-lot 1.7) : ce qui se décide **sans fenêtre** (table d'actions, ligne de commande,
 //! modèle d'état, thèmes, anti-veille, fusion des seeks, masquage après inactivité) et les vues Slint
-//! (fenêtre du lecteur, barre du plein écran). Les langues arrivent au sous-lot 1.8 (`@tr` est déjà en place).
+//! (fenêtre du lecteur, barre du plein écran). Les textes sont traduits par `@tr` (sous-lot 1.8, module `i18n`).
 //!
 //! Tout le code qui décide est pur et testé sans écran ; le programme principal (`utsushi-app`) relie ce modèle au
 //! moteur de lecture, aux fenêtres Win32 et aux processus fils.
@@ -10,6 +10,7 @@
 pub mod actions;
 pub mod cmdline;
 pub mod errors;
+pub mod i18n;
 pub mod idle;
 pub mod model;
 pub mod power;
@@ -20,7 +21,8 @@ pub mod wheel;
 pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, KeyCode, Modifiers};
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
-pub use model::{Effect, Model, Screen};
+pub use i18n::Language;
+pub use model::{Effect, Model, Screen, Status};
 pub use theme::{Theme, ThemeId};
 
 /// Les vues compilées depuis `ui/*.slint`.
@@ -29,7 +31,7 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, RecentRow};
+pub use view::{BarWindow, MainWindow, RecentRow, Texts};
 
 use slint::{Color, ComponentHandle};
 

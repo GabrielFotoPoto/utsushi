@@ -30,6 +30,35 @@ pub enum Screen {
     Error(UserError),
 }
 
+/// L'état de la lecture que la fenêtre dit sous la barre de commandes. Le texte vient de `Texts.status`
+/// (`ui/texts.slint`, traduit) : [`Status::code`] est le numéro qu'il attend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Empty,
+    Opening,
+    Playing,
+    Ended,
+    Paused,
+    Failed,
+}
+
+impl Status {
+    pub const ALL: [Status; 6] =
+        [Status::Empty, Status::Opening, Status::Playing, Status::Ended, Status::Paused, Status::Failed];
+
+    /// Le numéro de l'état dans `Texts.status` : l'ordre de `ALL`.
+    pub fn code(self) -> i32 {
+        match self {
+            Status::Empty => 0,
+            Status::Opening => 1,
+            Status::Playing => 2,
+            Status::Ended => 3,
+            Status::Paused => 4,
+            Status::Failed => 5,
+        }
+    }
+}
+
 /// Ce que le programme doit faire en réponse à une action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -69,6 +98,7 @@ pub struct Model {
     duration_us: i64,
     fullscreen: bool,
     preferences_open: bool,
+    bar_focused: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
 }
@@ -84,6 +114,7 @@ impl Model {
             duration_us: 0,
             fullscreen: false,
             preferences_open: false,
+            bar_focused: false,
             seek_serial: 0,
             click: None,
         }
@@ -125,6 +156,17 @@ impl Model {
         self.seek_serial
     }
 
+    pub fn status(&self) -> Status {
+        match &self.screen {
+            Screen::Empty => Status::Empty,
+            Screen::Opening => Status::Opening,
+            Screen::Video if self.is_playing() => Status::Playing,
+            Screen::Video if self.ended => Status::Ended,
+            Screen::Video => Status::Paused,
+            Screen::Error(_) => Status::Failed,
+        }
+    }
+
     pub fn error(&self) -> Option<&UserError> {
         match &self.screen {
             Screen::Error(error) => Some(error),
@@ -142,11 +184,24 @@ impl Model {
         self.preferences_open
     }
 
+    /// Un contrôle de la barre du plein écran a (ou n'a plus) le focus clavier : Tab y parcourt alors ses contrôles
+    /// au lieu d'y entrer (C21, C37).
+    pub fn set_bar_focused(&mut self, focused: bool) {
+        self.bar_focused = focused;
+    }
+
+    /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+        self.bar_focused = false;
+    }
+
     fn context(&self) -> ContextState {
         ContextState {
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             fullscreen: self.fullscreen,
+            bar_focused: self.bar_focused,
         }
     }
 
@@ -195,7 +250,7 @@ impl Model {
             ActionId::End => self.seek_to(self.last_target()),
             ActionId::ToggleFullscreen => {
                 if self.has_video() && !self.preferences_open {
-                    self.fullscreen = !self.fullscreen;
+                    self.set_fullscreen(!self.fullscreen);
                     vec![Effect::SetFullscreen(self.fullscreen)]
                 } else {
                     Vec::new()
@@ -203,7 +258,7 @@ impl Model {
             }
             ActionId::ExitFullscreen => {
                 if self.fullscreen {
-                    self.fullscreen = false;
+                    self.set_fullscreen(false);
                     vec![Effect::SetFullscreen(false)]
                 } else {
                     Vec::new()
@@ -285,7 +340,9 @@ impl Model {
         self.duration_us = 0;
         self.click = None;
         self.seek_serial = self.seek_serial.wrapping_add(1);
-        if std::mem::replace(&mut self.fullscreen, false) { vec![Effect::SetFullscreen(false)] } else { Vec::new() }
+        let was_fullscreen = self.fullscreen;
+        self.set_fullscreen(false);
+        if was_fullscreen { vec![Effect::SetFullscreen(false)] } else { Vec::new() }
     }
 
     // --- Détail des actions ------------------------------------------------------------------------------------
@@ -298,7 +355,7 @@ impl Model {
         }
         let mut effects = Vec::new();
         if self.fullscreen {
-            self.fullscreen = false;
+            self.set_fullscreen(false);
             effects.push(Effect::SetFullscreen(false));
         }
         if self.has_video() && self.wants_playing && !self.ended {
@@ -550,6 +607,25 @@ mod tests {
         assert!(m.is_playing());
     }
 
+    #[test]
+    fn given_the_lifecycle_when_followed_then_the_status_tells_each_step_and_codes_are_the_list_order() {
+        let mut m = model();
+        assert_eq!(m.status(), Status::Empty);
+        m.opening();
+        assert_eq!(m.status(), Status::Opening);
+        m.started(60_000_000);
+        assert_eq!(m.status(), Status::Playing);
+        m.handle(key(KeyCode::Space), t(0));
+        assert_eq!(m.status(), Status::Paused);
+        m.handle(key(KeyCode::Space), t(1));
+        m.ended();
+        assert_eq!(m.status(), Status::Ended);
+        m.failed(UserError::new(crate::ErrorKind::Corrupt));
+        assert_eq!(m.status(), Status::Failed);
+        let codes: Vec<i32> = Status::ALL.iter().map(|status| status.code()).collect();
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5]);
+    }
+
     // --- C37, plein écran ---
 
     #[test]
@@ -561,6 +637,24 @@ mod tests {
         assert_eq!(m.handle(key(KeyCode::Escape), t(3)), [Effect::SetFullscreen(false)]);
         assert!(!m.is_fullscreen());
         assert!(m.handle(key(KeyCode::Escape), t(4)).is_empty(), "Échap hors plein écran ne fait rien");
+    }
+
+    #[test]
+    fn given_fullscreen_when_tab_is_pressed_then_it_enters_the_bar_once_and_then_the_toolkit_walks_its_controls() {
+        let mut m = playing_model();
+        m.handle(key(KeyCode::F(11)), t(0));
+        assert_eq!(m.handle(key(KeyCode::Tab), t(1)), [Effect::FocusBar]);
+        m.set_bar_focused(true);
+        assert!(m.handle(key(KeyCode::Tab), t(2)).is_empty(), "dans la barre, Tab revient au système de focus");
+        assert!(!m.is_bound(key(KeyCode::Tab)), "la fenêtre laisse remonter Tab");
+        assert_eq!(m.handle(key(KeyCode::Escape), t(3)), [Effect::SetFullscreen(false)]);
+        assert!(m.handle(key(KeyCode::Tab), t(4)).is_empty(), "hors plein écran, Tab n'est jamais lié");
+        m.handle(key(KeyCode::F(11)), t(5));
+        assert_eq!(
+            m.handle(key(KeyCode::Tab), t(6)),
+            [Effect::FocusBar],
+            "sortir du plein écran oublie le focus de la barre"
+        );
     }
 
     #[test]

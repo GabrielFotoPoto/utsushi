@@ -1,0 +1,216 @@
+//! Les fichiers de traduction face aux textes de l'interface (C23, D7) : lus sur les sources, sans fenêtre.
+//! Un texte ajouté dans `ui/*.slint` sans traduction, une traduction orpheline, un `@tr` sans contexte vide
+//! (piège de S3 : Slint prendrait le nom du composant) ou un texte français écrit en dur font échouer ces tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use utsushi_ui::{ErrorKind, Language};
+
+fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn slint_sources() -> Vec<(String, String)> {
+    let mut files: Vec<_> = fs::read_dir(crate_dir().join("ui"))
+        .expect("dossier ui")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "slint"))
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, fs::read_to_string(&path).expect("lecture"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Lit une chaîne entre guillemets au début de `input` (échappements simples) : le texte et ce qui suit.
+fn string_literal(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.trim_start().char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '"' {
+        return None;
+    }
+    let mut text = String::new();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next()?.1),
+            '"' => return Some((text, &input.trim_start()[at + 1..])),
+            other => text.push(other),
+        }
+    }
+    None
+}
+
+/// Les textes passés à `@tr` : `(contexte, texte)`. Sans contexte, le contexte lu est `<aucun>`.
+fn tr_calls(source: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find("@tr(") {
+        rest = &rest[at + 4..];
+        let Some((first, after)) = string_literal(rest) else {
+            found.push((String::from("<illisible>"), String::from("<illisible>")));
+            continue;
+        };
+        match after.trim_start().strip_prefix("=>").and_then(string_literal) {
+            Some((text, _)) => found.push((first, text)),
+            None => found.push((String::from("<aucun>"), first)),
+        }
+    }
+    found
+}
+
+/// Lit un fichier `.po` simple (`msgid`, `msgstr`, chaînes continuées) : `msgid -> msgstr`, sans l'en-tête.
+fn read_po(path: &Path) -> BTreeMap<String, String> {
+    let text = fs::read_to_string(path).expect("lecture du .po");
+    let mut entries = BTreeMap::new();
+    let (mut id, mut value, mut in_value) = (None::<String>, String::new(), false);
+    let unquote = |line: &str| -> String {
+        let line = line.trim();
+        let inner = &line[line.find('"').expect("guillemet") + 1..line.rfind('"').expect("guillemet")];
+        inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+    };
+    let mut flush = |id: &mut Option<String>, value: &mut String| {
+        if let Some(id) = id.take() {
+            assert!(entries.insert(id.clone(), std::mem::take(value)).is_none(), "msgid en double : {id}");
+        }
+    };
+    for line in text.lines() {
+        if line.starts_with("msgid ") {
+            flush(&mut id, &mut value);
+            id = Some(unquote(line));
+            in_value = false;
+        } else if line.starts_with("msgstr ") {
+            value = unquote(line);
+            in_value = true;
+        } else if line.trim_start().starts_with('"') {
+            if in_value {
+                value.push_str(&unquote(line));
+            } else if let Some(id) = id.as_mut() {
+                id.push_str(&unquote(line));
+            }
+        }
+    }
+    flush(&mut id, &mut value);
+    entries.remove("");
+    entries
+}
+
+fn po(language: Language) -> BTreeMap<String, String> {
+    read_po(&crate_dir().join("translations").join(language.code()).join("LC_MESSAGES/utsushi-ui.po"))
+}
+
+fn source_texts() -> Vec<String> {
+    let mut all = Vec::new();
+    for (name, source) in slint_sources() {
+        for (context, text) in tr_calls(&source) {
+            assert_eq!(context, "", "{name} : @tr sans contexte vide (écrire @tr(\"\" => ...)) pour « {text} »");
+            all.push(text);
+        }
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
+#[test]
+fn given_the_slint_sources_when_scanned_then_every_text_has_a_translation_in_both_languages() {
+    let texts = source_texts();
+    assert!(texts.len() > 30, "le balayage ne trouve pas les textes ({})", texts.len());
+    for language in Language::ALL {
+        let catalog = po(language);
+        for text in &texts {
+            match catalog.get(text) {
+                None => panic!("{language:?} : « {text} » n'a pas de traduction"),
+                Some(translated) => {
+                    assert!(!translated.trim().is_empty(), "{language:?} : traduction vide pour « {text} »");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn given_the_translation_files_when_compared_to_the_sources_then_none_is_orphan_and_both_hold_the_same_texts() {
+    let texts = source_texts();
+    let (french, english) = (po(Language::French), po(Language::English));
+    assert_eq!(french.keys().collect::<Vec<_>>(), english.keys().collect::<Vec<_>>(), "fr et en diffèrent");
+    for id in french.keys() {
+        assert!(texts.contains(id), "traduction orpheline (plus dans ui/*.slint) : « {id} »");
+    }
+}
+
+#[test]
+fn given_the_french_file_when_read_then_it_repeats_the_source_text_and_english_really_translates_it() {
+    let (french, english) = (po(Language::French), po(Language::English));
+    for (id, value) in &french {
+        assert_eq!(id, value, "le français est la langue source");
+    }
+    // Les seuls textes identiques dans les deux langues (un mot commun aux deux).
+    let same: Vec<_> = english.iter().filter(|(id, value)| id == value).map(|(id, _)| id.as_str()).collect();
+    assert_eq!(same, ["Pause"], "textes non traduits en anglais : {same:?}");
+}
+
+#[test]
+fn given_a_text_with_placeholders_when_translated_then_both_keep_the_same_number_of_them() {
+    for language in Language::ALL {
+        for (id, value) in po(language) {
+            assert_eq!(id.matches("{}").count(), value.matches("{}").count(), "{language:?} : « {id} »");
+            assert!(!value.contains("{0}") && !value.contains("{1}"), "{language:?} : « {id} »");
+        }
+    }
+}
+
+#[test]
+fn given_the_error_kinds_when_compared_to_the_catalog_then_their_french_texts_are_the_source_texts() {
+    // Rust garde le texte français de chaque erreur (Display, journal) : il doit être celui que Slint traduit.
+    let french = po(Language::French);
+    for kind in ErrorKind::ALL {
+        let (title, detail) = kind.texts();
+        assert!(french.contains_key(title), "titre de {kind:?} absent de ui/texts.slint ou du catalogue : « {title} »");
+        assert!(french.contains_key(detail), "explication de {kind:?} absente : « {detail} »");
+    }
+}
+
+#[test]
+fn given_the_slint_sources_when_scanned_then_no_visible_text_is_written_in_a_literal() {
+    // Un texte visible écrit en dur échapperait à la traduction (C23). Seul le nom du programme est un littéral.
+    for (name, source) in slint_sources() {
+        for key in ["text", "label", "title", "accessible-label", "accessible-description", "placeholder-text"] {
+            let pattern = format!("{key}:");
+            let mut from = 0;
+            while let Some(at) = source[from..].find(&pattern) {
+                let start = from + at;
+                from = start + pattern.len();
+                let before = source[..start].chars().next_back();
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '-') {
+                    continue; // `position-text:` est une propriété, pas un texte affiché
+                }
+                let after = source[from..].trim_start();
+                if let Some(quoted) = after.strip_prefix('"') {
+                    let literal: String = quoted.chars().take_while(|c| *c != '"').collect();
+                    panic!("{name} : texte en dur « {literal} » (utiliser Texts et @tr)");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn given_the_translation_parser_when_fed_a_continued_string_then_it_joins_the_lines() {
+    let dir = std::env::temp_dir().join(format!("utsushi-po-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("essai.po");
+    fs::write(
+        &file,
+        "msgid \"\"\nmsgstr \"\"\n\"Language: en\\n\"\n\nmsgid \"a\"\n\" b\"\nmsgstr \"c\"\n\" \\\"d\\\"\"\n",
+    )
+    .unwrap();
+    let entries = read_po(&file);
+    assert_eq!(entries.get("a b").map(String::as_str), Some("c \"d\""));
+    assert_eq!(entries.len(), 1);
+    fs::remove_dir_all(&dir).unwrap();
+}
