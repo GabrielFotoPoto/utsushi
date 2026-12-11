@@ -261,8 +261,12 @@ fn inspect(options: &Options, report: &mut Report) {
     let (stdin, stdout) = (io::stdin().as_raw_handle() as usize, io::stdout().as_raw_handle() as usize);
     report.put("stdin", stdin.to_string());
     report.put("stdout", stdout.to_string());
+    // Une valeur de poignée du principal peut désigner, dans le fils, une poignée **à lui** (les numéros ne sont pas
+    // uniques d'un processus à l'autre : coïncidence vue sur la CI). Seule une poignée héritable, autre que ses deux
+    // extrémités de tube, est une fuite du principal.
     for probe in &options.probes {
-        report.put(&format!("probe_{probe}"), is_valid(*probe).to_string());
+        let leaked = is_inheritable(*probe) && *probe != stdin && *probe != stdout;
+        report.put(&format!("probe_{probe}"), leaked.to_string());
     }
     let policies = child_side::current_policies().expect("politiques");
     report.put("no_child_process", policies.no_child_process.to_string());
