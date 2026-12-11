@@ -44,7 +44,7 @@ La fenêtre fille se crée, se place et se détruit sur le fil de l'interface ; 
 
 ## Essai C37 : barre du plein écran dans une fenêtre Slint possédée
 
-Voir `spikes/c37-fenetre-possedee/README.md`. Résumé : **possédée et sans activation, oui** ; arbre UI Automation intact et actions `Invoke`/`SetValue` sans clavier, oui ; au-dessus de la vidéo en fenêtre et en plein écran, oui. **Mais** avec le moteur de D1 (Slint femtovg OpenGL) la seconde fenêtre Slint reste **blanche** ; elle s'affiche avec le moteur logiciel et avec `femtovg-wgpu` (repli (a) de D1). Décision à prendre avant 1.7.
+Voir `spikes/c37-fenetre-possedee/README.md` et, pour le choix du moteur (mesures et recommandation), `spikes/c37-fenetre-possedee/MESURES-MOTEURS.md`. Résumé : **possédée et sans activation, oui** ; arbre UI Automation intact et actions `Invoke`/`SetValue` sans clavier, oui ; au-dessus de la vidéo en fenêtre et en plein écran, oui. **Mais** avec le moteur de D1 (Slint femtovg OpenGL) la seconde fenêtre Slint reste **blanche** ; elle s'affiche avec le moteur logiciel et avec `femtovg-wgpu` (repli (a) de D1). Décision à prendre avant 1.7.
 
 ## Tests
 

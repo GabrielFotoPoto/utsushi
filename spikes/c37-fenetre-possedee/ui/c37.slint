@@ -120,7 +120,8 @@ export component MainWindow inherits Window {
 // Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow, creee sans activation.
 export component BarWindow inherits Window {
     title: "Utsushi C37 (spike) - barre";
-    no-frame: true;
+    in property <bool> frameless: true;
+    no-frame: root.frameless;
     preferred-height: 64px;
     background: Theme.background;
 
