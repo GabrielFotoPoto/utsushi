@@ -1,0 +1,439 @@
+//! Création d'un processus fils avec tout ce que le principal impose à la création (C34, C35, C36) :
+//!
+//! - **liste explicite des poignées héritées** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) : les deux extrémités
+//!   des tubes du fils, rien d'autre. Le fichier arrive plus tard, par `DuplicateHandle` (voir [`duplicate_read_only`]) ;
+//! - **job object** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) : le fils est dans le job dès sa première instruction ;
+//! - **politiques d'atténuation** : pas de processus fils, pas de DLL distante, CFG.
+//!
+//! Tout le code `unsafe` de la création est ici. Les tampons passés à Windows (liste d'attributs,
+//! ligne de commande, poignées) vivent jusqu'après `CreateProcessW`.
+
+use std::ffi::{OsStr, c_void};
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::{
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::job::Job;
+
+/// Taille des tubes : bien plus que le plus gros message (260 octets), pour qu'un fils lent ne bloque
+/// pas le principal sur une écriture.
+const PIPE_BYTES: u32 = 64 * 1024;
+
+/// `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED` : le fils ne peut pas créer de processus.
+const CHILD_PROCESS_RESTRICTED: u32 = 0x01;
+/// `PROCESS_CREATION_MITIGATION_POLICY_CONTROL_FLOW_GUARD_ALWAYS_ON` (1 << 40).
+const MITIGATION_CFG_ALWAYS_ON: u64 = 1 << 40;
+/// `PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON` (1 << 52).
+const MITIGATION_NO_REMOTE_IMAGES: u64 = 1 << 52;
+
+/// Droits donnés au fils sur le fichier : lire les données et les attributs (taille), attendre.
+/// Ni écriture, ni suppression, ni lecture des droits (C14).
+const FILE_READ_DATA: u32 = 0x0001;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+/// Les politiques posées à la création (C36). Tout est actif par défaut ; une politique n'est retirée
+/// que par une décision écrite (une mesure avec un composant du système qui refuse de fonctionner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policies {
+    /// Création de processus fils interdite.
+    pub no_child_process: bool,
+    /// Chargement de DLL depuis un chemin réseau refusé.
+    pub no_remote_images: bool,
+    /// Control Flow Guard actif.
+    pub control_flow_guard: bool,
+}
+
+impl Policies {
+    pub const STRICT: Policies = Policies { no_child_process: true, no_remote_images: true, control_flow_guard: true };
+}
+
+impl Default for Policies {
+    fn default() -> Self {
+        Policies::STRICT
+    }
+}
+
+/// Ce qu'il faut pour lancer un fils.
+#[derive(Debug, Clone)]
+pub struct ChildSpec {
+    /// Chemin absolu de l'exécutable (jamais cherché dans `PATH`).
+    pub exe: std::path::PathBuf,
+    /// Arguments, jamais un chemin de fichier vidéo (C14).
+    pub args: Vec<String>,
+    /// Dossier de travail du fils ; celui du principal par défaut.
+    pub work_dir: Option<std::path::PathBuf>,
+    pub policies: Policies,
+}
+
+/// Un fils lancé : sa poignée de processus et les extrémités de tube que le principal garde.
+#[derive(Debug)]
+pub(crate) struct Launched {
+    pub process: OwnedHandle,
+    pub pid: u32,
+    /// Principal vers fils (entrée standard du fils).
+    pub to_child: File,
+    /// Fils vers principal (sortie standard du fils).
+    pub from_child: File,
+}
+
+/// Les poignées héritables n'existent que le temps de la création : un verrou évite qu'un autre lancement
+/// du principal, en parallèle, les hérite par une autre voie.
+static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> io::Result<Launched> {
+    if !spec.exe.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chemin de l'exécutable non absolu"));
+    }
+    let _guard = LAUNCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let to_child = Pipe::new()?; // le principal écrit dans `write`, le fils lit `read`
+    let from_child = Pipe::new()?; // le fils écrit dans `write`, le principal lit `read`
+    to_child.keep_private(Side::Write)?;
+    from_child.keep_private(Side::Read)?;
+
+    let app = wide(spec.exe.as_os_str());
+    let mut command_line = wide_string(&command_line(&spec.exe, &spec.args));
+    let work_dir = spec.work_dir.as_ref().map(|dir| wide(dir.as_os_str()));
+    let job_handle = job.raw();
+    // Les deux seules poignées héritées par le fils (C35).
+    let inherited = [to_child.read.as_handle(), from_child.write.as_handle()];
+    let policy = mitigation_flags(spec.policies);
+    let child_policy = if spec.policies.no_child_process { CHILD_PROCESS_RESTRICTED } else { 0 };
+
+    let mut attributes = AttributeList::new(4)?;
+    // SAFETY (les quatre appels) : chaque valeur pointée (`inherited`, `job_handle`, `child_policy`,
+    // `policy`) vit au-delà de `CreateProcessW` ; la taille passée est celle de la valeur.
+    unsafe {
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(&inherited))?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const job_handle).cast(), size_of::<HANDLE>())?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const child_policy).cast(), 4)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const policy).cast(), 8)?;
+    }
+
+    let mut startup = STARTUPINFOEXW { lpAttributeList: attributes.raw(), ..Default::default() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = to_child.read.as_handle();
+    startup.StartupInfo.hStdOutput = from_child.write.as_handle();
+    // L'erreur standard n'est pas un canal : elle est fermée, rien du fils n'atteint la console du principal.
+    startup.StartupInfo.hStdError = HANDLE::default();
+
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY : `app`, `command_line` et `work_dir` sont des chaînes UTF-16 terminées par zéro qui vivent
+    // pendant l'appel ; `startup` et sa liste d'attributs sont complets ; `info` est une sortie locale.
+    // `bInheritHandles` est vrai : seule la liste explicite est alors héritée.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
+            None,
+            work_dir.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    }
+    .map_err(io::Error::from)?;
+
+    // SAFETY : `CreateProcessW` a réussi : ces deux poignées sont à nous, et chacune est confiée une fois.
+    let (process, _thread) =
+        unsafe { (OwnedHandle::from_raw_handle(info.hProcess.0), OwnedHandle::from_raw_handle(info.hThread.0)) };
+    // Les extrémités du fils sont fermées chez le principal : un fils qui meurt ferme alors le tube.
+    drop((to_child.read, from_child.write));
+    Ok(Launched {
+        process,
+        pid: info.dwProcessId,
+        to_child: File::from(to_child.write.into_owned()),
+        from_child: File::from(from_child.read.into_owned()),
+    })
+}
+
+fn mitigation_flags(policies: Policies) -> u64 {
+    let mut flags = 0;
+    if policies.control_flow_guard {
+        flags |= MITIGATION_CFG_ALWAYS_ON;
+    }
+    if policies.no_remote_images {
+        flags |= MITIGATION_NO_REMOTE_IMAGES;
+    }
+    flags
+}
+
+/// Duplique la poignée de `file` dans `process` en **lecture seule** et sans héritage ; renvoie sa valeur
+/// dans ce processus (C14). Le fils n'a jamais le chemin.
+pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    let mut duplicate = HANDLE::default();
+    // SAFETY : la poignée du fichier et celle du processus (droit `PROCESS_DUP_HANDLE`, accordé par
+    // `CreateProcessW`) sont valides ; `duplicate` est une sortie locale.
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            HANDLE(file.as_raw_handle()),
+            HANDLE(process.as_raw_handle()),
+            &mut duplicate,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(io::Error::from)?;
+    Ok(duplicate.0 as usize as u64)
+}
+
+/// Plus grande valeur de poignée acceptée d'un fils : une poignée Windows tient sur 32 bits, 0 et
+/// 0xFFFF_FFFF (`INVALID_HANDLE_VALUE` tronquée) n'en sont pas (même borne que `utsushi-ipc`).
+const MAX_CHILD_HANDLE: u64 = 0xFFFF_FFFE;
+
+/// Duplique dans ce processus la poignée `value` du **fils** (`process`), sans héritage et avec **exactement**
+/// l'accès `access` : jamais `DUPLICATE_SAME_ACCESS`, parce que la valeur vient du fils (compromettable) et
+/// qu'elle ne doit pas décider des droits obtenus. Windows refuse un accès que la poignée source n'a pas.
+///
+/// On passe par la poignée de processus que le principal a reçue à la création, pas par un PID : un PID
+/// peut être réutilisé par un autre processus.
+pub(crate) fn import_handle(process: &OwnedHandle, value: u64, access: u32) -> io::Result<OwnedHandle> {
+    if value == 0 || value > MAX_CHILD_HANDLE {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut duplicate = HANDLE::default();
+    // SAFETY : la poignée du processus (droit `PROCESS_DUP_HANDLE`, accordé par `CreateProcessW`) est valide ;
+    // `value` est une valeur du fils : Windows refuse une valeur qui n'est pas une de ses poignées, sans effet
+    // dans le fils ; `duplicate` est une sortie locale, confiée aussitôt à un `OwnedHandle`.
+    unsafe {
+        DuplicateHandle(
+            HANDLE(process.as_raw_handle()),
+            HANDLE(value as usize as *mut c_void),
+            GetCurrentProcess(),
+            &mut duplicate,
+            access,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(io::Error::from)?;
+    // SAFETY : `DuplicateHandle` vient de réussir : la poignée est valide et n'appartient qu'à nous.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+}
+
+/// Arrête le processus (sans effet s'il est déjà arrêté) et attend sa fin, au plus `wait_ms`.
+pub(crate) fn terminate(process: &OwnedHandle, wait_ms: u32) {
+    let handle = HANDLE(process.as_raw_handle());
+    // SAFETY : poignée de processus valide avec le droit de terminer (créée par nous). Une erreur
+    // (processus déjà arrêté) est sans conséquence.
+    unsafe {
+        let _ = TerminateProcess(handle, 1);
+        WaitForSingleObject(handle, wait_ms);
+    }
+}
+
+/// Code de sortie si le processus s'arrête dans les `wait_ms` ms, sinon `None`.
+pub(crate) fn exit_code(process: &OwnedHandle, wait_ms: u32) -> Option<u32> {
+    let handle = HANDLE(process.as_raw_handle());
+    // SAFETY : poignée de processus valide ; `code` est une sortie locale.
+    unsafe {
+        if WaitForSingleObject(handle, wait_ms) != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0;
+        GetExitCodeProcess(handle, &mut code).ok()?;
+        Some(code)
+    }
+}
+
+/// Un tube anonyme dont les deux extrémités sont héritables à la création ; le principal rend privée
+/// l'extrémité qu'il garde.
+struct Pipe {
+    read: End,
+    write: End,
+}
+
+enum Side {
+    Read,
+    Write,
+}
+
+/// Une extrémité de tube, fermée à la destruction.
+struct End(OwnedHandle);
+
+impl End {
+    fn as_handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    fn into_owned(self) -> OwnedHandle {
+        self.0
+    }
+}
+
+impl Pipe {
+    fn new() -> io::Result<Pipe> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: true.into(),
+            ..Default::default()
+        };
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        // SAFETY : sorties locales ; `attributes` vit pendant l'appel.
+        unsafe { CreatePipe(&mut read, &mut write, Some(&attributes), PIPE_BYTES) }.map_err(io::Error::from)?;
+        // SAFETY : les deux poignées viennent d'être créées et sont confiées une fois chacune.
+        let (read, write) = unsafe { (OwnedHandle::from_raw_handle(read.0), OwnedHandle::from_raw_handle(write.0)) };
+        Ok(Pipe { read: End(read), write: End(write) })
+    }
+
+    /// L'extrémité gardée par le principal ne doit pas être héritée.
+    fn keep_private(&self, side: Side) -> io::Result<()> {
+        let end = match side {
+            Side::Read => &self.read,
+            Side::Write => &self.write,
+        };
+        // SAFETY : poignée valide que nous possédons.
+        unsafe { SetHandleInformation(end.as_handle(), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+            .map_err(io::Error::from)
+    }
+}
+
+/// Liste d'attributs de création, alignée et libérée à la destruction.
+struct AttributeList {
+    /// `u64` pour l'alignement : Windows range des pointeurs dans ce tampon.
+    storage: Vec<u64>,
+}
+
+impl AttributeList {
+    fn new(count: u32) -> io::Result<AttributeList> {
+        let mut size = 0usize;
+        // SAFETY : premier appel de dimensionnement, sans liste : l'échec « tampon trop petit » est attendu.
+        let _ = unsafe { InitializeProcThreadAttributeList(None, count, None, &mut size) };
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        // SAFETY : `storage` fait au moins `size` octets, alignés sur 8.
+        unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size) }.map_err(io::Error::from)?;
+        Ok(AttributeList { storage })
+    }
+
+    fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        LPPROC_THREAD_ATTRIBUTE_LIST(self.storage.as_mut_ptr().cast())
+    }
+
+    /// # Safety
+    /// `value` doit pointer vers `size` octets valides qui vivent jusqu'après `CreateProcessW`.
+    unsafe fn set(&mut self, attribute: u32, value: *const c_void, size: usize) -> io::Result<()> {
+        // SAFETY : la liste est initialisée ; `value` et `size` sont garantis par l'appelant.
+        unsafe { UpdateProcThreadAttribute(self.raw(), 0, attribute as usize, Some(value), size, None, None) }
+            .map_err(io::Error::from)
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        // SAFETY : la liste a été initialisée par `new` et n'est plus utilisée.
+        unsafe { DeleteProcThreadAttributeList(self.raw()) };
+    }
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(Some(0)).collect()
+}
+
+fn wide_string(text: &str) -> Vec<u16> {
+    wide(OsStr::new(text))
+}
+
+/// Ligne de commande : l'exécutable puis les arguments, protégés selon les règles de `CommandLineToArgvW`.
+pub(crate) fn command_line(exe: &Path, args: &[String]) -> String {
+    let mut line = quote_arg(&exe.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_arg(arg));
+    }
+    line
+}
+
+/// Entoure d'apostrophes doubles si besoin ; les barres obliques inverses avant une apostrophe double
+/// (ou avant la fermeture) sont doublées.
+pub(crate) fn quote_arg(arg: &str) -> String {
+    let plain = !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']);
+    if plain {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_arguments_are_left_alone() {
+        assert_eq!(quote_arg("--mode"), "--mode");
+        assert_eq!(quote_arg("C:\\dir\\fichier"), "C:\\dir\\fichier");
+    }
+
+    #[test]
+    fn spaces_quotes_and_trailing_backslashes_are_protected() {
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg("a b"), "\"a b\"");
+        assert_eq!(quote_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_arg("C:\\mon dossier\\"), "\"C:\\mon dossier\\\\\"");
+    }
+
+    #[test]
+    fn command_line_starts_with_the_quoted_executable() {
+        let line = command_line(Path::new("C:\\Program Files\\utsushi\\fils.exe"), &["--mode".into(), "a b".into()]);
+        assert_eq!(line, "\"C:\\Program Files\\utsushi\\fils.exe\" --mode \"a b\"");
+    }
+
+    #[test]
+    fn mitigation_flags_follow_the_policies() {
+        assert_eq!(mitigation_flags(Policies::STRICT), (1 << 40) | (1 << 52));
+        let relaxed = Policies { no_remote_images: false, ..Policies::STRICT };
+        assert_eq!(mitigation_flags(relaxed), 1 << 40);
+    }
+
+    #[test]
+    fn a_relative_executable_is_refused() {
+        let job = Job::new().expect("job");
+        let spec = ChildSpec { exe: "fils.exe".into(), args: vec![], work_dir: None, policies: Policies::STRICT };
+        let error = launch(&job, &spec).expect_err("chemin relatif");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}

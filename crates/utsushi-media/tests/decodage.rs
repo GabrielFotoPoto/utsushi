@@ -1,0 +1,414 @@
+//! Critères du sous-lot 1.4 (décodage) : un vrai `utsushi-decode`, le vrai superviseur, de vraies vidéos de synthèse.
+//!
+//! Les tests qui exigent un GPU sont marqués `#[ignore]` : le runner de la CI n'en a pas (`docs/LOT-1.md`, tests
+//! locaux). Ils tournent avec `scripts/verify.ps1` (`cargo test -p utsushi-media -- --ignored`). Les autres
+//! (LUID inconnu, protocole, poignée invalide : fichier `protocole.rs`) tournent en CI.
+//!
+//! Les vidéos sont générées (encodeur de Media Foundation) ; aucun fichier du dépôt, aucun média réel.
+
+mod commun;
+
+use std::time::{Duration, Instant};
+
+use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
+use utsushi_ipc::ColorMatrix;
+use utsushi_media::synth::{Matrix, Spec, VideoCodec};
+use utsushi_process::Timeouts;
+
+fn quick() -> Timeouts {
+    Timeouts {
+        handshake: Duration::from_secs(10),
+        probe: Duration::from_secs(10),
+        frame: Duration::from_secs(10),
+        fence: Duration::from_secs(5),
+    }
+}
+
+/// Règle de repli du principal quand le flux ne dit pas sa matrice (spike S2, C5) : moins de 720 lignes, BT.601.
+fn heuristic(height: u32) -> Matrix {
+    if height < 720 { Matrix::Bt601 } else { Matrix::Bt709 }
+}
+
+fn expect_frame(player: &mut Player) -> (u32, u32, u64, i64) {
+    match player.step() {
+        Step::Frame { epoch, slot, fence_val, pts_us } => (epoch, slot, fence_val, pts_us),
+        other => panic!("une image était attendue, reçu {other:?}"),
+    }
+}
+
+/// Décode tout `spec`, contrôle chaque image et vérifie le compte et l'ordre.
+fn decode_everything(spec: Spec, matrix: Matrix) {
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    let pool = player.expect_pool();
+    assert_eq!((pool.width, pool.height), (spec.width, spec.height), "taille d'affichage annoncée");
+    assert_eq!(pool.handles.len(), 5, "pool de 5 textures");
+    let seen = player.play_to_end(&spec, matrix);
+    assert_eq!(seen.len(), spec.frames as usize, "toutes les images, ni plus ni moins");
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "horodatages strictement croissants");
+}
+
+// --- C1 : décodage ---------------------------------------------------------------------------------
+
+/// C1. GIVEN un H.264 1080p60 de synthèse (10 s) WHEN il est décodé THEN les 600 images arrivent dans l'ordre, avec
+/// le bon numéro d'image et les bonnes couleurs, puis `Eos`.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_h264_1080p60_when_decoded_then_600_frames_arrive_in_order_and_correct() {
+    decode_everything(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), Matrix::Bt709);
+}
+
+/// C1. GIVEN un H.264 4K30 WHEN il est décodé THEN toutes les images arrivent, justes, dans l'ordre (la fence compte :
+/// sans elle S2 relisait 16 images fausses sur 600 en 4K).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_h264_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    decode_everything(Spec::new(VideoCodec::H264, 3840, 2160, 30, 150), Matrix::Bt709);
+}
+
+/// C1. GIVEN un HEVC 1080p60 WHEN il est décodé THEN toutes les images arrivent, justes, dans l'ordre.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_hevc_1080p60_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    decode_everything(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 300), Matrix::Bt709);
+}
+
+/// C1. GIVEN un HEVC 4K30 WHEN il est décodé THEN toutes les images arrivent, justes, dans l'ordre.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_hevc_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    decode_everything(Spec::new(VideoCodec::Hevc, 3840, 2160, 30, 150), Matrix::Bt709);
+}
+
+/// GIVEN un pool de 5 emplacements que le principal ne rend pas WHEN le décodeur tourne THEN il annonce exactement
+/// 5 images puis attend ; GIVEN un emplacement rendu THEN une image de plus arrive, et jamais dans un emplacement tenu.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_full_pool_when_no_slot_is_released_then_the_decoder_waits_and_resumes_on_release() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        let (epoch, slot, fence, pts) = expect_frame(&mut player);
+        player.check_frame(slot, fence, pts, &spec, Matrix::Bt709);
+        held.push((epoch, slot, fence));
+    }
+    let mut slots: Vec<u32> = held.iter().map(|h| h.1).collect();
+    slots.sort_unstable();
+    assert_eq!(slots, [0, 1, 2, 3, 4], "cinq emplacements distincts");
+    // Rien ne vient tant qu'aucun emplacement n'est rendu (un pool plein suspend le délai d'image).
+    let silence = Instant::now();
+    while silence.elapsed() < Duration::from_millis(1500) {
+        if let Some(event) = player.child.next_event(Duration::from_millis(100)) {
+            panic!("rien n'était attendu avec un pool plein : {event:?}");
+        }
+    }
+    let (epoch, slot, fence) = held[2];
+    player.release(epoch, slot, fence);
+    let (_, next_slot, next_fence, pts) = expect_frame(&mut player);
+    assert_eq!(next_slot, slot, "seul l'emplacement rendu est libre");
+    player.check_frame(next_slot, next_fence, pts, &spec, Matrix::Bt709);
+}
+
+// --- C3 : seek ------------------------------------------------------------------------------------------
+
+/// C3. GIVEN un seek en pleine lecture, à un instant qui ne tombe pas sur une image WHEN la lecture reprend THEN
+/// aucune image antérieure à la cible n'est annoncée, la première en est à moins de deux images, et toutes sont justes.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_seek_when_playback_resumes_then_no_frame_before_the_target_is_announced() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    // Le principal tient trois images (non rendues) au moment du seek : le seek les lui reprend.
+    for _ in 0..3 {
+        let (_, slot, fence, pts) = expect_frame(&mut player);
+        player.check_frame(slot, fence, pts, &spec, Matrix::Bt709);
+    }
+    let target = 5_001_234;
+    player.seek(target).expect("seek");
+    let seen = player.play_to_end(&spec, Matrix::Bt709);
+    assert!(seen[0] >= target, "première image {} avant la cible {target}", seen[0]);
+    assert!(seen[0] - target < 2 * 16_667, "première image trop loin de la cible : {}", seen[0] - target);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    // Les horodatages du MP4 sont arrondis à 100 us (échelle de temps de 10 kHz).
+    assert!(seen.last().unwrap().abs_diff(spec.frame_time_us(599)) < 200, "la lecture va jusqu à la dernière image");
+}
+
+/// C3. GIVEN la fin du flux atteinte (`Eos`) WHEN le principal revient au début (seek) THEN les 600 images reviennent.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_an_ended_stream_when_seeking_to_the_start_then_it_plays_again_completely() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    assert_eq!(player.play_to_end(&spec, Matrix::Bt709).len(), 600);
+    player.seek(0).expect("seek après Eos");
+    assert_eq!(player.play_to_end(&spec, Matrix::Bt709).len(), 600);
+}
+
+/// GIVEN un seek bien après la fin de la vidéo WHEN le décodeur lit THEN il annonce la fin du flux sans image ni erreur.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_seek_past_the_end_when_decoded_then_end_of_stream_without_frame() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    player.seek(3_600_000_000).expect("seek"); // une heure
+    match player.step() {
+        Step::Eos { epoch } => assert_eq!(epoch, player.epoch),
+        other => panic!("fin de flux attendue, reçu {other:?}"),
+    }
+}
+
+// --- C4 : 1000 seeks -----------------------------------------------------------------------------------------
+
+/// Résultat d'une série de seeks : l'état du fils après l'échauffement, et à chaque point de mesure.
+struct SeekRun {
+    before: ProcessStats,
+    samples: Vec<(u32, ProcessStats)>,
+    elapsed: Duration,
+}
+
+/// Fait `count` seeks à des positions pseudo-aléatoires (graine fixe) ; chaque seek attend, contrôle puis rend la
+/// première image de la nouvelle époque. Le fils est mesuré après un échauffement de 20 seeks (les premiers
+/// chargent les bibliothèques du pilote), puis régulièrement.
+fn seek_many(spec: Spec, count: u32) -> SeekRun {
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    let span = spec.frame_time_us(spec.frames) - 1_000_000;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_target = move || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % span as u64) as i64
+    };
+    let matrix = Matrix::Bt709;
+    let mut before = None;
+    let mut samples = Vec::new();
+    let started = Instant::now();
+    for i in 1..=count {
+        let target = next_target();
+        player.seek(target).expect("seek");
+        let (epoch, slot, fence, pts) = expect_frame(&mut player);
+        assert_eq!(epoch, player.epoch, "image d'une autre époque annoncée");
+        assert!(pts >= target, "seek {i} : image {pts} avant la cible {target}");
+        player.check_frame(slot, fence, pts, &spec, matrix);
+        player.release(epoch, slot, fence);
+        if i == 20 {
+            before = Some(player.stats());
+        }
+        if i > 20 && (i % 100 == 0 || i == count) {
+            samples.push((i, player.stats()));
+        }
+    }
+    SeekRun { before: before.expect("au moins 20 seeks"), samples, elapsed: started.elapsed() }
+}
+
+fn report(label: &str, run: &SeekRun) {
+    println!("{label} : {} seeks en {:?}", run.samples.last().map_or(0, |s| s.0), run.elapsed);
+    println!("  après 20 seeks : {:.1} Mio privés, {} poignées", run.before.mib(), run.before.handles);
+    for (i, stats) in &run.samples {
+        println!("  seek {i:>4} : {:.1} Mio privés, {} poignées", stats.mib(), stats.handles);
+    }
+}
+
+/// C4. GIVEN 1000 seeks consécutifs sur un H.264 de synthèse WHEN la mémoire privée du décodeur est mesurée THEN la
+/// croissance reste sous le seuil et le nombre de poignées n'augmente pas.
+///
+/// Seuil : voir `docs/DECODAGE.md` (mesuré sur le PC fixe, marge ajoutée). S2 mesurait +18 à +25 Mio sur 100 boucles
+/// avec `SetCurrentPosition` ; le lecteur recréé à chaque seek doit rester plat.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat() {
+    let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000);
+    report("H.264 1080p60", &run);
+    let last = run.samples.last().expect("mesure finale").1;
+    let growth_mib = last.mib() - run.before.mib();
+    assert!(growth_mib < SEEK_MEMORY_BUDGET_MIB, "croissance de {growth_mib:.1} Mio sur 980 seeks");
+    assert!(
+        last.handles <= run.before.handles + SEEK_HANDLE_BUDGET,
+        "poignées : {} puis {} (budget +{SEEK_HANDLE_BUDGET})",
+        run.before.handles,
+        last.handles
+    );
+}
+
+/// C4 (HEVC, fuite de poignées connue de 1.2a). GIVEN 1000 seeks sur un HEVC WHEN la mémoire privée est mesurée THEN
+/// elle reste plate (le lecteur recréé supprime la fuite de 11 à 37 Mio par seek) ; les poignées croissent d'environ une
+/// par seek (cause dans Media Foundation, non corrigée) : le plafond documenté est de 1,2 par seek (mesuré : 1,0).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
+    let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000);
+    report("HEVC 1080p60", &run);
+    let last = run.samples.last().expect("mesure finale").1;
+    let growth_mib = last.mib() - run.before.mib();
+    assert!(growth_mib < SEEK_MEMORY_BUDGET_HEVC_MIB, "croissance de {growth_mib:.1} Mio sur 980 seeks");
+    let leaked = last.handles.saturating_sub(run.before.handles);
+    assert!(
+        leaked <= 980 * SEEK_HEVC_HANDLES_PER_SEEK_X10 / 10,
+        "{leaked} poignées de plus sur 980 seeks (plafond 1,2 par seek)"
+    );
+}
+
+/// Budgets du test de 1000 seeks, fixés d'après les mesures de `docs/DECODAGE.md`.
+const SEEK_MEMORY_BUDGET_MIB: f64 = 16.0;
+const SEEK_HANDLE_BUDGET: u32 = 12;
+const SEEK_MEMORY_BUDGET_HEVC_MIB: f64 = 16.0;
+/// Poignées perdues au plus par seek en HEVC (mesuré : une par seek).
+const SEEK_HEVC_HANDLES_PER_SEEK_X10: u32 = 12;
+
+// --- C5 : couleurs -------------------------------------------------------------------------------------------------
+
+/// C5. GIVEN deux HEVC de synthèse, l'un BT.601 et l'autre BT.709 WHEN ils sont décodés THEN la matrice annoncée est la
+/// bonne et les couleurs de référence sont reproduites (14 niveaux) ; avec l'autre matrice, elles ne le sont pas.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_hevc_in_601_and_709_when_decoded_then_the_announced_matrix_reproduces_the_reference_colors() {
+    for (matrix, announced, other) in
+        [(Matrix::Bt601, ColorMatrix::Bt601, Matrix::Bt709), (Matrix::Bt709, ColorMatrix::Bt709, Matrix::Bt601)]
+    {
+        let spec = Spec::new(VideoCodec::Hevc, 1280, 720, 30, 30).with_matrix(matrix);
+        let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+        let pool = player.expect_pool();
+        assert_eq!(pool.matrix, announced, "matrice annoncée pour {spec}");
+        assert!(!pool.full_range, "plage limitée");
+        let (_, slot, fence, pts) = expect_frame(&mut player);
+        player.check_frame(slot, fence, pts, &spec, matrix);
+        let image = player.viewer().read(slot as usize);
+        assert!(!image.colors_match(other), "le contrôle doit détecter une mauvaise matrice ({spec})");
+    }
+}
+
+/// C5. GIVEN un H.264 dont les types ne déclarent aucune matrice (cas général) WHEN il est décodé THEN la matrice
+/// annoncée est `Unknown` (le principal applique son heuristique par hauteur, signalée et réglable), et les couleurs
+/// sont celles de l'heuristique pour du 720p BT.709 et du 480p BT.601.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_h264_without_a_declared_matrix_when_decoded_then_unknown_and_the_height_heuristic_fits() {
+    for (spec, truth) in [
+        (Spec::new(VideoCodec::H264, 1280, 720, 30, 30).untagged(), Matrix::Bt709),
+        (Spec::new(VideoCodec::H264, 640, 480, 30, 30).with_matrix(Matrix::Bt601).untagged(), Matrix::Bt601),
+    ] {
+        let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+        let pool = player.expect_pool();
+        assert_eq!(pool.matrix, ColorMatrix::Unknown, "aucune matrice dans {spec}");
+        let (_, slot, fence, pts) = expect_frame(&mut player);
+        player.check_frame(slot, fence, pts, &spec, heuristic(pool.height));
+        assert_eq!(heuristic(pool.height), truth);
+    }
+}
+
+// --- C6 : taille d'affichage ---------------------------------------------------------------------------------
+
+/// C6. GIVEN un 1080p dont l'image décodée est codée sur 1088 lignes WHEN il est annoncé THEN la zone affichée fait
+/// 1080 lignes, en H.264 comme en HEVC, et la dernière ligne affichée est juste (motif de contrôle en bas d'image).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_1080p_coded_on_1088_lines_when_announced_then_the_displayed_area_is_1080_lines() {
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        let spec = Spec::new(codec, 1920, 1080, 30, 30);
+        let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+        let pool = player.expect_pool();
+        assert_eq!((pool.width, pool.height), (1920, 1080), "{codec:?}");
+        let (_, slot, fence, pts) = expect_frame(&mut player);
+        // Le numéro d'image est lu dans les cases du bas : faux si la zone affichée était décalée ou rognée de travers.
+        player.check_frame(slot, fence, pts, &spec, Matrix::Bt709);
+    }
+}
+
+// --- C12 : adaptateur --------------------------------------------------------------------------------------------------
+
+/// C12. GIVEN l'adaptateur logiciel de Windows (WARP) WHEN le décodeur ouvre une vidéo THEN il ne plante pas et ne se
+/// bloque pas : soit il décode (et le principal compare le LUID), soit il annonce une erreur typée.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_the_software_adapter_when_opened_then_a_frame_or_a_typed_error_never_a_hang() {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY : COM ; sorties locales.
+    let luid = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("fabrique DXGI");
+        let warp: IDXGIAdapter1 = factory.EnumWarpAdapter::<IDXGIAdapter1>().expect("adaptateur WARP");
+        let desc = warp.GetDesc1().expect("description");
+        (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart)
+    };
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
+    let outcome = run_to_outcome(&video(spec), luid, quick());
+    println!("WARP : {outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::Finished | Outcome::Reported(_)),
+        "le décodeur sur WARP doit finir ou annoncer une erreur typée : {outcome:?}"
+    );
+}
+
+/// C12. GIVEN chaque adaptateur matériel du poste (ici le GPU dédié et le GPU intégré) WHEN le décodeur est lancé avec
+/// son LUID THEN il décode et partage sur cet adaptateur, avec des images justes, et annonce ce même LUID.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_each_hardware_adapter_when_decoded_then_frames_are_correct_and_the_luid_is_announced() {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY : COM ; sorties locales.
+    let luids: Vec<u64> = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("fabrique DXGI");
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .map(|adapter| adapter.GetDesc1().expect("description"))
+            .filter(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .map(|desc| (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart))
+            .collect()
+    };
+    assert!(!luids.is_empty(), "aucun adaptateur matériel");
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
+    for luid in &luids {
+        let mut player = Player::open(&video(spec), *luid, 0, quick());
+        let pool = player.expect_pool();
+        assert_eq!(pool.luid, *luid);
+        assert_eq!(player.play_to_end(&spec, Matrix::Bt709).len(), 120, "adaptateur {luid:x}");
+    }
+    println!("{} adaptateur(s) matériel(s) vérifié(s)", luids.len());
+}
+
+/// C12. GIVEN un LUID qui n'est celui d'aucun adaptateur WHEN le décodeur ouvre le fichier THEN il annonce
+/// `GpuMismatch` (le fichier n'est pas lu), et le principal reste vivant. Pas de GPU requis : tourne en CI.
+#[test]
+fn given_an_unknown_luid_when_opened_then_gpu_mismatch() {
+    let scratch = commun::Scratch::new("luid");
+    let path = scratch.write("ZZ-TEST-luid.mp4", b"pas une video");
+    let outcome = run_to_outcome(&path, 0x00de_ad00_beef, quick());
+    assert_eq!(outcome, Outcome::Reported(utsushi_ipc::ErrorCode::GpuMismatch));
+}
+
+/// C16 (côté principal). GIVEN un pool annoncé WHEN le principal importe une poignée qui n'est pas une ressource
+/// D3D du bon type (la fence comme texture, une texture comme fence) ou qui n'est la poignée de rien dans le fils
+/// THEN l'import ou l'ouverture est refusé : le principal n'utilise jamais ce que le fils lui désigne sans l'avoir vérifié.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_handle_that_is_not_the_announced_d3d_resource_when_imported_then_it_is_refused() {
+    let spec = Spec::new(VideoCodec::H264, 1280, 720, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    let pool = player.expect_pool();
+    let fence_access = commun::FENCE_ACCESS;
+
+    // La fence présentée comme première texture.
+    let mut swapped = pool.clone();
+    swapped.handles[0] = pool.fence;
+    let error =
+        commun::Viewer::try_open(&swapped, &player.child, fence_access).err().expect("fence prise pour une texture");
+    assert!(error.contains("ouverture texture"), "{error}");
+
+    // Une texture présentée comme fence.
+    let mut swapped = pool.clone();
+    swapped.fence = pool.handles[0];
+    let error =
+        commun::Viewer::try_open(&swapped, &player.child, fence_access).err().expect("texture prise pour une fence");
+    assert!(error.contains("ouverture fence"), "{error}");
+
+    // Une valeur qui n'est la poignée de rien dans le fils.
+    let mut bogus = pool.clone();
+    bogus.handles[0] = 0x7777_7770;
+    let error = commun::Viewer::try_open(&bogus, &player.child, fence_access).err().expect("poignée inexistante");
+    assert!(error.contains("import texture"), "{error}");
+}

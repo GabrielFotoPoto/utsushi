@@ -1,0 +1,12 @@
+[package]
+name = "utsushi-app"
+description = "Processus principal et point d'entrée du lecteur (utsushi.exe)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "utsushi"
+path = "src/main.rs"

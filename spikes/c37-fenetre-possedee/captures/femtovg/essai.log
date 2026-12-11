@@ -1,0 +1,95 @@
+spike lance, pid 55568
+=== video-started ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 
+focus UI Automation : name='C:\Users\Utilisateur\utsushi-16\spikes\c37-fenetre-possedee\target\release\utsushi-spike-c37.exe' pid=48760 (spike : 55568)
+Pane name='' focusable=False focused=False patterns=[]
+barre : 0,0 16x16
+=== baseline ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 
+Window name='Utsushi C37 (spike) - lecteur' focusable=True focused=True patterns=[WindowPattern,TransformPattern]
+  Pane name='' focusable=False focused=False patterns=[]
+  Text name='Utsushi C37 (spike)' focusable=False focused=False patterns=[]
+  Button name='Pause' focusable=True focused=False patterns=[InvokePattern]
+focus UI Automation : name='Utsushi C37 (spike) - lecteur' pid=55568 (spike : 55568)
+=== bar-windowed ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 'Utsushi C37 (spike) - barre'
+focus UI Automation : name='Utsushi C37 (spike) - lecteur' pid=55568 (spike : 55568)
+Window name='Utsushi C37 (spike) - barre' focusable=True focused=False patterns=[WindowPattern,TransformPattern]
+  Button name='Pause (barre)' focusable=True focused=False patterns=[InvokePattern]
+  Slider name='Position de lecture (barre)' focusable=True focused=False patterns=[RangeValuePattern]
+  Button name='Quitter le plein écran (barre)' focusable=True focused=False patterns=[InvokePattern]
+barre : 450,909 132x64
+capture bar-windowed.png 400x364 a (450,609)
+=== fullscreen ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 'Utsushi C37 (spike) - barre'
+focus UI Automation : name='Utsushi C37 (spike) - lecteur' pid=55568 (spike : 55568)
+Window name='Utsushi C37 (spike) - barre' focusable=True focused=False patterns=[WindowPattern,TransformPattern]
+  Button name='Pause (barre)' focusable=True focused=False patterns=[InvokePattern]
+  Slider name='Position de lecture (barre)' focusable=True focused=False patterns=[RangeValuePattern]
+  Button name='Quitter le plein écran (barre)' focusable=True focused=False patterns=[InvokePattern]
+barre : 80,1696 2720x64
+capture fullscreen.png 2720x364 a (80,1396)
+=== bar-focused ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 'Utsushi C37 (spike) - barre'
+focus UI Automation : name='Pause (barre)' pid=55568 (spike : 55568)
+Window name='Utsushi C37 (spike) - barre' focusable=False focused=False patterns=[WindowPattern,TransformPattern]
+  Button name='Pause (barre)' focusable=True focused=True patterns=[InvokePattern]
+  Slider name='Position de lecture (barre)' focusable=True focused=False patterns=[RangeValuePattern]
+  Button name='Quitter le plein écran (barre)' focusable=True focused=False patterns=[InvokePattern]
+barre : 80,1696 2720x64
+Invoke sur le bouton 'Pause (barre)'
+curseur 'Position de lecture (barre)' valeur 30 (min 0, max 240)
+SetValue(120) -> valeur lue : 120
+=== back-to-main ===
+fenetres de premier niveau du processus : 'Utsushi C37 (spike) - lecteur' ; ''
+fenetres possedees vues sous la fenetre du lecteur : 'Utsushi C37 (spike) - barre'
+focus UI Automation : name='Utsushi C37 (spike) - lecteur' pid=55568 (spike : 55568)
+Window name='Utsushi C37 (spike) - barre' focusable=True focused=False patterns=[WindowPattern,TransformPattern]
+  Button name='Lecture (barre)' focusable=True focused=False patterns=[InvokePattern]
+  Slider name='Position de lecture (barre)' focusable=True focused=False patterns=[RangeValuePattern]
+  Button name='Quitter le plein écran (barre)' focusable=True focused=False patterns=[InvokePattern]
+barre : 80,1696 2720x64
+sortie du spike : code 
+--- sortie standard du spike ---
+C37 baseline.set_foreground_accepted=true
+C37 baseline.foreground_is_main=true
+C37 bar.show_call_ms=0
+C37 bar.hwnd_available=true
+C37 bar.frames_rendered_by_slint=15
+C37 bar.slint_size=132x64 a 450,909
+C37 bar.foreground_unchanged_by_show=true
+C37 bar-windowed.foreground_is_main=true
+C37 bar-windowed.foreground_is_bar=false
+C37 bar-windowed.bar_visible=true
+C37 bar-windowed.bar_owner_is_main=true
+C37 bar-windowed.bar_ex_noactivate=false
+C37 bar-windowed.bar_rect=450,909 132x64
+C37 fullscreen.main_rect=0,0 2880x1800
+C37 fullscreen.foreground_is_main=true
+C37 fullscreen.foreground_is_bar=false
+C37 fullscreen.bar_visible=true
+C37 fullscreen.bar_owner_is_main=true
+C37 fullscreen.bar_ex_noactivate=false
+C37 fullscreen.bar_rect=80,1696 2720x64
+C37 bar-focused.set_foreground_accepted=true
+C37 bar-focused.foreground_is_main=false
+C37 bar-focused.foreground_is_bar=true
+C37 bar-focused.bar_visible=true
+C37 bar-focused.bar_owner_is_main=true
+C37 bar-focused.bar_ex_noactivate=false
+C37 bar-focused.bar_rect=80,1696 2720x64
+EVENT toggle-play source=barre
+EVENT seek source=barre valeur=120
+C37 back.set_foreground_accepted=true
+C37 back-to-main.foreground_is_main=true
+C37 back-to-main.foreground_is_bar=false
+C37 back-to-main.bar_visible=true
+C37 back-to-main.bar_owner_is_main=true
+C37 back-to-main.bar_ex_noactivate=false
+C37 back-to-main.bar_rect=80,1696 2720x64
+C37 video=1392 images en 23.2 s sur NVIDIA GeForce RTX 5070 Ti

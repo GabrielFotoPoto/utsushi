@@ -1,0 +1,36 @@
+[package]
+name = "utsushi-analyze"
+description = "Processus d'analyse sans droits : sonde bornée du conteneur MP4 (lot 1.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Générateur du corpus de fichiers corrompus (tests uniquement, absent du binaire livré).
+corpus = []
+# Binaire de développement qui ouvre un fichier par son chemin : absent de `cargo build --release`.
+dev-cli = []
+
+[[bin]]
+name = "utsushi-analyze"
+path = "src/main.rs"
+required-features = ["dev-cli"]
+
+# Le processus d'analyse livré : parle IPC sur ses tubes, reçoit le fichier par poignée, aucun argument.
+[[bin]]
+name = "utsushi-analyze-child"
+path = "src/child_main.rs"
+
+[dependencies]
+# Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
+
+[target.'cfg(windows)'.dependencies]
+# Crate du même espace de travail : recherche de DLL fermée et prise de la poignée de fichier (C14, C17).
+utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
+
+[dev-dependencies]
+# Active le générateur de corpus pour les tests d'intégration sans l'exposer par défaut.
+utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus", "dev-cli"] }

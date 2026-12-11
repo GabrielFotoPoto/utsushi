@@ -1,0 +1,5 @@
+# Control Flow Guard : les exécutables des fils sont instrumentés (lot 1.3, C36).
+# Le processus fils reçoit en plus la politique CFG à sa création, mais la protection reste partielle :
+# la bibliothèque standard de Rust est livrée précompilée sans instrumentation CFG (voir docs/PROCESSUS.md).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard"]

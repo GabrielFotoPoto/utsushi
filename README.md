@@ -2,7 +2,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : réflexion, aucun code.** Ce dépôt contient uniquement le cadrage initial. Rien n'est encore utilisable.
+> **Statut : cadrage et socle, rien n'est encore utilisable.** Le dépôt contient le cadrage, les spikes jetables (`spikes/`) et le squelette de l'espace de travail du lot 1 (`crates/`), sans logique.
 
 ## Objectifs
 
@@ -17,6 +17,21 @@ Les objectifs, dans les mots de l'utilisateur :
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
+
+## Développement
+
+Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rust 1.95 au moins) ; les spikes de `spikes/` ont chacun leur propre espace de travail et ne font pas partie du socle.
+
+| Crate | Rôle (sous-lot) |
+|---|---|
+| `utsushi-ipc` | contrats IPC versionnés (1.2) |
+| `utsushi-media` | processus de décodage, Media Foundation (1.4) |
+| `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
+| `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
+| `utsushi-ui` | interface Slint, accessibilité, langues (1.7, 1.8) |
+| `utsushi-app` | processus principal, `utsushi.exe` (1.7) |
+
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
 ## Licence
 
