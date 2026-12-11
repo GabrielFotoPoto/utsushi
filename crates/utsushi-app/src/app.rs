@@ -20,7 +20,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::winit_030::winit::window::WindowAttributes;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
-use utsushi_store::{ColorChoice, StoreError};
+use utsushi_store::ColorChoice;
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
@@ -72,8 +72,6 @@ pub enum StartError {
     Theme(String),
     Table(String),
     Child(&'static str),
-    /// Le dossier des données locales est introuvable : sans lui, rien ne pourrait être enregistré ni effacé.
-    Storage(StoreError),
     Window(String),
     Engine(String),
 }
@@ -84,7 +82,6 @@ impl std::fmt::Display for StartError {
             StartError::Theme(why) => write!(f, "thème intégré invalide : {why}"),
             StartError::Table(why) => write!(f, "table d'actions invalide : {why}"),
             StartError::Child(name) => write!(f, "composant introuvable à côté du programme : {name}"),
-            StartError::Storage(why) => write!(f, "données locales inaccessibles : {why}"),
             StartError::Window(why) => write!(f, "fenêtre impossible : {why}"),
             StartError::Engine(why) => write!(f, "moteur de lecture impossible : {why}"),
         }
@@ -145,9 +142,10 @@ pub fn sibling_exe(name: &'static str) -> Result<PathBuf, StartError> {
 
 /// Ouvre les données locales de l'utilisateur (`%LOCALAPPDATA%\Utsushi\`) : préférences, reprise, récents (C25 à C33).
 /// Ne crée aucun fichier tant que rien n'est à écrire ; un fichier de préférences illisible n'est pas une erreur ici
-/// (l'interface le dit et l'utilisateur décide, C32).
-pub fn open_data() -> Result<Data, StartError> {
-    Data::open_default(unix_now()).map_err(StartError::Storage)
+/// (l'interface le dit et l'utilisateur décide, C32). Dossier introuvable : le lecteur démarre quand même, en mode
+/// privé pour la session (rien n'est écrit), et la fenêtre le dit.
+pub fn open_data() -> Data {
+    Data::open_default(unix_now())
 }
 
 /// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
@@ -259,6 +257,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         note: Cell::new(PanelNote::None),
         first_use_hidden: Cell::new(false),
         fault_hidden: Cell::new(false),
+        storage_notice_hidden: Cell::new(false),
         prefs_were_open: Cell::new(false),
         guard: RefCell::new(SleepGuard::new(WindowsExecutionState)),
         bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
@@ -302,6 +301,7 @@ struct App {
     note: Cell<PanelNote>,
     first_use_hidden: Cell<bool>,
     fault_hidden: Cell<bool>,
+    storage_notice_hidden: Cell<bool>,
     prefs_were_open: Cell<bool>,
     guard: RefCell<SleepGuard<WindowsExecutionState>>,
     bar_idle: RefCell<IdleTimer>,
@@ -605,11 +605,11 @@ impl App {
                 }
             }
         });
-        self.main.on_clear_resume({
+        self.main.on_erase_history({
             let weak = weak.clone();
             move || {
                 if let Some(app) = with(&weak) {
-                    let done = app.data.borrow_mut().clear_resume();
+                    let done = app.data.borrow_mut().erase_history();
                     app.after_erase(done);
                 }
             }
@@ -651,6 +651,15 @@ impl App {
             move || {
                 if let Some(app) = with(&weak) {
                     app.data.borrow_mut().replace_faulty_file(unix_now());
+                    app.sync_data();
+                }
+            }
+        });
+        self.main.on_dismiss_storage_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.storage_notice_hidden.set(true);
                     app.sync_data();
                 }
             }
@@ -718,6 +727,7 @@ impl App {
         main.set_pref_resume(prefs.resume);
         main.set_pref_recents(prefs.recents);
         main.set_private_mode(data.is_private());
+        main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
         main.set_prefs_note(self.note.get().code());
         main.set_first_use(data.first_use_pending() && !self.first_use_hidden.get());
         let fault = if self.fault_hidden.get() { None } else { data.fault() };

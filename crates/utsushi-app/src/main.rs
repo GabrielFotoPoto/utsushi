@@ -18,8 +18,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(u8::try_from(cmdline::USAGE_EXIT_CODE).unwrap_or(2));
         }
     };
-    let result = open_data().and_then(|data| run(command, data));
-    match result {
+    match run(command, open_data()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&format!("Utsushi : {error}"));

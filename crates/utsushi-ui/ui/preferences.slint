@@ -169,12 +169,13 @@ export component PreferencesPanel inherits Rectangle {
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
     in-out property <bool> asking-reset: false;
+    in-out property <bool> asking-erase: false;
 
     // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private") et valeur (0 ou 1
     // pour les cases).
     callback set(string, int);
     callback clear-recents();
-    callback clear-resume();
+    callback erase-history();
     callback reset-confirmed();
     callback close();
     // Premier controle : le focus y va a l'ouverture du panneau.
@@ -297,13 +298,42 @@ export component PreferencesPanel inherits Rectangle {
                         HorizontalLayout {
                             spacing: Theme.spacing;
                             alignment: start;
-                            Button {
-                                text: @tr("" => "Effacer la liste");
-                                clicked => { root.clear-recents(); }
+                            if !root.asking-erase : Button {
+                                text: @tr("" => "Effacer l'historique...");
+                                clicked => { root.asking-erase = true; }
                             }
-                            Button {
-                                text: @tr("" => "Effacer la reprise de lecture");
-                                clicked => { root.clear-resume(); }
+                        }
+                        if root.asking-erase : Rectangle {
+                            border-width: 2px;
+                            border-color: Theme.error;
+                            border-radius: Theme.radius;
+                            background: Theme.surface;
+                            VerticalLayout {
+                                padding: Theme.spacing;
+                                spacing: Theme.spacing;
+                                Text {
+                                    text: @tr("" => "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés.");
+                                    color: Theme.text;
+                                    font-size: Theme.font-size;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.spacing;
+                                    alignment: start;
+                                    Button {
+                                        text: @tr("" => "Effacer");
+                                        primary: true;
+                                        clicked => {
+                                            root.asking-erase = false;
+                                            root.erase-history();
+                                        }
+                                    }
+                                    Button {
+                                        text: @tr("" => "Annuler");
+                                        clicked => { root.asking-erase = false; }
+                                    }
+                                }
                             }
                         }
                     }
@@ -516,7 +546,7 @@ export component Notice inherits Rectangle {
                 primary: true;
                 clicked => { root.primary(); }
             }
-            Button {
+            if root.secondary-text != "" : Button {
                 text: root.secondary-text;
                 clicked => { root.secondary(); }
             }

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use utsushi_store::{
-    ColorChoice, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme,
+    ColorChoice, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme, default_dir,
     resume::MAX_POSITION_SECS,
 };
 
@@ -185,44 +185,64 @@ pub struct RecentItem {
 
 /// Le stockage et les règles de l'interface qui s'y appliquent.
 pub struct Data {
-    store: Store,
+    /// `None` : le dossier des données est introuvable, la session est en mode privé et rien n'est écrit.
+    store: Option<Store>,
+    /// Réglages de la session quand il n'y a pas de stockage (le mode privé y reste vrai).
+    memory: Preferences,
 }
 
 impl Data {
     pub fn new(store: Store) -> Data {
-        Data { store }
+        Data { store: Some(store), memory: Preferences::default() }
     }
 
-    /// Ouvre le stockage dans `%LOCALAPPDATA%\Utsushi\` (aucun dossier ni fichier créé tant que rien n'est à écrire).
-    pub fn open_default(now: u64) -> Result<Data, StoreError> {
-        Store::open_default(now).map(Data::new)
+    /// Sans dossier de données : réglages par défaut en mémoire, mode privé pour la session, rien n'est écrit.
+    fn unavailable() -> Data {
+        Data { store: None, memory: Preferences { private_mode: true, ..Preferences::default() } }
+    }
+
+    /// Ouvre le stockage dans `dir` (aucun dossier ni fichier créé tant que rien n'est à écrire). Un dossier
+    /// introuvable (`Err`) ne bloque pas le démarrage : voir [`Data::storage_unavailable`].
+    pub fn from_dir(dir: Result<PathBuf, StoreError>, now: u64) -> Data {
+        dir.map_or_else(|_| Data::unavailable(), |dir| Data::new(Store::open(dir, now)))
+    }
+
+    /// Ouvre le stockage dans `%LOCALAPPDATA%\Utsushi\`.
+    pub fn open_default(now: u64) -> Data {
+        Data::from_dir(default_dir(), now)
+    }
+
+    /// Le dossier des données est introuvable : la session est en mode privé, l'interface le dit.
+    pub fn storage_unavailable(&self) -> bool {
+        self.store.is_none()
     }
 
     pub fn preferences(&self) -> Preferences {
-        *self.store.preferences()
+        self.store.as_ref().map_or(self.memory, |store| *store.preferences())
     }
 
     /// Le message de première utilisation (C25) doit s'afficher.
     pub fn first_use_pending(&self) -> bool {
-        self.store.first_use_pending()
+        self.store.as_ref().is_some_and(Store::first_use_pending)
     }
 
     /// Le fichier de préférences a été refusé : valeurs par défaut en mémoire, rien d'enregistré (C32, C43).
     pub fn fault(&self) -> Option<PrefsFault> {
-        self.store.prefs_fault()
+        self.store.as_ref().and_then(Store::prefs_fault)
     }
 
     pub fn is_private(&self) -> bool {
-        self.store.is_private()
+        self.store.as_ref().is_none_or(Store::is_private)
     }
 
     /// La liste des récents a un sens (option active, hors mode privé) : sinon l'écran dit qu'elle est désactivée.
     pub fn recents_enabled(&self) -> bool {
-        self.store.preferences().recents && !self.store.is_private()
+        self.preferences().recents && !self.is_private()
     }
 
     pub fn recents(&self) -> Vec<RecentItem> {
-        self.store
+        let Some(store) = &self.store else { return Vec::new() };
+        store
             .recents()
             .iter()
             .map(|entry| {
@@ -237,7 +257,12 @@ impl Data {
     pub fn apply(&mut self, change: Change) -> Saved {
         let mut prefs = self.preferences();
         change.apply_to(&mut prefs);
-        match self.store.set_preferences(prefs) {
+        let Some(store) = &mut self.store else {
+            // Sans dossier, le mode privé ne se quitte pas : sinon on laisserait croire que quelque chose est gardé.
+            self.memory = Preferences { private_mode: true, ..prefs };
+            return Saved::NotSaved(NotSaved::PrivateMode);
+        };
+        match store.set_preferences(prefs) {
             Ok(outcome) => saved(outcome),
             Err(_) => Saved::Failed,
         }
@@ -245,39 +270,54 @@ impl Data {
 
     /// « Compris » : le message de première utilisation ne reviendra plus (le fichier de préférences est écrit).
     pub fn acknowledge_first_use(&mut self) -> Saved {
-        self.store.acknowledge_first_use().map_or(Saved::Failed, saved)
+        self.with_store(|store| store.acknowledge_first_use().map_or(Saved::Failed, saved))
     }
 
     /// Décision de l'utilisateur : remplacer le fichier refusé par les réglages en cours (C32).
     pub fn replace_faulty_file(&mut self, now: u64) -> Saved {
-        self.store.replace_faulty_preferences(now).map_or(Saved::Failed, saved)
+        self.with_store(|store| store.replace_faulty_preferences(now).map_or(Saved::Failed, saved))
+    }
+
+    /// Ce que fait une opération d'écriture quand il n'y a pas de dossier de données : rien, en mode privé.
+    fn with_store(&mut self, operation: impl FnOnce(&mut Store) -> Saved) -> Saved {
+        self.store.as_mut().map_or(Saved::NotSaved(NotSaved::PrivateMode), operation)
     }
 
     /// « Réinitialiser les réglages », après confirmation (C33). `false` : le fichier n'a pas pu être supprimé.
     pub fn reset(&mut self, now: u64) -> bool {
-        self.store.reset_preferences(now).is_ok()
+        match &mut self.store {
+            Some(store) => store.reset_preferences(now).is_ok(),
+            None => {
+                self.memory = Data::unavailable().memory;
+                true
+            }
+        }
     }
 
     pub fn clear_recents(&mut self) -> bool {
-        self.store.clear_recents().is_ok()
+        self.store.as_mut().is_none_or(|store| store.clear_recents().is_ok())
     }
 
-    pub fn clear_resume(&mut self) -> bool {
-        self.store.clear_resume().is_ok()
+    /// « Effacer l'historique », après confirmation : la liste des récents, les positions de reprise **et la clé
+    /// locale** (C27, C28). Les réglages restent. `false` : un fichier n'a pas pu être supprimé.
+    pub fn erase_history(&mut self) -> bool {
+        self.store.as_mut().is_none_or(|store| store.erase_playback_data().is_ok())
     }
 
     /// Un fichier vient de démarrer : il entre dans les récents, et la position où reprendre est rendue (C25).
     /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin.
     pub fn on_started(&mut self, path: &Path, duration_us: i64, now: u64) -> Option<i64> {
-        let _ = self.store.note_opened(path, now);
-        self.store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+        let store = self.store.as_mut()?;
+        let _ = store.note_opened(path, now);
+        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
     }
 
     /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.
     pub fn on_leave(&mut self, path: &Path, position_us: i64, duration_us: i64, ended: bool, now: u64) {
+        let Some(store) = &mut self.store else { return };
         let _ = match on_leave(position_us, duration_us, ended) {
-            Leave::Keep(secs) => self.store.save_position(path, secs, now).map(|_| ()),
-            Leave::Forget => self.store.clear_position(path),
+            Leave::Keep(secs) => store.save_position(path, secs, now).map(|_| ()),
+            Leave::Forget => store.clear_position(path),
         };
     }
 }
@@ -579,7 +619,7 @@ mod tests {
         data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
         assert!(data.clear_recents());
         assert_eq!(dir.names(), ["resume.dat", "resume.key"], "la liste seule est effacée");
-        assert!(data.clear_resume());
+        assert!(data.erase_history());
         assert!(!dir.names().iter().any(|n| n.starts_with("resume") || n == "recent.dat"), "{:?}", dir.names());
         assert!(data.recents().is_empty());
         assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None);
@@ -697,6 +737,77 @@ mod tests {
         for error in [StoreError::NotRecordable, StoreError::OutOfRange, StoreError::NoDataDir] {
             assert!(!error.to_string().contains(MARKER));
         }
+    }
+
+    // --- Effacer l'historique (RGPD) ---
+
+    #[test]
+    fn given_a_full_history_when_it_is_erased_then_the_list_the_resume_entries_and_the_key_are_gone_but_not_the_settings()
+     {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Theme(Theme::Light));
+        let _ = data.on_started(&film(), DURATION, NOW);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert!(dir.names().contains(&"resume.key".to_owned()));
+        assert!(data.erase_history());
+        assert_eq!(dir.names(), ["preferences.toml"], "tout l'historique, la clé comprise, et rien d'autre");
+        assert!(data.recents().is_empty());
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None, "plus de reprise");
+        assert_eq!(data.preferences().theme, Theme::Light, "les réglages restent");
+    }
+
+    #[test]
+    fn given_an_empty_history_when_it_is_erased_then_nothing_fails_and_no_file_is_created() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(data.erase_history());
+        assert!(dir.names().is_empty());
+    }
+
+    // --- Dossier de données introuvable : mode privé pour la session ---
+
+    #[test]
+    fn given_no_data_folder_when_the_player_starts_then_it_runs_in_private_mode_and_says_so() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert!(data.storage_unavailable() && data.is_private());
+        assert!(data.preferences().private_mode);
+        assert!(!data.first_use_pending(), "rien ne pourrait être acquitté");
+        assert_eq!(fault_code(data.fault()), 0);
+        assert!(!data.recents_enabled() && data.recents().is_empty());
+        let dir = TempDir::new();
+        let usable = Data::from_dir(Ok(dir.0.clone()), NOW);
+        assert!(!usable.storage_unavailable());
+        // Un fichier lu et fermé : rien n'est écrit, rien n'est repris, la lecture n'est pas gênée.
+        assert_eq!(data.on_started(&film(), DURATION, NOW), None);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 90), None);
+        assert!(data.recents().is_empty());
+    }
+
+    #[test]
+    fn given_no_data_folder_when_settings_change_then_they_apply_to_the_session_only_and_the_private_mode_stays() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.preferences().theme, Theme::Light);
+        assert_eq!(data.apply(Change::Private(false)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(
+            data.is_private(),
+            "sans dossier, quitter le mode privé ferait croire que quelque chose est enregistré"
+        );
+        assert_eq!(data.acknowledge_first_use(), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.replace_faulty_file(NOW), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(data.reset(NOW) && data.erase_history() && data.clear_recents());
+        assert_eq!(data.preferences().theme, Theme::Dark, "la réinitialisation revient aux défauts, en mode privé");
+        assert!(data.is_private());
+    }
+
+    #[test]
+    fn given_the_unavailable_storage_when_its_state_is_shown_then_nothing_carries_a_path() {
+        let data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        let shown = format!("{:?}", data.preferences());
+        assert!(!shown.contains('\\') && !shown.contains("Users"), "{shown}");
+        assert!(!StoreError::NoDataDir.to_string().contains('\\'));
     }
 
     #[test]

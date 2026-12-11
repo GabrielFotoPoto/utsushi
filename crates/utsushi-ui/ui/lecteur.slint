@@ -58,9 +58,12 @@ export component MainWindow inherits Window {
     // (1 a 10, voir `fault-text`) vaut 0 quand il n'y a rien a dire.
     in property <bool> first-use: false;
     in property <int> fault-code: 0;
+    // Dossier des donnees introuvable : session en mode prive, rien n'est ecrit.
+    in property <bool> storage-unavailable: false;
+    callback dismiss-storage-notice();
     callback pref-set(string, int);
     callback clear-recents();
-    callback clear-resume();
+    callback erase-history();
     callback reset-confirmed();
     callback open-recent(int);
     callback acknowledge-first-use();
@@ -248,6 +251,11 @@ export component MainWindow inherits Window {
                 primary => { root.action("preferences"); }
                 secondary => { root.acknowledge-first-use(); }
             }
+            if root.storage-unavailable && !root.fullscreen && !root.prefs-open : Notice {
+                text: @tr("" => "Le dossier des données d'Utsushi est introuvable : le lecteur fonctionne en mode privé pour cette session. Rien n'est enregistré : ni réglages, ni reprise, ni fichiers récents.");
+                primary-text: @tr("" => "Compris");
+                primary => { root.dismiss-storage-notice(); }
+            }
             if root.fault-code != 0 && !root.fullscreen && !root.prefs-open : Notice {
                 text: @tr("" => "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé.");
                 detail: root.fault-text(root.fault-code);
@@ -339,7 +347,7 @@ export component MainWindow inherits Window {
             note-code: root.prefs-note;
             set(name, value) => { root.pref-set(name, value); }
             clear-recents => { root.clear-recents(); }
-            clear-resume => { root.clear-resume(); }
+            erase-history => { root.erase-history(); }
             reset-confirmed => { root.reset-confirmed(); }
             close => { root.action("close-preferences"); }
         }

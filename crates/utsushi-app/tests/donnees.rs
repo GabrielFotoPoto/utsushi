@@ -56,6 +56,8 @@ struct Env {
     root: PathBuf,
     local: PathBuf,
     video: PathBuf,
+    /// `%LOCALAPPDATA%` absent : le dossier des données est introuvable.
+    without_data_dir: bool,
 }
 
 impl Env {
@@ -67,7 +69,7 @@ impl Env {
         std::fs::create_dir_all(&local).expect("dossier");
         let video = root.join(format!("{MARKER}.mp4"));
         std::fs::copy(commun::video(commun::LONG), &video).expect("copie de la vidéo de synthèse");
-        Env { root, local, video }
+        Env { root, local, video, without_data_dir: false }
     }
 
     fn data(&self) -> PathBuf {
@@ -93,11 +95,14 @@ impl Env {
 
     /// Lance le lecteur sur la vidéo, la laisse jouer `secs` secondes, ferme sa fenêtre et attend sa sortie.
     fn session(&self, secs: u64) {
-        let mut child: Child = Command::new(env!("CARGO_BIN_EXE_utsushi"))
-            .arg(&self.video)
-            .env("LOCALAPPDATA", &self.local)
-            .spawn()
-            .expect("lancement de utsushi.exe");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
+        command.arg(&self.video).current_dir(&self.root);
+        if self.without_data_dir {
+            command.env_remove("LOCALAPPDATA");
+        } else {
+            command.env("LOCALAPPDATA", &self.local);
+        }
+        let mut child: Child = command.spawn().expect("lancement de utsushi.exe");
         let deadline = Instant::now() + Duration::from_secs(20);
         let hwnd = loop {
             if let Some(hwnd) = window_of(child.id()) {
@@ -193,4 +198,16 @@ fn given_a_faulty_preferences_file_when_a_file_is_played_then_it_is_kept_and_not
     assert!(!names.iter().any(|n| n.starts_with("resume") || n == "recent.dat"), "rien n'est enregistré : {names:?}");
     let journal = env.read("utsushi.log");
     assert!(!contains(&journal, MARKER) && !contains(&journal, "e2e"), "C29 : le journal ne porte aucun chemin");
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_no_data_folder_when_a_file_is_played_then_the_player_starts_in_private_mode_and_writes_nothing() {
+    let mut env = Env::new("sansdossier");
+    env.without_data_dir = true;
+    let before = std::fs::read_dir(&env.root).expect("dossier").count();
+    // Le lecteur démarre quand même (`session` attend sa fenêtre), lit, et s'arrête à la fermeture de la fenêtre.
+    env.session(6);
+    assert!(env.names().is_empty(), "aucun dossier de données créé : {:?}", env.names());
+    assert_eq!(std::fs::read_dir(&env.root).expect("dossier").count(), before, "rien d'écrit à côté non plus");
 }
