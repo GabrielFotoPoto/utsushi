@@ -73,10 +73,16 @@ fn given_the_slint_files_when_scanned_then_only_the_activation_of_a_focused_cont
                 &text[i..text[i..].find(|c: char| !c.is_alphanumeric() && c != '.').map_or(text.len(), |n| i + n)]
             })
             .collect();
-        if name(&path) == "controles.slint" {
-            // Activation d'un bouton : Espace et Entrée, rien d'autre.
+        // Activation du contrôle qui a le focus : Espace et Entrée, rien d'autre. `controles.slint` : un bouton ;
+        // `preferences.slint` : un choix, une case à cocher et une ligne de la liste des récents (trois contrôles).
+        let controls = match name(&path).as_str() {
+            "controles.slint" => Some(1),
+            "preferences.slint" => Some(3),
+            _ => None,
+        };
+        if let Some(controls) = controls {
             assert!(keys.iter().all(|k| matches!(*k, "Key.Space" | "Key.Return")), "{keys:?}");
-            assert_eq!(keys.len(), 2, "{keys:?}");
+            assert_eq!(keys.len(), 2 * controls, "{keys:?}");
         } else {
             assert!(keys.is_empty(), "{} lit des touches : {keys:?}", path.display());
         }

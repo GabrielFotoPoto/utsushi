@@ -3,8 +3,9 @@
 // Aucune touche n'est lue ici hors activation d'un controle (controles.slint) : tout part vers la table d'actions.
 import { Theme } from "theme.slint";
 import { Button, SeekBar } from "controles.slint";
+import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
 
-export { Theme }
+export { Theme, RecentRow }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -42,6 +43,30 @@ export component MainWindow inherits Window {
     in property <string> notice-text;
     in property <bool> cursor-hidden: false;
 
+    // --- Preferences, recents et messages (sous-lot 1.9) ---
+    in property <bool> prefs-open: false;
+    in property <int> pref-language: 0;
+    in property <int> pref-theme: 0;
+    in property <int> pref-matrix: 0;
+    in property <bool> pref-resume: true;
+    in property <bool> pref-recents: true;
+    in property <bool> private-mode: false;
+    in property <int> prefs-note: 0;
+    in property <[RecentRow]> recents;
+    in property <bool> recents-enabled: true;
+    // Message de premiere utilisation (C25) et message « preferences illisibles » (C32, C43) : le code de la raison
+    // (1 a 10, voir `fault-text`) vaut 0 quand il n'y a rien a dire.
+    in property <bool> first-use: false;
+    in property <int> fault-code: 0;
+    callback pref-set(string, int);
+    callback clear-recents();
+    callback clear-resume();
+    callback reset-confirmed();
+    callback open-recent(int);
+    callback acknowledge-first-use();
+    callback replace-faulty();
+    callback dismiss-fault();
+
     // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj) ; vrai : l'evenement est traite.
     callback key-event(string, bool, bool, bool) -> bool;
     // Un bouton demande l'action de ce nom (ActionId::name).
@@ -65,6 +90,19 @@ export component MainWindow inherits Window {
     changed vh => { root.video-rect(vx, vy, vw, vh); }
 
     public function focus-window() { root-focus.focus(); }
+
+    pure function fault-text(code: int) -> string {
+        if (code == 1) { return @tr("" => "Le fichier de préférences est trop gros."); }
+        if (code == 2) { return @tr("" => "Le fichier de préférences n'a pas pu être lu."); }
+        if (code == 3) { return @tr("" => "Le fichier de préférences n'est pas du texte."); }
+        if (code == 4) { return @tr("" => "Le fichier de préférences est mal formé ou tronqué."); }
+        if (code == 5) { return @tr("" => "Le fichier de préférences répète un réglage."); }
+        if (code == 6) { return @tr("" => "Le fichier de préférences n'indique pas sa version."); }
+        if (code == 7) { return @tr("" => "La version du fichier de préférences est illisible."); }
+        if (code == 8) { return @tr("" => "Le fichier de préférences vient d'une autre version d'Utsushi."); }
+        if (code == 9) { return @tr("" => "Le fichier de préférences contient un réglage inconnu."); }
+        return @tr("" => "Le fichier de préférences contient une valeur hors des bornes.");
+    }
     init => { root-focus.focus(); }
 
     root-focus := FocusScope {
@@ -84,7 +122,7 @@ export component MainWindow inherits Window {
                 video-area := Rectangle {
                     background: root.screen == 2 ? black : Theme.background;
                     video-touch := TouchArea {
-                        enabled: root.screen == 2;
+                        enabled: root.screen == 2 && !root.prefs-open;
                         mouse-cursor: root.cursor-hidden ? MouseCursor.none : MouseCursor.default;
                         clicked => { root.gesture("click"); }
                         double-clicked => { root.gesture("double-click"); }
@@ -100,7 +138,11 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.screen == 0 : VerticalLayout {
+                if root.screen == 0 && !root.prefs-open : empty-scroll := Scroller {
+                  content-height: empty-content.preferred-height;
+                  empty-content := VerticalLayout {
+                    width: empty-scroll.width;
+                    min-height: empty-scroll.height;
                     alignment: center;
                     padding: Theme.spacing * 2;
                     spacing: Theme.spacing;
@@ -131,14 +173,22 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                    RecentList {
+                        rows: root.recents;
+                        enabled: root.recents-enabled;
+                        open(index) => { root.open-recent(index); }
+                        clear => { root.clear-recents(); }
+                        focused(y, h) => { empty-scroll.reveal(y, h); }
+                    }
+                  }
                 }
 
-                if root.screen == 1 : VerticalLayout {
+                if root.screen == 1 && !root.prefs-open : VerticalLayout {
                     alignment: center;
                     Heading { text: @tr("" => "Ouverture du fichier..."); }
                 }
 
-                if root.screen == 3 : VerticalLayout {
+                if root.screen == 3 && !root.prefs-open : VerticalLayout {
                     alignment: center;
                     padding: Theme.spacing * 2;
                     Rectangle {
@@ -155,7 +205,7 @@ export component MainWindow inherits Window {
                                 font-size: Theme.font-size * 1.4;
                                 font-weight: 600;
                                 wrap: word-wrap;
-                                accessible-role: text;
+                                accessible-role: AccessibleRole.text;
                             }
                             Body { text: root.error-detail; }
                             HorizontalLayout {
@@ -177,7 +227,7 @@ export component MainWindow inherits Window {
             }
 
             // --- Note sur la matrice de couleur devinee (C5) ---
-            if root.notice-text != "" && !root.fullscreen : Rectangle {
+            if root.notice-text != "" && !root.fullscreen && !root.prefs-open : Rectangle {
                 height: notice.preferred-height + Theme.spacing * 1.5;
                 border-width: 2px;
                 border-color: Theme.accent;
@@ -190,8 +240,25 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // --- Messages : premiere utilisation (C25), preferences illisibles (C32, C43) ---
+            if root.first-use && !root.fullscreen && !root.prefs-open : Notice {
+                text: @tr("" => "Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences.");
+                primary-text: @tr("" => "Préférences");
+                secondary-text: @tr("" => "Compris");
+                primary => { root.action("preferences"); }
+                secondary => { root.acknowledge-first-use(); }
+            }
+            if root.fault-code != 0 && !root.fullscreen && !root.prefs-open : Notice {
+                text: @tr("" => "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé.");
+                detail: root.fault-text(root.fault-code);
+                primary-text: @tr("" => "Remplacer le fichier");
+                secondary-text: @tr("" => "Fermer");
+                primary => { root.replace-faulty(); }
+                secondary => { root.dismiss-fault(); }
+            }
+
             // --- Barre de commandes : fixe sous la video en fenetre (choix 1), absente en plein ecran ---
-            if !root.fullscreen : VerticalLayout {
+            if !root.fullscreen && !root.prefs-open : VerticalLayout {
                 padding: Theme.spacing;
                 spacing: Theme.spacing / 2;
                 HorizontalLayout {
@@ -235,6 +302,10 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Button {
+                        text: @tr("" => "Préférences");
+                        clicked => { root.action("preferences"); }
+                    }
+                    Button {
                         text: @tr("" => "Plein écran");
                         enabled: root.screen == 2;
                         clicked => { root.action("toggle-fullscreen"); }
@@ -246,9 +317,34 @@ export component MainWindow inherits Window {
                     font-size: Theme.font-size;
                     accessible-role: none;
                 }
+                if root.private-mode : Text {
+                    text: @tr("" => "Mode privé : rien n'est enregistré");
+                    color: Theme.accent;
+                    font-size: Theme.font-size;
+                    font-weight: 600;
+                    accessible-role: AccessibleRole.text;
+                }
             }
         }
+
+        // --- Panneau des preferences : remplace la zone video (maquette, choix 5) ---
+        if root.prefs-open : PreferencesPanel {
+            init => { self.focus-first(); }
+            language: root.pref-language;
+            theme: root.pref-theme;
+            matrix: root.pref-matrix;
+            resume: root.pref-resume;
+            recents: root.pref-recents;
+            private-mode: root.private-mode;
+            note-code: root.prefs-note;
+            set(name, value) => { root.pref-set(name, value); }
+            clear-recents => { root.clear-recents(); }
+            clear-resume => { root.clear-resume(); }
+            reset-confirmed => { root.reset-confirmed(); }
+            close => { root.action("close-preferences"); }
+        }
     }
+
 }
 
 // Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow et creee sans activation (C37).

@@ -29,7 +29,7 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow};
+pub use view::{BarWindow, MainWindow, RecentRow};
 
 use slint::{Color, ComponentHandle};
 

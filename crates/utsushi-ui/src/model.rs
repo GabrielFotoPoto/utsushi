@@ -44,7 +44,8 @@ pub enum Effect {
         serial: u32,
     },
     SetFullscreen(bool),
-    /// Point de branchement du sous-lot 1.9 (panneau des préférences) : sans effet tant qu'il n'est pas branché.
+    /// Le panneau des préférences vient de s'ouvrir (la pause et la sortie du plein écran, s'il y a lieu, sont
+    /// des effets à part, rendus avant) : le programme y recopie les réglages en cours.
     OpenPreferences,
     /// Donne le focus clavier à la barre du plein écran (C37).
     FocusBar,
@@ -135,13 +136,18 @@ impl Model {
         &self.table
     }
 
-    /// Branchement du sous-lot 1.9 : tant que le panneau est ouvert, la souris sur la zone n'a aucun effet (C40).
-    pub fn set_preferences_open(&mut self, open: bool) {
-        self.preferences_open = open;
+    /// Le panneau des préférences remplace la zone vidéo (maquette, choix 5) : tant qu'il est ouvert, la souris
+    /// et le clavier de lecture n'ont aucun effet (C40).
+    pub fn preferences_open(&self) -> bool {
+        self.preferences_open
     }
 
     fn context(&self) -> ContextState {
-        ContextState { error_shown: self.error().is_some(), fullscreen: self.fullscreen }
+        ContextState {
+            preferences_shown: self.preferences_open,
+            error_shown: self.error().is_some(),
+            fullscreen: self.fullscreen,
+        }
     }
 
     // --- Entrées : un seul chemin ----------------------------------------------------------------------------
@@ -188,7 +194,7 @@ impl Model {
             ActionId::Start => self.seek_to(0),
             ActionId::End => self.seek_to(self.last_target()),
             ActionId::ToggleFullscreen => {
-                if self.has_video() {
+                if self.has_video() && !self.preferences_open {
                     self.fullscreen = !self.fullscreen;
                     vec![Effect::SetFullscreen(self.fullscreen)]
                 } else {
@@ -203,7 +209,11 @@ impl Model {
                     Vec::new()
                 }
             }
-            ActionId::Preferences => vec![Effect::OpenPreferences],
+            ActionId::Preferences => self.open_preferences(),
+            ActionId::ClosePreferences => {
+                self.preferences_open = false;
+                Vec::new()
+            }
             ActionId::DismissError => {
                 if self.error().is_some() {
                     self.screen = Screen::Empty;
@@ -224,6 +234,7 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.preferences_open = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Opening;
         leave
@@ -278,6 +289,26 @@ impl Model {
     }
 
     // --- Détail des actions ------------------------------------------------------------------------------------
+
+    /// Ouvre le panneau : le plein écran est quitté, la lecture est mise en pause (et le reste à la fermeture :
+    /// l'utilisateur la relance), la fenêtre vidéo est masquée par le programme.
+    fn open_preferences(&mut self) -> Vec<Effect> {
+        if self.preferences_open {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        if self.fullscreen {
+            self.fullscreen = false;
+            effects.push(Effect::SetFullscreen(false));
+        }
+        if self.has_video() && self.wants_playing && !self.ended {
+            self.wants_playing = false;
+            effects.push(Effect::Pause);
+        }
+        self.preferences_open = true;
+        effects.push(Effect::OpenPreferences);
+        effects
+    }
 
     fn play_pause(&mut self) -> Vec<Effect> {
         if !self.has_video() || self.preferences_open {
@@ -496,7 +527,7 @@ mod tests {
         let mut error = playing_model();
         error.failed(UserError::new(ErrorKind::Corrupt));
         let mut prefs = playing_model();
-        prefs.set_preferences_open(true);
+        prefs.perform(ActionId::Preferences);
         for (label, m) in [
             ("aucun fichier", &mut empty),
             ("ouverture", &mut opening),
@@ -508,7 +539,7 @@ mod tests {
             }
         }
         assert_eq!(error.screen().clone(), Screen::Error(UserError::new(ErrorKind::Corrupt)));
-        assert!(prefs.is_playing(), "le panneau n'a pas changé la lecture");
+        assert!(!prefs.is_playing() && !prefs.is_fullscreen(), "les gestes sous le panneau n'ont rien changé");
     }
 
     #[test]
@@ -641,5 +672,91 @@ mod tests {
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
+    }
+
+    // --- 1.9 : panneau des préférences (maquette, choix 5) ---
+
+    #[test]
+    fn given_a_playing_video_when_the_panel_opens_then_playback_pauses_and_stays_paused_after_it_closes() {
+        let mut m = playing_model();
+        let effects = m.handle(Input::Key(KeyCode::Char(','), Modifiers::CTRL), t(0));
+        assert_eq!(effects, [Effect::Pause, Effect::OpenPreferences]);
+        assert!(m.preferences_open() && !m.is_playing());
+        assert_eq!(m.perform(ActionId::ClosePreferences), []);
+        assert!(!m.preferences_open());
+        assert!(!m.is_playing(), "la lecture ne reprend pas toute seule");
+        assert_eq!(m.perform(ActionId::PlayPause), [Effect::Resume]);
+    }
+
+    #[test]
+    fn given_a_paused_video_or_no_file_when_the_panel_opens_then_no_pause_is_sent() {
+        let mut paused = playing_model();
+        paused.perform(ActionId::PlayPause);
+        assert_eq!(paused.perform(ActionId::Preferences), [Effect::OpenPreferences]);
+        assert_eq!(model().perform(ActionId::Preferences), [Effect::OpenPreferences]);
+    }
+
+    #[test]
+    fn given_the_fullscreen_when_the_panel_opens_then_the_fullscreen_is_left_first() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleFullscreen);
+        let effects = m.perform(ActionId::Preferences);
+        assert_eq!(effects, [Effect::SetFullscreen(false), Effect::Pause, Effect::OpenPreferences]);
+        assert!(!m.is_fullscreen());
+    }
+
+    #[test]
+    fn given_the_panel_open_when_the_panel_is_asked_again_then_nothing_happens() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert_eq!(m.perform(ActionId::Preferences), []);
+    }
+
+    #[test]
+    fn given_the_panel_closed_when_close_is_asked_then_nothing_happens() {
+        let mut m = playing_model();
+        assert_eq!(m.perform(ActionId::ClosePreferences), []);
+        assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_the_panel_open_when_escape_is_pressed_then_the_panel_closes_and_the_error_or_fullscreen_stay() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert_eq!(m.handle(key(KeyCode::Escape), t(0)), []);
+        assert!(!m.preferences_open());
+        let mut broken = playing_model();
+        broken.failed(UserError::new(ErrorKind::Corrupt));
+        broken.perform(ActionId::Preferences);
+        broken.handle(key(KeyCode::Escape), t(0));
+        assert!(!broken.preferences_open());
+        assert!(broken.error().is_some(), "l'erreur reste affichée sous le panneau");
+    }
+
+    #[test]
+    fn given_the_panel_open_when_playback_keys_or_fullscreen_are_used_then_nothing_moves() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        for input in [
+            key(KeyCode::Space),
+            key(KeyCode::Left),
+            key(KeyCode::Right),
+            key(KeyCode::Home),
+            key(KeyCode::End),
+            key(KeyCode::F(11)),
+            Input::Key(KeyCode::Enter, Modifiers::ALT),
+        ] {
+            assert_eq!(m.handle(input, t(0)), [], "{input:?}");
+        }
+        assert!(!m.is_fullscreen() && !m.is_playing());
+        assert_eq!(m.position_us(), 0);
+    }
+
+    #[test]
+    fn given_the_panel_open_when_a_file_is_opened_then_the_panel_closes() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        m.opening();
+        assert!(!m.preferences_open());
     }
 }

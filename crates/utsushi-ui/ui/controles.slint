@@ -3,7 +3,7 @@
 // Entree sur un bouton). Toutes les autres touches remontent a la fenetre, puis a la table d'actions (C39).
 import { Theme } from "theme.slint";
 
-component FocusRing inherits Rectangle {
+export component FocusRing inherits Rectangle {
     in property <bool> shown;
     border-width: root.shown ? Theme.focus-width : 0px;
     border-color: Theme.focus;

@@ -294,3 +294,28 @@ fn given_a_closed_file_when_the_engine_shuts_down_then_it_stops_promptly_without
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(events.try_iter().all(|e| !matches!(e, Event::Failed(_))));
 }
+
+// --- C31 : la matrice de couleur choisie dans les préférences ------------------------------------------------------
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_color_matrix_chosen_in_the_preferences_when_files_are_played_then_it_applies_before_and_after_the_renderer_exists()
+ {
+    use utsushi_render::{ColorSetting, Matrix};
+    let mut harness = Harness::new();
+    // Avant le premier fichier : le rendu n'existe pas encore, le réglage de départ le porte.
+    harness.engine.send(Command::SetColor(ColorSetting::Bt601));
+    let first = play(&mut harness, SHORT);
+    assert_eq!(first.matrix, Matrix::Bt601, "la matrice choisie l'emporte sur celle du flux (709)");
+    assert!(!first.matrix_guessed, "un choix de l'utilisateur n'est pas une supposition");
+    // Pendant la lecture, le rendu existe : le changement s'applique au fichier suivant.
+    harness.engine.send(Command::SetColor(ColorSetting::Bt709));
+    let second = play(&mut harness, SHORT);
+    assert_eq!(second.matrix, Matrix::Bt709);
+    // Retour à « automatique » : la matrice du flux revient (709 pour ce fichier de synthèse).
+    harness.engine.send(Command::SetColor(ColorSetting::Bt601));
+    harness.engine.send(Command::SetColor(ColorSetting::Auto));
+    let third = play(&mut harness, SHORT);
+    assert_eq!(third.matrix, Matrix::Bt709);
+    assert!(!third.matrix_guessed, "la matrice est déclarée par le flux");
+}

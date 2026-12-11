@@ -22,12 +22,13 @@ pub enum ActionId {
     ToggleFullscreen,
     ExitFullscreen,
     Preferences,
+    ClosePreferences,
     DismissError,
     FocusBar,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 11] = [
+    pub const ALL: [ActionId; 12] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -37,6 +38,7 @@ impl ActionId {
         ActionId::ToggleFullscreen,
         ActionId::ExitFullscreen,
         ActionId::Preferences,
+        ActionId::ClosePreferences,
         ActionId::DismissError,
         ActionId::FocusBar,
     ];
@@ -53,6 +55,7 @@ impl ActionId {
             ActionId::ToggleFullscreen => "toggle-fullscreen",
             ActionId::ExitFullscreen => "exit-fullscreen",
             ActionId::Preferences => "preferences",
+            ActionId::ClosePreferences => "close-preferences",
             ActionId::DismissError => "dismiss-error",
             ActionId::FocusBar => "focus-bar",
         }
@@ -200,13 +203,15 @@ impl fmt::Display for Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Context {
     Always,
+    PreferencesShown,
     ErrorShown,
     Fullscreen,
 }
 
-/// L'état qui sélectionne les liaisons actives. Priorité : erreur, puis plein écran, puis toujours.
+/// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
+    pub preferences_shown: bool,
     pub error_shown: bool,
     pub fullscreen: bool,
 }
@@ -214,6 +219,7 @@ pub struct ContextState {
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
+            self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             self.fullscreen.then_some(Context::Fullscreen),
             Some(Context::Always),
@@ -260,7 +266,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 16] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -274,6 +280,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 15] = [
     ("Alt+Enter", Context::Always, "toggle-fullscreen"),
     ("DoubleClick", Context::Always, "toggle-fullscreen"),
     ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
     ("Escape", Context::Fullscreen, "exit-fullscreen"),
 ];
@@ -375,7 +382,7 @@ mod tests {
     use super::*;
 
     fn state(error_shown: bool, fullscreen: bool) -> ContextState {
-        ContextState { error_shown, fullscreen }
+        ContextState { preferences_shown: false, error_shown, fullscreen }
     }
 
     fn table() -> ActionTable {
@@ -428,6 +435,17 @@ mod tests {
         assert_eq!(table.resolve(escape, state(false, true)), Some(ActionId::ExitFullscreen));
         assert_eq!(table.resolve(escape, state(true, false)), Some(ActionId::DismissError));
         assert_eq!(table.resolve(escape, state(true, true)), Some(ActionId::DismissError));
+    }
+
+    #[test]
+    fn given_the_preferences_panel_when_escape_is_pressed_then_it_closes_the_panel_before_anything_else() {
+        let table = table();
+        let escape = Input::key(KeyCode::Escape);
+        for (error_shown, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shown = ContextState { preferences_shown: true, error_shown, fullscreen };
+            assert_eq!(table.resolve(escape, shown), Some(ActionId::ClosePreferences));
+        }
+        assert_eq!(table.resolve(escape, state(false, false)), None, "hors panneau, Échap ne ferme rien");
     }
 
     #[test]

@@ -1,0 +1,525 @@
+// Panneau des preferences, liste des recents et messages du lecteur (sous-lot 1.9) d'apres la maquette validee le
+// 2026-12-11 (docs/maquette/lecteur.html, choix 4 et 5). Ce fichier est separe de lecteur.slint pour que les
+// sous-lots voisins (langues, 1.8) modifient peu les memes lignes.
+// Comme controles.slint, il ne lit que Espace et Entree (activation du controle qui a le focus) : toute autre touche
+// remonte a la fenetre, puis a la table d'actions (C39).
+import { Theme } from "theme.slint";
+import { Button, FocusRing } from "controles.slint";
+
+export struct RecentRow { name: string, when: string }
+
+// Zone defilante : le focus clavier d'un controle l'amene toujours a l'ecran (`reveal`).
+export component Scroller inherits Flickable {
+    // Position et hauteur du controle focalise, en coordonnees de la fenetre.
+    public function reveal(absolute-y: length, height: length) {
+        let top = absolute-y - root.absolute-position.y;
+        if (top < 0px) {
+            root.content-y = Math.min(0px, root.content-y - top);
+        } else if (top + height > root.height) {
+            root.content-y = root.content-y - (top + height - root.height);
+        }
+    }
+}
+
+// Choix exclusif d'un groupe (bouton radio) : Tab pour y entrer, Espace ou Entree pour le choisir.
+component Choice inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback chosen();
+    callback focused(length, length);
+    out property <bool> has-focus: fs.has-focus;
+    public function take-focus() { fs.focus(); }
+    height: Theme.control-height;
+
+    fs := FocusScope {
+        accessible-role: radio-button;
+        accessible-label: root.text;
+        accessible-checked: root.selected;
+        accessible-action-default => { root.chosen(); }
+        changed has-focus => { if (self.has-focus) { root.focused(root.absolute-position.y, root.height); } }
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.chosen();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.spacing;
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            y: (root.height - 24px) / 2;
+            border-radius: 12px;
+            border-width: 2px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            if root.selected : Rectangle {
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: Theme.accent;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    TouchArea { clicked => { root.chosen(); } }
+    FocusRing { shown: fs.has-focus; }
+}
+
+// Case a cocher : Espace ou Entree la bascule.
+component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled();
+    callback focused(length, length);
+    out property <bool> has-focus: fs.has-focus;
+    height: Theme.control-height;
+
+    fs := FocusScope {
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checked: root.checked;
+        accessible-action-default => { root.toggled(); }
+        changed has-focus => { if (self.has-focus) { root.focused(root.absolute-position.y, root.height); } }
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.spacing;
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            y: (root.height - 24px) / 2;
+            border-radius: 4px;
+            border-width: 2px;
+            border-color: Theme.border;
+            background: root.checked ? Theme.accent : Theme.surface;
+            if root.checked : Text {
+                text: "✓";
+                color: Theme.on-accent;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
+    TouchArea { clicked => { root.toggled(); } }
+    FocusRing { shown: fs.has-focus; }
+}
+
+component Group inherits Rectangle {
+    in property <string> title;
+    border-width: 2px;
+    border-color: Theme.border;
+    border-radius: Theme.radius;
+    VerticalLayout {
+        padding: Theme.spacing;
+        spacing: Theme.spacing / 4;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            font-weight: 600;
+            accessible-role: none;
+        }
+        @children
+    }
+}
+
+component Hint inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-size;
+    wrap: word-wrap;
+}
+
+// Panneau des preferences : il remplace la zone video, dans la meme fenetre (maquette, choix 5).
+// Valeurs numeriques : langue 0 systeme, 1 francais, 2 anglais ; theme 0 sombre, 1 clair, 2 contraste eleve ;
+// matrice 0 automatique, 1 BT.601, 2 BT.709.
+export component PreferencesPanel inherits Rectangle {
+    in property <int> language;
+    in property <int> theme;
+    in property <int> matrix;
+    in property <bool> resume;
+    in property <bool> recents;
+    in property <bool> private-mode;
+    // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
+    // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
+    in property <int> note-code;
+    in-out property <bool> asking-reset: false;
+
+    // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private") et valeur (0 ou 1
+    // pour les cases).
+    callback set(string, int);
+    callback clear-recents();
+    callback clear-resume();
+    callback reset-confirmed();
+    callback close();
+    // Premier controle : le focus y va a l'ouverture du panneau.
+    public function focus-first() { language-system.take-focus(); }
+
+    background: Theme.background;
+    scroller := Scroller {
+        content-height: content.preferred-height;
+        content := VerticalLayout {
+            padding: Theme.spacing * 1.5;
+            spacing: Theme.spacing;
+            Text {
+                text: @tr("" => "Préférences");
+                color: Theme.text;
+                font-size: Theme.font-size * 1.5;
+                font-weight: 600;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: Theme.spacing;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: Theme.spacing;
+                    Group {
+                        title: @tr("" => "Langue");
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            language-system := Choice {
+                                text: @tr("" => "Langue du système");
+                                selected: root.language == 0;
+                                chosen => { root.set("language", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: @tr("" => "Français");
+                                selected: root.language == 1;
+                                chosen => { root.set("language", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: @tr("" => "English");
+                                selected: root.language == 2;
+                                chosen => { root.set("language", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                    }
+                    Group {
+                        title: @tr("" => "Thème");
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: @tr("" => "Sombre");
+                                selected: root.theme == 0;
+                                chosen => { root.set("theme", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: @tr("" => "Clair");
+                                selected: root.theme == 1;
+                                chosen => { root.set("theme", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: @tr("" => "Contraste élevé");
+                                selected: root.theme == 2;
+                                chosen => { root.set("theme", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                    }
+                    Group {
+                        title: @tr("" => "Matrice de couleur");
+                        Choice {
+                            text: @tr("" => "Automatique (d'après la taille de l'image)");
+                            selected: root.matrix == 0;
+                            chosen => { root.set("matrix", 0); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Choice {
+                            text: @tr("" => "BT.601 (définition standard)");
+                            selected: root.matrix == 1;
+                            chosen => { root.set("matrix", 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Choice {
+                            text: @tr("" => "BT.709 (haute définition)");
+                            selected: root.matrix == 2;
+                            chosen => { root.set("matrix", 2); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: @tr("" => "S'applique à la lecture en cours et aux suivantes."); }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: Theme.spacing;
+                    alignment: start;
+                    Group {
+                        title: @tr("" => "Vie privée");
+                        Toggle {
+                            text: @tr("" => "Reprendre la lecture là où elle s'est arrêtée");
+                            checked: root.resume;
+                            toggled => { root.set("resume", root.resume ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Toggle {
+                            text: @tr("" => "Garder la liste des fichiers récents");
+                            checked: root.recents;
+                            toggled => { root.set("recents", root.recents ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Toggle {
+                            text: @tr("" => "Mode privé");
+                            checked: root.private-mode;
+                            toggled => { root.set("private", root.private-mode ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: @tr("" => "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session."); }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            alignment: start;
+                            Button {
+                                text: @tr("" => "Effacer la liste");
+                                clicked => { root.clear-recents(); }
+                            }
+                            Button {
+                                text: @tr("" => "Effacer la reprise de lecture");
+                                clicked => { root.clear-resume(); }
+                            }
+                        }
+                    }
+                    if !root.asking-reset : HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: @tr("" => "Réinitialiser les réglages...");
+                            clicked => { root.asking-reset = true; }
+                        }
+                    }
+                    if root.asking-reset : Rectangle {
+                        border-width: 2px;
+                        border-color: Theme.error;
+                        border-radius: Theme.radius;
+                        background: Theme.surface;
+                        VerticalLayout {
+                            padding: Theme.spacing;
+                            spacing: Theme.spacing;
+                            Text {
+                                text: @tr("" => "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?");
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.spacing;
+                                alignment: start;
+                                Button {
+                                    text: @tr("" => "Réinitialiser");
+                                    primary: true;
+                                    clicked => {
+                                        root.asking-reset = false;
+                                        root.reset-confirmed();
+                                    }
+                                }
+                                Button {
+                                    text: @tr("" => "Annuler");
+                                    clicked => { root.asking-reset = false; }
+                                }
+                            }
+                        }
+                    }
+                    if root.note-code != 0 : Text {
+                        text: root.note-code == 1 ? @tr("" => "Mode privé : ce réglage ne sera pas conservé.")
+                            : root.note-code == 2 ? @tr("" => "Le fichier de préférences est illisible : ce réglage n'est pas enregistré tant que vous ne l'avez pas remplacé.")
+                            : root.note-code == 3 ? @tr("" => "Les réglages n'ont pas pu être enregistrés.")
+                            : root.note-code == 4 ? @tr("" => "Les données ont été effacées.")
+                            : @tr("" => "Les réglages ont été réinitialisés.");
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: @tr("" => "Fermer les préférences");
+                    primary: true;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}
+
+// Une ligne de la liste des recents : le nom du fichier a gauche, la date a droite ; c'est un bouton.
+component RecentButton inherits Rectangle {
+    in property <string> name;
+    in property <string> when;
+    callback clicked();
+    callback focused(length, length);
+    out property <bool> has-focus: fs.has-focus;
+    height: Theme.control-height;
+    border-radius: Theme.radius;
+    border-width: 2px;
+    border-color: Theme.border;
+    background: (ta.pressed || ta.has-hover) ? Theme.surface-raised : Theme.surface;
+
+    fs := FocusScope {
+        accessible-role: button;
+        accessible-label: root.name;
+        accessible-description: root.when;
+        accessible-action-default => { root.clicked(); }
+        changed has-focus => { if (self.has-focus) { root.focused(root.absolute-position.y, root.height); } }
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        padding-left: Theme.spacing;
+        padding-right: Theme.spacing;
+        spacing: Theme.spacing;
+        Text {
+            text: root.name;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.when;
+            color: Theme.text-muted;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    FocusRing { shown: fs.has-focus; }
+}
+
+// Liste des fichiers recents de l'ecran vide : 4 visibles, 10 au plus, chaque ligne est un bouton (maquette, choix 4).
+export component RecentList inherits VerticalLayout {
+    in property <[RecentRow]> rows;
+    // Faux : option coupee ou mode prive (message « desactives »).
+    in property <bool> enabled: true;
+    in-out property <bool> expanded: false;
+    callback open(int);
+    callback clear();
+    callback focused(length, length);
+    property <int> visible-count: root.expanded ? root.rows.length : Math.min(4, root.rows.length);
+    spacing: Theme.spacing / 3;
+
+    if !root.enabled : Text {
+        text: @tr("" => "Les fichiers récents sont désactivés.");
+        color: Theme.text-muted;
+        font-size: Theme.font-size;
+        wrap: word-wrap;
+    }
+    if root.enabled && root.rows.length == 0 : Text {
+        text: @tr("" => "Aucun fichier récent.");
+        color: Theme.text-muted;
+        font-size: Theme.font-size;
+    }
+    if root.enabled && root.rows.length > 0 : Text {
+        text: @tr("" => "Fichiers récents");
+        color: Theme.text;
+        font-size: Theme.font-size;
+        font-weight: 600;
+        accessible-role: AccessibleRole.text;
+    }
+    for row[index] in root.rows : RecentButton {
+        visible: index < root.visible-count;
+        height: index < root.visible-count ? Theme.control-height : 0px;
+        name: row.name;
+        when: row.when;
+        clicked => { root.open(index); }
+        focused(y, h) => { root.focused(y, h); }
+    }
+    if root.enabled && root.rows.length > 4 : HorizontalLayout {
+        alignment: start;
+        Button {
+            text: root.expanded ? @tr("" => "Moins de fichiers") : @tr("" => "Afficher les autres fichiers");
+            clicked => { root.expanded = !root.expanded; }
+        }
+    }
+    if root.enabled && root.rows.length > 0 : HorizontalLayout {
+        alignment: start;
+        Button {
+            text: @tr("" => "Effacer la liste");
+            clicked => { root.clear(); }
+        }
+    }
+}
+
+// Message au-dessus de la barre de commandes : texte, puis un ou deux boutons (premiere utilisation, preferences
+// illisibles).
+export component Notice inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    in property <string> primary-text;
+    in property <string> secondary-text;
+    callback primary();
+    callback secondary();
+    height: content.preferred-height + Theme.spacing;
+    border-width: 2px;
+    border-color: Theme.accent;
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    content := VerticalLayout {
+        padding: Theme.spacing / 2;
+        spacing: Theme.spacing / 2;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        if root.detail != "" : Text {
+            text: root.detail;
+            color: Theme.text-muted;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: Theme.spacing;
+            alignment: start;
+            Button {
+                text: root.primary-text;
+                primary: true;
+                clicked => { root.primary(); }
+            }
+            Button {
+                text: root.secondary-text;
+                clicked => { root.secondary(); }
+            }
+        }
+    }
+}

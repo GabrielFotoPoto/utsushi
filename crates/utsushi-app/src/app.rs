@@ -18,8 +18,9 @@ use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::WindowAttributes;
-use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
+use utsushi_store::{ColorChoice, StoreError};
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
@@ -27,13 +28,15 @@ use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::WheelAccumulator;
-use utsushi_ui::{BarWindow, MainWindow, apply_theme_to_bar, apply_theme_to_main, format_time};
+use utsushi_ui::{BarWindow, MainWindow, RecentRow, apply_theme_to_bar, apply_theme_to_main, format_time};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowPos, ShowWindow,
 };
 
+use crate::clock::{local_date, unix_now};
+use crate::data::{Change, Data, PanelNote, fault_code};
 use crate::dialog;
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 
@@ -45,19 +48,22 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 /// Un second fichier déposé presque en même temps que le premier est ignoré (un seul fichier à la fois).
 const DROP_WINDOW: Duration = Duration::from_millis(400);
 
-/// Réglages que l'application lit au démarrage. **Point de branchement du sous-lot 1.9** (préférences) : ce lot
-/// ne les stocke pas, il les reçoit ; 1.9 les remplira depuis `%LOCALAPPDATA%\Utsushi\` avant d'appeler [`run`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Settings {
-    pub theme: ThemeId,
-    /// Matrice de couleur choisie (C31) ; `Auto` par défaut.
-    pub color: ColorSetting,
+/// Le thème intégré qui correspond au choix enregistré (C22).
+pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
+    match theme {
+        utsushi_store::Theme::Dark => ThemeId::Dark,
+        utsushi_store::Theme::Light => ThemeId::Light,
+        utsushi_store::Theme::HighContrast => ThemeId::HighContrast,
+    }
 }
 
-/// Ce que 1.9 branchera : l'ouverture du panneau des préférences (l'action `preferences` de C39 l'appelle).
-#[derive(Default)]
-pub struct Hooks {
-    pub open_preferences: Option<Box<dyn Fn()>>,
+/// Le réglage du rendu qui correspond à la matrice de couleur enregistrée (C31).
+pub fn color_setting_of(choice: ColorChoice) -> ColorSetting {
+    match choice {
+        ColorChoice::Auto => ColorSetting::Auto,
+        ColorChoice::Bt601 => ColorSetting::Bt601,
+        ColorChoice::Bt709 => ColorSetting::Bt709,
+    }
 }
 
 /// Pourquoi l'application n'a pas pu démarrer (jamais d'un chemin de fichier).
@@ -66,6 +72,8 @@ pub enum StartError {
     Theme(String),
     Table(String),
     Child(&'static str),
+    /// Le dossier des données locales est introuvable : sans lui, rien ne pourrait être enregistré ni effacé.
+    Storage(StoreError),
     Window(String),
     Engine(String),
 }
@@ -76,6 +84,7 @@ impl std::fmt::Display for StartError {
             StartError::Theme(why) => write!(f, "thème intégré invalide : {why}"),
             StartError::Table(why) => write!(f, "table d'actions invalide : {why}"),
             StartError::Child(name) => write!(f, "composant introuvable à côté du programme : {name}"),
+            StartError::Storage(why) => write!(f, "données locales inaccessibles : {why}"),
             StartError::Window(why) => write!(f, "fenêtre impossible : {why}"),
             StartError::Engine(why) => write!(f, "moteur de lecture impossible : {why}"),
         }
@@ -134,11 +143,18 @@ pub fn sibling_exe(name: &'static str) -> Result<PathBuf, StartError> {
     if path.is_file() { Ok(path) } else { Err(StartError::Child(name)) }
 }
 
+/// Ouvre les données locales de l'utilisateur (`%LOCALAPPDATA%\Utsushi\`) : préférences, reprise, récents (C25 à C33).
+/// Ne crée aucun fichier tant que rien n'est à écrire ; un fichier de préférences illisible n'est pas une erreur ici
+/// (l'interface le dit et l'utilisateur décide, C32).
+pub fn open_data() -> Result<Data, StartError> {
+    Data::open_default(unix_now()).map_err(StartError::Storage)
+}
+
 /// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
 /// fermeture de la fenêtre.
-pub fn run(command: Command, settings: Settings, hooks: Hooks) -> Result<(), StartError> {
+pub fn run(command: Command, data: Data) -> Result<(), StartError> {
     Theme::validate_builtin().map_err(|(id, error)| StartError::Theme(format!("{id:?} : {error}")))?;
-    let theme = Theme::builtin(settings.theme).map_err(|e| StartError::Theme(e.to_string()))?;
+    let theme = Theme::builtin(theme_id_of(data.preferences().theme)).map_err(|e| StartError::Theme(e.to_string()))?;
     let table = ActionTable::standard().map_err(|e| StartError::Table(e.to_string()))?;
     let decode_exe = sibling_exe("utsushi-decode")?;
     let analyze_exe = sibling_exe("utsushi-analyze-child")?;
@@ -155,8 +171,7 @@ pub fn run(command: Command, settings: Settings, hooks: Hooks) -> Result<(), Sta
     apply_theme_to_main(&main, &theme);
     main.show().map_err(|e| StartError::Window(e.to_string()))?;
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
-    let pending =
-        Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, settings, hooks })));
+    let pending = Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
     finish_setup(pending, failure.clone(), 0);
     let result = slint::run_event_loop().map_err(|e| StartError::Window(e.to_string()));
@@ -177,8 +192,7 @@ struct Setup {
     decode_exe: PathBuf,
     analyze_exe: PathBuf,
     command: Command,
-    settings: Settings,
-    hooks: Hooks,
+    data: Data,
 }
 
 fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<StartError>>>, tries: u32) {
@@ -197,7 +211,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, settings, hooks } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, command, data } = setup;
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
     let video = VideoWindow::create(main_hwnd.0 as isize).map_err(|e| StartError::Window(e.to_string()))?;
@@ -213,7 +227,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
             decode_exe,
             analyze_exe,
             timeouts: utsushi_process::Timeouts::default(),
-            color: settings.color,
+            color: color_setting_of(data.preferences().color_matrix),
             window: Some(VideoTarget { hwnd: video.hwnd(), width: size.width.max(1), height: size.height.max(1) }),
         },
         move |event| {
@@ -237,7 +251,15 @@ fn build(setup: Setup) -> Result<(), StartError> {
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
         queue,
-        theme,
+        theme: RefCell::new(theme),
+        data: RefCell::new(data),
+        current: RefCell::default(),
+        pending: RefCell::default(),
+        recent_paths: RefCell::default(),
+        note: Cell::new(PanelNote::None),
+        first_use_hidden: Cell::new(false),
+        fault_hidden: Cell::new(false),
+        prefs_were_open: Cell::new(false),
         guard: RefCell::new(SleepGuard::new(WindowsExecutionState)),
         bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
         cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
@@ -247,13 +269,13 @@ fn build(setup: Setup) -> Result<(), StartError> {
         last_video_rect: Cell::new(None),
         last_drop: Cell::new(None),
         fullscreen_on_start: Cell::new(command.fullscreen),
-        hooks,
     });
     app.wire(Rc::downgrade(&app));
     // La zone vidéo est déjà posée : les rappels de position n'étaient pas encore branchés quand elle l'a été.
     let main = &app.main;
     app.place_video(LogicalRect { x: main.get_vx(), y: main.get_vy(), width: main.get_vw(), height: main.get_vh() });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+    app.sync_data();
     app.refresh();
     if let Some(path) = command.open {
         app.open_path(path);
@@ -269,7 +291,18 @@ struct App {
     engine: RefCell<Option<Engine>>,
     video: RefCell<Option<VideoWindow>>,
     queue: Arc<Mutex<VecDeque<Event>>>,
-    theme: Theme,
+    theme: RefCell<Theme>,
+    /// Préférences, reprise et récents (sous-lot 1.9) : seule la fenêtre les modifie, sur ce fil.
+    data: RefCell<Data>,
+    /// Le fichier dont la première image est affichée (reprise à sa fermeture) et celui qu'on vient de demander.
+    current: RefCell<Option<PathBuf>>,
+    pending: RefCell<Option<PathBuf>>,
+    /// Les chemins des lignes de la liste des récents, dans l'ordre affiché (la ligne choisie arrive par son rang).
+    recent_paths: RefCell<Vec<PathBuf>>,
+    note: Cell<PanelNote>,
+    first_use_hidden: Cell<bool>,
+    fault_hidden: Cell<bool>,
+    prefs_were_open: Cell<bool>,
     guard: RefCell<SleepGuard<WindowsExecutionState>>,
     bar_idle: RefCell<IdleTimer>,
     cursor_idle: RefCell<IdleTimer>,
@@ -279,7 +312,6 @@ struct App {
     last_video_rect: Cell<Option<(LogicalRect, f32)>>,
     last_drop: Cell<Option<Instant>>,
     fullscreen_on_start: Cell<bool>,
-    hooks: Hooks,
 }
 
 impl App {
@@ -350,6 +382,7 @@ impl App {
                 }
             }
         });
+        self.wire_data(&weak);
         self.main.window().on_close_requested({
             let weak = weak.clone();
             move || {
@@ -434,9 +467,8 @@ impl App {
                 Effect::Seek { target_us, serial } => self.send(EngineCommand::Seek { target_us, serial }),
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::OpenPreferences => {
-                    if let Some(open) = &self.hooks.open_preferences {
-                        open();
-                    }
+                    self.note.set(PanelNote::None);
+                    self.sync_data();
                 }
                 Effect::FocusBar => self.focus_bar(),
             }
@@ -471,11 +503,14 @@ impl App {
             self.apply(effects);
             return;
         };
+        // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
+        self.leave_current();
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
             let effects = model.opening();
             (effects, model.seek_serial())
         };
+        *self.pending.borrow_mut() = Some(path.clone());
         self.send(EngineCommand::Open { path, serial });
         self.apply(effects);
     }
@@ -493,9 +528,17 @@ impl App {
         match event {
             Event::Started(started) => {
                 self.model.borrow_mut().started(started.duration_us);
-                self.main.set_notice_text(notice_text(&started).into());
+                let mut notice = notice_text(&started);
+                if let Some(target_us) = self.on_file_started(started.duration_us) {
+                    effects.extend(self.model.borrow_mut().seek_absolute(target_us));
+                    if !notice.is_empty() {
+                        notice.push(' ');
+                    }
+                    notice.push_str(&format!("Lecture reprise à {}.", format_time(target_us)));
+                }
+                self.main.set_notice_text(notice.into());
                 if self.fullscreen_on_start.replace(false) {
-                    effects = self.model.borrow_mut().perform(ActionId::ToggleFullscreen);
+                    effects.extend(self.model.borrow_mut().perform(ActionId::ToggleFullscreen));
                 }
                 // La zone vidéo devient visible et se redessine avec la première image.
                 self.show_video(true);
@@ -505,13 +548,188 @@ impl App {
                 }
             }
             Event::Position { us, serial } => self.model.borrow_mut().position(us, serial),
-            Event::Ended => self.model.borrow_mut().ended(),
+            Event::Ended => {
+                self.model.borrow_mut().ended();
+                self.leave_current();
+            }
             Event::Failed(error) => {
+                // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
+                self.current.borrow_mut().take();
+                self.pending.borrow_mut().take();
                 effects = self.model.borrow_mut().failed(error);
                 self.main.set_notice_text("".into());
             }
         }
         self.apply(effects);
+    }
+
+    // --- Données locales (sous-lot 1.9) -----------------------------------------------------------------------------
+
+    /// La première image du fichier demandé est affichée : il entre dans les récents, et la position où reprendre
+    /// est rendue (C25). Rien n'est écrit si la reprise ou les récents sont coupés, en mode privé ou tant que les
+    /// préférences illisibles attendent la décision (C26, C32).
+    fn on_file_started(&self, duration_us: i64) -> Option<i64> {
+        let path = self.pending.borrow_mut().take()?;
+        let target = self.data.borrow_mut().on_started(&path, duration_us, unix_now());
+        *self.current.borrow_mut() = Some(path);
+        self.sync_data();
+        target
+    }
+
+    /// On quitte le fichier courant (autre fichier, fin du flux, fermeture) : sa position est gardée ou oubliée.
+    fn leave_current(&self) {
+        let model = self.model.borrow();
+        let Some(path) = self.current.borrow().clone() else { return };
+        if !model.has_video() {
+            return;
+        }
+        self.data.borrow_mut().on_leave(&path, model.position_us(), model.duration_us(), model.is_ended(), unix_now());
+    }
+
+    fn wire_data(&self, weak: &Weak<App>) {
+        let with = |weak: &Weak<App>| weak.upgrade();
+        self.main.on_pref_set({
+            let weak = weak.clone();
+            move |name, value| {
+                if let Some(app) = with(&weak) {
+                    app.on_pref_set(&name, value);
+                }
+            }
+        });
+        self.main.on_clear_recents({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let done = app.data.borrow_mut().clear_recents();
+                    app.after_erase(done);
+                }
+            }
+        });
+        self.main.on_clear_resume({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let done = app.data.borrow_mut().clear_resume();
+                    app.after_erase(done);
+                }
+            }
+        });
+        self.main.on_reset_confirmed({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let done = app.data.borrow_mut().reset(unix_now());
+                    app.note.set(if done { PanelNote::Reset } else { PanelNote::SaveFailed });
+                    app.apply_preferences();
+                    app.sync_data();
+                }
+            }
+        });
+        self.main.on_open_recent({
+            let weak = weak.clone();
+            move |index| {
+                let Some(app) = with(&weak) else { return };
+                let path = usize::try_from(index).ok().and_then(|i| app.recent_paths.borrow().get(i).cloned());
+                if let Some(path) = path {
+                    app.open_path(path);
+                }
+            }
+        });
+        self.main.on_acknowledge_first_use({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.data.borrow_mut().acknowledge_first_use();
+                    // Même si rien n'a pu être écrit (mode privé), le message se tait pour cette session.
+                    app.first_use_hidden.set(true);
+                    app.sync_data();
+                }
+            }
+        });
+        self.main.on_replace_faulty({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.data.borrow_mut().replace_faulty_file(unix_now());
+                    app.sync_data();
+                }
+            }
+        });
+        self.main.on_dismiss_fault({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.fault_hidden.set(true);
+                    app.sync_data();
+                }
+            }
+        });
+    }
+
+    fn after_erase(&self, done: bool) {
+        self.note.set(if done { PanelNote::Erased } else { PanelNote::SaveFailed });
+        self.sync_data();
+    }
+
+    /// Un réglage du panneau : appliqué tout de suite, enregistré si les règles le permettent (C31).
+    fn on_pref_set(&self, name: &str, value: i32) {
+        let Some(change) = Change::from_panel(name, value) else { return };
+        let saved = self.data.borrow_mut().apply(change);
+        self.note.set(saved.into());
+        self.apply_preferences();
+        self.sync_data();
+    }
+
+    /// Applique à la fenêtre et au moteur ce que les préférences en cours décident : thème et matrice de couleur.
+    /// La langue est appliquée par le sous-lot 1.8 (le choix est déjà enregistré et affiché dans le panneau).
+    fn apply_preferences(&self) {
+        let prefs = self.data.borrow().preferences();
+        let id = theme_id_of(prefs.theme);
+        if let Ok(theme) = Theme::builtin(id) {
+            apply_theme_to_main(&self.main, &theme);
+            if let Some(bar) = self.bar.borrow().as_ref() {
+                apply_theme_to_bar(bar, &theme);
+            }
+            *self.theme.borrow_mut() = theme;
+        }
+        self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
+    }
+
+    /// Recopie l'état des données dans la fenêtre : réglages du panneau, mode privé, messages, liste des récents.
+    fn sync_data(&self) {
+        let data = self.data.borrow();
+        let prefs = data.preferences();
+        let main = &self.main;
+        main.set_pref_language(match prefs.language {
+            utsushi_store::Language::Auto => 0,
+            utsushi_store::Language::French => 1,
+            utsushi_store::Language::English => 2,
+        });
+        main.set_pref_theme(match prefs.theme {
+            utsushi_store::Theme::Dark => 0,
+            utsushi_store::Theme::Light => 1,
+            utsushi_store::Theme::HighContrast => 2,
+        });
+        main.set_pref_matrix(match prefs.color_matrix {
+            ColorChoice::Auto => 0,
+            ColorChoice::Bt601 => 1,
+            ColorChoice::Bt709 => 2,
+        });
+        main.set_pref_resume(prefs.resume);
+        main.set_pref_recents(prefs.recents);
+        main.set_private_mode(data.is_private());
+        main.set_prefs_note(self.note.get().code());
+        main.set_first_use(data.first_use_pending() && !self.first_use_hidden.get());
+        let fault = if self.fault_hidden.get() { None } else { data.fault() };
+        main.set_fault_code(fault_code(fault));
+        main.set_recents_enabled(data.recents_enabled());
+        let items = data.recents();
+        let rows: Vec<RecentRow> = items
+            .iter()
+            .map(|item| RecentRow { name: item.name.as_str().into(), when: local_date(item.opened_at).into() })
+            .collect();
+        main.set_recents(ModelRc::new(VecModel::from(rows)));
+        *self.recent_paths.borrow_mut() = items.into_iter().map(|item| item.path).collect();
     }
 
     // --- Affichage ------------------------------------------------------------------------------------------------------
@@ -554,7 +772,17 @@ impl App {
             bar.set_position_text(format_time(position).into());
             bar.set_duration_text(format_time(duration).into());
         }
-        self.show_video(model.has_video());
+        main.set_prefs_open(model.preferences_open());
+        self.show_video(model.has_video() && !model.preferences_open());
+        let was_open = self.prefs_were_open.replace(model.preferences_open());
+        if was_open && !model.preferences_open() {
+            // Le panneau se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
+            main.invoke_focus_window();
+            if let Some(engine) = self.engine.borrow().as_ref() {
+                let size = self.video_size();
+                engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
+            }
+        }
         self.guard.borrow_mut().update(model.is_playing());
     }
 
@@ -654,7 +882,7 @@ impl App {
         let created = BarWindow::new();
         NEXT_OWNER.set(0);
         let Ok(bar) = created else { return };
-        apply_theme_to_bar(&bar, &self.theme);
+        apply_theme_to_bar(&bar, &self.theme.borrow());
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         bar.on_key_event({
             let weak = weak.clone();
@@ -753,6 +981,7 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        self.leave_current();
         self.idle_timer.stop();
         if let Some(engine) = self.engine.borrow_mut().take() {
             engine.shutdown();

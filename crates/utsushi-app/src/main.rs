@@ -8,7 +8,7 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
-    use utsushi_app::app::{Hooks, Settings, run};
+    use utsushi_app::app::{open_data, run};
     use utsushi_ui::cmdline;
 
     let command = match cmdline::parse(std::env::args_os().skip(1)) {
@@ -18,7 +18,8 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(u8::try_from(cmdline::USAGE_EXIT_CODE).unwrap_or(2));
         }
     };
-    match run(command, Settings::default(), Hooks::default()) {
+    let result = open_data().and_then(|data| run(command, data));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&format!("Utsushi : {error}"));
