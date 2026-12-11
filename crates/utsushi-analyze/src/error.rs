@@ -22,6 +22,9 @@ pub enum ProbeError {
     BoxOverflow,
     /// Une boîte est plus courte que les champs qu'on y lit.
     BoxTooShort,
+    /// Une boîte qui ne doit apparaître qu'une fois (`mvhd`, `mdia`, `hdlr`, `minf`, `stbl`, `stsd`) est répétée :
+    /// on refuse plutôt que de choisir une des deux en silence.
+    DuplicateBox,
     /// Plus de `limits::MAX_BOXES` boîtes à examiner.
     TooManyBoxes,
     /// Plus de `limits::MAX_BYTES_READ` octets à lire.
@@ -68,6 +71,7 @@ impl ProbeError {
             | ProbeError::BoxTooShort
             | ProbeError::MissingMoov
             | ProbeError::MissingMvhd
+            | ProbeError::DuplicateBox
             | ProbeError::ZeroTimescale
             | ProbeError::MissingSampleEntry
             | ProbeError::InvalidDimensions => ErrorCode::CorruptMedia,
@@ -94,6 +98,7 @@ impl fmt::Display for ProbeError {
             | ProbeError::BoxTooShort
             | ProbeError::MissingMoov
             | ProbeError::MissingMvhd
+            | ProbeError::DuplicateBox
             | ProbeError::ZeroTimescale
             | ProbeError::MissingSampleEntry
             | ProbeError::InvalidDimensions => "ce fichier est abîmé ou incomplet",

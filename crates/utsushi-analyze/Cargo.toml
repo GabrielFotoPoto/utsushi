@@ -10,6 +10,13 @@ publish.workspace = true
 [features]
 # Générateur du corpus de fichiers corrompus (tests uniquement, absent du binaire livré).
 corpus = []
+# Binaire de développement qui ouvre un fichier par son chemin : absent de `cargo build --release`.
+dev-cli = []
+
+[[bin]]
+name = "utsushi-analyze"
+path = "src/main.rs"
+required-features = ["dev-cli"]
 
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
@@ -17,4 +24,4 @@ utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 
 [dev-dependencies]
 # Active le générateur de corpus pour les tests d'intégration sans l'exposer par défaut.
-utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus"] }
+utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus", "dev-cli"] }

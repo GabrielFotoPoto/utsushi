@@ -187,3 +187,67 @@ fn given_une_taille_de_boite_qui_deborde_a_l_addition_when_on_sonde_then_pas_de_
     let bytes = concat(&[&ftyp(), &big_box(b"free", u64::MAX - 20, &[0; 4])]);
     assert_eq!(sonde(&bytes).unwrap_err(), ProbeError::BoxOverflow);
 }
+
+// --- Durée inconnue, doublons, tailles particulières -------------------------------------------
+
+#[test]
+fn given_une_duree_toutes_valeurs_a_un_when_on_sonde_then_duree_0_sans_erreur_et_le_reste_est_lu() {
+    // ISO 14496-12 : 0xFFFFFFFF (v0) ou 0xFFFFFFFFFFFFFFFF (v1) = durée inconnue. 0 veut dire « inconnue ».
+    let video = video_trak(b"avc1", 640, 480);
+    for mvhd in [mvhd_v0(1000, u32::MAX), mvhd_v0(1, u32::MAX), mvhd_v1(1000, u64::MAX)] {
+        let info = sonde(&film(&mvhd, &[&video])).expect("durée inconnue");
+        assert_eq!(info, ProbeInfo { duration_ms: 0, width: 640, height: 480, codec: Codec::H264, tracks: 1 });
+        assert_contract(&info);
+    }
+}
+
+#[test]
+fn given_une_duree_juste_sous_la_valeur_inconnue_when_on_sonde_then_erreur_de_limite() {
+    assert_eq!(sonde(&film(&mvhd_v0(1, u32::MAX - 1), &[])).unwrap_err(), ProbeError::DurationOutOfRange);
+    assert_eq!(sonde(&film(&mvhd_v1(1, u64::MAX - 1), &[])).unwrap_err(), ProbeError::DurationOutOfRange);
+}
+
+#[test]
+fn given_un_mvhd_en_double_when_on_sonde_then_refus_et_non_la_premiere_valeur_en_silence() {
+    let video = video_trak(b"avc1", 640, 480);
+    let error = sonde(&film(&mvhd_v0(1000, 1000), &[&mvhd_v0(5000, 5000), &video])).unwrap_err();
+    assert_eq!(error, ProbeError::DuplicateBox);
+    assert_eq!(error.code(), ErrorCode::CorruptMedia);
+}
+
+#[test]
+fn given_un_hdlr_en_double_when_on_sonde_then_refus() {
+    let corpus = samples();
+    for name in ["hdlr-duplique", "hdlr-duplique-de-types-differents", "hdlr-duplique-dans-une-piste-audio"] {
+        let sample = corpus.iter().find(|s| s.name == name).expect(name);
+        assert_eq!(sonde(&sample.bytes).unwrap_err(), ProbeError::DuplicateBox, "{name}");
+    }
+}
+
+#[test]
+fn given_64_pistes_when_on_sonde_then_accepte_et_une_65e_est_refusee() {
+    let audio = audio_trak();
+    let video = video_trak(b"avc1", 640, 480);
+    let mut limite: Vec<&[u8]> = vec![&audio; 63];
+    limite.push(&video);
+    let info = sonde(&film(&mvhd_v0(1000, 1000), &limite)).unwrap();
+    assert_eq!((info.tracks, info.width), (64, 640));
+    limite.push(&audio);
+    assert_eq!(sonde(&film(&mvhd_v0(1000, 1000), &limite)).unwrap_err(), ProbeError::TooManyTracks);
+}
+
+#[test]
+fn given_une_boite_enfant_de_taille_zero_when_on_sonde_then_elle_va_jusqu_a_la_fin_du_parent() {
+    let video = video_trak(b"avc1", 640, 480);
+    let info = sonde(&film(&mvhd_v0(1000, 1000), &[&with_size_zero(&video), &audio_trak()])).unwrap();
+    // La piste audio est avalée par la piste vidéo de taille 0 : une seule piste est comptée.
+    assert_eq!((info.tracks, info.width), (1, 640));
+}
+
+#[test]
+fn given_une_boite_enfant_a_taille_64_bits_when_on_sonde_then_lue_comme_une_taille_32_bits() {
+    let video = video_trak(b"avc1", 640, 480);
+    let normal = sonde(&film(&mvhd_v0(1000, 1000), &[&video])).unwrap();
+    let grande = sonde(&film(&mvhd_v0(1000, 1000), &[&with_big_size(&video)])).unwrap();
+    assert_eq!(normal, grande);
+}

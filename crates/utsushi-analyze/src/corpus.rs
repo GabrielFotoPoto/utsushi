@@ -149,6 +149,26 @@ pub fn trak(handler: &[u8; 4], stsd: Option<&[u8]>) -> Vec<u8> {
     container(b"trak", &[&container(b"mdia", &[&mdhd, &hdlr(handler), &minf])])
 }
 
+/// Piste dont le `stbl` contient exactement `stbl_children` (ordre et doublons au choix).
+pub fn trak_with(handler: &[u8; 4], stbl_children: &[&[u8]]) -> Vec<u8> {
+    let mdhd = boxed(b"mdhd", &[0; 24]);
+    let minf = container(b"minf", &[&container(b"stbl", stbl_children)]);
+    container(b"trak", &[&container(b"mdia", &[&mdhd, &hdlr(handler), &minf])])
+}
+
+/// Même boîte avec une taille de 0 : elle s'étend jusqu'à la fin de son parent.
+pub fn with_size_zero(boxed_bytes: &[u8]) -> Vec<u8> {
+    let mut out = boxed_bytes.to_vec();
+    out[..4].fill(0);
+    out
+}
+
+/// Même boîte avec l'en-tête à taille 64 bits (`size` = 1, puis `largesize` exacte).
+pub fn with_big_size(boxed_bytes: &[u8]) -> Vec<u8> {
+    let kind: [u8; 4] = boxed_bytes[4..8].try_into().unwrap();
+    big_box(&kind, boxed_bytes.len() as u64 + 8, &boxed_bytes[8..])
+}
+
 pub fn video_trak(fourcc: &[u8; 4], width: u16, height: u16) -> Vec<u8> {
     trak(b"vide", Some(&stsd_video(fourcc, width, height)))
 }
@@ -173,6 +193,12 @@ pub fn reference_info() -> ProbeInfo {
 fn movie(mvhd: &[u8], traks: &[Vec<u8>]) -> Vec<u8> {
     let mut children: Vec<&[u8]> = vec![mvhd];
     children.extend(traks.iter().map(Vec::as_slice));
+    concat(&[&ftyp(), &container(b"moov", &children)])
+}
+
+fn movie_refs(mvhd: &[u8], traks: &[&[u8]]) -> Vec<u8> {
+    let mut children: Vec<&[u8]> = vec![mvhd];
+    children.extend_from_slice(traks);
     concat(&[&ftyp(), &container(b"moov", &children)])
 }
 
@@ -354,13 +380,32 @@ pub fn samples() -> Vec<Sample> {
     );
     add("echelle-de-temps-zero", movie(&mvhd_v0(0, 1000), &[]), Expected::Error(ProbeError::ZeroTimescale));
     add("echelle-de-temps-zero-v1", movie(&mvhd_v1(0, 1000), &[]), Expected::Error(ProbeError::ZeroTimescale));
-    add("duree-u32-maximale", movie(&mvhd_v0(1, u32::MAX), &[]), Expected::Error(ProbeError::DurationOutOfRange));
-    add("duree-u64-maximale", movie(&mvhd_v1(1, u64::MAX), &[]), Expected::Error(ProbeError::DurationOutOfRange));
+    // Durée inconnue : toutes les valeurs à 1 (ISO 14496-12) donnent 0, qui veut dire « inconnue » (le
+    // contrat n'a pas d'autre moyen de le dire) ; ce n'est ni une erreur ni une durée inventée.
+    add("duree-inconnue-v0", movie(&mvhd_v0(1000, u32::MAX), &[]), info(0, 0, 0, Codec::Unknown, 0));
+    add("duree-inconnue-v0-echelle-1", movie(&mvhd_v0(1, u32::MAX), &[]), info(0, 0, 0, Codec::Unknown, 0));
+    add("duree-inconnue-v1", movie(&mvhd_v1(1000, u64::MAX), &[]), info(0, 0, 0, Codec::Unknown, 0));
     add(
-        "duree-u64-maximale-echelle-maximale",
+        "duree-inconnue-v1-echelle-maximale",
         movie(&mvhd_v1(u32::MAX, u64::MAX), &[]),
+        info(0, 0, 0, Codec::Unknown, 0),
+    );
+    add(
+        "duree-inconnue-avec-video",
+        movie(&mvhd_v0(90_000, u32::MAX), &[video_trak(b"avc1", 640, 480)]),
+        info(0, 640, 480, Codec::H264, 1),
+    );
+    add(
+        "duree-presque-inconnue-v0",
+        movie(&mvhd_v0(1, u32::MAX - 1), &[]),
         Expected::Error(ProbeError::DurationOutOfRange),
     );
+    add(
+        "duree-presque-inconnue-v1",
+        movie(&mvhd_v1(1, u64::MAX - 1), &[]),
+        Expected::Error(ProbeError::DurationOutOfRange),
+    );
+    add("duree-inconnue-echelle-zero", movie(&mvhd_v0(0, u32::MAX), &[]), Expected::Error(ProbeError::ZeroTimescale));
     add(
         "duree-7-jours-plus-1-ms",
         movie(&mvhd_v0(1000, 604_800_001), &[]),
@@ -509,6 +554,167 @@ pub fn samples() -> Vec<Sample> {
         movie(&mvhd_v0(1000, 1000), &[video_trak(b"avc1", 640, 480), video_trak(b"hvc1", 1920, 1080)]),
         info(1000, 640, 480, Codec::H264, 2),
     );
+
+    // 64 pistes : la limite est acceptée, quelle que soit la place de la piste vidéo ; 65 est refusé.
+    {
+        let audio = audio_trak();
+        let video = video_trak(b"avc1", 1280, 720);
+        let mut derniere: Vec<&[u8]> = vec![&audio; 63];
+        derniere.push(&video);
+        add(
+            "64-pistes-video-en-derniere",
+            movie_refs(&mvhd_v0(1000, 1000), &derniere),
+            info(1000, 1280, 720, Codec::H264, 64),
+        );
+        let mut premiere: Vec<&[u8]> = vec![&video];
+        premiere.extend(vec![&audio[..]; 63]);
+        add(
+            "64-pistes-video-en-premiere",
+            movie_refs(&mvhd_v0(1000, 1000), &premiere),
+            info(1000, 1280, 720, Codec::H264, 64),
+        );
+        let mut trop: Vec<&[u8]> = vec![&audio; 64];
+        trop.push(&video);
+        add(
+            "65-pistes-video-en-derniere",
+            movie_refs(&mvhd_v0(1000, 1000), &trop),
+            Expected::Error(ProbeError::TooManyTracks),
+        );
+    }
+
+    // Taille 0 sur une boîte enfant : elle va jusqu'à la fin de son parent (la suivante est avalée).
+    {
+        let video = video_trak(b"avc1", 640, 480);
+        let stsd = stsd_video(b"avc1", 640, 480);
+        add(
+            "trak-taille-zero-derniere",
+            movie(&mvhd_v0(1000, 1000), &[with_size_zero(&video)]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "trak-taille-zero-avale-la-suivante",
+            movie(&mvhd_v0(1000, 1000), &[with_size_zero(&video), audio_trak()]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "stsd-taille-zero-derniere",
+            movie(&mvhd_v0(1000, 1000), &[trak_with(b"vide", &[&with_size_zero(&stsd)])]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "stsd-taille-zero-avale-la-suivante",
+            movie(&mvhd_v0(1000, 1000), &[trak_with(b"vide", &[&with_size_zero(&stsd), &boxed(b"stts", &[0; 8])])]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "mvhd-taille-zero-derniere",
+            concat(&[&ftyp(), &container(b"moov", &[&with_size_zero(&mvhd_v0(1000, 2000))])]),
+            info(2000, 0, 0, Codec::Unknown, 0),
+        );
+        add(
+            "hdlr-taille-zero-avale-minf",
+            movie(
+                &mvhd_v0(1000, 1000),
+                &[container(b"trak", &[&container(b"mdia", &[&with_size_zero(&hdlr(b"vide")), &boxed(b"minf", &[])])])],
+            ),
+            Expected::Error(ProbeError::MissingSampleEntry),
+        );
+    }
+
+    // Taille 64 bits sur une boîte enfant.
+    {
+        let video = video_trak(b"avc1", 640, 480);
+        add(
+            "trak-taille-64-bits",
+            movie(&mvhd_v0(1000, 1000), &[with_big_size(&video)]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "stsd-taille-64-bits",
+            movie(&mvhd_v0(1000, 1000), &[trak_with(b"vide", &[&with_big_size(&stsd_video(b"avc1", 640, 480))])]),
+            info(1000, 640, 480, Codec::H264, 1),
+        );
+        add(
+            "mvhd-taille-64-bits",
+            concat(&[&ftyp(), &container(b"moov", &[&with_big_size(&mvhd_v0(1000, 2000))])]),
+            info(2000, 0, 0, Codec::Unknown, 0),
+        );
+        add(
+            "moov-taille-64-bits",
+            concat(&[&ftyp(), &with_big_size(&container(b"moov", &[&mvhd_v0(1000, 2000)]))]),
+            info(2000, 0, 0, Codec::Unknown, 0),
+        );
+        add(
+            "trak-taille-64-bits-trop-petite",
+            movie(&mvhd_v0(1000, 1000), &[big_box(b"trak", 15, &[0; 8])]),
+            Expected::Error(ProbeError::InvalidBoxSize),
+        );
+        add(
+            "trak-taille-64-bits-deborde-du-moov",
+            movie(&mvhd_v0(1000, 1000), &[big_box(b"trak", 10_000, &[0; 8])]),
+            Expected::Error(ProbeError::BoxOverflow),
+        );
+        add(
+            "trak-taille-64-bits-maximale",
+            movie(&mvhd_v0(1000, 1000), &[big_box(b"trak", u64::MAX, &[0; 8])]),
+            Expected::Error(ProbeError::BoxOverflow),
+        );
+        add(
+            "trak-taille-64-bits-coupee-par-le-parent",
+            concat(&[&ftyp(), &container(b"moov", &[&mvhd_v0(1000, 1000), &[0, 0, 0, 1], b"trak", &[0; 3]])]),
+            Expected::Error(ProbeError::Truncated),
+        );
+    }
+
+    // Boîtes qui ne doivent apparaître qu'une fois (mvhd, mdia, hdlr, minf, stbl, stsd) : un doublon est
+    // refusé (`DuplicateBox`), jamais « la première gagne » en silence. Contrôlé dans toutes les boîtes
+    // lues, c'est-à-dire jusqu'à la première piste vidéo incluse ; une piste placée après elle n'est pas
+    // ouverte, son contenu n'est donc pas contrôlé.
+    {
+        let video = video_trak(b"avc1", 640, 480);
+        let mdhd = boxed(b"mdhd", &[0; 24]);
+        let stsd = stsd_video(b"avc1", 640, 480);
+        let stbl = container(b"stbl", &[&stsd]);
+        let minf = container(b"minf", &[&stbl]);
+        let trak_de = |mdia_children: &[&[u8]]| container(b"trak", &[&container(b"mdia", mdia_children)]);
+        let films = |trak: Vec<u8>| movie(&mvhd_v0(1000, 1000), &[trak]);
+        let cas = [
+            ("mvhd-duplique", movie_refs(&mvhd_v0(1000, 1000), &[&mvhd_v0(2000, 2000), &video])),
+            (
+                "mvhd-duplique-identique-apres-les-pistes",
+                concat(&[&ftyp(), &container(b"moov", &[&mvhd_v0(1000, 1000), &video, &mvhd_v0(1000, 1000)])]),
+            ),
+            ("hdlr-duplique", films(trak_de(&[&mdhd, &hdlr(b"vide"), &hdlr(b"vide"), &minf]))),
+            ("hdlr-duplique-de-types-differents", films(trak_de(&[&mdhd, &hdlr(b"vide"), &hdlr(b"soun"), &minf]))),
+            (
+                "hdlr-duplique-dans-une-piste-audio",
+                movie(&mvhd_v0(1000, 1000), &[trak_de(&[&hdlr(b"soun"), &hdlr(b"soun")]), video.clone()]),
+            ),
+            ("minf-duplique", films(trak_de(&[&mdhd, &hdlr(b"vide"), &minf, &minf]))),
+            ("stbl-duplique", films(trak_de(&[&hdlr(b"vide"), &container(b"minf", &[&stbl, &stbl])]))),
+            ("stsd-duplique", films(trak_with(b"vide", &[&stsd, &stsd]))),
+            (
+                "mdia-duplique",
+                films(container(
+                    b"trak",
+                    &[&container(b"mdia", &[&hdlr(b"vide"), &minf]), &container(b"mdia", &[&hdlr(b"vide"), &minf])],
+                )),
+            ),
+        ];
+        for (name, bytes) in cas {
+            add(name, bytes, Expected::Error(ProbeError::DuplicateBox));
+        }
+        add(
+            "doublon-dans-une-piste-apres-la-video-non-ouverte",
+            movie(&mvhd_v0(1000, 1000), &[video.clone(), trak_de(&[&hdlr(b"vide"), &hdlr(b"vide")])]),
+            info(1000, 640, 480, Codec::H264, 2),
+        );
+        add(
+            "deux-moov-le-second-est-ignore",
+            concat(&[&ftyp(), &reference_moov(), &container(b"moov", &[&mvhd_v0(1000, 1000), &mvhd_v0(1000, 1000)])]),
+            Expected::Probe(reference_info()),
+        );
+    }
 
     // Troncatures : chaque préfixe strict du film de référence (le `moov` est à la fin) est refusé.
     let reference = reference_file();

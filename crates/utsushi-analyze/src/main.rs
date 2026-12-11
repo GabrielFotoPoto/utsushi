@@ -1,6 +1,8 @@
 //! `utsushi-analyze <fichier.mp4>` : affiche la sonde (une ligne `clé=valeur`) ou une erreur typée.
 //!
-//! Mode de développement : le fichier est ouvert par son chemin. Le processus d'analyse livré recevra une
+//! Mode de développement, construit seulement avec la fonctionnalité `dev-cli` (cible `required-features` : absent
+//! de `cargo build --release`, donc du binaire livré) : le fichier est ouvert par son chemin, ce que le processus
+//! d'analyse sans droits ne fera jamais. Le processus d'analyse livré recevra une
 //! poignée en lecture seule du principal (sous-lot 1.3) et répondra par des messages `utsushi-ipc` ;
 //! ce branchement n'est pas fait ici. Codes de sortie : 0 sonde produite, 1 fichier refusé, 2 usage.
 //! Aucun chemin ni texte venu du fichier n'est affiché.

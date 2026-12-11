@@ -198,12 +198,16 @@ impl<R: Read + Seek> Prober<R> {
             return Err(ProbeError::MoovTooLarge);
         }
         let mut duration_ms = None;
+        let mut seen_mvhd = false;
         let mut video = None;
         let mut tracks: u8 = 0;
         let mut pos = moov.payload_start;
         while let Some(child) = self.next_box(&mut pos, moov.end)? {
             match &child.kind {
-                b"mvhd" if duration_ms.is_none() => duration_ms = Some(self.parse_mvhd(&child)?),
+                b"mvhd" => {
+                    only_once(&mut seen_mvhd)?;
+                    duration_ms = Some(self.parse_mvhd(&child)?);
+                }
                 b"trak" => {
                     tracks = tracks.checked_add(1).filter(|n| *n <= MAX_TRACKS).ok_or(ProbeError::TooManyTracks)?;
                     if video.is_none() {
@@ -230,7 +234,8 @@ impl<R: Read + Seek> Prober<R> {
         Ok(info)
     }
 
-    /// Durée du film en millisecondes, d'après `mvhd` version 0 ou 1.
+    /// Durée du film en millisecondes, d'après `mvhd` version 0 ou 1. Une durée toute à 1 (0xFFFFFFFF en v0,
+    /// 0xFFFFFFFFFFFFFFFF en v1) veut dire « inconnue » (ISO 14496-12) : elle donne 0, jamais une fausse durée.
     fn parse_mvhd(&mut self, mvhd: &BoxHeader) -> Result<u64> {
         let [version] = self.payload::<1>(mvhd, 0)?;
         let (timescale, duration) = match version {
@@ -238,19 +243,22 @@ impl<R: Read + Seek> Prober<R> {
                 let raw = self.payload::<16>(mvhd, 4)?;
                 let mut f = Fields(&raw);
                 f.skip(8)?;
-                (f.u32()?, u64::from(f.u32()?))
+                (f.u32()?, Some(f.u32()?).filter(|d| *d != u32::MAX).map(u64::from))
             }
             1 => {
                 let raw = self.payload::<28>(mvhd, 4)?;
                 let mut f = Fields(&raw);
                 f.skip(16)?;
-                (f.u32()?, f.u64()?)
+                (f.u32()?, Some(f.u64()?).filter(|d| *d != u64::MAX))
             }
             _ => return Err(ProbeError::UnsupportedMvhdVersion),
         };
         if timescale == 0 {
             return Err(ProbeError::ZeroTimescale);
         }
+        let Some(duration) = duration else {
+            return Ok(0);
+        };
         let millis = u128::from(duration)
             .checked_mul(1000)
             .and_then(|scaled| scaled.checked_div(u128::from(timescale)))
@@ -262,28 +270,38 @@ impl<R: Read + Seek> Prober<R> {
 
     /// `Some` si la piste est une piste vidéo (handler `vide`) ; une piste vidéo sans description d'image est abîmée.
     fn parse_trak(&mut self, trak: &BoxHeader) -> Result<Option<VideoTrack>> {
+        let mut video = None;
+        let mut seen_mdia = false;
         let mut pos = trak.payload_start;
         while let Some(child) = self.next_box(&mut pos, trak.end)? {
             if child.kind == *b"mdia" {
-                return self.parse_mdia(&child);
+                only_once(&mut seen_mdia)?;
+                video = self.parse_mdia(&child)?;
             }
         }
-        Ok(None)
+        Ok(video)
     }
 
     fn parse_mdia(&mut self, mdia: &BoxHeader) -> Result<Option<VideoTrack>> {
         let mut handler = None;
         let mut sample = None;
+        let mut seen_minf = false;
         let mut pos = mdia.payload_start;
         while let Some(child) = self.next_box(&mut pos, mdia.end)? {
             match &child.kind {
-                b"hdlr" if handler.is_none() => {
+                b"hdlr" => {
+                    if handler.is_some() {
+                        return Err(ProbeError::DuplicateBox);
+                    }
                     let raw = self.payload::<12>(&child, 0)?;
                     let mut f = Fields(&raw);
                     f.skip(8)?;
                     handler = Some(f.take::<4>()?);
                 }
-                b"minf" if sample.is_none() => sample = self.parse_minf(&child)?,
+                b"minf" => {
+                    only_once(&mut seen_minf)?;
+                    sample = self.parse_minf(&child)?;
+                }
                 _ => {}
             }
         }
@@ -294,23 +312,29 @@ impl<R: Read + Seek> Prober<R> {
     }
 
     fn parse_minf(&mut self, minf: &BoxHeader) -> Result<Option<SampleEntry>> {
+        let mut sample = None;
+        let mut seen_stbl = false;
         let mut pos = minf.payload_start;
         while let Some(child) = self.next_box(&mut pos, minf.end)? {
             if child.kind == *b"stbl" {
-                return self.parse_stbl(&child);
+                only_once(&mut seen_stbl)?;
+                sample = self.parse_stbl(&child)?;
             }
         }
-        Ok(None)
+        Ok(sample)
     }
 
     fn parse_stbl(&mut self, stbl: &BoxHeader) -> Result<Option<SampleEntry>> {
+        let mut sample = None;
+        let mut seen_stsd = false;
         let mut pos = stbl.payload_start;
         while let Some(child) = self.next_box(&mut pos, stbl.end)? {
             if child.kind == *b"stsd" {
-                return self.parse_stsd(&child);
+                only_once(&mut seen_stsd)?;
+                sample = self.parse_stsd(&child)?;
             }
         }
-        Ok(None)
+        Ok(sample)
     }
 
     /// Première entrée de `stsd` : version et drapeaux, nombre d'entrées, puis l'entrée visuelle
@@ -336,6 +360,11 @@ impl<R: Read + Seek> Prober<R> {
         }
         Ok(Some(SampleEntry { codec: codec_of(&fourcc), width, height }))
     }
+}
+
+/// Marque une boîte à occurrence unique comme vue ; la seconde occurrence est refusée.
+fn only_once(seen: &mut bool) -> Result<()> {
+    if std::mem::replace(seen, true) { Err(ProbeError::DuplicateBox) } else { Ok(()) }
 }
 
 fn codec_of(fourcc: &[u8; 4]) -> Codec {
