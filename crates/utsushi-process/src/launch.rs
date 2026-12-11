@@ -202,6 +202,40 @@ pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Res
     Ok(duplicate.0 as usize as u64)
 }
 
+/// Plus grande valeur de poignée acceptée d'un fils : une poignée Windows tient sur 32 bits, 0 et
+/// 0xFFFF_FFFF (`INVALID_HANDLE_VALUE` tronquée) n'en sont pas (même borne que `utsushi-ipc`).
+const MAX_CHILD_HANDLE: u64 = 0xFFFF_FFFE;
+
+/// Duplique dans ce processus la poignée `value` du **fils** (`process`), sans héritage et avec **exactement**
+/// l'accès `access` : jamais `DUPLICATE_SAME_ACCESS`, parce que la valeur vient du fils (compromettable) et
+/// qu'elle ne doit pas décider des droits obtenus. Windows refuse un accès que la poignée source n'a pas.
+///
+/// On passe par la poignée de processus que le principal a reçue à la création, pas par un PID : un PID
+/// peut être réutilisé par un autre processus.
+pub(crate) fn import_handle(process: &OwnedHandle, value: u64, access: u32) -> io::Result<OwnedHandle> {
+    if value == 0 || value > MAX_CHILD_HANDLE {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut duplicate = HANDLE::default();
+    // SAFETY : la poignée du processus (droit `PROCESS_DUP_HANDLE`, accordé par `CreateProcessW`) est valide ;
+    // `value` est une valeur du fils : Windows refuse une valeur qui n'est pas une de ses poignées, sans effet
+    // dans le fils ; `duplicate` est une sortie locale, confiée aussitôt à un `OwnedHandle`.
+    unsafe {
+        DuplicateHandle(
+            HANDLE(process.as_raw_handle()),
+            HANDLE(value as usize as *mut c_void),
+            GetCurrentProcess(),
+            &mut duplicate,
+            access,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(io::Error::from)?;
+    // SAFETY : `DuplicateHandle` vient de réussir : la poignée est valide et n'appartient qu'à nous.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+}
+
 /// Arrête le processus (sans effet s'il est déjà arrêté) et attend sa fin, au plus `wait_ms`.
 pub(crate) fn terminate(process: &OwnedHandle, wait_ms: u32) {
     let handle = HANDLE(process.as_raw_handle());

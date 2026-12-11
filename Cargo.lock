@@ -57,6 +57,14 @@ version = "0.0.0"
 [[package]]
 name = "utsushi-media"
 version = "0.0.0"
+dependencies = [
+ "utsushi-analyze",
+ "utsushi-ipc",
+ "utsushi-media",
+ "utsushi-process",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "utsushi-process"
