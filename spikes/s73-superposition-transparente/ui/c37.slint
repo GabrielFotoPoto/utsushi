@@ -1,0 +1,157 @@
+// Spike C37 : fenetre du lecteur et barre de commandes du plein ecran (seconde fenetre Slint). Jetable.
+// Theme, FocusRing, Button et Bar viennent de S4 (spikes/s4-composition/ui/player.slint).
+
+global Theme {
+    out property <color> background: #101418;
+    out property <color> surface: #1c232b;
+    out property <color> text: #f2f5f8;
+    out property <color> accent: #5cb8ff;
+    out property <color> focus-ring: #ffd23f;
+    out property <length> font-size: 16px;
+    out property <length> radius: 6px;
+    out property <length> spacing: 12px;
+    out property <length> control-height: 44px;
+    out property <length> focus-width: 3px;
+}
+
+component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    border-width: root.shown ? Theme.focus-width : 0px;
+    border-color: Theme.focus-ring;
+    border-radius: Theme.radius;
+}
+
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <string> caption: label;
+    callback clicked();
+    public function take-focus() { fs.focus(); }
+    min-width: max(Theme.control-height, t.preferred-width + 2 * Theme.spacing);
+    height: Theme.control-height;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    t := Text { text: root.caption; color: Theme.text; font-size: Theme.font-size; accessible-role: none; }
+    TouchArea { clicked => { root.clicked(); } }
+    fs := FocusScope {
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    FocusRing { shown: fs.has-focus; }
+}
+
+component Bar inherits Rectangle {
+    in property <string> label;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in-out property <float> value;
+    in property <float> step: 1;
+    callback changed(float);
+    height: Theme.control-height;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    Rectangle {
+        y: parent.height / 2 - 4px; height: 8px; border-radius: 4px;
+        width: parent.width * (root.value - root.minimum) / (root.maximum - root.minimum);
+        background: Theme.accent;
+    }
+    ta := TouchArea { clicked => { root.changed(root.minimum + max(0, min(1, ta.mouse-x / root.width)) * (root.maximum - root.minimum)); } }
+    fs := FocusScope {
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.value;
+        accessible-value-minimum: root.minimum;
+        accessible-value-maximum: root.maximum;
+        accessible-value-step: root.step;
+        accessible-action-set-value(v) => { root.changed(max(root.minimum, min(root.maximum, v.to-float()))); }
+        accessible-action-increment => { root.changed(min(root.maximum, root.value + root.step)); }
+        accessible-action-decrement => { root.changed(max(root.minimum, root.value - root.step)); }
+        key-pressed(e) => {
+            if (e.text == Key.RightArrow) { root.changed(min(root.maximum, root.value + root.step)); return accept; }
+            if (e.text == Key.LeftArrow) { root.changed(max(root.minimum, root.value - root.step)); return accept; }
+            reject
+        }
+    }
+    FocusRing { shown: fs.has-focus; }
+}
+
+export component MainWindow inherits Window {
+    title: "Utsushi C37 (spike) - lecteur";
+    min-width: 640px;
+    min-height: 360px;
+    preferred-width: 1000px;
+    preferred-height: 640px;
+    background: Theme.background;
+
+    in-out property <bool> playing: true;
+    callback toggle-play();
+    // Rectangle de la zone video en pixels logiques (placement de la fenetre fille).
+    callback video-rect(length, length, length, length);
+    out property <length> vx: video-area.absolute-position.x;
+    out property <length> vy: video-area.absolute-position.y;
+    out property <length> vw: video-area.width;
+    out property <length> vh: video-area.height;
+    changed vx => { root.video-rect(vx, vy, vw, vh); }
+    changed vy => { root.video-rect(vx, vy, vw, vh); }
+    changed vw => { root.video-rect(vx, vy, vw, vh); }
+    changed vh => { root.video-rect(vx, vy, vw, vh); }
+
+    VerticalLayout {
+        padding: Theme.spacing;
+        spacing: Theme.spacing;
+        Text { text: "Utsushi C37 (spike)"; color: Theme.text; font-size: Theme.font-size * 1.4; accessible-role: text; }
+        video-area := Rectangle {
+            background: black;
+            border-radius: Theme.radius;
+            vertical-stretch: 1;
+        }
+        Button {
+            label: root.playing ? "Pause" : "Lecture";
+            caption: root.playing ? "||" : "|>";
+            clicked => { root.toggle-play(); }
+        }
+    }
+}
+
+// Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow, creee sans activation.
+export component BarWindow inherits Window {
+    title: "Utsushi C37 (spike) - barre";
+    in property <bool> frameless: true;
+    no-frame: root.frameless;
+    preferred-height: 64px;
+    background: Theme.background;
+
+    in-out property <bool> playing: true;
+    in-out property <float> position: 30;
+    callback toggle-play();
+    callback seek(float);
+    callback exit-fullscreen();
+    public function focus-first() { play.take-focus(); }
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: Theme.spacing;
+        play := Button {
+            label: root.playing ? "Pause (barre)" : "Lecture (barre)";
+            caption: root.playing ? "||" : "|>";
+            clicked => { root.toggle-play(); }
+        }
+        Bar {
+            horizontal-stretch: 1;
+            label: "Position de lecture (barre)";
+            maximum: 240;
+            step: 5;
+            value: root.position;
+            changed(v) => { root.seek(v); }
+        }
+        Button {
+            label: "Quitter le plein écran (barre)";
+            caption: "[ ]";
+            clicked => { root.exit-fullscreen(); }
+        }
+    }
+}

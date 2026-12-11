@@ -1,0 +1,144 @@
+S73 mode=probe
+S73 variant=Blur
+S73 monitor=0,0 2880x1800 dpi=96 (100%) primary=true
+S73 monitor=-447,-2160 3840x2160 dpi=96 (100%) primary=false
+S73 main.scale_factor=1
+S73 main.dpi=96
+S73 main.rect=100,100 1416x939
+S73 fg.start_is_ours=false
+S73 video.started_rect=12,54 1376x834
+S73 dwm.flush_period_ms=9.94
+S73 overlay.show_call_ms=0
+S73 overlay.create=Ok(())
+S73 t1.apres-creation.overlay_hwnd=0x140ba2
+S73 t1.apres-creation.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 t1.apres-creation.overlay_visible=true
+S73 t1.apres-creation.owner_is_main=true
+S73 t1.apres-creation.dpi_main_overlay=96 96
+S73 t1.apres-creation.overlay_rect=120,185 1376x834
+S73 t1.apres-creation.child_rect=120,185 1376x834
+S73 t1.apres-creation.main_rect=100,100 1416x939
+S73 t1.apres-creation.overlay_above_main=true
+S73 t1.apres-creation.overlay_is_foreground=false
+S73 t1.hit.centre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t1.hit.osd=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t1.hit.sous-titre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t2-initial.overlay_fill0.size=1376x834
+S73 t2-initial.overlay_fill0.alpha_hist=zero=0 full=1147584 partiel=0
+S73 t2-initial.overlay_fill0.alpha_centre=255
+S73 t2-initial.overlay_fill0.sous_titre_ligne_y786=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t2-initial.overlay_fill0.pixels_alpha_a0=0
+S73 t2-initial.overlay_fill_independent=true
+S73 t2-initial.overlay_fillF.size=1376x834
+S73 t2-initial.overlay_fillF.alpha_hist=zero=0 full=1147584 partiel=0
+S73 t2-initial.overlay_fillF.alpha_centre=255
+S73 t2-initial.overlay_fillF.sous_titre_ligne_y786=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t2-initial.overlay_fillF.pixels_alpha_a0=0
+S73 t2-initial.video_printwindow=1376x834 centre=ff3e9072
+S73 t2-initial.wgc_superposition.size=1376x834
+S73 t2-initial.wgc_superposition.alpha_hist=zero=1106279 full=1752 partiel=39553
+S73 t2-initial.wgc_superposition.alpha_centre=0
+S73 t2-initial.wgc_superposition.sous_titre_ligne_y786=1er pixel non nul x=437 alpha=160 bgra=a0000000
+S73 t2-initial.wgc_superposition.pixels_alpha_a0=22177
+S73 texte.hwnd_inchange_apres_20_changements=true
+S73 t3-apres-texte.overlay_fill0.size=1376x834
+S73 t3-apres-texte.overlay_fill0.alpha_hist=zero=0 full=1147584 partiel=0
+S73 t3-apres-texte.overlay_fill0.alpha_centre=255
+S73 t3-apres-texte.overlay_fill0.sous_titre_ligne_y786=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t3-apres-texte.overlay_fill0.pixels_alpha_a0=0
+S73 t3-apres-texte.overlay_fill_independent=true
+S73 t3-apres-texte.overlay_fillF.size=1376x834
+S73 t3-apres-texte.overlay_fillF.alpha_hist=zero=0 full=1147584 partiel=0
+S73 t3-apres-texte.overlay_fillF.alpha_centre=255
+S73 t3-apres-texte.overlay_fillF.sous_titre_ligne_y786=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t3-apres-texte.overlay_fillF.pixels_alpha_a0=0
+S73 t3-apres-texte.video_printwindow=1376x834 centre=ff3e9072
+S73 t3-apres-texte.wgc_superposition.size=1376x834
+S73 t3-apres-texte.wgc_superposition.alpha_hist=zero=1106279 full=1752 partiel=39553
+S73 t3-apres-texte.wgc_superposition.alpha_centre=0
+S73 t3-apres-texte.wgc_superposition.sous_titre_ligne_y786=1er pixel non nul x=437 alpha=160 bgra=a0000000
+S73 t3-apres-texte.wgc_superposition.pixels_alpha_a0=22177
+S73 masquage.visible_apres_hide=false
+S73 masquage.show_call_ms=1
+S73 masquage.hwnd_inchange=true
+S73 t4.apres-reshow.overlay_hwnd=0x140ba2
+S73 t4.apres-reshow.overlay_ex=0x00080138 LAYERED|TRANSPARENT|TOPMOST|WINDOWEDGE
+S73 t4.apres-reshow.overlay_visible=true
+S73 t4.apres-reshow.owner_is_main=true
+S73 t4.apres-reshow.dpi_main_overlay=96 96
+S73 t4.apres-reshow.overlay_rect=120,185 1376x834
+S73 t4.apres-reshow.child_rect=120,185 1376x834
+S73 t4.apres-reshow.main_rect=100,100 1416x939
+S73 t4.apres-reshow.overlay_above_main=true
+S73 t4.apres-reshow.overlay_is_foreground=false
+S73 t4.hit.centre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t4.hit.osd=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t4.hit.sous-titre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t4.ex_apres_reapplication=LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 win32.visible_apres_SW_HIDE=false
+S73 win32.visible_apres_SW_SHOWNOACTIVATE=true
+S73 win32.ex_apres_hide_show=LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 reduction.main_iconic=true
+S73 reduction.overlay_visible=false
+S73 reduction.overlay_rect=-31988,-31946 1376x834
+S73 win32.wgc_apres_hide_show: 1376x834 alpha centre=0 (attendu 0) alpha_hist=(1106279, 1752, 39553)
+S73 restauration.main_iconic=false
+S73 t5.apres-restauration.overlay_hwnd=0x140ba2
+S73 t5.apres-restauration.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 t5.apres-restauration.overlay_visible=true
+S73 t5.apres-restauration.owner_is_main=true
+S73 t5.apres-restauration.dpi_main_overlay=96 96
+S73 t5.apres-restauration.overlay_rect=120,185 1376x834
+S73 t5.apres-restauration.child_rect=120,185 1376x834
+S73 t5.apres-restauration.main_rect=100,100 1416x939
+S73 t5.apres-restauration.overlay_above_main=true
+S73 t5.apres-restauration.overlay_is_foreground=false
+S73 t6.plein-ecran.overlay_hwnd=0x140ba2
+S73 t6.plein-ecran.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 t6.plein-ecran.overlay_visible=true
+S73 t6.plein-ecran.owner_is_main=true
+S73 t6.plein-ecran.dpi_main_overlay=96 96
+S73 t6.plein-ecran.overlay_rect=12,54 2856x1734
+S73 t6.plein-ecran.child_rect=12,54 2856x1734
+S73 t6.plein-ecran.main_rect=0,0 2880x1800
+S73 t6.plein-ecran.overlay_above_main=true
+S73 t6.plein-ecran.overlay_is_foreground=false
+S73 t6.hit.centre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t6.hit.osd=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t6.hit.sous-titre=WindowFromPoint=fenetre-lecteur nchit_overlay=1 nchit_child=-1 child_skip_transparent=fenetre-fille-video
+S73 t6-plein-ecran.overlay_fill0.size=2856x1734
+S73 t6-plein-ecran.overlay_fill0.alpha_hist=zero=0 full=4952304 partiel=0
+S73 t6-plein-ecran.overlay_fill0.alpha_centre=255
+S73 t6-plein-ecran.overlay_fill0.sous_titre_ligne_y1686=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t6-plein-ecran.overlay_fill0.pixels_alpha_a0=0
+S73 t6-plein-ecran.overlay_fill_independent=true
+S73 t6-plein-ecran.overlay_fillF.size=2856x1734
+S73 t6-plein-ecran.overlay_fillF.alpha_hist=zero=0 full=4952304 partiel=0
+S73 t6-plein-ecran.overlay_fillF.alpha_centre=255
+S73 t6-plein-ecran.overlay_fillF.sous_titre_ligne_y1686=1er pixel non nul x=0 alpha=255 bgra=ff000000
+S73 t6-plein-ecran.overlay_fillF.pixels_alpha_a0=0
+S73 t6-plein-ecran.video_printwindow=2856x1734 centre=ff5b8b62
+S73 plein-ecran.main_ex=TOPMOST|APPWINDOW
+S73 plein-ecran.main_style_popup=false
+S73 t6-plein-ecran.wgc_superposition.size=2856x1734
+S73 t6-plein-ecran.wgc_superposition.alpha_hist=zero=4910999 full=1752 partiel=39553
+S73 t6-plein-ecran.wgc_superposition.alpha_centre=0
+S73 t6-plein-ecran.wgc_superposition.sous_titre_ligne_y1686=1er pixel non nul x=1177 alpha=160 bgra=a0000000
+S73 t6-plein-ecran.wgc_superposition.pixels_alpha_a0=22177
+S73 t7.sortie-plein-ecran.overlay_hwnd=0x140ba2
+S73 t7.sortie-plein-ecran.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 t7.sortie-plein-ecran.overlay_visible=true
+S73 t7.sortie-plein-ecran.owner_is_main=true
+S73 t7.sortie-plein-ecran.dpi_main_overlay=96 96
+S73 t7.sortie-plein-ecran.overlay_rect=120,185 1376x834
+S73 t7.sortie-plein-ecran.child_rect=120,185 1376x834
+S73 t7.sortie-plein-ecran.main_rect=100,100 1416x939
+S73 t7.sortie-plein-ecran.overlay_above_main=true
+S73 t7.sortie-plein-ecran.overlay_is_foreground=false
+S73 overlay.syncs_total=6
+S73 event_loop.result=Ok(())
+S73 event_loop.relances=0
+S73 video=634 images en 10.6 s sur NVIDIA GeForce RTX 5070 Ti
+S73 fg.checks=34
+S73 fg.ours_count=0
+S73 fg.changes_by_user_or_system=0

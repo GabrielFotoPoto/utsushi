@@ -1,0 +1,29 @@
+S73 mode=track
+S73 variant=Blur
+S73 monitor=0,0 2880x1800 dpi=96 (100%) primary=true
+S73 monitor=-447,-2160 3840x2160 dpi=96 (100%) primary=false
+S73 main.scale_factor=1
+S73 main.dpi=96
+S73 main.rect=100,100 1416x939
+S73 fg.start_is_ours=false
+S73 video.started_rect=12,54 1376x834
+S73 overlay.show_call_ms=0
+S73 overlay.create=Ok(())
+S73 track.deplacement: pas=150 mesures=149 timeouts=1 fenetre_fille_apres_ms: mediane=0.97 p95=2.21 max=3.60 | superposition_apres_la_fille_us: mediane=0 p95=0 max=0 | plus_d_une_image_de_retard=0
+S73 track.redimensionnement: pas=150 mesures=150 timeouts=0 fenetre_fille_apres_ms: mediane=1.36 p95=3.41 max=6.62 | superposition_apres_la_fille_us: mediane=466 p95=1261 max=2544 | plus_d_une_image_de_retard=0
+S73 track.wgc_pendant_les_mouvements=Watch { frames: 148, non_transparent_frames: 0, edge_frames: 0, sizes: {(1176, 714), (1177, 737), (1177, 751), (1182, 729), (1182, 736), (1194, 766), (1194, 780), (1199, 765), (1204, 750), (1209, 735), (1210, 772), (1216, 794), (1226, 764), (1227, 801), (1231, 749), (1232, 786), (1237, 771), (1242, 756), (1249, 815), (1254, 800), (1259, 785), (1264, 770), (1271, 829), (1276, 814), (1281, 799), (1282, 836), (1286, 784), (1287, 821), (1292, 806), (1297, 791), (1304, 850), (1309, 835), (1314, 820), (1315, 857), (1319, 805), (1331, 849), (1336, 834), (1341, 819), (1342, 856), (1347, 841), (1352, 826), (1364, 870), (1369, 855), (1374, 840), (1376, 834), (1386, 884), (1391, 869), (1396, 854), (1397, 891), (1402, 876), (1407, 861), (1419, 905), (1424, 890), (1429, 875), (1441, 919), (1446, 904), (1451, 889), (1452, 926), (1457, 911), (1462, 896), (1474, 940), (1479, 925), (1484, 910), (1490, 932), (1496, 954), (1506, 924), (1507, 961), (1512, 946), (1517, 931), (1529, 975), (1534, 960), (1539, 945), (1551, 989), (1556, 974), (1561, 959), (1562, 996), (1567, 981), (1572, 966), (1584, 717), (1589, 995), (1594, 980), (1595, 717), (1600, 716), (1616, 994), (1617, 731), (1622, 716), (1627, 715), (1633, 723), (1639, 745), (1649, 715), (1661, 759)}, first_bad: None }
+S73 fin-suivi.overlay_hwnd=0xa0a9a
+S73 fin-suivi.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 fin-suivi.overlay_visible=true
+S73 fin-suivi.owner_is_main=true
+S73 fin-suivi.dpi_main_overlay=96 96
+S73 fin-suivi.overlay_rect=203,230 1315x857
+S73 fin-suivi.child_rect=203,230 1315x857
+S73 fin-suivi.main_rect=183,145 1355x962
+S73 fin-suivi.overlay_above_main=true
+S73 fin-suivi.overlay_is_foreground=false
+S73 overlay.syncs_total=299
+S73 video=617 images en 10.8 s sur NVIDIA GeForce RTX 5070 Ti
+S73 fg.checks=92
+S73 fg.ours_count=0
+S73 fg.changes_by_user_or_system=0

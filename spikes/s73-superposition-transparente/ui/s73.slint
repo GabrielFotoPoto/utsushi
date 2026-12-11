@@ -1,0 +1,91 @@
+// Spike S73 : fenetre du lecteur et fenetre de superposition transparente (texte par-dessus la video). Jetable.
+
+global Theme {
+    out property <color> background: #101418;
+    out property <color> text: #f2f5f8;
+    out property <length> font-size: 16px;
+    out property <length> radius: 6px;
+    out property <length> spacing: 12px;
+}
+
+export component MainWindow inherits Window {
+    title: "Utsushi S73 (spike) - lecteur";
+    min-width: 320px;
+    min-height: 180px;
+    preferred-width: 960px;
+    preferred-height: 600px;
+    background: Theme.background;
+
+    // Rectangle de la zone video en pixels logiques (placement de la fenetre fille).
+    callback video-rect(length, length, length, length);
+    out property <length> vx: video-area.absolute-position.x;
+    out property <length> vy: video-area.absolute-position.y;
+    out property <length> vw: video-area.width;
+    out property <length> vh: video-area.height;
+    changed vx => { root.video-rect(vx, vy, vw, vh); }
+    changed vy => { root.video-rect(vx, vy, vw, vh); }
+    changed vw => { root.video-rect(vx, vy, vw, vh); }
+    changed vh => { root.video-rect(vx, vy, vw, vh); }
+
+    VerticalLayout {
+        padding: Theme.spacing;
+        spacing: Theme.spacing;
+        Text { text: "Utsushi S73 (spike)"; color: Theme.text; font-size: Theme.font-size * 1.4; }
+        video-area := Rectangle {
+            background: black;
+            vertical-stretch: 1;
+        }
+    }
+}
+
+// Superposition : une fenetre Slint a fond transparent, possedee par MainWindow, sans activation, insensible a la souris.
+// Ce qui est dessine ici doit montrer la video autour (alpha 0) et melanger les bords (alpha partiel).
+export component OverlayWindow inherits Window {
+    title: "Utsushi S73 (spike) - superposition";
+    no-frame: true;
+    background: transparent;
+
+    in property <string> osd: "+5 s";
+    in property <string> subtitle: "Sous-titre de test : ça brille, ÀÉÎÕÜ, gjpqy";
+    in property <bool> shadow: true;
+
+    // OSD : texte seul, sans fond (bords anticrenelés sur la video).
+    Text {
+        x: 24px; y: 16px;
+        text: root.osd;
+        color: #ffe000;
+        font-size: 48px;
+        font-weight: 700;
+    }
+
+    // Sous-titre : fond noir semi-transparent (alpha 0xa0) aux coins arrondis, texte blanc.
+    Rectangle {
+        y: parent.height - self.height - 24px;
+        x: (parent.width - self.width) / 2;
+        width: min(parent.width - 32px, subtitle-text.preferred-width + 32px);
+        height: subtitle-text.preferred-height + 16px;
+        background: #000000a0;
+        border-radius: 10px;
+        subtitle-text := Text {
+            text: root.subtitle;
+            color: white;
+            font-size: 26px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: parent.width;
+            height: parent.height;
+        }
+    }
+
+    // Ombre portee : le moteur logiciel de Slint la prend-il en charge ?
+    if root.shadow: Rectangle {
+        x: parent.width - 220px; y: 24px;
+        width: 160px; height: 56px;
+        background: #3060c0c0;
+        border-radius: 8px;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #000000d0;
+        drop-shadow-offset-x: 4px;
+        drop-shadow-offset-y: 4px;
+    }
+}

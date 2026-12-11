@@ -1,0 +1,38 @@
+S73 mode=fail
+S73 variant=Blur
+S73 monitor=0,0 2880x1800 dpi=96 (100%) primary=true
+S73 monitor=-447,-2160 3840x2160 dpi=96 (100%) primary=false
+S73 main.scale_factor=1
+S73 main.dpi=96
+S73 main.rect=100,100 1416x939
+S73 fg.start_is_ours=false
+S73 video.started_rect=12,54 1376x834
+S73 overlay.show_call_ms=0
+S73 echec.create_overlay=Ok(())
+S73 echec.overlay_present=true
+S73 echec.overlay_hwnd=aucun
+S73 echec.images_avant=70
+S73 event_loop.result=Err(Error creating native window for software rendering: os error at C:\Users\Utilisateur\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.13\src\platform_impl\windows\window.rs:1389: Handle de fenêtre non valide. (os error 1400))
+S73 echec.apres_boucle.fenetre_lecteur_existe=true
+S73 echec.images_1500ms_apres=160
+S73 echec.fenetre_fille_suit_apres_relance=avant=Some("120,185 1376x834") apres=Some("120,185 1076x634") suivie=true
+S73 echec.images_3000ms_apres=250
+S73 echec.fenetre_lecteur_vivante=true
+S73 overlay.show_call_ms=0
+S73 echec.recreation_ok=Ok(())
+S73 echec.apres-recreation.overlay_hwnd=0xb0bee
+S73 echec.apres-recreation.overlay_ex=0x080801b8 LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST|WINDOWEDGE
+S73 echec.apres-recreation.overlay_visible=true
+S73 echec.apres-recreation.owner_is_main=true
+S73 echec.apres-recreation.dpi_main_overlay=96 96
+S73 echec.apres-recreation.overlay_rect=120,185 1076x634
+S73 echec.apres-recreation.child_rect=120,185 1076x634
+S73 echec.apres-recreation.main_rect=100,100 1116x739
+S73 echec.apres-recreation.overlay_above_main=true
+S73 echec.apres-recreation.overlay_is_foreground=false
+S73 event_loop.result=Ok(())
+S73 event_loop.relances=1
+S73 video=347 images en 5.8 s sur NVIDIA GeForce RTX 5070 Ti
+S73 fg.checks=4
+S73 fg.ours_count=0
+S73 fg.changes_by_user_or_system=2
