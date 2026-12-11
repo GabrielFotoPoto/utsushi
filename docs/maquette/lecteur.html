@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Utsushi - maquette de la fenêtre du lecteur (sous-lot 1.0)</title>
+<style>
+/* ===== Page de la maquette (hors fenêtre du lecteur) ===== */
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #eef1f5; color: #14181d; font: 16px/1.5 "Segoe UI", system-ui, sans-serif; }
+a { color: #0b4a8f; }
+.skip { position: absolute; left: -999px; top: 0; background: #fff; padding: 8px 12px; z-index: 100; }
+.skip:focus { left: 8px; top: 8px; outline: 3px solid #7a3e00; }
+header.page, main, footer.page { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+header.page { padding-top: 24px; }
+h1 { font-size: 1.6rem; margin: 0 0 4px; }
+h2 { font-size: 1.3rem; margin: 40px 0 8px; padding-top: 8px; border-top: 2px solid #c6cfd9; }
+h3 { font-size: 1.05rem; margin: 20px 0 6px; }
+.lead { margin: 4px 0 12px; max-width: 70ch; }
+.tag { display: inline-block; background: #fff; border: 1px solid #5f6d7b; border-radius: 4px; padding: 0 8px; font-size: .9rem; margin-right: 6px; }
+nav.toc ul { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 12px 0 0; }
+nav.toc a { display: inline-block; padding: 10px 14px; min-height: 44px; background: #fff; border: 1px solid #5f6d7b; border-radius: 6px; text-decoration: none; }
+.box { background: #fff; border: 1px solid #9aa7b4; border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+.box.warn { border-color: #7a3e00; border-width: 2px; }
+.ctl { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 12px 0; }
+.ctl fieldset { border: 1px solid #9aa7b4; border-radius: 6px; padding: 4px 10px 8px; margin: 0; }
+.ctl legend { font-size: .9rem; padding: 0 4px; }
+.pgbtn { min-height: 44px; min-width: 44px; padding: 8px 12px; background: #fff; color: #14181d; border: 2px solid #5f6d7b; border-radius: 6px; font: inherit; cursor: pointer; }
+.pgbtn[aria-pressed="true"] { background: #0b4a8f; color: #fff; border-color: #0b4a8f; }
+.pgbtn:focus-visible, select:focus-visible, .ctl input:focus-visible, summary:focus-visible { outline: 3px solid #7a3e00; outline-offset: 2px; }
+select { min-height: 44px; font: inherit; padding: 4px 8px; border: 2px solid #5f6d7b; border-radius: 6px; background: #fff; color: #14181d; }
+.ctl label.chk { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
+.ctl input[type=checkbox] { width: 22px; height: 22px; }
+.stagewrap { overflow-x: auto; padding: 4px 0 12px; }
+table.data { border-collapse: collapse; width: 100%; background: #fff; font-size: .95rem; }
+table.data th, table.data td { border: 1px solid #9aa7b4; padding: 6px 10px; text-align: left; vertical-align: top; }
+table.data th { background: #e1e7ee; }
+.ok { color: #0a5d2a; font-weight: 600; }
+.ko { color: #a8141a; font-weight: 700; }
+kbd { background: #fff; border: 1px solid #5f6d7b; border-bottom-width: 2px; border-radius: 4px; padding: 0 6px; font: .9em Consolas, monospace; }
+.choices { padding: 0; list-style: none; counter-reset: c; }
+.choices > li { counter-increment: c; background: #fff; border: 1px solid #9aa7b4; border-left: 6px solid #0b4a8f; border-radius: 6px; padding: 10px 16px; margin: 12px 0; }
+.choices > li > strong:first-child::before { content: counter(c) ". "; }
+.reco { display: block; margin-top: 6px; padding: 6px 10px; background: #e3f1e6; border: 1px solid #0a5d2a; border-radius: 4px; }
+ol.order { margin: 4px 0; padding-left: 24px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 20px; }
+.tile figcaption { margin: 4px 0 6px; font-size: .95rem; }
+.tile .holder { overflow: hidden; border: 1px solid #9aa7b4; border-radius: 6px; position: relative; }
+.tile .holder > .scaler { transform-origin: 0 0; width: 960px; }
+.tile .pgbtn { margin-top: 6px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+footer.page { padding-bottom: 48px; color: #3a4552; }
+
+/* ===== Fenêtre du lecteur (jetons de thème injectés par script) ===== */
+.win { position: relative; width: 960px; min-height: 600px; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  font: var(--fs)/1.4 "Segoe UI", system-ui, sans-serif; }
+.win * { box-sizing: border-box; }
+.win.fs { min-height: 540px; height: 540px; border: none; }
+.tb { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 0 0 12px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none; }
+.tb .app { font-weight: 600; }
+.tb .ttl { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb .wc { display: flex; }
+.tb .wc span { width: 46px; height: 40px; display: grid; place-items: center; color: var(--text); }
+.win.fs .tb { display: none; }
+.stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.stage.video { background: #000; align-items: center; justify-content: center; }
+.vid { width: 100%; max-width: 640px; aspect-ratio: 16/9; position: relative; overflow: hidden; margin: 16px 0;
+  background: linear-gradient(90deg,#c4c4c4 0 14.2%,#c4c400 0 28.5%,#00c4c4 0 42.8%,#00c400 0 57.1%,#c400c4 0 71.4%,#c40000 0 85.7%,#0000c4 0); }
+.win.fs .vid { max-width: none; width: 100%; height: 100%; margin: 0; aspect-ratio: auto; }
+.vid::after { content: "IMAGE FICTIVE"; position: absolute; left: 12px; top: 10px; background: #000a; color: #fff; padding: 2px 10px; font: 600 18px "Segoe UI", sans-serif; }
+.vid .tc { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: #000c; color: #fff; padding: 4px 16px; font: 600 28px Consolas, monospace; }
+.panel { margin: auto; max-width: 620px; width: 100%; padding: 24px; text-align: center; }
+.panel h2 { font-size: calc(var(--fs) * 1.4); margin: 8px 0; border: none; padding: 0; }
+.panel p { margin: 6px 0; }
+.panel .row { display: flex; flex-wrap: wrap; gap: var(--sp); justify-content: center; margin-top: 14px; }
+.drop { border: 2px dashed var(--border); border-radius: var(--r); padding: 20px; }
+.drop.over { border-color: var(--accent); background: var(--surface); }
+.err { text-align: left; border: 2px solid var(--err); border-radius: var(--r); background: var(--surface); padding: 20px; }
+.err h2 { display: flex; align-items: center; gap: 10px; color: var(--err); margin: 0 0 8px; }
+.err .row { justify-content: flex-start; }
+.recent { list-style: none; padding: 0; margin: 8px 0 0; text-align: left; }
+.recent li { margin: 4px 0; }
+.recent .btn { width: 100%; justify-content: space-between; }
+.recent .when { color: var(--muted); }
+.win svg { width: 22px; height: 22px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--ch); min-width: var(--ch); padding: 0 16px;
+  background: var(--surface); color: var(--text); border: 2px solid var(--border); border-radius: var(--r); font: inherit; cursor: pointer; }
+.btn:hover { background: var(--surface2); }
+.btn.primary { background: var(--accent); color: var(--onaccent); border-color: var(--accent); font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.1); }
+.btn[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 -4px 0 var(--accent); }
+.btn:disabled { color: var(--muted); border-style: dashed; cursor: not-allowed; background: transparent; }
+.win :focus-visible { outline: var(--fw) solid var(--focus); outline-offset: 2px; }
+.notice { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp); margin: 8px 12px 0; padding: 10px 14px; background: var(--surface); border: 2px solid var(--accent); border-radius: var(--r); }
+.notice p { margin: 0; flex: 1 1 320px; }
+.bar { flex: none; padding: 8px 12px 6px; background: var(--bg); display: flex; flex-direction: column; gap: 8px; position: relative; }
+.debit { margin: 0; padding: 4px 4px 0; }
+.row1 { display: flex; align-items: center; gap: 12px; }
+.row2 { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp); }
+.row2 .grow { flex: 1; }
+.time { font-variant-numeric: tabular-nums; min-width: 4.2ch; }
+.seek { flex: 1; height: var(--ch); margin: 0; background: transparent; accent-color: var(--accent); cursor: pointer; }
+.seek:disabled { opacity: .6; cursor: not-allowed; }
+.status { flex: none; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 6px 12px 10px; color: var(--muted); border-top: 1px solid var(--border); }
+.status .link { background: none; border: none; padding: 0 8px; min-height: var(--ch); min-width: var(--ch); color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+.badge { margin-left: auto; padding: 0 10px; border: 2px solid var(--accent); border-radius: var(--r); color: var(--text); }
+.win.fs .bar.owned { position: absolute; left: 24px; right: 24px; bottom: 24px; padding: 12px 14px; background: var(--surface); border: 2px solid var(--border); border-radius: var(--r); }
+.win.fs .bar.owned.hide { visibility: hidden; }
+.prefs { padding: 16px 24px 20px; overflow: auto; }
+.prefs h2 { font-size: calc(var(--fs) * 1.5); margin: 0 0 8px; border: none; padding: 0; }
+.prefs fieldset { border: 2px solid var(--border); border-radius: var(--r); margin: 10px 0; padding: 4px 12px 8px; }
+.prefs legend { font-weight: 600; padding: 0 6px; }
+.prefs label.opt { display: flex; align-items: center; gap: 10px; min-height: var(--ch); cursor: pointer; }
+.prefs input[type=radio], .prefs input[type=checkbox] { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); flex: none; }
+.prefs .hint { margin: 0 0 4px 34px; color: var(--muted); }
+.prefs .row { display: flex; flex-wrap: wrap; gap: var(--sp); margin: 8px 0; }
+.prefs .confirm { border: 2px solid var(--err); border-radius: var(--r); padding: 10px 14px; margin: 8px 0; background: var(--surface); }
+.prefs .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+
+/* annotations de la maquette (jamais dans le vrai produit) */
+.lbl { display: none; position: absolute; z-index: 5; font: 600 12px/1.2 "Segoe UI", sans-serif; padding: 2px 6px; background: #000d; color: #fff; pointer-events: none; }
+.annot .lbl { display: block; }
+.annot .win { outline: 3px dashed #1e90ff; outline-offset: -3px; }
+.annot .vid, .annot .stage.video { outline: 3px dashed #ff2db4; outline-offset: -3px; }
+.annot .win.fs .bar.owned { outline: 3px dashed #ffa500; outline-offset: 3px; }
+.lbl.l-win { left: 4px; bottom: 4px; background: #1e90ff; }
+.lbl.l-child { left: 4px; top: 4px; background: #ff2db4; }
+.lbl.l-owned { right: 6px; top: -24px; background: #c77800; }
+.ob { position: absolute; z-index: 20; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px; background: #d4004d; color: #fff; font: 700 14px/22px "Segoe UI", sans-serif; text-align: center; pointer-events: none; border: 2px solid #fff; }
+</style>
+</head>
+<body>
+<a class="skip" href="#choix">Aller directement aux choix à valider</a>
+<header class="page">
+  <h1>Utsushi - maquette de la fenêtre du lecteur</h1>
+  <p class="lead"><span class="tag">Sous-lot 1.0</span><span class="tag">Refs #39</span><span class="tag">Données fictives</span><span class="tag">Aucun fichier lu</span><br>
+  Cette page est une <strong>maquette</strong> : elle montre ce que l'utilisateur verra et fera, pas du code d'interface. Les images sont fictives, le dialogue d'ouverture de Windows est simulé, rien n'est enregistré. <strong>Aucune ligne de code d'interface Slint n'est écrite avant votre validation.</strong></p>
+  <nav class="toc" aria-label="Sections de la maquette"><ul>
+    <li><a href="#fenetre">Fenêtre interactive</a></li>
+    <li><a href="#galerie">Tous les états</a></li>
+    <li><a href="#a11y">Accessibilité</a></li>
+    <li><a href="#limites">Limites</a></li>
+    <li><a href="#choix">Choix à valider</a></li>
+  </ul></nav>
+  <noscript><p class="box warn">Cette maquette a besoin de JavaScript pour afficher les états et les thèmes.</p></noscript>
+</header>
+
+<main id="main">
+<h2 id="fenetre">1. Fenêtre interactive</h2>
+<p class="lead">Choisissez un état, un thème et une langue, puis essayez le clavier : <kbd>Tab</kbd>, <kbd>Maj+Tab</kbd>, <kbd>Espace</kbd>, <kbd>←</kbd> <kbd>→</kbd>, <kbd>Échap</kbd>. L'ordre de focus et les mesures de la section Accessibilité sont calculés sur cette fenêtre réelle, pas écrits à la main.</p>
+
+<div class="ctl" role="group" aria-label="Choix de l'état affiché" id="presets"></div>
+<div class="ctl">
+  <label>Type d'erreur <select id="errsel"></select></label>
+  <label>Thème <select id="themesel">
+    <option value="dark">Sombre (défaut)</option><option value="light">Clair</option><option value="hc">Contraste élevé</option></select></label>
+  <label>Langue <select id="langsel"><option value="fr">Français</option><option value="en">English</option></select></label>
+  <label class="chk"><input type="checkbox" id="orderchk"> Numéroter l'ordre de focus</label>
+  <label class="chk"><input type="checkbox" id="annotchk"> Montrer les fenêtres (D1, C37)</label>
+  <label class="chk"><input type="checkbox" id="srchk"> Lecteur d'écran actif (la barre du plein écran ne se masque plus)</label>
+</div>
+<div class="stagewrap" id="annotwrap"><div id="live"></div></div>
+<p id="focusnow" class="box"></p>
+<div class="box warn"><strong>Contrainte de composition (D1, S4)</strong> : la vidéo est dessinée dans une fenêtre fille qui passe toujours <em>au-dessus</em> de ce que dessine Slint. Conséquences visibles ici : en fenêtre, <strong>rien ne se superpose à la vidéo</strong> (pas de bouton lecture géant, pas d'icône de pause, pas de sous-titre : la pause se lit dans la barre et la ligne d'état) ; en plein écran, la barre est <strong>une seconde fenêtre possédée sans activation</strong> posée au-dessus de la vidéo (cases « Montrer les fenêtres »). Les messages d'erreur, l'invite d'ouverture et les préférences <strong>remplacent</strong> la zone vidéo, car aucune vidéo n'est affichée à ce moment-là.</div>
+
+<h2 id="galerie">2. Tous les états</h2>
+<p class="lead">Chaque vignette est une vraie instance de la fenêtre (même code que ci-dessus), à l'échelle réduite. « Voir en grand » la charge dans la fenêtre interactive.</p>
+<div class="gallery" id="gallery"></div>
+
+<h2 id="a11y">3. Accessibilité (visible et mesurée)</h2>
+<h3>Ordre de focus (fenêtre interactive, état courant)</h3>
+<p>Calculé à partir de l'ordre réel des éléments : Tab suit l'ordre de lecture (haut vers bas, gauche vers droite). La zone vidéo n'est jamais un arrêt (C21).</p>
+<div id="orderlist"></div>
+<h3>Libellés : ce qu'un lecteur d'écran lira (arbre UI Automation visé, C20)</h3>
+<p>Slint n'envoie une valeur numérique que si le texte se lit comme un nombre : le curseur annonce donc des <em>secondes</em>, et le temps formaté passe par la description (constat de S3). Le nom visible est toujours contenu dans le nom accessible.</p>
+<table class="data" id="uiatable"></table>
+<h3>Tailles de cible (mesurées sur la fenêtre interactive)</h3>
+<p>Minimum visé : 44 x 44 px (jeton <code>control_height</code>), 56 px en contraste élevé. Basculez le thème pour voir les mesures changer.</p>
+<table class="data" id="sizetable"></table>
+<h3>Contrastes (calculés d'après les jetons des trois thèmes, WCAG 2.x)</h3>
+<p>Seuils : 4,5 pour 1 pour le texte, 3 pour 1 pour les bordures, l'accent et le focus (C22). Les couleurs sont les jetons TOML de S3 plus un jeton de bordure, un jeton d'erreur et un texte atténué (ajouts demandés par S3).</p>
+<table class="data" id="contrasttable"></table>
+<h3>Raccourcis clavier</h3>
+<table class="data" id="keytable"></table>
+
+<h2 id="limites">4. Limites de cette maquette</h2>
+<ul>
+  <li><strong>Hors lot 1 (montré seulement pour valider la place)</strong> : l'indicateur de débit (le cadrage initial le veut « à la demande », le lot 1 est vidéo seule : <code>docs/LOT-1.md</code>, hors périmètre).</li>
+  <li><strong>Pas montré</strong> : son, volume, pistes, sous-titres, chapitres (lot 2 et suivants) ; thèmes fournis par l'utilisateur (D8) ; écriture de droite à gauche.</li>
+  <li><strong>Simulé</strong> : le dialogue d'ouverture natif (D6), le glisser-déposer (on ouvre un fichier fictif), la lecture (compteur de secondes), la vidéo (mire fictive).</li>
+  <li><strong>Non vérifié</strong> : rendu réel de Slint (polices, anti-crénelage, DPI), annonce par NVDA (la région vivante de cette page est recréée à chaque rendu : l'annonce réelle sera à éprouver sur le code), comportement de la fenêtre possédée sur Windows (essai prévu au sous-lot 1.6), mode contraste élevé de Windows.</li>
+  <li>Les noms de fichiers sont fictifs (<code>DEMO-*</code>) ; aucune donnée personnelle.</li>
+</ul>
+
+<h2 id="choix">5. Choix à faire valider</h2>
+<p class="lead">Six choix. Chacun a ma recommandation ; sans retour contraire, c'est elle qui sera codée aux sous-lots 1.7 et 1.8.</p>
+<ol class="choices">
+  <li><strong>Barre de commandes</strong> : fixe sous la vidéo en fenêtre, en surimpression seulement en plein écran. Autre option : une barre qui flotte aussi sur la vidéo en fenêtre (demande une seconde fenêtre possédée en permanence, plus de risques de focus pour peu de gain).
+    <span class="reco">Recommandation : barre fixe sous la vidéo en fenêtre.</span></li>
+  <li><strong>Barre du plein écran</strong> : elle apparaît au mouvement de souris ou à une touche, se masque après 3 s d'inactivité, <em>sauf</em> si un de ses contrôles a le focus ou si un lecteur d'écran est actif ; <kbd>Échap</kbd> quitte. Autre option : toujours visible (cache 80 pixels de vidéo).
+    <span class="reco">Recommandation : masquage après 3 s, avec les deux exceptions.</span></li>
+  <li><strong>Indicateur de débit</strong> : place réservée (bouton à bascule « Débit » et ligne de texte <em>non vivante</em> sous la vidéo ; dans la barre en plein écran), jamais dessiné sur la vidéo. Il est hors périmètre du lot 1 (vidéo seule, pas d'audio à mesurer).
+    <span class="reco">Recommandation : valider la place maintenant, mais ne coder le bouton qu'avec le lot qui le remplit (lot 2) : pas de bouton inactif au lot 1.</span></li>
+  <li><strong>Fichiers récents</strong> : liste directement sur l'écran vide (4 visibles, 10 au plus), chaque ligne est un bouton ; message « désactivés » si l'option est coupée ou en mode privé. Autre option : un menu déroulant.
+    <span class="reco">Recommandation : la liste sur l'écran vide (lisible, atteignable au clavier, sans menu à ouvrir).</span></li>
+  <li><strong>Préférences</strong> : un panneau qui <em>remplace</em> la zone vidéo dans la même fenêtre, <kbd>Échap</kbd> pour revenir ; la lecture est mise en pause à l'ouverture (la fenêtre vidéo est masquée). Autre option : une fenêtre séparée (une seconde fenêtre à rendre accessible et à tester).
+    <span class="reco">Recommandation : panneau dans la fenêtre, pause automatique, matrice de couleur choisie appliquée à la lecture suivante (C31).</span></li>
+  <li><strong>Raccourcis</strong> : le jeu de la section Accessibilité, <em>sans touche à une seule lettre</em> (F, D) : elles gênent les lecteurs d'écran et la règle WCAG 2.1.4. Plein écran : <kbd>F11</kbd> ou <kbd>Alt+Entrée</kbd> ; débit : <kbd>Ctrl+I</kbd> ; ouvrir : <kbd>Ctrl+O</kbd> ; préférences : <kbd>Ctrl+,</kbd>. Autre option : lettres seules comme dans la plupart des lecteurs, réglables plus tard.
+    <span class="reco">Recommandation : le jeu sans lettre seule.</span></li>
+</ol>
+</main>
+<footer class="page"><p>Maquette du sous-lot 1.0 (<code>docs/maquette/lecteur.html</code>), fichier autonome : aucune ressource externe, aucune donnée réelle. Texte de l'interface : <code>@tr</code> français et anglais (D7), thèmes en jetons (D8).</p></footer>
+
+<script>
+"use strict";
+/* ===== Jetons de thème (source unique : appliqués au CSS et lus par le tableau de contrastes) ===== */
+const THEMES = {
+  dark:  { name: "Sombre", bg:"#101418", surface:"#1c232b", surface2:"#27313b", text:"#f2f5f8", muted:"#b4bfca", accent:"#5cb8ff", onaccent:"#06121c", focus:"#ffd23f", border:"#7d8b99", err:"#ff9e9e", fs:16, r:6, sp:12, ch:44, fw:3 },
+  light: { name: "Clair", bg:"#f5f7fa", surface:"#e1e7ee", surface2:"#d3dbe4", text:"#14181d", muted:"#44505c", accent:"#0b5cad", onaccent:"#ffffff", focus:"#7a3e00", border:"#5f6d7b", err:"#a8141a", fs:16, r:6, sp:12, ch:44, fw:3 },
+  hc:    { name: "Contraste élevé", bg:"#000000", surface:"#1a1a1a", surface2:"#333333", text:"#ffffff", muted:"#e0e0e0", accent:"#00ffff", onaccent:"#000000", focus:"#ffff00", border:"#ffffff", err:"#ff9a9a", fs:20, r:0, sp:16, ch:56, fw:5 }
+};
+(function injectThemes() {
+  let css = "";
+  for (const [k, t] of Object.entries(THEMES)) {
+    css += `.win[data-theme="${k}"]{--bg:${t.bg};--surface:${t.surface};--surface2:${t.surface2};--text:${t.text};--muted:${t.muted};--accent:${t.accent};--onaccent:${t.onaccent};--focus:${t.focus};--border:${t.border};--err:${t.err};--fs:${t.fs}px;--r:${t.r}px;--sp:${t.sp}px;--ch:${t.ch}px;--fw:${t.fw}px}\n`;
+  }
+  const s = document.createElement("style"); s.textContent = css; document.head.appendChild(s);
+})();
+
+/* ===== Textes de la fenêtre (en vrai : @tr et fichiers .po) ===== */
+const TR = {
+  fr: {
+    open:"Ouvrir", openFile:"Ouvrir un fichier", play:"Lecture", pause:"Pause", position:"Position de lecture",
+    posDesc:"{t} sur {d}", bitrate:"Débit", fullscreen:"Plein écran", exitFs:"Quitter le plein écran", prefs:"Préférences",
+    controls:"Commandes de lecture",
+    debitLine:"Débit : vidéo {v} Mb/s, audio {a} kb/s",
+    sPlaying:"Lecture en cours", sPaused:"En pause", sNone:"Aucun fichier ouvert",
+    matrix:"Couleurs : matrice BT.709 choisie d'après la hauteur de l'image (1080 lignes).", matrixChange:"Changer",
+    privBadge:"Mode privé : rien n'est enregistré",
+    emptyTitle:"Aucun fichier ouvert", emptyHint:"Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264).", shortcut:"Raccourci : Ctrl+O",
+    recents:"Fichiers récents", recentsEmpty:"Aucun fichier récent.", recentsOff:"Les fichiers récents sont désactivés.", clearRecents:"Effacer la liste",
+    first:"Utsushi se souvient de la position de lecture et des derniers fichiers ouverts, uniquement sur cet ordinateur. Vous pouvez le désactiver ou tout effacer dans les préférences.", understood:"Compris",
+    badPrefs:"Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié.", close:"Fermer",
+    errLabel:"Erreur", otherFile:"Ouvrir un autre fichier", simOpen:"Simulation : le dialogue d'ouverture de Windows s'ouvrirait ici ; un fichier fictif est ouvert.",
+    pTitle:"Préférences", pLang:"Langue", pLangSys:"Langue du système (français)", pLangFr:"Français", pLangEn:"English",
+    pTheme:"Thème", tDark:"Sombre", tLight:"Clair", tHc:"Contraste élevé",
+    pMat:"Matrice de couleur", mAuto:"Automatique (d'après la taille de l'image)", m601:"BT.601 (définition standard)", m709:"BT.709 (haute définition)", mHint:"S'applique à la lecture suivante du fichier.",
+    pPriv:"Vie privée", resume:"Reprendre la lecture là où elle s'est arrêtée", recentsOpt:"Garder la liste des fichiers récents",
+    privMode:"Mode privé", privHint:"Aucun réglage ni donnée de lecture n'est enregistré pendant cette session.",
+    clearResume:"Effacer la reprise de lecture", reset:"Réinitialiser les réglages...", resetAsk:"Supprimer le fichier de préférences et revenir aux valeurs par défaut ?", resetYes:"Réinitialiser", cancel:"Annuler",
+    done:"Les données ont été effacées.", pClose:"Fermer les préférences", live:"Message",
+    when:["10/12/2026","09/12/2026","03/12/2026","28/11/2026"]
+  },
+  en: {
+    open:"Open", openFile:"Open a file", play:"Play", pause:"Pause", position:"Playback position",
+    posDesc:"{t} of {d}", bitrate:"Bitrate", fullscreen:"Full screen", exitFs:"Exit full screen", prefs:"Preferences",
+    controls:"Playback controls",
+    debitLine:"Bitrate: video {v} Mb/s, audio {a} kb/s",
+    sPlaying:"Playing", sPaused:"Paused", sNone:"No file open",
+    matrix:"Colours: BT.709 matrix chosen from the picture height (1080 lines).", matrixChange:"Change",
+    privBadge:"Private mode: nothing is saved",
+    emptyTitle:"No file open", emptyHint:"Drag a video file here, or open one. Format played: MP4 (H.264).", shortcut:"Shortcut: Ctrl+O",
+    recents:"Recent files", recentsEmpty:"No recent files.", recentsOff:"Recent files are turned off.", clearRecents:"Clear the list",
+    first:"Utsushi remembers the playback position and the last files opened, on this computer only. You can turn this off or erase everything in the preferences.", understood:"Got it",
+    badPrefs:"Your preferences could not be read: default values are used. The file was not modified.", close:"Close",
+    errLabel:"Error", otherFile:"Open another file", simOpen:"Simulation: the Windows open dialog would appear here; a fictive file is opened.",
+    pTitle:"Preferences", pLang:"Language", pLangSys:"System language (English)", pLangFr:"Français", pLangEn:"English",
+    pTheme:"Theme", tDark:"Dark", tLight:"Light", tHc:"High contrast",
+    pMat:"Colour matrix", mAuto:"Automatic (from the picture size)", m601:"BT.601 (standard definition)", m709:"BT.709 (high definition)", mHint:"Applies the next time the file is played.",
+    pPriv:"Privacy", resume:"Resume playback where it stopped", recentsOpt:"Keep the list of recent files",
+    privMode:"Private mode", privHint:"No setting or playback data is saved during this session.",
+    clearResume:"Clear playback resume data", reset:"Reset settings...", resetAsk:"Delete the preferences file and go back to default values?", resetYes:"Reset", cancel:"Cancel",
+    done:"Data erased.", pClose:"Close preferences", live:"Message",
+    when:["10/12/2026","09/12/2026","03/12/2026","28/11/2026"]
+  }
+};
+const ERRORS = {
+  corrupt:{ fr:["Ce fichier est abîmé","Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."], en:["This file is damaged","It is incomplete or corrupted, so Utsushi cannot play it. Try copying or downloading it again."], label:"Fichier corrompu" },
+  gpu:{ fr:["Cette carte graphique ne convient pas","Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."], en:["This graphics card is not suitable","Utsushi must share pictures with the video decoder, which your display does not allow (remote desktop, basic display driver or two different graphics cards). Try on the computer itself, with the manufacturer's driver."], label:"GPU incompatible" },
+  unsupported:{ fr:["Format non pris en charge","Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."], en:["Unsupported format","This version plays MP4 files with H.264 video. This file uses another format (for example MKV or HEVC)."], label:"Format non pris en charge" },
+  missing:{ fr:["Fichier introuvable","Le fichier a été déplacé, renommé ou supprimé."], en:["File not found","The file was moved, renamed or deleted."], label:"Fichier introuvable" },
+  denied:{ fr:["Accès refusé","Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."], en:["Access denied","You are not allowed to read this file. Check its permissions or choose another file."], label:"Accès refusé" },
+  decoder:{ fr:["La lecture s'est arrêtée","Le module qui décode la vidéo s'est arrêté de façon inattendue. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."], en:["Playback stopped","The module that decodes the video stopped unexpectedly. Utsushi is still usable: reopen the file or choose another one."], label:"Décodeur arrêté" },
+  timeout:{ fr:["La vidéo ne démarre pas","Le décodage ne produit aucune image depuis 20 secondes : il a été arrêté. Rouvrez le fichier ou choisissez-en un autre."], en:["The video does not start","Decoding has produced no picture for 20 seconds: it was stopped. Reopen the file or choose another one."], label:"Décodage trop lent" }
+};
+const FILES = [ "DEMO-vacances.mp4", "DEMO-conference.mp4", "DEMO-essai-camera.mp4", "DEMO-archive.mp4" ];
+const ICON = {
+  open:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  play:'<path d="M8 5v14l11-7z" fill="currentColor"/>',
+  pause:'<path d="M7 5v14M17 5v14" stroke-width="4"/>',
+  gauge:'<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-6"/>',
+  fs:'<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  exitfs:'<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+  gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/>',
+  warn:'<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>'
+};
+const ic = n => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON[n]}</svg>`;
+const mmss = s => { s = Math.max(0, Math.round(s)); return String(Math.floor(s/60)).padStart(2,"0") + ":" + String(s%60).padStart(2,"0"); };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ===== Une fenêtre du lecteur ===== */
+const DEFAULTS = () => ({ file:null, error:null, playing:false, pos:0, dur:150, bitrate:false, fs:false, barVisible:true,
+  prefsOpen:false, firstUse:false, badPrefs:false, confirmReset:false, cleared:"", note:"",
+  prefs:{ lang:"fr", theme:"dark", matrix:"auto", resume:true, recents:true, private:false } });
+let UID = 0;
+class Player {
+  constructor(root, o = {}) {
+    this.root = root; this.id = ++UID; this.interactive = !!o.interactive;
+    this.s = Object.assign(DEFAULTS(), o.state || {}); this.s.prefs = Object.assign(DEFAULTS().prefs, (o.state || {}).prefs);
+    this.onChange = o.onChange || (() => {}); this.hideTimer = null;
+    root.addEventListener("click", e => this.click(e));
+    root.addEventListener("change", e => this.change(e));
+    root.addEventListener("keydown", e => this.slideKey(e));
+    root.addEventListener("input", e => { if (e.target.classList && e.target.classList.contains("seek")) { this.s.pos = Number(e.target.value); this.updateTime(); this.onChange(); } });
+    root.addEventListener("dragover", e => { e.preventDefault(); const d = root.querySelector(".drop"); if (d) d.classList.add("over"); });
+    root.addEventListener("dragleave", () => { const d = root.querySelector(".drop"); if (d) d.classList.remove("over"); });
+    root.addEventListener("drop", e => { e.preventDefault(); this.openFile(FILES[0], false); });
+    this.render();
+    if (this.interactive) setInterval(() => this.tick(), 1000);
+  }
+  get lang() { return this.s.prefs.lang === "en" ? "en" : "fr"; }
+  t(k, v) { let x = TR[this.lang][k]; if (v) for (const [a, b] of Object.entries(v)) x = x.replace("{" + a + "}", b); return x; }
+  set(patch, focusFid) { Object.assign(this.s, patch); this.render(focusFid); this.onChange(); }
+  setPref(p) { Object.assign(this.s.prefs, p); this.render(); this.onChange(); }
+  hasFile() { return !!this.s.file && !this.s.error; }
+  openFile(name, sim = true) { this.set({ file:name, error:null, playing:true, pos:0, prefsOpen:false, note: sim ? this.t("simOpen") : "" }); }
+  tick() {
+    const s = this.s; if (!s.playing || !this.hasFile() || s.prefsOpen) return;
+    s.pos += 1; if (s.pos >= s.dur) { s.pos = s.dur; s.playing = false; this.render(); this.onChange(); return; }
+    this.updateTime();
+  }
+  updateTime() {
+    const r = this.root, s = this.s, seek = r.querySelector(".seek"); if (!seek) return;
+    seek.value = s.pos;
+    r.querySelectorAll(".t-cur").forEach(e => e.textContent = mmss(s.pos));
+    const d = r.querySelector(".posdesc"); if (d) d.textContent = this.t("posDesc", { t:mmss(s.pos), d:mmss(s.dur) });
+    const tc = r.querySelector(".tc"); if (tc) tc.textContent = mmss(s.pos);
+  }
+  slideKey(e) {
+    if (!e.target.classList || !e.target.classList.contains("seek")) return;
+    const k = e.key; if (k !== "ArrowLeft" && k !== "ArrowRight" && k !== "ArrowDown" && k !== "ArrowUp") return;
+    e.preventDefault(); e.stopPropagation(); this.seekBy(k === "ArrowLeft" || k === "ArrowDown" ? -5 : 5);
+  }
+  seekBy(d) { if (!this.hasFile()) return; this.s.pos = Math.min(this.s.dur, Math.max(0, this.s.pos + d)); this.updateTime(); this.onChange(); }
+  click(e) {
+    const el = e.target.closest("[data-act]"); if (!el || el.disabled) return; const a = el.dataset.act, s = this.s;
+    if (a === "open") this.openFile(FILES[0]);
+    else if (a === "recent") this.openFile(el.dataset.file, false);
+    else if (a === "play") this.set({ playing: !s.playing });
+    else if (a === "bitrate") this.set({ bitrate: !s.bitrate });
+    else if (a === "fs") this.set({ fs: !s.fs, barVisible: true });
+    else if (a === "prefs") this.set({ prefsOpen: true, playing: false, confirmReset: false, cleared: "" }, "pTitle");
+    else if (a === "prefsclose") this.set({ prefsOpen: false }, "prefs");
+    else if (a === "errclose") this.set({ error: null }, "open");
+    else if (a === "understood") this.set({ firstUse: false });
+    else if (a === "badclose") this.set({ badPrefs: false });
+    else if (a === "clearrecents") this.set({ cleared: this.t("done") });
+    else if (a === "clearresume") this.set({ cleared: this.t("done") });
+    else if (a === "resetask") this.set({ confirmReset: true });
+    else if (a === "resetno") this.set({ confirmReset: false });
+    else if (a === "resetyes") { const k = this.s.prefs; Object.assign(this.s, { confirmReset:false, badPrefs:false, cleared:this.t("done") }); Object.assign(k, DEFAULTS().prefs); this.render(); this.onChange(); }
+  }
+  change(e) {
+    const i = e.target.dataset && e.target.dataset.pref; if (!i) return;
+    if (e.target.type === "checkbox") this.setPref({ [i]: e.target.checked }); else this.setPref({ [i]: e.target.value });
+  }
+  scheduleHide() {
+    clearTimeout(this.hideTimer);
+    if (!this.interactive || !this.s.fs || this.srActive) return;
+    this.hideTimer = setTimeout(() => {
+      const bar = this.root.querySelector(".bar.owned");
+      if (bar && bar.contains(document.activeElement)) return this.scheduleHide();
+      this.s.barVisible = false; this.render();
+    }, 3000);
+  }
+  wake() { if (!this.s.fs) return; if (!this.s.barVisible) { this.s.barVisible = true; this.render(); } this.scheduleHide(); }
+  btn(act, label, icon, extra = "", cls = "") {
+    return `<button class="btn ${cls}" type="button" data-act="${act}" data-fid="${act}" ${extra}>${icon ? ic(icon) : ""}<span>${esc(label)}</span></button>`;
+  }
+  bar() {
+    const s = this.s, ok = this.hasFile(), owned = s.fs;
+    const debit = s.bitrate && ok ? `<p class="debit">${this.t("debitLine", { v: this.lang === "fr" ? "4,0" : "4.0", a: "640" })}</p>` : "";
+    return `<div class="bar ${owned ? "owned" + (s.barVisible ? "" : " hide") : ""}" role="group" aria-label="${esc(this.t("controls"))}">
+      ${owned ? '<span class="lbl l-owned" aria-hidden="true">Fenêtre possédée : barre (Slint, sans activation)</span>' : ""}
+      ${debit}
+      <div class="row1"><span class="time t-cur" aria-hidden="true">${mmss(s.pos)}</span>
+        <input class="seek" type="range" min="0" max="${s.dur}" step="1" value="${s.pos}" data-fid="seek" aria-label="${esc(this.t("position"))}" aria-describedby="d${this.id}" ${ok ? "" : "disabled"}>
+        <span class="time" aria-hidden="true">${mmss(s.dur)}</span><span class="sr posdesc" id="d${this.id}">${esc(this.t("posDesc", { t: mmss(s.pos), d: mmss(s.dur) }))}</span></div>
+      <div class="row2">
+        ${this.btn("open", this.t("open"), "open")}
+        ${this.btn("play", s.playing ? this.t("pause") : this.t("play"), s.playing ? "pause" : "play", ok ? "" : "disabled", "primary")}
+        <span class="grow"></span>
+        ${this.btn("bitrate", this.t("bitrate"), "gauge", `aria-pressed="${s.bitrate}" ${ok ? "" : "disabled"}`)}
+        ${this.btn("fs", s.fs ? this.t("exitFs") : this.t("fullscreen"), s.fs ? "exitfs" : "fs", ok ? "" : "disabled")}
+        ${this.btn("prefs", this.t("prefs"), "gear")}
+      </div></div>`;
+  }
+  stage() {
+    const s = this.s;
+    if (s.error) {
+      const e = ERRORS[s.error][this.lang];
+      return `<div class="stage"><div class="panel"><div class="err" data-fid="err">
+        <div role="status" aria-live="polite" aria-atomic="true" class="livebox"><h2>${ic("warn")}<span><span class="sr">${esc(this.t("errLabel"))} : </span>${esc(e[0])}</span></h2><p>${esc(e[1])}</p></div>
+        <div class="row">${this.btn("open", this.t("otherFile"), "open", "", "primary")}${this.btn("errclose", this.t("close"), "")}</div></div></div></div>`;
+    }
+    if (!s.file) {
+      const showList = s.prefs.recents && !s.prefs.private;
+      const list = showList
+        ? `<h3 style="margin:16px 0 0;text-align:left;font-size:1em">${esc(this.t("recents"))}</h3><ul class="recent">${FILES.map((f, i) => `<li><button class="btn" type="button" data-act="recent" data-fid="r${i}" data-file="${f}"><span>${f}</span><span class="when">${TR[this.lang].when[i]}</span></button></li>`).join("")}</ul>
+           <div class="row" style="justify-content:flex-start">${this.btn("clearrecents", this.t("clearRecents"), "")}</div>`
+        : `<p style="color:var(--muted);margin-top:16px">${esc(this.t("recentsOff"))}</p>`;
+      return `<div class="stage"><div class="panel"><div class="drop"><h2>${esc(this.t("emptyTitle"))}</h2><p>${esc(this.t("emptyHint"))}</p>
+        <div class="row">${this.btn("open", this.t("openFile"), "open", "", "primary")}</div><p style="color:var(--muted)">${esc(this.t("shortcut"))}</p></div>${list}</div></div>`;
+    }
+    return `<div class="stage video"><span class="lbl l-child" aria-hidden="true">Fenêtre fille : vidéo (wgpu)</span><div class="vid" aria-hidden="true"><span class="tc">${mmss(s.pos)}</span></div></div>`;
+  }
+  prefsView() {
+    const p = this.s.prefs, id = this.id;
+    const radio = (name, val, label) => `<label class="opt"><input type="radio" name="${name}${id}" value="${val}" data-pref="${name}" data-fid="${name}-${val}" ${p[name] === val ? "checked" : ""}><span>${esc(label)}</span></label>`;
+    const chk = (name, label, hint) => `<label class="opt"><input type="checkbox" data-pref="${name}" data-fid="c-${name}" ${p[name] ? "checked" : ""}><span>${esc(label)}</span></label>${hint ? `<p class="hint">${esc(hint)}</p>` : ""}`;
+    return `<div class="prefs"><h2 tabindex="-1" data-fid="pTitle">${esc(this.t("pTitle"))}</h2>
+      <div class="grid2"><div>
+      <fieldset><legend>${esc(this.t("pLang"))}</legend>${radio("lang", "system", this.t("pLangSys"))}${radio("lang", "fr", this.t("pLangFr"))}${radio("lang", "en", this.t("pLangEn"))}</fieldset>
+      <fieldset><legend>${esc(this.t("pTheme"))}</legend>${radio("theme", "dark", this.t("tDark"))}${radio("theme", "light", this.t("tLight"))}${radio("theme", "hc", this.t("tHc"))}</fieldset>
+      <fieldset><legend>${esc(this.t("pMat"))}</legend>${radio("matrix", "auto", this.t("mAuto"))}${radio("matrix", "601", this.t("m601"))}${radio("matrix", "709", this.t("m709"))}<p class="hint">${esc(this.t("mHint"))}</p></fieldset></div>
+      <div><fieldset><legend>${esc(this.t("pPriv"))}</legend>${chk("resume", this.t("resume"))}${chk("recents", this.t("recentsOpt"))}${chk("private", this.t("privMode"), this.t("privHint"))}
+        <div class="row">${this.btn("clearrecents", this.t("clearRecents"), "")}${this.btn("clearresume", this.t("clearResume"), "")}</div></fieldset>
+        ${this.s.confirmReset
+          ? `<div class="confirm" role="group" aria-label="${esc(this.t("reset"))}"><p>${esc(this.t("resetAsk"))}</p><div class="row">${this.btn("resetyes", this.t("resetYes"), "", "", "primary")}${this.btn("resetno", this.t("cancel"), "")}</div></div>`
+          : `<div class="row">${this.btn("resetask", this.t("reset"), "")}</div>`}
+        ${this.s.cleared ? `<p>${esc(this.s.cleared)}</p>` : ""}</div></div>
+      <div class="row">${this.btn("prefsclose", this.t("pClose"), "", "", "primary")}</div></div>`;
+  }
+  render(focusFid) {
+    const s = this.s, r = this.root, p = s.prefs;
+    const active = document.activeElement, fid = focusFid || (r.contains(active) ? active.dataset.fid : null);
+    const scroll = r.querySelector(".prefs") ? r.querySelector(".prefs").scrollTop : 0;
+    const ok = this.hasFile();
+    const fsMode = s.fs && ok && !s.prefsOpen;
+    let inner;
+    if (s.prefsOpen) inner = this.prefsView();
+    else {
+      const notices = (s.firstUse && !fsMode ? `<div class="notice"><p>${esc(this.t("first"))}</p>${this.btn("prefs", this.t("prefs"), "gear")}${this.btn("understood", this.t("understood"), "")}</div>` : "")
+        + (s.badPrefs ? `<div class="notice"><p>${esc(this.t("badPrefs"))}</p>${this.btn("resetask", this.t("reset"), "")}${this.btn("badclose", this.t("close"), "")}</div>` : "");
+      const status = fsMode ? "" : `<div class="status"><span>${esc(ok ? (s.playing ? this.t("sPlaying") : this.t("sPaused")) : this.t("sNone"))}</span>${ok ? `<span>${esc(this.t("matrix"))} <button class="link" type="button" data-act="prefs" data-fid="mxl">${esc(this.t("matrixChange"))}</button></span>` : ""}${p.private ? `<span class="badge">${esc(this.t("privBadge"))}</span>` : ""}${s.note && ok ? `<span>${esc(s.note)}</span>` : ""}</div>`;
+      inner = this.stage() + notices + (fsMode ? "" : this.bar()) + status;
+    }
+    const title = ok && !s.prefsOpen ? FILES.includes(s.file) ? s.file : s.file : "";
+    r.innerHTML = `<div class="win ${fsMode ? "fs" : ""}" data-theme="${p.theme}" lang="${this.lang}">
+      <div class="tb" aria-hidden="true"><span class="app">Utsushi</span><span class="ttl">${esc(title)}</span><span class="wc"><span><svg viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M4 12h16"/></svg></span><span><svg viewBox="0 0 24 24" style="width:12px;height:12px"><rect x="4" y="4" width="16" height="16"/></svg></span><span><svg viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M5 5l14 14M19 5L5 19"/></svg></span></span></div>
+      ${fsMode ? this.stage() + this.bar() : inner}
+      <span class="lbl l-win" aria-hidden="true">Fenêtre principale (Slint)</span></div>`;
+    if (fsMode) this.scheduleHide();
+    const pr = r.querySelector(".prefs"); if (pr) pr.scrollTop = scroll;
+    if (fid) { const n = r.querySelector(`[data-fid="${CSS.escape(fid)}"]`); if (n && n.focus && !n.disabled) n.focus({ preventScroll: true }); }
+  }
+}
+
+/* ===== Mesures partagées (ordre de focus, tailles, contrastes) ===== */
+function focusables(root) {
+  const seen = new Set(), out = [];
+  root.querySelectorAll("button, input, select, a[href], [tabindex='0']").forEach(el => {
+    if (el.disabled || el.getClientRects().length === 0 || getComputedStyle(el).visibility === "hidden") return;
+    if (el.type === "radio") { const g = el.name; if (seen.has(g)) return; const c = root.querySelector(`input[type=radio][name="${g}"]:checked`); if (c && c !== el) return; seen.add(g); }
+    out.push(el);
+  });
+  return out;
+}
+function accName(el) {
+  if (el.getAttribute("aria-label")) return el.getAttribute("aria-label");
+  const l = el.closest("label"); return (l ? l.textContent : el.textContent).replace(/\s+/g, " ").trim();
+}
+function roleOf(el) {
+  if (el.type === "range") return "Curseur (Slider)"; if (el.type === "radio") return "Bouton radio"; if (el.type === "checkbox") return "Case à cocher";
+  return el.hasAttribute("aria-pressed") ? "Bouton à bascule" : "Bouton";
+}
+const lum = h => { const c = [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+const ratio = (a, b) => { const x = lum(a), y = lum(b), hi = Math.max(x, y), lo = Math.min(x, y); return (hi + 0.05) / (lo + 0.05); };
+
+function renderContrast() {
+  const pairs = [
+    ["Texte sur fond", "text", "bg", 4.5], ["Texte sur surface (boutons)", "text", "surface", 4.5], ["Texte atténué sur fond", "muted", "bg", 4.5],
+    ["Texte atténué sur surface", "muted", "surface", 4.5], ["Texte du bouton principal", "onaccent", "accent", 4.5], ["Accent sur fond (curseur, état)", "accent", "bg", 3],
+    ["Anneau de focus sur fond", "focus", "bg", 3], ["Anneau de focus sur surface", "focus", "surface", 3], ["Bordure sur fond", "border", "bg", 3], ["Bordure sur surface", "border", "surface", 3], ["Erreur (texte) sur surface", "err", "surface", 4.5]
+  ];
+  let h = `<thead><tr><th>Paire</th><th>Exigé</th>${Object.values(THEMES).map(t => `<th>${t.name}</th>`).join("")}</tr></thead><tbody>`;
+  let bad = 0;
+  for (const [label, a, b, min] of pairs) {
+    h += `<tr><td>${label}</td><td>${String(min).replace(".", ",")} pour 1</td>`;
+    for (const t of Object.values(THEMES)) { const r = ratio(t[a], t[b]); const ok = r >= min; if (!ok) bad++; h += `<td class="${ok ? "ok" : "ko"}">${r.toFixed(1).replace(".", ",")} pour 1 ${ok ? "(ok)" : "(ÉCHEC)"}</td>`; }
+    h += "</tr>";
+  }
+  h += `<tr><td>Taille du texte / cible</td><td>-</td>${Object.values(THEMES).map(t => `<td>${t.fs} px / ${t.ch} px</td>`).join("")}</tr></tbody>`;
+  document.getElementById("contrasttable").innerHTML = h;
+  return bad;
+}
+
+function renderStatic() {
+  const uia = [
+    ["Zone vidéo", "aucun (accessible-role: none)", "-", "-", "-"],
+    ["Ouvrir un fichier (barre et écran vide)", "Bouton", "-", "-", "Invoke"],
+    ["Lecture / Pause", "Bouton (le nom alterne)", "-", "-", "Invoke"],
+    ["Position de lecture", "Curseur (Slider)", "secondes, 0 à 150", "« 00:42 sur 02:30 »", "SetValue"],
+    ["Débit", "Bouton à bascule (état appuyé)", "-", "-", "Invoke"],
+    ["Plein écran / Quitter le plein écran", "Bouton", "-", "-", "Invoke"],
+    ["Préférences", "Bouton", "-", "-", "Invoke"],
+    ["Ligne de débit et ligne d'état", "Texte", "-", "-", "non vivants (jamais de valeur qui change chaque seconde)"],
+    ["Message d'erreur", "Texte", "-", "-", "région vivante polie, seulement à l'apparition ; le focus ne bouge pas"],
+    ["Fichier récent (une ligne par fichier)", "Bouton", "-", "-", "Invoke"],
+    ["Préférences : langue, thème, matrice", "Groupe + Boutons radio", "choisi / non choisi", "-", "Select"],
+    ["Préférences : reprise, récents, mode privé", "Cases à cocher", "coché / non coché", "texte d'aide", "Toggle"],
+    ["Barre du plein écran (fenêtre possédée)", "mêmes rôles et mêmes noms que la barre normale (C37)", "-", "-", "-"]
+  ];
+  document.getElementById("uiatable").innerHTML = `<thead><tr><th>Contrôle (nom)</th><th>Rôle</th><th>Valeur</th><th>Description</th><th>Action / remarque</th></tr></thead><tbody>${uia.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+  const keys = [
+    ["Tab / Maj+Tab", "Parcourt les contrôles dans l'ordre ci-dessus, sans sortir de la fenêtre ; le focus ne reste jamais sur la zone vidéo"],
+    ["Ctrl+O", "Ouvrir un fichier (dialogue Windows natif)"],
+    ["Espace", "Lecture ou pause ; sur un bouton, Espace et Entrée activent ce bouton"],
+    ["← / →", "Reculer ou avancer de 5 secondes (sur le curseur ou hors d'un contrôle)"],
+    ["Début / Fin", "Aller au début ou à la fin (sur le curseur)"],
+    ["F11 ou Alt+Entrée", "Entrer ou sortir du plein écran"],
+    ["Ctrl+I", "Afficher ou masquer le débit"],
+    ["Ctrl+,", "Ouvrir les préférences"],
+    ["Échap", "Ferme une erreur, ferme les préférences, quitte le plein écran (dans cet ordre)"],
+    ["Entrée sur un fichier récent", "Ouvre ce fichier"]
+  ];
+  document.getElementById("keytable").innerHTML = `<thead><tr><th>Touche</th><th>Effet</th></tr></thead><tbody>${keys.map(k => `<tr><td>${k[0].split(" ou ").map(x => `<kbd>${esc(x)}</kbd>`).join(" ou ")}</td><td>${esc(k[1])}</td></tr>`).join("")}</tbody>`;
+}
+
+function renderLive(p) {
+  const root = p.root, fl = focusables(root);
+  const names = fl.map(accName);
+  document.getElementById("orderlist").innerHTML = `<ol class="order">${names.map(n => `<li>${esc(n)}</li>`).join("")}</ol>`;
+  const tr = fl.map(el => { const box = el.closest("label") || el, w = Math.round(box.getBoundingClientRect().width), h = Math.round(box.getBoundingClientRect().height); const min = Math.min(w, h); const need = THEMES[p.s.prefs.theme].ch;
+    return `<tr><td>${esc(accName(el))}</td><td>${esc(roleOf(el))}</td><td>${w} x ${h} px</td><td class="${min >= need ? "ok" : "ko"}">${min >= need ? "ok (>= " + need + ")" : "ÉCHEC"}</td></tr>`; }).join("");
+  document.getElementById("sizetable").innerHTML = `<thead><tr><th>Contrôle</th><th>Rôle</th><th>Taille de la zone cliquable</th><th>Cible</th></tr></thead><tbody>${tr}</tbody>`;
+  const win = root.querySelector(".win");
+  win.querySelectorAll(".ob").forEach(n => n.remove());
+  if (document.getElementById("orderchk").checked) {
+    const wr = win.getBoundingClientRect();
+    fl.forEach((el, i) => { const r = el.getBoundingClientRect(), b = document.createElement("span"); b.className = "ob"; b.textContent = i + 1; b.setAttribute("aria-hidden", "true");
+      b.style.left = (r.left - wr.left - 8) + "px"; b.style.top = (r.top - wr.top - 10) + "px"; win.appendChild(b); });
+  }
+  const cur = document.activeElement, idx = fl.indexOf(cur);
+  document.getElementById("focusnow").textContent = idx >= 0 ? `Focus actuel : arrêt n° ${idx + 1} sur ${fl.length} - ${names[idx]}` : `${fl.length} arrêts de focus dans cet état. Appuyez sur Tab dans la fenêtre pour les parcourir.`;
+}
+
+/* ===== Mise en place ===== */
+const PRESETS = {
+  empty:   { label:"Fenêtre vide", s:{ file:null } },
+  first:   { label:"Première utilisation", s:{ file:FILES[0], playing:true, pos:12, firstUse:true } },
+  playing: { label:"Lecture", s:{ file:FILES[0], playing:true, pos:42 } },
+  paused:  { label:"Pause", s:{ file:FILES[0], playing:false, pos:42 } },
+  bitrate: { label:"Débit affiché", s:{ file:FILES[0], playing:true, pos:42, bitrate:true } },
+  error:   { label:"Erreur", s:{ error:"corrupt" } },
+  gpu:     { label:"GPU incompatible", s:{ error:"gpu" } },
+  fs:      { label:"Plein écran", s:{ file:FILES[0], playing:true, pos:42, fs:true } },
+  prefs:   { label:"Préférences", s:{ prefsOpen:true } },
+  badprefs:{ label:"Préférences illisibles", s:{ badPrefs:true } },
+  private: { label:"Mode privé (écran vide)", s:{}, prefs:{ private:true } }
+};
+const GALLERY = [
+  ["empty","dark","fr","Fenêtre vide, thème sombre"], ["first","dark","fr","Première utilisation : message de vie privée (C25)"],
+  ["playing","dark","fr","Lecture, thème sombre"], ["paused","light","fr","Pause, thème clair"],
+  ["bitrate","dark","fr","Indicateur de débit affiché (hors lot 1)"], ["error","light","fr","Erreur : fichier corrompu, thème clair"],
+  ["gpu","hc","fr","Erreur : GPU incompatible, contraste élevé"], ["fs","dark","fr","Plein écran, barre en surimpression (C37)"],
+  ["prefs","dark","fr","Préférences, thème sombre"], ["prefs","hc","fr","Préférences, contraste élevé"],
+  ["private","light","fr","Mode privé : récents désactivés, thème clair"], ["badprefs","dark","fr","Préférences illisibles (C32)"],
+  ["playing","hc","fr","Lecture, contraste élevé"], ["playing","light","en","Lecture en anglais, thème clair"],
+  ["prefs","light","en","Préférences en anglais, thème clair"], ["fs","hc","en","Plein écran en anglais, contraste élevé, débit affiché"]
+];
+function stateOf(name, theme, lang, extra) {
+  const d = DEFAULTS(), pr = PRESETS[name];
+  const s = Object.assign(d, pr.s, extra || {}); s.prefs = Object.assign(d.prefs, { theme, lang }, pr.prefs || {});
+  if (name === "fs" && lang === "en") s.bitrate = true;
+  return s;
+}
+const QS = new URLSearchParams(location.search);
+let current = "playing", main;
+const live = document.getElementById("live");
+const presetBox = document.getElementById("presets");
+Object.entries(PRESETS).forEach(([k, v]) => {
+  const b = document.createElement("button"); b.type = "button"; b.className = "pgbtn"; b.textContent = v.label; b.dataset.k = k;
+  b.addEventListener("click", () => loadPreset(k)); presetBox.appendChild(b);
+});
+const errsel = document.getElementById("errsel");
+Object.entries(ERRORS).forEach(([k, v]) => { const o = document.createElement("option"); o.value = k; o.textContent = v.label; errsel.appendChild(o); });
+function syncControls() {
+  presetBox.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.k === current)));
+  document.getElementById("themesel").value = main.s.prefs.theme; document.getElementById("langsel").value = main.s.prefs.lang === "en" ? "en" : "fr";
+  if (main.s.error) errsel.value = main.s.error;
+}
+function afterChange() { syncControls(); renderLive(main); }
+function loadPreset(k, theme, lang) {
+  current = k;
+  const t = theme || (main ? main.s.prefs.theme : "dark"), l = lang || (main ? main.s.prefs.lang : "fr");
+  const s = stateOf(k, t, l);
+  if (main) { main.s = s; main.render(); afterChange(); } else { main = new Player(live, { interactive: true, state: s, onChange: afterChange }); }
+  if (main.s.fs) main.scheduleHide();
+}
+const startTheme = THEMES[QS.get("theme")] ? QS.get("theme") : "dark", startLang = QS.get("lang") === "en" ? "en" : "fr";
+loadPreset(PRESETS[QS.get("state")] ? QS.get("state") : "playing", startTheme, startLang);
+if (QS.get("order") === "1") document.getElementById("orderchk").checked = true;
+if (QS.get("annot") === "1") { document.getElementById("annotchk").checked = true; document.getElementById("annotwrap").classList.add("annot"); }
+if (QS.get("hold") === "1") main.s.playing = false;
+afterChange();
+
+document.getElementById("themesel").addEventListener("change", e => main.setPref({ theme: e.target.value }));
+document.getElementById("langsel").addEventListener("change", e => main.setPref({ lang: e.target.value }));
+errsel.addEventListener("change", e => { current = "error"; main.set({ error: e.target.value, file: null, fs: false, prefsOpen: false }); });
+document.getElementById("orderchk").addEventListener("change", () => renderLive(main));
+document.getElementById("annotchk").addEventListener("change", e => document.getElementById("annotwrap").classList.toggle("annot", e.target.checked));
+document.getElementById("srchk").addEventListener("change", e => { main.srActive = e.target.checked; if (e.target.checked) { clearTimeout(main.hideTimer); main.wake(); } else main.scheduleHide(); });
+live.addEventListener("focusin", () => renderLive(main));
+live.addEventListener("focusout", () => setTimeout(() => renderLive(main), 0));
+live.addEventListener("mousemove", () => main.wake());
+live.addEventListener("keydown", () => main.wake(), true);
+
+/* raccourcis globaux de la fenêtre interactive */
+document.addEventListener("keydown", e => {
+  if (e.defaultPrevented) return;
+  const a = document.activeElement, tag = a ? a.tagName : "", inWin = live.contains(a) || a === document.body;
+  if (!inWin || tag === "SELECT") return;
+  const s = main.s, mod = e.ctrlKey || e.metaKey;
+  if (mod && (e.key === "o" || e.key === "O")) { e.preventDefault(); main.openFile(FILES[0]); }
+  else if (mod && e.key === ",") { e.preventDefault(); main.set({ prefsOpen: true, playing: false }, "pTitle"); }
+  else if (mod && (e.key === "i" || e.key === "I")) { e.preventDefault(); if (main.hasFile()) main.set({ bitrate: !s.bitrate }); }
+  else if (e.key === "F11" || (e.altKey && e.key === "Enter")) { e.preventDefault(); if (main.hasFile()) main.set({ fs: !s.fs, barVisible: true }); }
+  else if (e.key === "Escape") { e.preventDefault(); if (s.error) main.set({ error: null }, "open"); else if (s.prefsOpen) main.set({ prefsOpen: false }, "prefs"); else if (s.fs) main.set({ fs: false }); }
+  else if (e.key === " " && tag !== "BUTTON" && tag !== "INPUT" && !s.prefsOpen) { e.preventDefault(); if (main.hasFile()) main.set({ playing: !s.playing }); }
+  else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && tag !== "INPUT" && !s.prefsOpen) { e.preventDefault(); main.seekBy(e.key === "ArrowLeft" ? -5 : 5); }
+});
+
+/* galerie */
+const gal = document.getElementById("gallery"), tiles = [];
+GALLERY.forEach(([k, th, lg, cap], i) => {
+  const fig = document.createElement("figure"); fig.className = "tile"; fig.style.margin = "0";
+  fig.innerHTML = `<figcaption><strong>${i + 1}.</strong> ${esc(cap)} <span class="tag">${THEMES[th].name}</span><span class="tag">${lg === "fr" ? "Français" : "English"}</span></figcaption><div class="holder"><div class="scaler"><div class="host" inert></div></div></div>`;
+  const btn = document.createElement("button"); btn.type = "button"; btn.className = "pgbtn"; btn.textContent = "Voir en grand";
+  btn.addEventListener("click", () => { loadPreset(k, th, lg); document.getElementById("fenetre").scrollIntoView(); document.getElementById("presets").querySelector("button").focus(); });
+  fig.appendChild(btn); gal.appendChild(fig);
+  const p = new Player(fig.querySelector(".host"), { state: stateOf(k, th, lg) });
+  tiles.push({ fig, p });
+});
+function fitTiles() {
+  tiles.forEach(({ fig }) => { const h = fig.querySelector(".holder"), sc = fig.querySelector(".scaler"); const k = h.clientWidth / 960; sc.style.transform = `scale(${k})`; h.style.height = (sc.offsetHeight * k) + "px"; });
+}
+new ResizeObserver(fitTiles).observe(gal); fitTiles();
+
+renderStatic(); const bad = renderContrast(); renderLive(main);
+document.documentElement.dataset.contrastFailures = String(bad);
+</script>
+</body>
+</html>
