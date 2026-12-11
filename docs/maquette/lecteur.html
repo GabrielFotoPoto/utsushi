@@ -140,7 +140,7 @@ footer.page { padding-bottom: 48px; color: #3a4552; }
   <nav class="toc" aria-label="Sections de la maquette"><ul>
     <li><a href="#fenetre">Fenêtre interactive</a></li>
     <li><a href="#galerie">Tous les états</a></li>
-    <li><a href="#a11y">Accessibilité</a></li>
+    <li><a href="#a11y">Clavier et contrastes</a></li>
     <li><a href="#limites">Limites</a></li>
     <li><a href="#choix">Choix à valider</a></li>
   </ul></nav>
@@ -149,7 +149,7 @@ footer.page { padding-bottom: 48px; color: #3a4552; }
 
 <main id="main">
 <h2 id="fenetre">1. Fenêtre interactive</h2>
-<p class="lead">Choisissez un état, un thème et une langue, puis essayez le clavier : <kbd>Tab</kbd>, <kbd>Maj+Tab</kbd>, <kbd>Espace</kbd>, <kbd>←</kbd> <kbd>→</kbd>, <kbd>Échap</kbd>. L'ordre de focus et les mesures de la section Accessibilité sont calculés sur cette fenêtre réelle, pas écrits à la main.</p>
+<p class="lead">Choisissez un état, un thème et une langue, puis essayez le clavier : <kbd>Tab</kbd>, <kbd>Maj+Tab</kbd>, <kbd>Espace</kbd>, <kbd>←</kbd> <kbd>→</kbd>, <kbd>Échap</kbd>. L'ordre de focus et les contrastes de la section « Clavier et contrastes » sont calculés sur cette fenêtre réelle, pas écrits à la main.</p>
 
 <div class="ctl" role="group" aria-label="Choix de l'état affiché" id="presets"></div>
 <div class="ctl">
@@ -159,7 +159,6 @@ footer.page { padding-bottom: 48px; color: #3a4552; }
   <label>Langue <select id="langsel"><option value="fr">Français</option><option value="en">English</option></select></label>
   <label class="chk"><input type="checkbox" id="orderchk"> Numéroter l'ordre de focus</label>
   <label class="chk"><input type="checkbox" id="annotchk"> Montrer les fenêtres (D1, C37)</label>
-  <label class="chk"><input type="checkbox" id="srchk"> Lecteur d'écran actif (la barre du plein écran ne se masque plus)</label>
 </div>
 <div class="stagewrap" id="annotwrap"><div id="live"></div></div>
 <p id="focusnow" class="box"></p>
@@ -169,18 +168,12 @@ footer.page { padding-bottom: 48px; color: #3a4552; }
 <p class="lead">Chaque vignette est une vraie instance de la fenêtre (même code que ci-dessus), à l'échelle réduite. « Voir en grand » la charge dans la fenêtre interactive.</p>
 <div class="gallery" id="gallery"></div>
 
-<h2 id="a11y">3. Accessibilité (visible et mesurée)</h2>
+<h2 id="a11y">3. Clavier et contrastes (visibles et mesurés)</h2>
 <h3>Ordre de focus (fenêtre interactive, état courant)</h3>
 <p>Calculé à partir de l'ordre réel des éléments : Tab suit l'ordre de lecture (haut vers bas, gauche vers droite). La zone vidéo n'est jamais un arrêt (C21).</p>
 <div id="orderlist"></div>
-<h3>Libellés : ce qu'un lecteur d'écran lira (arbre UI Automation visé, C20)</h3>
-<p>Slint n'envoie une valeur numérique que si le texte se lit comme un nombre : le curseur annonce donc des <em>secondes</em>, et le temps formaté passe par la description (constat de S3). Le nom visible est toujours contenu dans le nom accessible.</p>
-<table class="data" id="uiatable"></table>
-<h3>Tailles de cible (mesurées sur la fenêtre interactive)</h3>
-<p>Minimum visé : 44 x 44 px (jeton <code>control_height</code>), 56 px en contraste élevé. Basculez le thème pour voir les mesures changer.</p>
-<table class="data" id="sizetable"></table>
-<h3>Contrastes (calculés d'après les jetons des trois thèmes, WCAG 2.x)</h3>
-<p>Seuils : 4,5 pour 1 pour le texte, 3 pour 1 pour les bordures, l'accent et le focus (C22). Les couleurs sont les jetons TOML de S3 plus un jeton de bordure, un jeton d'erreur et un texte atténué (ajouts demandés par S3).</p>
+<h3>Contrastes (calculés d'après les jetons des trois thèmes)</h3>
+<p>Seuils : 4,5 pour 1 pour le texte, 3 pour 1 pour le focus (C22, version simple : simple lisibilité, pas de conformité RGAA, décision du 2026-12-11). Les couleurs sont les jetons TOML de S3 plus un jeton de bordure, un jeton d'erreur et un texte atténué (ajouts demandés par S3).</p>
 <table class="data" id="contrasttable"></table>
 <h3>Raccourcis clavier</h3>
 <table class="data" id="keytable"></table>
@@ -190,25 +183,25 @@ footer.page { padding-bottom: 48px; color: #3a4552; }
   <li><strong>Hors lot 1 (montré seulement pour valider la place)</strong> : l'indicateur de débit (le cadrage initial le veut « à la demande », le lot 1 est vidéo seule : <code>docs/LOT-1.md</code>, hors périmètre).</li>
   <li><strong>Pas montré</strong> : son, volume, pistes, sous-titres, chapitres (lot 2 et suivants) ; thèmes fournis par l'utilisateur (D8) ; écriture de droite à gauche.</li>
   <li><strong>Simulé</strong> : le dialogue d'ouverture natif (D6), le glisser-déposer (on ouvre un fichier fictif), la lecture (compteur de secondes), la vidéo (mire fictive).</li>
-  <li><strong>Non vérifié</strong> : rendu réel de Slint (polices, anti-crénelage, DPI), annonce par NVDA (la région vivante de cette page est recréée à chaque rendu : l'annonce réelle sera à éprouver sur le code), comportement de la fenêtre possédée sur Windows (essai prévu au sous-lot 1.6), mode contraste élevé de Windows.</li>
+  <li><strong>Non vérifié</strong> : rendu réel de Slint (polices, anti-crénelage, DPI), comportement de la fenêtre possédée sur Windows (essai prévu au sous-lot 1.6), mode contraste élevé de Windows.</li>
   <li>Les noms de fichiers sont fictifs (<code>DEMO-*</code>) ; aucune donnée personnelle.</li>
 </ul>
 
-<h2 id="choix">5. Choix à faire valider</h2>
-<p class="lead">Six choix. Chacun a ma recommandation ; sans retour contraire, c'est elle qui sera codée aux sous-lots 1.7 et 1.8.</p>
+<h2 id="choix">5. Choix validés le 2026-12-11</h2>
+<p class="lead">Les six choix ont été validés par l'utilisateur le 2026-12-11, avec la recommandation retenue pour chacun. Ils sont codés aux sous-lots 1.7 et 1.8.</p>
 <ol class="choices">
   <li><strong>Barre de commandes</strong> : fixe sous la vidéo en fenêtre, en surimpression seulement en plein écran. Autre option : une barre qui flotte aussi sur la vidéo en fenêtre (demande une seconde fenêtre possédée en permanence, plus de risques de focus pour peu de gain).
-    <span class="reco">Recommandation : barre fixe sous la vidéo en fenêtre.</span></li>
-  <li><strong>Barre du plein écran</strong> : elle apparaît au mouvement de souris ou à une touche, se masque après 3 s d'inactivité, <em>sauf</em> si un de ses contrôles a le focus ou si un lecteur d'écran est actif ; <kbd>Échap</kbd> quitte. Autre option : toujours visible (cache 80 pixels de vidéo).
-    <span class="reco">Recommandation : masquage après 3 s, avec les deux exceptions.</span></li>
+    <span class="reco">Validé le 2026-12-11 : barre fixe sous la vidéo en fenêtre.</span></li>
+  <li><strong>Barre du plein écran</strong> : elle apparaît au mouvement de souris ou à une touche, se masque après 3 s d'inactivité, <em>sauf</em> si un de ses contrôles a le focus ; <kbd>Échap</kbd> quitte. Autre option : toujours visible (cache 80 pixels de vidéo).
+    <span class="reco">Validé le 2026-12-11 : masquage après 3 s, sauf si un contrôle de la barre a le focus. L'exception « lecteur d'écran actif » est retirée (décision du 2026-12-11 : l'accessibilité RGAA n'est pas prioritaire).</span></li>
   <li><strong>Indicateur de débit</strong> : place réservée (bouton à bascule « Débit » et ligne de texte <em>non vivante</em> sous la vidéo ; dans la barre en plein écran), jamais dessiné sur la vidéo. Il est hors périmètre du lot 1 (vidéo seule, pas d'audio à mesurer).
-    <span class="reco">Recommandation : valider la place maintenant, mais ne coder le bouton qu'avec le lot qui le remplit (lot 2) : pas de bouton inactif au lot 1.</span></li>
+    <span class="reco">Validé le 2026-12-11 : place validée maintenant, mais ne coder le bouton qu'avec le lot qui le remplit (lot 2) : pas de bouton inactif au lot 1.</span></li>
   <li><strong>Fichiers récents</strong> : liste directement sur l'écran vide (4 visibles, 10 au plus), chaque ligne est un bouton ; message « désactivés » si l'option est coupée ou en mode privé. Autre option : un menu déroulant.
-    <span class="reco">Recommandation : la liste sur l'écran vide (lisible, atteignable au clavier, sans menu à ouvrir).</span></li>
+    <span class="reco">Validé le 2026-12-11 : la liste sur l'écran vide (lisible, atteignable au clavier, sans menu à ouvrir).</span></li>
   <li><strong>Préférences</strong> : un panneau qui <em>remplace</em> la zone vidéo dans la même fenêtre, <kbd>Échap</kbd> pour revenir ; la lecture est mise en pause à l'ouverture (la fenêtre vidéo est masquée). Autre option : une fenêtre séparée (une seconde fenêtre à rendre accessible et à tester).
-    <span class="reco">Recommandation : panneau dans la fenêtre, pause automatique, matrice de couleur choisie appliquée à la lecture suivante (C31).</span></li>
-  <li><strong>Raccourcis</strong> : le jeu de la section Accessibilité, <em>sans touche à une seule lettre</em> (F, D) : elles gênent les lecteurs d'écran et la règle WCAG 2.1.4. Plein écran : <kbd>F11</kbd> ou <kbd>Alt+Entrée</kbd> ; débit : <kbd>Ctrl+I</kbd> ; ouvrir : <kbd>Ctrl+O</kbd> ; préférences : <kbd>Ctrl+,</kbd>. Autre option : lettres seules comme dans la plupart des lecteurs, réglables plus tard.
-    <span class="reco">Recommandation : le jeu sans lettre seule.</span></li>
+    <span class="reco">Validé le 2026-12-11 : panneau dans la fenêtre, pause automatique, matrice de couleur choisie appliquée à la lecture suivante (C31).</span></li>
+  <li><strong>Raccourcis</strong> : le jeu de la section « Clavier et contrastes », <em>sans touche à une seule lettre</em> (F, D) : elles déclenchent des actions par frappe accidentelle. Plein écran : <kbd>F11</kbd> ou <kbd>Alt+Entrée</kbd> ; débit : <kbd>Ctrl+I</kbd> ; ouvrir : <kbd>Ctrl+O</kbd> ; préférences : <kbd>Ctrl+,</kbd>. Autre option : lettres seules comme dans la plupart des lecteurs, réglables plus tard.
+    <span class="reco">Validé le 2026-12-11 : le jeu sans lettre seule.</span></li>
 </ol>
 </main>
 <footer class="page"><p>Maquette du sous-lot 1.0 (<code>docs/maquette/lecteur.html</code>), fichier autonome : aucune ressource externe, aucune donnée réelle. Texte de l'interface : <code>@tr</code> français et anglais (D7), thèmes en jetons (D8).</p></footer>
@@ -368,7 +361,7 @@ class Player {
   }
   scheduleHide() {
     clearTimeout(this.hideTimer);
-    if (!this.interactive || !this.s.fs || this.srActive) return;
+    if (!this.interactive || !this.s.fs) return;
     this.hideTimer = setTimeout(() => {
       const bar = this.root.querySelector(".bar.owned");
       if (bar && bar.contains(document.activeElement)) return this.scheduleHide();
@@ -458,7 +451,7 @@ class Player {
   }
 }
 
-/* ===== Mesures partagées (ordre de focus, tailles, contrastes) ===== */
+/* ===== Mesures partagées (ordre de focus, contrastes) ===== */
 function focusables(root) {
   const seen = new Set(), out = [];
   root.querySelectorAll("button, input, select, a[href], [tabindex='0']").forEach(el => {
@@ -471,10 +464,6 @@ function focusables(root) {
 function accName(el) {
   if (el.getAttribute("aria-label")) return el.getAttribute("aria-label");
   const l = el.closest("label"); return (l ? l.textContent : el.textContent).replace(/\s+/g, " ").trim();
-}
-function roleOf(el) {
-  if (el.type === "range") return "Curseur (Slider)"; if (el.type === "radio") return "Bouton radio"; if (el.type === "checkbox") return "Case à cocher";
-  return el.hasAttribute("aria-pressed") ? "Bouton à bascule" : "Bouton";
 }
 const lum = h => { const c = [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
 const ratio = (a, b) => { const x = lum(a), y = lum(b), hi = Math.max(x, y), lo = Math.min(x, y); return (hi + 0.05) / (lo + 0.05); };
@@ -492,28 +481,12 @@ function renderContrast() {
     for (const t of Object.values(THEMES)) { const r = ratio(t[a], t[b]); const ok = r >= min; if (!ok) bad++; h += `<td class="${ok ? "ok" : "ko"}">${r.toFixed(1).replace(".", ",")} pour 1 ${ok ? "(ok)" : "(ÉCHEC)"}</td>`; }
     h += "</tr>";
   }
-  h += `<tr><td>Taille du texte / cible</td><td>-</td>${Object.values(THEMES).map(t => `<td>${t.fs} px / ${t.ch} px</td>`).join("")}</tr></tbody>`;
+  h += `<tr><td>Taille du texte</td><td>-</td>${Object.values(THEMES).map(t => `<td>${t.fs} px</td>`).join("")}</tr></tbody>`;
   document.getElementById("contrasttable").innerHTML = h;
   return bad;
 }
 
 function renderStatic() {
-  const uia = [
-    ["Zone vidéo", "aucun (accessible-role: none)", "-", "-", "-"],
-    ["Ouvrir un fichier (barre et écran vide)", "Bouton", "-", "-", "Invoke"],
-    ["Lecture / Pause", "Bouton (le nom alterne)", "-", "-", "Invoke"],
-    ["Position de lecture", "Curseur (Slider)", "secondes, 0 à 150", "« 00:42 sur 02:30 »", "SetValue"],
-    ["Débit", "Bouton à bascule (état appuyé)", "-", "-", "Invoke"],
-    ["Plein écran / Quitter le plein écran", "Bouton", "-", "-", "Invoke"],
-    ["Préférences", "Bouton", "-", "-", "Invoke"],
-    ["Ligne de débit et ligne d'état", "Texte", "-", "-", "non vivants (jamais de valeur qui change chaque seconde)"],
-    ["Message d'erreur", "Texte", "-", "-", "région vivante polie, seulement à l'apparition ; le focus ne bouge pas"],
-    ["Fichier récent (une ligne par fichier)", "Bouton", "-", "-", "Invoke"],
-    ["Préférences : langue, thème, matrice", "Groupe + Boutons radio", "choisi / non choisi", "-", "Select"],
-    ["Préférences : reprise, récents, mode privé", "Cases à cocher", "coché / non coché", "texte d'aide", "Toggle"],
-    ["Barre du plein écran (fenêtre possédée)", "mêmes rôles et mêmes noms que la barre normale (C37)", "-", "-", "-"]
-  ];
-  document.getElementById("uiatable").innerHTML = `<thead><tr><th>Contrôle (nom)</th><th>Rôle</th><th>Valeur</th><th>Description</th><th>Action / remarque</th></tr></thead><tbody>${uia.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
   const keys = [
     ["Tab / Maj+Tab", "Parcourt les contrôles dans l'ordre ci-dessus, sans sortir de la fenêtre ; le focus ne reste jamais sur la zone vidéo"],
     ["Ctrl+O", "Ouvrir un fichier (dialogue Windows natif)"],
@@ -533,9 +506,6 @@ function renderLive(p) {
   const root = p.root, fl = focusables(root);
   const names = fl.map(accName);
   document.getElementById("orderlist").innerHTML = `<ol class="order">${names.map(n => `<li>${esc(n)}</li>`).join("")}</ol>`;
-  const tr = fl.map(el => { const box = el.closest("label") || el, w = Math.round(box.getBoundingClientRect().width), h = Math.round(box.getBoundingClientRect().height); const min = Math.min(w, h); const need = THEMES[p.s.prefs.theme].ch;
-    return `<tr><td>${esc(accName(el))}</td><td>${esc(roleOf(el))}</td><td>${w} x ${h} px</td><td class="${min >= need ? "ok" : "ko"}">${min >= need ? "ok (>= " + need + ")" : "ÉCHEC"}</td></tr>`; }).join("");
-  document.getElementById("sizetable").innerHTML = `<thead><tr><th>Contrôle</th><th>Rôle</th><th>Taille de la zone cliquable</th><th>Cible</th></tr></thead><tbody>${tr}</tbody>`;
   const win = root.querySelector(".win");
   win.querySelectorAll(".ob").forEach(n => n.remove());
   if (document.getElementById("orderchk").checked) {
@@ -612,7 +582,6 @@ document.getElementById("langsel").addEventListener("change", e => main.setPref(
 errsel.addEventListener("change", e => { current = "error"; main.set({ error: e.target.value, file: null, fs: false, prefsOpen: false }); });
 document.getElementById("orderchk").addEventListener("change", () => renderLive(main));
 document.getElementById("annotchk").addEventListener("change", e => document.getElementById("annotwrap").classList.toggle("annot", e.target.checked));
-document.getElementById("srchk").addEventListener("change", e => { main.srActive = e.target.checked; if (e.target.checked) { clearTimeout(main.hideTimer); main.wake(); } else main.scheduleHide(); });
 live.addEventListener("focusin", () => renderLive(main));
 live.addEventListener("focusout", () => setTimeout(() => renderLive(main), 0));
 live.addEventListener("mousemove", () => main.wake());
