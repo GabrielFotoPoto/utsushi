@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `next-file`, `previous-file`, `open-location`, `close-file` (2.4), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -40,11 +40,16 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Droite, cran de molette avant | avancer de 5 s | toujours |
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
+| Ctrl+PageSuivante, Ctrl+PagePrécédente | fichier suivant, précédent du dossier (ordre naturel, sans boucle ; au bout de la liste rien ne se passe) | toujours |
+| Ctrl+E | ouvrir l'emplacement : l'Explorateur montre le fichier sélectionné | toujours |
+| Ctrl+W | fermer le fichier sans quitter le lecteur | toujours |
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
 | Échap | quitte le plein écran | plein écran |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
+
+Ces quatre actions agissent sur le fichier affiché (champ `file` d'`App`, qui survit à la fin du flux) et ne font rien sans vidéo ou sous un panneau. Une erreur de dossier illisible ou d'emplacement impossible s'affiche **par-dessus** la vidéo ouverte (`Model::report`) : lecture en pause, Échap revient à la vidéo. Vérification manuelle de l'Explorateur (elle ouvre une fenêtre) : `cargo test -p utsushi-app --lib -- --ignored explorer_shows`, puis lire `FocusedItem` de la fenêtre par `Shell.Application`.
 
 La table est refusée à la construction pour une liaison en double, un identifiant inconnu, une entrée illisible ou une touche réservée au système (Alt+F4, Alt+Tab, Ctrl+Maj+Échap). Exception connue au « aucun code de touche ailleurs » : l'activation d'un bouton par Espace ou Entrée, dans `ui/controles.slint` (le contrôle qui a le focus ; un test le verrouille à ces deux touches). Les fichiers Slint transmettent tout autre événement de touche à `key-event`, qui passe par la table.
 
