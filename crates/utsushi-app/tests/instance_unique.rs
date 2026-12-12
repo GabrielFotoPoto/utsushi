@@ -1,0 +1,413 @@
+//! Sous-lot 2.2, instance unique : C50 à C56 et D13 sur le vrai tube nommé, sans fenêtre ni GPU.
+//!
+//! Chaque test a son propre nom de tube (`Utsushi.test.<pid>.<étiquette>`) : jamais le tube du lecteur de l'utilisateur.
+//! Le « second processus » est un second client dans ce processus (même code que `utsushi.exe`) ; le test avec deux
+//! vrais processus et deux vraies fenêtres est dans `instance_unique_e2e.rs` (`#[ignore]`, GPU).
+//! Non testable ici : un client d'un autre **compte** (voir « Non vérifié » de `docs/LOT-2.md`) ; la liste de contrôle
+//! d'accès est relue sur le tube réel (`access_list`) et le niveau d'intégrité est éprouvé avec un jeton bridé.
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use utsushi_app::single::wire::{ACCEPTED, FLAG_FULLSCREEN, HEADER_LEN, MAGIC, MAX_MESSAGE, REFUSED, VERSION};
+use utsushi_app::single::{Acquired, Channel, CreateError, Listener, Notice, Outcome, Server, Sid};
+use utsushi_ui::cmdline::Command;
+
+/// `SE_GROUP_INTEGRITY` : attribut du SID d'une étiquette d'intégrité (absent de la crate `windows`).
+const SE_GROUP_INTEGRITY: u32 = 0x20;
+
+type Received = Arc<Mutex<Vec<Command>>>;
+
+fn pipe_path(tag: &str) -> String {
+    format!(r"\\.\pipe\Utsushi.test.{}.{tag}", std::process::id())
+}
+
+fn channel(tag: &str) -> Channel {
+    Channel::with_name(&pipe_path(tag), Sid::current().expect("compte courant"))
+}
+
+fn open_command(path: &str, fullscreen: bool) -> Command {
+    Command { open: Some(PathBuf::from(path)), fullscreen, new_window: false }
+}
+
+/// Sert le canal ; chaque commande reçue est gardée, et acceptée.
+fn serve(listener: Listener) -> (Server, Received) {
+    let received: Received = Arc::default();
+    let sink = received.clone();
+    let server = listener
+        .serve(move |command| {
+            sink.lock().unwrap().push(command);
+            true
+        })
+        .expect("fil du serveur");
+    (server, received)
+}
+
+/// Une instance qui tourne : le premier lancement crée le tube.
+fn running_instance(tag: &str) -> (Channel, Server, Received) {
+    let channel = channel(tag);
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else {
+        panic!("le premier lancement devait devenir l'instance")
+    };
+    let (server, received) = serve(listener);
+    (channel, server, received)
+}
+
+/// Se connecte comme le fait le vrai client : si le tube est occupé (une connexion précédente se termine), on patiente.
+fn raw_client(tag: &str) -> std::fs::File {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match OpenOptions::new().read(true).write(true).open(pipe_path(tag)) {
+            Ok(file) => return file,
+            Err(error) if error.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("connexion au tube : {error}"),
+        }
+    }
+}
+
+/// Envoie `bytes` tels quels et rend l'octet de réponse, s'il y en a un.
+fn send_raw(tag: &str, bytes: &[u8]) -> Option<u8> {
+    let mut client = raw_client(tag);
+    let _ = client.write_all(bytes);
+    let mut ack = [0u8; 1];
+    match client.read(&mut ack) {
+        Ok(1) => Some(ack[0]),
+        _ => None,
+    }
+}
+
+fn valid_message(path: &str) -> Vec<u8> {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend([VERSION, 0]);
+    bytes.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
+    bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    bytes
+}
+
+// --- C50 ------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn given_a_running_instance_when_a_second_launch_has_a_file_then_the_instance_receives_it_and_the_launch_ends_in_2_s() {
+    let (channel, _server, received) = running_instance("c50");
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST\ZZ-TEST-b.mp4", true));
+    assert!(matches!(outcome, Acquired::Joined), "second lancement : l'instance doit prendre la commande");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(*received.lock().unwrap(), [open_command(r"C:\ZZ-TEST\ZZ-TEST-b.mp4", true)]);
+}
+
+#[test]
+fn given_a_relative_path_when_forwarded_then_the_instance_receives_it_made_absolute() {
+    let (channel, _server, received) = running_instance("c50-relatif");
+    assert!(matches!(channel.acquire(&open_command("ZZ-TEST-b.mp4", false)), Acquired::Joined));
+    let expected = std::path::absolute("ZZ-TEST-b.mp4").unwrap();
+    assert_eq!(received.lock().unwrap()[0].open, Some(expected));
+}
+
+#[test]
+fn given_a_second_launch_without_file_when_forwarded_then_the_instance_receives_an_empty_command() {
+    let (channel, _server, received) = running_instance("c50-vide");
+    assert!(matches!(channel.acquire(&Command::default()), Acquired::Joined));
+    assert_eq!(*received.lock().unwrap(), [Command::default()]);
+}
+
+#[test]
+fn given_several_launches_in_a_row_when_forwarded_then_each_one_is_received_in_order() {
+    let (channel, _server, received) = running_instance("c50-suite");
+    for name in ["a", "b", "c"] {
+        let command = open_command(&format!(r"C:\ZZ-TEST\{name}.mp4"), false);
+        assert!(matches!(channel.acquire(&command), Acquired::Joined), "{name}");
+    }
+    let paths: Vec<_> = received.lock().unwrap().iter().map(|c| c.open.clone().unwrap()).collect();
+    assert_eq!(paths, [r"C:\ZZ-TEST\a.mp4", r"C:\ZZ-TEST\b.mp4", r"C:\ZZ-TEST\c.mp4"].map(PathBuf::from));
+}
+
+#[test]
+fn given_no_instance_when_launched_then_it_becomes_the_instance_and_the_name_is_then_taken() {
+    let channel = channel("c50-premier");
+    let Acquired::Primary(listener) = channel.acquire(&open_command(r"C:\ZZ-TEST\a.mp4", false)) else {
+        panic!("sans instance, le lancement devient l'instance")
+    };
+    assert!(matches!(channel.create_listener(), Err(CreateError::Taken)), "le nom est réservé");
+    drop(listener);
+    assert!(matches!(channel.forward(&Command::default()), Outcome::NoInstance), "tube libéré à la fin de l'instance");
+}
+
+// --- C51 ------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn given_new_window_when_launched_then_an_independent_instance_starts_and_the_channel_is_not_used() {
+    let (channel, _server, received) = running_instance("c51");
+    let command = Command { open: Some(PathBuf::from(r"C:\ZZ-TEST\b.mp4")), fullscreen: false, new_window: true };
+    assert!(matches!(channel.acquire(&command), Acquired::Alone(None)));
+    assert!(received.lock().unwrap().is_empty(), "rien n'a été envoyé à l'instance");
+
+    // Sans instance : `--new-window` ne crée pas non plus le tube (le prochain lancement ne le rejoindrait pas).
+    let free = self::channel("c51-seul");
+    assert!(matches!(free.acquire(&command), Acquired::Alone(None)));
+    assert_eq!(free.forward(&Command::default()), Outcome::NoInstance);
+}
+
+// --- C52 (droits) ---------------------------------------------------------------------------------------------------
+
+#[test]
+fn given_the_pipe_when_its_access_list_is_read_back_then_only_the_current_account_is_allowed_and_the_label_forbids_lower_writers()
+ {
+    let channel = channel("c52-acl");
+    let listener = channel.create_listener().expect("tube");
+    let sddl = listener.access_list().expect("liste de contrôle d'accès");
+    let own = Sid::current().unwrap().to_text().unwrap();
+    assert!(sddl.starts_with("D:P"), "DACL protégée (pas d'héritage) : {sddl}");
+    assert_eq!(sddl.matches("(A;").count(), 1, "une seule entrée d'autorisation : {sddl}");
+    assert!(!sddl.contains("(D;") && !sddl.contains("WD") && !sddl.contains("AU") && !sddl.contains("BU"), "{sddl}");
+    assert!(sddl.contains(&format!(";;;{own})")), "l'entrée vise le compte courant : {sddl}");
+    assert!(
+        sddl.contains("(ML;;NW;;;ME)"),
+        "niveau d'intégrité moyen, pas d'écriture depuis un niveau inférieur : {sddl}"
+    );
+}
+
+#[test]
+fn given_a_client_of_lower_integrity_when_it_connects_then_the_system_refuses_and_the_instance_stays_alive() {
+    let (channel, _server, received) = running_instance("c52-bas");
+    let refusal = std::thread::spawn({
+        let path = pipe_path("c52-bas");
+        move || open_at_low_integrity(&path)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(refusal, Err(5), "ERROR_ACCESS_DENIED attendu pour un processus bridé : {refusal:?}");
+    assert!(received.lock().unwrap().is_empty(), "rien n'a été lu");
+    assert!(
+        matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\ok.mp4", false)), Acquired::Joined),
+        "instance vivante"
+    );
+}
+
+#[test]
+fn given_a_normal_client_of_the_same_account_when_it_connects_then_the_system_allows_it() {
+    // Garde-fou du test précédent : le refus ci-dessus vient bien du niveau d'intégrité, pas d'un tube injoignable.
+    let (_channel, _server, _received) = running_instance("c52-normal");
+    assert!(OpenOptions::new().read(true).write(true).open(pipe_path("c52-normal")).is_ok());
+}
+
+/// Ouvre le tube avec un jeton du même compte mais de niveau d'intégrité Bas (comme un processus bridé).
+fn open_at_low_integrity(path: &str) -> Result<(), i32> {
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenImpersonation, TokenIntegrityLevel,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
+    use windows::core::w;
+
+    // SAFETY : jetons et SID locaux à ce fil de test ; tout est libéré ou rendu avant la sortie.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut token)
+            .expect("jeton du processus");
+        let mut low = HANDLE::default();
+        DuplicateTokenEx(token, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenImpersonation, &mut low)
+            .expect("copie du jeton");
+        let mut sid = windows::Win32::Security::PSID::default();
+        ConvertStringSidToSidW(w!("S-1-16-4096"), &mut sid).expect("SID du niveau Bas");
+        let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY } };
+        let size = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).unwrap() + GetLengthSid(sid);
+        SetTokenInformation(low, TokenIntegrityLevel, std::ptr::from_ref(&label).cast(), size).expect("niveau Bas");
+        SetThreadToken(None, Some(low)).expect("jeton du fil");
+        let opened = OpenOptions::new().read(true).write(true).open(path);
+        let _ = windows::Win32::Security::RevertToSelf();
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        let _ = windows::Win32::Foundation::CloseHandle(low);
+        let _ = windows::Win32::Foundation::CloseHandle(token);
+        opened.map(|_| ()).map_err(|e| e.raw_os_error().unwrap_or(-1))
+    }
+}
+
+// --- C53 (erreurs) --------------------------------------------------------------------------------------------------
+
+#[test]
+fn given_malformed_or_oversized_messages_when_received_then_each_is_refused_and_the_instance_stays_alive() {
+    let (channel, _server, received) = running_instance("c53");
+    let mut wrong_magic = valid_message(r"C:\ZZ-TEST\b.mp4");
+    wrong_magic[0] = b'X';
+    let mut wrong_version = valid_message(r"C:\ZZ-TEST\b.mp4");
+    wrong_version[4] = VERSION + 1;
+    let mut new_window_bit = valid_message(r"C:\ZZ-TEST\b.mp4");
+    new_window_bit[5] = 0b10;
+    let mut trailing = valid_message(r"C:\ZZ-TEST\b.mp4");
+    trailing.push(0);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("vide", Vec::new()),
+        ("en-tête tronqué", valid_message(r"C:\ZZ-TEST\b.mp4")[..HEADER_LEN - 1].to_vec()),
+        ("mauvaise signature", wrong_magic),
+        ("mauvaise version", wrong_version),
+        ("bit de nouvelle fenêtre", new_window_bit),
+        ("corps tronqué", valid_message(r"C:\ZZ-TEST\b.mp4")[..HEADER_LEN + 5].to_vec()),
+        ("octet en trop", trailing),
+        ("chemin relatif", valid_message("b.mp4")),
+        ("unité nulle", valid_message("C:\\ZZ-TEST\\b\u{0}.mp4")),
+        ("juste au-delà de la borne", vec![b'U'; MAX_MESSAGE + 2]),
+        ("longueur annoncée énorme", {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend([VERSION, 0]);
+            bytes.extend(u32::MAX.to_le_bytes());
+            bytes.extend([0, 0]);
+            bytes
+        }),
+        ("un mégaoctet", vec![0u8; 1 << 20]),
+    ];
+    for (name, bytes) in cases {
+        let started = Instant::now();
+        let reply = send_raw("c53", &bytes);
+        assert!(matches!(reply, Some(REFUSED) | None), "{name} : réponse {reply:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{name} : {:?}", started.elapsed());
+        assert!(received.lock().unwrap().is_empty(), "{name} : la commande ne devait pas arriver");
+        assert!(
+            matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\apres.mp4", false)), Acquired::Joined),
+            "{name} : l'instance doit rester vivante"
+        );
+        received.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn given_a_valid_raw_message_when_received_then_it_is_accepted_with_a_single_byte_reply() {
+    let (_channel, _server, received) = running_instance("c53-valide");
+    let mut message = valid_message(r"C:\ZZ-TEST\b.mp4");
+    message[5] = FLAG_FULLSCREEN;
+    assert_eq!(send_raw("c53-valide", &message), Some(ACCEPTED));
+    assert_eq!(*received.lock().unwrap(), [open_command(r"C:\ZZ-TEST\b.mp4", true)]);
+}
+
+#[test]
+fn given_a_client_that_connects_and_sends_nothing_when_a_real_launch_follows_then_the_slow_one_is_dropped_and_the_launch_joins()
+ {
+    let (channel, _server, received) = running_instance("c53-lent");
+    let silent = raw_client("c53-lent");
+    let started = Instant::now();
+    assert!(matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\b.mp4", false)), Acquired::Joined));
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(received.lock().unwrap().len(), 1);
+    drop(silent);
+}
+
+#[test]
+fn given_a_client_that_hangs_up_at_once_when_it_connects_then_the_instance_stays_alive() {
+    let (channel, _server, _received) = running_instance("c53-raccroche");
+    for _ in 0..5 {
+        drop(raw_client("c53-raccroche"));
+    }
+    assert!(matches!(channel.acquire(&Command::default()), Acquired::Joined));
+}
+
+// --- C54 (instance bloquée) -----------------------------------------------------------------------------------------
+
+#[test]
+fn given_an_instance_that_does_not_answer_when_a_second_launch_happens_then_it_starts_normally_after_2_s_and_notes_it()
+{
+    // Le tube existe et accepte, mais personne ne le sert : l'interface de l'instance est figée.
+    let channel = channel("c54");
+    let _frozen = channel.create_listener().expect("tube");
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST\b.mp4", false));
+    let took = started.elapsed();
+    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))), "démarrage normal avec l'événement fixe");
+    assert!(took >= Duration::from_millis(1500) && took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_starts_normally_within_the_bound() {
+    let channel = channel("c54-gele");
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let _server = listener
+        .serve(|_| {
+            std::thread::sleep(Duration::from_secs(4));
+            true
+        })
+        .unwrap();
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST\b.mp4", false));
+    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))));
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+// --- C55 (pré-création) ---------------------------------------------------------------------------------------------
+
+#[test]
+fn given_a_pipe_of_the_same_name_already_created_when_the_instance_starts_then_creation_fails_and_there_is_no_channel()
+{
+    let channel = channel("c55");
+    let squatter = channel.create_listener().expect("pré-création par un autre processus");
+    assert!(matches!(channel.create_listener(), Err(CreateError::Taken)), "FILE_FLAG_FIRST_PIPE_INSTANCE");
+    drop(squatter);
+    assert!(channel.create_listener().is_ok(), "le nom se libère quand le créateur disparaît");
+}
+
+#[test]
+fn given_a_pipe_created_by_another_account_when_a_launch_happens_then_no_path_is_sent_and_it_starts_alone() {
+    // Le tube est tenu par un processus de CE compte, mais le client croit être un autre compte : tout se passe comme si
+    // le créateur du tube n'était pas lui (SID du processus serveur différent du sien).
+    let squatter_channel = channel("c55-autre");
+    let squatter = squatter_channel.create_listener().expect("tube");
+    let (_server, received) = serve(squatter);
+    let stranger = Channel::with_name(&pipe_path("c55-autre"), Sid::parse("S-1-5-18").unwrap());
+    let outcome = stranger.acquire(&open_command(r"C:\ZZ-TEST\secret.mp4", true));
+    assert!(matches!(outcome, Acquired::Alone(Some(Notice::PipeRefused))));
+    assert!(received.lock().unwrap().is_empty(), "aucun chemin n'est envoyé à un tube dont on n'est pas le créateur");
+    assert_eq!(stranger.forward(&Command::default()), Outcome::Untrusted);
+}
+
+// --- C56 et D13 -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn given_a_path_that_does_not_exist_when_forwarded_then_the_instance_receives_it_like_a_typed_one_and_stays_usable() {
+    // L'instance traite le chemin comme celui du clavier (`open_path`, même `checked_path`) : le canal ne l'interprète pas.
+    let (channel, _server, received) = running_instance("c56");
+    assert!(matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\absent.mp4", false)), Acquired::Joined));
+    assert!(matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\present.mp4", false)), Acquired::Joined));
+    assert_eq!(received.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn given_a_handler_that_panics_when_a_command_arrives_then_the_command_is_refused_and_the_server_lives() {
+    let channel = channel("c56-panique");
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = calls.clone();
+    let _server = listener
+        .serve(move |_| {
+            let before = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(before > 0, "premier appel : incident volontaire du test");
+            true
+        })
+        .unwrap();
+    assert!(matches!(channel.acquire(&Command::default()), Acquired::Alone(Some(Notice::NotJoined))));
+    assert!(matches!(channel.acquire(&Command::default()), Acquired::Joined));
+}
+
+// --- C18 : un tube n'est pas un socket ------------------------------------------------------------------------------
+
+#[test]
+fn the_channel_is_a_named_pipe_and_not_a_network_socket() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+
+    let (_channel, _server, _received) = running_instance("c18");
+    let client = raw_client("c18");
+    // SAFETY : handle d'un fichier ouvert par ce test.
+    let kind = unsafe { GetFileType(HANDLE(client.as_raw_handle())) };
+    assert_eq!(kind, FILE_TYPE_PIPE, "le canal est un tube nommé local (C18 : aucun socket TCP ou UDP)");
+    assert!(pipe_path("c18").starts_with(r"\\.\pipe\"), "espace de noms local des tubes");
+}

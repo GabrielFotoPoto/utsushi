@@ -1,0 +1,222 @@
+//! Le côté instance du canal : un tube nommé local, réservé au compte courant, lu avec des bornes strictes.
+//!
+//! Qui peut s'y connecter : la liste de contrôle d'accès (DACL protégée) n'accorde la lecture et l'écriture qu'au compte
+//! courant, et l'étiquette d'intégrité (moyenne, « pas d'écriture depuis un niveau inférieur ») refuse un client bridé ;
+//! `PIPE_REJECT_REMOTE_CLIENTS` ferme l'accès réseau. `FILE_FLAG_FIRST_PIPE_INSTANCE` et une seule instance du tube
+//! garantissent que ce processus est le créateur : si le nom est déjà pris, il n'y a pas de canal (C55).
+#![allow(unsafe_code)]
+
+use std::io;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+};
+use windows::Win32::Security::{
+    DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    PIPE_WAIT,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use super::identity::Sid;
+use super::io::{self as pipe_io, Fail, Handle};
+use super::wire::{self, ACCEPTED, MAX_MESSAGE, REFUSED};
+use utsushi_ui::cmdline::Command;
+
+/// Un message qui n'arrive pas en entier dans ce délai est jeté (client lent ou muet).
+pub const READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// Délai donné à l'écriture de la réponse d'un octet.
+const ACK_TIMEOUT: Duration = Duration::from_millis(300);
+/// Délai donné au client pour raccrocher après la réponse (sans quoi la déconnexion perdrait la réponse).
+const LINGER_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Pourquoi le tube n'a pas pu être créé.
+#[derive(Debug)]
+pub enum CreateError {
+    /// Le nom existe déjà (créé par un autre processus : second lancement simultané, ou pré-création hostile, C55).
+    Taken,
+    Os(io::Error),
+}
+
+/// Le tube réservé, pas encore servi : le nom est à nous dès sa création, les clients patientent dans le tube.
+pub struct Listener {
+    pipe: Handle,
+}
+
+impl Listener {
+    /// Crée le tube `name` (nom complet `\\.\pipe\...`, UTF-16 terminé par un zéro) pour le compte `owner`.
+    pub fn create(name: &[u16], owner: &Sid) -> Result<Listener, CreateError> {
+        let sddl: Vec<u16> = access_list_text(owner).map_err(CreateError::Os)?.encode_utf16().chain([0]).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY : `sddl` est terminé par un zéro ; Windows alloue `descriptor`, libéré par `LocalFree` ci-dessous.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .map_err(|e| CreateError::Os(e.into()))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let buffer = u32::try_from(MAX_MESSAGE + 1).unwrap_or(u32::MAX);
+        // SAFETY : `name` est terminé par un zéro, `attributes` et le descripteur vivent pendant l'appel.
+        let created = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                16,
+                buffer,
+                0,
+                Some(&attributes),
+            )
+        };
+        // SAFETY : descripteur alloué par Windows plus haut, plus utilisé.
+        let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+        if !created.is_invalid() {
+            return Ok(Listener { pipe: Handle(created) });
+        }
+        let error = io::Error::last_os_error();
+        let code = error.raw_os_error().and_then(|c| u32::try_from(c).ok());
+        if code == Some(ERROR_ACCESS_DENIED.0) || code == Some(ERROR_PIPE_BUSY.0) {
+            Err(CreateError::Taken)
+        } else {
+            Err(CreateError::Os(error))
+        }
+    }
+
+    /// La liste de contrôle d'accès **réelle** du tube créé (DACL et étiquette d'intégrité), en SDDL : sert aux tests et
+    /// au diagnostic, jamais à décider.
+    pub fn access_list(&self) -> io::Result<String> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY : handle de tube valide ; Windows alloue le descripteur, libéré plus bas.
+        unsafe {
+            let status = GetSecurityInfo(
+                self.pipe.0,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            );
+            if status.0 != 0 {
+                return Err(io::Error::from_raw_os_error(i32::try_from(status.0).unwrap_or(i32::MAX)));
+            }
+            let mut text = PWSTR::null();
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            );
+            let result = match converted {
+                Ok(()) => text.to_string().map_err(|_| io::Error::from(io::ErrorKind::InvalidData)),
+                Err(error) => Err(error.into()),
+            };
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            result
+        }
+    }
+
+    /// Sert le tube sur un fil dédié. `handler` reçoit chaque commande valide et dit si elle est prise en charge ; il
+    /// s'exécute sur le fil du serveur, jamais en parallèle de lui-même, et doit rendre la main en moins de 2 s.
+    pub fn serve<H>(self, handler: H) -> io::Result<Server>
+    where
+        H: Fn(Command) -> bool + Send + 'static,
+    {
+        let stop = std::sync::Arc::new(Handle::event()?);
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("utsushi-instance".into())
+            .spawn(move || serve_loop(&self.pipe, &thread_stop, &handler))?;
+        Ok(Server { stop, thread: Some(thread) })
+    }
+}
+
+/// Le serveur en marche : l'arrêter (ou le laisser tomber) ferme le tube et libère le nom.
+pub struct Server {
+    stop: std::sync::Arc<Handle>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.signal();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// DACL protégée : lecture et écriture du compte courant seulement ; étiquette moyenne, pas d'écriture depuis un niveau
+/// inférieur (un processus bridé est refusé même s'il porte le même SID).
+fn access_list_text(owner: &Sid) -> io::Result<String> {
+    Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NW;;;ME)", owner.to_text()?))
+}
+
+fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) {
+    let mut errors = 0u32;
+    loop {
+        match pipe_io::accept(pipe, stop) {
+            Ok(()) => errors = 0,
+            Err(Fail::Stopped) => break,
+            Err(_) => {
+                // Un échec répété d'attente de connexion ne doit pas tourner à vide.
+                errors += 1;
+                if errors > 8 {
+                    break;
+                }
+                // SAFETY : tube valide.
+                let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+        let keep_going = serve_one(pipe, stop, handler);
+        // SAFETY : tube valide ; la réponse a déjà été lue par le client ou abandonnée à l'échéance.
+        let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+        if !keep_going {
+            break;
+        }
+    }
+}
+
+/// Traite une connexion. `false` : l'arrêt a été demandé.
+fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) -> bool {
+    let mut buffer = vec![0u8; MAX_MESSAGE + 1];
+    let read = pipe_io::read(pipe, &mut buffer, Some(stop), pipe_io::deadline_in(READ_TIMEOUT));
+    let reply = match read {
+        Ok(length) => match wire::decode(&buffer[..length]) {
+            // Un incident dans le traitement de la commande ne doit pas tuer le serveur : la commande est refusée.
+            Ok(command) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false),
+            Err(_) => false,
+        },
+        Err(Fail::Stopped) => return false,
+        // Trop lent, trop grand (`ERROR_MORE_DATA`) ou rompu : jeté, avec une réponse négative si le client écoute encore.
+        Err(_) => false,
+    };
+    let byte = [if reply { ACCEPTED } else { REFUSED }];
+    if pipe_io::write(pipe, &byte, Some(stop), pipe_io::deadline_in(ACK_TIMEOUT)) == Err(Fail::Stopped) {
+        return false;
+    }
+    // Attendre que le client raccroche : déconnecter avant qu'il ait lu perdrait la réponse.
+    let mut hangup = [0u8; 1];
+    !matches!(pipe_io::read(pipe, &mut hangup, Some(stop), pipe_io::deadline_in(LINGER_TIMEOUT)), Err(Fail::Stopped))
+}

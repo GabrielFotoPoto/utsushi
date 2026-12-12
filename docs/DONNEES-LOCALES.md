@@ -82,14 +82,14 @@ Sous-ensemble strict de TOML, lu à la main (comme l'IPC : aucune dépendance, D
 | **Fichiers récents** : chemin complet, date d'ouverture, 10 au plus | rouvrir un fichier en un clic | l'utilisateur ; les processus de son compte Windows (non chiffré, DPAPI écarté au lot 1) | 10 entrées, la plus ancienne remplacée ; effacé au démarrage si désactivé | `clear_recents` ; désactivation (effacement immédiat) ; mode privé (rien n'est écrit) ; suppression du dossier |
 | **Reprise de lecture** : HMAC-SHA256 du chemin, position en secondes, date ; clé locale de 32 octets | reprendre où l'on s'était arrêté | l'utilisateur, en local ; ni chemin ni nom en clair | 365 jours, purge au démarrage | `clear_resume` (entrées et clé) ; désactivation ; mode privé ; suppression du dossier |
 | **Préférences** : langue, thème, matrice, trois options, version | retrouver ses réglages | l'utilisateur, en local ; aucun chemin | jusqu'à suppression du dossier ; rien d'écrit en mode privé | `reset_preferences` (C33) ; suppression du dossier |
-| **Journal** : date et identifiant de faute, jamais de texte libre | diagnostiquer un fichier abîmé | l'utilisateur | 64 Kio au plus (tourne) | `erase_everything` ; suppression du dossier |
+| **Journal** : date et identifiant de faute, jamais de texte libre ; depuis 2.2, deux événements fixes de l'instance unique : `instance-not-joined` (une instance existe mais n'a pas répondu en 2 s, C54) et `instance-pipe-refused` (le tube est tenu par un autre processus ou refusé, C55) | diagnostiquer un fichier abîmé ou un second lancement qui n'a pas pu rejoindre l'instance | l'utilisateur | 64 Kio au plus (tourne) | `erase_everything` ; suppression du dossier |
 
 Limite connue : la clé locale est dans le même dossier que `resume.dat`. Le HMAC empêche de retrouver des chemins par force brute **sans** la clé (un fichier de reprise copié seul, une sauvegarde partielle) ; quelqu'un qui lit tout le dossier peut vérifier une hypothèse de chemin (« ce fichier a-t-il été lu ? »), mais pas énumérer l'historique. La liste des récents, elle, contient les chemins en clair, par nature.
 
 Autres limites connues (second avis, 2026-12-11) :
 
 - **`resume.key` n'est protégé que par l'héritage des droits du profil** : aucune ACL explicite n'est posée, et la clé n'est pas effacée de la mémoire après usage. C'est cohérent avec DPAPI écarté au lot 1 (un processus du même compte lit le dossier de toute façon).
-- **Temporaire d'écriture à nom fixe** (`<fichier>.tmp`) : avec deux instances, le dernier écrivain gagne, sans corruption (chaque renommage est atomique) ; l'instance unique est reportée au lot 2.
+- **Temporaire d'écriture à nom fixe** (`<fichier>.tmp`) : avec deux instances, le dernier écrivain gagne, sans corruption (chaque renommage est atomique) ; l'instance unique (sous-lot 2.2) réduit ce cas (un second lancement rejoint l'instance ouverte) sans l'exclure (`--new-window`, ou instance qui ne répond pas).
 - **Repli de casse** : la normalisation du chemin utilise `to_lowercase` de Rust, qui diffère de la comparaison de Windows (table de majuscules du volume) : la reprise peut être perdue pour quelques chemins exotiques (lettres hors ASCII dont le repli diffère).
 - **`Debug` de `Store`** écrit à la main : seuls des états et des compteurs, ni la clé locale, ni les chemins des récents, ni le dossier (test `le_debug_du_store_ne_montre_ni_la_cle_ni_un_chemin`).
 
@@ -115,6 +115,6 @@ Tests : `data.rs` (26, sans fenêtre : C25 à C29, C31 à C33, C43, fichiers hos
 
 ### Reste
 
-- **journal** : seules les fautes du stockage s'écrivent ; brancher celles du principal sur `Event` si besoin (aucune ne porte de chemin) ;
+- **journal** : seules les fautes du stockage s'écrivent, plus les deux événements de l'instance unique (2.2, `Data::instance_notice`) ; brancher d'autres fautes du principal sur `Event` si besoin (aucune ne porte de chemin) ;
 - **« Tout effacer »** (`erase_everything`, qui supprime aussi le journal et le dossier) n'a pas de bouton : l'historique, la clé et les réglages s'effacent par les trois boutons du panneau, le journal reste (64 Kio, sans chemin) ;
 - **test de C26 de bout en bout** sur un poste dont le suivi des documents récents est actif (voir plus haut).

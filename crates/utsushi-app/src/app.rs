@@ -34,14 +34,15 @@ use utsushi_ui::{
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetWindowRect, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
 use crate::clock::{local_date, unix_now};
 use crate::data::{Change, Data, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
+use crate::single::{Listener, Server};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -175,9 +176,15 @@ pub fn open_data() -> Data {
     Data::open_default(unix_now())
 }
 
-/// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
-/// fermeture de la fenêtre.
+/// Lance l'application sans canal d'instance unique (voir [`run_with_channel`]).
 pub fn run(command: Command, data: Data) -> Result<(), StartError> {
+    run_with_channel(command, data, None)
+}
+
+/// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
+/// fermeture de la fenêtre. `channel` : le tube de l'instance unique (2.2), réservé au démarrage ; il n'est servi que
+/// quand la fenêtre est prête, et se ferme avec elle.
+pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>) -> Result<(), StartError> {
     Theme::validate_builtin().map_err(|(id, error)| StartError::Theme(format!("{id:?} : {error}")))?;
     let theme = Theme::builtin(theme_id_of(data.preferences().theme)).map_err(|e| StartError::Theme(e.to_string()))?;
     let table = ActionTable::standard().map_err(|e| StartError::Table(e.to_string()))?;
@@ -198,7 +205,8 @@ pub fn run(command: Command, data: Data) -> Result<(), StartError> {
     apply_theme_to_main(&main, &theme);
     main.show().map_err(|e| StartError::Window(e.to_string()))?;
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
-    let pending = Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data })));
+    let pending =
+        Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
     finish_setup(pending, failure.clone(), 0);
     let result = slint::run_event_loop().map_err(|e| StartError::Window(e.to_string()));
@@ -220,6 +228,7 @@ struct Setup {
     analyze_exe: PathBuf,
     command: Command,
     data: Data,
+    channel: Option<Listener>,
 }
 
 fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<StartError>>>, tries: u32) {
@@ -238,7 +247,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, data } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel } = setup;
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
     let video = VideoWindow::create(main_hwnd.0 as isize).map_err(|e| StartError::Window(e.to_string()))?;
@@ -297,6 +306,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         last_video_rect: Cell::new(None),
         last_drop: Cell::new(None),
         fullscreen_on_start: Cell::new(command.fullscreen),
+        instance: RefCell::new(None),
     });
     app.wire(Rc::downgrade(&app));
     // La zone vidéo est déjà posée : les rappels de position n'étaient pas encore branchés quand elle l'a été.
@@ -308,7 +318,31 @@ fn build(setup: Setup) -> Result<(), StartError> {
     if let Some(path) = command.open {
         app.open_path(path);
     }
+    // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
+    *app.instance.borrow_mut() = channel.and_then(serve_instance);
     Ok(())
+}
+
+/// Délai donné à l'interface pour prendre en charge une commande d'un second lancement : au-delà, le second lancement
+/// démarre seul (C54, il abandonne à 2 s).
+const INSTANCE_REPLY_WAIT: Duration = Duration::from_millis(1200);
+
+/// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface (`open_from_instance`),
+/// seul endroit qui touche à la fenêtre ; une interface qui ne répond pas à temps laisse la commande sans réponse.
+fn serve_instance(listener: Listener) -> Option<Server> {
+    listener
+        .serve(|command| {
+            let (reply, answered) = std::sync::mpsc::channel();
+            let queued = slint::invoke_from_event_loop(move || {
+                let app = APP.with(|slot| slot.borrow().clone());
+                if let Some(app) = &app {
+                    app.open_from_instance(command);
+                }
+                let _ = reply.send(app.is_some());
+            });
+            queued.is_ok() && answered.recv_timeout(INSTANCE_REPLY_WAIT).unwrap_or(false)
+        })
+        .ok()
 }
 
 struct App {
@@ -341,6 +375,8 @@ struct App {
     last_video_rect: Cell<Option<(LogicalRect, f32)>>,
     last_drop: Cell<Option<Instant>>,
     fullscreen_on_start: Cell<bool>,
+    /// Le serveur du canal de l'instance unique (2.2) : le fermer libère le nom du tube.
+    instance: RefCell<Option<Server>>,
 }
 
 impl App {
@@ -553,6 +589,31 @@ impl App {
         self.apply(effects);
     }
 
+    /// Commande d'un second lancement (2.2, D13) : ouvrir le fichier, éventuellement en plein écran, et passer au
+    /// premier plan. Même chemin que le clavier : `open_path` applique `checked_path` et montre l'erreur dans la fenêtre
+    /// (C56). Rien d'autre ne peut venir du canal : aucun pilotage de la lecture.
+    fn open_from_instance(&self, command: Command) {
+        self.bring_to_front();
+        let Some(path) = command.open else { return };
+        // Comme à la ligne de commande : un fichier refusé n'entraîne pas de plein écran (C42).
+        if command.fullscreen && checked_path(path.clone().into_os_string()).is_ok() {
+            self.fullscreen_on_start.set(true);
+        }
+        self.open_path(path);
+    }
+
+    /// Le second lancement a autorisé le premier plan (`AllowSetForegroundWindow`) : on restaure la fenêtre si elle est
+    /// réduite, puis on la remonte.
+    fn bring_to_front(&self) {
+        // SAFETY : fenêtre principale vivante de ce processus, appelée depuis son fil.
+        unsafe {
+            if IsIconic(self.main_hwnd).as_bool() {
+                let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.main_hwnd);
+        }
+    }
+
     fn drain_events(&self) {
         loop {
             let event = self.queue.lock().ok().and_then(|mut pending| pending.pop_front());
@@ -571,7 +632,9 @@ impl App {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
                 }
                 self.set_notice(matrix_notice(&started), resume.map(format_time));
-                if self.fullscreen_on_start.replace(false) {
+                // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
+                let wants_fullscreen = self.fullscreen_on_start.replace(false);
+                if wants_fullscreen && !self.model.borrow().is_fullscreen() {
                     effects.extend(self.model.borrow_mut().perform(ActionId::ToggleFullscreen));
                 }
                 // La zone vidéo devient visible et se redessine avec la première image.
@@ -590,6 +653,8 @@ impl App {
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 self.current.borrow_mut().take();
                 self.pending.borrow_mut().take();
+                // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
+                self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
             }
@@ -1037,6 +1102,8 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt.
+        self.instance.borrow_mut().take();
         self.leave_current();
         self.idle_timer.stop();
         if let Some(engine) = self.engine.borrow_mut().take() {

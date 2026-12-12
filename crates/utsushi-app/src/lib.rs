@@ -13,3 +13,4 @@ pub mod data;
 pub mod dialog;
 pub mod engine;
 pub mod map;
+pub mod single;

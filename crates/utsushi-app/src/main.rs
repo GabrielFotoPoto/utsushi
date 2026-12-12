@@ -3,12 +3,16 @@
 //! Version livrée : application fenêtrée (aucune console qui clignote). Une ligne de commande invalide affiche
 //! l'usage sur la sortie d'erreur (ou une boîte de message si le lancement n'a pas de console), sort avec le code 2,
 //! n'ouvre aucune fenêtre, et n'écrit jamais le chemin reçu.
+//!
+//! Instance unique (2.2) : un second lancement transmet sa commande à l'instance ouverte par un tube nommé local, puis
+//! sort avec le code 0 ; `--new-window` démarre une instance indépendante.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
-    use utsushi_app::app::{open_data, run};
+    use utsushi_app::app::{open_data, run_with_channel};
+    use utsushi_app::single::{Acquired, Channel, Notice};
     use utsushi_ui::cmdline;
 
     let command = match cmdline::parse(std::env::args_os().skip(1)) {
@@ -18,7 +22,22 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(u8::try_from(cmdline::USAGE_EXIT_CODE).unwrap_or(2));
         }
     };
-    match run(command, open_data()) {
+    // Instance unique (2.2) : joindre l'instance ouverte et sortir, ou en devenir une, ou démarrer seul. `--new-window`
+    // n'utilise pas le canal. Sans identité de compte lisible, pas de canal.
+    let acquired = match Channel::for_current_user() {
+        Ok(channel) => channel.acquire(&command),
+        Err(_) => Acquired::Alone(Some(Notice::PipeRefused)),
+    };
+    let (listener, notice) = match acquired {
+        Acquired::Joined => return ExitCode::SUCCESS,
+        Acquired::Primary(listener) => (Some(listener), None),
+        Acquired::Alone(notice) => (None, notice),
+    };
+    let mut data = open_data();
+    if let Some(notice) = notice {
+        data.instance_notice(notice);
+    }
+    match run_with_channel(command, data, listener) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&format!("Utsushi : {error}"));

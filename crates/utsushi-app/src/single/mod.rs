@@ -1,0 +1,106 @@
+//! Instance unique (sous-lot 2.2, #64) : un second lancement transmet sa commande à l'instance ouverte, puis se ferme.
+//!
+//! **Frontière de confiance nouvelle** : un autre processus parle au principal par un tube nommé local (jamais un
+//! socket, C18). Ce qui voyage est la `Command` de C42 et rien d'autre (D13) : ouvrir un fichier, plein écran. Aucun
+//! pilotage du lecteur (lecture, volume, fermeture) ne passe par ce canal.
+//!
+//! - [`wire`] : le message, strict et borné ;
+//! - [`server`] : le tube, réservé au compte courant (DACL et niveau d'intégrité), lu avec des délais ;
+//! - [`client`] : le second lancement, qui vérifie le créateur du tube avant d'envoyer, et abandonne au bout de 2 s ;
+//! - ce module : choisir entre rejoindre, devenir l'instance, ou démarrer seul.
+#![allow(unsafe_code)]
+
+pub mod client;
+mod identity;
+mod io;
+pub mod server;
+pub mod wire;
+
+use std::io as std_io;
+
+pub use client::Outcome;
+pub use identity::Sid;
+pub use server::{CreateError, Listener, Server};
+use utsushi_ui::cmdline::Command;
+
+/// Ce que ce lancement doit faire une fois le canal consulté.
+pub enum Acquired {
+    /// L'instance ouverte a pris la commande : sortir avec le code 0 (C50).
+    Joined,
+    /// Aucune instance : celle-ci le devient, le tube est réservé ; à servir quand la fenêtre est prête.
+    Primary(Listener),
+    /// Démarrer seul, sans canal ; le cas échéant, l'événement fixe à journaliser (jamais de chemin).
+    Alone(Option<Notice>),
+}
+
+/// Événements fixes du journal (`DONNEES-LOCALES.md`) : aucun ne porte de chemin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// Une instance existe mais n'a pas répondu à temps (C54).
+    NotJoined,
+    /// Le tube est déjà tenu par un autre processus, ou refusé : pas de canal (C55).
+    PipeRefused,
+}
+
+/// Le nom du tube et le compte à qui il est réservé.
+pub struct Channel {
+    name: Vec<u16>,
+    owner: Sid,
+}
+
+impl Channel {
+    /// Le canal du compte et de la session courants : un tube par compte et par session.
+    pub fn for_current_user() -> std_io::Result<Channel> {
+        let owner = Sid::current()?;
+        let mut name = format!(r"\\.\pipe\Utsushi.instance.v1.{}.{}", owner.to_text()?, identity::current_session()?);
+        #[cfg(debug_assertions)]
+        if let Some(tag) = test_tag() {
+            name.push_str(".test.");
+            name.push_str(&tag);
+        }
+        Ok(Channel::with_name(&name, owner))
+    }
+
+    /// Un canal de nom donné (tests : un nom unique par test, pour ne jamais toucher à l'instance de l'utilisateur).
+    pub fn with_name(name: &str, owner: Sid) -> Channel {
+        Channel { name: name.encode_utf16().chain([0]).collect(), owner }
+    }
+
+    pub fn create_listener(&self) -> Result<Listener, CreateError> {
+        Listener::create(&self.name, &self.owner)
+    }
+
+    pub fn forward(&self, command: &Command) -> Outcome {
+        client::forward(&self.name, &self.owner, command, client::DEADLINE)
+    }
+
+    /// Décide du sort de ce lancement. `--new-window` n'utilise pas le canal et ne le prend pas (C51).
+    pub fn acquire(&self, command: &Command) -> Acquired {
+        if command.new_window {
+            return Acquired::Alone(None);
+        }
+        // Deux lancements simultanés : l'un crée le tube, l'autre échoue à le créer et rejoint le premier.
+        for _ in 0..3 {
+            match self.forward(command) {
+                Outcome::Forwarded => return Acquired::Joined,
+                Outcome::Unreachable => return Acquired::Alone(Some(Notice::NotJoined)),
+                Outcome::Untrusted => return Acquired::Alone(Some(Notice::PipeRefused)),
+                Outcome::NotSent => return Acquired::Alone(None),
+                Outcome::NoInstance => match self.create_listener() {
+                    Ok(listener) => return Acquired::Primary(listener),
+                    Err(CreateError::Taken) => {}
+                    Err(CreateError::Os(_)) => return Acquired::Alone(Some(Notice::PipeRefused)),
+                },
+            }
+        }
+        Acquired::Alone(Some(Notice::PipeRefused))
+    }
+}
+
+/// Étiquette de test lue de l'environnement : **absente des versions livrées** (`debug_assertions`), alphanumérique et
+/// courte, pour que les tests de bout en bout n'entrent jamais en collision avec le lecteur de l'utilisateur.
+#[cfg(debug_assertions)]
+fn test_tag() -> Option<String> {
+    let tag = std::env::var("UTSUSHI_TEST_PIPE_TAG").ok()?;
+    (!tag.is_empty() && tag.len() <= 32 && tag.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(tag)
+}

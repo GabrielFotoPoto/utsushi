@@ -27,6 +27,10 @@ pub enum Event {
     OperationFailed(&'static str),
     /// La langue choisie n'a pas pu être appliquée à l'interface.
     LanguageNotApplied,
+    /// Une instance du lecteur existe mais n'a pas répondu dans les temps : ce lancement démarre seul (2.2, C54).
+    InstanceNotJoined,
+    /// Le tube de l'instance unique est déjà tenu par un autre processus ou refusé : pas de canal (2.2, C55).
+    InstancePipeRefused,
 }
 
 impl Event {
@@ -40,6 +44,8 @@ impl Event {
             Self::CryptoFailed => "crypto-failed".to_owned(),
             Self::OperationFailed(what) => format!("operation-failed {what}"),
             Self::LanguageNotApplied => "language-not-applied".to_owned(),
+            Self::InstanceNotJoined => "instance-not-joined".to_owned(),
+            Self::InstancePipeRefused => "instance-pipe-refused".to_owned(),
         }
     }
 }

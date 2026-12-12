@@ -21,6 +21,7 @@ Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile
 - **Thèmes** : fichiers de données fournis par des tiers.
 - **Métadonnées** : titres, pistes, chapitres, étiquettes (chaînes longues, caractères de contrôle, injection dans les journaux ou l'interface).
 - **Noms et chemins de fichiers** : caractères spéciaux, chemins réseau.
+- **Commande reçue d'un autre processus du même compte** (instance unique, sous-lot 2.2) : un message sur un tube nommé local, qui porte un chemin et un drapeau. Taille, forme, durée et origine sont hostiles jusqu'à preuve du contraire.
 
 ## Frontières de confiance
 
@@ -32,6 +33,7 @@ Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile
 
 Trois processus (décision du 2026-12-10, issue #16). Les contrats IPC des trois frontières existent dès le lot 1 ; le confinement par le système n'est activé qu'au lot 2 : **jusqu'au lot 2, les frontières sont des séparations de processus sans confinement du système d'exploitation, donc une compromission d'un fils n'est pas encore contenue par le système** (exigence de conception, à ne pas présenter comme une protection réalisée).
 
+- **Canal de l'instance unique (sous-lot 2.2)** : un autre processus, **du même compte**, parle au principal par un tube nommé local (jamais un socket). Il ne peut transmettre que la `Command` de C42 (ouvrir un fichier, plein écran) : aucun pilotage de la lecture (D13). Le compte, la session et l'intégrité sont contrôlés par le système (liste de contrôle d'accès du tube), le contenu par un décodeur strict (`docs/INSTANCE-UNIQUE.md`).
 - **Processus principal (broker)** : fenêtre, accessibilité, interface, horloge audio, rendu, préférences. Il est de confiance partielle : il ne lit jamais directement un fichier média, il l'ouvre et en transmet une poignée en lecture seule. C'est lui qui duplique les poignées de textures GPU entre processus.
 - **Processus d'analyse, sans aucun droit** : démultiplexage, analyseurs, sous-titres (dont ASS) et polices embarquées. Aucun droit réseau, aucun accès au système de fichiers hors de la poignée reçue. Il est considéré comme **compromettable** : tout ce qu'il renvoie est revalidé par le principal.
 - **Processus de décodage matériel, restreint** : Media Foundation (Windows), VideoToolbox (macOS), VA-API (Linux) ; il a accès au GPU et aux décodeurs système, donc des droits plus larges que le processus d'analyse. AppContainer sous Windows, service XPC sandboxé sous macOS, Landlock et seccomp sous Linux (au lot 2 pour Windows). Également **compromettable**.
@@ -54,6 +56,7 @@ Trois processus (décision du 2026-12-10, issue #16). Les contrats IPC des trois
 | 11 | Déni de service par un fichier (le lecteur plante entièrement) | seul le processus fils concerné s'arrête ; le principal reste vivant et affiche l'erreur (critère du lot 1) |
 | 12 | Les caches de sonie et de reprise révèlent l'historique des fichiers vus (vie privée) | identifiants de cache calculés par **HMAC-SHA256 (Windows CNG) avec une clé aléatoire de 32 octets propre à l'installation** (un simple hachage salé se retrouve par force brute sur les chemins probables ; décision D5 du lot 1, sans BLAKE3), jamais de chemin ni de titre en clair ; effaçables en totalité ou sélectivement ; aucune écriture en mode privé (issue #32) ; **réalisé et testé dans `utsushi-store` (sous-lot 1.9, partie stockage : vecteurs RFC 4231, aucun chemin dans les fichiers de reprise ni le journal, effacement des entrées, de la liste et de la clé, `docs/DONNEES-LOCALES.md`) ; limite : la clé est dans le même dossier, le HMAC empêche l'énumération de l'historique, pas la vérification d'un chemin connu** |
 | 13 | Messages d'une ancienne époque (après un seek) acceptés comme actuels, ou files inter-processus saturées | `epoch_id` monotone incrémenté à chaque seek, messages d'une ancienne époque jetés par le principal ; files bornées |
+| 14 | Un processus (autre compte, processus bridé, ou tube pré-créé) abuse du canal de l'instance unique : lit ou envoie à la place de l'instance, envoie un message malformé, énorme ou lent, ou usurpe le tube pour recevoir le chemin d'un second lancement | tube nommé local `PIPE_REJECT_REMOTE_CLIENTS`, DACL protégée limitée au compte courant, étiquette d'intégrité moyenne « pas d'écriture depuis un niveau inférieur » ; `FILE_FLAG_FIRST_PIPE_INSTANCE` et une seule instance du tube (créateur garanti) ; le client vérifie que le processus qui tient le tube est du même compte avant d'envoyer, et ouvre au niveau d'identification seulement ; message unique de 65 544 octets au plus, décodé strictement (signature, version, drapeaux, bornes, chemin absolu sans unité nulle), lecture à échéance de 500 ms, une réponse d'un octet ; ce que la commande peut faire est borné (ouvrir, plein écran) ; aucun chemin dans un journal ni une erreur ; **réalisé et testé (sous-lot 2.2) ; limite : un processus du même compte et de même intégrité peut envoyer une commande valide (ouvrir un fichier) ou occuper le tube (le second lancement démarre alors seul, C54) : même pouvoir que lancer `utsushi.exe fichier`** |
 
 ## Hors périmètre de cette version
 
@@ -67,6 +70,7 @@ Trois processus (décision du 2026-12-10, issue #16). Les contrats IPC des trois
 - Le partage d'images entre processus par pool de textures `SHARED_NTHANDLE` avec fences et via `wgpu-hal`, et son isolation réelle (spike S2).
 - Le comportement du processus d'analyse sans aucun droit sous AppContainer (lot 2).
 - Le comportement de VideoToolbox sous le sandbox de macOS.
+- Le refus du canal de l'instance unique à un client d'un **autre compte** : la liste de contrôle d'accès est relue et le refus d'un client bridé est éprouvé, mais aucun second compte n'a servi aux tests (sous-lot 2.2).
 - L'efficacité du fuzzing prévu : aucun analyseur n'existe encore.
 
 ## Revue

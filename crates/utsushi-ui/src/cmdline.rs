@@ -14,15 +14,16 @@ pub const MAX_PATH_UNITS: usize = 32_767;
 /// Code de sortie d'une ligne de commande invalide (C42).
 pub const USAGE_EXIT_CODE: i32 = 2;
 
-/// Ce que demande une ligne de commande. C'est la commande que l'instance unique du lot 2 enverra telle quelle à
-/// l'instance déjà lancée : la grammaire est figée ici, pas la mécanique.
+/// Ce que demande une ligne de commande. C'est la commande que l'instance unique (2.2) envoie à l'instance déjà
+/// lancée, et rien d'autre (D13) : la grammaire est figée ici.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Command {
     /// Fichier à ouvrir et à lire ; `None` : une fenêtre vide.
     pub open: Option<PathBuf>,
     /// Entrer en plein écran à l'ouverture.
     pub fullscreen: bool,
-    /// Accepté et sans effet au lot 1 (chaque lancement ouvre sa fenêtre) : réservé à l'instance unique du lot 2.
+    /// Démarrer une instance indépendante au lieu de confier la commande à l'instance déjà ouverte (instance unique,
+    /// 2.2). Ce drapeau ne voyage jamais dans le canal : un lancement `--new-window` ne l'utilise pas.
     pub new_window: bool,
 }
 
@@ -53,7 +54,7 @@ impl fmt::Display for UsageError {
 impl std::error::Error for UsageError {}
 
 /// Texte d'usage affiché après tout refus.
-pub const USAGE: &str = "Usage : utsushi.exe [--fullscreen] [--new-window] [--] [fichier]\n  --fullscreen   ouvrir en plein écran\n  --new-window   accepté, sans effet dans cette version\n  --             tout ce qui suit est un nom de fichier (même s'il commence par un tiret)";
+pub const USAGE: &str = "Usage : utsushi.exe [--fullscreen] [--new-window] [--] [fichier]\n  --fullscreen   ouvrir en plein écran\n  --new-window   ouvrir une instance indépendante (sans passer par l'instance déjà ouverte)\n  --             tout ce qui suit est un nom de fichier (même s'il commence par un tiret)";
 
 /// Analyse les arguments (sans le nom du programme).
 pub fn parse<I>(args: I) -> Result<Command, UsageError>
