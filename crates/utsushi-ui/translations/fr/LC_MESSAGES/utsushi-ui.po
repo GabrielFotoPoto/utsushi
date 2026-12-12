@@ -46,6 +46,33 @@ msgstr "Quitter le plein écran"
 msgid "Position de lecture"
 msgstr "Position de lecture"
 
+msgid "Aller à"
+msgstr "Aller à"
+
+msgid "Aller"
+msgstr "Aller"
+
+msgid "Temps à atteindre"
+msgstr "Temps à atteindre"
+
+msgid "mm:ss ou h:mm:ss"
+msgstr "mm:ss ou h:mm:ss"
+
+msgid "Afficher le temps restant"
+msgstr "Afficher le temps restant"
+
+msgid "Afficher la durée du fichier"
+msgstr "Afficher la durée du fichier"
+
+msgid "Durée : {}"
+msgstr "Durée : {}"
+
+msgid "« {} » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm:ss."
+msgstr "« {} » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm:ss."
+
+msgid "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}."
+msgstr "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}."
+
 msgid "Vidéos MP4 (*.mp4)"
 msgstr "Vidéos MP4 (*.mp4)"
 
