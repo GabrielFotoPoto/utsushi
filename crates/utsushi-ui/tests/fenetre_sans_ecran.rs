@@ -116,6 +116,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     focus_survives_the_disappearance_of_a_control(&main, &wiring);
     the_video_area_is_never_a_focus_stop(&main);
     clearing_the_recents_asks_first(&main);
+    the_excluded_folders_section_is_driven_by_keys(&main);
     the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     languages_switch_hot_and_never_show_an_empty_text(&main);
@@ -270,6 +271,79 @@ fn clearing_the_recents_asks_first(main: &MainWindow) {
     go_to("clear-recents");
 
     main.set_recents(slint::ModelRc::default());
+}
+
+/// Sous-lot 2.7 : la section « dossiers exclus » du panneau se parcourt au clavier, chaque geste arrive au programme
+/// (ajouter, retirer le dossier de tel rang, effacer la reprise, réessayer) et un fichier illisible retire « Ajouter ».
+fn the_excluded_folders_section_is_driven_by_keys(main: &MainWindow) {
+    use std::cell::Cell;
+    let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let removed = Rc::new(Cell::new(-1));
+    let c = counts.clone();
+    main.on_add_excluded(move || c[0].set(c[0].get() + 1));
+    let c = counts.clone();
+    main.on_clear_resume(move || c[1].set(c[1].get() + 1));
+    let c = counts.clone();
+    main.on_retry_excluded(move || c[2].set(c[2].get() + 1));
+    let c = counts.clone();
+    main.on_open_data_folder(move || c[3].set(c[3].get() + 1));
+    let r = removed.clone();
+    main.on_remove_excluded(move |index| r.set(index));
+
+    let rows = [r"C:\DEMO\Prive", r"D:\DEMO\Famille"].map(slint::SharedString::from);
+    main.set_excluded(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    main.set_prefs_open(true);
+    settle();
+    let go_to = |stop: &str| {
+        main.invoke_focus_window();
+        for _ in 0..80 {
+            if focused_main(main) == stop {
+                return;
+            }
+            press(main.window(), Key::Tab);
+        }
+        panic!("arrêt « {stop} » introuvable");
+    };
+    go_to("add-excluded");
+    press(main.window(), Key::Return);
+    assert_eq!(counts[0].get(), 1, "« Ajouter un dossier » n'a pas atteint le programme");
+    go_to("remove-excluded-1");
+    press(main.window(), Key::Return);
+    assert_eq!(removed.get(), 1, "« Supprimer » doit désigner le deuxième dossier");
+    go_to("remove-excluded-0");
+    press(main.window(), Key::Space);
+    assert_eq!(removed.get(), 0);
+
+    // La reprise ne se purge pas dossier par dossier : le bouton n'apparaît qu'après un ajout (notes 1, 2, 10).
+    main.set_excluded_note(0);
+    assert!(!tab_cycle(main, 80).contains(&"clear-resume".to_owned()));
+    for note in [1, 2, 10] {
+        main.set_excluded_note(note);
+        go_to("clear-resume");
+        press(main.window(), Key::Return);
+    }
+    assert_eq!(counts[1].get(), 3);
+    main.set_excluded_note(3);
+    assert!(
+        !tab_cycle(main, 80).contains(&"clear-resume".to_owned()),
+        "une erreur ne propose pas d'effacer la reprise"
+    );
+    main.set_excluded_note(0);
+
+    // Fichier illisible (C102) : on ne peut plus ajouter, seulement ouvrir le dossier des données ou réessayer.
+    main.set_excluded_unreadable(true);
+    let stops = tab_cycle(main, 80);
+    assert!(!stops.contains(&"add-excluded".to_owned()), "ajout possible sur une liste illisible : {stops:?}");
+    go_to("retry-excluded");
+    press(main.window(), Key::Return);
+    go_to("open-data-folder");
+    press(main.window(), Key::Return);
+    assert_eq!((counts[2].get(), counts[3].get()), (1, 1));
+
+    main.set_excluded_unreadable(false);
+    main.set_excluded(slint::ModelRc::default());
+    main.set_prefs_open(false);
+    settle();
 }
 
 /// Boîte « Aller à un temps » (2.3, C21) : le champ prend le focus à l'ouverture, Tab parcourt le champ, « Aller » et
@@ -485,6 +559,14 @@ fn panel_texts_follow_the_language(main: &MainWindow) {
         assert_eq!(distinct.len(), list.len(), "{list:?}");
         assert!(list.iter().all(|text| !text.trim().is_empty()));
     }
+    // Sous-lot 2.7 : les onze retours de la section « dossiers exclus » sont distincts, traduits, sans chemin.
+    let excluded: Vec<_> = (1..=11).map(|code| texts.invoke_excluded_note(code).to_string()).collect();
+    let distinct: std::collections::BTreeSet<_> = excluded.iter().collect();
+    assert_eq!(distinct.len(), excluded.len(), "{excluded:?}");
+    assert!(excluded.iter().all(|text| !text.trim().is_empty() && !text.contains('{') && !text.contains('\\')));
+    assert!(excluded[0].starts_with("Folder added"), "{}", excluded[0]);
+    let named = texts.invoke_remove_folder_named(r"C:\DEMO\Prive".into());
+    assert!(named.contains("DEMO") && named.starts_with("Remove"), "{named}");
     // Aucun chemin ni contenu de fichier : ces textes sont ceux du catalogue, sans paramètre.
     assert!(notes.iter().chain(&faults).all(|text| !text.contains('{') && !text.contains('\\')));
     Language::French.apply().expect("français");

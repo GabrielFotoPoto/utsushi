@@ -4,17 +4,10 @@ name: spike-s73
 # L'essai lui-meme (focus, UI Automation, captures) se lance a la main : voir le README du spike.
 # Pas de `cargo fmt --check` : le spike inclut par `#[path]` les fichiers de test de utsushi-render, formates
 # par l'espace de travail (edition 2024), que le rustfmt du spike (edition 2021) remettrait en cause.
+# Lancement a la main seulement (Actions > spike-s73 > Run workflow) : le spike est termine, la CI ne le relance plus
+# a chaque PR pour economiser les minutes Actions (Windows compte double).
 on:
-  pull_request:
-    paths:
-      - "spikes/s73-superposition-transparente/**"
-      - "crates/utsushi-render/**"
-      - "crates/utsushi-ipc/**"
-      - ".github/workflows/spike-s73.yml"
-  push:
-    branches: [main]
-    paths:
-      - "spikes/s73-superposition-transparente/**"
+  workflow_dispatch:
 
 permissions:
   contents: read

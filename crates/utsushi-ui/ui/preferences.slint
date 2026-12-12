@@ -7,6 +7,38 @@ import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Button, FocusRing } from "controles.slint";
 
+// Un dossier exclu : son chemin (montre a l'utilisateur lui-meme) et un bouton pour le retirer de la liste.
+component ExcludedFolder inherits Rectangle {
+    in property <string> path;
+    // Rang dans la liste : nom unique du bouton dans l'ordre de focus.
+    in property <int> index;
+    callback remove();
+    height: Theme.control-height;
+    border-radius: Theme.radius;
+    border-width: 2px;
+    border-color: Theme.border;
+    background: Theme.surface;
+    HorizontalLayout {
+        padding-left: Theme.spacing;
+        spacing: Theme.spacing;
+        Text {
+            text: root.path;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Button {
+            name: "remove-excluded-" + root.index;
+            text: Texts.remove-folder;
+            label: Texts.remove-folder-named(root.path);
+            clicked => { root.remove(); }
+        }
+    }
+}
+
 export struct RecentRow { name: string, when: string }
 
 // Zone defilante : le focus clavier d'un controle l'amene toujours a l'ecran (`reveal`).
@@ -169,6 +201,10 @@ export component PreferencesPanel inherits Rectangle {
     // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
+    // Dossiers exclus (sous-lot 2.7) : liste, retour du dernier geste (0 : rien), fichier de la liste illisible.
+    in property <[string]> excluded;
+    in property <int> excluded-note: 0;
+    in property <bool> excluded-unreadable: false;
     in-out property <bool> asking-reset: false;
     in-out property <bool> asking-erase: false;
 
@@ -176,6 +212,11 @@ export component PreferencesPanel inherits Rectangle {
     // pour les cases).
     callback set(string, int);
     callback clear-recents();
+    callback add-excluded();
+    callback remove-excluded(int);
+    callback retry-excluded();
+    callback open-data-folder();
+    callback clear-resume();
     callback erase-history();
     callback reset-confirmed();
     callback close();
@@ -335,6 +376,72 @@ export component PreferencesPanel inherits Rectangle {
                                         clicked => { root.asking-erase = false; }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    Group {
+                        title: Texts.pref-excluded;
+                        Hint { text: Texts.excluded-hint; }
+                        if root.excluded-unreadable : Rectangle {
+                            border-width: 2px;
+                            border-color: Theme.error;
+                            border-radius: Theme.radius;
+                            background: Theme.surface;
+                            VerticalLayout {
+                                padding: Theme.spacing;
+                                spacing: Theme.spacing;
+                                Text {
+                                    text: Texts.excluded-unreadable;
+                                    color: Theme.text;
+                                    font-size: Theme.font-size;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.spacing;
+                                    alignment: start;
+                                    Button {
+                                        name: "open-data-folder";
+                                        text: Texts.open-data-folder;
+                                        clicked => { root.open-data-folder(); }
+                                    }
+                                    Button {
+                                        name: "retry-excluded";
+                                        text: Texts.retry;
+                                        primary: true;
+                                        clicked => { root.retry-excluded(); }
+                                    }
+                                }
+                            }
+                        }
+                        if !root.excluded-unreadable && root.excluded.length == 0 : Hint { text: Texts.excluded-none; }
+                        for folder[index] in root.excluded : ExcludedFolder {
+                            path: folder;
+                            index: index;
+                            remove => { root.remove-excluded(index); }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            if !root.excluded-unreadable : Button {
+                                name: "add-excluded";
+                                text: Texts.add-folder;
+                                clicked => { root.add-excluded(); }
+                            }
+                        }
+                        if root.excluded-note != 0 : Text {
+                            text: Texts.excluded-note(root.excluded-note);
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        // La reprise ne se purge pas dossier par dossier (C95) : un bouton pour l'effacer en entier.
+                        if root.excluded-note == 1 || root.excluded-note == 2 || root.excluded-note == 10 : HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                name: "clear-resume";
+                                text: Texts.clear-resume;
+                                clicked => { root.clear-resume(); }
                             }
                         }
                     }

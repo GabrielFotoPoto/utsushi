@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
@@ -24,6 +24,11 @@ use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 /// fichiers du système de fichiers qui existent.
 pub const REQUIRED_OPTIONS: FILEOPENDIALOGOPTIONS =
     FILEOPENDIALOGOPTIONS(FOS_DONTADDTORECENT.0 | FOS_FORCEFILESYSTEM.0 | FOS_FILEMUSTEXIST.0 | FOS_PATHMUSTEXIST.0);
+
+/// Options du dialogue de dossier (sous-lot 2.7) : un dossier du système de fichiers, qui existe, et jamais la liste des
+/// documents récents de Windows (le dossier choisi est justement un dossier dont on ne veut aucune trace).
+pub const FOLDER_OPTIONS: FILEOPENDIALOGOPTIONS =
+    FILEOPENDIALOGOPTIONS(FOS_DONTADDTORECENT.0 | FOS_FORCEFILESYSTEM.0 | FOS_PATHMUSTEXIST.0 | FOS_PICKFOLDERS.0);
 
 /// Pourquoi le dialogue n'a pas pu s'ouvrir (jamais pour une annulation, qui n'est pas une erreur).
 #[derive(Debug)]
@@ -62,6 +67,31 @@ pub fn pick_file(owner: Option<HWND>, names: &FilterNames) -> Result<Option<Path
         ];
         dialog.SetFileTypes(&filters).map_err(DialogError)?;
         dialog.SetFileTypeIndex(1).map_err(DialogError)?;
+        show_and_read(&dialog, owner)
+    }
+}
+
+/// Affiche le dialogue de choix d'un dossier (sous-lot 2.7), modal par rapport à `owner`. `Ok(None)` : annulé.
+pub fn pick_folder(owner: Option<HWND>, title: &str) -> Result<Option<PathBuf>, DialogError> {
+    // SAFETY : mêmes garanties que `pick_file` (COM de ce fil, objets locaux, chaîne du système copiée puis libérée).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(DialogError)?;
+        let current = dialog.GetOptions().map_err(DialogError)?;
+        dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | FOLDER_OPTIONS.0)).map_err(DialogError)?;
+        dialog.SetTitle(&HSTRING::from(title)).map_err(DialogError)?;
+        show_and_read(&dialog, owner)
+    }
+}
+
+/// Montre le dialogue et rend le chemin choisi (copié, puis la chaîne du système est libérée).
+///
+/// # Safety
+/// Appelé sur le fil de l'interface, COM initialisé pour ce fil.
+unsafe fn show_and_read(dialog: &IFileOpenDialog, owner: Option<HWND>) -> Result<Option<PathBuf>, DialogError> {
+    // SAFETY : voir ci-dessus ; `name` vient de `GetDisplayName` et est libéré une seule fois.
+    unsafe {
         match dialog.Show(owner) {
             Ok(()) => {}
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
@@ -83,6 +113,15 @@ mod tests {
     fn given_the_dialog_options_when_read_then_the_recent_documents_list_is_never_fed() {
         // C26 : sans cette option, Windows ajoute chaque fichier ouvert à « Documents récents ».
         assert_ne!(REQUIRED_OPTIONS.0 & FOS_DONTADDTORECENT.0, 0);
+    }
+
+    #[test]
+    fn given_the_folder_dialog_options_when_read_then_it_picks_an_existing_folder_and_never_feeds_the_recent_list() {
+        // Sous-lot 2.7 : choisir un dossier à exclure ne doit pas lui-même laisser de trace dans Windows.
+        for option in [FOS_DONTADDTORECENT, FOS_PICKFOLDERS, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST] {
+            assert_ne!(FOLDER_OPTIONS.0 & option.0, 0);
+        }
+        assert_eq!(FOLDER_OPTIONS.0 & FOS_FILEMUSTEXIST.0, 0, "un dossier n'est pas un fichier");
     }
 
     #[test]

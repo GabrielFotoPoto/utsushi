@@ -48,7 +48,6 @@ pub struct EngineConfig {
     pub window: Option<VideoTarget>,
 }
 
-#[derive(Debug)]
 pub enum Command {
     /// Ouvrir et lire ce fichier. `serial` est celui du modèle de l'interface (positions périmées ignorées).
     Open {
@@ -71,6 +70,26 @@ pub enum Command {
     /// Fermer le fichier (sans erreur).
     Close,
     Shutdown,
+}
+
+/// Debug sans le chemin du fichier (C29) : un `{:?}` ou un `unwrap` qui échoue ne divulgue pas le fichier ouvert.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open { serial, .. } => f.debug_struct("Open").field("serial", serial).finish_non_exhaustive(),
+            Self::Pause => f.write_str("Pause"),
+            Self::Resume => f.write_str("Resume"),
+            Self::Seek { target_us, serial } => {
+                f.debug_struct("Seek").field("target_us", target_us).field("serial", serial).finish()
+            }
+            Self::Resize { width, height } => {
+                f.debug_struct("Resize").field("width", width).field("height", height).finish()
+            }
+            Self::SetColor(color) => f.debug_tuple("SetColor").field(color).finish(),
+            Self::Close => f.write_str("Close"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
 }
 
 /// Ce que le moteur annonce à l'interface.
@@ -631,5 +650,22 @@ fn open_file(path: &std::path::Path) -> Result<File, ErrorKind> {
             Err(ErrorKind::OpenFailed)
         }
         Err(error) => Err(map::kind_of_io(&error)),
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn le_debug_d_une_commande_ne_montre_jamais_le_chemin_du_fichier() {
+        let command = Command::Open { path: PathBuf::from(r"C:\Exemple\ZZ-TEST-prive\film.mp4"), serial: 7 };
+        let shown = format!("{command:?}");
+        assert!(
+            !shown.contains("ZZ-TEST-prive") && !shown.contains("film.mp4") && !shown.contains("Exemple"),
+            "{shown}"
+        );
+        assert!(shown.contains("Open") && shown.contains('7'), "le reste de la commande reste lisible : {shown}");
+        assert_eq!(format!("{:?}", Command::Pause), "Pause");
     }
 }
