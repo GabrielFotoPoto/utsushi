@@ -2,20 +2,34 @@ name: ci
 
 # Controles de l'espace de travail (hors spikes, qui ont leurs propres workflows).
 # Le runner n'a pas de GPU : les tests qui en exigent restent locaux (scripts/verify.ps1).
+# Pas de CI pour une PR de documentation seule (aucun controle n'est requis par la protection de main : verifie
+# le 2026-12-12, aucun ruleset non plus), ni pour une PR en brouillon (elle part au passage en "pret a relire").
+# Push seulement sur main : une PR n'est jamais lancee deux fois pour le meme commit.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
 
 permissions:
   contents: read
 
+# Un nouveau push sur une PR annule le passage en cours ; les passages sur main ne sont jamais annules.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,6 +41,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
   deny:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
