@@ -789,3 +789,78 @@ fn c29_aucun_chemin_dans_le_journal_les_erreurs_ni_le_debug() {
         }
     }
 }
+
+// ----- Second avis (Sol) : refus par défaut, purge rejouable -----
+
+#[test]
+fn c94_un_chemin_que_le_systeme_ne_resout_pas_est_exclu_par_defaut() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let other = tree.dir("autre");
+    let dir = TempDir::new();
+    let mut store = store_excluding(&dir, &excluded);
+    let before = snapshot(&dir);
+    // Fichier absent, dossier parent absent : la résolution échoue, le chemin textuel diffère du dossier exclu.
+    for ghost in [other.join("fantome.mp4"), other.join("fantome").join("film.mp4")] {
+        assert!(store.is_excluded(&ghost), "résolution impossible : exclu par défaut");
+        assert_eq!(store.note_opened(&ghost, NOW), Ok(false));
+        assert_eq!(store.save_position(&ghost, 120, NOW), Ok(false));
+        assert_eq!(store.resume_position(&ghost), None);
+    }
+    assert_eq!(snapshot(&dir), before, "rien n'a été écrit");
+    // Un fichier réel hors du dossier exclu reste enregistré.
+    let real = tree.file(&other, "reel.mp4");
+    assert_recorded(&mut store, &real);
+}
+
+#[test]
+fn c94_sans_exclusion_un_chemin_inexistant_n_est_pas_exclu() {
+    let dir = TempDir::new();
+    let store = open(&dir);
+    assert!(!store.is_excluded(Path::new(r"C:\ZZ-TEST-introuvable\film.mp4")));
+}
+
+#[test]
+fn c95_une_purge_des_recents_qui_echoue_se_rejoue_sans_ecrire_la_liste_avant() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let inside = tree.file(&excluded, "a.mp4");
+    let outside = tree.file(&tree.dir("autre"), "c.mp4");
+    let dir = TempDir::new();
+    let mut store = open(&dir);
+    store.note_opened(&inside, NOW).expect("récent");
+    store.note_opened(&outside, NOW + 1).expect("récent");
+    let recents = dir.file("recent.dat");
+    let saved = dir.read("recent.dat");
+    // Un dossier à la place du fichier : le remplacement atomique échoue.
+    fs::remove_file(&recents).expect("retrait");
+    fs::create_dir(&recents).expect("dossier");
+
+    assert!(store.add_exclusion(&excluded).is_err(), "la purge échoue : l'ajout échoue");
+    assert!(store.exclusions().is_empty(), "la liste en mémoire est rétablie");
+    assert!(!dir.exists("exclusions.dat"), "la liste n'est pas écrite avant la purge");
+    assert_eq!(store.recents().len(), 2, "les récents sont toujours en mémoire : le nouvel essai les purge");
+
+    fs::remove_dir(&recents).expect("retrait du dossier");
+    fs::write(&recents, &saved).expect("remise");
+    let added = store.add_exclusion(&excluded).expect("le second essai aboutit");
+    assert_eq!(added.recents_removed, 1);
+    assert!(!contains_ci(&dir.read("recent.dat"), MARKER), "le fichier est purgé");
+    let reopened = open(&dir);
+    assert_eq!(reopened.exclusions().len(), 1);
+    assert_eq!(reopened.recents().len(), 1, "rien ne revient après un redémarrage");
+}
+
+#[test]
+fn c95_si_l_ecriture_de_la_liste_echoue_les_recents_purges_ne_reviennent_pas() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let inside = tree.file(&excluded, "a.mp4");
+    let dir = TempDir::new();
+    let mut store = open(&dir);
+    store.note_opened(&inside, NOW).expect("récent");
+    fs::create_dir(dir.file("exclusions.dat")).expect("dossier à la place de la liste");
+    assert!(store.add_exclusion(&excluded).is_err());
+    assert!(store.exclusions().is_empty(), "la liste n'a pas été adoptée");
+    assert!(!dir.exists("recent.dat"), "les récents du dossier restent retirés du disque");
+}

@@ -383,8 +383,16 @@ impl Store {
         let resolved = ExclusionList::resolve(dir)?;
         let previous = self.exclusions.clone();
         let changed = self.exclusions.add(resolved)?;
+        // Les récents d'abord : si la purge échoue, rien n'est écrit et l'état d'avant est rétabli, donc un nouvel
+        // essai recommence tout. La liste n'est écrite qu'une fois les chemins exclus retirés du disque.
+        let recents_removed = match self.drop_excluded_recents() {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.exclusions = previous;
+                return Err(error);
+            }
+        };
         let outcome = if changed { self.persist_exclusions(previous)? } else { self.exclusions_outcome() };
-        let recents_removed = self.drop_excluded_recents()?;
         Ok(AddedExclusion { outcome, recents_removed })
     }
 
@@ -431,9 +439,13 @@ impl Store {
     /// Retire des récents ceux que la liste exclut, y compris sur le disque (même en mode privé : effacer n'écrit
     /// rien de nouveau, et un chemin exclu ne doit pas rester dans le dossier de données).
     fn drop_excluded_recents(&mut self) -> Result<usize, ExclusionError> {
+        let before = self.recents.clone();
         let removed = self.recents.remove_where(|path| self.exclusions.excludes(Path::new(path)));
         if removed > 0 {
-            self.persist_recents()?;
+            if let Err(error) = self.persist_recents() {
+                self.recents = before;
+                return Err(error.into());
+            }
         }
         Ok(removed)
     }

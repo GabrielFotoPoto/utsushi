@@ -996,6 +996,14 @@ mod tests {
         (folder, file)
     }
 
+    /// Un fichier réel hors de tout dossier exclu : un chemin que le système ne résout pas serait exclu par défaut.
+    fn outside_file(dir: &TempDir) -> PathBuf {
+        let file = dir.0.parent().expect("racine").join(format!("{MARKER}-hors.mp4"));
+        fs::create_dir_all(file.parent().expect("racine")).expect("dossier");
+        fs::write(&file, b"x").expect("fichier");
+        file
+    }
+
     #[test]
     fn given_an_excluded_folder_when_its_file_is_played_and_left_then_the_data_folder_does_not_change() {
         let dir = TempDir::new();
@@ -1010,7 +1018,7 @@ mod tests {
         let after: Vec<_> = dir.names().into_iter().map(|n| (n.clone(), dir.read(&n))).collect();
         assert_eq!(before, after, "C92 : ni créé ni modifié");
         // Un fichier hors du dossier est enregistré comme avant.
-        let _ = data.on_started(&film(), DURATION, NOW);
+        let _ = data.on_started(&outside_file(&dir), DURATION, NOW);
         assert_eq!(data.recents().len(), 1);
     }
 
@@ -1110,8 +1118,8 @@ mod tests {
         let (folder, _) = excluded_folder(&dir);
         let mut data = dir.data(NOW);
         data.add_exclusion(&folder);
-        let _ = data.on_started(&film(), DURATION, NOW);
-        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        let _ = data.on_started(&outside_file(&dir), DURATION, NOW);
+        data.on_leave(&outside_file(&dir), 120 * SECOND, DURATION, false, NOW + 60);
         assert!(dir.names().contains(&"resume.dat".to_owned()));
         assert!(data.clear_resume());
         assert!(!dir.names().contains(&"resume.dat".to_owned()) && !dir.names().contains(&"resume.key".to_owned()));

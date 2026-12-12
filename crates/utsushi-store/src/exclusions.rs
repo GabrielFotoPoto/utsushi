@@ -142,6 +142,11 @@ impl ExclusionList {
         if self.entries.len() >= MAX_ENTRIES {
             return Err(ExclusionError::Full);
         }
+        // Ce qui s'écrit doit se relire : la lecture refuse plus de `MAX_FILE_BYTES` octets, or un caractère en pèse
+        // jusqu'à 4 (la borne en caractères par chemin ne suffit pas).
+        if self.render().len() + resolved.len() + 1 > MAX_FILE_BYTES {
+            return Err(ExclusionError::Full);
+        }
         self.entries.push(resolved);
         Ok(true)
     }
@@ -156,7 +161,8 @@ impl ExclusionList {
 
     /// Ce fichier est-il dans un dossier exclu ? Sans entrée, aucun accès au disque.
     ///
-    /// Un chemin que le système ne sait pas rendre absolu est **exclu** : en cas de doute, rien n'est enregistré.
+    /// Un chemin que le système ne sait pas rendre absolu ou résoudre (fichier ou dossier parent introuvable ou
+    /// inaccessible) est **exclu** : en cas de doute, rien n'est enregistré.
     pub(crate) fn excludes(&self, path: &Path) -> bool {
         if self.entries.is_empty() {
             return false;
@@ -172,8 +178,10 @@ impl ExclusionList {
         }
         absolute.ancestors().any(|ancestor| {
             let lexical = key_of(&ancestor.to_string_lossy());
-            let resolved = fs::canonicalize(ancestor).ok().map(|real| key_of(&real.to_string_lossy()));
-            roots.iter().any(|root| within(&lexical, root) || resolved.as_deref().is_some_and(|r| within(r, root)))
+            // Le fichier et chacun de ses dossiers doivent être résolus : sinon on ne sait pas où le chemin mène.
+            let Ok(real) = fs::canonicalize(ancestor) else { return true };
+            let resolved = key_of(&real.to_string_lossy());
+            roots.iter().any(|root| within(&lexical, root) || within(&resolved, root))
         })
     }
 
@@ -258,4 +266,57 @@ fn local_share_as_drive(path: &str) -> Option<String> {
 /// `candidate` est `root` ou dans `root` (les deux au format de [`key_of`]) : `d2` n'est pas dans `d`.
 fn within(candidate: &str, root: &str) -> bool {
     candidate.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chemin fictif de `chars` caractères (`C:\` compris), distinct par `n`.
+    fn entry(n: usize, chars: usize, filler: char) -> String {
+        let head = format!(r"C:\{n:03}");
+        format!("{head}{}", filler.to_string().repeat(chars - head.chars().count()))
+    }
+
+    #[test]
+    fn la_liste_ecrite_ne_depasse_jamais_la_borne_en_octets_de_la_lecture() {
+        // 1 000 caractères de 3 octets : 21 lignes tiennent dans 64 Kio, la 22e est refusée bien avant 64 entrées.
+        let mut list = ExclusionList::default();
+        let mut refused_at = None;
+        for n in 0..MAX_ENTRIES {
+            match list.add(entry(n, 1000, 'あ')) {
+                Ok(true) => {}
+                Err(error) => {
+                    refused_at = Some((n, error));
+                    break;
+                }
+                Ok(false) => unreachable!("entrées distinctes"),
+            }
+            assert!(list.render().len() <= MAX_FILE_BYTES);
+        }
+        let (n, error) = refused_at.expect("la borne en octets doit refuser");
+        assert!(n < MAX_ENTRIES && error == ExclusionError::Full, "refus à {n} : {error:?}");
+        assert_eq!(ExclusionList::parse(list.render().as_bytes()), Ok(list), "le lecteur relit ce qui est écrit");
+    }
+
+    #[test]
+    fn la_borne_en_octets_est_exacte() {
+        let mut list = ExclusionList::default();
+        // En-tête (21 octets) + 63 lignes de 1 024 caractères + une 64e qui complète à 65 536 exactement.
+        for n in 0..63 {
+            assert_eq!(list.add(entry(n, 1024, 'a')), Ok(true));
+        }
+        let used = list.render().len();
+        let room = MAX_FILE_BYTES - used;
+        assert_eq!(list.add(entry(63, room - 1, 'a')), Ok(true), "exactement la borne : accepté");
+        assert_eq!(list.render().len(), MAX_FILE_BYTES);
+        assert!(ExclusionList::parse(list.render().as_bytes()).is_ok());
+
+        let mut one_more = ExclusionList::default();
+        for n in 0..63 {
+            one_more.add(entry(n, 1024, 'a')).expect("ligne");
+        }
+        assert_eq!(one_more.add(entry(63, room, 'a')), Err(ExclusionError::Full), "un octet de trop : refusé");
+        assert_eq!(one_more.entries().len(), 63, "la liste n'a pas changé");
+    }
 }
