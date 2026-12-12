@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
-use crate::data::{Change, Data, PanelNote, fault_code};
+use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
@@ -114,6 +114,15 @@ fn hwnd_of(window: &slint::Window) -> Option<HWND> {
             _ => None,
         })
         .flatten()
+}
+
+/// Ouvre le dossier des données d'Utsushi dans l'explorateur. Le chemin vient de `%LOCALAPPDATA%`, jamais d'un fichier
+/// de l'utilisateur, et il est passé comme un seul argument : aucune ligne de commande construite à la main.
+fn open_folder(dir: &std::path::Path) {
+    let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|root| root.is_absolute()) else {
+        return;
+    };
+    let _ = std::process::Command::new(root.join("explorer.exe")).arg(dir).spawn();
 }
 
 fn rect_of(hwnd: HWND) -> Rect {
@@ -266,6 +275,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         pending: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
+        excluded_note: Cell::new(ExclusionNote::None),
         first_use_hidden: Cell::new(false),
         fault_hidden: Cell::new(false),
         storage_notice_hidden: Cell::new(false),
@@ -314,6 +324,8 @@ struct App {
     /// Les chemins des lignes de la liste des récents, dans l'ordre affiché (la ligne choisie arrive par son rang).
     recent_paths: RefCell<Vec<PathBuf>>,
     note: Cell<PanelNote>,
+    /// Retour du dernier geste sur la liste des dossiers exclus (sous-lot 2.7).
+    excluded_note: Cell<ExclusionNote>,
     first_use_hidden: Cell<bool>,
     fault_hidden: Cell<bool>,
     storage_notice_hidden: Cell<bool>,
@@ -644,6 +656,50 @@ impl App {
                 }
             }
         });
+        self.main.on_add_excluded({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.add_excluded();
+                }
+            }
+        });
+        self.main.on_remove_excluded({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with(&weak) {
+                    let note = usize::try_from(index)
+                        .map_or(ExclusionNote::NotAFolder, |index| app.data.borrow_mut().remove_exclusion(index));
+                    app.after_exclusion(note);
+                }
+            }
+        });
+        self.main.on_retry_excluded({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.data.borrow_mut().reload_exclusions();
+                    app.after_exclusion(ExclusionNote::None);
+                }
+            }
+        });
+        self.main.on_open_data_folder({
+            let weak = weak.clone();
+            move || {
+                if let Some(dir) = with(&weak).and_then(|app| app.data.borrow().data_dir()) {
+                    open_folder(&dir);
+                }
+            }
+        });
+        self.main.on_clear_resume({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let done = app.data.borrow_mut().clear_resume();
+                    app.after_erase(done);
+                }
+            }
+        });
         self.main.on_erase_history({
             let weak = weak.clone();
             move || {
@@ -716,6 +772,27 @@ impl App {
 
     fn after_erase(&self, done: bool) {
         self.note.set(if done { PanelNote::Erased } else { PanelNote::SaveFailed });
+        self.excluded_note.set(ExclusionNote::None);
+        self.sync_data();
+    }
+
+    /// « Ajouter un dossier... » : dialogue de dossier de Windows, puis la liste d'exclusion (C93, C95). Le chemin
+    /// choisi n'est ni journalisé ni mis dans un message : seul un code est montré.
+    fn add_excluded(&self) {
+        let title = self.main.global::<Texts>().get_dialog_pick_folder().to_string();
+        match dialog::pick_folder(Some(self.main_hwnd), &title) {
+            Ok(Some(dir)) => {
+                let note = self.data.borrow_mut().add_exclusion(&dir);
+                self.after_exclusion(note);
+            }
+            Ok(None) => {}
+            Err(_) => self.after_exclusion(ExclusionNote::NotAFolder),
+        }
+    }
+
+    fn after_exclusion(&self, note: ExclusionNote) {
+        self.excluded_note.set(note);
+        self.note.set(PanelNote::None);
         self.sync_data();
     }
 
@@ -724,6 +801,7 @@ impl App {
         let Some(change) = Change::from_panel(name, value) else { return };
         let saved = self.data.borrow_mut().apply(change);
         self.note.set(saved.into());
+        self.excluded_note.set(ExclusionNote::None);
         self.apply_preferences();
         self.sync_data();
     }
@@ -776,6 +854,10 @@ impl App {
         let fault = if self.fault_hidden.get() { None } else { data.fault() };
         main.set_fault_code(fault_code(fault));
         main.set_recents_enabled(data.recents_enabled());
+        let excluded: Vec<slint::SharedString> = data.exclusions().into_iter().map(Into::into).collect();
+        main.set_excluded(ModelRc::new(VecModel::from(excluded)));
+        main.set_excluded_note(self.excluded_note.get().code());
+        main.set_excluded_unreadable(data.exclusions_unreadable());
         let items = data.recents();
         let rows: Vec<RecentRow> = items
             .iter()
