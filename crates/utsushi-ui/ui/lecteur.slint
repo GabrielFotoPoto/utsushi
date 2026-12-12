@@ -4,6 +4,7 @@
 import { Theme } from "theme.slint";
 import { Button, Focus, SeekBar } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
+import { GotoRow } from "temps.slint";
 import { Texts } from "texts.slint";
 
 export { Focus, RecentRow, Theme, Texts }
@@ -48,6 +49,16 @@ export component MainWindow inherits Window {
     in property <string> notice-resume;
     in property <int> notice-lines: 0;
     in property <bool> cursor-hidden: false;
+
+    // --- Navigation dans le temps (sous-lot 2.3) ---
+    // Boite « Aller a un temps » ouverte, son message (0 aucun, 1 pas un temps, 2 hors bornes) et la saisie refusee.
+    in property <bool> goto-open: false;
+    in property <int> goto-error-code: 0;
+    in property <string> goto-error-input;
+    in property <string> goto-duration-text: "00:00";
+    // Le temps de droite est le temps restant (`duration-text` vaut alors « -mm:ss »).
+    in property <bool> remaining: false;
+    callback goto-submit(string);
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
     in property <bool> prefs-open: false;
@@ -271,6 +282,11 @@ export component MainWindow inherits Window {
             if !root.fullscreen && !root.prefs-open : VerticalLayout {
                 padding: Theme.spacing;
                 spacing: Theme.spacing / 2;
+                // La boite se ferme (Echap, Annuler, temps accepte) : le focus revient a la position (maquette).
+                property <bool> goto-shown: root.goto-open;
+                changed goto-shown => {
+                    if (!self.goto-shown && root.screen == 2) { main-seek.take-focus(); }
+                }
                 HorizontalLayout {
                     spacing: Theme.spacing;
                     Text {
@@ -281,7 +297,7 @@ export component MainWindow inherits Window {
                         min-width: 4.5rem;
                         accessible-role: none;
                     }
-                    SeekBar {
+                    main-seek := SeekBar {
                         name: "position";
                         horizontal-stretch: 1;
                         enabled: root.screen == 2;
@@ -290,14 +306,38 @@ export component MainWindow inherits Window {
                         value: root.position-seconds;
                         seek-to(seconds) => { root.seek-to(seconds); }
                     }
-                    Text {
-                        text: root.duration-text;
-                        color: Theme.text;
-                        font-size: Theme.font-size;
-                        vertical-alignment: center;
-                        min-width: 4.5rem;
-                        accessible-role: none;
+                    // Temps de droite : un clic le bascule entre la duree et le temps restant (souligne, C80).
+                    Rectangle {
+                        min-width: max(4.5rem, right-time.preferred-width);
+                        right-time := Text {
+                            text: root.duration-text;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        if root.remaining : Rectangle {
+                            x: 0px;
+                            y: parent.height / 2 + Theme.font-size * 0.7;
+                            width: right-time.preferred-width;
+                            height: 1px;
+                            background: Theme.text;
+                        }
+                        TouchArea {
+                            enabled: root.screen == 2;
+                            accessible-role: button;
+                            accessible-label: root.remaining ? Texts.show-duration : Texts.show-remaining;
+                            accessible-action-default => { root.action("toggle-remaining"); }
+                            clicked => { root.action("toggle-remaining"); }
+                        }
                     }
+                }
+                if root.goto-open : GotoRow {
+                    duration-text: root.goto-duration-text;
+                    error-code: root.goto-error-code;
+                    error-input: root.goto-error-input;
+                    submit(text) => { root.goto-submit(text); }
+                    cancel => { root.action("close-goto"); }
                 }
                 HorizontalLayout {
                     spacing: Theme.spacing;

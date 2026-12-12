@@ -116,8 +116,10 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     focus_survives_the_disappearance_of_a_control(&main, &wiring);
     the_video_area_is_never_a_focus_stop(&main);
     clearing_the_recents_asks_first(&main);
+    the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     languages_switch_hot_and_never_show_an_empty_text(&main);
+    the_goto_texts_follow_the_language(&main);
 }
 
 // --- C21 ---------------------------------------------------------------------------------------------------------
@@ -268,6 +270,104 @@ fn clearing_the_recents_asks_first(main: &MainWindow) {
     go_to("clear-recents");
 
     main.set_recents(slint::ModelRc::default());
+}
+
+/// Boîte « Aller à un temps » (2.3, C21) : le champ prend le focus à l'ouverture, Tab parcourt le champ, « Aller » et
+/// « Annuler » avant le reste de la barre, Entrée envoie la saisie, Échap et Ctrl+T remontent à la table, un chiffre
+/// tapé reste dans le champ, et la fermeture rend le focus à la position.
+fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: &Wiring) {
+    let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = submitted.clone();
+    main.on_goto_submit(move |text| sink.borrow_mut().push(text.to_string()));
+    main.set_screen(2);
+    // `changed screen` rend le focus à la fenêtre : la boîte s'ouvre après, comme dans l'application.
+    assert_eq!(focused_main(main), "window");
+    main.set_goto_open(true);
+    // Sans écran, rien ne dessine : un événement de pointeur fait créer la rangée (en vrai, c'est l'image suivante).
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    assert_eq!(focused_main(main), "goto-field", "le champ prend le focus à l'ouverture");
+
+    // Les touches de saisie restent dans le champ : la table ne les voit pas.
+    wiring.received.borrow_mut().clear();
+    for text in ["0", "1", ":", "3", "0"] {
+        press(main.window(), text);
+    }
+    assert!(wiring.received.borrow().is_empty(), "la saisie ne doit pas arriver à la table : {:?}", wiring.received);
+    // Entrée valide : la saisie part au programme.
+    press(main.window(), Key::Return);
+    assert_eq!(*submitted.borrow(), ["01:30"]);
+
+    // Échap et Ctrl+T ne sont pas lus par le champ : ils remontent à la table d'actions.
+    for (text, ctrl) in [(SharedString::from(Key::Escape), false), (SharedString::from("t"), true)] {
+        wiring.received.borrow_mut().clear();
+        if ctrl {
+            main.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        }
+        press(main.window(), text.clone());
+        if ctrl {
+            main.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        }
+        assert!(
+            wiring.received.borrow().iter().any(|received| *received == text.as_str()),
+            "{text:?} doit arriver à la table"
+        );
+    }
+
+    // L'ordre de Tab : la position, puis la boîte, puis le reste de la barre.
+    assert_eq!(
+        tab_cycle(main, 12),
+        ["position", "goto-field", "goto-go", "goto-cancel", "open", "play-pause", "preferences", "fullscreen"]
+    );
+
+    // « Annuler » ferme par l'action de la table, jamais par une touche lue ici.
+    let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = actions.clone();
+    main.on_action(move |name| seen.borrow_mut().push(name.to_string()));
+    main.invoke_focus_window();
+    while focused_main(main) != "goto-cancel" {
+        press(main.window(), Key::Tab);
+    }
+    press(main.window(), Key::Return);
+    assert_eq!(*actions.borrow(), ["close-goto"]);
+
+    // La boîte se ferme : le focus revient à la position (jamais perdu).
+    main.set_goto_open(false);
+    assert_eq!(focused_main(main), "position", "le focus revient à la position");
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"]);
+    main.set_screen(0);
+}
+
+fn the_goto_texts_follow_the_language(main: &MainWindow) {
+    let texts = main.global::<Texts>();
+    Language::French.apply().expect("français");
+    assert_eq!(texts.get_goto_label(), "Aller à");
+    assert_eq!(texts.invoke_goto_hint("02:30".into()), "Durée : 02:30");
+    assert_eq!(
+        texts.invoke_goto_error(1, "abc".into(), "02:30".into()),
+        "« abc » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm:ss."
+    );
+    assert_eq!(
+        texts.invoke_goto_error(2, "99:00".into(), "02:30".into()),
+        "« 99:00 » dépasse la durée du fichier (02:30). Saisissez un temps entre 00:00 et 02:30."
+    );
+    Language::English.apply().expect("anglais");
+    assert_eq!(texts.get_goto_label(), "Go to");
+    assert_eq!(texts.invoke_goto_hint("02:30".into()), "Duration: 02:30");
+    for code in [1, 2] {
+        let english = texts.invoke_goto_error(code, "99:00".into(), "02:30".into());
+        assert!(english.contains("99:00") && !english.contains('«') && !english.contains('{'), "{english}");
+    }
+    assert!(texts.invoke_goto_error(2, "99:00".into(), "02:30".into()).contains("02:30"));
+    for text in [
+        texts.get_goto_go(),
+        texts.get_goto_field(),
+        texts.get_goto_placeholder(),
+        texts.get_show_remaining(),
+        texts.get_show_duration(),
+    ] {
+        assert!(!text.trim().is_empty());
+    }
+    Language::French.apply().expect("français");
 }
 
 fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
