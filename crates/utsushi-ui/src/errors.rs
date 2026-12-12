@@ -33,10 +33,14 @@ pub enum ErrorKind {
     Internal,
     /// Un composant (analyse ou décodage) parle une autre version du protocole : arrêté, sans négociation (2.1, C44).
     Incompatible,
+    /// Le dossier du fichier ne peut pas être lu pour trouver le suivant ou le précédent (2.4, C82).
+    FolderUnreadable,
+    /// L'Explorateur n'a pas pu montrer le fichier (2.4, C83).
+    LocationFailed,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 13] = [
+    pub const ALL: [ErrorKind; 15] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -50,6 +54,8 @@ impl ErrorKind {
         ErrorKind::DisplayFault,
         ErrorKind::Internal,
         ErrorKind::Incompatible,
+        ErrorKind::FolderUnreadable,
+        ErrorKind::LocationFailed,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -69,6 +75,8 @@ impl ErrorKind {
             ErrorKind::DisplayFault => "display-fault",
             ErrorKind::Internal => "internal",
             ErrorKind::Incompatible => "incompatible",
+            ErrorKind::FolderUnreadable => "folder-unreadable",
+            ErrorKind::LocationFailed => "location-failed",
         }
     }
 
@@ -123,6 +131,14 @@ impl ErrorKind {
             ErrorKind::Incompatible => (
                 "Composant incompatible",
                 "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier.",
+            ),
+            ErrorKind::FolderUnreadable => (
+                "Dossier illisible",
+                "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert.",
+            ),
+            ErrorKind::LocationFailed => (
+                "Emplacement impossible à ouvrir",
+                "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert.",
             ),
         }
     }

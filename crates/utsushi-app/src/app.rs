@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +41,8 @@ use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
+use crate::folder::{self, Direction};
+use crate::location;
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -515,6 +517,10 @@ impl App {
                     self.sync_data();
                 }
                 Effect::FocusBar => self.focus_bar(),
+                Effect::NextFile => self.open_neighbor(Direction::Next),
+                Effect::PreviousFile => self.open_neighbor(Direction::Previous),
+                Effect::OpenLocation => self.open_location(),
+                Effect::CloseFile => self.close_file(),
             }
         }
         self.refresh();
@@ -563,6 +569,50 @@ impl App {
         };
         *self.pending.borrow_mut() = Some(path.clone());
         self.send(EngineCommand::Open { path, serial });
+        self.apply(effects);
+    }
+
+    // --- Fichier suivant, précédent, emplacement, fermer (sous-lot 2.4) -------------------------------------------------
+
+    /// Le fichier affiché ; le champ `file`, pas `current` qui se vide à la fin du flux alors que l'image reste.
+    fn shown_file(&self) -> Option<PathBuf> {
+        self.file.borrow().path().map(Path::to_path_buf)
+    }
+
+    /// Une erreur lisible sans quitter le fichier affiché (C82, C83) : jamais le chemin dans le message.
+    fn report(&self, kind: utsushi_ui::ErrorKind) {
+        let effects = self.model.borrow_mut().report(utsushi_ui::UserError::new(kind));
+        self.apply(effects);
+    }
+
+    /// Ouvre le voisin du fichier affiché dans son dossier : par le chemin d'ouverture ordinaire (C42, reprise,
+    /// récents, filtre d'exclusion de 2.7). Au bout de la liste, rien ne se passe (C81).
+    fn open_neighbor(&self, direction: Direction) {
+        let Some(path) = self.shown_file() else { return };
+        match folder::neighbor(&path, direction) {
+            Ok(Some(neighbor)) => self.open_path(neighbor),
+            Ok(None) => {}
+            Err(error) => self.report(error.kind()),
+        }
+    }
+
+    fn open_location(&self) {
+        let Some(path) = self.shown_file() else { return };
+        if let Err(error) = location::reveal(&path) {
+            self.report(error.kind());
+        }
+    }
+
+    /// Ferme le fichier sans quitter le lecteur (C84) : la reprise est enregistrée comme à tout changement de fichier,
+    /// le décodeur est arrêté, l'anti-veille libéré par le rafraîchissement, et la fenêtre revient à l'accueil.
+    fn close_file(&self) {
+        self.leave_current();
+        self.file.borrow_mut().closed();
+        self.pending.borrow_mut().take();
+        self.send(EngineCommand::Close);
+        let effects = self.model.borrow_mut().closed();
+        self.set_notice(None, None);
+        self.sync_data();
         self.apply(effects);
     }
 
@@ -875,7 +925,8 @@ impl App {
         let (screen, error_kind) = match model.screen() {
             Screen::Empty => (0, ""),
             Screen::Opening => (1, ""),
-            Screen::Video => (2, ""),
+            // Une erreur de 2.4 (dossier illisible) recouvre la vidéo ouverte sans la fermer.
+            Screen::Video => model.error().map_or((2, ""), |error| (3, error.kind.id())),
             Screen::Error(error) => (3, error.kind.id()),
         };
         let main = &self.main;
@@ -906,10 +957,11 @@ impl App {
             bar.set_duration_text(right_text.as_str().into());
         }
         main.set_prefs_open(model.preferences_open());
-        self.show_video(model.has_video() && !model.preferences_open());
-        let was_open = self.prefs_were_open.replace(model.preferences_open());
-        if was_open && !model.preferences_open() {
-            // Le panneau se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
+        let covered = model.preferences_open() || model.notice_shown();
+        self.show_video(model.has_video() && !covered);
+        let was_open = self.prefs_were_open.replace(covered);
+        if was_open && !covered {
+            // Le panneau (ou l'erreur posée sur la vidéo) se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
             main.invoke_focus_window();
             if let Some(engine) = self.engine.borrow().as_ref() {
                 let size = self.video_size();

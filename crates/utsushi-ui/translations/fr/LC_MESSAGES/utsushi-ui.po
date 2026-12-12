@@ -399,3 +399,15 @@ msgstr "Le fichier de préférences contient une valeur hors des bornes."
 
 msgid "Lecture reprise à {}."
 msgstr "Lecture reprise à {}."
+
+msgid "Dossier illisible"
+msgstr "Dossier illisible"
+
+msgid "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."
+msgstr "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."
+
+msgid "Emplacement impossible à ouvrir"
+msgstr "Emplacement impossible à ouvrir"
+
+msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+msgstr "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."

@@ -75,6 +75,8 @@ export global Texts {
         if (kind == "decoder-fault") { return @tr("" => "La lecture a été arrêtée"); }
         if (kind == "display-fault") { return @tr("" => "L'affichage a rencontré une erreur"); }
         if (kind == "incompatible") { return @tr("" => "Composant incompatible"); }
+        if (kind == "folder-unreadable") { return @tr("" => "Dossier illisible"); }
+        if (kind == "location-failed") { return @tr("" => "Emplacement impossible à ouvrir"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -91,6 +93,8 @@ export global Texts {
         if (kind == "decoder-fault") { return @tr("" => "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."); }
         if (kind == "display-fault") { return @tr("" => "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."); }
         if (kind == "incompatible") { return @tr("" => "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier."); }
+        if (kind == "folder-unreadable") { return @tr("" => "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."); }
+        if (kind == "location-failed") { return @tr("" => "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 
