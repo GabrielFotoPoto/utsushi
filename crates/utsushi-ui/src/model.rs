@@ -8,12 +8,18 @@ use std::time::Duration;
 
 use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
 use crate::errors::UserError;
+use crate::temps::{TimeError, parse_time, right_time_text};
 
 /// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
 pub const STEP_US: i64 = 5_000_000;
 /// Un seek ne vise jamais exactement la fin : une cible à la durée donne `Eos` sans image. La dernière image
 /// reste atteignable à 100 ms près.
 pub const END_GUARD_US: i64 = 100_000;
+/// Les deux sauts de plus que le pas de 5 s (D14 : fixes, sans réglage au lot 2).
+pub const MEDIUM_STEP_US: i64 = 30_000_000;
+pub const LONG_STEP_US: i64 = 300_000_000;
+/// Au plus ce nombre de caractères de la saisie refusée est recopié dans le message d'erreur.
+const GOTO_ECHO_CHARS: usize = 32;
 /// Deux clics espacés d'au plus ce délai forment un double clic (valeur courante de Windows : 500 ms).
 pub const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 
@@ -90,6 +96,14 @@ pub enum Effect {
     CloseFile,
 }
 
+/// Pourquoi la saisie de la boîte « Aller à un temps » est refusée, avec une copie bornée de ce qui a été saisi
+/// (le message la cite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GotoError {
+    pub kind: TimeError,
+    pub input: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ClickSnapshot {
     at: Duration,
@@ -113,6 +127,10 @@ pub struct Model {
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
     notice: Option<UserError>,
+    goto_open: bool,
+    goto_error: Option<GotoError>,
+    /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
+    remaining: bool,
 }
 
 impl Model {
@@ -130,6 +148,9 @@ impl Model {
             seek_serial: 0,
             click: None,
             notice: None,
+            goto_open: false,
+            goto_error: None,
+            remaining: false,
         }
     }
 
@@ -201,6 +222,26 @@ impl Model {
         &self.table
     }
 
+    /// La boîte « Aller à un temps » est ouverte (dans la barre : la lecture continue).
+    pub fn goto_open(&self) -> bool {
+        self.goto_open
+    }
+
+    /// Le message de la dernière saisie refusée ; la boîte reste ouverte avec la saisie.
+    pub fn goto_error(&self) -> Option<&GotoError> {
+        self.goto_error.as_ref()
+    }
+
+    /// Le temps de droite est le temps restant.
+    pub fn remaining(&self) -> bool {
+        self.remaining
+    }
+
+    /// Le temps de droite de la barre : la durée, ou « -mm:ss » en mode temps restant (C80).
+    pub fn right_time_text(&self) -> String {
+        right_time_text(self.position_us, self.duration_us, self.remaining)
+    }
+
     /// Le panneau des préférences remplace la zone vidéo (maquette, choix 5) : tant qu'il est ouvert, la souris
     /// et le clavier de lecture n'ont aucun effet (C40).
     pub fn preferences_open(&self) -> bool {
@@ -215,6 +256,10 @@ impl Model {
 
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
+        if on {
+            // La barre du plein écran n'a pas de champ de saisie (hors cadrage de 2.3).
+            self.close_goto();
+        }
         self.fullscreen = on;
         self.bar_focused = false;
     }
@@ -223,6 +268,7 @@ impl Model {
         ContextState {
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
+            goto_shown: self.goto_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
         }
@@ -269,6 +315,19 @@ impl Model {
             ActionId::PlayPause => self.play_pause(),
             ActionId::Back => self.seek_by(-STEP_US),
             ActionId::Forward => self.seek_by(STEP_US),
+            ActionId::BackMedium => self.seek_by(-MEDIUM_STEP_US),
+            ActionId::ForwardMedium => self.seek_by(MEDIUM_STEP_US),
+            ActionId::BackLong => self.seek_by(-LONG_STEP_US),
+            ActionId::ForwardLong => self.seek_by(LONG_STEP_US),
+            ActionId::GotoTime => self.open_goto(),
+            ActionId::CloseGoto => {
+                self.close_goto();
+                Vec::new()
+            }
+            ActionId::ToggleRemaining => {
+                self.remaining = !self.remaining;
+                Vec::new()
+            }
             ActionId::Start => self.seek_to(0),
             ActionId::End => self.seek_to(self.last_target()),
             ActionId::ToggleFullscreen => {
@@ -375,6 +434,7 @@ impl Model {
             self.wants_playing = false;
             effects.push(Effect::Pause);
         }
+        self.close_goto();
         self.notice = Some(error);
         effects
     }
@@ -388,6 +448,7 @@ impl Model {
 
     fn reset_for_new_file(&mut self) -> Vec<Effect> {
         self.notice = None;
+        self.close_goto();
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -408,6 +469,7 @@ impl Model {
             return Vec::new();
         }
         let mut effects = Vec::new();
+        self.close_goto();
         if self.fullscreen {
             self.set_fullscreen(false);
             effects.push(Effect::SetFullscreen(false));
@@ -419,6 +481,38 @@ impl Model {
         self.preferences_open = true;
         effects.push(Effect::OpenPreferences);
         effects
+    }
+
+    /// Ouvre la boîte « Aller à un temps » dans la barre, sans toucher à la lecture. Sans vidéo, avec les préférences
+    /// ouvertes ou en plein écran (la barre du plein écran n'a pas de champ), elle ne s'ouvre pas.
+    fn open_goto(&mut self) -> Vec<Effect> {
+        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.goto_open = true;
+        }
+        Vec::new()
+    }
+
+    fn close_goto(&mut self) {
+        self.goto_open = false;
+        self.goto_error = None;
+    }
+
+    /// Valide la saisie de la boîte : un temps accepté ferme la boîte et se place comme un seek de la barre (C78) ;
+    /// un temps refusé garde la boîte ouverte avec un message, sans seek ni pause (C79).
+    pub fn submit_goto(&mut self, text: &str) -> Vec<Effect> {
+        if !self.goto_open {
+            return Vec::new();
+        }
+        match parse_time(text, self.duration_us) {
+            Ok(target_us) => {
+                self.close_goto();
+                self.seek_to(target_us)
+            }
+            Err(kind) => {
+                self.goto_error = Some(GotoError { kind, input: echo_of(text) });
+                Vec::new()
+            }
+        }
     }
 
     fn play_pause(&mut self) -> Vec<Effect> {
@@ -475,6 +569,23 @@ impl Model {
         }
         self.wants_playing = was_playing;
         vec![if was_playing { Effect::Resume } else { Effect::Pause }]
+    }
+}
+
+/// Copie bornée d'une saisie refusée, pour le message : ni caractère de contrôle ni caractère invisible ou de sens
+/// d'écriture (la saisie vient d'un champ de texte, donc de l'utilisateur ou d'un collage).
+fn echo_of(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let clean: String = text.trim().chars().filter(|c| !hidden(*c)).collect();
+    if clean.chars().count() > GOTO_ECHO_CHARS {
+        let mut cut: String = clean.chars().take(GOTO_ECHO_CHARS).collect();
+        cut.push('…');
+        cut
+    } else {
+        clean
     }
 }
 
@@ -931,6 +1042,20 @@ mod tests {
         assert!(!empty.notice_shown());
         empty.perform(ActionId::DismissError);
         assert_eq!(empty.screen(), &Screen::Empty);
+    }
+
+    #[test]
+    fn given_the_goto_box_open_when_an_error_is_reported_then_the_box_closes_and_cannot_reopen_until_dismissed() {
+        let mut m = playing_model();
+        m.perform(ActionId::GotoTime);
+        assert!(m.goto_open());
+        m.report(UserError::new(ErrorKind::Missing));
+        assert!(!m.goto_open());
+        m.perform(ActionId::GotoTime);
+        assert!(!m.goto_open(), "pas de boîte sous l'erreur");
+        m.perform(ActionId::DismissError);
+        m.perform(ActionId::GotoTime);
+        assert!(m.goto_open());
     }
 
     #[test]

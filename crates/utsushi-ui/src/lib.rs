@@ -15,6 +15,7 @@ pub mod idle;
 pub mod model;
 pub mod power;
 pub mod seek;
+pub mod temps;
 pub mod theme;
 pub mod wheel;
 
