@@ -157,6 +157,7 @@ fn given_un_nom_de_piste_avec_controles_bidi_et_utf8_invalide_when_on_sonde_then
     let dangereux: &[(&[u8], &str)] = &[
         (b"Piste\x07\x1B[31m rouge\0", "Piste[31m rouge"),
         ("A\u{202E}B\u{2066}C\u{200F}D\0".as_bytes(), "ABCD"),
+        ("a\u{200B}b\u{200D}c\u{2060}d\u{2064}e\u{FEFF}f\0".as_bytes(), "abcdef"),
         (b"Titre\xFF\xFEfin\0", "Titre\u{FFFD}\u{FFFD}fin"),
         (b"ligne1\r\nligne2\0 apres le nul", "ligne1ligne2"),
         (b"..\\..\\Windows\\secret.mp4\0", "..\\..\\Windows\\secret.mp4"),
