@@ -1,6 +1,6 @@
-# Protocole IPC d'Utsushi (version 1)
+# Protocole IPC d'Utsushi (version 2)
 
-Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 8 et 13).
+Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
 ## Trame
 
@@ -8,43 +8,67 @@ Contrat entre le processus principal et ses deux fils (analyse, décodage). Code
 [longueur u32][étiquette u8][charge]      entiers petit-boutiens
 ```
 
-La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (256 octets), la trame est refusée sans lire plus. La charge est lue dans un tampon fixe : aucune allocation ne dépend d'une valeur du message. Chaque type a une charge de forme fixe (sauf `PoolInit`, dont le nombre de poignées et la longueur du nom sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
+La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (16 Kio), la trame est refusée sans lire plus. Seule la **sonde** peut dépasser `MAX_CONTROL_FRAME_LEN` (256 octets) : pour tout autre message, une trame plus longue est refusée dès que son étiquette est lue, avant la charge. Une trame de 256 octets au plus est lue dans un tampon fixe ; la seule allocation qui dépend du message est celle d'une sonde longue, après vérification de l'étiquette et de la borne de 16 Kio. Chaque type a une charge de forme fixe (sauf `PoolInit` et `Probe`, dont les nombres et les longueurs sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
 
 ## Messages
 
 | Étiquette | Message | Sens | Charge (après l'étiquette) | Trame |
 |---|---|---|---|---|
 | 1 | `Hello { role }` | les deux | marqueur `UTSU` (4), version u16, rôle u8 (1 principal, 2 analyse, 3 décodage) | 12 |
-| 2 | `Open { epoch, file_handle, start_us }` | principal vers fils | u32, u64, i64 | 25 |
-| 3 | `Probe(ProbeInfo)` | analyse vers principal | durée ms u64, largeur u32, hauteur u32, codec u8, pistes u8 | 23 |
-| 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 46 à 229 |
+| 2 | `Open { epoch, file_handle, start_us }` | principal vers fils, **une seule fois** | u32, u64, i64 | 25 |
+| 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 16 à 13 791 |
+| 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), **format de pixel u8, SAR (u16, u16), rotation u8**, nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 52 à 235 |
 | 5 | `FrameReady { epoch, slot, fence_val, pts_us }` | décodage vers principal | u32, u32, u64, i64 | 29 |
 | 6 | `FrameRelease { epoch, slot, fence_val }` | principal vers décodage | u32, u32, u64 | 21 |
 | 7 | `Eos { epoch }` | décodage vers principal | u32 | 9 |
 | 8 | `Error { code }` | fils vers principal | code u8 | 6 |
+| 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
+| 10 | `Step { epoch }` (réservé, 2.9) | principal vers décodage | u32 | 9 |
+| 11 | `Rate { epoch, rate_permille }` (réservé, 2.14) | principal vers décodage | u32, u16 (250 à 4000 ; 1000 = vitesse normale) | 11 |
+| 12 | `Stats { epoch }` (réservé, 2.16) | principal vers décodage | u32 | 9 |
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
-**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Le seul texte du contrat est le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` : ni `\`, ni `/`, ni `:`. `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`) : le texte lisible est choisi par le principal.
+**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`) : le texte lisible est choisi par le principal.
+
+### Sonde (`Probe`)
+
+```
+durée ms u64
+vidéo u8 : 0 = aucune piste vidéo (audio seul), 1 = suivi de
+    largeur u32, hauteur u32, codec u8, format de pixel u8, SAR (u16 u16), rotation u8
+nombre de pistes u8, puis par piste : nature u8, langue (3 octets), longueur u8, titre
+nombre de chapitres u8, puis par chapitre : début ms u64, longueur u8, titre
+```
+
+- **Pas de vidéo** : `video` absent. Un fichier **audio seul** est une sonde valide du contrat (préparation du futur lot son) ; le lecteur actuel la refuse avec `Unsupported` (`map::check_probe`) tant que le son n'est pas lu.
+- **Format de pixel** : `Unknown` (0) quand la sonde ne le sait pas (elle ne lit pas la configuration du codec), `Nv12` (1), `P010` (2). Le décodeur annonce toujours le format réel dans `PoolInit` (jamais `Unknown`). **P010 est déclarable mais refusé** par le principal (`map::check_pool` : `Unsupported`) tant qu'il n'est pas rendu (C49).
+- **SAR** : deux entiers 16 bits non nuls, rapport entre 1/16 et 16 ; 0:0 sur le fil veut dire « inconnu » (`None`). Un seul des deux nul, ou un rapport hors bornes, est une trame invalide. Un producteur qui lit un SAR douteux dans un fichier l'ignore (`Sar::from_ratio`) au lieu de le transmettre.
+- **Rotation** : `Deg0` (0), `Deg90` (1), `Deg180` (2), `Deg270` (3), dans le sens horaire. Portée par le contrat, **pas appliquée à l'affichage** (lot 3, #74).
+- **Pistes** : nature (`Video` 1, `Audio` 2, `Subtitle` 3, `Other` 4), langue ISO 639-2 en trois lettres minuscules ou trois zéros (inconnue), titre.
+- **Chapitres** : début en millisecondes (de 0 à 7 jours), dans l'ordre croissant, titre.
+- **Titres** (`Title`) : UTF-8, 64 octets au plus, **sans caractère de contrôle** (C0, C1), **sans séparateur de ligne ou de paragraphe** (U+2028, U+2029), **sans marque ni isolat BiDi** (U+061C, U+200E, U+200F, U+202A à U+202E, U+2066 à U+2069). Règle du principal : **refus** (`InvalidField("title")`, le fils est arrêté), aucune correction. Règle du producteur (le processus d'analyse) : **assainissement** (`Title::sanitized`) : retrait des caractères interdits puis coupe à 64 octets sur une frontière de caractère. Un `Title` ne peut pas être construit hors règle, et son `Debug` n'écrit que la longueur : le texte d'un fichier n'entre jamais dans un journal. Le texte ne doit être affiché qu'en texte brut, jamais interprété (chemin, format, balise).
 
 ## Bornes (`utsushi_ipc::limits`)
 
 | Champ | Borne |
 |---|---|
-| Trame | 1 à 256 octets |
+| Trame | 1 à 16 384 octets pour la sonde, 1 à 256 pour tout autre message |
 | Poignée (`file_handle`, textures, fence) | 1 à 4 294 967 294 : une poignée Windows tient sur 32 bits, étendue **par zéro** (pas par signe) par le fils ; 4 294 967 295 est refusé car c'est INVALID_HANDLE_VALUE (-1) tronqué ; poignées d'un pool toutes distinctes |
 | Pool | 1 à 16 poignées, dimensions de 1 à 16 384 |
 | `slot` | inférieur à 16, puis inférieur à la taille du pool annoncé (automate) |
 | `fence_val` | non nul, puis strictement croissant (automate) ; `u64::MAX` est accepté une fois, après quoi plus aucune image ne peut passer et le fils est arrêté |
-| `start_us`, `pts_us` | 0 à 7 jours, ou -7 jours à 7 jours pour `pts_us` |
-| Sonde | durée au plus 7 jours, dimensions au plus 16 384 (toutes deux nulles ou toutes deux non nulles), au plus 64 pistes |
-| Énumérations | toute valeur inconnue est refusée (rôle, codec, matrice, code d'erreur, plage) |
+| `start_us`, `target_us`, `pts_us` | 0 à 7 jours, ou -7 jours à 7 jours pour `pts_us` |
+| Sonde | durée au plus 7 jours, dimensions de 1 à 16 384 (si vidéo), au plus 64 pistes, au plus 128 chapitres, titres de 64 octets au plus |
+| SAR | composantes non nulles, rapport de 1/16 à 16 |
+| `rate_permille` | 250 à 4000 |
+| Énumérations | toute valeur inconnue est refusée (rôle, codec, matrice, code d'erreur, plage, mode de seek, format de pixel, rotation, nature de piste) |
 
 Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'émet pas de message invalide), au décodage et à l'entrée de l'automate. Le principal **revalide** donc la sonde (C19) et les champs de `PoolInit` et `FrameReady` avant tout usage (C16, côté contrat).
 
 ## Version
 
-La version (u16, aujourd'hui 1) n'est portée que par `Hello`, premier message de chaque sens. Une autre valeur donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; il n'y a pas de négociation : le principal et ses fils sont livrés ensemble. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **2**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -55,7 +79,7 @@ Le principal tient une `Session` par fils et y fait passer chaque message envoy�
 
 Un message `Error` du fils est livré puis ferme la session (un fils en échec est relancé, pas réutilisé). Un `Error` reçu avant la poignée de main est livré aussi (un fils qui échoue à démarrer peut le dire).
 
-**Toute erreur de décodage arrête le fils (C15, à appliquer en 1.3).** Une erreur de `read_message` (longueur, étiquette inconnue, version, troncature, rupture du tube) n'est pas vue par la `Session`, qui ne reçoit que des messages décodés. L'appelant doit alors appeler `Session::close()` et tuer le fils, comme après un refus de `receive`.
+**Toute erreur de décodage arrête le fils (C15, appliqué en 1.3).** Une erreur de `read_message` (longueur, étiquette inconnue, version, troncature, rupture du tube) n'est pas vue par la `Session`, qui ne reçoit que des messages décodés. L'appelant doit alors appeler `Session::close()` et tuer le fils, comme après un refus de `receive`.
 
 ```mermaid
 stateDiagram-v2
@@ -66,10 +90,10 @@ stateDiagram-v2
     Idle --> AwaitPoolInit: envoi Open (décodage)
     AwaitProbe --> Done: reçu Probe
     AwaitPoolInit --> Streaming: reçu PoolInit (époque de l'Open)
-    Streaming --> Streaming: reçu FrameReady, envoi FrameRelease, envoi Open (seek)
+    Streaming --> Streaming: reçu FrameReady, envoi FrameRelease, envoi Seek, envoi Step Rate Stats (réservés)
     Streaming --> EndOfStream: reçu Eos
-    EndOfStream --> EndOfStream: envoi FrameRelease
-    EndOfStream --> Streaming: envoi Open (seek)
+    EndOfStream --> EndOfStream: envoi FrameRelease, envoi Step Rate Stats (réservés)
+    EndOfStream --> Streaming: envoi Seek
     AwaitMainHello --> Closed: erreur du fils ou violation
     AwaitPeerHello --> Closed: erreur du fils ou violation
     Idle --> Closed: erreur du fils ou violation
@@ -81,14 +105,18 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](diagrammes/ipc-session.drawio) (un diagramme d'états se double d'un BPMN ; le BPMN décrit la séquence et le refus, le tableau ci-dessus et le Mermaid décrivent les états exacts).
+Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](diagrammes/ipc-session.drawio) (un diagramme d'états se double d'un BPMN ; le BPMN décrit la séquence et le refus, une note y rappelle `Seek`, le tableau ci-dessus et le Mermaid décrivent les états exacts).
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos` ni `Error` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos` ni `Error` (`WrongDirection`).
+- **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
-- **Époques** : le premier `Open` fixe l'époque ; `PoolInit` doit la porter. Un seek est un nouvel `Open` avec **la même poignée de fichier** et une époque **strictement supérieure** ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Open` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
-- **Seek et textures tenues** : `Open` (seek) rend tous les emplacements **sans `FrameRelease`**. Avant de l'émettre, le principal doit avoir cessé de lire les textures qu'il tient (rendu en cours terminé ou abandonné), car le fils peut les réécrire dès qu'il traite l'`Open`. À reporter dans le sous-lot 1.6 (rendu).
+- **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
+- **`Seek` hors séquence** : avant l'`Open`, ou tant que le pool n'est pas annoncé (`AwaitPoolInit`), ou dans une session d'analyse : `OutOfSequence`. Un mode inconnu ou une cible hors bornes sont refusés au décodage.
+- **Mode de seek** : `Precise` livre d'abord une image dont le `pts` est au moins la cible (C3) ; `Keyframe` livre l'image clé qui précède la cible, sans décoder jusqu'à elle (plus rapide).
+- **Seek et textures tenues** : `Seek` rend tous les emplacements **sans `FrameRelease`**. Avant de l'émettre, le principal doit avoir cessé de lire les textures qu'il tient (rendu en cours terminé ou abandonné), car le fils peut les réécrire dès qu'il traite le `Seek` (`quiesce_for_seek`, `docs/RENDU.md`).
+- **Messages réservés** (`Step`, `Rate`, `Stats`) : acceptés par l'automate en lecture, sous l'époque courante (`EpochMismatch` sinon) ; **le décodeur répond `Error(NotSupported)` puis s'arrête**, jusqu'à 2.9, 2.14 et 2.16. Le principal n'en envoie donc pas avant.
 - **Moment du `PoolInit`** : le décodeur l'envoie après avoir lu la première image du lecteur (sa taille d'affichage et sa matrice n'étant définitives qu'alors), pas juste après l'`Open`. Le délai d'image du principal (`NoFrame`, armé à l'`Open`) couvre ce décodage complet (voir `PROCESSUS.md`).
 - **Pool** : `slot` inférieur à la taille annoncée (`SlotOutOfPool`), emplacement pas déjà tenu (`SlotBusy`), `fence_val` strictement supérieure à la précédente, toutes époques confondues (`FenceRegression`). `FrameRelease` rend un emplacement tenu avec la fence de son image (`SlotNotHeld`, `FenceMismatch`).
 - **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence.
@@ -97,10 +125,16 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 - Pas de tube, de délai ni de file : les délais (C13) et la file bornée relèvent de 1.3. L'automate compte seulement les messages périmés.
 - La comparaison de la description réelle d'une texture ouverte à l'annonce (C16, seconde moitié) relève de 1.6.
-- Pas d'automate côté fils : seul le principal, qui est la cible de l'attaque, impose la séquence.
-- Pas de Seek dédié : un seek réutilise `Open`. Si le décodage de 1.4 préfère un message `Seek`, c'est une version 2 du contrat.
+- Pas d'automate côté fils : seul le principal, qui est la cible de l'attaque, impose la séquence (le décodeur revérifie néanmoins l'unicité de l'`Open` et l'époque d'un `Seek`).
+- Aucune négociation de version ni de fonctionnalité : voir « Version ».
 - Aucune réponse du fils n'est signée ni chiffrée : un fils compromis peut mentir sur le contenu des images ; le contrat limite seulement ce que le principal accepte d'utiliser.
+- Les titres de pistes et de chapitres sont des données de fichier non fiables : le contrat garantit leur forme (UTF-8 court, sans contrôle ni BiDi), pas leur sens.
+
+## Historique des versions
+
+- **2** (sous-lot 2.1) : `Seek` distinct d'`Open` (mode précis ou image clé), un seul `Open`, format de pixel, SAR et rotation dans la sonde et le pool, sonde sans vidéo (audio seul), pistes et chapitres titrés, `MAX_FRAME_LEN` relevé à 16 Kio pour la sonde seule, messages `Step`, `Rate` et `Stats` réservés, code d'erreur `NotSupported`.
+- **1** (sous-lot 1.2) : première version.
 
 ## Tests
 
-`cargo test -p utsushi-ipc` : allers-retours, trames tronquées à chaque octet, surdimensionnées, version et marqueur inconnus, bornes champ par champ, table des transitions de l'automate (chaque message, chaque sens, chaque état), scénarios de C15 et C16, et des tests à l'aléatoire déterministes (générateur SplitMix64 maison, graine fixe, 10 000 cas par famille, automate comparé à un modèle). Un échec se rejoue à l'identique.
+`cargo test -p utsushi-ipc` : allers-retours, trames tronquées à chaque octet, surdimensionnées, version et marqueur inconnus, bornes champ par champ, table des transitions de l'automate (chaque message, chaque sens, chaque état), scénarios de C15 et C16, et des tests à l'aléatoire déterministes (générateur SplitMix64 maison, graine fixe, 10 000 cas par famille, automate comparé à un modèle). Un échec se rejoue à l'identique. `tests/v2.rs` couvre C44 à C49 au niveau du contrat. Les autres crates ont leurs tests de la version 2 : `utsushi-process` (fils d'une autre version, `Seek` hors séquence), `utsushi-analyze` (`tests/pistes.rs` : SAR, rotation, pistes, chapitres), `utsushi-media` (`tests/protocole.rs` sans GPU ; `tests/decodage.rs` avec GPU, marqués `#[ignore]`), `utsushi-app` (`map.rs`).

@@ -18,8 +18,12 @@ mod session;
 
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
 pub use error::IpcError;
-pub use message::{Codec, ColorMatrix, ErrorCode, Kind, Message, PoolInit, ProbeInfo, Role};
+pub use message::{
+    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
+    SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+};
 pub use session::{Peer, Session, State, Verdict};
 
-/// Version du protocole annoncée dans la poignée de main. Une autre valeur est refusée au décodage.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version du protocole annoncée dans la poignée de main. Une autre valeur, plus ancienne ou plus récente, est
+/// refusée au décodage (`UnsupportedVersion`) : aucune négociation, les trois binaires sont livrés ensemble (D11).
+pub const PROTOCOL_VERSION: u16 = 2;

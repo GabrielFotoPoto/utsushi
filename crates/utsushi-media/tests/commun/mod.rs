@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use std::os::windows::io::AsRawHandle;
-use utsushi_ipc::{ErrorCode, Kind, Message, Peer, PoolInit};
+use utsushi_ipc::{ErrorCode, Kind, Message, Peer, PoolInit, SeekMode};
 use utsushi_media::Runtime;
 use utsushi_media::synth::pattern::{self, BARS, Matrix};
 use utsushi_media::synth::{Spec, generate};
@@ -197,10 +197,15 @@ impl Player {
         self.child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease");
     }
 
-    /// Seek : nouvel `Open`, même poignée, époque suivante.
+    /// Seek précis : `Seek` d'époque suivante.
     pub fn seek(&mut self, start_us: i64) -> Result<(), SendError> {
+        self.seek_with(SeekMode::Precise, start_us)
+    }
+
+    /// Seek dans le mode demandé : `Seek` d'époque suivante.
+    pub fn seek_with(&mut self, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
         self.epoch += 1;
-        self.child.seek(self.epoch, start_us)
+        self.child.seek(self.epoch, mode, target_us)
     }
 
     /// Lit jusqu'à la fin du flux, contrôle chaque image et la rend ; renvoie les `pts_us` vus.
@@ -479,4 +484,47 @@ impl Viewer {
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }
+}
+
+// --- Retouche d'un fichier de synthèse -----------------------------------------------------------
+
+/// Le même MP4 avec une boîte `pasp` (SAR `horizontal`:`vertical`) ajoutée à la fin de l'entrée visuelle : l'encodeur
+/// de Media Foundation n'en écrit pas. Le `moov` doit suivre le `mdat` (c'est le cas des fichiers de synthèse) : les
+/// décalages des blocs (`stco`) ne bougent alors pas ; chaque boîte qui contient l'entrée grandit de 16 octets.
+pub fn with_pasp(mp4: &[u8], horizontal: u32, vertical: u32) -> Vec<u8> {
+    fn size_at(bytes: &[u8], at: usize) -> usize {
+        u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    }
+    /// Première boîte de type `kind` parmi les enfants qui commencent à `from` et finissent avant `end`.
+    fn find(bytes: &[u8], from: usize, end: usize, kind: &[u8; 4]) -> usize {
+        let mut at = from;
+        while at + 8 <= end {
+            if &bytes[at + 4..at + 8] == kind {
+                return at;
+            }
+            at += size_at(bytes, at);
+        }
+        panic!("boîte {} introuvable", String::from_utf8_lossy(kind));
+    }
+    let mut out = mp4.to_vec();
+    let moov = find(&out, 0, out.len(), b"moov");
+    assert!(find(&out, 0, out.len(), b"mdat") < moov, "le moov doit suivre le mdat");
+    let mut chain = vec![moov];
+    for kind in [b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        let parent = *chain.last().unwrap();
+        chain.push(find(&out, parent + 8, parent + size_at(&out, parent), kind));
+    }
+    let stsd = *chain.last().unwrap();
+    let entry = stsd + 8 + 8; // en-tête de `stsd`, version et nombre d'entrées
+    let entry_end = entry + size_at(&out, entry);
+    let mut pasp = 16u32.to_be_bytes().to_vec();
+    pasp.extend_from_slice(b"pasp");
+    pasp.extend_from_slice(&horizontal.to_be_bytes());
+    pasp.extend_from_slice(&vertical.to_be_bytes());
+    out.splice(entry_end..entry_end, pasp);
+    for at in chain.into_iter().chain([entry]) {
+        let size = size_at(&out, at) + 16;
+        out[at..at + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    }
+    out
 }

@@ -176,7 +176,10 @@ fn pas(rng: &mut Rng, s: &mut Session, m: &mut Modele, b: &mut Bilan) {
                     (true, Message::FrameRelease { epoch: epoque, slot, fence_val })
                 }
                 4 => (false, Message::Eos { epoch: epoque }),
-                _ => (true, Message::Open { epoch: epoque + rng.below(2) as u32, file_handle: 0x1A4, start_us: 0 }),
+                _ => (
+                    true,
+                    Message::Seek { epoch: epoque + rng.below(2) as u32, mode: rng.pick(SeekMode::ALL), target_us: 0 },
+                ),
             },
             _ => (false, message_aleatoire(rng)),
         }
@@ -197,7 +200,7 @@ fn pas(rng: &mut Rng, s: &mut Session, m: &mut Modele, b: &mut Bilan) {
             m.tenus[*slot as usize] = None;
             b.liberations += 1;
         }
-        (Ok(_), Message::Open { .. }) if vers_le_fils && matches!(avant, State::Streaming | State::EndOfStream) => {
+        (Ok(_), Message::Seek { .. }) if vers_le_fils && matches!(avant, State::Streaming | State::EndOfStream) => {
             m.tenus = Default::default();
             b.reouvertures += 1;
         }

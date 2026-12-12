@@ -31,10 +31,12 @@ pub enum ErrorKind {
     DisplayFault,
     /// Faute interne du lecteur.
     Internal,
+    /// Un composant (analyse ou décodage) parle une autre version du protocole : arrêté, sans négociation (2.1, C44).
+    Incompatible,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 12] = [
+    pub const ALL: [ErrorKind; 13] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -47,6 +49,7 @@ impl ErrorKind {
         ErrorKind::DecoderFault,
         ErrorKind::DisplayFault,
         ErrorKind::Internal,
+        ErrorKind::Incompatible,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -65,6 +68,7 @@ impl ErrorKind {
             ErrorKind::DecoderFault => "decoder-fault",
             ErrorKind::DisplayFault => "display-fault",
             ErrorKind::Internal => "internal",
+            ErrorKind::Incompatible => "incompatible",
         }
     }
 
@@ -115,6 +119,10 @@ impl ErrorKind {
             ErrorKind::Internal => (
                 "Erreur interne",
                 "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.",
+            ),
+            ErrorKind::Incompatible => (
+                "Composant incompatible",
+                "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier.",
             ),
         }
     }

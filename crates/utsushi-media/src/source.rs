@@ -7,17 +7,17 @@
 
 use std::sync::Arc;
 
-use utsushi_ipc::{ColorMatrix, ErrorCode};
+use utsushi_ipc::{ColorMatrix, ErrorCode, Rotation, Sar};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx, MF_E_INVALID_POSITION,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFMediaType_Video,
-    MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
-    MFVideoTransferMatrix_BT709,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
+    MFMediaType_Video, MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface};
@@ -41,6 +41,10 @@ pub struct StreamInfo {
     pub display: Region,
     pub matrix: ColorMatrix,
     pub full_range: bool,
+    /// Rapport d'aspect des pixels déclaré par le fichier, `None` s'il est absent ou hors des bornes du contrat.
+    pub sar: Option<Sar>,
+    /// Rotation d'affichage déclarée par le fichier (portée, pas appliquée : lot 3).
+    pub rotation: Rotation,
     /// Nom du décodeur, déjà réduit à l'alphabet du contrat.
     pub decoder: String,
 }
@@ -243,7 +247,33 @@ fn read_info(reader: &IMFSourceReader) -> Result<StreamInfo, Fail> {
             .map_or(ColorMatrix::Unknown, matrix_from_mf);
         let full_range =
             current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|range| range as i32 == MFNominalRange_0_255.0);
-        Ok(StreamInfo { display, matrix, full_range, decoder: decoder_name(reader) })
+        let sar = current
+            .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
+            .ok()
+            .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok()))
+            .and_then(sar_from_mf);
+        let rotation = current
+            .GetUINT32(&MF_MT_VIDEO_ROTATION)
+            .ok()
+            .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_VIDEO_ROTATION).ok()))
+            .map_or(Rotation::Deg0, rotation_from_mf);
+        Ok(StreamInfo { display, matrix, full_range, sar, rotation, decoder: decoder_name(reader) })
+    }
+}
+
+/// `MF_MT_PIXEL_ASPECT_RATIO` : numérateur dans les 32 bits de poids fort, dénominateur dans les 32 de poids faible.
+/// Un rapport nul ou hors des bornes du contrat est ignoré (`None`) : un SAR douteux ne fait pas échouer la lecture.
+pub fn sar_from_mf(packed: u64) -> Option<Sar> {
+    Sar::from_ratio((packed >> 32) as u32, packed as u32)
+}
+
+/// `MF_MT_VIDEO_ROTATION` : un nombre de degrés (0, 90, 180 ou 270) ; toute autre valeur est ignorée (`Deg0`).
+pub fn rotation_from_mf(degrees: u32) -> Rotation {
+    match degrees {
+        90 => Rotation::Deg90,
+        180 => Rotation::Deg180,
+        270 => Rotation::Deg270,
+        _ => Rotation::Deg0,
     }
 }
 
@@ -428,5 +458,35 @@ mod tests {
         assert_eq!(matrix_from_mf(MFVideoTransferMatrix_BT601.0 as u32), ColorMatrix::Bt601);
         assert_eq!(matrix_from_mf(0), ColorMatrix::Unknown);
         assert_eq!(matrix_from_mf(99), ColorMatrix::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn given_a_packed_aspect_ratio_when_read_then_it_is_reduced_and_bounded() {
+        let pack = |num: u32, den: u32| (u64::from(num) << 32) | u64::from(den);
+        assert_eq!(sar_from_mf(pack(4, 3)), Sar::new(4, 3));
+        assert_eq!(sar_from_mf(pack(1, 1)), Sar::new(1, 1));
+        assert_eq!(sar_from_mf(pack(16, 12)), Sar::new(4, 3));
+        assert_eq!(sar_from_mf(pack(0, 1)), None);
+        assert_eq!(sar_from_mf(pack(1, 0)), None);
+        assert_eq!(sar_from_mf(0), None);
+        assert_eq!(sar_from_mf(pack(1000, 1)), None, "hors des bornes du contrat : ignoré");
+        assert_eq!(sar_from_mf(u64::MAX), Sar::new(1, 1), "deux fois 4294967295 se réduit à 1:1");
+        assert_eq!(sar_from_mf(pack(u32::MAX, u32::MAX - 1)), None);
+    }
+
+    #[test]
+    fn given_a_rotation_in_degrees_when_read_then_only_quarter_turns_are_kept() {
+        assert_eq!(rotation_from_mf(0), Rotation::Deg0);
+        assert_eq!(rotation_from_mf(90), Rotation::Deg90);
+        assert_eq!(rotation_from_mf(180), Rotation::Deg180);
+        assert_eq!(rotation_from_mf(270), Rotation::Deg270);
+        for odd in [1, 45, 91, 360, 450, u32::MAX] {
+            assert_eq!(rotation_from_mf(odd), Rotation::Deg0, "{odd}");
+        }
     }
 }

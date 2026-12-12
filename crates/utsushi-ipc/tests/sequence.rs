@@ -15,6 +15,10 @@ fn open(epoch: u32) -> Message {
     Message::Open { epoch, file_handle: 0x1A4, start_us: 0 }
 }
 
+fn seek(epoch: u32) -> Message {
+    Message::Seek { epoch, mode: SeekMode::Precise, target_us: 5_000_000 }
+}
+
 fn pool(epoch: u32, n: usize) -> Message {
     Message::PoolInit(PoolInit {
         epoch,
@@ -102,7 +106,15 @@ fn attendu_envoi(peer: Peer, etat: State, kind: Kind) -> Attendu {
     match kind {
         Kind::Hello if etat == State::AwaitMainHello => Accepte,
         Kind::Open if etat == State::Idle => Accepte,
-        Kind::Open if peer == Peer::Decode && matches!(etat, State::Streaming | State::EndOfStream) => Contenu,
+        // Un seul `Open` par session : un déplacement est un `Seek` (époque contrôlée : « Contenu » pour une
+        // époque non croissante, voir plus bas ; l'exemple a une époque supérieure, donc accepté).
+        Kind::Seek if peer == Peer::Decode && matches!(etat, State::Streaming | State::EndOfStream) => Accepte,
+        // Réservés : l'exemple porte l'époque 1, qui est la courante.
+        Kind::Step | Kind::Rate | Kind::Stats
+            if peer == Peer::Decode && matches!(etat, State::Streaming | State::EndOfStream) =>
+        {
+            Accepte
+        }
         Kind::FrameRelease if peer == Peer::Decode && matches!(etat, State::Streaming | State::EndOfStream) => Contenu,
         _ => HorsSequence,
     }
@@ -170,7 +182,7 @@ fn given_chaque_etat_when_chaque_message_est_envoye_ou_recu_then_seules_les_tran
             }
         }
     }
-    assert_eq!(transitions, 2 * 8 * (7 + 6));
+    assert_eq!(transitions, 2 * 12 * (7 + 6));
 }
 
 // ---- Déroulement nominal ----------------------------------------------------------------------
@@ -339,7 +351,7 @@ fn given_un_pool_init_d_une_autre_epoque_when_recu_then_refuse() {
 fn given_un_message_d_une_epoque_anterieure_when_recu_apres_un_seek_then_jete_sans_effet() {
     let mut s = decodeur();
     s.receive(&ready(1, 0, 1)).unwrap();
-    s.send(&open(2)).unwrap();
+    s.send(&seek(2)).unwrap();
     assert_eq!(s.epoch(), Some(2));
     assert_eq!(s.held_count(), 0, "le seek rend tous les emplacements");
     assert_eq!(s.receive(&ready(1, 1, 2)), Ok(Verdict::Stale));
@@ -358,7 +370,7 @@ fn given_un_message_d_une_epoque_future_when_recu_then_refuse() {
 #[test]
 fn given_un_flot_de_messages_perimes_when_il_depasse_la_borne_then_refuse() {
     let mut s = decodeur();
-    s.send(&open(2)).unwrap();
+    s.send(&seek(2)).unwrap();
     for i in 0..MAX_STALE_MESSAGES {
         assert_eq!(s.receive(&ready(1, 0, 1 + i as u64)), Ok(Verdict::Stale), "{i}");
     }
@@ -368,23 +380,24 @@ fn given_un_flot_de_messages_perimes_when_il_depasse_la_borne_then_refuse() {
 #[test]
 fn given_un_seek_when_le_compteur_de_peremption_est_remis_a_zero_then_une_nouvelle_epoque_repart_de_zero() {
     let mut s = decodeur();
-    s.send(&open(2)).unwrap();
+    s.send(&seek(2)).unwrap();
     for i in 0..MAX_STALE_MESSAGES {
         s.receive(&ready(1, 0, 1 + i as u64)).unwrap();
     }
-    s.send(&open(3)).unwrap();
+    s.send(&seek(3)).unwrap();
     assert_eq!(s.receive(&ready(2, 0, 1)), Ok(Verdict::Stale));
 }
 
-// ---- Seek : Open répété ------------------------------------------------------------------------
+// ---- Seek (C45, C46) ---------------------------------------------------------------------------
 
 #[test]
-fn given_un_seek_when_open_est_renvoye_avec_la_meme_poignee_et_une_epoque_superieure_then_accepte() {
+fn given_un_seek_when_l_epoque_est_superieure_then_accepte_depuis_streaming_et_apres_eos() {
     let mut s = decodeur();
     s.receive(&Message::Eos { epoch: 1 }).unwrap();
     assert_eq!(s.state(), State::EndOfStream);
-    s.send(&Message::Open { epoch: 2, file_handle: 0x1A4, start_us: 5_000_000 }).unwrap();
+    s.send(&Message::Seek { epoch: 2, mode: SeekMode::Keyframe, target_us: 5_000_000 }).unwrap();
     assert_eq!(s.state(), State::Streaming);
+    assert_eq!(s.epoch(), Some(2), "l'époque est incrémentée (C45)");
     assert_eq!(s.receive(&ready(2, 0, 1)), Ok(Verdict::Deliver));
     assert_eq!(s.receive(&Message::Eos { epoch: 2 }), Ok(Verdict::Deliver));
 }
@@ -392,24 +405,89 @@ fn given_un_seek_when_open_est_renvoye_avec_la_meme_poignee_et_une_epoque_superi
 #[test]
 fn given_un_seek_when_l_epoque_n_augmente_pas_then_refuse_et_la_session_est_inchangee() {
     let mut s = decodeur();
-    assert_eq!(s.send(&open(1)), Err(IpcError::EpochNotIncreasing { current: 1, got: 1 }));
-    assert_eq!(s.send(&open(0)), Err(IpcError::EpochNotIncreasing { current: 1, got: 0 }));
+    assert_eq!(s.send(&seek(1)), Err(IpcError::EpochNotIncreasing { current: 1, got: 1 }));
+    assert_eq!(s.send(&seek(0)), Err(IpcError::EpochNotIncreasing { current: 1, got: 0 }));
     assert_eq!(s.epoch(), Some(1));
     assert_eq!(s.state(), State::Streaming);
 }
 
 #[test]
-fn given_un_seek_when_open_porte_une_autre_poignee_then_refuse() {
+fn given_un_seek_avant_open_ou_avant_le_pool_when_envoye_then_hors_sequence_et_session_inchangee() {
+    for etat in [State::AwaitMainHello, State::AwaitPeerHello, State::Idle, State::AwaitPoolInit] {
+        let mut s = session_en(Peer::Decode, etat);
+        assert_eq!(s.send(&seek(2)), Err(IpcError::OutOfSequence { message: Kind::Seek, state: etat }), "{etat:?}");
+        assert_eq!(s.state(), etat);
+    }
+}
+
+#[test]
+fn given_un_seek_when_la_session_est_celle_d_un_analyseur_then_refuse() {
+    for etat in [State::Idle, State::AwaitProbe, State::Done] {
+        assert!(matches!(session_en(Peer::Analyze, etat).send(&seek(2)), Err(IpcError::OutOfSequence { .. })));
+    }
+}
+
+#[test]
+fn given_un_second_open_when_la_lecture_est_en_cours_then_refuse_car_un_deplacement_est_un_seek() {
     let mut s = decodeur();
-    let autre = Message::Open { epoch: 2, file_handle: 0x1A8, start_us: 0 };
-    assert_eq!(s.send(&autre), Err(IpcError::DifferentFile));
+    assert_eq!(s.send(&open(2)), Err(IpcError::OutOfSequence { message: Kind::Open, state: State::Streaming }));
+    assert_eq!(s.epoch(), Some(1));
+}
+
+#[test]
+fn given_un_seek_venu_du_fils_when_recu_then_refuse_par_direction_et_session_fermee() {
+    let mut s = decodeur();
+    assert_eq!(s.receive(&seek(2)), Err(IpcError::WrongDirection(Kind::Seek)));
+    assert_eq!(s.state(), State::Closed);
+}
+
+#[test]
+fn given_un_seek_when_le_principal_tient_des_images_then_elles_sont_rendues_sans_release() {
+    let mut s = decodeur();
+    s.receive(&ready(1, 0, 1)).unwrap();
+    s.receive(&ready(1, 1, 2)).unwrap();
+    assert_eq!(s.held_count(), 2);
+    s.send(&seek(2)).unwrap();
+    assert_eq!(s.held_count(), 0);
+}
+
+// ---- Messages réservés : Step, Rate, Stats ---------------------------------------------------------
+
+#[test]
+fn given_un_message_reserve_when_la_lecture_est_en_cours_sous_l_epoque_courante_then_l_automate_l_accepte() {
+    let mut s = decodeur();
+    for msg in [Message::Step { epoch: 1 }, Message::Rate { epoch: 1, rate_permille: 500 }, Message::Stats { epoch: 1 }]
+    {
+        assert_eq!(s.send(&msg), Ok(()), "{msg:?}");
+    }
+    assert_eq!(s.state(), State::Streaming, "ils ne changent pas l'état");
+}
+
+#[test]
+fn given_un_message_reserve_when_l_epoque_est_perimee_ou_la_lecture_pas_commencee_then_refuse() {
+    let mut s = decodeur();
+    assert_eq!(s.send(&Message::Step { epoch: 0 }), Err(IpcError::EpochMismatch { expected: 1, got: 0 }));
+    assert_eq!(s.send(&Message::Stats { epoch: 2 }), Err(IpcError::EpochMismatch { expected: 1, got: 2 }));
+    let mut s = session_en(Peer::Decode, State::AwaitPoolInit);
+    assert!(matches!(s.send(&Message::Step { epoch: 1 }), Err(IpcError::OutOfSequence { .. })));
+}
+
+#[test]
+fn given_un_message_reserve_venu_du_fils_when_recu_then_refuse_par_direction() {
+    for msg in
+        [Message::Step { epoch: 1 }, Message::Rate { epoch: 1, rate_permille: 1000 }, Message::Stats { epoch: 1 }]
+    {
+        let mut s = decodeur();
+        assert_eq!(s.receive(&msg), Err(IpcError::WrongDirection(msg.kind())));
+        assert_eq!(s.state(), State::Closed);
+    }
 }
 
 #[test]
 fn given_un_seek_when_les_fences_continuent_de_croitre_then_une_fence_ancienne_reste_refusee() {
     let mut s = decodeur();
     s.receive(&ready(1, 0, 10)).unwrap();
-    s.send(&open(2)).unwrap();
+    s.send(&seek(2)).unwrap();
     assert_eq!(s.receive(&ready(2, 0, 5)), Err(IpcError::FenceRegression { last: 10, got: 5 }));
 }
 

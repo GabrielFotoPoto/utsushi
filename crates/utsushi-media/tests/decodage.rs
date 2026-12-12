@@ -11,7 +11,7 @@ mod commun;
 use std::time::{Duration, Instant};
 
 use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
-use utsushi_ipc::ColorMatrix;
+use utsushi_ipc::{ColorMatrix, SeekMode};
 use utsushi_media::synth::{Matrix, Spec, VideoCodec};
 use utsushi_process::Timeouts;
 
@@ -411,4 +411,95 @@ fn given_a_handle_that_is_not_the_announced_d3d_resource_when_imported_then_it_i
     bogus.handles[0] = 0x7777_7770;
     let error = commun::Viewer::try_open(&bogus, &player.child, fence_access).err().expect("poignée inexistante");
     assert!(error.contains("import texture"), "{error}");
+}
+
+// --- 2.1 : Seek (C45) -------------------------------------------------------------------------------------
+
+/// Durée, de l'envoi du `Seek` à la première image reçue, puis `pts_us` de cette image (rendue aussitôt).
+fn first_frame_after_seek(player: &mut Player, mode: SeekMode, target: i64, spec: &Spec) -> (Duration, i64) {
+    let started = Instant::now();
+    player.seek_with(mode, target).expect("seek");
+    let (epoch, slot, fence, pts) = expect_frame(player);
+    let elapsed = started.elapsed();
+    assert_eq!(epoch, player.epoch, "l'époque est incrémentée à chaque Seek");
+    player.check_frame(slot, fence, pts, spec, Matrix::Bt709);
+    player.release(epoch, slot, fence);
+    (elapsed, pts)
+}
+
+/// C45. GIVEN un `Seek` précis à une cible entre deux images WHEN la lecture reprend THEN la première image livrée a
+/// un `pts` d'au moins la cible (C3), l'époque est incrémentée. GIVEN un `Seek` « image clé » à la même cible THEN la
+/// première image est l'image clé qui précède la cible, donc strictement avant elle et avant l'image du seek précis.
+/// Le temps est mesuré (médiane de 15 seeks par mode) et affiché : le seuil sera fixé sur ces mesures.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_precise_and_keyframe_seeks_when_the_first_frame_arrives_then_keyframe_is_before_the_target_and_not_slower() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    let target = 5_001_234;
+    let (_, precise) = first_frame_after_seek(&mut player, SeekMode::Precise, target, &spec);
+    let (_, keyframe) = first_frame_after_seek(&mut player, SeekMode::Keyframe, target, &spec);
+    assert!(precise >= target && precise - target < 2 * 16_667, "précis : {precise} pour la cible {target}");
+    assert!(keyframe < target, "image clé : {keyframe} doit précéder la cible {target}");
+    assert!(keyframe < precise);
+    assert!(target - keyframe < 20_000_000, "l'image clé est à {} us de la cible", target - keyframe);
+
+    let median = |mode: SeekMode, player: &mut Player| {
+        let mut times: Vec<Duration> =
+            (0..15).map(|i| first_frame_after_seek(player, mode, target + i * 600_000 % 4_000_000, &spec).0).collect();
+        times.sort();
+        times[times.len() / 2]
+    };
+    let (slow, fast) = (median(SeekMode::Precise, &mut player), median(SeekMode::Keyframe, &mut player));
+    println!("médiane du premier seek : précis {slow:?}, image clé {fast:?}");
+    assert!(fast <= slow, "le seek sur image clé ({fast:?}) doit être au moins aussi rapide que le précis ({slow:?})");
+}
+
+/// C45. GIVEN un `Seek` sur image clé à 0 WHEN la lecture reprend THEN la première image est la toute première, sans
+/// erreur (aucune image antérieure à jeter).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_keyframe_seek_to_the_start_when_decoded_then_the_first_frame_comes_first() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
+    let mut player = Player::open(&video(spec), default_luid(), 2_000_000, quick());
+    player.expect_pool();
+    let (_, pts) = first_frame_after_seek(&mut player, SeekMode::Keyframe, 0, &spec);
+    assert_eq!(pts, 0);
+    assert_eq!(player.play_to_end(&spec, Matrix::Bt709).len(), 119, "les 119 images suivantes");
+}
+
+// --- 2.1 : SAR et rotation (C48) ------------------------------------------------------------------------
+
+/// C48. GIVEN un fichier écrit par Media Foundation avec rotation de 90 degrés, auquel on ajoute une boîte `pasp` de
+/// SAR 4:3 (l'encodeur n'en écrit pas), WHEN la sonde et le décodeur le lisent THEN la sonde et le pool portent les
+/// mêmes valeurs. La matrice de `tkhd` écrite par Windows confirme la convention de rotation de la sonde.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_file_with_sar_4_3_and_rotation_90_when_probed_and_decoded_then_both_carry_them() {
+    let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30).with_display((4, 3), 90);
+    let scratch = commun::Scratch::new("pasp");
+    let path = scratch.write("sar-rotation.mp4", &commun::with_pasp(&std::fs::read(video(spec)).unwrap(), 4, 3));
+    let probed = utsushi_analyze::probe(std::fs::File::open(&path).unwrap()).expect("sonde");
+    let video_info = probed.video.expect("piste vidéo");
+    assert_eq!(video_info.sar, utsushi_ipc::Sar::new(4, 3), "SAR de la sonde");
+    assert_eq!(video_info.rotation, utsushi_ipc::Rotation::Deg90, "rotation de la sonde");
+
+    let mut player = Player::open(&path, default_luid(), 0, quick());
+    let pool = player.expect_pool();
+    assert_eq!(pool.sar, utsushi_ipc::Sar::new(4, 3), "SAR du pool");
+    assert_eq!(pool.rotation, utsushi_ipc::Rotation::Deg90, "rotation du pool");
+    assert_eq!(pool.pixel_format, utsushi_ipc::PixelFormat::Nv12);
+}
+
+/// GIVEN un fichier sans SAR ni rotation déclarés (pixels carrés) WHEN il est décodé THEN le pool n'annonce pas de
+/// rotation (le SAR est 1:1 ou absent).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_plain_file_when_decoded_then_the_pool_has_no_rotation_and_square_pixels() {
+    let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    let pool = player.expect_pool();
+    assert_eq!(pool.rotation, utsushi_ipc::Rotation::Deg0);
+    assert!(pool.sar.is_none_or(|sar| sar.num == sar.den), "{:?}", pool.sar);
 }

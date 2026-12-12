@@ -10,8 +10,8 @@ Sous-lot 1.4 du [lot 1](LOT-1.md) (issue #43). Code : `crates/utsushi-media`, bi
 | Poignée de main | lit `Hello` du principal, répond `Hello` en rôle décodage | `decoder.rs` |
 | Premier `Open` | adopte la poignée du fichier (refus `OpenFailed` si ce n'est pas un fichier sur disque), ouvre l'adaptateur par LUID (`GpuMismatch` s'il n'existe pas), ouvre le lecteur, **lit la première image**, crée le pool de 5 textures NV12 partagées et la fence, annonce `PoolInit` **une seule fois** | `decoder.rs`, `gpu.rs`, `source.rs` |
 | Image | copie **sur le GPU** la zone affichée vers un emplacement libre (aucun `Map`, le processeur ne voit jamais un pixel), signale la fence, annonce `FrameReady` (fence strictement croissante, toutes époques confondues) | `gpu.rs`, `decoder.rs` |
-| Pool plein | plus d'emplacement libre : le décodeur attend un `FrameRelease` ou un `Open` (le délai d'image du principal est alors suspendu, C13) | `decoder.rs` |
-| Seek | nouvel `Open` (même poignée, époque supérieure) : **le lecteur est recréé**, tous les emplacements sont rendus, les images antérieures à la cible que le lecteur décode depuis l'image clé précédente sont **jetées** (C3) | `decoder.rs`, `source.rs` |
+| Pool plein | plus d'emplacement libre : le décodeur attend un `FrameRelease` ou un `Seek` (le délai d'image du principal est alors suspendu, C13) | `decoder.rs` |
+| Seek | message `Seek` (époque supérieure, mode, cible) : **le lecteur est recréé**, tous les emplacements sont rendus. Mode précis : les images antérieures à la cible que le lecteur décode depuis l'image clé précédente sont **jetées** (C3). Mode image clé : rien n'est jeté, la première image est l'image clé qui précède la cible (2.1, C45) | `decoder.rs`, `source.rs` |
 | Fin | `Eos` ; le lecteur est libéré aussitôt ; un seek ultérieur rejoue. Un seek après la fin de la vidéo donne `Eos` sans image, pas une erreur | `decoder.rs`, `source.rs` |
 | Faute | un seul `Error { code }` typé, puis arrêt (code de sortie 1). Aucun texte, chemin ni code brut ne sort du processus | `error.rs`, `decoder.rs` |
 | Principal parti | tube fermé ou trame illisible : arrêt silencieux (code 0) | `decoder.rs` |
@@ -21,11 +21,11 @@ stateDiagram-v2
     [*] --> AwaitHello
     AwaitHello --> AwaitOpen: Hello du principal, réponse Hello
     AwaitOpen --> Streaming: premier Open (GPU, lecteur, pool, PoolInit)
-    Streaming --> Streaming: image décodée, FrameReady ; FrameRelease ; Open (seek, lecteur recréé)
+    Streaming --> Streaming: image décodée, FrameReady ; FrameRelease ; Seek (lecteur recréé)
     Streaming --> Waiting: aucun emplacement libre
-    Waiting --> Streaming: FrameRelease ou Open
+    Waiting --> Streaming: FrameRelease ou Seek
     Streaming --> Ended: fin du flux, Eos
-    Ended --> Streaming: Open (seek)
+    Ended --> Streaming: Seek
     AwaitHello --> Failed: message inattendu (Internal)
     AwaitOpen --> Failed: OpenFailed, GpuMismatch, GpuSharingUnsupported...
     Streaming --> Failed: CorruptMedia, UnsupportedFormat, LimitExceeded...

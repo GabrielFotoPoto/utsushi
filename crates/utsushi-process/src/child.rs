@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, Session, State, Verdict, encode_frame, read_message};
+use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, SeekMode, Session, State, Verdict, encode_frame, read_message};
 
 use crate::failure::Failure;
 use crate::job::Job;
@@ -117,7 +117,7 @@ pub struct Child {
     watchdog: Watchdog,
     events: Receiver<ReaderEvent>,
     outbox: SyncSender<Vec<u8>>,
-    /// Valeur, dans le fils, de la poignée du fichier : la même pour tous les `Open` (seek).
+    /// Valeur, dans le fils, de la poignée du fichier, donnée par l'unique `Open` de la session.
     remote_file: Option<u64>,
     failure: Option<Failure>,
     stopped: bool,
@@ -173,12 +173,10 @@ impl Child {
         sent
     }
 
-    /// Seek : nouvel `Open` avec la même poignée et une époque supérieure.
-    pub fn seek(&mut self, epoch: u32, start_us: i64) -> Result<(), SendError> {
-        let file_handle = self
-            .remote_file
-            .ok_or(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state: self.session.state() }))?;
-        self.send(Message::Open { epoch, file_handle, start_us })
+    /// Seek : un `Seek` d'époque supérieure à la courante, une fois le pool annoncé. L'automate refuse un seek
+    /// avant l'`Open`, avant le pool ou sous une époque non croissante (rien n'est alors émis).
+    pub fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        self.send(Message::Seek { epoch, mode, target_us })
     }
 
     /// Envoie un message du principal vers le fils, après l'avoir fait passer par l'automate.

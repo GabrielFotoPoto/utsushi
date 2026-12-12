@@ -14,7 +14,7 @@ fn lire(octets: &[u8]) -> Result<Option<Message>, IpcError> {
 #[test]
 fn given_une_longueur_superieure_a_la_borne_when_lue_then_refusee_avant_de_lire_la_charge() {
     // Seul l'en-tête est fourni : une lecture de la charge donnerait `Truncated`, pas `FrameTooLarge`.
-    for len in [MAX_FRAME_LEN as u32 + 1, 4096, 1 << 20, u32::MAX] {
+    for len in [MAX_FRAME_LEN as u32 + 1, 1 << 20, u32::MAX] {
         let en_tete = len.to_le_bytes();
         assert_eq!(lire(&en_tete), Err(IpcError::FrameTooLarge(len as usize)), "{len}");
     }
@@ -28,6 +28,44 @@ fn given_une_longueur_egale_a_la_borne_when_lue_then_la_charge_est_lue() {
     assert_eq!(lire(&frame), Err(IpcError::UnknownTag(99)));
 }
 
+// 2.1 (D11) : seule la sonde peut dépasser `MAX_CONTROL_FRAME_LEN` ; tout autre message trop long est refusé avant
+// que sa charge soit lue, sans réserver de mémoire.
+#[test]
+fn given_un_message_de_controle_plus_long_que_la_borne_when_lu_then_refuse_sans_lire_la_charge() {
+    for tag in (1u8..=12).filter(|tag| *tag != 3) {
+        for len in [MAX_CONTROL_FRAME_LEN + 1, 4096, MAX_FRAME_LEN] {
+            // L'en-tête et le premier bloc seulement : lire la suite donnerait `Truncated`, pas `FrameTooLarge`.
+            let mut flux = (len as u32).to_le_bytes().to_vec();
+            flux.push(tag);
+            flux.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN - 1));
+            assert_eq!(lire(&flux), Err(IpcError::FrameTooLarge(len)), "étiquette {tag}, longueur {len}");
+        }
+    }
+}
+
+#[test]
+fn given_une_trame_longue_d_etiquette_inconnue_when_lue_then_refusee_sans_lire_la_charge() {
+    let mut flux = (MAX_FRAME_LEN as u32).to_le_bytes().to_vec();
+    flux.push(200);
+    flux.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN - 1));
+    assert_eq!(lire(&flux), Err(IpcError::UnknownTag(200)));
+}
+
+#[test]
+fn given_une_sonde_annoncee_plus_longue_que_son_flux_when_lue_then_truncated() {
+    let mut flux = (MAX_FRAME_LEN as u32).to_le_bytes().to_vec();
+    flux.push(3);
+    flux.extend(std::iter::repeat_n(0u8, 1000));
+    assert_eq!(lire(&flux), Err(IpcError::Truncated));
+}
+
+#[test]
+fn given_une_trame_decodee_directement_when_elle_depasse_la_borne_de_son_type_then_refusee() {
+    let mut trame_longue = vec![7u8]; // Eos
+    trame_longue.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN));
+    assert_eq!(decode_frame(&trame_longue), Err(IpcError::FrameTooLarge(MAX_CONTROL_FRAME_LEN + 1)));
+}
+
 #[test]
 fn given_une_longueur_nulle_when_lue_then_refusee() {
     assert_eq!(lire(&0u32.to_le_bytes()), Err(IpcError::EmptyFrame));
@@ -38,14 +76,14 @@ fn given_une_longueur_nulle_when_lue_then_refusee() {
 
 #[test]
 fn given_une_etiquette_inconnue_when_lue_then_refusee() {
-    for tag in [0u8, 9, 10, 100, 255] {
+    for tag in [0u8, 13, 14, 100, 255] {
         assert_eq!(lire(&trame_brute(tag, &[0, 0, 0, 0])), Err(IpcError::UnknownTag(tag)));
     }
 }
 
 #[test]
 fn given_une_version_inconnue_when_la_poignee_de_main_est_lue_then_refusee_avec_la_version() {
-    for version in [0u16, PROTOCOL_VERSION + 1, 2, 0x0100, u16::MAX] {
+    for version in [0u16, 1, PROTOCOL_VERSION + 1, 0x0100, u16::MAX] {
         let frame = trame_brute(1, &charge_hello(version, 1));
         assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "{version}");
     }
@@ -72,7 +110,7 @@ fn given_un_role_un_code_un_codec_ou_une_matrice_inconnus_when_decodes_then_refu
     assert_eq!(lire(&trame_brute(8, &[200])), Err(IpcError::InvalidField("code")));
 
     let mut probe = trame(&exemple(Kind::Probe));
-    let codec = probe.len() - 2;
+    let codec = 4 + 1 + 8 + 1 + 4 + 4;
     probe[codec] = 77;
     assert_eq!(decode_frame(&probe[4..]), Err(IpcError::InvalidField("codec")));
 
@@ -192,7 +230,7 @@ fn given_un_pool_aux_bornes_exactes_when_valide_then_accepte() {
 fn given_un_nombre_de_poignees_demesure_dans_une_trame_courte_when_decode_then_refuse_avant_de_les_lire() {
     // 255 poignées annoncées, aucune fournie : la borne est vérifiée avant toute lecture ou allocation.
     let mut frame = trame(&exemple(Kind::PoolInit));
-    let compte = 4 + 1 + 4 + 8 + 4 + 4 + 1 + 1;
+    let compte = 4 + 1 + 4 + 8 + 4 + 4 + 1 + 1 + 1 + 4 + 1;
     frame[compte] = 255;
     frame.truncate(compte + 1);
     assert_eq!(decode_frame(&frame[4..]), Err(IpcError::InvalidField("handles")));
@@ -225,17 +263,24 @@ fn given_un_open_hors_bornes_when_valide_then_refuse() {
 #[test]
 fn given_une_sonde_hors_bornes_when_valide_then_refusee_champ_par_champ() {
     let sonde = |modif: fn(&mut ProbeInfo)| {
-        let Message::Probe(mut p) = exemple(Kind::Probe) else { unreachable!() };
+        let mut p = exemple_sonde();
         modif(&mut p);
         Message::Probe(p)
     };
+    let video = |modif: fn(&mut VideoInfo)| {
+        let mut p = exemple_sonde();
+        modif(p.video.as_mut().unwrap());
+        Message::Probe(p)
+    };
     refuse(&sonde(|p| p.duration_ms = MAX_DURATION_MS + 1), "duration_ms");
-    refuse(&sonde(|p| p.width = MAX_DIMENSION + 1), "width");
-    refuse(&sonde(|p| p.height = MAX_DIMENSION + 1), "height");
-    refuse(&sonde(|p| p.width = 0), "height"); // largeur et hauteur : toutes deux nulles ou toutes deux non nulles
-    refuse(&sonde(|p| p.tracks = MAX_TRACKS + 1), "tracks");
+    refuse(&video(|v| v.width = MAX_DIMENSION + 1), "width");
+    refuse(&video(|v| v.height = MAX_DIMENSION + 1), "height");
+    refuse(&video(|v| v.width = 0), "width");
+    refuse(&video(|v| v.height = 0), "height");
+    refuse(&sonde(|p| p.tracks = vec![p.tracks[0].clone(); MAX_TRACKS as usize + 1]), "tracks");
     assert_eq!(sonde(|p| p.duration_ms = MAX_DURATION_MS).validate(), Ok(()));
-    assert_eq!(sonde(|p| (p.width, p.height) = (0, 0)).validate(), Ok(()));
+    // Sans piste vidéo (audio seul) : valide, ce n'est pas une erreur du contrat.
+    assert_eq!(sonde(|p| p.video = None).validate(), Ok(()));
 }
 
 #[test]

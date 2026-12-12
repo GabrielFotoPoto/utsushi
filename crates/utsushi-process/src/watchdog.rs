@@ -67,7 +67,7 @@ impl Watchdog {
     pub(crate) fn observe(&mut self, trigger: Trigger<'_>, session: &Session, now: Instant) {
         match trigger {
             Trigger::Sent(Message::Hello { .. }) => self.arm(now, self.timeouts.handshake, Failure::HandshakeTimeout),
-            Trigger::Sent(Message::Open { .. }) => {
+            Trigger::Sent(Message::Open { .. } | Message::Seek { .. }) => {
                 // Un seek rend tous les emplacements : les fences de l'ancienne époque ne comptent plus.
                 self.fences.clear();
                 match self.peer {
@@ -217,6 +217,9 @@ mod tests {
             height: 64,
             matrix: ColorMatrix::Bt709,
             full_range: false,
+            pixel_format: utsushi_ipc::PixelFormat::Nv12,
+            sar: None,
+            rotation: utsushi_ipc::Rotation::Deg0,
             handles: (0..SLOTS as u64).map(|i| 100 + i).collect(),
             fence: 200,
             decoder: "Test".into(),
@@ -258,7 +261,7 @@ mod tests {
         rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
         assert_eq!(rig.failure_at(secs(10)), None);
         assert_eq!(rig.failure_at(secs(11)), Some(Failure::ProbeTimeout));
-        let probe = ProbeInfo { duration_ms: 1, width: 0, height: 0, codec: utsushi_ipc::Codec::Unknown, tracks: 0 };
+        let probe = ProbeInfo { duration_ms: 1, video: None, tracks: Vec::new(), chapters: Vec::new() };
         rig.receive(Message::Probe(probe), secs(5));
         assert_eq!(rig.failure_at(secs(3600)), None);
     }
@@ -317,7 +320,7 @@ mod tests {
     fn seek_restarts_the_frame_delay_and_forgets_old_fences() {
         let mut rig = Rig::decoder_streaming();
         rig.frame(0, 1, secs(2));
-        rig.send(Message::Open { epoch: 2, file_handle: 77, start_us: 5 }, secs(100));
+        rig.send(Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 5 }, secs(100));
         assert_eq!(rig.failure_at(secs(100)), None, "la fence 1 de l'ancienne époque n'est plus surveillée");
         assert_eq!(rig.failure_at(secs(119)), None);
         assert_eq!(rig.failure_at(secs(120)), Some(Failure::NoFrame));

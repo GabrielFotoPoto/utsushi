@@ -5,9 +5,9 @@
 //! après un refus à la réception, la session est fermée et l'appelant arrête le fils (C15).
 //!
 //! Déroulement d'un décodeur : `Hello` (principal), `Hello` (fils), `Open`, `PoolInit`, puis des
-//! `FrameReady` et des `FrameRelease`, `Eos`. Un seek est un nouvel `Open` (même poignée, époque
-//! supérieure) : les emplacements sont rendus et les messages de l'ancienne époque encore en route
-//! sont jetés ([`Verdict::Stale`]). Un analyseur : `Hello`, `Hello`, `Open`, `Probe`.
+//! `FrameReady` et des `FrameRelease`, `Eos`. Un seek est un `Seek` d'époque supérieure : les emplacements
+//! sont rendus et les messages de l'ancienne époque encore en route sont jetés ([`Verdict::Stale`]). Un
+//! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
 use crate::limits::{MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
@@ -63,7 +63,6 @@ pub struct Session {
     peer: Peer,
     state: State,
     epoch: Option<u32>,
-    file_handle: u64,
     pool_len: usize,
     /// Pour chaque emplacement tenu par le principal : la fence de l'image annoncée.
     held: [Option<u64>; MAX_POOL_SLOTS],
@@ -77,7 +76,6 @@ impl Session {
             peer,
             state: State::AwaitMainHello,
             epoch: None,
-            file_handle: 0,
             pool_len: 0,
             held: [None; MAX_POOL_SLOTS],
             last_fence: 0,
@@ -120,7 +118,11 @@ impl Session {
                 self.state = State::AwaitPeerHello;
                 Ok(())
             }
-            Message::Open { epoch, file_handle, .. } => self.send_open(*epoch, *file_handle),
+            Message::Open { epoch, .. } => self.send_open(*epoch),
+            Message::Seek { epoch, .. } => self.send_seek(*epoch),
+            Message::Step { epoch } | Message::Stats { epoch } | Message::Rate { epoch, .. } => {
+                self.send_reserved(msg, *epoch)
+            }
             Message::FrameRelease { epoch, slot, fence_val } => self.send_release(*epoch, *slot, *fence_val),
             Message::Hello { role: Role::Main } => Err(self.out_of_sequence(msg)),
             Message::Hello { .. }
@@ -186,7 +188,12 @@ impl Session {
                 self.state = State::EndOfStream;
                 Ok(Verdict::Deliver)
             }
-            Message::Open { .. } | Message::FrameRelease { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            Message::Open { .. }
+            | Message::FrameRelease { .. }
+            | Message::Seek { .. }
+            | Message::Step { .. }
+            | Message::Rate { .. }
+            | Message::Stats { .. } => Err(IpcError::WrongDirection(msg.kind())),
             _ => Err(self.out_of_sequence(msg)),
         }
     }
@@ -232,32 +239,48 @@ impl Session {
         Ok(Verdict::Deliver)
     }
 
-    fn send_open(&mut self, epoch: u32, file_handle: u64) -> Result<(), IpcError> {
+    /// Premier `Open` de la session, seul message qui donne le fichier. Un second `Open` est hors séquence : un
+    /// déplacement dans le fichier est un `Seek`.
+    fn send_open(&mut self, epoch: u32) -> Result<(), IpcError> {
         match self.state {
             State::Idle => {
                 self.epoch = Some(epoch);
-                self.file_handle = file_handle;
                 self.state = if self.peer == Peer::Analyze { State::AwaitProbe } else { State::AwaitPoolInit };
-                Ok(())
-            }
-            State::Streaming | State::EndOfStream => {
-                let current = self.epoch.unwrap_or_default();
-                if epoch <= current {
-                    return Err(IpcError::EpochNotIncreasing { current, got: epoch });
-                }
-                if file_handle != self.file_handle {
-                    return Err(IpcError::DifferentFile);
-                }
-                self.epoch = Some(epoch);
-                // Les emplacements sont rendus sans `FrameRelease` : le principal doit avoir cessé de lire
-                // les textures tenues avant d'émettre cet `Open` (à respecter par le rendu, sous-lot 1.6).
-                self.held = [None; MAX_POOL_SLOTS];
-                self.stale = 0;
-                self.state = State::Streaming;
                 Ok(())
             }
             state => Err(IpcError::OutOfSequence { message: Kind::Open, state }),
         }
+    }
+
+    /// `Seek` : seulement une fois le pool annoncé, sous une époque strictement supérieure.
+    fn send_seek(&mut self, epoch: u32) -> Result<(), IpcError> {
+        if !self.is_streaming() {
+            return Err(IpcError::OutOfSequence { message: Kind::Seek, state: self.state });
+        }
+        let current = self.epoch.unwrap_or_default();
+        if epoch <= current {
+            return Err(IpcError::EpochNotIncreasing { current, got: epoch });
+        }
+        self.epoch = Some(epoch);
+        // Les emplacements sont rendus sans `FrameRelease` : le principal doit avoir cessé de lire
+        // les textures tenues avant d'émettre ce `Seek` (à respecter par le rendu, sous-lot 1.6).
+        self.held = [None; MAX_POOL_SLOTS];
+        self.stale = 0;
+        self.state = State::Streaming;
+        Ok(())
+    }
+
+    /// `Step`, `Rate` et `Stats` (réservés) : en cours de lecture, sous l'époque courante. Le fils les refuse
+    /// (`NotSupported`) tant qu'il ne les exécute pas.
+    fn send_reserved(&self, msg: &Message, epoch: u32) -> Result<(), IpcError> {
+        if !self.is_streaming() {
+            return Err(self.out_of_sequence(msg));
+        }
+        let current = self.epoch.unwrap_or_default();
+        if epoch != current {
+            return Err(IpcError::EpochMismatch { expected: current, got: epoch });
+        }
+        Ok(())
     }
 
     fn send_release(&mut self, epoch: u32, slot: u32, fence_val: u64) -> Result<(), IpcError> {

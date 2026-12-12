@@ -21,7 +21,7 @@ Code : `crates/utsushi-render` (issue #45, [lot 1](LOT-1.md), D1 option b). Le r
 1. `Renderer::new` (avec `WindowTarget` d'une `VideoWindow`, ou sans fenêtre pour les tests). Un GPU logiciel (WARP, bureau à distance) ou sans NV12 ou sans partage NT donne `GpuSharingUnsupported` : pas de repli au lot 1 (D2).
 2. Donner `renderer.luid()` au décodeur ; à réception de `PoolInit`, `import_pool(&pool, SourceProcess::Child(poignée du fils))`. Un autre LUID est refusé **avant** toute duplication (C12). Le rapport dit la matrice appliquée ; si `must_be_reported()`, l'interface le signale (C5).
 3. À chaque `FrameReady` : `show(slot, fence_val)` attend la fence au plus 2 s (C13), dessine, présente. Après chaque image : `take_releasable()` donne les emplacements à rendre par `FrameRelease` (remplacés **et** lus en entier par le GPU).
-4. Seek : `quiesce_for_seek()` **avant** d'émettre l'`Open` (le fils peut réécrire les textures dès qu'il le traite) ; l'écran reste noir jusqu'à la première image de la nouvelle époque. Fin de session : `release_pool()`.
+4. Seek : `quiesce_for_seek()` **avant** d'émettre le `Seek` (le fils peut réécrire les textures dès qu'il le traite) ; l'écran reste noir jusqu'à la première image de la nouvelle époque. Fin de session : `release_pool()`.
 5. Toute `RenderError` avec `blames_child()` arrête le fils ; la perte du périphérique (`DeviceLost`) affiche l'erreur et propose de rouvrir le fichier (#26, hors lot 1).
 
 La fenêtre fille se crée, se place et se détruit sur le fil de l'interface ; le fil de rendu ne reçoit que son HWND (`VideoWindow::hwnd`). La surface doit être détruite avant la fenêtre. Le rendu travaille en pixels physiques : la conversion DPI (`to_physical`) est faite par l'appelant, qui connaît le facteur d'échelle.
