@@ -210,7 +210,7 @@ impl Model {
     /// Une touche ou un geste. La table seule le traduit en action ; une entrée non liée ne fait rien. `now` est
     /// la durée écoulée depuis l'origine de l'horloge de l'appelant (double clic).
     pub fn handle(&mut self, input: Input, now: Duration) -> Vec<Effect> {
-        if let Input::Gesture(gesture) = input {
+        if let Input::Gesture(gesture, _) = input {
             // C40 : la souris sur la zone n'agit que sur une vidéo ouverte, sans panneau par-dessus.
             if !self.has_video() || self.preferences_open {
                 return Vec::new();
@@ -219,7 +219,7 @@ impl Model {
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
         let before_double_click = match input {
-            Input::Gesture(Gesture::DoubleClick) => self.click.take().map(|click| click.was_playing),
+            Input::Gesture(Gesture::DoubleClick, _) => self.click.take().map(|click| click.was_playing),
             _ => None,
         };
         let mut effects = self.perform(action);
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn given_the_keyboard_the_mouse_and_a_button_when_play_pause_is_asked_then_all_take_the_same_path() {
         let by_key = playing_model().handle(key(KeyCode::Space), t(0));
-        let by_click = playing_model().handle(Input::Gesture(Gesture::Click), t(0));
+        let by_click = playing_model().handle(Input::gesture(Gesture::Click), t(0));
         let by_button = playing_model().perform(ActionId::PlayPause);
         assert_eq!(by_key, by_click);
         assert_eq!(by_key, by_button);
@@ -516,16 +516,16 @@ mod tests {
     #[test]
     fn given_a_click_on_the_video_when_it_comes_then_playback_pauses_and_the_next_click_resumes() {
         let mut m = playing_model();
-        assert_eq!(m.handle(Input::Gesture(Gesture::Click), t(0)), [Effect::Pause]);
-        assert_eq!(m.handle(Input::Gesture(Gesture::Click), t(2_000)), [Effect::Resume]);
+        assert_eq!(m.handle(Input::gesture(Gesture::Click), t(0)), [Effect::Pause]);
+        assert_eq!(m.handle(Input::gesture(Gesture::Click), t(2_000)), [Effect::Resume]);
     }
 
     #[test]
     fn given_a_double_click_when_playing_then_fullscreen_toggles_and_playback_is_as_before() {
         let mut m = playing_model();
-        let mut effects = m.handle(Input::Gesture(Gesture::Click), t(0));
-        effects.extend(m.handle(Input::Gesture(Gesture::Click), t(120)));
-        effects.extend(m.handle(Input::Gesture(Gesture::DoubleClick), t(125)));
+        let mut effects = m.handle(Input::gesture(Gesture::Click), t(0));
+        effects.extend(m.handle(Input::gesture(Gesture::Click), t(120)));
+        effects.extend(m.handle(Input::gesture(Gesture::DoubleClick), t(125)));
         assert!(effects.contains(&Effect::SetFullscreen(true)));
         assert!(m.is_fullscreen());
         assert!(m.is_playing(), "l'état d'avant le double clic est la lecture");
@@ -534,11 +534,11 @@ mod tests {
     #[test]
     fn given_a_double_click_when_paused_then_fullscreen_toggles_and_it_stays_paused() {
         let mut m = playing_model();
-        m.handle(Input::Gesture(Gesture::Click), t(0)); // pause
+        m.handle(Input::gesture(Gesture::Click), t(0)); // pause
         assert!(!m.is_playing());
-        m.handle(Input::Gesture(Gesture::Click), t(2_000));
-        m.handle(Input::Gesture(Gesture::Click), t(2_100));
-        let effects = m.handle(Input::Gesture(Gesture::DoubleClick), t(2_105));
+        m.handle(Input::gesture(Gesture::Click), t(2_000));
+        m.handle(Input::gesture(Gesture::Click), t(2_100));
+        let effects = m.handle(Input::gesture(Gesture::DoubleClick), t(2_105));
         assert!(effects.contains(&Effect::SetFullscreen(true)));
         assert!(!m.is_playing(), "pause avant, pause après");
     }
@@ -546,22 +546,33 @@ mod tests {
     #[test]
     fn given_a_double_click_reported_after_only_one_click_when_it_comes_then_playback_is_still_restored() {
         let mut m = playing_model();
-        m.handle(Input::Gesture(Gesture::Click), t(0)); // pause
-        let effects = m.handle(Input::Gesture(Gesture::DoubleClick), t(100));
+        m.handle(Input::gesture(Gesture::Click), t(0)); // pause
+        let effects = m.handle(Input::gesture(Gesture::DoubleClick), t(100));
         assert_eq!(effects, [Effect::SetFullscreen(true), Effect::Resume]);
         assert!(m.is_playing());
+    }
+
+    #[test]
+    fn given_a_wheel_notch_with_a_modifier_when_no_binding_exists_then_nothing_happens() {
+        // Le geste porte ses modificateurs : Ctrl+molette ne se confond pas avec la molette seule (socle du lot 2).
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        for modifiers in [Modifiers::CTRL, Modifiers::ALT] {
+            assert!(m.handle(Input::Gesture(Gesture::WheelForward, modifiers), t(0)).is_empty());
+        }
+        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(1))), [35_000_000]);
     }
 
     #[test]
     fn given_the_wheel_when_turned_then_the_position_moves_by_5_seconds_and_stays_within_bounds() {
         let mut m = playing_model();
         m.position(30_000_000, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(0))), [35_000_000]);
-        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward), t(1))), [30_000_000]);
+        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(0))), [35_000_000]);
+        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelBackward), t(1))), [30_000_000]);
         m.position(2_000_000, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward), t(2))), [0]);
+        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelBackward), t(2))), [0]);
         m.position(DURATION, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(3))), [DURATION - END_GUARD_US]);
+        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(3))), [DURATION - END_GUARD_US]);
     }
 
     #[test]
@@ -570,7 +581,7 @@ mod tests {
         m.position(0, m.seek_serial());
         let mut last = Vec::new();
         for notch in 0..20 {
-            last = seeks(&m.handle(Input::Gesture(Gesture::WheelForward), t(notch * 5)));
+            last = seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(notch * 5)));
         }
         assert_eq!(last, [(20 * STEP_US).min(DURATION - END_GUARD_US)]);
     }
@@ -578,7 +589,7 @@ mod tests {
     #[test]
     fn given_a_stale_position_when_a_seek_is_pending_then_it_is_ignored() {
         let mut m = playing_model();
-        let effects = m.handle(Input::Gesture(Gesture::WheelForward), t(0));
+        let effects = m.handle(Input::gesture(Gesture::WheelForward), t(0));
         let Effect::Seek { serial, .. } = effects[0] else { panic!("seek attendu") };
         m.position(1_000_000, serial.wrapping_sub(1));
         assert_eq!(m.position_us(), STEP_US, "position d'avant le seek ignorée");
@@ -603,7 +614,7 @@ mod tests {
             ("préférences", &mut prefs),
         ] {
             for gesture in gestures {
-                assert!(m.handle(Input::Gesture(gesture), t(0)).is_empty(), "{label} {gesture:?}");
+                assert!(m.handle(Input::gesture(gesture), t(0)).is_empty(), "{label} {gesture:?}");
             }
         }
         assert_eq!(error.screen().clone(), Screen::Error(UserError::new(ErrorKind::Corrupt)));

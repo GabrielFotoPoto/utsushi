@@ -13,11 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::winit_030::WinitWindowAccessor;
-use slint::winit_030::winit::dpi::{PhysicalPosition, PhysicalSize};
 use slint::winit_030::winit::event::WindowEvent;
-use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::winit_030::winit::window::WindowAttributes;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
 use utsushi_store::ColorChoice;
@@ -39,9 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clock::{local_date, unix_now};
+use crate::current::CurrentFile;
 use crate::data::{Change, Data, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
+use crate::factory::{self, Rect, WindowSpec};
 use crate::single::{Listener, Server};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
@@ -105,31 +104,8 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-type Rect = (i32, i32, u32, u32);
-
 thread_local! {
-    /// Propriétaire de la prochaine fenêtre Slint créée (0 : fenêtre ordinaire) et son emplacement (C37).
-    static NEXT_OWNER: Cell<isize> = const { Cell::new(0) };
-    static NEXT_RECT: Cell<Rect> = const { Cell::new((0, 0, 100, 72)) };
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
-}
-
-/// Attributs winit de la barre : possédée par la fenêtre du lecteur, sans bordure ni entrée dans la barre des tâches,
-/// **sans activation** (elle ne vole pas le focus clavier : essai C37). La fenêtre du lecteur reste ordinaire.
-fn window_attributes(attributes: WindowAttributes) -> WindowAttributes {
-    let owner = NEXT_OWNER.get();
-    if owner == 0 {
-        return attributes;
-    }
-    let (x, y, width, height) = NEXT_RECT.get();
-    attributes
-        .with_position(PhysicalPosition::new(x, y))
-        .with_inner_size(PhysicalSize::new(width, height))
-        .with_owner_window(owner)
-        .with_active(false)
-        .with_skip_taskbar(true)
-        .with_decorations(false)
-        .with_resizable(false)
 }
 
 fn hwnd_of(window: &slint::Window) -> Option<HWND> {
@@ -195,7 +171,7 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
-        .with_winit_window_attributes_hook(window_attributes)
+        .with_winit_window_attributes_hook(factory::window_attributes)
         .select()
         .map_err(|e| StartError::Window(e.to_string()))?;
 
@@ -209,7 +185,11 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
         Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
     finish_setup(pending, failure.clone(), 0);
-    let result = slint::run_event_loop().map_err(|e| StartError::Window(e.to_string()));
+    // Une fenêtre possédée qui ne peut pas se créer arrête la boucle (C103) : elle est jetée et la boucle repart.
+    let result = factory::run_resilient(slint::run_event_loop, || {
+        APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.drop_failed_window()))
+    })
+    .map_err(|e| StartError::Window(e.to_string()));
     if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
         app.shutdown();
     }
@@ -283,6 +263,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         main,
         main_hwnd,
         bar: RefCell::new(None),
+        bar_unavailable: Cell::new(false),
         model: RefCell::new(Model::new(table)),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
@@ -290,6 +271,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         theme: RefCell::new(theme),
         data: RefCell::new(data),
         current: RefCell::default(),
+        file: RefCell::default(),
         pending: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -349,6 +331,8 @@ struct App {
     main: MainWindow,
     main_hwnd: HWND,
     bar: RefCell<Option<BarWindow>>,
+    /// La barre n'a pas pu être créée (C103) : le plein écran continue sans elle, Échap le quitte toujours.
+    bar_unavailable: Cell<bool>,
     model: RefCell<Model>,
     engine: RefCell<Option<Engine>>,
     video: RefCell<Option<VideoWindow>>,
@@ -358,6 +342,8 @@ struct App {
     data: RefCell<Data>,
     /// Le fichier dont la première image est affichée (reprise à sa fermeture) et celui qu'on vient de demander.
     current: RefCell<Option<PathBuf>>,
+    /// Le fichier affiché, connu jusqu'à l'ouverture d'un autre (même après la fin du flux) : 2.4 et 2.7 le lisent.
+    file: RefCell<CurrentFile>,
     pending: RefCell<Option<PathBuf>>,
     /// Les chemins des lignes de la liste des récents, dans l'ordre affiché (la ligne choisie arrive par son rang).
     recent_paths: RefCell<Vec<PathBuf>>,
@@ -408,7 +394,7 @@ impl App {
                         "double-click" => Gesture::DoubleClick,
                         _ => return,
                     };
-                    app.on_input(Input::Gesture(gesture));
+                    app.on_input(Input::gesture(gesture));
                 }
             }
         });
@@ -418,7 +404,7 @@ impl App {
                 if let Some(app) = with_app(&weak) {
                     let notches = app.wheel.borrow_mut().push(delta);
                     for gesture in notches {
-                        app.on_input(Input::Gesture(gesture));
+                        app.on_input(Input::gesture(gesture));
                     }
                 }
             }
@@ -579,6 +565,7 @@ impl App {
         };
         // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
         self.leave_current();
+        self.file.borrow_mut().opening();
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
             let effects = model.opening();
@@ -652,6 +639,7 @@ impl App {
             Event::Failed(error) => {
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 self.current.borrow_mut().take();
+                self.file.borrow_mut().closed();
                 self.pending.borrow_mut().take();
                 // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
                 self.fullscreen_on_start.set(false);
@@ -670,6 +658,7 @@ impl App {
     fn on_file_started(&self, duration_us: i64) -> Option<i64> {
         let path = self.pending.borrow_mut().take()?;
         let target = self.data.borrow_mut().on_started(&path, duration_us, unix_now());
+        self.file.borrow_mut().started(path.clone());
         *self.current.borrow_mut() = Some(path);
         self.sync_data();
         target
@@ -982,6 +971,9 @@ impl App {
     /// Montre la barre : créée une seule fois (au premier passage en plein écran), puis masquée et remontrée, jamais
     /// recréée (C37). Remontrée par `SW_SHOWNOACTIVATE` : elle ne prend jamais le focus clavier.
     fn show_bar(&self) {
+        if self.bar_unavailable.get() {
+            return;
+        }
         if self.bar.borrow().is_some() {
             self.place_bar(true);
             return;
@@ -998,11 +990,12 @@ impl App {
     }
 
     fn create_bar(&self) {
-        NEXT_RECT.set(self.bar_rect());
-        NEXT_OWNER.set(self.main_hwnd.0 as isize);
-        let created = BarWindow::new();
-        NEXT_OWNER.set(0);
-        let Ok(bar) = created else { return };
+        let spec =
+            WindowSpec { owner: Some(self.main_hwnd.0 as isize), rect: Some(self.bar_rect()), transparent: false };
+        let Ok(bar) = factory::create(spec, BarWindow::new) else {
+            self.bar_unavailable.set(true);
+            return;
+        };
         apply_theme_to_bar(&bar, &self.theme.borrow());
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         bar.on_key_event({
@@ -1036,10 +1029,22 @@ impl App {
             }
         });
         if bar.show().is_err() {
+            self.bar_unavailable.set(true);
             return;
         }
         *self.bar.borrow_mut() = Some(bar);
         self.refresh();
+    }
+
+    /// `show()` a rendu `Ok` mais la fenêtre système de la barre n'a pas pu être créée : l'erreur a arrêté la boucle.
+    /// La barre est jetée et ne sera plus recréée. Faux si aucune fenêtre n'attendait sa création (autre erreur).
+    fn drop_failed_window(&self) -> bool {
+        let failed = self.bar.borrow().as_ref().is_some_and(|bar| hwnd_of(bar.window()).is_none());
+        if failed {
+            self.bar.borrow_mut().take();
+            self.bar_unavailable.set(true);
+        }
+        failed
     }
 
     fn bar_hwnd(&self) -> Option<HWND> {
