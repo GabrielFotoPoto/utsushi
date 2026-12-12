@@ -3,6 +3,7 @@
 //! délai (C13), sur un vrai périphérique D3D12 logiciel.
 #![allow(unsafe_code)]
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use utsushi_render::d3d::wait_fence;
 use utsushi_render::{AdapterChoice, RenderError, Renderer, RendererConfig};
@@ -12,6 +13,16 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory4,
 };
 use windows::core::Interface;
+
+/// Un seul test à la fois sur WARP. Sur le runner de la CI, un périphérique WARP est retiré (`GetCompletedValue`
+/// rend `u64::MAX`, raison `DXGI_ERROR_DEVICE_RESET`) quand un autre test du même processus ouvre et abandonne
+/// WARP en parallèle : la fence « jamais signalée » se lisait alors comme terminée. Chaque test prend donc ce verrou
+/// (un verrou empoisonné par un test en échec ne doit pas faire échouer les autres).
+static WARP_SEUL: Mutex<()> = Mutex::new(());
+
+fn seul_sur_warp() -> MutexGuard<'static, ()> {
+    WARP_SEUL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn warp() -> IDXGIAdapter {
     // SAFETY : COM ; `EnumWarpAdapter` rend l'adaptateur logiciel de Windows, présent sur tout poste.
@@ -36,6 +47,7 @@ fn has_hardware_adapter() -> bool {
 
 #[test]
 fn un_adaptateur_logiciel_est_refuse_avec_une_erreur_lisible() {
+    let _seul = seul_sur_warp();
     let luid = luid_of(&warp());
     let config = RendererConfig { adapter: AdapterChoice::Luid(luid), ..Default::default() };
     let err = Renderer::new(config, None).err().expect("WARP doit être refusé");
@@ -50,6 +62,7 @@ fn un_adaptateur_logiciel_est_refuse_avec_une_erreur_lisible() {
 
 #[test]
 fn sans_gpu_materiel_le_choix_automatique_est_refuse_de_meme() {
+    let _seul = seul_sur_warp();
     if has_hardware_adapter() {
         eprintln!("poste avec GPU matériel : cas couvert par le test précédent");
         return;
@@ -65,9 +78,8 @@ fn software_device() -> ID3D12Device {
     device.expect("périphérique WARP")
 }
 
-/// Rend la fence avec son périphérique : le périphérique doit rester vivant tout le test. Une fence dont le
-/// périphérique a été libéré se lit comme « terminée » (`GetCompletedValue` rend `u64::MAX`), selon la version
-/// de WARP : l'attente rend alors `Ok` tout de suite, et le test du délai ne prouve plus rien.
+/// Rend la fence avec son périphérique, qui doit rester vivant tout le test (une fence dont le périphérique est
+/// libéré n'a plus de sens).
 fn fence() -> (ID3D12Device, ID3D12Fence) {
     let device = software_device();
     // SAFETY : périphérique vivant ; fence locale.
@@ -77,6 +89,7 @@ fn fence() -> (ID3D12Device, ID3D12Fence) {
 
 #[test]
 fn une_fence_deja_signalee_ne_fait_pas_attendre() {
+    let _seul = seul_sur_warp();
     let (_device, fence) = fence();
     // SAFETY : `Signal` côté CPU sur une fence à nous.
     unsafe { fence.Signal(5).unwrap() };
@@ -90,9 +103,10 @@ fn une_fence_deja_signalee_ne_fait_pas_attendre() {
 
 #[test]
 fn une_fence_jamais_signalee_expire_apres_le_delai() {
+    let _seul = seul_sur_warp();
     let (_device, fence) = fence();
     let mut event = None;
-    // SAFETY : lecture d'une fence vivante. Sans cette précondition, un `Ok` plus bas serait inexplicable.
+    // SAFETY : lecture d'une fence vivante. Précondition : sans elle, un `Ok` plus bas serait inexplicable.
     let done = unsafe { fence.GetCompletedValue() };
     assert_eq!(done, 0, "une fence neuve doit être à 0, pas « terminée » (périphérique libéré ?)");
     let started = Instant::now();
@@ -109,6 +123,7 @@ fn une_fence_jamais_signalee_expire_apres_le_delai() {
 
 #[test]
 fn une_fence_signalee_pendant_l_attente_la_termine() {
+    let _seul = seul_sur_warp();
     let (_device, fence) = fence();
     let signaller = fence.clone();
     let thread = std::thread::spawn(move || {
