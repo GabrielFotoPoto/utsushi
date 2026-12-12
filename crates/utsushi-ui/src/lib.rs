@@ -16,6 +16,7 @@ pub mod model;
 pub mod osd;
 pub mod power;
 pub mod seek;
+pub mod temps;
 pub mod theme;
 pub mod wheel;
 

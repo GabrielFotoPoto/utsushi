@@ -41,6 +41,11 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
+| Maj+Gauche, Maj+Droite | reculer, avancer de 30 s (sous-lot 2.3) | toujours |
+| Ctrl+Maj+Gauche, Ctrl+Maj+Droite | reculer, avancer de 5 min (2.3) | toujours |
+| Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
+| Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |
+| Échap | ferme la boîte « Aller à un temps » sans seek (2.3) | boîte ouverte |
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
 | Échap | quitte le plein écran | plein écran |

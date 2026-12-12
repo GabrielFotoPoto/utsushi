@@ -1,0 +1,105 @@
+// Boite « Aller a un temps » (sous-lot 2.3, maquette validee le 2026-12-12) : une rangee dans la barre, sous la
+// position, avec la saisie prete. La lecture continue pendant la saisie (aucune fenetre sur la video). Aucune touche
+// n'est lue ici : Entree valide par `accepted` du champ, Echap remonte a la table d'actions (action « close-goto »).
+import { Theme } from "theme.slint";
+import { Button, Focus, FocusRing } from "controles.slint";
+import { Texts } from "texts.slint";
+
+export component GotoRow inherits Rectangle {
+    // Duree du fichier (mm:ss) et message d'erreur : 0 aucun, 1 pas un temps, 2 hors bornes (`Texts.goto-error`).
+    in property <string> duration-text;
+    in property <int> error-code: 0;
+    // Copie bornee de la saisie refusee, citee par le message.
+    in property <string> error-input;
+    callback submit(string);
+    callback cancel();
+
+    // Meme suivi du focus que `Button` (controles.slint) : l'ordre de Tab est teste sur ce nom.
+    out property <bool> field-focused: field.has-focus;
+    changed field-focused => {
+        Focus.current = root.field-focused ? "goto-field" : (Focus.current == "goto-field" ? "" : Focus.current);
+    }
+    public function focus-field() { field.focus(); }
+    // Le focus est pris avant que `changed` ait pu relever l'etat de depart : le nom est donc pose ici aussi.
+    init => {
+        field.focus();
+        Focus.current = "goto-field";
+    }
+
+    border-width: 2px;
+    border-color: Theme.accent;
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    min-height: layout.min-height;
+    preferred-height: layout.preferred-height;
+
+    layout := VerticalLayout {
+        padding: Theme.spacing / 2;
+        spacing: Theme.spacing / 2;
+        HorizontalLayout {
+            spacing: Theme.spacing;
+            Text {
+                text: Texts.goto-label;
+                color: Theme.text;
+                font-size: Theme.font-size;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 8rem;
+                height: Theme.control-height;
+                border-width: 2px;
+                border-color: Theme.border;
+                border-radius: Theme.radius;
+                background: Theme.background;
+                VerticalLayout {
+                    padding-left: Theme.spacing;
+                    padding-right: Theme.spacing;
+                    alignment: center;
+                    field := TextInput {
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        single-line: true;
+                        accessible-label: Texts.goto-field;
+                        accepted => { root.submit(self.text); }
+                    }
+                }
+                if field.text == "" : Text {
+                    x: Theme.spacing;
+                    text: Texts.goto-placeholder;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                FocusRing { shown: field.has-focus; }
+            }
+            Button {
+                name: "goto-go";
+                text: Texts.goto-go;
+                primary: true;
+                clicked => { root.submit(field.text); }
+            }
+            Button {
+                name: "goto-cancel";
+                text: Texts.cancel;
+                clicked => { root.cancel(); }
+            }
+            Text {
+                text: Texts.goto-hint(root.duration-text);
+                color: Theme.text-muted;
+                font-size: Theme.font-size;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.error-code != 0 : Text {
+            text: Texts.goto-error(root.error-code, root.error-input, root.duration-text);
+            color: Theme.error;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+    }
+}
