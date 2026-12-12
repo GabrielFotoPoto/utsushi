@@ -50,6 +50,18 @@ Total des fonctions de lecture sans le son (2.0 à 2.11 et 2.16) : environ **39 
 - **D11 à D16 : recommandations appliquées**, telles qu'écrites dans le tableau ci-dessous, sur instruction de l'utilisateur. **Aucune ne contredit D9 ni D10.** Deux seront **à relire par le cadrage du lot son** (aucune action ici) : D16 (aucune métadonnée publiée aux contrôles système : des fichiers audio et des playlists voudront peut-être un titre, question de vie privée à retrancher alors) et D11 (version IPC exacte, bornes de trame : à garder compatibles avec un fichier sans piste vidéo, voir plus bas). D12 à D15 ne sont pas touchées.
 - **D17 (hauteur du son)** : rattachée au lot son (anciens 2.14), toujours à trancher par un micro-spike de qualité ; toute bibliothèque candidate suit la règle de D9 (validée une à une).
 
+### Retours de l'utilisateur du 2026-12-12 (maquettes et cadrage)
+
+Reportés tels quels ; **aucun critère existant n'est changé** (C44 à C103 gardent leur texte). Ils ajoutent C104 à C106.
+
+- **D18, fenêtre (2.6)** : à la fermeture, la position et la taille de la fenêtre sont retenues pour la prochaine ouverture (déjà prévu : aucune case à cocher, rien d'écrit en mode privé, C87). Citation de l'utilisateur : « Toujours "ajusté à la fenêtre" à l'ouverture, seules la position et la taille sont retenues ». Donc **le zoom n'est pas retenu** (C105). Et si l'écran mémorisé n'existe plus (débranché, disposition changée) ou si la position retenue tombe hors de tout écran visible, la fenêtre s'ouvre sur l'écran principal (C106, en plus de C86).
+- **D19, langues (tous les sous-lots à interface)** : tout texte nouveau passe par `@tr` avec `fr.po` et `en.po` à jour, et un test bloque si une traduction manque (**critère commun C104**, plus bas). Le socle français et anglais existe (sous-lot 1.8, PR #87 ; sélecteur de langue en 1.9) ; **le test de complétude existe aussi** (`crates/utsushi-ui/tests/traductions.rs`) : aucun second test n'est prévu, seulement son extension si un sous-lot sort du cas qu'il balaie.
+- **D20, liste de lecture (lot son, pas 2.4)** : deux demandes vont au lot son (D9, issue #77), **notées ici sans être cadrées** : (1) ouvrir un **dossier comme liste de lecture** ; (2) un **panneau qui montre la liste de lecture**, avec le fichier en cours repéré et un clic pour passer à un autre fichier. **Elles ne vont pas dans 2.4** (qui ne fait que « suivant » et « précédent » dans le dossier, C81). Critères, ordre, sous-dossiers et maquette du panneau : au cadrage du lot son.
+
+**Critère commun (langues).** Chaque sous-lot qui touche l'interface le référence : 2.3 (boîte « Aller à un temps », messages), 2.5 (repères, menu de fin), 2.6 (préférences, vue minimale), 2.7 (liste d'exclusion, messages), 2.8 (OSD), 2.11 (vitesse), 2.16 (débit), et les erreurs ou titres nouveaux de 2.2, 2.4 et 2.10. Les sous-lots du futur lot son à interface (volume, pistes, panneau de la liste de lecture) le référencent aussi.
+
+- **C104** *(erreur)* GIVEN un texte visible nouveau (libellé, message, titre d'erreur, texte de l'OSD) WHEN il est écrit dans l'interface THEN il passe par `@tr` à contexte vide dans un fichier `.slint` balayé par `crates/utsushi-ui/tests/traductions.rs`, avec son entrée dans `fr.po` (le français, langue source) et dans `en.po` (traduit) ; GIVEN une entrée absente, vide, orpheline, non traduite en anglais ou dont les `{}` diffèrent d'une langue à l'autre THEN ce test échoue et la PR ne passe pas. Les textes **produits côté Rust** (erreurs, titre générique des contrôles système de 2.10) passent par un catalogue vérifié comme `ErrorKind::texts` (même test). Si un sous-lot place des `.slint` hors de `crates/utsushi-ui/ui/` (par exemple la fenêtre de superposition de 2.8), il **étend le balayage** du test existant, il n'en écrit pas un second.
+
 ### Effets du lot son (audio seul, playlists, performance) sur ce lot : signalés, aucun critère modifié
 
 Aucun critère C44 à C103 n'est changé ici : ce sont des points à traiter **avant** d'ouvrir le sous-lot concerné (méthode : tout travail qui dépasse le cadrage est signalé et s'arrête).
@@ -107,6 +119,7 @@ Sauts de 5 s (existant), 30 s et 5 min, début et fin (existants : `Début`, `Fi
 - **C80** GIVEN la bascule temps restant WHEN la lecture avance THEN l'affichage est « -mm:ss » et décroît ; à la fin il vaut « -00:00 ».
 
 Hors périmètre : réglage des valeurs de saut (D14), mémoire du mode temps restant, saut par chapitre (#76, lot 3). Alternatives écartées : sauts par pourcentage (imprécis sur les vidéos longues) ; saisie sans boîte, au clavier numérique (ambigu, demande une touche par chiffre).
+Langues : **C104** (boîte et messages d'erreur de C79).
 Dépend de 2.0 (pas de l'IPC v2 : le seek précis par `Open` existe, `docs/IPC.md:90` ; le mode image clé de 2.1 rendra les gros sauts plus rapides). Parallélisable avec 2.4, 2.6, 2.7, 2.10.
 
 ### 2.4 Fichier suivant et précédent, ouvrir l'emplacement, fermer sans quitter (#67, 3 j)
@@ -118,7 +131,8 @@ Dépend de 2.0 (pas de l'IPC v2 : le seek précis par `Open` existe, `docs/IPC.m
 - **C85** *(borne)* GIVEN un dossier de 100 000 entrées THEN l'énumération est bornée (borne à fixer, par exemple 10 000) et ne gèle pas l'interface.
 
 Sécurité et vie privée : « ouvrir l'emplacement » passe par l'API du shell (`SHOpenFolderAndSelectItems`), **jamais** par une ligne de commande construite avec le nom (injection) ; les noms de fichiers du dossier sont des entrées non fiables (caractères de contrôle, chemins réseau : même politique que `checked_path`, `cmdline.rs:91`) ; le chemin du dossier n'est jamais journalisé (C29) ; le filtre d'exclusion (2.7) s'applique.
-Hors périmètre : liste de lecture (#77, passée au lot son, D9), tri configurable, lecture récursive. Alternatives écartées : lancer `explorer.exe /select,<chemin>` (injection par le nom de fichier) ; ordre par date (instable, surprenant). Dépendance : aucune nouvelle (`std::fs::read_dir`, feature `UI_Shell` déjà active dans `utsushi-app`).
+Langues : **C104** (messages de C82 et C83).
+Hors périmètre : liste de lecture (#77, passée au lot son, D9), **ouvrir un dossier comme liste de lecture et le panneau de la liste (lot son, D20)**, tri configurable, lecture récursive. Alternatives écartées : lancer `explorer.exe /select,<chemin>` (injection par le nom de fichier) ; ordre par date (instable, surprenant). Dépendance : aucune nouvelle (`std::fs::read_dir`, feature `UI_Shell` déjà active dans `utsushi-app`).
 
 ### 2.6 Fenêtre : toujours au-dessus, position et taille, plein écran au démarrage, vue minimale (#71, 3 j, maquette : section « Fenêtre » des préférences et vue minimale)
 
@@ -127,10 +141,13 @@ Hors périmètre : liste de lecture (#77, passée au lot son, D9), tri configura
 - **C88** GIVEN « toujours au-dessus » WHEN activé THEN la fenêtre passe au-dessus des autres et la barre du plein écran (C37) et la superposition (2.8) restent au-dessus de la vidéo.
 - **C89** GIVEN « plein écran au démarrage » THEN le lecteur s'ouvre en plein écran (comme `--fullscreen`, `app.rs:299`) ; la ligne de commande l'emporte sur la préférence.
 - **C90** GIVEN la vue minimale WHEN activée THEN ni barre ni panneau, la vidéo seule, et une action au clavier la quitte ; une erreur reste affichée.
+- **C105** GIVEN une image zoomée (ou déplacée) dans la fenêtre WHEN la fenêtre est fermée puis rouverte THEN l'image est **ajustée à la fenêtre** (`fit_rect`, `geometry.rs:15`) ; seules la position et la taille sont retenues, et aucune clé de zoom n'existe dans les préférences v2 (le zoom lui-même est le lot 3, #74).
+- **C106** *(erreur)* GIVEN l'écran où la fenêtre a été fermée n'existe plus (débranché, ou disposition des écrans changée) WHEN le lecteur démarre THEN la fenêtre s'ouvre sur l'écran principal, entièrement visible, à une taille dans les bornes (minimum 640 x 420) et **sans erreur affichée** ; GIVEN la position retenue encore valide sur la disposition actuelle THEN elle est reprise telle quelle. Les préférences ne gardent **aucun identifiant d'écran** : le contrôle se fait sur la géométrie des écrans présents (C86 en est le cas général, celui-ci le scénario du débranchement).
 - **C91** GIVEN un fichier de préférences v1 WHEN le lecteur v2 démarre THEN la migration est sans perte (`prefs.rs:194`, table de migrations aujourd'hui vide) ; un fichier v2 lu par un lecteur v1 est refusé par la règle de version existante.
 
 Points techniques : les entiers des préférences sont non signés sur 10 chiffres (`prefs.rs:23`, `:231`, `:276`) : une position négative (écran à gauche du principal) demande un encodage signé. Le crochet de fenêtre (2.0) est l'endroit où la position est appliquée (`app.rs:119-122`).
-Hors périmètre : mémorisation par fichier, positions par écran, disposition de plusieurs fenêtres. Alternatives écartées : mémoriser dans le registre (hors du dossier de données effaçable, `DONNEES-LOCALES.md`) ; une montée de version par fonctionnalité (D12). Dépend de 2.0 (la PR #88, qui branche les préférences, est fusionnée).
+Langues : **C104** (préférences, vue minimale, message d'erreur éventuel).
+Hors périmètre : mémorisation par fichier, positions par écran, disposition de plusieurs fenêtres, **mémorisation du zoom (D18)**. Alternatives écartées : zoom retenu d'une ouverture à l'autre (écarté par l'utilisateur, D18) ; mémoriser dans le registre (hors du dossier de données effaçable, `DONNEES-LOCALES.md`) ; une montée de version par fonctionnalité (D12). Dépend de 2.0 (la PR #88, qui branche les préférences, est fusionnée).
 
 ### 2.7 Filtre d'exclusion de vie privée (#72, 3 j, maquette : liste dans les préférences)
 
@@ -145,6 +162,7 @@ Une liste de dossiers dont les fichiers ne laissent **aucune trace** : ni récen
 
 Le nouveau fichier est ajouté à la liste des fichiers du lot de données (`OWNED_FILES`, `store.rs:22`) pour l'effacement (C96). Points d'entrée : `note_opened`, `save_position`, `resume_position` (`store.rs:314`, `:264`, `:253`) reçoivent le chemin ; le garde commun `recents_active` ne le connaît pas.
 Hors périmètre : exclusion par motif ou par extension, exclusion de réseau, purge rétroactive de la reprise. Alternatives écartées : stocker la liste dans `preferences.toml` (format sans chemin par construction, `prefs.rs:345`, et cela forcerait une montée de version en conflit avec 2.6) ; hacher la liste (impossible : il faut comparer des préfixes de chemin).
+Langues : **C104** (liste, messages de C93, C95 et C102).
 Dépend de 2.0 (chemin courant) ; les préférences et la reprise sont raccordées depuis la PR #88. RGPD : voir le tableau.
 
 ### 2.10 Touches multimédia et contrôles système (#70, partie 1 : lecture, pause, suivant, précédent, 3 j)
@@ -155,6 +173,7 @@ Dépend de 2.0 (chemin courant) ; les préférences et la reprise sont raccordé
 - **C100** *(vie privée)* GIVEN les contrôles système affichés (verrouillage, panneau du volume) THEN ils ne montrent ni nom de fichier ni vignette (titre générique), et sont **absents** en mode privé (D16).
 - **C101** GIVEN l'échec d'initialisation des contrôles système THEN le lecteur continue sans eux et le journal le dit (sans chemin).
 
+Langues : **C104** (titre générique des contrôles système, message de C101 s'il est affiché).
 Dépendance : aucune crate (features `Media` et `Win32_System_WinRT` de `windows` 0.62.2, `ISystemMediaTransportControlsInterop` sur le `HWND` existant, `app.rs:242-244`). **Non vérifié** : l'initialisation WinRT sous winit et Slint : commencer par un essai d'une heure dans le sous-lot. Hors périmètre : volume (2.13, après le son), pochette, liste de lecture. Alternatives écartées : crochet clavier global `WH_KEYBOARD_LL` (capte toutes les frappes du poste : vie privée et antivirus) ; `RegisterHotKey` (prend la touche aux autres lecteurs) ; seulement `WM_APPCOMMAND` (ne marche que fenêtre active, pas depuis le verrouillage).
 
 ## Pistes : moyen terme
@@ -189,6 +208,7 @@ Un second lancement (`utsushi.exe fichier`, association de fichiers plus tard) e
 
 **Frontière de confiance nouvelle** : un autre processus du **même compte** parle au principal. Ce que la commande peut faire est borné par D13 (ouvrir, plein écran) ; elle reçoit un **chemin**, donc entrée non fiable. À traiter dans `MODELE-MENACE.md` dès le cadrage (menace 14 à ajouter, section « Entrées non fiables », schéma des frontières) et dans la ligne « Utilisateur vers principal » de la table de sécurité (`LOT-1.md:155`). Point de focus : le second processus autorise le premier plan (`AllowSetForegroundWindow`), sans quoi Windows refuse de remonter la fenêtre.
 Hors périmètre : pilotage complet par le canal (D13), association de fichiers (#80, lot 4), plusieurs fenêtres dans un processus. Alternatives écartées : socket local (interdit, C18) ; mutex nommé avec message de fenêtre `WM_COPYDATA` (n'importe quelle fenêtre de la session peut en envoyer, pas de contrôle du compte ni d'intégrité) ; fichier verrou et sondage (latence, état à nettoyer).
+Langues : **C104** si un message est affiché à l'utilisateur (le journal n'est pas une interface).
 Dépendance : aucune crate (`Win32_System_Pipes` est déjà activée dans `utsushi-process` ; `utsushi-app` l'activerait, avec `Win32_Security` et sans doute `Win32_Security_Authorization` pour la liste de contrôle d'accès). Parallélisable avec tout le reste (module à part, démarrage de `main`).
 
 ### 2.5 Boucle A-B, boucle du fichier et action de fin de lecture (#68, 3 j, maquette : repères sur la barre et menu de fin)
@@ -199,6 +219,7 @@ Dépendance : aucune crate (`Win32_System_Pipes` est déjà activée dans `utsus
 - **C60** GIVEN l'action de fin « fichier suivant » WHEN la fin est atteinte et qu'un suivant existe THEN il s'ouvre ; sans suivant la lecture s'arrête sans erreur ; « fermer » et « quitter le lecteur » (fermeture normale, ressources libérées) idem.
 
 Hors périmètre : **extinction du poste** (écartée, `COMPARAISON-MPC-HC.md`), mémorisation des repères ou de l'action de fin (aucun stockage : zéro donnée à effacer), boucle par chapitre. Alternatives écartées : repères A et B mémorisés par fichier (donnée liée à un chemin, à cadrer avec le filtre 2.7) ; boucle par le décodeur (inutile avant 2.1).
+Langues : **C104** (repères, menu « à la fin de la lecture », message de C58).
 Dépend de 2.3 (affichage du temps, actions) et de 2.4 (« fichier suivant »). Souple : 2.1 améliore la reprise à A.
 
 ### 2.8 Superposition de texte et OSD (#73, 4 j après le spike, maquette : OSD)
@@ -213,6 +234,7 @@ Mise en oeuvre de la recommandation de [SUPERPOSITION.md](SUPERPOSITION.md) : **
 
 Menaces : le texte affiché peut venir du fichier (titres de piste ou de chapitre, plus tard sous-titres) : toujours via Slint (pas de balisage interprété), jamais journalisé. **Dépendance** : aucune si l'option B tient. Si le spike conclut NO GO, option A (couche dans la passe wgpu) avec décision sur une bibliothèque de texte : candidate **`cosmic-text`** (déjà citée par S4 ; licence, maintenance et audit **à vérifier** avant de la proposer ; **non vérifié ici**).
 Hors périmètre : sous-titres (#5), indicateur de débit (2.16), OSD du volume (2.13), animations. Alternatives écartées : texte dessiné par Slint dans la fenêtre principale (impossible : la fenêtre fille wgpu est toujours au-dessus, `SUPERPOSITION.md`) ; couche wgpu d'emblée (dépendance de texte et deux rendus du texte).
+Langues : **C104** (textes de l'OSD ; la fenêtre de superposition a ses `.slint` dans `crates/utsushi-ui/ui/` ou le balayage du test est étendu).
 Dépend de 2.0 ; le spike #73 est en GO (PR #90). Le sous-lot **débloque** 2.11, 2.13, 2.16.
 
 ### 2.9 Image par image vers l'avant (#66, 2 j, pas de maquette)
@@ -235,7 +257,8 @@ Vitesse de 0,25x à 4x. Le cadencement est dans le principal (`Pacer`, `crates/u
 - **C72** *(erreur)* GIVEN une vitesse que le décodeur ne tient pas (4x en 1080p60 demande 240 i/s) THEN la vitesse effective est ramenée au maximum mesuré et l'OSD indique la vitesse réelle.
 - **C73** GIVEN l'ouverture d'un autre fichier THEN la vitesse revient à 1x (non mémorisée : pas de lecture à 4x par surprise ni de donnée à stocker).
 
-Hors périmètre : correction de hauteur (2.14), accélération au-delà de 4x. Alternatives écartées : vitesse mémorisée entre fichiers. Dépend de 2.0 et 2.8 (OSD).
+Hors périmètre : correction de hauteur (2.14), accélération au-delà de 4x. Alternatives écartées : vitesse mémorisée entre fichiers. Langues : **C104** (indicateur et choix des vitesses, texte de C71 et C72).
+Dépend de 2.0 et 2.8 (OSD).
 
 ### 2.16 Indicateur continu du débit (#4, 2,5 j, maquette : bloc de débit)
 
@@ -244,6 +267,7 @@ Débits vidéo et (après le son) audio, à la demande, mis à jour chaque secon
 - **C74** GIVEN une lecture WHEN l'indicateur est activé THEN le débit vidéo est affiché et mis à jour chaque seconde ; désactivé, il n'a **aucun coût** mesurable.
 - **C75** *(erreur)* GIVEN un débit inconnu (flux sans taille d'échantillon) THEN « - » est affiché, sans erreur.
 
+Langues : **C104** (bloc de débit, « - » de C75).
 Dépend de 2.1 (message `Stats` réservé) et de 2.8. Hors périmètre : débit audio avant le son, statistiques techniques détaillées. Alternative écartée : mesurer côté principal (il ne voit pas les octets du flux).
 
 ## Gros chantiers
@@ -252,7 +276,7 @@ Dépend de 2.1 (message `Stats` réservé) et de 2.8. Hors périmètre : débit 
 
 **Le cadrage initial les place dans le lot 2** (`docs/CADRAGE.md:187`, `docs/LOT-1.md:45-46`). Ils ne sont **pas** des issues #63 à #73 et chacun est assez gros pour avoir son propre document :
 
-- **Futur lot son (lot 2b, D9)** : il couvre en plus **la lecture de fichiers audio seuls, les listes de lecture (playlists) et la performance en critère prioritaire (latence, CPU, mémoire, démarrage)**, avec des seuils mesurés à fixer au cadrage ; ces trois points s'ajoutent aux sous-lots suivants et ne sont **pas encore chiffrés**. Sous-lots déjà identifiés : 2.12 décodage audio, sortie WASAPI, **horloge audio maître** (#24 : dérive A/V sous un seuil, proposition 40 ms ; aucune image antérieure à la cible après seek) et chaîne de sonie de #7 (downmix, voix claires, mode nuit, -18 LUFS : tout validé par S1) ; 2.13 volume et muet (`Ctrl+molette` ou `Ctrl+Haut` et `Ctrl+Bas`, volume hors bornes ramené à la borne, clés `volume` et `muted` des préférences v2) ; 2.14 vitesse avec **hauteur corrigée** ; 2.15 choix de la piste audio (#6, changement sans redémarrage, piste non décodable : message et piste courante conservée, **mémoire du choix à cadrer avec les cinq questions RGPD**, par exemple une langue préférée dans les préférences plutôt qu'un choix par fichier). Effort : 12 à 18 j pour 2.12, puis 2, 3,5 et 3 j.
+- **Futur lot son (lot 2b, D9)** : il couvre en plus **la lecture de fichiers audio seuls, les listes de lecture (playlists) et la performance en critère prioritaire (latence, CPU, mémoire, démarrage)**, avec des seuils mesurés à fixer au cadrage ; ces trois points s'ajoutent aux sous-lots suivants et ne sont **pas encore chiffrés**. Sous-lots déjà identifiés : 2.12 décodage audio, sortie WASAPI, **horloge audio maître** (#24 : dérive A/V sous un seuil, proposition 40 ms ; aucune image antérieure à la cible après seek) et chaîne de sonie de #7 (downmix, voix claires, mode nuit, -18 LUFS : tout validé par S1) ; 2.13 volume et muet (`Ctrl+molette` ou `Ctrl+Haut` et `Ctrl+Bas`, volume hors bornes ramené à la borne, clés `volume` et `muted` des préférences v2) ; 2.14 vitesse avec **hauteur corrigée** ; 2.15 choix de la piste audio (#6, changement sans redémarrage, piste non décodable : message et piste courante conservée, **mémoire du choix à cadrer avec les cinq questions RGPD**, par exemple une langue préférée dans les préférences plutôt qu'un choix par fichier). Effort : 12 à 18 j pour 2.12, puis 2, 3,5 et 3 j. **Demandes de l'utilisateur du 2026-12-12 reçues par ce lot (D20), non cadrées** : ouvrir un **dossier comme liste de lecture** ; un **panneau de la liste de lecture** (fichier en cours repéré, clic pour passer à un autre fichier, maquette à faire). Ni l'une ni l'autre n'est dans 2.4. Les sous-lots à interface du lot son suivent **C104** (français et anglais).
 - **Dépendances du son** : celles de S1, déjà passées au `cargo deny` du spike mais **jamais validées par l'utilisateur** : `symphonia` (MPL-2.0), `ebur128`, `rubato`, `cpal` 0.18 (WASAPI), `oxideav-ac3` 0.0.12 (MIT, très jeune : fuzzing exigé, `s1-audio/RAPPORT.md:67`) et `oxideav-core`. Licences, comptes de `unsafe` et maintenance : `spikes/s1-audio/RAPPORT.md:64-67` et `deny.toml`. **Aucune n'est ajoutée sans l'accord de l'utilisateur, et chacune est validée une par une** (D9). Hors du son : AAC plus de deux canaux, DTS, TrueHD, Opus (no-go de S1).
 - **Hauteur du son (2.14, D17)** : `rubato` ne fait pas de changement de durée. Pistes : (a) algorithme maison (WSOLA, environ 300 lignes, testé par mesure de hauteur), **sans dépendance** ; (b) crate `wsola` (Rust pur, MIT d'après sa page docs.rs, très jeune) ; (c) `signalsmith-stretch` ou `ssstretch` (liaisons à une bibliothèque C++, licence de la bibliothèque amont **non vérifiée**, compilateur C++ dans la chaîne). Maintenance et audit **non vérifiés** pour (b) et (c). Recommandation : un micro-spike de qualité (voix à 0,5x, 1,5x et 2x) avant de choisir.
 - **Confinement AppContainer (lot 2c, #9, #27)** : **après le protocole IPC v2 (2.1), la performance prime (D10)** : le cadrage mesure le coût du confinement (démarrage, ouverture, seek, CPU, mémoire) et fixe un seuil à ne pas dépasser. Décodeur dans un AppContainer sans capacité, liste blanche des MFT. Le micro-spike 1.2a a fait décoder par un fils dans un AppContainer sans capacité, ouverture par poignée seulement (`spikes/s12a-poignee/RAPPORT.md:8-9`) ; Media Foundation **hors paquet MSIX** reste noté « non vérifié » par `MODELE-MENACE.md:66` : à réconcilier avant le sous-lot. À faire **après** 2.1. Effort : 8 à 12 j (non mesuré).
@@ -313,7 +337,7 @@ Menaces touchées de `MODELE-MENACE.md` : 2, 3, 7, 12, 13 ; **une menace 14 à a
 | Traitement | Quelle donnée | Pourquoi | Qui la voit | Combien de temps | Comment l'effacer |
 |---|---|---|---|---|---|
 | Filtre d'exclusion (2.7) | chemins de dossiers **en clair** (donnée personnelle locale) | ne laisser aucune trace de certains dossiers | l'utilisateur, localement ; aucun journal ni réseau | jusqu'à suppression d'un dossier de la liste | suppression ligne à ligne ; « Effacer toutes les données » (C96) ; fichier dans le dossier de données |
-| Fenêtre (2.6) : position, taille, « toujours au-dessus », « plein écran au démarrage » | quatre entiers et deux booléens | retrouver la fenêtre | l'utilisateur | jusqu'à effacement des préférences | effacement des préférences ; **rien n'est écrit en mode privé** (C87) |
+| Fenêtre (2.6) : position, taille, « toujours au-dessus », « plein écran au démarrage » | quatre entiers et deux booléens (**pas de zoom**, D18) | retrouver la fenêtre | l'utilisateur | jusqu'à effacement des préférences | effacement des préférences ; **rien n'est écrit en mode privé** (C87) |
 | Fichier suivant et précédent (2.4) | chemin du dossier, en mémoire seulement | passer au fichier voisin | le processus principal | durée du fichier ouvert | fermeture du fichier ; jamais écrit, jamais journalisé (C29) |
 | Instance unique (2.2) | chemin d'ouverture **en transit** dans le tube | transmettre la commande | l'instance destinataire seulement | le temps du message | aucun stockage ; jamais journalisé |
 | Contrôles système (2.10) | aucune métadonnée (D16) | commandes multimédia | le système, qui n'en reçoit pas | sans objet | sans objet ; désactivés en mode privé |
@@ -334,13 +358,15 @@ Boucle A-B, action de fin, vitesse, mode temps restant : **aucun stockage** (vol
 5. **Vitesse** : indicateur et choix des vitesses (2.11).
 6. **Erreurs nouvelles** : dossier illisible, instance non jointe, contrôles système indisponibles (2.4, 2.2, 2.10).
 
+Chaque maquette est à montrer **en français et en anglais** (C104, D19). La section « Fenêtre » dit que la position et la taille sont retenues, que l'image s'ouvre toujours ajustée à la fenêtre et que rien n'est écrit en mode privé, avec le repli sur l'écran principal (C105, C106). Le panneau de la liste de lecture sera maquetté au cadrage du lot son (D20).
+
 Sans maquette : 2.0, 2.1, 2.2, 2.4 (hors messages), 2.9, 2.10. Contrainte déjà connue : rien d'autre que la fenêtre de superposition ne peut se dessiner sur la vidéo (`SUPERPOSITION.md`), donc toute maquette de texte sur l'image passe par 2.8.
 
 ## Hors périmètre du lot 2
 
 - **Le son, dans un lot séparé (D9, 2026-12-11)** : décodage audio, horloge maître, volume, hauteur, pistes audio, **fichiers audio seuls, listes de lecture (playlists)**, performance comme critère prioritaire (latence, CPU, mémoire, démarrage). **Annonce : un futur lot son, qui inclut audio et playlists, sera cadré à part** ; chaque nouvelle bibliothèque y est validée une à une.
 - **Le confinement AppContainer, dans un lot séparé (D10, 2026-12-11)**, après le protocole IPC v2 (2.1) : la performance prime, le coût du confinement est mesuré et doit rester sous un seuil à fixer.
-- **Lot 3** : sous-titres (#5, l'OSD 2.8 en est la brique), rotation, miroir et zoom (#74), capture d'image (#75), chapitres affichés (#76), raccourcis réglables (#78). La liste de lecture (#77), qui était ici, passe au **lot son** (D9, à confirmer).
+- **Lot 3** : sous-titres (#5, l'OSD 2.8 en est la brique), rotation, miroir et zoom (#74), capture d'image (#75), chapitres affichés (#76), raccourcis réglables (#78). La liste de lecture (#77), qui était ici, passe au **lot son** (D9, à confirmer), avec l'ouverture d'un dossier comme liste de lecture et le panneau de la liste (D20).
 - **Lot 4** : image par image arrière (#79), associations de fichiers (#80), aperçu miniature (#81), réglages d'image (#82), HDR et profils ICC (#83), favoris (#84).
 - Colorimétrie (#25), mise à jour (#31, réseau écarté), licence de rav1d (#33), AV1.
 - Tout ce qui est écarté dans [COMPARAISON-MPC-HC.md](COMPARAISON-MPC-HC.md) (réseau, plugins, DVD, extinction du poste).
@@ -369,4 +395,5 @@ Conséquence : 2.8 peut partir en vague 2 sans dépendance de texte ; la vérifi
 - Issues à **mettre à jour après le choix** : #65 (D14 réduit « sauts réglables » à trois pas fixes ; `COMPARAISON-MPC-HC.md` dit aussi « sauts réglables »), #70 et #69 (scindées en deux parties par D9).
 - Que la partie vidéo de la vitesse n'exige aucun message IPC (inférence d'après `pacer.rs`).
 - Que `Ctrl+Maj+<` et `Ctrl+Maj+>` existent sur toutes les dispositions de clavier (D15) : à vérifier avec la table d'actions.
+- **C104 à C106 non éprouvés** (cadrage seulement) : le balayage de `traductions.rs` ne lit que `crates/utsushi-ui/ui/*.slint` (relevé sur `main`, pas exécuté ici) ; le repli sur l'écran principal (C106) suppose de lire la liste des écrans présents au démarrage (API Windows ou winit), **non essayé**, y compris le cas d'un écran débranché en cours de session ; que le journal local reste hors du critère de langues (événements fixes sans interface) est une lecture du cadrage, à confirmer.
 - Le comportement de MPC-HC n'a pas été relu dans son code (comme les trois rapports de comparaison).
