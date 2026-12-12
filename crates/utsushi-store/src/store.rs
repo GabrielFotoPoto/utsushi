@@ -441,11 +441,11 @@ impl Store {
     fn drop_excluded_recents(&mut self) -> Result<usize, ExclusionError> {
         let before = self.recents.clone();
         let removed = self.recents.remove_where(|path| self.exclusions.excludes(Path::new(path)));
-        if removed > 0 {
-            if let Err(error) = self.persist_recents() {
-                self.recents = before;
-                return Err(error.into());
-            }
+        if removed > 0
+            && let Err(error) = self.persist_recents()
+        {
+            self.recents = before;
+            return Err(error.into());
         }
         Ok(removed)
     }
