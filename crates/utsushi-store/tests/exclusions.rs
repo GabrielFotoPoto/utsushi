@@ -525,7 +525,10 @@ fn c95_ajouter_un_dossier_retire_ses_recents_tout_de_suite_et_du_fichier() {
     let paths: Vec<_> = store.recents().iter().map(|e| e.path.clone()).collect();
     assert_eq!(paths, vec![outside.to_string_lossy().into_owned()]);
     assert!(!contains_ci(&dir.read("recent.dat"), MARKER), "plus de chemin exclu dans le fichier");
-    assert!(!contains_ci(&dir.read("exclusions.dat"), "utsushi-store-test"), "la liste ne porte que les dossiers exclus");
+    assert!(
+        !contains_ci(&dir.read("exclusions.dat"), "utsushi-store-test"),
+        "la liste ne porte que les dossiers exclus"
+    );
     assert_eq!(open(&dir).recents().len(), 1);
 }
 
@@ -661,7 +664,11 @@ fn faulty_cases() -> Vec<(&'static str, Vec<u8>, ExclusionFault)> {
         ("entrée relative", b"utsushi-exclusions 1\nDEMO\\Prive\n".to_vec(), ExclusionFault::Malformed),
         ("ligne vide", b"utsushi-exclusions 1\nC:\\a\n\nC:\\b\n".to_vec(), ExclusionFault::Malformed),
         ("caractère de contrôle", b"utsushi-exclusions 1\nC:\\a\x07\n".to_vec(), ExclusionFault::Malformed),
-        ("chemin trop long", format!("utsushi-exclusions 1\nC:\\{}\n", "a".repeat(2000)).into_bytes(), ExclusionFault::Malformed),
+        (
+            "chemin trop long",
+            format!("utsushi-exclusions 1\nC:\\{}\n", "a".repeat(2000)).into_bytes(),
+            ExclusionFault::Malformed,
+        ),
     ]
 }
 
@@ -768,7 +775,7 @@ fn c29_aucun_chemin_dans_le_journal_les_erreurs_ni_le_debug() {
     store.save_position(&file, 100, NOW).expect("exclu");
     let errors = [
         store.add_exclusion(Path::new(&format!(r"{}\ZZ-TEST-absent", tree.root.display()))).unwrap_err(),
-        store.add_exclusion(Path::new(&format!(r"ZZ-TEST-relatif"))).unwrap_err(),
+        store.add_exclusion(Path::new("ZZ-TEST-relatif")).unwrap_err(),
     ];
     for error in errors {
         let text = format!("{error} {error:?}");

@@ -257,7 +257,5 @@ fn local_share_as_drive(path: &str) -> Option<String> {
 
 /// `candidate` est `root` ou dans `root` (les deux au format de [`key_of`]) : `d2` n'est pas dans `d`.
 fn within(candidate: &str, root: &str) -> bool {
-    candidate
-        .strip_prefix(root)
-        .is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
+    candidate.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
 }

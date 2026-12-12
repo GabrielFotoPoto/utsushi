@@ -139,6 +139,11 @@ impl Store {
 
     // ----- état -----
 
+    /// Le dossier des données de la crate (celui d'Utsushi, jamais un fichier de l'utilisateur) : pour l'ouvrir.
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn preferences(&self) -> &Preferences {
         &self.prefs
     }
@@ -399,11 +404,7 @@ impl Store {
     }
 
     fn exclusions_outcome(&self) -> SaveOutcome {
-        if self.prefs.private_mode {
-            SaveOutcome::NotWritten(NotWritten::PrivateMode)
-        } else {
-            SaveOutcome::Written
-        }
+        if self.prefs.private_mode { SaveOutcome::NotWritten(NotWritten::PrivateMode) } else { SaveOutcome::Written }
     }
 
     /// Écrit la liste (ou supprime le fichier quand elle est vide) ; en cas d'échec la liste d'avant est rétablie, pour
