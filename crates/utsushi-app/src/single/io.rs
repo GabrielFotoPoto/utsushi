@@ -11,6 +11,30 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
+use windows::core::PCWSTR;
+
+/// Nom de tube prêt pour Win32 : UTF-16 **terminé par un zéro et sans zéro intérieur**. Le type est la seule façon de
+/// passer un nom à `CreateNamedPipeW`, `CreateFileW` ou `WaitNamedPipeW` : une fonction sûre ne peut donc jamais donner à
+/// Windows un tampon sans terminaison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeName(Vec<u16>);
+
+impl PipeName {
+    pub fn new(name: &str) -> io::Result<PipeName> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nom de tube vide ou contenant un zéro"));
+        }
+        Ok(PipeName(name.encode_utf16().chain([0]).collect()))
+    }
+
+    pub fn as_wide_with_nul(&self) -> &[u16] {
+        &self.0
+    }
+
+    pub fn as_pcwstr(&self) -> PCWSTR {
+        PCWSTR(self.0.as_ptr())
+    }
+}
 
 /// Un handle fermé à la destruction (tube, événement).
 #[derive(Debug)]

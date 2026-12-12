@@ -11,10 +11,10 @@ La `Command` de C42 : un chemin absolu facultatif et le drapeau plein écran. Le
 | Qui | Ce que le système ou le code décide |
 |---|---|
 | Autre compte, ou processus de réseau | refusé : DACL protégée qui n'accorde la lecture et l'écriture qu'au SID du compte courant ; `PIPE_REJECT_REMOTE_CLIENTS` |
-| Processus bridé du même compte (niveau d'intégrité inférieur) | refusé : étiquette obligatoire de niveau moyen, « pas d'écriture depuis un niveau inférieur » (éprouvé avec un jeton de niveau Bas) |
+| Processus bridé du même compte (niveau d'intégrité inférieur) | refusé : étiquette obligatoire de niveau moyen, « ni lecture ni écriture depuis un niveau inférieur » (éprouvé avec un jeton de niveau Bas, en lecture seule comme en lecture et écriture : une connexion en lecture seule n'occupe donc pas l'unique instance du tube) |
 | Processus du même compte, même niveau | accepté : il peut envoyer une commande **valide** (ouvrir un fichier). Même pouvoir que de lancer `utsushi.exe fichier`. Ce n'est pas une élévation de privilège |
-| Autre session du même compte | un tube par compte **et par session** (le nom porte le SID et le numéro de session) |
-| Processus qui a créé le nom d'avance (squatting) | `FILE_FLAG_FIRST_PIPE_INSTANCE` : la création échoue, l'instance démarre sans canal et journalise `instance-pipe-refused` (C55). Côté client : avant d'envoyer, le SID du processus qui tient le tube (`GetNamedPipeServerProcessId`) doit être celui du client ; sinon rien n'est envoyé. Le client ouvre au niveau d'identification (`SECURITY_IDENTIFICATION`) : le serveur ne peut pas agir sous son identité |
+| Autre session du même compte | un tube par compte **et par session** (le nom porte le SID et le numéro de session). Le nom ne suffit pas : **le serveur vérifie** que le processus client (`GetNamedPipeClientProcessId`) est de sa session et de niveau au moins moyen, sinon il coupe sans rien lire ; **le client vérifie** la même chose du processus qui tient le tube |
+| Processus qui a créé le nom d'avance (squatting) | `FILE_FLAG_FIRST_PIPE_INSTANCE` : la création échoue, l'instance démarre sans canal et journalise `instance-pipe-refused` (C55). Côté client : avant d'envoyer, le SID du processus qui tient le tube (`GetNamedPipeServerProcessId`) doit être celui du client ; sinon rien n'est envoyé. Le client vérifie aussi la session et le niveau d'intégrité (au moins moyen) de ce processus : un tube précréé par le même compte depuis une autre session, ou depuis un processus bridé, ne reçoit rien (éprouvé avec un vrai processus de niveau Bas). Le client ouvre au niveau d'identification (`SECURITY_IDENTIFICATION`) : le serveur ne peut pas agir sous son identité |
 
 ## Le message
 
@@ -34,7 +34,7 @@ Réponse : un octet, `1` (prise en charge) ou `0`. Un tube en mode message : une
 |---|---|
 | Second lancement, du début à la fin | 2 s (C50, C54) : au-delà il démarre normalement |
 | Lecture du message par l'instance | 500 ms |
-| Prise en charge par l'interface | 1,2 s (sinon pas de réponse, donc le client abandonne à 2 s) |
+| Prise en charge par l'interface | 1,2 s ; au-delà la commande est **abandonnée** (l'interface ne l'exécutera plus) et refusée. Une commande déjà prise a encore 0,6 s pour répondre |
 | Réponse et raccrochage | 300 ms chacun |
 
 Les entrées-sorties sont recouvrantes (`OVERLAPPED`) et annulées à l'échéance : rien ne bloque sans limite, et fermer l'instance arrête le fil du serveur. Un client lent, muet ou qui raccroche n'empêche pas le suivant (une seule connexion est traitée à la fois, le suivant patiente avec `WaitNamedPipe` dans ses 2 s).
@@ -64,7 +64,9 @@ Côté instance, la commande est confiée au fil de l'interface (`App::open_from
 3. **Étiquette de test `UTSUSHI_TEST_PIPE_TAG`** : variable d'environnement lue **seulement** dans les versions de développement (`debug_assertions`), alphanumérique, 32 caractères au plus. Sans elle, les tests de bout en bout auraient joint le lecteur de l'utilisateur. Absente de la version livrée (aucun contrôle du tube par l'environnement).
 4. **Corrections voisines** (dans le même fichier, nécessaires à C50 avec `--fullscreen`) : un fichier en échec ne laisse plus le plein écran demandé pour l'ouverture suivante ; une ouverture en plein écran ne sort pas d'un plein écran déjà actif.
 5. **Pas de journal pour un message rejeté** (C53) : un processus local pourrait remplir le journal (rotation à 32 Kio) ; seuls les deux événements du second lancement sont écrits (C54, C55).
-6. **Fermeture de l'instance** : si une commande est en cours de prise en charge à la fermeture de la fenêtre, la fermeture peut attendre 1,2 s au plus.
+6. **Une seule issue par commande** (`single::handoff`) : l'interface prend la commande ou le serveur l'abandonne, jamais les deux. Une commande restée en file après le délai n'ouvre donc pas le fichier alors que le second lancement a démarré seul (pas de double ouverture). À la fermeture de la fenêtre, un drapeau libère le serveur en une vingtaine de millisecondes (il n'attend plus l'interface) avant que `Server::drop` n'attende son fil : pas d'attente mutuelle.
+7. **Noms de tube typés** (`PipeName`) : le nom passé à Windows est de type garanti terminé par un zéro et sans zéro intérieur ; un nom invalide est refusé à la construction (les API publiques sûres ne peuvent plus lire au-delà d'un tampon).
+8. **Limites connues (déni de service, sans gain de privilège)** : un processus d'un **autre compte** qui réserve le nom du tube d'avance fait démarrer le lecteur seul (`instance-pipe-refused`), et un processus **du même compte et de même niveau** peut occuper le tube quelques centaines de millisecondes par connexion (lecture à 0,5 s) : même pouvoir que de tuer le lecteur ou de lancer `utsushi.exe fichier`.
 
 ## Vie privée (cinq questions)
 
@@ -73,6 +75,6 @@ Quelle donnée : le chemin du fichier du second lancement, en transit. Pourquoi 
 ## Non vérifié
 
 - **Un client d'un autre compte** : le refus repose sur la DACL (relue sur le tube réel : une seule entrée d'autorisation, le SID du compte courant, aucune entrée pour Tout le monde, Utilisateurs authentifiés ou Utilisateurs) ; aucun second compte n'a servi.
-- **Un client d'une autre session du même compte** : le nom du tube porte le numéro de session ; non éprouvé avec deux sessions.
+- **Un client ou un serveur d'une autre session du même compte** : le refus repose sur la comparaison de numéros de session (testée sur des valeurs) ; non éprouvé avec deux vraies sessions. Le niveau d'intégrité, lui, est éprouvé avec de vrais processus de niveau Bas.
 - **Le premier plan réel** : `AllowSetForegroundWindow` puis `SetForegroundWindow` ; le test de bout en bout vérifie l'ouverture du fichier, pas que la fenêtre passe devant (Windows peut refuser selon l'activité de l'utilisateur).
 - **Un lancement par association de fichier** (#80, lot 4) : hors périmètre.

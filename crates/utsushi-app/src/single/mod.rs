@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 pub mod client;
+pub mod handoff;
 mod identity;
 mod io;
 pub mod server;
@@ -20,6 +21,7 @@ use std::io as std_io;
 
 pub use client::Outcome;
 pub use identity::Sid;
+pub use io::PipeName;
 pub use server::{CreateError, Listener, Server};
 use utsushi_ui::cmdline::Command;
 
@@ -44,8 +46,9 @@ pub enum Notice {
 
 /// Le nom du tube et le compte à qui il est réservé.
 pub struct Channel {
-    name: Vec<u16>,
+    name: PipeName,
     owner: Sid,
+    session: u32,
 }
 
 impl Channel {
@@ -58,12 +61,13 @@ impl Channel {
             name.push_str(".test.");
             name.push_str(&tag);
         }
-        Ok(Channel::with_name(&name, owner))
+        Channel::with_name(&name, owner)
     }
 
     /// Un canal de nom donné (tests : un nom unique par test, pour ne jamais toucher à l'instance de l'utilisateur).
-    pub fn with_name(name: &str, owner: Sid) -> Channel {
-        Channel { name: name.encode_utf16().chain([0]).collect(), owner }
+    /// Un nom vide ou contenant un zéro est refusé.
+    pub fn with_name(name: &str, owner: Sid) -> std_io::Result<Channel> {
+        Ok(Channel { name: PipeName::new(name)?, owner, session: identity::current_session()? })
     }
 
     pub fn create_listener(&self) -> Result<Listener, CreateError> {
@@ -71,7 +75,7 @@ impl Channel {
     }
 
     pub fn forward(&self, command: &Command) -> Outcome {
-        client::forward(&self.name, &self.owner, command, client::DEADLINE)
+        client::forward(&self.name, &self.owner, self.session, command, client::DEADLINE)
     }
 
     /// Décide du sort de ce lancement. `--new-window` n'utilise pas le canal et ne le prend pas (C51).

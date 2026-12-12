@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,7 @@ use crate::data::{Change, Data, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
+use crate::single::handoff::hand_over;
 use crate::single::{Listener, Server};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
@@ -289,6 +291,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         last_drop: Cell::new(None),
         fullscreen_on_start: Cell::new(command.fullscreen),
         instance: RefCell::new(None),
+        instance_closing: Arc::new(AtomicBool::new(false)),
     });
     app.wire(Rc::downgrade(&app));
     // La zone vidéo est déjà posée : les rappels de position n'étaient pas encore branchés quand elle l'a été.
@@ -301,28 +304,31 @@ fn build(setup: Setup) -> Result<(), StartError> {
         app.open_path(path);
     }
     // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
-    *app.instance.borrow_mut() = channel.and_then(serve_instance);
+    *app.instance.borrow_mut() = channel.and_then(|listener| serve_instance(listener, app.instance_closing.clone()));
     Ok(())
 }
 
 /// Délai donné à l'interface pour prendre en charge une commande d'un second lancement : au-delà, le second lancement
-/// démarre seul (C54, il abandonne à 2 s).
+/// démarre seul (C54, il abandonne à 2 s) et la commande est **abandonnée** : l'interface ne l'exécutera plus.
 const INSTANCE_REPLY_WAIT: Duration = Duration::from_millis(1200);
 
 /// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface (`open_from_instance`),
-/// seul endroit qui touche à la fenêtre ; une interface qui ne répond pas à temps laisse la commande sans réponse.
-fn serve_instance(listener: Listener) -> Option<Server> {
+/// seul endroit qui touche à la fenêtre. Une commande abandonnée (délai, fermeture de la fenêtre) n'est jamais exécutée
+/// après coup (`single::handoff`), pour qu'un fichier ne s'ouvre pas deux fois.
+fn serve_instance(listener: Listener, closing: Arc<AtomicBool>) -> Option<Server> {
     listener
-        .serve(|command| {
-            let (reply, answered) = std::sync::mpsc::channel();
-            let queued = slint::invoke_from_event_loop(move || {
-                let app = APP.with(|slot| slot.borrow().clone());
-                if let Some(app) = &app {
-                    app.open_from_instance(command);
-                }
-                let _ = reply.send(app.is_some());
-            });
-            queued.is_ok() && answered.recv_timeout(INSTANCE_REPLY_WAIT).unwrap_or(false)
+        .serve(move |command| {
+            hand_over(INSTANCE_REPLY_WAIT, &closing, |taker| {
+                slint::invoke_from_event_loop(move || {
+                    let Some(reply) = taker.take() else { return };
+                    let app = APP.with(|slot| slot.borrow().clone());
+                    if let Some(app) = &app {
+                        app.open_from_instance(command);
+                    }
+                    reply.send(app.is_some());
+                })
+                .is_ok()
+            })
         })
         .ok()
 }
@@ -363,6 +369,8 @@ struct App {
     fullscreen_on_start: Cell<bool>,
     /// Le serveur du canal de l'instance unique (2.2) : le fermer libère le nom du tube.
     instance: RefCell<Option<Server>>,
+    /// Levé dès que la fermeture commence : le serveur cesse d'attendre l'interface (qui, elle, attend sa fin).
+    instance_closing: Arc<AtomicBool>,
 }
 
 impl App {
@@ -1107,7 +1115,9 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
-        // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt.
+        // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
+        // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
+        self.instance_closing.store(true, Ordering::SeqCst);
         self.instance.borrow_mut().take();
         self.leave_current();
         self.idle_timer.stop();

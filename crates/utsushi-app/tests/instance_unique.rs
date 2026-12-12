@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use utsushi_app::single::wire::{ACCEPTED, FLAG_FULLSCREEN, HEADER_LEN, MAGIC, MAX_MESSAGE, REFUSED, VERSION};
-use utsushi_app::single::{Acquired, Channel, CreateError, Listener, Notice, Outcome, Server, Sid};
+use utsushi_app::single::{Acquired, Channel, CreateError, Listener, Notice, Outcome, PipeName, Server, Sid};
 use utsushi_ui::cmdline::Command;
 
 /// `SE_GROUP_INTEGRITY` : attribut du SID d'une étiquette d'intégrité (absent de la crate `windows`).
@@ -28,7 +28,7 @@ fn pipe_path(tag: &str) -> String {
 }
 
 fn channel(tag: &str) -> Channel {
-    Channel::with_name(&pipe_path(tag), Sid::current().expect("compte courant"))
+    Channel::with_name(&pipe_path(tag), Sid::current().expect("compte courant")).expect("nom de tube valide")
 }
 
 fn open_command(path: &str, fullscreen: bool) -> Command {
@@ -171,9 +171,11 @@ fn given_the_pipe_when_its_access_list_is_read_back_then_only_the_current_accoun
     // Windows écrit parfois un alias à la place du SID (`LA` pour l'administrateur local d'un poste d'intégration continue).
     let trustee = sddl[sddl.find("(A;").unwrap()..].split(')').next().unwrap().rsplit(';').next().unwrap();
     assert_eq!(Sid::parse(trustee).ok(), Some(own), "l'entrée vise le compte courant : {sddl}");
+    // Windows relit les deux drapeaux dans son ordre (`NWNR`) : on vérifie l'étiquette et ses deux drapeaux.
+    let label = sddl[sddl.find("(ML;").expect("étiquette d'intégrité")..].split(')').next().unwrap();
     assert!(
-        sddl.contains("(ML;;NW;;;ME)"),
-        "niveau d'intégrité moyen, pas d'écriture depuis un niveau inférieur : {sddl}"
+        label.ends_with(";;;ME") && label.contains("NW") && label.contains("NR"),
+        "niveau d'intégrité moyen, ni lecture ni écriture depuis un niveau inférieur : {sddl}"
     );
 }
 
@@ -182,7 +184,7 @@ fn given_a_client_of_lower_integrity_when_it_connects_then_the_system_refuses_an
     let (channel, _server, received) = running_instance("c52-bas");
     let refusal = std::thread::spawn({
         let path = pipe_path("c52-bas");
-        move || open_at_low_integrity(&path)
+        move || open_at_low_integrity(&path, true)
     })
     .join()
     .unwrap();
@@ -195,6 +197,31 @@ fn given_a_client_of_lower_integrity_when_it_connects_then_the_system_refuses_an
 }
 
 #[test]
+fn given_a_client_of_lower_integrity_when_it_opens_the_pipe_read_only_then_it_is_refused_too_and_cannot_hold_the_instance()
+ {
+    // Un accès en lecture seule ne doit pas non plus passer : il occuperait l'unique instance du tube (déni de service).
+    let (channel, _server, _received) = running_instance("c52-lecture");
+    let path = pipe_path("c52-lecture");
+    let refusal = std::thread::spawn(move || open_at_low_integrity(&path, false)).join().unwrap();
+    assert_eq!(refusal, Err(5), "ERROR_ACCESS_DENIED attendu, même en lecture seule : {refusal:?}");
+    assert!(matches!(channel.acquire(&open_command(r"C:\ZZ-TEST\ok.mp4", false)), Acquired::Joined));
+}
+
+// --- Nom du tube : un type qui garantit la terminaison ---------------------------------------------------------------
+
+#[test]
+fn given_a_pipe_name_with_an_interior_nul_when_built_then_it_is_refused_so_win32_never_reads_past_the_end() {
+    assert!(
+        PipeName::new(&format!("{}\0b", r"\\.\pipe\Utsushi.test.a")).is_err(),
+        "un zéro au milieu tronquerait le nom"
+    );
+    assert!(PipeName::new("").is_err(), "un nom vide n'est pas un nom de tube");
+    let name = PipeName::new(r"\\.\pipe\Utsushi.test.ok").expect("nom valide");
+    assert_eq!(name.as_wide_with_nul().last(), Some(&0), "le zéro final est ajouté par le type, jamais par l'appelant");
+    assert_eq!(name.as_wide_with_nul().iter().filter(|&&unit| unit == 0).count(), 1);
+}
+
+#[test]
 fn given_a_normal_client_of_the_same_account_when_it_connects_then_the_system_allows_it() {
     // Garde-fou du test précédent : le refus ci-dessus vient bien du niveau d'intégrité, pas d'un tube injoignable.
     let (_channel, _server, _received) = running_instance("c52-normal");
@@ -202,7 +229,7 @@ fn given_a_normal_client_of_the_same_account_when_it_connects_then_the_system_al
 }
 
 /// Ouvre le tube avec un jeton du même compte mais de niveau d'intégrité Bas (comme un processus bridé).
-fn open_at_low_integrity(path: &str) -> Result<(), i32> {
+fn open_at_low_integrity(path: &str, write: bool) -> Result<(), i32> {
     use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows::Win32::Security::{
@@ -227,7 +254,7 @@ fn open_at_low_integrity(path: &str) -> Result<(), i32> {
         let size = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).unwrap() + GetLengthSid(sid);
         SetTokenInformation(low, TokenIntegrityLevel, std::ptr::from_ref(&label).cast(), size).expect("niveau Bas");
         SetThreadToken(None, Some(low)).expect("jeton du fil");
-        let opened = OpenOptions::new().read(true).write(true).open(path);
+        let opened = OpenOptions::new().read(true).write(write).open(path);
         let _ = windows::Win32::Security::RevertToSelf();
         let _ = LocalFree(Some(HLOCAL(sid.0)));
         let _ = windows::Win32::Foundation::CloseHandle(low);
@@ -363,11 +390,121 @@ fn given_a_pipe_created_by_another_account_when_a_launch_happens_then_no_path_is
     let squatter_channel = channel("c55-autre");
     let squatter = squatter_channel.create_listener().expect("tube");
     let (_server, received) = serve(squatter);
-    let stranger = Channel::with_name(&pipe_path("c55-autre"), Sid::parse("S-1-5-18").unwrap());
+    let stranger = Channel::with_name(&pipe_path("c55-autre"), Sid::parse("S-1-5-18").unwrap()).unwrap();
     let outcome = stranger.acquire(&open_command(r"C:\ZZ-TEST\secret.mp4", true));
     assert!(matches!(outcome, Acquired::Alone(Some(Notice::PipeRefused))));
     assert!(received.lock().unwrap().is_empty(), "aucun chemin n'est envoyé à un tube dont on n'est pas le créateur");
     assert_eq!(stranger.forward(&Command::default()), Outcome::Untrusted);
+}
+
+// --- C55 : un vrai processus de niveau d'intégrité Bas précrée le tube ---------------------------------------------------
+
+/// Variable qui transforme le test ci-dessous en « squatteur » : il crée le tube nommé et attend qu'on le tue.
+const SQUAT_ENV: &str = "UTSUSHI_TEST_SQUAT_PIPE";
+
+/// Corps du processus bridé : à l'exécution normale des tests, sans la variable, il ne fait rien.
+#[test]
+fn squatter_child_process() {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_MESSAGE, PIPE_WAIT};
+    use windows::core::PCWSTR;
+
+    let Ok(name) = std::env::var(SQUAT_ENV) else { return };
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY : nom terminé par un zéro ; le tube reste ouvert jusqu'à la mort du processus.
+    let pipe = unsafe {
+        CreateNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_WAIT, 1, 16, 16, 0, None)
+    };
+    assert_ne!(pipe, INVALID_HANDLE_VALUE, "le squatteur n'a pas pu créer le tube");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// Lance ce même exécutable de test avec un jeton du même compte mais de niveau d'intégrité Bas.
+fn spawn_at_low_integrity(pipe_name: &str) -> windows::Win32::System::Threading::PROCESS_INFORMATION {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
+        TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenPrimary,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
+
+    let exe = std::env::current_exe().expect("exécutable de test");
+    let mut command: Vec<u16> =
+        format!("\"{}\" --exact squatter_child_process --nocapture", exe.display()).encode_utf16().chain([0]).collect();
+    let mut environment: Vec<u16> = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        environment.extend(key.to_string_lossy().encode_utf16());
+        environment.push(u16::from(b'='));
+        environment.extend(value.to_string_lossy().encode_utf16());
+        environment.push(0);
+    }
+    for unit in format!("{SQUAT_ENV}={pipe_name}").encode_utf16() {
+        environment.push(unit);
+    }
+    environment.extend([0, 0]);
+    // SAFETY : jetons, SID et blocs d'environnement locaux à ce test ; tout est libéré avant la sortie.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut token).expect("jeton du processus");
+        let mut low = HANDLE::default();
+        DuplicateTokenEx(token, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut low)
+            .expect("copie du jeton");
+        let mut sid = windows::Win32::Security::PSID::default();
+        ConvertStringSidToSidW(w!("S-1-16-4096"), &mut sid).expect("SID du niveau Bas");
+        let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY } };
+        let size = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).unwrap() + GetLengthSid(sid);
+        SetTokenInformation(low, TokenIntegrityLevel, std::ptr::from_ref(&label).cast(), size).expect("niveau Bas");
+        let startup = STARTUPINFOW { cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap(), ..Default::default() };
+        let mut info = PROCESS_INFORMATION::default();
+        let created = CreateProcessAsUserW(
+            Some(low),
+            PCWSTR::null(),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | windows::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.as_ptr().cast()),
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        );
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        let _ = CloseHandle(low);
+        let _ = CloseHandle(token);
+        created.expect("lancement du processus de niveau Bas");
+        info
+    }
+}
+
+#[test]
+fn given_a_pipe_precreated_by_a_process_of_lower_integrity_when_a_launch_happens_then_no_path_is_sent() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::TerminateProcess;
+
+    let tag = "c55-bas";
+    let child = spawn_at_low_integrity(&pipe_path(tag));
+    let channel = channel(tag);
+    // Le squatteur crée son tube au bout de quelques instants : on attend qu'un tube existe.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let outcome = loop {
+        match channel.forward(&open_command(r"C:\ZZ-TEST\secret.mp4", true)) {
+            Outcome::NoInstance if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            other => break other,
+        }
+    };
+    // SAFETY : handles du processus fils lancé ci-dessus, fermés une seule fois.
+    unsafe {
+        let _ = TerminateProcess(child.hProcess, 1);
+        let _ = CloseHandle(child.hProcess);
+        let _ = CloseHandle(child.hThread);
+    }
+    assert_eq!(outcome, Outcome::Untrusted, "un tube tenu par un processus de niveau Bas ne reçoit aucun chemin");
 }
 
 // --- C56 et D13 -----------------------------------------------------------------------------------------------------

@@ -20,13 +20,13 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
-    PIPE_WAIT,
+    CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use super::identity::Sid;
-use super::io::{self as pipe_io, Fail, Handle};
+use super::identity::{self, Sid, Standing};
+use super::io::{self as pipe_io, Fail, Handle, PipeName};
 use super::wire::{self, ACCEPTED, MAX_MESSAGE, REFUSED};
 use utsushi_ui::cmdline::Command;
 
@@ -51,8 +51,8 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Crée le tube `name` (nom complet `\\.\pipe\...`, UTF-16 terminé par un zéro) pour le compte `owner`.
-    pub fn create(name: &[u16], owner: &Sid) -> Result<Listener, CreateError> {
+    /// Crée le tube `name` (nom complet de tube) pour le compte `owner`.
+    pub fn create(name: &PipeName, owner: &Sid) -> Result<Listener, CreateError> {
         let sddl: Vec<u16> = access_list_text(owner).map_err(CreateError::Os)?.encode_utf16().chain([0]).collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY : `sddl` est terminé par un zéro ; Windows alloue `descriptor`, libéré par `LocalFree` ci-dessous.
@@ -71,10 +71,10 @@ impl Listener {
             bInheritHandle: false.into(),
         };
         let buffer = u32::try_from(MAX_MESSAGE + 1).unwrap_or(u32::MAX);
-        // SAFETY : `name` est terminé par un zéro, `attributes` et le descripteur vivent pendant l'appel.
+        // SAFETY : `PipeName` garantit la terminaison par un zéro ; `attributes` et le descripteur vivent pendant l'appel.
         let created = unsafe {
             CreateNamedPipeW(
-                PCWSTR(name.as_ptr()),
+                name.as_pcwstr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
@@ -141,11 +141,12 @@ impl Listener {
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
+        let session = identity::current_session()?;
         let stop = std::sync::Arc::new(Handle::event()?);
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("utsushi-instance".into())
-            .spawn(move || serve_loop(&self.pipe, &thread_stop, &handler))?;
+            .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler))?;
         Ok(Server { stop, thread: Some(thread) })
     }
 }
@@ -165,13 +166,14 @@ impl Drop for Server {
     }
 }
 
-/// DACL protégée : lecture et écriture du compte courant seulement ; étiquette moyenne, pas d'écriture depuis un niveau
-/// inférieur (un processus bridé est refusé même s'il porte le même SID).
+/// DACL protégée : lecture et écriture du compte courant seulement ; étiquette moyenne, ni lecture ni écriture depuis un
+/// niveau inférieur (un processus bridé est refusé même s'il porte le même SID, et ne peut pas non plus occuper l'unique
+/// instance du tube en lecture seule).
 fn access_list_text(owner: &Sid) -> io::Result<String> {
-    Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NW;;;ME)", owner.to_text()?))
+    Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NRNW;;;ME)", owner.to_text()?))
 }
 
-fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) {
+fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, session: u32, handler: &H) {
     let mut errors = 0u32;
     loop {
         match pipe_io::accept(pipe, stop) {
@@ -189,13 +191,24 @@ fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H)
                 continue;
             }
         }
-        let keep_going = serve_one(pipe, stop, handler);
+        let keep_going = if client_is_trusted(pipe, session) { serve_one(pipe, stop, handler) } else { true };
         // SAFETY : tube valide ; la réponse a déjà été lue par le client ou abandonnée à l'échéance.
         let _ = unsafe { DisconnectNamedPipe(pipe.0) };
         if !keep_going {
             break;
         }
     }
+}
+
+/// Le client doit être de la session de l'instance (le nom du tube la porte) et de niveau au moins moyen : sinon rien
+/// n'est lu, la connexion est coupée. Le compte, lui, est imposé par la DACL.
+fn client_is_trusted(pipe: &Handle, session: u32) -> bool {
+    let mut pid = 0u32;
+    // SAFETY : tube connecté, `pid` est local.
+    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) }.is_err() || pid == 0 {
+        return false;
+    }
+    Standing::of_process(pid).is_some_and(|standing| standing.is_trusted_in(session))
 }
 
 /// Traite une connexion. `false` : l'arrêt a été demandé.

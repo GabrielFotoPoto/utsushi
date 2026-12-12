@@ -18,10 +18,10 @@ use windows::Win32::System::Pipes::{
     GetNamedPipeServerProcessId, PIPE_READMODE_MESSAGE, SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-use windows::core::PCWSTR;
 
 use super::identity::Sid;
-use super::io::{self as pipe_io, Fail, Handle};
+use super::identity::Standing;
+use super::io::{self as pipe_io, Fail, Handle, PipeName};
 use super::wire::{self, ACCEPTED};
 use utsushi_ui::cmdline::Command;
 
@@ -43,7 +43,9 @@ pub enum Outcome {
     NotSent,
 }
 
-pub fn forward(name: &[u16], own: &Sid, command: &Command, timeout: Duration) -> Outcome {
+/// `session` : celle de ce processus. Le créateur du tube doit être du même compte, de la même session et d'un niveau
+/// au moins moyen, sans quoi rien n'est envoyé.
+pub fn forward(name: &PipeName, own: &Sid, session: u32, command: &Command, timeout: Duration) -> Outcome {
     let Some(message) = encode_absolute(command) else { return Outcome::NotSent };
     let deadline = pipe_io::deadline_in(timeout);
     let pipe = match connect(name, deadline) {
@@ -52,6 +54,9 @@ pub fn forward(name: &[u16], own: &Sid, command: &Command, timeout: Duration) ->
     };
     let Some(server_pid) = server_process(&pipe) else { return Outcome::Untrusted };
     if Sid::of_process(server_pid).as_ref() != Some(own) {
+        return Outcome::Untrusted;
+    }
+    if !Standing::of_process(server_pid).is_some_and(|standing| standing.is_trusted_in(session)) {
         return Outcome::Untrusted;
     }
     // Le serveur est notre instance : on lui laisse le droit de passer au premier plan (sinon Windows refuse).
@@ -79,12 +84,12 @@ fn encode_absolute(command: &Command) -> Option<Vec<u8>> {
     wire::encode(&command).ok()
 }
 
-fn connect(name: &[u16], deadline: std::time::Instant) -> Result<Handle, Outcome> {
+fn connect(name: &PipeName, deadline: std::time::Instant) -> Result<Handle, Outcome> {
     loop {
-        // SAFETY : `name` est terminé par un zéro ; le handle rendu est fermé par `Handle`.
+        // SAFETY : `PipeName` garantit la terminaison par un zéro ; le handle rendu est fermé par `Handle`.
         let opened = unsafe {
             CreateFileW(
-                PCWSTR(name.as_ptr()),
+                name.as_pcwstr(),
                 GENERIC_READ.0 | GENERIC_WRITE.0,
                 FILE_SHARE_NONE,
                 None,
@@ -103,8 +108,8 @@ fn connect(name: &[u16], deadline: std::time::Instant) -> Result<Handle, Outcome
                     return Err(Outcome::Untrusted);
                 } else if code == ERROR_PIPE_BUSY {
                     let wait = pipe_io::remaining_ms(deadline);
-                    // SAFETY : `name` terminé par un zéro.
-                    if wait == 0 || unsafe { !WaitNamedPipeW(PCWSTR(name.as_ptr()), wait).as_bool() } {
+                    // SAFETY : `PipeName` garantit la terminaison par un zéro.
+                    if wait == 0 || unsafe { !WaitNamedPipeW(name.as_pcwstr(), wait).as_bool() } {
                         return Err(Outcome::Unreachable);
                     }
                 } else {
