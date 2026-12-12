@@ -135,7 +135,7 @@ impl Sar {
 }
 
 /// Texte venu d'un fichier (titre de piste ou de chapitre) : UTF-8, 64 octets au plus, sans caractère de contrôle,
-/// de sens d'écriture (BiDi) ni séparateur de ligne. On ne peut pas construire un titre qui enfreint la règle, et
+/// invisible (largeur nulle), de sens d'écriture (BiDi) ni séparateur de ligne. On ne peut pas construire un titre qui enfreint la règle, et
 /// `Debug` n'écrit jamais le contenu (jamais dans un journal). Le contenu n'est jamais interprété : seul un
 /// affichage en texte brut est permis.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -175,12 +175,17 @@ impl std::fmt::Debug for Title {
     }
 }
 
-/// Contrôles C0 et C1, séparateurs de ligne et de paragraphe, marques et isolats BiDi (U+061C, U+200E, U+200F,
-/// U+202A à U+202E, U+2066 à U+2069).
+/// Interdits dans un titre : contrôles C0 et C1, séparateurs de ligne et de paragraphe (U+2028, U+2029), U+061C, et les
+/// caractères invisibles ou de direction : U+200B à U+200F (espaces de largeur nulle, liants, marques de direction),
+/// U+202A à U+202E (formatage BiDi), U+2060 à U+2064 (liant de mot, opérateurs invisibles), U+2066 à U+2069 (isolats
+/// BiDi) et U+FEFF (marque d'ordre des octets). Interdire le liant U+200D coupe les emojis composés en leurs éléments :
+/// c'est voulu (un titre n'a pas besoin d'être composé, et un texte invisible ne doit pas passer).
 fn is_forbidden_in_title(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}')
+        || matches!(c, '\u{061C}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}')
+        || ('\u{200B}'..='\u{200F}').contains(&c)
         || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2060}'..='\u{2064}').contains(&c)
         || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 

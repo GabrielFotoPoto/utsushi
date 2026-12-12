@@ -189,7 +189,8 @@ fn given_un_titre_avec_un_caractere_de_controle_ou_bidi_when_construit_ou_lu_the
 
 #[test]
 fn given_des_titres_ordinaires_when_construits_then_acceptes_y_compris_non_latins_et_emojis() {
-    for texte in ["", "Piste 1", "Français - stéréo", "日本語 (5.1)", "🎬 Début", "a\u{200D}b"] {
+    for texte in ["", "Piste 1", "Français - stéréo", "日本語 (5.1)", "🎬 Début", "e\u{0301}", "日本語\u{3000}espace"]
+    {
         let title = Title::new(texte).unwrap_or_else(|_| panic!("{texte:?}"));
         assert_eq!(title.as_str(), texte);
     }
@@ -410,5 +411,36 @@ fn given_un_rapport_lu_dans_un_fichier_when_il_est_ramene_a_un_sar_then_reduit_b
     assert_eq!(Sar::from_ratio(u32::MAX, u32::MAX), Sar::new(1, 1));
     for (h, v) in [(0, 0), (0, 5), (5, 0), (100, 1), (1, 100), (u32::MAX, 1), (u32::MAX, u32::MAX - 1)] {
         assert_eq!(Sar::from_ratio(h, v), None, "{h}:{v}");
+    }
+}
+
+/// Zéro-largeur et contrôles de direction : une plage par test (U+200B à U+200F, U+202A à U+202E, U+2060 à U+2064,
+/// U+2066 à U+2069, U+FEFF), bornes comprises ; les caractères voisins assignés (espaces fines, tiret, espace
+/// insécable étroite...) restent permis.
+#[test]
+fn given_chaque_plage_de_zero_largeur_ou_de_direction_when_un_titre_la_contient_then_refuse_et_assaini() {
+    let plages: [(u32, u32); 5] =
+        [(0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x2069), (0xFEFF, 0xFEFF)];
+    for (debut, fin) in plages {
+        for code in debut..=fin {
+            let c = char::from_u32(code).unwrap();
+            let texte = format!("a{c}b");
+            assert_eq!(Title::new(&texte), Err(IpcError::InvalidField("title")), "U+{code:04X} accepté");
+            assert_eq!(Title::sanitized(&texte).as_str(), "ab", "U+{code:04X} non retiré");
+            assert_eq!(
+                lire(&sonde_forgee(1, 0, texte.as_bytes())),
+                Err(IpcError::InvalidField("title")),
+                "U+{code:04X}"
+            );
+            assert_eq!(
+                lire(&sonde_forgee(0, 1, texte.as_bytes())),
+                Err(IpcError::InvalidField("title")),
+                "U+{code:04X}"
+            );
+        }
+    }
+    for permis in [0x200A, 0x2010, 0x202F, 0x205F, 0x2070, 0x3000, 0xFF21] {
+        let c = char::from_u32(permis).unwrap();
+        assert!(Title::new(&format!("a{c}b")).is_ok(), "U+{permis:04X} refusé à tort");
     }
 }
