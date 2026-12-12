@@ -65,14 +65,19 @@ fn software_device() -> ID3D12Device {
     device.expect("périphérique WARP")
 }
 
-fn fence() -> ID3D12Fence {
+/// Rend la fence avec son périphérique : le périphérique doit rester vivant tout le test. Une fence dont le
+/// périphérique a été libéré se lit comme « terminée » (`GetCompletedValue` rend `u64::MAX`), selon la version
+/// de WARP : l'attente rend alors `Ok` tout de suite, et le test du délai ne prouve plus rien.
+fn fence() -> (ID3D12Device, ID3D12Fence) {
+    let device = software_device();
     // SAFETY : périphérique vivant ; fence locale.
-    unsafe { software_device().CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() }
+    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    (device, fence)
 }
 
 #[test]
 fn une_fence_deja_signalee_ne_fait_pas_attendre() {
-    let fence = fence();
+    let (_device, fence) = fence();
     // SAFETY : `Signal` côté CPU sur une fence à nous.
     unsafe { fence.Signal(5).unwrap() };
     let mut event = None;
@@ -85,8 +90,11 @@ fn une_fence_deja_signalee_ne_fait_pas_attendre() {
 
 #[test]
 fn une_fence_jamais_signalee_expire_apres_le_delai() {
-    let fence = fence();
+    let (_device, fence) = fence();
     let mut event = None;
+    // SAFETY : lecture d'une fence vivante. Sans cette précondition, un `Ok` plus bas serait inexplicable.
+    let done = unsafe { fence.GetCompletedValue() };
+    assert_eq!(done, 0, "une fence neuve doit être à 0, pas « terminée » (périphérique libéré ?)");
     let started = Instant::now();
     let err = wait_fence(&fence, 1, Duration::from_millis(250), &mut event).unwrap_err();
     let waited = started.elapsed();
@@ -101,7 +109,7 @@ fn une_fence_jamais_signalee_expire_apres_le_delai() {
 
 #[test]
 fn une_fence_signalee_pendant_l_attente_la_termine() {
-    let fence = fence();
+    let (_device, fence) = fence();
     let signaller = fence.clone();
     let thread = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
