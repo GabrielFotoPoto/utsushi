@@ -95,6 +95,8 @@ Retire les conflits entre les sous-lots suivants : un seul sous-lot touche les p
 
 Hors périmètre : toute action nouvelle (chaque sous-lot ajoute les siennes). Alternative écartée : laisser chaque sous-lot ajouter son crochet (quatre conflits sur `app.rs` garantis).
 
+**État (2026-12-12, branche `feat/lot2-2-0-socle`).** Fait : `PageUp` et `PageDown`, aller-retour `Display` et `parse` (« Maj » et « Shift », `Comma`, `Plus`), `Input::Gesture(geste, modificateurs)`, fabrique `utsushi_app::factory` (`WindowSpec`, `create`, `run_resilient`), chemin courant `utsushi_app::current`. Écarts au cadrage : (1) `App` gardait déjà un chemin (`current`, PR #88) mais il sert à la reprise et se vide à la fin du flux : un second champ `file` garde le fichier affiché pour 2.4 et 2.7 ; (2) la fenêtre n'envoie pas encore les modificateurs avec la molette ou le clic (ce serait changer Ctrl+molette, visible) : le premier sous-lot qui lie un geste avec modificateur le branche dans `lecteur.slint` ; (3) le comportement de `Ctrl+Maj+lettre` est vérifié sur le texte que Slint livre, pas sur un vrai clavier.
+
 ### 2.3 Navigation dans le temps (#65, 2,5 j, maquette : boîte « Aller à un temps »)
 
 Sauts de 5 s (existant), 30 s et 5 min, début et fin (existants : `Début`, `Fin`), **aller à un temps saisi** (`mm:ss` ou `h:mm:ss`), bascule **temps écoulé / temps restant** (affichage seulement, non mémorisée).
