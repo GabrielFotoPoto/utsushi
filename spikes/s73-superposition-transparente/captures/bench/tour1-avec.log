@@ -1,0 +1,30 @@
+S73 mode=bench
+S73 variant=Blur
+BENCH variant=Blur control_without_overlay=false source=(1920, 1080)
+S73 monitor=0,0 2880x1800 dpi=96 (100%) primary=true
+S73 monitor=-447,-2160 3840x2160 dpi=96 (100%) primary=false
+S73 main.scale_factor=1
+S73 main.dpi=96
+S73 main.rect=100,100 1416x939
+S73 fg.start_is_ours=false
+S73 video.started_rect=12,54 1376x834
+BENCH phase=windowed.none secs=4.00 cpu_pct=7.4 ws_mb=121.3 priv_mb=356.7 fps=60.0 dropped=0 slow=0 max_gap_ms=17.6 fg_ours=0 overlay=false
+S73 overlay.show_call_ms=0
+S73 overlay.create=Ok(())
+BENCH phase=windowed.hidden secs=4.00 cpu_pct=6.2 ws_mb=126.0 priv_mb=361.1 fps=60.0 dropped=0 slow=0 max_gap_ms=18.5 fg_ours=0 overlay=true
+BENCH phase=windowed.static secs=4.00 cpu_pct=5.5 ws_mb=126.0 priv_mb=361.1 fps=60.0 dropped=0 slow=0 max_gap_ms=17.4 fg_ours=0 overlay=true
+BENCH phase=windowed.osd500ms secs=4.00 cpu_pct=9.0 ws_mb=126.0 priv_mb=361.1 fps=60.0 dropped=0 slow=0 max_gap_ms=20.7 fg_ours=0 overlay=true
+BENCH phase=windowed.every_frame secs=4.00 cpu_pct=11.3 ws_mb=126.0 priv_mb=361.0 fps=60.0 dropped=0 slow=0 max_gap_ms=20.8 fg_ours=0 overlay=true
+BENCH phase=fullscreen.none secs=4.01 cpu_pct=12.5 ws_mb=139.1 priv_mb=373.1 fps=60.1 dropped=0 slow=0 max_gap_ms=20.2 fg_ours=0 overlay=false
+S73 overlay.show_call_ms=0
+S73 overlay.create=Ok(())
+BENCH phase=fullscreen.hidden secs=4.00 cpu_pct=8.6 ws_mb=158.0 priv_mb=392.1 fps=60.0 dropped=0 slow=0 max_gap_ms=17.9 fg_ours=0 overlay=true
+BENCH phase=fullscreen.static secs=4.00 cpu_pct=8.6 ws_mb=158.0 priv_mb=392.1 fps=60.0 dropped=0 slow=0 max_gap_ms=17.8 fg_ours=0 overlay=true
+BENCH phase=fullscreen.osd500ms secs=4.00 cpu_pct=11.3 ws_mb=158.1 priv_mb=392.0 fps=60.0 dropped=0 slow=0 max_gap_ms=17.9 fg_ours=0 overlay=true
+BENCH phase=fullscreen.every_frame secs=4.00 cpu_pct=13.7 ws_mb=158.0 priv_mb=392.0 fps=60.0 dropped=0 slow=0 max_gap_ms=17.5 fg_ours=0 overlay=true
+S73 event_loop.result=Ok(())
+S73 event_loop.relances=0
+S73 video=3869 images en 64.5 s sur NVIDIA GeForce RTX 5070 Ti
+S73 fg.checks=695
+S73 fg.ours_count=0
+S73 fg.changes_by_user_or_system=4

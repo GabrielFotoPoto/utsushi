@@ -1,0 +1,45 @@
+name: spike-s73
+
+# Verifie ce qui peut l'etre sans GPU ni bureau : clippy, construction, audit des dependances.
+# L'essai lui-meme (focus, UI Automation, captures) se lance a la main : voir le README du spike.
+# Pas de `cargo fmt --check` : le spike inclut par `#[path]` les fichiers de test de utsushi-render, formates
+# par l'espace de travail (edition 2024), que le rustfmt du spike (edition 2021) remettrait en cause.
+on:
+  pull_request:
+    paths:
+      - "spikes/s73-superposition-transparente/**"
+      - "crates/utsushi-render/**"
+      - "crates/utsushi-ipc/**"
+      - ".github/workflows/spike-s73.yml"
+  push:
+    branches: [main]
+    paths:
+      - "spikes/s73-superposition-transparente/**"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: spikes/s73-superposition-transparente
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo build --release --locked
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: spikes/s73-superposition-transparente/Cargo.toml
+          command: check
+          arguments: --all-features
