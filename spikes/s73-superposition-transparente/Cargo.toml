@@ -1,0 +1,32 @@
+[package]
+name = "utsushi-spike-s73"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike jetable S73 : fenetre Slint possedee, a fond transparent, insensible a la souris, au-dessus de la video (OSD, sous-titres)"
+
+# Crate autonome : le spike ne fait pas partie de l'espace de travail du depot.
+[workspace]
+
+# Aucune dependance nouvelle : Slint (S3, S4, C37), utsushi-render (sous-lot 1.6) et ses versions de wgpu et windows.
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+  "std", "backend-winit", "accessibility", "compat-1-2",
+  "renderer-software", "unstable-winit-030",
+] }
+utsushi-render = { path = "../../crates/utsushi-render", version = "0.0.0" }
+utsushi-ipc = { path = "../../crates/utsushi-ipc", version = "0.0.0" }
+# Les memes fonctionnalites que utsushi-render et son producteur de synthese (tests/support).
+windows = { version = "0.62", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+  "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+  "Win32_UI_WindowsAndMessaging", "Win32_System_ProcessStatus", "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_UI_HiDpi", "Win32_UI_Shell",
+  "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Foundation",
+  "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
