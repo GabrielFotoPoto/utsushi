@@ -5,7 +5,7 @@ mod commun;
 use std::collections::HashSet;
 
 use commun::{VirtualFile, assert_contract};
-use utsushi_analyze::corpus::{Expected, samples};
+use utsushi_analyze::corpus::{Core, Expected, samples};
 use utsushi_analyze::probe;
 
 #[test]
@@ -32,6 +32,7 @@ fn given_chaque_echantillon_when_on_le_sonde_then_le_resultat_attendu_sans_panic
         fichier.assert_within_budget();
         match (&sample.expected, &result) {
             (Expected::Probe(attendu), Ok(info)) => assert_eq!(attendu, info, "{}", sample.name),
+            (Expected::Core(attendu), Ok(info)) => assert_eq!(attendu, &Core::of(info), "{}", sample.name),
             (Expected::Error(attendue), Err(erreur)) => assert_eq!(attendue, erreur, "{}", sample.name),
             (Expected::AnyError | Expected::Unchecked, Err(_)) => {}
             (Expected::Unchecked, Ok(_)) => {}

@@ -1,15 +1,16 @@
-//! Les messages du contrat et leurs bornes. Aucun message ne porte de chemin (C14) : le seul texte est
-//! le nom du décodeur, borné et limité à un alphabet sans séparateur de chemin.
+//! Les messages du contrat et leurs bornes. Aucun message ne porte de chemin (C14) : les seuls textes sont
+//! le nom du décodeur (alphabet sans séparateur de chemin) et les titres de pistes et de chapitres (`Title`,
+//! sans caractère de contrôle ni de sens d'écriture, jamais écrits dans un journal).
 
 use crate::error::IpcError;
 use crate::limits::*;
 
 /// Énumération à valeur sur un octet : refus de toute valeur inconnue au décodage.
 macro_rules! wire_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $value:literal),+ $(,)? }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name { $($variant = $value),+ }
+        pub enum $name { $($(#[$vmeta])* $variant = $value),+ }
 
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
@@ -39,6 +40,10 @@ wire_enum! {
         FrameRelease = 6,
         Eos = 7,
         Error = 8,
+        Seek = 9,
+        Step = 10,
+        Rate = 11,
+        Stats = 12,
     }
 }
 
@@ -67,18 +72,159 @@ wire_enum! {
         GpuSharingUnsupported = 5,
         LimitExceeded = 6,
         Internal = 7,
+        /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate`, `Stats` réservés).
+        NotSupported = 8,
     }
 }
 
-/// Sonde du processus d'analyse : uniquement des champs numériques bornés (C19).
+wire_enum! {
+    /// Précision d'un `Seek` : `Precise` livre d'abord une image au moins égale à la cible ; `Keyframe` livre
+    /// l'image clé qui précède la cible, sans décoder jusqu'à elle (plus rapide, moins exact).
+    SeekMode { Precise = 1, Keyframe = 2 }
+}
+
+wire_enum! {
+    /// Format des textures du pool. `Unknown` n'est permis que dans la sonde (le conteneur ne le dit pas toujours) :
+    /// le décodeur annonce toujours le format réel. `P010` est déclarable mais le principal le refuse tant qu'il
+    /// n'est pas rendu (C49).
+    PixelFormat { Unknown = 0, Nv12 = 1, P010 = 2 }
+}
+
+wire_enum! {
+    /// Rotation d'affichage déclarée par le fichier, dans le sens horaire. Portée par le contrat, pas encore
+    /// appliquée à l'affichage (lot 3, #74).
+    Rotation { Deg0 = 0, Deg90 = 1, Deg180 = 2, Deg270 = 3 }
+}
+
+wire_enum! {
+    /// Nature d'une piste décrite par la sonde.
+    TrackKind { Video = 1, Audio = 2, Subtitle = 3, Other = 4 }
+}
+
+/// Rapport largeur:hauteur d'un pixel (SAR). Les deux composantes sont non nulles et leur rapport est borné
+/// (`MAX_SAR_RATIO`) ; « inconnu » s'écrit `None` à côté, jamais 0:0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sar {
+    pub num: u16,
+    pub den: u16,
+}
+
+impl Sar {
+    /// `None` si une composante est nulle ou si le rapport sort des bornes du contrat.
+    pub fn new(num: u16, den: u16) -> Option<Sar> {
+        let sar = Sar { num, den };
+        sar.is_valid().then_some(sar)
+    }
+
+    /// Un rapport lu dans un fichier ou dans Media Foundation (entiers 32 bits), ramené par son plus grand
+    /// diviseur commun à des composantes de 16 bits. `None` s'il est nul, trop grand ou hors des bornes du contrat :
+    /// un SAR douteux est ignoré par celui qui le lit, jamais transmis.
+    pub fn from_ratio(horizontal: u32, vertical: u32) -> Option<Sar> {
+        let (mut a, mut b) = (horizontal, vertical);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let divisor = a.max(1);
+        Sar::new(u16::try_from(horizontal / divisor).ok()?, u16::try_from(vertical / divisor).ok()?)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let (num, den) = (u32::from(self.num), u32::from(self.den));
+        num != 0 && den != 0 && num <= den * MAX_SAR_RATIO && den <= num * MAX_SAR_RATIO
+    }
+}
+
+/// Texte venu d'un fichier (titre de piste ou de chapitre) : UTF-8, 64 octets au plus, sans caractère de contrôle,
+/// invisible (largeur nulle), de sens d'écriture (BiDi) ni séparateur de ligne. On ne peut pas construire un titre qui enfreint la règle, et
+/// `Debug` n'écrit jamais le contenu (jamais dans un journal). Le contenu n'est jamais interprété : seul un
+/// affichage en texte brut est permis.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Title(String);
+
+impl Title {
+    /// Règle du principal : refuse (`InvalidField("title")`) un texte trop long ou contenant un caractère interdit,
+    /// sans rien corriger de ce que dit un fils.
+    pub fn new(text: &str) -> Result<Title, IpcError> {
+        if text.len() > MAX_TITLE_LEN || text.chars().any(is_forbidden_in_title) {
+            return Err(IpcError::InvalidField("title"));
+        }
+        Ok(Title(text.to_string()))
+    }
+
+    /// Règle du producteur (processus d'analyse) : retire les caractères interdits puis coupe à 64 octets sur une
+    /// frontière de caractère. Le résultat passe toujours [`Title::new`].
+    pub fn sanitized(text: &str) -> Title {
+        let mut clean = String::new();
+        for c in text.chars().filter(|c| !is_forbidden_in_title(*c)) {
+            if clean.len() + c.len_utf8() > MAX_TITLE_LEN {
+                break;
+            }
+            clean.push(c);
+        }
+        Title(clean)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Title {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Title({} octets)", self.0.len())
+    }
+}
+
+/// Interdits dans un titre : contrôles C0 et C1, séparateurs de ligne et de paragraphe (U+2028, U+2029), U+061C, et les
+/// caractères invisibles ou de direction : U+200B à U+200F (espaces de largeur nulle, liants, marques de direction),
+/// U+202A à U+202E (formatage BiDi), U+2060 à U+2064 (liant de mot, opérateurs invisibles), U+2066 à U+2069 (isolats
+/// BiDi) et U+FEFF (marque d'ordre des octets). Interdire le liant U+200D coupe les emojis composés en leurs éléments :
+/// c'est voulu (un titre n'a pas besoin d'être composé, et un texte invisible ne doit pas passer).
+fn is_forbidden_in_title(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}')
+        || ('\u{200B}'..='\u{200F}').contains(&c)
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
+/// Une piste du fichier, telle que la décrit la sonde.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeInfo {
-    pub duration_ms: u64,
-    /// 0 avec `height` à 0 : pas de piste vidéo.
+pub struct TrackInfo {
+    pub kind: TrackKind,
+    /// Code de langue ISO 639-2 en trois lettres minuscules ; `None` si le fichier ne le dit pas.
+    pub language: Option<[u8; 3]>,
+    pub title: Title,
+}
+
+/// Un chapitre du fichier : un repère nommé, en millisecondes depuis le début.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterInfo {
+    pub start_ms: u64,
+    pub title: Title,
+}
+
+/// La piste vidéo que la sonde a retenue. Absente pour un fichier sans image (audio seul).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub codec: Codec,
-    pub tracks: u8,
+    /// `Unknown` tant que la sonde ne lit pas la configuration du codec : le décodeur annonce le format réel.
+    pub pixel_format: PixelFormat,
+    pub sar: Option<Sar>,
+    pub rotation: Rotation,
+}
+
+/// Sonde du processus d'analyse : champs numériques bornés et titres assainis (C19, C47).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeInfo {
+    pub duration_ms: u64,
+    /// `None` : aucune piste vidéo (fichier audio seul), ce qui n'est pas une erreur du contrat.
+    pub video: Option<VideoInfo>,
+    pub tracks: Vec<TrackInfo>,
+    pub chapters: Vec<ChapterInfo>,
 }
 
 /// Annonce du pool de textures partagées par le processus de décodage.
@@ -91,6 +237,10 @@ pub struct PoolInit {
     pub height: u32,
     pub matrix: ColorMatrix,
     pub full_range: bool,
+    /// Format des textures (jamais `Unknown` ici).
+    pub pixel_format: PixelFormat,
+    pub sar: Option<Sar>,
+    pub rotation: Rotation,
     /// Poignées de textures, une par emplacement : valeurs numériques sans usage à ce niveau.
     pub handles: Vec<u64>,
     pub fence: u64,
@@ -105,8 +255,8 @@ pub enum Message {
     Hello {
         role: Role,
     },
-    /// Principal vers fils. `file_handle` est la valeur de la poignée de fichier, déjà dupliquée dans
-    /// le processus du fils (jamais un chemin). Renvoyé avec une époque supérieure : seek.
+    /// Principal vers fils, une seule fois par session. `file_handle` est la valeur de la poignée de fichier, déjà
+    /// dupliquée dans le processus du fils (jamais un chemin). Les déplacements suivants passent par `Seek`.
     Open {
         epoch: u32,
         file_handle: u64,
@@ -134,6 +284,26 @@ pub enum Message {
     Error {
         code: ErrorCode,
     },
+    /// Principal vers décodage : se déplacer à `target_us` dans le fichier déjà ouvert, sous une époque supérieure
+    /// à la courante. Rend tous les emplacements sans `FrameRelease`.
+    Seek {
+        epoch: u32,
+        mode: SeekMode,
+        target_us: i64,
+    },
+    /// Réservé (2.9, image par image) : le décodage répond `Error(NotSupported)` tant qu'il n'est pas pris en charge.
+    Step {
+        epoch: u32,
+    },
+    /// Réservé (2.14, vitesse du son) : vitesse en millièmes (1000 = vitesse normale), de 250 à 4000.
+    Rate {
+        epoch: u32,
+        rate_permille: u16,
+    },
+    /// Réservé (2.16, indicateur de débit) : demande de statistiques de décodage.
+    Stats {
+        epoch: u32,
+    },
 }
 
 impl Message {
@@ -147,24 +317,30 @@ impl Message {
             Message::FrameRelease { .. } => Kind::FrameRelease,
             Message::Eos { .. } => Kind::Eos,
             Message::Error { .. } => Kind::Error,
+            Message::Seek { .. } => Kind::Seek,
+            Message::Step { .. } => Kind::Step,
+            Message::Rate { .. } => Kind::Rate,
+            Message::Stats { .. } => Kind::Stats,
         }
     }
 
     /// Vérifie les bornes de chaque champ. Appelée à l'encodage, au décodage et par l'automate.
     pub fn validate(&self) -> Result<(), IpcError> {
         match self {
-            Message::Hello { .. } | Message::Eos { .. } | Message::Error { .. } => Ok(()),
+            Message::Hello { .. }
+            | Message::Eos { .. }
+            | Message::Error { .. }
+            | Message::Step { .. }
+            | Message::Stats { .. } => Ok(()),
             Message::Open { file_handle, start_us, .. } => {
                 check(is_handle(*file_handle), "file_handle")?;
                 check((0..=MAX_POSITION_US).contains(start_us), "start_us")
             }
-            Message::Probe(p) => {
-                check(p.duration_ms <= MAX_DURATION_MS, "duration_ms")?;
-                check(p.width <= MAX_DIMENSION, "width")?;
-                check(p.height <= MAX_DIMENSION, "height")?;
-                check((p.width == 0) == (p.height == 0), "height")?;
-                check(p.tracks <= MAX_TRACKS, "tracks")
+            Message::Seek { target_us, .. } => check((0..=MAX_POSITION_US).contains(target_us), "target_us"),
+            Message::Rate { rate_permille, .. } => {
+                check((MIN_RATE_PERMILLE..=MAX_RATE_PERMILLE).contains(rate_permille), "rate")
             }
+            Message::Probe(p) => validate_probe(p),
             Message::PoolInit(p) => validate_pool(p),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
                 check((*slot as usize) < MAX_POOL_SLOTS, "slot")?;
@@ -179,7 +355,29 @@ impl Message {
     }
 }
 
+fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
+    check(p.duration_ms <= MAX_DURATION_MS, "duration_ms")?;
+    if let Some(video) = &p.video {
+        check((1..=MAX_DIMENSION).contains(&video.width), "width")?;
+        check((1..=MAX_DIMENSION).contains(&video.height), "height")?;
+        check(video.sar.is_none_or(|sar| sar.is_valid()), "sar")?;
+    }
+    check(p.tracks.len() <= usize::from(MAX_TRACKS), "tracks")?;
+    check(p.tracks.iter().all(|t| t.language.is_none_or(is_language)), "language")?;
+    check(p.chapters.len() <= MAX_CHAPTERS, "chapters")?;
+    // Les titres sont valides par construction (`Title`) ; l'ordre et la position des chapitres ne le sont pas.
+    check(p.chapters.windows(2).all(|pair| pair[0].start_ms <= pair[1].start_ms), "chapters")?;
+    check(p.chapters.iter().all(|c| c.start_ms <= MAX_DURATION_MS), "chapters")
+}
+
+/// Trois lettres minuscules ASCII (ISO 639-2).
+fn is_language(code: [u8; 3]) -> bool {
+    code.iter().all(u8::is_ascii_lowercase)
+}
+
 fn validate_pool(p: &PoolInit) -> Result<(), IpcError> {
+    check(p.pixel_format != PixelFormat::Unknown, "pixel_format")?;
+    check(p.sar.is_none_or(|sar| sar.is_valid()), "sar")?;
     check((1..=MAX_DIMENSION).contains(&p.width), "width")?;
     check((1..=MAX_DIMENSION).contains(&p.height), "height")?;
     check((1..=MAX_POOL_SLOTS).contains(&p.handles.len()), "handles")?;

@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use commun::{Scratch, collect_until_failed, expect_message, process_gone, spawn, spawn_with, supervisor};
-use utsushi_ipc::{ErrorCode, IpcError, Kind, Message, Peer, Role};
+use utsushi_ipc::{ErrorCode, IpcError, Kind, Message, Peer, Role, SeekMode};
 use utsushi_process::{Failure, Policies, SendError, Timeouts};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -195,7 +195,7 @@ fn file_arrives_as_a_read_only_handle_and_never_as_a_path() {
     assert!(!raw.windows(name.len()).any(|w| w == name.as_bytes()), "le nom du fichier est dans les octets IPC");
 
     // Seek : même poignée, époque supérieure. Un deuxième `open` (autre fichier) est refusé, le fils continue.
-    child.seek(2, 1_000).expect("seek");
+    child.seek(2, SeekMode::Precise, 1_000).expect("seek");
     assert!(matches!(child.open(&file, 3, 0), Err(SendError::Refused(IpcError::DifferentFile))));
     assert!(child.is_running());
 }
@@ -232,7 +232,7 @@ fn hostile_case(kind: &str, expected: IpcError) {
     eprintln!("sorte hostile : {kind}");
     let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
     let pid = child.pid();
-    if !matches!(kind, "version" | "badrole") {
+    if !matches!(kind, "version" | "version-future" | "badrole") {
         expect_message(&mut child, Kind::Hello);
         child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
     }
@@ -253,8 +253,49 @@ fn hostile_frames_kill_the_child() {
     hostile_case("tag", IpcError::UnknownTag(99));
     hostile_case("trailing", IpcError::TrailingBytes(Kind::Eos));
     hostile_case("truncated", IpcError::Truncated);
-    hostile_case("version", IpcError::UnsupportedVersion(2));
+    hostile_case("oversize-control", IpcError::FrameTooLarge(300));
+    hostile_case("version", IpcError::UnsupportedVersion(1));
+    hostile_case("version-future", IpcError::UnsupportedVersion(3));
     hostile_case("badrole", IpcError::RoleMismatch);
+}
+
+// C44. GIVEN un décodeur d'une autre livraison (version 1, ou 3) WHEN la poignée de main a lieu THEN la version est
+// refusée (`UnsupportedVersion`), le fils est arrêté, l'erreur est reconnue comme « composant incompatible » et le
+// principal reste utilisable (il lance un autre fils sans problème).
+#[test]
+fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
+    for (kind, version) in [("version", 1u16), ("version-future", 3)] {
+        let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
+        let pid = child.pid();
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert_eq!(failure, Failure::Ipc(IpcError::UnsupportedVersion(version)));
+        assert!(failure.is_incompatible());
+        assert!(failure.user_message().contains("incompatible"), "{}", failure.user_message());
+        assert!(process_gone(pid), "le fils de version {version} est encore vivant");
+    }
+    assert!(!Failure::Ipc(IpcError::Truncated).is_incompatible());
+    assert!(!Failure::Reported(ErrorCode::Internal).is_incompatible());
+    let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut healthy, Kind::Hello);
+}
+
+// C46. GIVEN un `Seek` avant l'`Open`, avant l'annonce du pool ou sous une époque non croissante WHEN le principal
+// l'envoie THEN il est refusé avant d'être émis et le fils n'est pas touché.
+#[test]
+fn a_seek_out_of_sequence_is_refused_before_it_is_sent() {
+    let mut child = spawn("silent-decoder", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let refused = |result: Result<(), SendError>| matches!(result, Err(SendError::Refused(_)));
+    assert!(refused(child.seek(2, SeekMode::Precise, 0)), "seek avant Open");
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    assert!(refused(child.seek(2, SeekMode::Precise, 0)), "seek avant le pool");
+    expect_message(&mut child, Kind::PoolInit);
+    assert!(refused(child.seek(1, SeekMode::Keyframe, 0)), "époque non croissante");
+    assert!(refused(child.seek(0, SeekMode::Precise, 0)), "époque nulle");
+    assert!(refused(child.seek(2, SeekMode::Precise, -1)), "cible négative");
+    assert!(matches!(child.send(Message::Step { epoch: 2 }), Err(SendError::Refused(_))), "Step d'une autre époque");
+    assert!(child.is_running());
+    child.seek(2, SeekMode::Keyframe, 5_000_000).expect("un seek en séquence passe");
 }
 
 // GIVEN un fils compromis WHEN il envoie un message valide mais hors séquence (image avant le pool, deux pools,
@@ -375,7 +416,7 @@ fn dead_child_refuses_commands_with_its_cause() {
     expect_message(&mut child, Kind::Hello);
     child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
     let (_, failure) = collect_until_failed(&mut child, long_wait());
-    match child.seek(2, 0) {
+    match child.seek(2, SeekMode::Precise, 0) {
         Err(SendError::Dead(cause)) => assert_eq!(cause, failure),
         other => panic!("refus attendu, obtenu {other:?}"),
     }
@@ -411,7 +452,7 @@ fn a_deaf_child_is_killed_instead_of_blocking_the_main_process() {
     let started = Instant::now();
     let mut outcome = None;
     for epoch in 2..200_000u32 {
-        if let Err(error) = child.seek(epoch, 0) {
+        if let Err(error) = child.seek(epoch, SeekMode::Keyframe, 0) {
             outcome = Some(error);
             break;
         }
@@ -557,7 +598,7 @@ fn a_stale_flood_kills_the_child() {
     expect_message(&mut child, Kind::Hello);
     child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
     expect_message(&mut child, Kind::PoolInit);
-    child.seek(2, 0).expect("seek");
+    child.seek(2, SeekMode::Precise, 0).expect("seek");
     let (_, failure) = collect_until_failed(&mut child, long_wait());
     assert_eq!(failure, Failure::Ipc(IpcError::StaleFlood));
     assert!(process_gone(pid));

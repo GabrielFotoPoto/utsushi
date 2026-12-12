@@ -54,8 +54,8 @@ fn given_le_plus_gros_pool_possible_when_encode_then_la_trame_tient_dans_la_born
         ..exemple_pool()
     };
     let frame = trame(&Message::PoolInit(pool.clone()));
-    assert_eq!(frame.len() - 4, 225);
-    assert!(frame.len() - 4 <= MAX_FRAME_LEN);
+    assert_eq!(frame.len() - 4, 231);
+    assert!(frame.len() - 4 <= MAX_CONTROL_FRAME_LEN);
     assert_eq!(decode_frame(&frame[4..]).unwrap(), Message::PoolInit(pool));
 }
 
@@ -113,7 +113,10 @@ fn given_chaque_message_when_encode_then_la_taille_de_trame_est_celle_du_documen
     let attendues = [
         (Kind::Hello, 12),
         (Kind::Open, 25),
-        (Kind::Probe, 23),
+        (Kind::Seek, 18),
+        (Kind::Step, 9),
+        (Kind::Rate, 11),
+        (Kind::Stats, 9),
         (Kind::FrameReady, 29),
         (Kind::FrameRelease, 21),
         (Kind::Eos, 9),
@@ -123,5 +126,21 @@ fn given_chaque_message_when_encode_then_la_taille_de_trame_est_celle_du_documen
         assert_eq!(trame(&exemple(kind)).len(), taille, "{kind:?}");
     }
     let mini = PoolInit { handles: vec![1], fence: 2, decoder: "x".into(), ..exemple_pool() };
-    assert_eq!(trame(&Message::PoolInit(mini)).len(), 46);
+    assert_eq!(trame(&Message::PoolInit(mini)).len(), 52);
+}
+
+#[test]
+fn given_la_plus_grosse_sonde_possible_when_encode_then_la_trame_tient_dans_la_borne_et_revient_identique() {
+    let sonde = sonde_pleine();
+    let frame = trame(&Message::Probe(sonde.clone()));
+    let attendu = 1 + 8 + 1 + 15 + 1 + 64 * (1 + 3 + 1 + 64) + 1 + 128 * (8 + 1 + 64);
+    assert_eq!(frame.len() - 4, attendu);
+    assert!(attendu > MAX_CONTROL_FRAME_LEN && attendu <= MAX_FRAME_LEN);
+    assert_eq!(decode_frame(&frame[4..]).unwrap(), Message::Probe(sonde.clone()));
+    // Par le flux : la trame longue est lue en entier, le message suivant aussi.
+    let mut flux = frame;
+    flux.extend(trame(&exemple(Kind::Eos)));
+    let mut lecteur = &flux[..];
+    assert_eq!(read_message(&mut lecteur).unwrap(), Some(Message::Probe(sonde)));
+    assert_eq!(read_message(&mut lecteur).unwrap(), Some(exemple(Kind::Eos)));
 }

@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo};
+use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, SourceProcess, WindowTarget,
@@ -485,6 +485,7 @@ impl Play {
     }
 
     fn on_pool(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
+        map::check_pool(pool).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, SourceProcess::Child(&self.child))?;
         self.pool_ready = true;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
@@ -531,7 +532,8 @@ impl Play {
     fn begin_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
         renderer.quiesce_for_seek()?;
         self.epoch = self.epoch.wrapping_add(1);
-        self.child.seek(self.epoch, target_us)?;
+        // Un seek de l'utilisateur est précis (C3) ; le mode image clé servira aux grands sauts (lots suivants).
+        self.child.seek(self.epoch, SeekMode::Precise, target_us)?;
         self.queue.clear();
         self.eos = false;
         self.ended_sent = false;

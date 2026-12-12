@@ -5,12 +5,12 @@ use std::path::Path;
 
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video,
-    MFNominalRange_16_235, MFSTARTUP_FULL, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M, MFVideoTransferMatrix_BT601,
-    MFVideoTransferMatrix_BT709,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_VIDEO_ROTATION,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::core::HSTRING;
 
@@ -28,7 +28,7 @@ pub fn generate(path: &Path, spec: &Spec) -> Result<(), String> {
 }
 
 fn write(path: &Path, spec: &Spec) -> windows::core::Result<()> {
-    let Spec { width, height, fps, frames, matrix, tagged, .. } = *spec;
+    let Spec { width, height, fps, frames, matrix, tagged, sar, rotation_degrees, .. } = *spec;
     let bitrate = (width * height / 10 * fps / 10).max(2_000_000);
     // SAFETY : appels COM / Media Foundation ; paramètres et tampons valides le temps de l'appel ; le pointeur
     // de `Lock` ne sert qu'entre `Lock` et `Unlock`, et la copie reste dans la taille du tampon alloué.
@@ -45,7 +45,7 @@ fn write(path: &Path, spec: &Spec) -> windows::core::Result<()> {
             ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             ty.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
             ty.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
-            ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(sar.0, sar.1))?;
             ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             let (matrix_value, primaries) = match matrix {
                 Matrix::Bt709 => (MFVideoTransferMatrix_BT709, MFVideoPrimaries_BT709),
@@ -65,6 +65,9 @@ fn write(path: &Path, spec: &Spec) -> windows::core::Result<()> {
         };
         output.SetGUID(&MF_MT_SUBTYPE, &codec)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        if rotation_degrees != 0 {
+            output.SetUINT32(&MF_MT_VIDEO_ROTATION, rotation_degrees)?;
+        }
         let stream = writer.AddStream(&output)?;
         let input = MFCreateMediaType()?;
         colour(&input)?;

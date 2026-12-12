@@ -30,9 +30,18 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// Le fils parle une autre version du protocole (ou un autre protocole) : un composant d'une autre
+    /// livraison, pas une faute du fichier. Aucune négociation (D11) : le fils est arrêté et l'erreur est typée.
+    pub fn is_incompatible(&self) -> bool {
+        matches!(self, Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic))
+    }
+
     /// Texte à afficher à l'utilisateur. Le détail technique reste dans `Debug` et le journal.
     pub fn user_message(&self) -> &'static str {
         match self {
+            Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic) => {
+                "Un composant de lecture est incompatible avec cette version d'Utsushi."
+            }
             Failure::Ipc(_) => "Le processus de lecture a envoyé des données invalides et a été arrêté.",
             Failure::Reported(code) => reported_message(*code),
             Failure::Exited(_) | Failure::Lost => "Le processus de lecture s'est arrêté de façon inattendue.",
@@ -53,6 +62,7 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::GpuSharingUnsupported => "Cette carte graphique ne permet pas le partage d'images.",
         ErrorCode::LimitExceeded => "Le fichier dépasse les limites prises en charge.",
         ErrorCode::Internal => "Le processus de lecture a rencontré une erreur interne.",
+        ErrorCode::NotSupported => "Le processus de lecture ne prend pas encore en charge cette commande.",
     }
 }
 
@@ -72,6 +82,8 @@ mod tests {
     fn every_failure_has_a_message_without_path_separator() {
         let mut all = vec![
             Failure::Ipc(IpcError::Truncated),
+            Failure::Ipc(IpcError::UnsupportedVersion(1)),
+            Failure::Ipc(IpcError::BadMagic),
             Failure::Exited(3),
             Failure::Lost,
             Failure::HandshakeTimeout,

@@ -1,8 +1,13 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Le plus gros message (`PoolInit` à 16 poignées et nom de 64 octets) fait 225 octets.
-pub const MAX_FRAME_LEN: usize = 256;
+/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 13 787 octets
+/// (64 pistes et 128 chapitres aux titres de 64 octets), donc 16 Kio avec de la marge.
+pub const MAX_FRAME_LEN: usize = 16 * 1024;
+
+/// Taille maximale d'une trame de tout message autre que la sonde. Le plus gros (`PoolInit` à 16 poignées et nom
+/// de 64 octets) fait 231 octets. Une trame plus longue qui n'est pas une sonde est refusée avant d'être lue.
+pub const MAX_CONTROL_FRAME_LEN: usize = 256;
 
 /// Nombre maximal de textures dans le pool (S2 en utilise 5).
 pub const MAX_POOL_SLOTS: usize = 16;
@@ -25,3 +30,16 @@ pub const MAX_TRACKS: u8 = 64;
 /// Nombre maximal de messages d'une époque périmée tolérés après un `Open` (images déjà en route
 /// au moment du seek : au plus un pool plein, plus `Eos`, avec de la marge). Au-delà : fils fautif.
 pub const MAX_STALE_MESSAGES: u32 = 64;
+
+/// Nombre maximal de chapitres annoncés par une sonde (2.1, C47).
+pub const MAX_CHAPTERS: usize = 128;
+
+/// Longueur maximale, en octets UTF-8, du titre d'une piste ou d'un chapitre (2.1, C47).
+pub const MAX_TITLE_LEN: usize = 64;
+
+/// Rapport entre les deux composantes d'un SAR : de 1/16 à 16 (au-delà, la valeur est une corruption).
+pub const MAX_SAR_RATIO: u32 = 16;
+
+/// Vitesse de lecture réservée pour `Rate`, en millièmes (0,25x à 4x, `docs/LOT-2.md` 2.11).
+pub const MIN_RATE_PERMILLE: u16 = 250;
+pub const MAX_RATE_PERMILLE: u16 = 4000;

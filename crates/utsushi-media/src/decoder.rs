@@ -1,10 +1,12 @@
-//! La boucle du processus de décodage : poignée de main, `Open` (premier fichier ou seek), `PoolInit`,
-//! `FrameReady`, `FrameRelease`, `Eos` et `Error` du contrat de `utsushi-ipc`.
+//! La boucle du processus de décodage : poignée de main, `Open`, `Seek`, `PoolInit`, `FrameReady`,
+//! `FrameRelease`, `Eos` et `Error` du contrat de `utsushi-ipc` (version 2).
 //!
-//! - Le premier `Open` ouvre le GPU (LUID), le lecteur et le pool, puis annonce le pool **une seule fois**.
-//! - Un seek est un nouvel `Open` : même poignée, époque supérieure. Le lecteur est **recréé** (fuite de
-//!   `SetCurrentPosition`), tous les emplacements sont rendus, et les images **antérieures à la cible** que le
-//!   lecteur décode depuis l'image clé précédente sont jetées (C3).
+//! - L'unique `Open` ouvre le GPU (LUID), le lecteur et le pool, puis annonce le pool **une seule fois**. Un second
+//!   `Open` est une faute du principal.
+//! - Un seek est un `Seek` d'époque supérieure. Le lecteur est **recréé** (fuite de `SetCurrentPosition`), tous les
+//!   emplacements sont rendus. En mode `Precise`, les images **antérieures à la cible** que le lecteur décode depuis
+//!   l'image clé précédente sont jetées (C3) ; en mode `Keyframe`, la première image livrée est cette image clé.
+//! - `Step`, `Rate` et `Stats` sont réservés : réponse `Error(NotSupported)` puis arrêt, comme toute faute.
 //! - Toute faute envoie un seul `Error` typé puis arrête le processus ; le principal ne reçoit jamais de texte.
 //!
 //! Le processus ne lit son entrée que dans un fil dédié : un décodage ou une attente d'emplacement ne
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use utsushi_ipc::{ErrorCode, Message, PoolInit, Role, read_message, write_message};
+use utsushi_ipc::{ErrorCode, Message, PixelFormat, PoolInit, Role, SeekMode, read_message, write_message};
 
 use crate::error::Fail;
 use crate::gpu::{Gpu, Pool, Region};
@@ -79,6 +81,14 @@ fn spawn_reader(mut input: impl Read + Send + 'static) -> Receiver<Input> {
     receiver
 }
 
+/// Seuil d'horodatage sous lequel les images d'un seek sont jetées : la cible en mode précis, aucun seuil sur image clé.
+pub fn discard_threshold(mode: SeekMode, target_us: i64) -> i64 {
+    match mode {
+        SeekMode::Precise => target_us,
+        SeekMode::Keyframe => i64::MIN,
+    }
+}
+
 /// Sert un principal jusqu'à sa fermeture ou à la première faute (annoncée par `Error` avant de revenir).
 pub fn run(
     config: Config,
@@ -113,11 +123,10 @@ struct Active {
     pool: Pool,
     gpu: Gpu,
     file: Arc<OwnedFile>,
-    /// Valeur de la poignée du fichier dans ce processus : tout seek doit la répéter.
-    file_handle: u64,
     epoch: u32,
-    /// Position demandée par le dernier `Open` : les images antérieures sont jetées.
-    start_us: i64,
+    /// Les images dont l'horodatage est inférieur sont jetées : la cible d'un `Open` ou d'un `Seek` précis, ou
+    /// `i64::MIN` (rien n'est jeté) pour un `Seek` sur image clé.
+    discard_before_us: i64,
     region: Region,
     /// `true` : l'emplacement est libre (rendu par le principal).
     free: [bool; POOL_SLOTS],
@@ -167,6 +176,11 @@ impl<W: Write> Decoder<'_, W> {
     fn handle(&mut self, message: Message) -> Result<(), Exit> {
         match message {
             Message::Open { epoch, file_handle, start_us } => self.open(epoch, file_handle, start_us),
+            Message::Seek { epoch, mode, target_us } => self.seek(epoch, mode, target_us),
+            // Réservés (2.9, 2.14, 2.16) : pas encore exécutés, et le dire vaut mieux que de les ignorer.
+            Message::Step { .. } | Message::Rate { .. } | Message::Stats { .. } => {
+                Err(Fail::new(ErrorCode::NotSupported, "reserved message").into())
+            }
             Message::FrameRelease { epoch, slot, .. } => {
                 // Une libération d'une époque périmée (images en route au moment d'un seek) est sans objet :
                 // le seek a déjà rendu tous les emplacements.
@@ -183,20 +197,28 @@ impl<W: Write> Decoder<'_, W> {
         }
     }
 
+    /// L'unique `Open` de la session : un second est hors contrat (le principal n'en envoie pas, on le revérifie).
     fn open(&mut self, epoch: u32, file_handle: u64, start_us: i64) -> Result<(), Exit> {
+        if self.active.is_some() {
+            return Err(Fail::new(ErrorCode::Internal, "open after the first open").into());
+        }
+        self.first_open(epoch, file_handle, start_us)
+    }
+
+    /// Seek : époque strictement supérieure, après l'annonce du pool (le principal le garantit ; on le revérifie).
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), Exit> {
         let Some(active) = self.active.as_mut() else {
-            return self.first_open(epoch, file_handle, start_us);
+            return Err(Fail::new(ErrorCode::Internal, "seek before open").into());
         };
-        // Seek : même fichier, époque strictement supérieure (le principal le garantit ; on le revérifie).
-        if file_handle != active.file_handle || epoch <= active.epoch {
-            return Err(Fail::new(ErrorCode::Internal, "seek does not follow the contract").into());
+        if epoch <= active.epoch {
+            return Err(Fail::new(ErrorCode::Internal, "seek epoch does not increase").into());
         }
         // Libérer le lecteur avant d'en ouvrir un autre : un seul décodeur vivant à la fois.
         active.source = None;
         active.free = [true; POOL_SLOTS];
         active.epoch = epoch;
-        active.start_us = start_us;
-        let source = Source::open(&active.file, &active.gpu, start_us)?;
+        active.discard_before_us = discard_threshold(mode, target_us);
+        let source = Source::open(&active.file, &active.gpu, target_us)?;
         if !source.is_past_end() && source.info().display != active.region {
             return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
         }
@@ -217,6 +239,10 @@ impl<W: Write> Decoder<'_, W> {
             height: pool.height,
             matrix: info.matrix,
             full_range: info.full_range,
+            // Le pool est fait de textures NV12 (`Gpu::create_pool`) : c'est le format annoncé, quel que soit le fichier.
+            pixel_format: PixelFormat::Nv12,
+            sar: info.sar,
+            rotation: info.rotation,
             handles: pool.handle_values(),
             fence: pool.fence_handle_value(),
             decoder: info.decoder,
@@ -229,9 +255,8 @@ impl<W: Write> Decoder<'_, W> {
             pool,
             gpu,
             file,
-            file_handle,
             epoch,
-            start_us,
+            discard_before_us: start_us,
             region: info.display,
             free: [true; POOL_SLOTS],
             fence_value: 0,
@@ -253,7 +278,7 @@ impl<W: Write> Decoder<'_, W> {
             }
             Next::Frame(frame) => {
                 // Image antérieure à la cible d'un seek (le lecteur repart de l'image clé précédente) : jetée (C3).
-                if frame.pts_us < active.start_us {
+                if frame.pts_us < active.discard_before_us {
                     return Ok(());
                 }
                 let slot = active.first_free_slot().ok_or_else(|| Fail::new(ErrorCode::Internal, "no free slot"))?;
@@ -278,5 +303,17 @@ impl<W: Write> Decoder<'_, W> {
                 self.send(&message)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_seek_mode_when_the_threshold_is_chosen_then_precise_keeps_the_target_and_keyframe_discards_nothing() {
+        assert_eq!(discard_threshold(SeekMode::Precise, 90_000_000), 90_000_000);
+        assert_eq!(discard_threshold(SeekMode::Keyframe, 90_000_000), i64::MIN);
+        assert!((-7_000_000..=7_000_000).all(|pts| pts >= discard_threshold(SeekMode::Keyframe, 5)));
     }
 }

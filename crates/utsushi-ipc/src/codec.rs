@@ -1,13 +1,17 @@
 //! Encodage et décodage à la main. Trame : `[longueur u32][étiquette u8][charge]`, la longueur compte
 //! l'étiquette et la charge. Entiers petit-boutiens. Chaque message a une charge de forme fixe, sauf
-//! `PoolInit` (poignées et nom, dont les nombres sont bornés avant toute lecture).
+//! `PoolInit` et `Probe` (poignées, nom, pistes et chapitres, dont les nombres et les longueurs sont bornés avant
+//! toute lecture). Seule la sonde peut dépasser `MAX_CONTROL_FRAME_LEN`.
 
 use std::io::{self, Read, Write};
 
 use crate::PROTOCOL_VERSION;
 use crate::error::IpcError;
 use crate::limits::*;
-use crate::message::{Codec, ColorMatrix, ErrorCode, Kind, Message, PoolInit, ProbeInfo, Role};
+use crate::message::{
+    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
+    SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+};
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
 const MAGIC: [u8; 4] = *b"UTSU";
@@ -15,6 +19,11 @@ const MAGIC: [u8; 4] = *b"UTSU";
 impl Kind {
     fn from_tag(tag: u8) -> Result<Kind, IpcError> {
         Kind::from_wire(tag).ok_or(IpcError::UnknownTag(tag))
+    }
+
+    /// Taille maximale de la trame de ce message (étiquette et charge).
+    fn max_frame_len(self) -> usize {
+        if self == Kind::Probe { MAX_FRAME_LEN } else { MAX_CONTROL_FRAME_LEN }
     }
 }
 
@@ -36,18 +45,16 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&file_handle.to_le_bytes());
             out.extend_from_slice(&start_us.to_le_bytes());
         }
-        Message::Probe(p) => {
-            out.extend_from_slice(&p.duration_ms.to_le_bytes());
-            out.extend_from_slice(&p.width.to_le_bytes());
-            out.extend_from_slice(&p.height.to_le_bytes());
-            out.extend_from_slice(&[p.codec.to_wire(), p.tracks]);
-        }
+        Message::Probe(p) => encode_probe(p, out),
         Message::PoolInit(p) => {
             out.extend_from_slice(&p.epoch.to_le_bytes());
             out.extend_from_slice(&p.luid.to_le_bytes());
             out.extend_from_slice(&p.width.to_le_bytes());
             out.extend_from_slice(&p.height.to_le_bytes());
-            out.extend_from_slice(&[p.matrix.to_wire(), p.full_range as u8, p.handles.len() as u8]);
+            out.extend_from_slice(&[p.matrix.to_wire(), p.full_range as u8, p.pixel_format.to_wire()]);
+            encode_sar(p.sar, out);
+            out.push(p.rotation.to_wire());
+            out.push(p.handles.len() as u8);
             for handle in &p.handles {
                 out.extend_from_slice(&handle.to_le_bytes());
             }
@@ -68,11 +75,59 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
         }
         Message::Eos { epoch } => out.extend_from_slice(&epoch.to_le_bytes()),
         Message::Error { code } => out.push(code.to_wire()),
+        Message::Seek { epoch, mode, target_us } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.push(mode.to_wire());
+            out.extend_from_slice(&target_us.to_le_bytes());
+        }
+        Message::Step { epoch } | Message::Stats { epoch } => out.extend_from_slice(&epoch.to_le_bytes()),
+        Message::Rate { epoch, rate_permille } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&rate_permille.to_le_bytes());
+        }
     }
     let len = out.len() - start - 4;
-    debug_assert!(len <= MAX_FRAME_LEN, "les bornes de validate() garantissent la taille");
+    debug_assert!(len <= msg.kind().max_frame_len(), "les bornes de validate() garantissent la taille");
     out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(())
+}
+
+fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
+    out.extend_from_slice(&p.duration_ms.to_le_bytes());
+    match &p.video {
+        None => out.push(0),
+        Some(video) => {
+            out.push(1);
+            out.extend_from_slice(&video.width.to_le_bytes());
+            out.extend_from_slice(&video.height.to_le_bytes());
+            out.extend_from_slice(&[video.codec.to_wire(), video.pixel_format.to_wire()]);
+            encode_sar(video.sar, out);
+            out.push(video.rotation.to_wire());
+        }
+    }
+    out.push(p.tracks.len() as u8);
+    for track in &p.tracks {
+        out.push(track.kind.to_wire());
+        out.extend_from_slice(&track.language.unwrap_or([0; 3]));
+        encode_title(&track.title, out);
+    }
+    out.push(p.chapters.len() as u8);
+    for chapter in &p.chapters {
+        out.extend_from_slice(&chapter.start_ms.to_le_bytes());
+        encode_title(&chapter.title, out);
+    }
+}
+
+/// 0:0 veut dire « inconnu » ; `validate` a déjà écarté tout SAR nul.
+fn encode_sar(sar: Option<Sar>, out: &mut Vec<u8>) {
+    let (num, den) = sar.map_or((0, 0), |sar| (sar.num, sar.den));
+    out.extend_from_slice(&num.to_le_bytes());
+    out.extend_from_slice(&den.to_le_bytes());
+}
+
+fn encode_title(title: &Title, out: &mut Vec<u8>) {
+    out.push(title.as_str().len() as u8);
+    out.extend_from_slice(title.as_str().as_bytes());
 }
 
 /// Décode une trame privée de son préfixe de longueur (étiquette et charge). Les bornes sont vérifiées
@@ -85,6 +140,9 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
         return Err(IpcError::FrameTooLarge(frame.len()));
     }
     let kind = Kind::from_tag(frame[0])?;
+    if frame.len() > kind.max_frame_len() {
+        return Err(IpcError::FrameTooLarge(frame.len()));
+    }
     let mut r = Cursor(&frame[1..]);
     let msg = match kind {
         Kind::Hello => {
@@ -98,13 +156,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
             Message::Hello { role: Role::from_wire(r.u8()?).ok_or(IpcError::InvalidField("role"))? }
         }
         Kind::Open => Message::Open { epoch: r.u32()?, file_handle: r.u64()?, start_us: r.i64()? },
-        Kind::Probe => Message::Probe(ProbeInfo {
-            duration_ms: r.u64()?,
-            width: r.u32()?,
-            height: r.u32()?,
-            codec: Codec::from_wire(r.u8()?).ok_or(IpcError::InvalidField("codec"))?,
-            tracks: r.u8()?,
-        }),
+        Kind::Probe => Message::Probe(decode_probe(&mut r)?),
         Kind::PoolInit => Message::PoolInit(decode_pool(&mut r)?),
         Kind::FrameReady => {
             Message::FrameReady { epoch: r.u32()?, slot: r.u32()?, fence_val: r.u64()?, pts_us: r.i64()? }
@@ -112,10 +164,74 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
         Kind::FrameRelease => Message::FrameRelease { epoch: r.u32()?, slot: r.u32()?, fence_val: r.u64()? },
         Kind::Eos => Message::Eos { epoch: r.u32()? },
         Kind::Error => Message::Error { code: ErrorCode::from_wire(r.u8()?).ok_or(IpcError::InvalidField("code"))? },
+        Kind::Seek => Message::Seek {
+            epoch: r.u32()?,
+            mode: SeekMode::from_wire(r.u8()?).ok_or(IpcError::InvalidField("mode"))?,
+            target_us: r.i64()?,
+        },
+        Kind::Step => Message::Step { epoch: r.u32()? },
+        Kind::Rate => Message::Rate { epoch: r.u32()?, rate_permille: r.u16()? },
+        Kind::Stats => Message::Stats { epoch: r.u32()? },
     };
     r.finish(kind)?;
     msg.validate()?;
     Ok(msg)
+}
+
+fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
+    let duration_ms = r.u64()?;
+    let video = match r.u8()? {
+        0 => None,
+        1 => Some(VideoInfo {
+            width: r.u32()?,
+            height: r.u32()?,
+            codec: Codec::from_wire(r.u8()?).ok_or(IpcError::InvalidField("codec"))?,
+            pixel_format: PixelFormat::from_wire(r.u8()?).ok_or(IpcError::InvalidField("pixel_format"))?,
+            sar: decode_sar(r)?,
+            rotation: Rotation::from_wire(r.u8()?).ok_or(IpcError::InvalidField("rotation"))?,
+        }),
+        _ => return Err(IpcError::InvalidField("video")),
+    };
+    // Les nombres sont bornés avant toute réservation ou lecture qui en dépend.
+    let track_count = usize::from(r.u8()?);
+    if track_count > usize::from(MAX_TRACKS) {
+        return Err(IpcError::InvalidField("tracks"));
+    }
+    let mut tracks = Vec::with_capacity(track_count);
+    for _ in 0..track_count {
+        let kind = TrackKind::from_wire(r.u8()?).ok_or(IpcError::InvalidField("track_kind"))?;
+        let language = match r.array::<3>()? {
+            [0, 0, 0] => None,
+            code => Some(code),
+        };
+        tracks.push(TrackInfo { kind, language, title: decode_title(r)? });
+    }
+    let chapter_count = usize::from(r.u8()?);
+    if chapter_count > MAX_CHAPTERS {
+        return Err(IpcError::InvalidField("chapters"));
+    }
+    let mut chapters = Vec::with_capacity(chapter_count);
+    for _ in 0..chapter_count {
+        chapters.push(ChapterInfo { start_ms: r.u64()?, title: decode_title(r)? });
+    }
+    Ok(ProbeInfo { duration_ms, video, tracks, chapters })
+}
+
+fn decode_sar(r: &mut Cursor) -> Result<Option<Sar>, IpcError> {
+    match (r.u16()?, r.u16()?) {
+        (0, 0) => Ok(None),
+        (num, den) => Sar::new(num, den).map(Some).ok_or(IpcError::InvalidField("sar")),
+    }
+}
+
+/// Longueur bornée avant de lire le texte ; UTF-8 et caractères interdits refusés par [`Title::new`].
+fn decode_title(r: &mut Cursor) -> Result<Title, IpcError> {
+    let len = usize::from(r.u8()?);
+    if len > MAX_TITLE_LEN {
+        return Err(IpcError::InvalidField("title"));
+    }
+    let text = std::str::from_utf8(r.take(len)?).map_err(|_| IpcError::InvalidField("title"))?;
+    Title::new(text)
 }
 
 fn decode_pool(r: &mut Cursor) -> Result<PoolInit, IpcError> {
@@ -129,6 +245,9 @@ fn decode_pool(r: &mut Cursor) -> Result<PoolInit, IpcError> {
         1 => true,
         _ => return Err(IpcError::InvalidField("full_range")),
     };
+    let pixel_format = PixelFormat::from_wire(r.u8()?).ok_or(IpcError::InvalidField("pixel_format"))?;
+    let sar = decode_sar(r)?;
+    let rotation = Rotation::from_wire(r.u8()?).ok_or(IpcError::InvalidField("rotation"))?;
     let count = r.u8()? as usize;
     if !(1..=MAX_POOL_SLOTS).contains(&count) {
         return Err(IpcError::InvalidField("handles"));
@@ -140,12 +259,26 @@ fn decode_pool(r: &mut Cursor) -> Result<PoolInit, IpcError> {
         return Err(IpcError::InvalidField("decoder"));
     }
     let decoder = String::from_utf8(r.take(name_len)?.to_vec()).map_err(|_| IpcError::InvalidField("decoder"))?;
-    Ok(PoolInit { epoch, luid, width, height, matrix, full_range, handles, fence, decoder })
+    Ok(PoolInit {
+        epoch,
+        luid,
+        width,
+        height,
+        matrix,
+        full_range,
+        pixel_format,
+        sar,
+        rotation,
+        handles,
+        fence,
+        decoder,
+    })
 }
 
 /// Écrit la trame d'un message ; retourne le nombre d'octets écrits (préfixe compris).
 pub fn write_message(w: &mut impl Write, msg: &Message) -> Result<usize, IpcError> {
-    let mut frame = Vec::with_capacity(MAX_FRAME_LEN + 4);
+    // La capacité couvre tout message de contrôle ; la sonde, seule à pouvoir dépasser, fait grandir le tampon.
+    let mut frame = Vec::with_capacity(MAX_CONTROL_FRAME_LEN + 4);
     encode_frame(msg, &mut frame)?;
     w.write_all(&frame).map_err(io_error)?;
     w.flush().map_err(io_error)?;
@@ -153,7 +286,8 @@ pub fn write_message(w: &mut impl Write, msg: &Message) -> Result<usize, IpcErro
 }
 
 /// Lit un message. `Ok(None)` en fin de flux propre (aucun octet de la trame suivante).
-/// La longueur annoncée est contrôlée avant de lire la charge, qui tient dans un tampon fixe.
+/// La longueur annoncée est contrôlée avant de lire la charge. Une trame de contrôle tient dans un tampon fixe ;
+/// seule une sonde peut être plus longue, et son étiquette est vérifiée avant de réserver quoi que ce soit.
 pub fn read_message(r: &mut impl Read) -> Result<Option<Message>, IpcError> {
     let mut header = [0u8; 4];
     let mut got = 0;
@@ -173,10 +307,25 @@ pub fn read_message(r: &mut impl Read) -> Result<Option<Message>, IpcError> {
     if len > MAX_FRAME_LEN {
         return Err(IpcError::FrameTooLarge(len));
     }
-    let mut buf = [0u8; MAX_FRAME_LEN];
-    r.read_exact(&mut buf[..len])
-        .map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { IpcError::Truncated } else { io_error(e) })?;
-    decode_frame(&buf[..len]).map(Some)
+    let mut buf = [0u8; MAX_CONTROL_FRAME_LEN];
+    let first = len.min(MAX_CONTROL_FRAME_LEN);
+    read_exact(r, &mut buf[..first])?;
+    if len <= MAX_CONTROL_FRAME_LEN {
+        return decode_frame(&buf[..len]).map(Some);
+    }
+    // Trame longue : seule la sonde y a droit ; toute autre est refusée sans lire le reste.
+    if Kind::from_tag(buf[0])?.max_frame_len() < len {
+        return Err(IpcError::FrameTooLarge(len));
+    }
+    let mut frame = vec![0u8; len];
+    frame[..first].copy_from_slice(&buf[..first]);
+    read_exact(r, &mut frame[first..])?;
+    decode_frame(&frame).map(Some)
+}
+
+fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), IpcError> {
+    r.read_exact(buf)
+        .map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { IpcError::Truncated } else { io_error(e) })
 }
 
 fn io_error(e: io::Error) -> IpcError {

@@ -7,7 +7,12 @@ use std::io::{Cursor, ErrorKind};
 use commun::{FailingReader, VirtualFile, assert_contract};
 use utsushi_analyze::corpus::*;
 use utsushi_analyze::{ProbeError, limits, probe, reply};
-use utsushi_ipc::{Codec, ErrorCode, Message, ProbeInfo};
+use utsushi_ipc::{Codec, ErrorCode, Message, ProbeInfo, TrackKind, VideoInfo};
+
+/// Dimensions et codec de la piste vidéo, `(0, 0, Unknown)` sans vidéo.
+fn video_de(info: &ProbeInfo) -> (u32, u32, Codec) {
+    info.video.as_ref().map_or((0, 0, Codec::Unknown), |v: &VideoInfo| (v.width, v.height, v.codec))
+}
 
 fn sonde(bytes: &[u8]) -> Result<ProbeInfo, ProbeError> {
     probe(Cursor::new(bytes.to_vec()))
@@ -29,7 +34,9 @@ fn given_un_film_valide_when_on_le_sonde_then_on_obtient_duree_dimensions_codec_
 #[test]
 fn given_un_film_sans_piste_video_when_on_le_sonde_then_les_dimensions_sont_nulles() {
     let info = sonde(&film(&mvhd_v0(1000, 3000), &[&audio_trak()])).unwrap();
-    assert_eq!((info.width, info.height, info.codec, info.tracks), (0, 0, Codec::Unknown, 1));
+    assert_eq!(info.video, None, "pas de piste vidéo : la sonde l'annonce sans erreur (préparation du son)");
+    assert_eq!(info.tracks.len(), 1);
+    assert_eq!(info.tracks[0].kind, TrackKind::Audio);
     assert_contract(&info);
 }
 
@@ -162,14 +169,15 @@ fn given_la_limite_de_boites_when_on_ajoute_des_boites_then_une_bascule_nette_de
 #[test]
 fn given_le_chemin_le_plus_profond_when_on_sonde_then_les_six_niveaux_sont_lus() {
     // moov/trak/mdia/minf/stbl/stsd : le chemin complet est lu, c'est la profondeur maximale de la sonde.
-    assert_eq!(sonde(&reference_file()).unwrap().codec, Codec::H264);
+    assert_eq!(video_de(&sonde(&reference_file()).unwrap()).2, Codec::H264);
 }
 
 #[test]
 fn given_des_dimensions_aux_bornes_when_on_sonde_then_16384_passe_et_16385_est_refuse() {
     let essai = |w: u16, h: u16| sonde(&film(&mvhd_v0(1000, 1000), &[&video_trak(b"avc1", w, h)]));
     let info = essai(16_384, 16_384).unwrap();
-    assert_eq!((info.width, info.height), (16_384, 16_384));
+    assert_eq!(video_de(&info).0, 16_384);
+    assert_eq!(video_de(&info).1, 16_384);
     assert_contract(&info);
     assert_eq!(essai(16_385, 16_384).unwrap_err(), ProbeError::DimensionOutOfRange);
     assert_eq!(essai(16_384, 16_385).unwrap_err(), ProbeError::DimensionOutOfRange);
@@ -196,7 +204,7 @@ fn given_une_duree_toutes_valeurs_a_un_when_on_sonde_then_duree_0_sans_erreur_et
     let video = video_trak(b"avc1", 640, 480);
     for mvhd in [mvhd_v0(1000, u32::MAX), mvhd_v0(1, u32::MAX), mvhd_v1(1000, u64::MAX)] {
         let info = sonde(&film(&mvhd, &[&video])).expect("durée inconnue");
-        assert_eq!(info, ProbeInfo { duration_ms: 0, width: 640, height: 480, codec: Codec::H264, tracks: 1 });
+        assert_eq!((info.duration_ms, video_de(&info), info.tracks.len()), (0, (640, 480, Codec::H264), 1));
         assert_contract(&info);
     }
 }
@@ -231,7 +239,7 @@ fn given_64_pistes_when_on_sonde_then_accepte_et_une_65e_est_refusee() {
     let mut limite: Vec<&[u8]> = vec![&audio; 63];
     limite.push(&video);
     let info = sonde(&film(&mvhd_v0(1000, 1000), &limite)).unwrap();
-    assert_eq!((info.tracks, info.width), (64, 640));
+    assert_eq!((info.tracks.len(), video_de(&info).0), (64, 640));
     limite.push(&audio);
     assert_eq!(sonde(&film(&mvhd_v0(1000, 1000), &limite)).unwrap_err(), ProbeError::TooManyTracks);
 }
@@ -241,7 +249,7 @@ fn given_une_boite_enfant_de_taille_zero_when_on_sonde_then_elle_va_jusqu_a_la_f
     let video = video_trak(b"avc1", 640, 480);
     let info = sonde(&film(&mvhd_v0(1000, 1000), &[&with_size_zero(&video), &audio_trak()])).unwrap();
     // La piste audio est avalée par la piste vidéo de taille 0 : une seule piste est comptée.
-    assert_eq!((info.tracks, info.width), (1, 640));
+    assert_eq!((info.tracks.len(), video_de(&info).0), (1, 640));
 }
 
 #[test]

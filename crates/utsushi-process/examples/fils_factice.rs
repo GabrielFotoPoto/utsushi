@@ -103,9 +103,12 @@ fn main() {
         "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
-    if options.mode == "hostile" && options.kind == "version" {
-        raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', 2, 0, options.role as u8]);
-        park();
+    // C44 : un fils d'une autre livraison, plus ancien (version 1) ou plus récent (version 3).
+    for (kind, version) in [("version", 1u8), ("version-future", 3)] {
+        if options.mode == "hostile" && options.kind == kind {
+            raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
+            park();
+        }
     }
     if options.mode == "hostile" && options.kind == "badrole" {
         send(
@@ -157,8 +160,8 @@ fn main() {
         "stale-flood" => {
             send(&mut output, Message::PoolInit(pool(epoch)));
             // Attend le seek, puis envoie en masse des images de l'époque précédente.
-            let Some(Message::Open { .. }) = read_message(&mut input).expect("lecture du seek") else {
-                panic!("Open attendu");
+            let Some(Message::Seek { .. }) = read_message(&mut input).expect("lecture du seek") else {
+                panic!("Seek attendu");
             };
             for fence_val in 1..=500 {
                 send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 });
@@ -191,6 +194,9 @@ fn pool(epoch: u32) -> PoolInit {
         height: 64,
         matrix: ColorMatrix::Bt709,
         full_range: false,
+        pixel_format: utsushi_ipc::PixelFormat::Nv12,
+        sar: None,
+        rotation: utsushi_ipc::Rotation::Deg0,
         handles: vec![101, 102],
         fence: 200,
         decoder: "Fils factice".into(),
@@ -206,6 +212,13 @@ fn hostile(kind: &str, epoch: u32, output: &mut impl Write) -> ! {
     };
     match kind {
         "oversize" => raw(output, &1_000_000u32.to_le_bytes()),
+        // 2.1 : un message de contrôle (Eos) annonce 300 octets, ce que seule une sonde peut faire.
+        "oversize-control" => {
+            let mut bytes = 300u32.to_le_bytes().to_vec();
+            bytes.push(7);
+            bytes.extend_from_slice(&[0; 299]);
+            raw(output, &bytes);
+        }
         "empty" => raw(output, &0u32.to_le_bytes()),
         "tag" => raw(output, &[2, 0, 0, 0, 99, 0]),
         "trailing" => {

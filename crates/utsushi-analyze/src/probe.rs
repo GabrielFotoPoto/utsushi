@@ -15,8 +15,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use utsushi_ipc::limits::{MAX_DIMENSION, MAX_DURATION_MS, MAX_TRACKS};
-use utsushi_ipc::{Codec, Message, ProbeInfo};
+use utsushi_ipc::limits::{MAX_CHAPTERS, MAX_DIMENSION, MAX_DURATION_MS, MAX_TITLE_LEN, MAX_TRACKS};
+use utsushi_ipc::{
+    ChapterInfo, Codec, Message, PixelFormat, ProbeInfo, Rotation, Sar, Title, TrackInfo, TrackKind, VideoInfo,
+};
 
 use crate::error::ProbeError;
 use crate::limits::{MAX_BOXES, MAX_BYTES_READ, MAX_MOOV_SIZE};
@@ -43,6 +45,7 @@ pub fn reply(result: Result<ProbeInfo>) -> Message {
 }
 
 /// En-tête d'une boîte déjà validé : `payload_start <= end <= fin du parent`.
+#[derive(Clone, Copy)]
 struct BoxHeader {
     kind: [u8; 4],
     payload_start: u64,
@@ -75,6 +78,10 @@ impl Fields<'_> {
         Ok(u16::from_be_bytes(self.take()?))
     }
 
+    fn i32(&mut self) -> Result<i32> {
+        Ok(i32::from_be_bytes(self.take()?))
+    }
+
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(self.take()?))
     }
@@ -89,11 +96,34 @@ struct SampleEntry {
     codec: Codec,
     width: u16,
     height: u16,
+    sar: Option<Sar>,
 }
 
 struct VideoTrack {
     sample: SampleEntry,
+    rotation: Rotation,
 }
+
+/// Ce que la sonde retient d'une piste : sa description, et la vidéo si c'est la première piste vidéo.
+struct ParsedTrack {
+    info: TrackInfo,
+    video: Option<VideoTrack>,
+}
+
+/// `mdia` : nature (handler), langue, nom du handler et description d'image.
+struct Media {
+    kind: TrackKind,
+    language: Option<[u8; 3]>,
+    title: Title,
+    sample: Option<SampleEntry>,
+}
+
+/// Le handler `hdlr` porte un nom lisible après 24 octets de champs fixes (version, drapeaux, type, réservé).
+const HDLR_NAME_OFFSET: u64 = 24;
+
+/// Octets lus pour un texte du fichier : assez pour 64 octets de titre assaini même si le fichier en met davantage
+/// (les caractères retirés ne comptent pas), sans jamais dépendre de la taille annoncée.
+const TEXT_READ_LEN: usize = MAX_TITLE_LEN * 4;
 
 struct Prober<R> {
     reader: R,
@@ -132,6 +162,33 @@ impl<R: Read + Seek> Prober<R> {
         }
         let offset = header.payload_start.checked_add(skip).ok_or(ProbeError::BoxTooShort)?;
         self.read_at(offset)
+    }
+
+    /// Lit au plus `N` octets de la charge de `header`, `skip` octets après son début, sans jamais sortir de la
+    /// boîte : retourne le tampon et le nombre d'octets lus (la borne `N` est une constante, pas le fichier).
+    fn payload_prefix<const N: usize>(&mut self, header: &BoxHeader, skip: u64, want: u64) -> Result<([u8; N], usize)> {
+        let available = header.payload_len().saturating_sub(skip);
+        let count = usize::try_from(want.min(available)).unwrap_or(N).min(N);
+        let mut buf = [0u8; N];
+        if count == 0 {
+            return Ok((buf, 0));
+        }
+        let offset = header.payload_start.checked_add(skip).ok_or(ProbeError::BoxTooShort)?;
+        let end = offset.checked_add(count as u64).ok_or(ProbeError::Truncated)?;
+        if end > self.len {
+            return Err(ProbeError::Truncated);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(count as u64);
+        if self.bytes_read > MAX_BYTES_READ {
+            return Err(ProbeError::ReadBudgetExceeded);
+        }
+        self.reader.seek(SeekFrom::Start(offset)).map_err(|e| ProbeError::Io(e.kind()))?;
+        let target = buf.get_mut(..count).ok_or(ProbeError::BoxTooShort)?;
+        self.reader.read_exact(target).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => ProbeError::Truncated,
+            kind => ProbeError::Io(kind),
+        })?;
+        Ok((buf, count))
     }
 
     /// Lit l'en-tête de la boîte à `*pos` dans un parent qui finit à `end`, puis place `*pos` après la boîte.
@@ -200,7 +257,8 @@ impl<R: Read + Seek> Prober<R> {
         let mut duration_ms = None;
         let mut seen_mvhd = false;
         let mut video = None;
-        let mut tracks: u8 = 0;
+        let mut tracks = Vec::new();
+        let mut chapters = None;
         let mut pos = moov.payload_start;
         while let Some(child) = self.next_box(&mut pos, moov.end)? {
             match &child.kind {
@@ -209,26 +267,41 @@ impl<R: Read + Seek> Prober<R> {
                     duration_ms = Some(self.parse_mvhd(&child)?);
                 }
                 b"trak" => {
-                    tracks = tracks.checked_add(1).filter(|n| *n <= MAX_TRACKS).ok_or(ProbeError::TooManyTracks)?;
-                    if video.is_none() {
-                        video = self.parse_trak(&child)?;
+                    if tracks.len() >= usize::from(MAX_TRACKS) {
+                        return Err(ProbeError::TooManyTracks);
                     }
+                    let track = self.parse_trak(&child, video.is_none())?;
+                    tracks.push(track.info);
+                    video = video.or(track.video);
                 }
+                // Les chapitres de la première `udta` qui en porte ; les suivantes sont ignorées.
+                b"udta" if chapters.is_none() => chapters = self.parse_udta(&child)?,
                 _ => {}
             }
         }
         let duration_ms = duration_ms.ok_or(ProbeError::MissingMvhd)?;
-        let (width, height, codec) = match video {
-            Some(VideoTrack { sample }) => (u32::from(sample.width), u32::from(sample.height), sample.codec),
-            None => (0, 0, Codec::Unknown),
+        let video = match video {
+            Some(VideoTrack { sample, rotation }) => {
+                let (width, height) = (u32::from(sample.width), u32::from(sample.height));
+                if width > MAX_DIMENSION || height > MAX_DIMENSION {
+                    return Err(ProbeError::DimensionOutOfRange);
+                }
+                if (width == 0) != (height == 0) {
+                    return Err(ProbeError::InvalidDimensions);
+                }
+                // Une piste vidéo sans surface (0 x 0) n'est pas une vidéo à lire.
+                (width != 0).then_some(VideoInfo {
+                    width,
+                    height,
+                    codec: sample.codec,
+                    pixel_format: PixelFormat::Unknown,
+                    sar: sample.sar,
+                    rotation,
+                })
+            }
+            None => None,
         };
-        if width > MAX_DIMENSION || height > MAX_DIMENSION {
-            return Err(ProbeError::DimensionOutOfRange);
-        }
-        if (width == 0) != (height == 0) {
-            return Err(ProbeError::InvalidDimensions);
-        }
-        let info = ProbeInfo { duration_ms, width, height, codec, tracks };
+        let info = ProbeInfo { duration_ms, video, tracks, chapters: chapters.unwrap_or_default() };
         // Ceinture et bretelles : la sonde ne sort jamais un résultat que le principal refuserait (C19).
         debug_assert!(Message::Probe(info.clone()).validate().is_ok());
         Ok(info)
@@ -268,27 +341,53 @@ impl<R: Read + Seek> Prober<R> {
         Ok(millis)
     }
 
-    /// `Some` si la piste est une piste vidéo (handler `vide`) ; une piste vidéo sans description d'image est abîmée.
-    fn parse_trak(&mut self, trak: &BoxHeader) -> Result<Option<VideoTrack>> {
-        let mut video = None;
+    /// Décrit une piste. `want_video` : la description d'image et la rotation ne sont lues que pour la première piste
+    /// vidéo ; une piste vidéo sans description d'image est abîmée.
+    fn parse_trak(&mut self, trak: &BoxHeader, want_video: bool) -> Result<ParsedTrack> {
+        let mut media = None;
+        let mut tkhd = None;
         let mut seen_mdia = false;
         let mut pos = trak.payload_start;
         while let Some(child) = self.next_box(&mut pos, trak.end)? {
-            if child.kind == *b"mdia" {
-                only_once(&mut seen_mdia)?;
-                video = self.parse_mdia(&child)?;
+            match &child.kind {
+                b"tkhd" if tkhd.is_none() => tkhd = Some(child),
+                b"mdia" => {
+                    only_once(&mut seen_mdia)?;
+                    media = Some(self.parse_mdia(&child)?);
+                }
+                _ => {}
             }
         }
-        Ok(video)
+        let Some(media) = media else {
+            let info = TrackInfo { kind: TrackKind::Other, language: None, title: Title::default() };
+            return Ok(ParsedTrack { info, video: None });
+        };
+        let info = TrackInfo { kind: media.kind, language: media.language, title: media.title };
+        if media.kind != TrackKind::Video || !want_video {
+            return Ok(ParsedTrack { info, video: None });
+        }
+        let sample = media.sample.ok_or(ProbeError::MissingSampleEntry)?;
+        let rotation = match tkhd {
+            Some(tkhd) => self.parse_tkhd(&tkhd)?,
+            None => Rotation::Deg0,
+        };
+        Ok(ParsedTrack { info, video: Some(VideoTrack { sample, rotation }) })
     }
 
-    fn parse_mdia(&mut self, mdia: &BoxHeader) -> Result<Option<VideoTrack>> {
+    fn parse_mdia(&mut self, mdia: &BoxHeader) -> Result<Media> {
         let mut handler = None;
+        let mut language = None;
+        let mut seen_mdhd = false;
+        let mut title = Title::default();
         let mut sample = None;
         let mut seen_minf = false;
         let mut pos = mdia.payload_start;
         while let Some(child) = self.next_box(&mut pos, mdia.end)? {
             match &child.kind {
+                b"mdhd" if !seen_mdhd => {
+                    seen_mdhd = true;
+                    language = self.parse_mdhd(&child)?;
+                }
                 b"hdlr" => {
                     if handler.is_some() {
                         return Err(ProbeError::DuplicateBox);
@@ -297,6 +396,7 @@ impl<R: Read + Seek> Prober<R> {
                     let mut f = Fields(&raw);
                     f.skip(8)?;
                     handler = Some(f.take::<4>()?);
+                    title = self.parse_handler_name(&child)?;
                 }
                 b"minf" => {
                     only_once(&mut seen_minf)?;
@@ -305,10 +405,94 @@ impl<R: Read + Seek> Prober<R> {
                 _ => {}
             }
         }
-        if handler != Some(*b"vide") {
-            return Ok(None);
+        Ok(Media { kind: track_kind(handler), language, title, sample })
+    }
+
+    /// Nom du handler : texte C (terminé par un octet nul) venu du fichier, assaini (UTF-8 remplacé si invalide,
+    /// caractères de contrôle et de sens d'écriture retirés, 64 octets au plus). Ce n'est pas un titre choisi
+    /// par l'auteur mais, faute de mieux dans un MP4, le seul nom que porte une piste.
+    fn parse_handler_name(&mut self, hdlr: &BoxHeader) -> Result<Title> {
+        let (raw, count) = self.payload_prefix::<TEXT_READ_LEN>(hdlr, HDLR_NAME_OFFSET, u64::MAX)?;
+        Ok(sanitized_text(raw.get(..count).unwrap_or_default()))
+    }
+
+    /// Langue de `mdhd` (ISO 639-2 sur trois fois cinq bits). `None` si elle est absente, indéterminée (`und`) ou
+    /// invalide : la langue est une information, jamais une raison de refuser le fichier.
+    fn parse_mdhd(&mut self, mdhd: &BoxHeader) -> Result<Option<[u8; 3]>> {
+        let Some([version]) = lenient(self.payload::<1>(mdhd, 0))? else { return Ok(None) };
+        let offset = if version == 1 { 32 } else { 20 };
+        let Some(raw) = lenient(self.payload::<2>(mdhd, offset))? else { return Ok(None) };
+        let packed = u16::from_be_bytes(raw);
+        let letter = |shift: u32| u8::try_from((packed >> shift) & 0x1F).ok().and_then(|v| v.checked_add(0x60));
+        let (Some(a), Some(b), Some(c)) = (letter(10), letter(5), letter(0)) else { return Ok(None) };
+        let code = [a, b, c];
+        let valid = code.iter().all(u8::is_ascii_lowercase) && code != *b"und";
+        Ok(valid.then_some(code))
+    }
+
+    /// Rotation d'affichage d'après la matrice de `tkhd` (ISO 14496-12). Seuls les quarts de tour exacts sont
+    /// reconnus ; tout le reste (identité, miroir, cisaillement) donne `Deg0`. Une matrice absente ou trop courte
+    /// aussi : l'orientation est une information, jamais une raison de refuser le fichier.
+    fn parse_tkhd(&mut self, tkhd: &BoxHeader) -> Result<Rotation> {
+        let Some([version]) = lenient(self.payload::<1>(tkhd, 0))? else { return Ok(Rotation::Deg0) };
+        let offset = match version {
+            0 => 40,
+            1 => 52,
+            _ => return Ok(Rotation::Deg0),
+        };
+        // a, b, u, c, d : u est ignoré.
+        let Some(raw) = lenient(self.payload::<20>(tkhd, offset))? else { return Ok(Rotation::Deg0) };
+        let mut f = Fields(&raw);
+        let (a, b) = (f.i32()?, f.i32()?);
+        f.skip(4)?;
+        let (c, d) = (f.i32()?, f.i32()?);
+        Ok(rotation_of(a, b, c, d))
+    }
+
+    /// Chapitres de la boîte `chpl` (convention Nero, écrite par ffmpeg et mp4box) d'une `udta`.
+    fn parse_udta(&mut self, udta: &BoxHeader) -> Result<Option<Vec<ChapterInfo>>> {
+        let mut pos = udta.payload_start;
+        while let Some(child) = self.next_box(&mut pos, udta.end)? {
+            if child.kind == *b"chpl" {
+                // Une boîte trop courte pour son en-tête n'a aucun chapitre exploitable : ce n'est pas une erreur.
+                return match self.parse_chpl(&child) {
+                    Err(ProbeError::BoxTooShort) => Ok(Some(Vec::new())),
+                    other => other.map(Some),
+                };
+            }
         }
-        sample.map(|sample| Some(VideoTrack { sample })).ok_or(ProbeError::MissingSampleEntry)
+        Ok(None)
+    }
+
+    /// Au plus `MAX_CHAPTERS` chapitres, dans l'ordre du temps. Une liste trop longue est tronquée, une liste coupée
+    /// (boîte plus courte que son compte) garde ce qui a été lu : les chapitres sont une information.
+    fn parse_chpl(&mut self, chpl: &BoxHeader) -> Result<Vec<ChapterInfo>> {
+        const UNITS_PER_MS: u64 = 10_000; // temps en dixièmes de microseconde
+        let [version] = self.payload::<1>(chpl, 0)?;
+        // Version 0 : 4 octets (version et drapeaux) ; version 1 : 4 octets réservés de plus.
+        let mut offset: u64 = if version == 1 { 8 } else { 4 };
+        let [count] = self.payload::<1>(chpl, offset)?;
+        offset = offset.saturating_add(1);
+        let mut chapters = Vec::new();
+        for _ in 0..usize::from(count).min(MAX_CHAPTERS) {
+            let head = match self.payload::<9>(chpl, offset) {
+                Ok(head) => head,
+                Err(ProbeError::BoxTooShort) => break,
+                Err(error) => return Err(error),
+            };
+            let mut f = Fields(&head);
+            let start = f.u64()?;
+            let [len] = f.take::<1>()?;
+            offset = offset.saturating_add(9);
+            let (raw, got) = self.payload_prefix::<TEXT_READ_LEN>(chpl, offset, u64::from(len))?;
+            offset = offset.saturating_add(u64::from(len));
+            let start_ms = start.checked_div(UNITS_PER_MS).unwrap_or(0);
+            if start_ms <= MAX_DURATION_MS {
+                chapters.push(ChapterInfo { start_ms, title: sanitized_text(raw.get(..got).unwrap_or_default()) });
+            }
+        }
+        chapters.sort_by_key(|chapter| chapter.start_ms);
+        Ok(chapters)
     }
 
     fn parse_minf(&mut self, minf: &BoxHeader) -> Result<Option<SampleEntry>> {
@@ -338,11 +522,14 @@ impl<R: Read + Seek> Prober<R> {
     }
 
     /// Première entrée de `stsd` : version et drapeaux, nombre d'entrées, puis l'entrée visuelle
-    /// (taille, type, 24 octets réservés, largeur, hauteur). Le nombre d'entrées n'est jamais parcouru.
-    /// `None` quand l'entrée est absente ou trop courte : l'appelant décide si c'est une erreur.
+    /// (taille, type, 24 octets réservés, largeur, hauteur) et ses boîtes enfants (SAR dans `pasp`). Le nombre
+    /// d'entrées n'est jamais parcouru. `None` quand l'entrée est absente ou trop courte : l'appelant décide si
+    /// c'est une erreur.
     fn parse_stsd(&mut self, stsd: &BoxHeader) -> Result<Option<SampleEntry>> {
         const ENTRY_HEADER: u64 = 8;
         const VISUAL_ENTRY: u32 = 36;
+        // En-tête de l'entrée (8 octets) puis les 78 octets des champs visuels : les boîtes enfants suivent.
+        const VISUAL_FIELDS_END: u64 = 86;
         let Ok(raw) = self.payload::<44>(stsd, 0) else {
             return Ok(None);
         };
@@ -358,7 +545,61 @@ impl<R: Read + Seek> Prober<R> {
         if count == 0 || entry_size < VISUAL_ENTRY || !fits {
             return Ok(None);
         }
-        Ok(Some(SampleEntry { codec: codec_of(&fourcc), width, height }))
+        let entry_start = stsd.payload_start.checked_add(ENTRY_HEADER).ok_or(ProbeError::BoxOverflow)?;
+        let entry_end = entry_start.checked_add(u64::from(entry_size)).ok_or(ProbeError::BoxOverflow)?;
+        let sar = self.find_sar(entry_start.saturating_add(VISUAL_FIELDS_END), entry_end)?;
+        Ok(Some(SampleEntry { codec: codec_of(&fourcc), width, height, sar }))
+    }
+
+    /// Cherche `pasp` parmi les boîtes enfants de l'entrée (de `from` à `end`) : espacement horizontal et vertical.
+    fn find_sar(&mut self, from: u64, end: u64) -> Result<Option<Sar>> {
+        let mut pos = from;
+        while let Some(child) = self.next_box(&mut pos, end)? {
+            if child.kind == *b"pasp" {
+                let raw = self.payload::<8>(&child, 0)?;
+                let mut f = Fields(&raw);
+                return Ok(Sar::from_ratio(f.u32()?, f.u32()?));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Une information facultative (langue, rotation) dont la boîte est trop courte est absente, pas une erreur ;
+/// toute autre erreur (entrée-sortie, fichier tronqué, budget) reste une erreur.
+fn lenient<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(ProbeError::BoxTooShort) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Texte d'un fichier : jusqu'au premier octet nul, UTF-8 (remplacé si invalide), assaini selon la règle du contrat.
+fn sanitized_text(bytes: &[u8]) -> Title {
+    let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
+    Title::sanitized(&String::from_utf8_lossy(text))
+}
+
+fn track_kind(handler: Option<[u8; 4]>) -> TrackKind {
+    match handler.as_ref() {
+        Some(b"vide") => TrackKind::Video,
+        Some(b"soun") => TrackKind::Audio,
+        Some(b"sbtl" | b"subt" | b"text" | b"clcp") => TrackKind::Subtitle,
+        _ => TrackKind::Other,
+    }
+}
+
+/// Matrice 2 x 2 (a, b, c, d en 16.16) d'un quart de tour dans le sens horaire : (0, 1, -1, 0), un demi-tour :
+/// (-1, 0, 0, -1), trois quarts : (0, -1, 1, 0). Convention des matrices de `tkhd` de QuickTime et d'ISO 14496-12.
+fn rotation_of(a: i32, b: i32, c: i32, d: i32) -> Rotation {
+    const ONE: i32 = 0x1_0000;
+    const MINUS_ONE: i32 = -0x1_0000;
+    match (a, b, c, d) {
+        (0, ONE, MINUS_ONE, 0) => Rotation::Deg90,
+        (MINUS_ONE, 0, 0, MINUS_ONE) => Rotation::Deg180,
+        (0, MINUS_ONE, ONE, 0) => Rotation::Deg270,
+        _ => Rotation::Deg0,
     }
 }
 

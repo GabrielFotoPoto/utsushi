@@ -6,7 +6,7 @@
 
 use std::io;
 
-use utsushi_ipc::{Codec, ErrorCode, ProbeInfo};
+use utsushi_ipc::{Codec, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
 use utsushi_process::{Failure, SendError};
 use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
@@ -18,13 +18,16 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::CorruptMedia => ErrorKind::Corrupt,
         ErrorCode::GpuMismatch | ErrorCode::GpuSharingUnsupported => ErrorKind::GpuUnsuitable,
         ErrorCode::LimitExceeded => ErrorKind::LimitExceeded,
-        ErrorCode::Internal => ErrorKind::Internal,
+        // Une commande réservée (`Step`, `Rate`, `Stats`) que le principal ne devrait pas envoyer avant 2.9, 2.14 et 2.16.
+        ErrorCode::Internal | ErrorCode::NotSupported => ErrorKind::Internal,
     }
 }
 
 /// Pourquoi un fils s'est arrêté (C8, C10, C13, C15).
 pub fn kind_of_failure(failure: &Failure) -> ErrorKind {
     match failure {
+        // Un fils d'une autre version du protocole : composant incompatible (C44), pas des données invalides.
+        failure if failure.is_incompatible() => ErrorKind::Incompatible,
         Failure::Ipc(_) => ErrorKind::DecoderFault,
         Failure::Reported(code) => kind_of_code(*code),
         Failure::Exited(_) | Failure::Lost | Failure::Overloaded => ErrorKind::DecoderStopped,
@@ -73,20 +76,57 @@ pub fn kind_of_io(error: &io::Error) -> ErrorKind {
 
 /// Le principal revalide la sonde avant d'en rien afficher (C19) et refuse ce que le lot ne lit pas (C11).
 pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
-    if info.tracks == 0 || info.width == 0 || info.height == 0 || info.codec != Codec::H264 {
-        return Err(ErrorKind::Unsupported);
+    // Un fichier sans image (audio seul) est une sonde valide du contrat ; il n'est lu qu'au lot son.
+    match &info.video {
+        Some(video) if !info.tracks.is_empty() && video.codec == Codec::H264 => Ok(()),
+        _ => Err(ErrorKind::Unsupported),
     }
-    Ok(())
+}
+
+/// Le principal revalide l'annonce du pool avant de l'importer (C49) : le rendu ne lit que du NV12 8 bits. P010 (10
+/// bits) est une annonce valide du contrat mais n'est pas rendu : `Unsupported`, sans plantage.
+pub fn check_pool(pool: &PoolInit) -> Result<(), ErrorKind> {
+    match pool.pixel_format {
+        PixelFormat::Nv12 => Ok(()),
+        PixelFormat::P010 | PixelFormat::Unknown => Err(ErrorKind::Unsupported),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
-    use utsushi_ipc::IpcError;
+    use utsushi_ipc::{IpcError, Message, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
 
+    /// Une sonde à `tracks` pistes ; sans vidéo si `width` est nul.
     fn probe(codec: Codec, width: u32, height: u32, tracks: u8) -> ProbeInfo {
-        ProbeInfo { duration_ms: 10_000, width, height, codec, tracks }
+        let video = (width > 0).then_some(VideoInfo {
+            width,
+            height,
+            codec,
+            pixel_format: PixelFormat::Unknown,
+            sar: None,
+            rotation: Rotation::Deg0,
+        });
+        let track = TrackInfo { kind: TrackKind::Video, language: None, title: Title::default() };
+        ProbeInfo { duration_ms: 10_000, video, tracks: vec![track; usize::from(tracks)], chapters: Vec::new() }
+    }
+
+    fn pool(pixel_format: PixelFormat) -> PoolInit {
+        PoolInit {
+            epoch: 1,
+            luid: 1,
+            width: 64,
+            height: 64,
+            matrix: utsushi_ipc::ColorMatrix::Bt709,
+            full_range: false,
+            pixel_format,
+            sar: None,
+            rotation: Rotation::Deg0,
+            handles: vec![1, 2],
+            fence: 3,
+            decoder: "Test".into(),
+        }
     }
 
     #[test]
@@ -94,6 +134,10 @@ mod tests {
         use ErrorKind::*;
         let cases = [
             (Failure::Ipc(IpcError::Truncated), DecoderFault),
+            // C44 : un composant d'une autre version du protocole est « incompatible », pas « données invalides ».
+            (Failure::Ipc(IpcError::UnsupportedVersion(1)), Incompatible),
+            (Failure::Ipc(IpcError::UnsupportedVersion(3)), Incompatible),
+            (Failure::Ipc(IpcError::BadMagic), Incompatible),
             (Failure::Exited(1), DecoderStopped),
             (Failure::Lost, DecoderStopped),
             (Failure::Overloaded, DecoderStopped),
@@ -115,6 +159,7 @@ mod tests {
         assert_eq!(kind_of_code(ErrorCode::GpuSharingUnsupported), ErrorKind::GpuUnsuitable);
         assert_eq!(kind_of_code(ErrorCode::GpuMismatch), ErrorKind::GpuUnsuitable);
         assert_eq!(kinds.len(), ErrorCode::ALL.len());
+        assert_eq!(kind_of_code(ErrorCode::NotSupported), ErrorKind::Internal);
         assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::CorruptMedia)), ErrorKind::Corrupt);
     }
 
@@ -160,6 +205,22 @@ mod tests {
         ] {
             assert_eq!(check_probe(&bad), Err(ErrorKind::Unsupported), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn given_an_audio_only_probe_when_checked_then_unsupported_for_now_and_not_an_error_of_the_contract() {
+        let audio = ProbeInfo { video: None, ..probe(Codec::Unknown, 0, 0, 1) };
+        assert_eq!(Message::Probe(audio.clone()).validate(), Ok(()), "le contrat accepte la sonde sans vidéo");
+        assert_eq!(check_probe(&audio), Err(ErrorKind::Unsupported), "le lecteur ne lit pas encore le son seul");
+    }
+
+    /// C49. GIVEN un format de pixel P010 déclaré WHEN le principal revalide le pool THEN `Unsupported`, sans plantage.
+    #[test]
+    fn given_a_p010_pool_when_checked_then_unsupported_and_nv12_is_accepted() {
+        assert_eq!(check_pool(&pool(PixelFormat::Nv12)), Ok(()));
+        assert_eq!(check_pool(&pool(PixelFormat::P010)), Err(ErrorKind::Unsupported));
+        assert_eq!(check_pool(&pool(PixelFormat::Unknown)), Err(ErrorKind::Unsupported));
+        assert_eq!(Message::PoolInit(pool(PixelFormat::P010)).validate(), Ok(()), "le contrat porte P010");
     }
 
     #[test]

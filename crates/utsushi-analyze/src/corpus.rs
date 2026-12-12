@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use utsushi_ipc::{Codec, ProbeInfo};
+use utsushi_ipc::{Codec, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
 
 use crate::ProbeError;
 
@@ -42,10 +42,31 @@ impl Rng {
     }
 }
 
+/// Les champs de base d'une sonde : durée, dimensions (0 x 0 sans vidéo), codec et nombre de pistes. Les cas du
+/// corpus visent ces champs ; les titres, langues, SAR, rotation et chapitres ont leurs propres tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Core {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: Codec,
+    pub tracks: usize,
+}
+
+impl Core {
+    pub fn of(info: &ProbeInfo) -> Core {
+        let (width, height, codec) =
+            info.video.as_ref().map_or((0, 0, Codec::Unknown), |v| (v.width, v.height, v.codec));
+        Core { duration_ms: info.duration_ms, width, height, codec, tracks: info.tracks.len() }
+    }
+}
+
 /// Résultat attendu de la sonde sur un échantillon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expected {
     Probe(ProbeInfo),
+    /// Seuls les champs de base sont vérifiés.
+    Core(Core),
     Error(ProbeError),
     /// Une erreur typée, sans exiger laquelle (troncatures : l'erreur dépend de l'endroit de la coupe).
     AnyError,
@@ -177,6 +198,97 @@ pub fn audio_trak() -> Vec<u8> {
     trak(b"soun", Some(&boxed(b"stsd", &[0; 16])))
 }
 
+/// 1,0 en virgule fixe 16.16 (matrice d'affichage de `tkhd`).
+pub const ONE: i32 = 0x1_0000;
+/// Matrices d'affichage (a, b, u, c, d, v, x, y, w) : identité et rotations horaires d'un, deux et trois quarts de tour.
+pub const MATRIX_IDENTITY: [i32; 9] = [ONE, 0, 0, 0, ONE, 0, 0, 0, 0x4000_0000];
+pub const MATRIX_90: [i32; 9] = [0, ONE, 0, -ONE, 0, 0, 0, 0, 0x4000_0000];
+pub const MATRIX_180: [i32; 9] = [-ONE, 0, 0, 0, -ONE, 0, 0, 0, 0x4000_0000];
+pub const MATRIX_270: [i32; 9] = [0, -ONE, 0, ONE, 0, 0, 0, 0, 0x4000_0000];
+
+/// `tkhd` version 0 (84 octets de charge) de matrice `matrix`.
+pub fn tkhd_v0(matrix: [i32; 9]) -> Vec<u8> {
+    let mut p = vec![0u8; 84];
+    for (i, value) in matrix.iter().enumerate() {
+        p[40 + 4 * i..44 + 4 * i].copy_from_slice(&value.to_be_bytes());
+    }
+    boxed(b"tkhd", &p)
+}
+
+/// `tkhd` version 1 (96 octets de charge, durées sur 64 bits) de matrice `matrix`.
+pub fn tkhd_v1(matrix: [i32; 9]) -> Vec<u8> {
+    let mut p = vec![0u8; 96];
+    p[0] = 1;
+    for (i, value) in matrix.iter().enumerate() {
+        p[52 + 4 * i..56 + 4 * i].copy_from_slice(&value.to_be_bytes());
+    }
+    boxed(b"tkhd", &p)
+}
+
+/// `pasp` : espacement horizontal et vertical des pixels (le SAR).
+pub fn pasp(horizontal: u32, vertical: u32) -> Vec<u8> {
+    boxed(b"pasp", &[horizontal.to_be_bytes(), vertical.to_be_bytes()].concat())
+}
+
+/// `stsd` d'une entrée visuelle de 86 octets suivie des boîtes enfants `children` (par exemple `pasp`).
+pub fn stsd_video_with(fourcc: &[u8; 4], width: u16, height: u16, children: &[&[u8]]) -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(fourcc);
+    entry.extend_from_slice(&[0; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&[0; 16]);
+    entry.extend_from_slice(&width.to_be_bytes());
+    entry.extend_from_slice(&height.to_be_bytes());
+    entry.resize(82, 0);
+    entry.extend_from_slice(&children.concat());
+    let mut p = vec![0u8; 4];
+    p.extend_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(&(entry.len() as u32 + 4).to_be_bytes());
+    p.extend_from_slice(&entry);
+    boxed(b"stsd", &p)
+}
+
+/// `mdhd` version 0 de langue ISO 639-2 `code` (trois lettres minuscules) ; `None` : champ à zéro.
+pub fn mdhd_language(code: Option<&[u8; 3]>) -> Vec<u8> {
+    let mut p = vec![0u8; 24];
+    if let Some(code) = code {
+        let packed = code.iter().fold(0u16, |acc, letter| (acc << 5) | u16::from(letter - 0x60));
+        p[20..22].copy_from_slice(&packed.to_be_bytes());
+    }
+    boxed(b"mdhd", &p)
+}
+
+/// `hdlr` dont le nom est exactement `name` (suivi de rien : l'appelant ajoute l'octet nul s'il le veut).
+pub fn hdlr_named(handler: &[u8; 4], name: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 8];
+    p.extend_from_slice(handler);
+    p.extend_from_slice(&[0; 12]);
+    p.extend_from_slice(name);
+    boxed(b"hdlr", &p)
+}
+
+/// Piste dont chaque boîte est choisie : `tkhd` facultatif, `mdhd`, `hdlr`, et `stsd` facultatif.
+pub fn trak_described(tkhd: Option<&[u8]>, mdhd: &[u8], hdlr: &[u8], stsd: Option<&[u8]>) -> Vec<u8> {
+    let stbl = container(b"stbl", &stsd.into_iter().collect::<Vec<_>>());
+    let minf = container(b"minf", &[&stbl]);
+    let mdia = container(b"mdia", &[mdhd, hdlr, &minf]);
+    let mut children: Vec<&[u8]> = tkhd.into_iter().collect();
+    children.push(&mdia);
+    container(b"trak", &children)
+}
+
+/// `chpl` (chapitres de Nero) : version 1, un compte sur un octet, puis (début en 100 ns, titre) par chapitre.
+/// Le compte annoncé est `announced` (qui peut mentir) ; les titres sont écrits tels quels, 255 octets au plus.
+pub fn chpl_v1(announced: u8, chapters: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut p = vec![1, 0, 0, 0, 0, 0, 0, 0, announced];
+    for (start, title) in chapters {
+        p.extend_from_slice(&start.to_be_bytes());
+        p.push(title.len() as u8);
+        p.extend_from_slice(title);
+    }
+    boxed(b"chpl", &p)
+}
+
 /// Un film de référence : `ftyp`, `mdat`, puis `moov` (durée 12 s, H.264 1920x1080, une piste audio).
 pub fn reference_moov() -> Vec<u8> {
     container(b"moov", &[&mvhd_v0(1000, 12_000), &video_trak(b"avc1", 1920, 1080), &audio_trak()])
@@ -186,8 +298,22 @@ pub fn reference_file() -> Vec<u8> {
     concat(&[&ftyp(), &mdat(16), &reference_moov()])
 }
 
+/// La sonde du film de référence : le nom des pistes est celui du handler de la fabrication (`ZZ`).
 pub fn reference_info() -> ProbeInfo {
-    ProbeInfo { duration_ms: 12_000, width: 1920, height: 1080, codec: Codec::H264, tracks: 2 }
+    let track = |kind| TrackInfo { kind, language: None, title: Title::sanitized("ZZ") };
+    ProbeInfo {
+        duration_ms: 12_000,
+        video: Some(VideoInfo {
+            width: 1920,
+            height: 1080,
+            codec: Codec::H264,
+            pixel_format: PixelFormat::Unknown,
+            sar: None,
+            rotation: Rotation::Deg0,
+        }),
+        tracks: vec![track(TrackKind::Video), track(TrackKind::Audio)],
+        chapters: Vec::new(),
+    }
 }
 
 fn movie(mvhd: &[u8], traks: &[Vec<u8>]) -> Vec<u8> {
@@ -202,8 +328,8 @@ fn movie_refs(mvhd: &[u8], traks: &[&[u8]]) -> Vec<u8> {
     concat(&[&ftyp(), &container(b"moov", &children)])
 }
 
-fn info(duration_ms: u64, width: u32, height: u32, codec: Codec, tracks: u8) -> Expected {
-    Expected::Probe(ProbeInfo { duration_ms, width, height, codec, tracks })
+fn info(duration_ms: u64, width: u32, height: u32, codec: Codec, tracks: usize) -> Expected {
+    Expected::Core(Core { duration_ms, width, height, codec, tracks })
 }
 
 // --- Le corpus ---------------------------------------------------------------------------------
@@ -258,7 +384,7 @@ pub fn samples() -> Vec<Sample> {
     add(
         "valide-video-zero-par-zero",
         movie(&mvhd_v0(1000, 1000), &[video_trak(b"avc1", 0, 0)]),
-        info(1000, 0, 0, Codec::H264, 1),
+        info(1000, 0, 0, Codec::Unknown, 1),
     );
     add("valide-64-pistes", movie(&mvhd_v0(1000, 1000), &vec![audio_trak(); 64]), info(1000, 0, 0, Codec::Unknown, 64));
     add(
@@ -704,10 +830,11 @@ pub fn samples() -> Vec<Sample> {
         for (name, bytes) in cas {
             add(name, bytes, Expected::Error(ProbeError::DuplicateBox));
         }
+        // Depuis 2.1 chaque piste est décrite (nature, langue, nom) : une piste abîmée après la vidéo est refusée aussi.
         add(
-            "doublon-dans-une-piste-apres-la-video-non-ouverte",
+            "doublon-dans-une-piste-apres-la-video",
             movie(&mvhd_v0(1000, 1000), &[video.clone(), trak_de(&[&hdlr(b"vide"), &hdlr(b"vide")])]),
-            info(1000, 640, 480, Codec::H264, 2),
+            Expected::Error(ProbeError::DuplicateBox),
         );
         add(
             "deux-moov-le-second-est-ignore",
