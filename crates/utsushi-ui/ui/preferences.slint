@@ -166,14 +166,16 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> resume;
     in property <bool> recents;
     in property <bool> private-mode;
+    in property <bool> always-on-top;
+    in property <bool> start-fullscreen;
     // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
     in-out property <bool> asking-reset: false;
     in-out property <bool> asking-erase: false;
 
-    // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private") et valeur (0 ou 1
-    // pour les cases).
+    // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private", "always-on-top",
+    // "start-fullscreen") et valeur (0 ou 1 pour les cases).
     callback set(string, int);
     callback clear-recents();
     callback erase-history();
@@ -269,6 +271,23 @@ export component PreferencesPanel inherits Rectangle {
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Hint { text: Texts.matrix-hint; }
+                    }
+                    Group {
+                        title: Texts.pref-window;
+                        Toggle {
+                            text: Texts.pref-always-on-top;
+                            checked: root.always-on-top;
+                            toggled => { root.set("always-on-top", root.always-on-top ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Toggle {
+                            text: Texts.pref-start-fullscreen;
+                            checked: root.start-fullscreen;
+                            toggled => { root.set("start-fullscreen", root.start-fullscreen ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: Texts.start-fullscreen-hint; }
+                        Hint { text: Texts.window-hint; }
                     }
                 }
                 VerticalLayout {

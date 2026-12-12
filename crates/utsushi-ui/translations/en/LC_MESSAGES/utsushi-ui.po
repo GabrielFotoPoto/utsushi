@@ -181,6 +181,24 @@ msgstr "BT.709 (high definition)"
 msgid "S'applique à la lecture en cours et aux suivantes."
 msgstr "Applies to the current playback and to the next ones."
 
+msgid "Fenêtre"
+msgstr "Window"
+
+msgid "Toujours au-dessus des autres fenêtres"
+msgstr "Always on top of other windows"
+
+msgid "Ouvrir en plein écran au démarrage"
+msgstr "Open in full screen at startup"
+
+msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
+msgstr "The --fullscreen command-line option overrides this setting."
+
+msgid "La position et la taille de la fenêtre sont retenues ; l'image s'ouvre toujours ajustée à la fenêtre. Si l'écran retenu n'existe plus, la fenêtre s'ouvre sur l'écran principal. Rien n'est enregistré en mode privé."
+msgstr "The window position and size are remembered; the picture always opens fitted to the window. If the remembered screen no longer exists, the window opens on the main screen. Nothing is saved in private mode."
+
+msgid "Quitter la vue minimale"
+msgstr "Leave the minimal view"
+
 msgid "Vie privée"
 msgstr "Privacy"
 

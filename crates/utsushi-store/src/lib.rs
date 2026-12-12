@@ -32,7 +32,7 @@ pub use identity::{ResumeId, identify};
 pub use journal::{
     Event, FILE_NAME as JOURNAL_FILE_NAME, MAX_BYTES as JOURNAL_MAX_BYTES, ROTATED_NAME as JOURNAL_ROTATED_NAME,
 };
-pub use prefs::{ColorChoice, Language, Preferences, PrefsFault, Schema, Theme};
+pub use prefs::{ColorChoice, Language, Preferences, PrefsFault, Schema, Theme, WindowPlacement};
 pub use recent::RecentEntry;
 pub use store::{CacheKind, NotWritten, SaveOutcome, Store, default_dir};
 

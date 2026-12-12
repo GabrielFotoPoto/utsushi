@@ -9,7 +9,7 @@ use crate::error::StoreError;
 use crate::fsio::{self, Loaded};
 use crate::identity::{ResumeId, identify};
 use crate::journal::{Event, Journal};
-use crate::prefs::{self, Preferences, PrefsFault, SCHEMA, Schema};
+use crate::prefs::{self, Preferences, PrefsFault, SCHEMA, Schema, WindowPlacement};
 use crate::recent::{self, RecentEntry, RecentList};
 use crate::resume::{self, ResumeCache, ResumeEntry};
 use std::path::{Path, PathBuf};
@@ -186,6 +186,23 @@ impl Store {
         self.write_preferences()?;
         self.first_use = false;
         Ok(SaveOutcome::Written)
+    }
+
+    /// Retient la position et la taille de la fenêtre à sa fermeture (sous-lot 2.6, D18). Toujours appliquées en
+    /// mémoire ; écrites (`Ok(true)`) seulement hors mode privé (C87), sans fichier refusé en attente, et une fois
+    /// le message de première utilisation acquitté : fermer la fenêtre ne doit pas créer le fichier à la place de
+    /// l'utilisateur (C25). Une valeur hors bornes n'est pas retenue.
+    pub fn remember_window(&mut self, placement: WindowPlacement) -> Result<bool, StoreError> {
+        if !placement.in_bounds() {
+            return Ok(false);
+        }
+        let unchanged = self.prefs.window == Some(placement);
+        self.prefs.window = Some(placement);
+        if unchanged || !self.recording_allowed() || self.first_use {
+            return Ok(false);
+        }
+        self.write_preferences()?;
+        Ok(true)
     }
 
     /// Acquitte le message de première utilisation : écrit le fichier de préférences (donc le message ne

@@ -36,6 +36,8 @@ export component MainWindow inherits Window {
     in property <string> error-kind;
     in property <bool> playing: false;
     in property <bool> fullscreen: false;
+    // Vue minimale (sous-lot 2.6, C90) : ni barre de commandes ni ligne d'etat, la video seule.
+    in property <bool> minimal: false;
     in property <float> position-seconds: 0;
     in property <float> duration-seconds: 0;
     in property <string> position-text: "00:00";
@@ -57,6 +59,8 @@ export component MainWindow inherits Window {
     in property <bool> pref-resume: true;
     in property <bool> pref-recents: true;
     in property <bool> private-mode: false;
+    in property <bool> pref-always-on-top: false;
+    in property <bool> pref-start-fullscreen: false;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -105,6 +109,7 @@ export component MainWindow inherits Window {
     // desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune touche (C21).
     changed screen => { root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
+    changed minimal => { root-focus.focus(); }
 
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
@@ -225,6 +230,11 @@ export component MainWindow inherits Window {
                                     text: Texts.close;
                                     clicked => { root.action("dismiss-error"); }
                                 }
+                                if root.minimal : Button {
+                                    name: "exit-minimal";
+                                    text: Texts.exit-minimal;
+                                    clicked => { root.action("exit-minimal"); }
+                                }
                             }
                         }
                     }
@@ -232,7 +242,7 @@ export component MainWindow inherits Window {
             }
 
             // --- Note sur la matrice de couleur devinee (C5) ---
-            if (root.notice-matrix != "" || root.notice-resume != "") && !root.fullscreen && !root.prefs-open : Rectangle {
+            if (root.notice-matrix != "" || root.notice-resume != "") && !root.fullscreen && !root.prefs-open && !root.minimal : Rectangle {
                 height: notice.preferred-height + Theme.spacing * 1.5;
                 border-width: 2px;
                 border-color: Theme.accent;
@@ -246,19 +256,19 @@ export component MainWindow inherits Window {
             }
 
             // --- Messages : premiere utilisation (C25), preferences illisibles (C32, C43) ---
-            if root.first-use && !root.fullscreen && !root.prefs-open : Notice {
+            if root.first-use && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.first-use;
                 primary-text: Texts.preferences;
                 secondary-text: Texts.understood;
                 primary => { root.action("preferences"); }
                 secondary => { root.acknowledge-first-use(); }
             }
-            if root.storage-unavailable && !root.fullscreen && !root.prefs-open : Notice {
+            if root.storage-unavailable && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.storage-notice;
                 primary-text: Texts.understood;
                 primary => { root.dismiss-storage-notice(); }
             }
-            if root.fault-code != 0 && !root.fullscreen && !root.prefs-open : Notice {
+            if root.fault-code != 0 && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.faulty-notice;
                 detail: Texts.fault(root.fault-code);
                 primary-text: Texts.replace-file;
@@ -268,7 +278,7 @@ export component MainWindow inherits Window {
             }
 
             // --- Barre de commandes : fixe sous la video en fenetre (choix 1), absente en plein ecran ---
-            if !root.fullscreen && !root.prefs-open : VerticalLayout {
+            if !root.fullscreen && !root.prefs-open && !root.minimal : VerticalLayout {
                 padding: Theme.spacing;
                 spacing: Theme.spacing / 2;
                 HorizontalLayout {
@@ -351,6 +361,8 @@ export component MainWindow inherits Window {
             resume: root.pref-resume;
             recents: root.pref-recents;
             private-mode: root.private-mode;
+            always-on-top: root.pref-always-on-top;
+            start-fullscreen: root.pref-start-fullscreen;
             note-code: root.prefs-note;
             set(name, value) => { root.pref-set(name, value); }
             clear-recents => { root.clear-recents(); }

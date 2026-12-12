@@ -44,6 +44,9 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
 | Échap | quitte le plein écran | plein écran |
+| Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
+| Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
+| Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
 La table est refusée à la construction pour une liaison en double, un identifiant inconnu, une entrée illisible ou une touche réservée au système (Alt+F4, Alt+Tab, Ctrl+Maj+Échap). Exception connue au « aucun code de touche ailleurs » : l'activation d'un bouton par Espace ou Entrée, dans `ui/controles.slint` (le contrôle qui a le focus ; un test le verrouille à ces deux touches). Les fichiers Slint transmettent tout autre événement de touche à `key-event`, qui passe par la table.
