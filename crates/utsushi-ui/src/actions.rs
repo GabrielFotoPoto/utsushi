@@ -25,10 +25,20 @@ pub enum ActionId {
     ClosePreferences,
     DismissError,
     FocusBar,
+    /// Sauts de 30 s et de 5 min (sous-lot 2.3, D14 : pas fixes).
+    ForwardMedium,
+    BackMedium,
+    ForwardLong,
+    BackLong,
+    /// Ouvre ou ferme la boîte « Aller à un temps » (2.3).
+    GotoTime,
+    CloseGoto,
+    /// Bascule du temps de droite : durée ou temps restant (2.3, affichage seulement).
+    ToggleRemaining,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 12] = [
+    pub const ALL: [ActionId; 19] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -41,6 +51,13 @@ impl ActionId {
         ActionId::ClosePreferences,
         ActionId::DismissError,
         ActionId::FocusBar,
+        ActionId::ForwardMedium,
+        ActionId::BackMedium,
+        ActionId::ForwardLong,
+        ActionId::BackLong,
+        ActionId::GotoTime,
+        ActionId::CloseGoto,
+        ActionId::ToggleRemaining,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -58,6 +75,13 @@ impl ActionId {
             ActionId::ClosePreferences => "close-preferences",
             ActionId::DismissError => "dismiss-error",
             ActionId::FocusBar => "focus-bar",
+            ActionId::ForwardMedium => "forward-medium",
+            ActionId::BackMedium => "back-medium",
+            ActionId::ForwardLong => "forward-long",
+            ActionId::BackLong => "back-long",
+            ActionId::GotoTime => "goto-time",
+            ActionId::CloseGoto => "close-goto",
+            ActionId::ToggleRemaining => "toggle-remaining",
         }
     }
 
@@ -230,6 +254,8 @@ pub enum Context {
     Always,
     PreferencesShown,
     ErrorShown,
+    /// La boîte « Aller à un temps » est ouverte (2.3) : Échap la ferme.
+    GotoShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
@@ -240,6 +266,7 @@ pub enum Context {
 pub struct ContextState {
     pub preferences_shown: bool,
     pub error_shown: bool,
+    pub goto_shown: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
@@ -250,6 +277,7 @@ impl ContextState {
         [
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
+            self.goto_shown.then_some(Context::GotoShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             Some(Context::Always),
@@ -296,7 +324,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 16] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 23] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -310,6 +338,13 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 16] = [
     ("Alt+Enter", Context::Always, "toggle-fullscreen"),
     ("DoubleClick", Context::Always, "toggle-fullscreen"),
     ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Shift+Right", Context::Always, "forward-medium"),
+    ("Shift+Left", Context::Always, "back-medium"),
+    ("Ctrl+Shift+Right", Context::Always, "forward-long"),
+    ("Ctrl+Shift+Left", Context::Always, "back-long"),
+    ("Ctrl+T", Context::Always, "goto-time"),
+    ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
+    ("Escape", Context::GotoShown, "close-goto"),
     ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
     ("Escape", Context::Fullscreen, "exit-fullscreen"),
@@ -414,7 +449,7 @@ mod tests {
     use super::*;
 
     fn state(error_shown: bool, fullscreen: bool) -> ContextState {
-        ContextState { preferences_shown: false, error_shown, fullscreen, bar_focused: false }
+        ContextState { preferences_shown: false, error_shown, fullscreen, ..ContextState::default() }
     }
 
     fn table() -> ActionTable {
@@ -474,7 +509,7 @@ mod tests {
         let table = table();
         let escape = Input::key(KeyCode::Escape);
         for (error_shown, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
-            let shown = ContextState { preferences_shown: true, error_shown, fullscreen, bar_focused: false };
+            let shown = ContextState { preferences_shown: true, error_shown, fullscreen, ..ContextState::default() };
             assert_eq!(table.resolve(escape, shown), Some(ActionId::ClosePreferences));
         }
         assert_eq!(table.resolve(escape, state(false, false)), None, "hors panneau, Échap ne ferme rien");
@@ -492,7 +527,7 @@ mod tests {
     fn given_the_focus_inside_the_bar_when_tab_is_pressed_then_the_table_leaves_it_to_the_toolkit() {
         // Sinon Tab ramènerait toujours au premier contrôle et les autres seraient hors d'atteinte (C21).
         let table = table();
-        let in_bar = ContextState { preferences_shown: false, error_shown: false, fullscreen: true, bar_focused: true };
+        let in_bar = ContextState { fullscreen: true, bar_focused: true, ..ContextState::default() };
         assert_eq!(table.resolve(Input::key(KeyCode::Tab), in_bar), None);
         assert_eq!(table.resolve(Input::key(KeyCode::Escape), in_bar), Some(ActionId::ExitFullscreen));
     }
@@ -511,7 +546,7 @@ mod tests {
     fn given_an_unbound_key_or_gesture_when_resolved_then_nothing_happens() {
         let table = table();
         let none = state(false, false);
-        for text in ["A", "F", "D", "Ctrl+Q", "Shift+Left", "Ctrl+Left", "F5", "Up"] {
+        for text in ["A", "F", "D", "Ctrl+Q", "Ctrl+Left", "F5", "Up"] {
             let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(table.resolve(input, none), None, "{text}");
         }
@@ -757,7 +792,13 @@ mod tests {
             .iter()
             .chain(FULLSCREEN_BINDINGS.iter())
             .copied()
-            .chain(D15_KEYS.iter().map(|text| (*text, Context::Always, "open")))
+            .chain(
+                // Les touches D15 déjà liées par un sous-lot livré ne se comptent pas deux fois.
+                D15_KEYS
+                    .iter()
+                    .filter(|text| !DEFAULT_BINDINGS.iter().any(|bound| Input::parse(bound.0) == Input::parse(text)))
+                    .map(|text| (*text, Context::Always, "open")),
+            )
             .collect();
         let table = ActionTable::new(&all).expect("D15 ne doit ni doubler une touche ni prendre une touche réservée");
         assert_eq!(table.len(), all.len());
