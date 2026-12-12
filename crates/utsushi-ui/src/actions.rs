@@ -75,6 +75,8 @@ pub enum KeyCode {
     Down,
     Home,
     End,
+    PageUp,
+    PageDown,
     Space,
     Enter,
     Escape,
@@ -112,7 +114,8 @@ pub enum Gesture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Input {
     Key(KeyCode, Modifiers),
-    Gesture(Gesture),
+    /// Un geste de souris, avec les modificateurs tenus (Ctrl+molette).
+    Gesture(Gesture, Modifiers),
 }
 
 impl Input {
@@ -120,38 +123,47 @@ impl Input {
         Input::Key(code, Modifiers::NONE)
     }
 
-    /// Lit « Ctrl+O », « Alt+Enter », « F11 », « Click »... (casse libre). Le séparateur est `+` ; la virgule
-    /// s'écrit « Comma » pour ne pas être confondue avec un séparateur.
+    /// Un geste sans modificateur.
+    pub const fn gesture(gesture: Gesture) -> Input {
+        Input::Gesture(gesture, Modifiers::NONE)
+    }
+
+    /// Lit « Ctrl+O », « Alt+Enter », « Maj+Left », « F11 », « Click », « Ctrl+WheelForward »... (casse libre ;
+    /// « Shift » et « Maj » sont le même modificateur : `parse` relit ce que `Display` écrit). Le séparateur est `+` ;
+    /// la virgule et le plus s'écrivent « Comma » et « Plus » pour ne pas être confondus avec la syntaxe.
     pub fn parse(text: &str) -> Option<Input> {
-        let gesture = match text.to_ascii_lowercase().as_str() {
-            "click" => Some(Gesture::Click),
-            "doubleclick" => Some(Gesture::DoubleClick),
-            "wheelforward" => Some(Gesture::WheelForward),
-            "wheelbackward" => Some(Gesture::WheelBackward),
-            _ => None,
-        };
-        if let Some(gesture) = gesture {
-            return Some(Input::Gesture(gesture));
-        }
         let mut modifiers = Modifiers::NONE;
         let mut parts = text.split('+').peekable();
-        let mut code = None;
         while let Some(part) = parts.next() {
-            let is_last = parts.peek().is_none();
-            match (part.to_ascii_lowercase().as_str(), is_last) {
-                ("ctrl", false) => modifiers.ctrl = true,
-                ("alt", false) => modifiers.alt = true,
-                ("shift", false) => modifiers.shift = true,
-                (_, true) => code = parse_key(part),
+            if parts.peek().is_none() {
+                return match parse_gesture(part) {
+                    Some(gesture) => Some(Input::Gesture(gesture, modifiers)),
+                    None => parse_key(part).map(|code| Input::Key(code, modifiers)),
+                };
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" => modifiers.ctrl = true,
+                "alt" => modifiers.alt = true,
+                "shift" | "maj" => modifiers.shift = true,
                 _ => return None,
             }
         }
-        code.map(|code| Input::Key(code, modifiers))
+        None
+    }
+}
+
+fn parse_gesture(name: &str) -> Option<Gesture> {
+    match name.to_ascii_lowercase().as_str() {
+        "click" => Some(Gesture::Click),
+        "doubleclick" => Some(Gesture::DoubleClick),
+        "wheelforward" => Some(Gesture::WheelForward),
+        "wheelbackward" => Some(Gesture::WheelBackward),
+        _ => None,
     }
 }
 
 fn parse_key(name: &str) -> Option<KeyCode> {
-    let lower = name.to_ascii_lowercase();
+    let lower = name.to_lowercase();
     let code = match lower.as_str() {
         "left" => KeyCode::Left,
         "right" => KeyCode::Right,
@@ -159,18 +171,21 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "down" => KeyCode::Down,
         "home" => KeyCode::Home,
         "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
         "space" => KeyCode::Space,
         "enter" => KeyCode::Enter,
         "escape" => KeyCode::Escape,
         "tab" => KeyCode::Tab,
         "comma" => KeyCode::Char(','),
+        "plus" => KeyCode::Char('+'),
         _ => {
             if let Some(number) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
                 return (1..=24).contains(&number).then_some(KeyCode::F(number));
             }
             let mut chars = lower.chars();
             return match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_alphanumeric() => Some(KeyCode::Char(c)),
+                (Some(c), None) if c.is_alphanumeric() || c.is_ascii_punctuation() => Some(KeyCode::Char(c)),
                 _ => None,
             };
         }
@@ -180,21 +195,31 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 impl fmt::Display for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Input::Gesture(gesture) => write!(f, "{gesture:?}"),
-            Input::Key(code, modifiers) => {
-                for (on, name) in [(modifiers.ctrl, "Ctrl"), (modifiers.alt, "Alt"), (modifiers.shift, "Maj")] {
-                    if on {
-                        write!(f, "{name}+")?;
-                    }
-                }
-                match code {
-                    KeyCode::F(n) => write!(f, "F{n}"),
-                    KeyCode::Char(c) => write!(f, "{}", c.to_uppercase()),
-                    other => write!(f, "{other:?}"),
-                }
+        let (modifiers, name) = match self {
+            Input::Gesture(gesture, modifiers) => (modifiers, format!("{gesture:?}")),
+            Input::Key(code, modifiers) => (modifiers, key_name(*code)),
+        };
+        for (on, prefix) in [(modifiers.ctrl, "Ctrl"), (modifiers.alt, "Alt"), (modifiers.shift, "Maj")] {
+            if on {
+                write!(f, "{prefix}+")?;
             }
         }
+        f.write_str(&name)
+    }
+}
+
+/// Le nom que `parse_key` relit : la virgule et le plus ont un nom, les lettres s'écrivent en capitale quand elle
+/// tient en un caractère (« ß » reste « ß » : sa capitale s'écrit « SS »).
+fn key_name(code: KeyCode) -> String {
+    match code {
+        KeyCode::F(n) => format!("F{n}"),
+        KeyCode::Char(',') => "Comma".to_owned(),
+        KeyCode::Char('+') => "Plus".to_owned(),
+        KeyCode::Char(c) => {
+            let upper: String = c.to_uppercase().collect();
+            if upper.chars().count() == 1 { upper } else { c.to_string() }
+        }
+        other => format!("{other:?}"),
     }
 }
 
@@ -357,6 +382,8 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::DownArrow, KeyCode::Down),
         (Key::Home, KeyCode::Home),
         (Key::End, KeyCode::End),
+        (Key::PageUp, KeyCode::PageUp),
+        (Key::PageDown, KeyCode::PageDown),
         (Key::Space, KeyCode::Space),
         (Key::Return, KeyCode::Enter),
         (Key::Escape, KeyCode::Escape),
@@ -419,16 +446,16 @@ mod tests {
         let key = |code, modifiers| Input::Key(code, modifiers);
         assert_eq!(table.resolve(key(KeyCode::Char('o'), Modifiers::CTRL), none), Some(ActionId::Open));
         assert_eq!(table.resolve(key(KeyCode::Space, Modifiers::NONE), none), Some(ActionId::PlayPause));
-        assert_eq!(table.resolve(Input::Gesture(Gesture::Click), none), Some(ActionId::PlayPause));
+        assert_eq!(table.resolve(Input::gesture(Gesture::Click), none), Some(ActionId::PlayPause));
         assert_eq!(table.resolve(key(KeyCode::Left, Modifiers::NONE), none), Some(ActionId::Back));
-        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelBackward), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelBackward), none), Some(ActionId::Back));
         assert_eq!(table.resolve(key(KeyCode::Right, Modifiers::NONE), none), Some(ActionId::Forward));
-        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelForward), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelForward), none), Some(ActionId::Forward));
         assert_eq!(table.resolve(key(KeyCode::Home, Modifiers::NONE), none), Some(ActionId::Start));
         assert_eq!(table.resolve(key(KeyCode::End, Modifiers::NONE), none), Some(ActionId::End));
         assert_eq!(table.resolve(key(KeyCode::F(11), Modifiers::NONE), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(key(KeyCode::Enter, Modifiers::ALT), none), Some(ActionId::ToggleFullscreen));
-        assert_eq!(table.resolve(Input::Gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
+        assert_eq!(table.resolve(Input::gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(key(KeyCode::Char(','), Modifiers::CTRL), none), Some(ActionId::Preferences));
     }
 
@@ -569,5 +596,205 @@ mod tests {
         assert_eq!(input_from_slint(&text(Key::Control), none), None);
         assert_eq!(input_from_slint("", none), None);
         assert_eq!(input_from_slint("ab", none), None);
+    }
+
+    // --- Socle du lot 2 (sous-lot 2.0) : C76 ---------------------------------------------------------------------
+
+    const ALL_MODIFIERS: [Modifiers; 8] = [
+        Modifiers::NONE,
+        Modifiers::CTRL,
+        Modifiers::ALT,
+        Modifiers { ctrl: false, alt: false, shift: true },
+        Modifiers { ctrl: true, alt: true, shift: false },
+        Modifiers { ctrl: true, alt: false, shift: true },
+        Modifiers { ctrl: false, alt: true, shift: true },
+        Modifiers { ctrl: true, alt: true, shift: true },
+    ];
+
+    /// Toutes les touches que `input_from_slint` ou la table peuvent produire : nommées, F1 à F24, lettres, chiffres,
+    /// ponctuation (dont les deux caractères qui se confondraient avec la syntaxe) et une lettre à majuscule double.
+    fn every_key() -> Vec<KeyCode> {
+        let named = [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::Tab,
+        ];
+        let functions = (1..=24).map(KeyCode::F);
+        let chars = ('a'..='z').chain('0'..='9').chain(",+-.<>/;'[]=`\\ß".chars()).map(KeyCode::Char);
+        named.into_iter().chain(functions).chain(chars).collect()
+    }
+
+    fn every_gesture() -> [Gesture; 4] {
+        [Gesture::Click, Gesture::DoubleClick, Gesture::WheelForward, Gesture::WheelBackward]
+    }
+
+    #[test]
+    fn given_any_key_or_gesture_with_any_modifiers_when_displayed_then_parse_reads_back_the_same_input() {
+        for modifiers in ALL_MODIFIERS {
+            for code in every_key() {
+                let input = Input::Key(code, modifiers);
+                assert_eq!(Input::parse(&input.to_string()), Some(input), "{input} ({input:?})");
+            }
+            for gesture in every_gesture() {
+                let input = Input::Gesture(gesture, modifiers);
+                assert_eq!(Input::parse(&input.to_string()), Some(input), "{input} ({input:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn given_every_binding_of_the_standard_table_when_displayed_then_parse_reads_it_back() {
+        for (text, ..) in DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()) {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(Input::parse(&input.to_string()), Some(input), "{text}");
+        }
+    }
+
+    #[test]
+    fn given_maj_or_shift_when_parsed_then_both_spellings_give_the_same_modifier() {
+        let shifted = Modifiers { ctrl: false, alt: false, shift: true };
+        let expected = Some(Input::Key(KeyCode::Left, shifted));
+        assert_eq!(Input::parse("Shift+Left"), expected);
+        assert_eq!(Input::parse("Maj+Left"), expected);
+        assert_eq!(Input::parse("maj+left"), expected);
+        assert_eq!(Input::Key(KeyCode::Left, shifted).to_string(), "Maj+Left");
+    }
+
+    #[test]
+    fn given_the_page_keys_when_parsed_displayed_or_received_from_slint_then_they_are_known() {
+        use slint::platform::Key;
+        assert_eq!(Input::parse("PageUp"), Some(Input::key(KeyCode::PageUp)));
+        assert_eq!(Input::parse("ctrl+pagedown"), Some(Input::Key(KeyCode::PageDown, Modifiers::CTRL)));
+        assert_eq!(Input::Key(KeyCode::PageDown, Modifiers::CTRL).to_string(), "Ctrl+PageDown");
+        assert_eq!(
+            input_from_slint(&char::from(Key::PageUp).to_string(), Modifiers::NONE),
+            Some(Input::key(KeyCode::PageUp))
+        );
+        assert_eq!(
+            input_from_slint(&char::from(Key::PageDown).to_string(), Modifiers::CTRL),
+            Some(Input::Key(KeyCode::PageDown, Modifiers::CTRL))
+        );
+    }
+
+    #[test]
+    fn given_a_modified_gesture_when_resolved_then_it_is_distinct_from_the_plain_gesture() {
+        let table = ActionTable::new(&[
+            ("WheelForward", Context::Always, "forward"),
+            ("Ctrl+WheelForward", Context::Always, "end"),
+            ("Maj+Click", Context::Always, "start"),
+        ])
+        .expect("table valide");
+        let none = state(false, false);
+        let wheel = |modifiers| Input::Gesture(Gesture::WheelForward, modifiers);
+        assert_eq!(table.resolve(wheel(Modifiers::NONE), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(wheel(Modifiers::CTRL), none), Some(ActionId::End));
+        assert_eq!(table.resolve(wheel(Modifiers::ALT), none), None);
+        let shift_click = Input::Gesture(Gesture::Click, Modifiers { ctrl: false, alt: false, shift: true });
+        assert_eq!(table.resolve(shift_click, none), Some(ActionId::Start));
+        assert_eq!(table.resolve(Input::gesture(Gesture::Click), none), None);
+    }
+
+    #[test]
+    fn given_a_misplaced_or_unknown_part_in_a_gesture_when_parsed_then_it_is_refused() {
+        for text in ["WheelForward+Ctrl", "Ctrl+Hyper+Click", "Ctrl+Click+Click", "Ctrl+", "Ctrl+Wheel"] {
+            assert_eq!(Input::parse(text), None, "{text:?}");
+        }
+        let duplicate = ActionTable::new(&[
+            ("Ctrl+WheelForward", Context::Always, "forward"),
+            ("ctrl+wheelforward", Context::Always, "end"),
+        ]);
+        assert!(matches!(duplicate, Err(TableError::Duplicate { .. })));
+    }
+
+    #[test]
+    fn given_the_reserved_keys_in_any_spelling_when_built_then_the_table_is_refused() {
+        for text in ["Ctrl+Maj+Escape", "Ctrl+Shift+Escape", "Alt+F4", "Alt+Tab"] {
+            let error = ActionTable::new(&[(text, Context::Always, "open")]).unwrap_err();
+            assert!(matches!(error, TableError::Reserved(_)), "{text} : {error}");
+        }
+    }
+
+    /// Les touches proposées par la décision D15 (`docs/LOT-2.md`), écrites avec les noms de la table.
+    const D15_KEYS: [&str; 24] = [
+        "Shift+Right",
+        "Shift+Left",
+        "Ctrl+Shift+Right",
+        "Ctrl+Shift+Left",
+        "Ctrl+T",
+        "Ctrl+Shift+T",
+        "Ctrl+Right",
+        "Ctrl+PageDown",
+        "Ctrl+PageUp",
+        "Ctrl+E",
+        "Ctrl+W",
+        "Ctrl+B",
+        "Ctrl+Shift+B",
+        "Ctrl+L",
+        "Ctrl+Shift+L",
+        "Ctrl+Up",
+        "Ctrl+Down",
+        "F8",
+        "Ctrl+Shift+Up",
+        "Ctrl+Shift+Down",
+        "Ctrl+Shift+Enter",
+        "Ctrl+Shift+D",
+        "Ctrl+Shift+A",
+        "Ctrl+Shift+V",
+    ];
+
+    #[test]
+    fn given_the_keys_proposed_by_d15_when_added_to_the_standard_table_then_the_table_stays_valid() {
+        let all: Vec<Entry<'static>> = DEFAULT_BINDINGS
+            .iter()
+            .chain(FULLSCREEN_BINDINGS.iter())
+            .copied()
+            .chain(D15_KEYS.iter().map(|text| (*text, Context::Always, "open")))
+            .collect();
+        let table = ActionTable::new(&all).expect("D15 ne doit ni doubler une touche ni prendre une touche réservée");
+        assert_eq!(table.len(), all.len());
+    }
+
+    #[test]
+    fn given_the_keys_windows_confuses_with_tab_enter_and_backspace_when_binding_then_none_uses_them() {
+        // Ctrl+I, Ctrl+J, Ctrl+M et Ctrl+H arrivent comme Tab, Entrée et Retour arrière : D15 les évite, avec ou sans Maj.
+        let confusable = ['i', 'j', 'm', 'h'];
+        for text in DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()).map(|entry| entry.0).chain(D15_KEYS) {
+            let Some(Input::Key(KeyCode::Char(c), modifiers)) = Input::parse(text) else { continue };
+            assert!(!(modifiers.ctrl && confusable.contains(&c)), "{text} se confond avec une touche de contrôle");
+        }
+    }
+
+    #[test]
+    fn given_ctrl_shift_letters_when_received_from_slint_then_the_letter_and_both_modifiers_are_kept() {
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let expected = Some(Input::Key(KeyCode::Char('t'), ctrl_shift));
+        assert_eq!(input_from_slint("T", ctrl_shift), expected);
+        assert_eq!(input_from_slint("t", ctrl_shift), expected);
+        // Le caractère de contrôle que Windows livre pour Ctrl+Maj+T (U+0014).
+        assert_eq!(input_from_slint("\u{14}", ctrl_shift), expected);
+        // La limite connue : Ctrl+Maj+I arrive comme Tab et se lit comme Tab (voir la table : jamais liée).
+        assert_eq!(input_from_slint("\t", ctrl_shift), Some(Input::Key(KeyCode::Tab, ctrl_shift)));
+    }
+
+    #[test]
+    fn given_the_action_names_when_read_then_each_is_a_stable_lowercase_kebab_case_word() {
+        for action in ActionId::ALL {
+            let name = action.name();
+            let well_formed = !name.is_empty()
+                && !name.starts_with('-')
+                && !name.ends_with('-')
+                && !name.contains("--")
+                && name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+            assert!(well_formed, "{name:?}");
+        }
     }
 }
