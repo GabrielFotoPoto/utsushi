@@ -393,6 +393,14 @@ impl App {
                 }
             }
         });
+        self.main.on_goto_submit({
+            let weak = weak.clone();
+            move |text| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_goto_submit(&text);
+                }
+            }
+        });
         self.main.on_video_rect({
             let weak = weak.clone();
             move |x, y, width, height| {
@@ -463,6 +471,12 @@ impl App {
 
     fn on_seek(&self, target_us: i64) {
         let effects = self.model.borrow_mut().seek_absolute(target_us);
+        self.apply(effects);
+    }
+
+    /// Entrée ou « Aller » dans la boîte « Aller à un temps » : le modèle lit la saisie (C78, C79).
+    fn on_goto_submit(&self, text: &str) {
+        let effects = self.model.borrow_mut().submit_goto(text);
         self.apply(effects);
     }
 
@@ -836,14 +850,22 @@ impl App {
         main.set_position_seconds(seconds(position));
         main.set_duration_seconds(seconds(duration));
         main.set_position_text(format_time(position).into());
-        main.set_duration_text(format_time(duration).into());
+        // Le temps de droite : la durée, ou le temps restant « -mm:ss » (2.3, C80).
+        let right_text = model.right_time_text();
+        main.set_duration_text(right_text.as_str().into());
+        main.set_remaining(model.remaining());
+        main.set_goto_open(model.goto_open());
+        main.set_goto_duration_text(format_time(duration).into());
+        let goto_error = model.goto_error();
+        main.set_goto_error_code(goto_error.map_or(0, |error| error.kind.code()));
+        main.set_goto_error_input(goto_error.map_or("", |error| error.input.as_str()).into());
         main.set_status(model.status().code());
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.set_playing(model.is_playing());
             bar.set_position_seconds(seconds(position));
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
-            bar.set_duration_text(format_time(duration).into());
+            bar.set_duration_text(right_text.as_str().into());
         }
         main.set_prefs_open(model.preferences_open());
         self.show_video(model.has_video() && !model.preferences_open());

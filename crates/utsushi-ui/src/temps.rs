@@ -1,0 +1,160 @@
+//! Navigation dans le temps (sous-lot 2.3, C77 à C80) : lecture d'un temps saisi (`mm:ss` ou `h:mm:ss`) et
+//! affichage du temps restant. Logique pure, sans fenêtre : la saisie vient d'un champ de texte, donc d'un
+//! utilisateur ; elle est bornée avant tout calcul.
+
+use crate::format_time;
+
+/// Longueur maximale (en caractères) d'une saisie lue : au-delà, ce n'est pas un temps (et le texte ne sera jamais
+/// recopié tel quel dans un message).
+pub const MAX_INPUT_CHARS: usize = 32;
+
+/// Pourquoi une saisie n'est pas acceptée (C79). Le genre seul est gardé ici : le message est traduit par l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeError {
+    /// Ce n'est pas un temps : forme inconnue, chiffres seuls refusés, minutes ou secondes de 60 et plus.
+    NotATime,
+    /// Un temps, mais après la fin du fichier.
+    OutOfRange,
+}
+
+impl TimeError {
+    /// Le numéro du genre dans `Texts.goto-error` : 1 pas un temps, 2 hors bornes.
+    pub fn code(self) -> i32 {
+        match self {
+            TimeError::NotATime => 1,
+            TimeError::OutOfRange => 2,
+        }
+    }
+}
+
+/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés) et rend la
+/// cible en microsecondes. Les minutes d'une saisie `mm:ss` ne sont pas bornées à 59 (« 99:00 » est un temps, hors
+/// bornes si le fichier est plus court) ; les secondes le sont toujours, les minutes d'une saisie `h:mm:ss` aussi.
+/// Un temps égal à la durée est accepté (le seek le ramène à la dernière image).
+pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
+    let text = text.trim();
+    if text.chars().count() > MAX_INPUT_CHARS {
+        return Err(TimeError::NotATime);
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    let well_formed =
+        (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !well_formed {
+        return Err(TimeError::NotATime);
+    }
+    // Plus de 20 chiffres ne tiennent pas dans un `u64` : valeur énorme, donc hors bornes (ou, pour les secondes
+    // et les minutes d'une heure, de 60 et plus).
+    let numbers: Vec<u64> = parts.iter().map(|p| p.parse().unwrap_or(u64::MAX)).collect();
+    let (hours, minutes, seconds) = match numbers[..] {
+        [minutes, seconds] => (0, minutes, seconds),
+        [hours, minutes, seconds] => (hours, minutes, seconds),
+        _ => return Err(TimeError::NotATime),
+    };
+    if seconds >= 60 || (parts.len() == 3 && minutes >= 60) {
+        return Err(TimeError::NotATime);
+    }
+    let total_seconds = u128::from(hours) * 3600 + u128::from(minutes) * 60 + u128::from(seconds);
+    let target_us = total_seconds * 1_000_000;
+    match i64::try_from(target_us) {
+        Ok(target) if target <= duration_us => Ok(target),
+        _ => Err(TimeError::OutOfRange),
+    }
+}
+
+/// Le temps de droite de la barre : la durée, ou le temps restant « -mm:ss » (C80) quand la bascule est active.
+pub fn right_time_text(position_us: i64, duration_us: i64, remaining: bool) -> String {
+    if remaining {
+        format!("-{}", format_time(duration_us.saturating_sub(position_us)))
+    } else {
+        format_time(duration_us)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DURATION: i64 = 150_000_000;
+
+    #[test]
+    fn given_a_duration_of_150_seconds_when_01_30_is_read_then_the_target_is_90_seconds() {
+        assert_eq!(parse_time("01:30", DURATION), Ok(90_000_000));
+        assert_eq!(parse_time("1:30", DURATION), Ok(90_000_000));
+        assert_eq!(parse_time("  01:30 ", DURATION), Ok(90_000_000), "espaces de bord ignorés");
+        assert_eq!(parse_time("00:00", DURATION), Ok(0));
+    }
+
+    #[test]
+    fn given_an_hour_form_when_read_then_hours_minutes_and_seconds_add_up() {
+        let long = 10_000_000_000;
+        assert_eq!(parse_time("1:02:03", long), Ok(3_723_000_000));
+        assert_eq!(parse_time("0:00:05", long), Ok(5_000_000));
+    }
+
+    #[test]
+    fn given_the_exact_duration_when_read_then_it_is_accepted_and_one_second_more_is_out_of_range() {
+        assert_eq!(parse_time("02:30", DURATION), Ok(150_000_000));
+        assert_eq!(parse_time("02:31", DURATION), Err(TimeError::OutOfRange));
+        // Durée non entière : 150,5 s accepte « 02:30 » mais pas « 02:31 ».
+        assert_eq!(parse_time("02:30", 150_500_000), Ok(150_000_000));
+        assert_eq!(parse_time("02:31", 150_500_000), Err(TimeError::OutOfRange));
+    }
+
+    #[test]
+    fn given_a_time_after_the_end_when_read_then_it_is_out_of_range_not_unreadable() {
+        assert_eq!(parse_time("99:00", DURATION), Err(TimeError::OutOfRange));
+        assert_eq!(parse_time("1:00:00", DURATION), Err(TimeError::OutOfRange));
+        assert_eq!(parse_time("99999999999999999999999999:00", DURATION), Err(TimeError::OutOfRange), "énorme");
+        assert_eq!(
+            parse_time("99999999999999999999999999:00", i64::MAX),
+            Err(TimeError::OutOfRange),
+            "même au maximum"
+        );
+    }
+
+    #[test]
+    fn given_something_that_is_not_a_time_when_read_then_it_is_refused_whatever_the_duration() {
+        for text in [
+            "abc",
+            "",
+            "   ",
+            "1:2:3:4",
+            "90",
+            "-1:00",
+            "+1:00",
+            "1:60",
+            "1:75:00",
+            "1:00:60",
+            ":30",
+            "1:",
+            "1::30",
+            "1.5:00",
+            "1:30s",
+            "١:٣٠",
+            "１:３０",
+            "1 : 30",
+            "0x1:00",
+            "1e1:00",
+        ] {
+            assert_eq!(parse_time(text, i64::MAX), Err(TimeError::NotATime), "{text:?}");
+        }
+        let long = format!("{}:00", "9".repeat(MAX_INPUT_CHARS));
+        assert_eq!(parse_time(&long, i64::MAX), Err(TimeError::NotATime), "plus de {MAX_INPUT_CHARS} caractères");
+    }
+
+    #[test]
+    fn given_an_error_when_coded_then_the_codes_are_the_ones_of_the_interface() {
+        assert_eq!(TimeError::NotATime.code(), 1);
+        assert_eq!(TimeError::OutOfRange.code(), 2);
+    }
+
+    #[test]
+    fn given_the_remaining_mode_when_playback_advances_then_the_right_time_decreases_down_to_zero() {
+        assert_eq!(right_time_text(42_000_000, DURATION, false), "02:30");
+        assert_eq!(right_time_text(42_000_000, DURATION, true), "-01:48");
+        assert_eq!(right_time_text(100_000_000, DURATION, true), "-00:50");
+        assert_eq!(right_time_text(DURATION, DURATION, true), "-00:00");
+        assert_eq!(right_time_text(DURATION + 5, DURATION, true), "-00:00", "jamais négatif");
+        assert_eq!(right_time_text(0, 3_661_000_000, true), "-1:01:01");
+    }
+}

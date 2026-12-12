@@ -25,6 +25,23 @@ export global Texts {
     out property <string> exit-fullscreen: @tr("" => "Quitter le plein écran");
     out property <string> position: @tr("" => "Position de lecture");
 
+    // --- Aller a un temps, temps restant (sous-lot 2.3) ---
+    out property <string> goto-label: @tr("" => "Aller à");
+    out property <string> goto-go: @tr("" => "Aller");
+    out property <string> goto-field: @tr("" => "Temps à atteindre");
+    out property <string> goto-placeholder: @tr("" => "mm:ss ou h:mm:ss");
+    out property <string> show-remaining: @tr("" => "Afficher le temps restant");
+    out property <string> show-duration: @tr("" => "Afficher la durée du fichier");
+    public pure function goto-hint(duration: string) -> string {
+        return @tr("" => "Durée : {}", duration);
+    }
+    // Saisie refusee : 1 pas un temps, 2 hors des bornes du fichier (la saisie est une copie bornee, jamais un chemin).
+    public pure function goto-error(code: int, input: string, duration: string) -> string {
+        if (code == 1) { return @tr("" => "« {} » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm:ss.", input); }
+        if (code == 2) { return @tr("" => "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}.", input, duration, duration); }
+        return "";
+    }
+
     // --- Dialogue d'ouverture de Windows (lu par le programme principal) ---
     out property <string> dialog-videos: @tr("" => "Vidéos MP4 (*.mp4)");
     out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
