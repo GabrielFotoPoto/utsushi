@@ -36,7 +36,7 @@ Le chien de garde (`watchdog.rs`) ne connaît pas l'horloge : le temps est un pa
 
 **Contrat avec le rendu (1.6)** : la fence se surveille à l'arrivée du `FrameReady`, pas à l'affichage. Le rendu arme un événement sur la fence et appelle `Child::fence_signaled(valeur)` dès que le GPU l'atteint ; sinon, 2 s après, le fils est tué. Signaler la fence N libère aussi les fences inférieures ; un seek oublie les fences de l'époque précédente. L'attente GPU elle-même (événement sur la fence D3D12) relève de 1.6.
 
-Les écritures vers le fils passent par une file bornée (256 messages) : le principal n'est jamais bloqué par un fils sourd. Les messages d'une époque périmée (images en route au moment d'un seek) sont jetés, mais l'automate de `utsushi-ipc` en tolère 64 par `Open` : au-delà, `Ipc(StaleFlood)` tue le fils (test `a_stale_flood_kills_the_child`).
+Les écritures vers le fils passent par une file bornée (256 messages) : le principal n'est jamais bloqué par un fils sourd. Les messages d'une époque périmée (images en route au moment d'un seek) sont jetés, mais l'automate de `utsushi-ipc` en tolère 64 par `Seek` : au-delà, `Ipc(StaleFlood)` tue le fils (test `a_stale_flood_kills_the_child`).
 
 ```mermaid
 stateDiagram-v2

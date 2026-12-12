@@ -29,13 +29,13 @@ fn main() -> ExitCode {
     };
     match probe(file) {
         Ok(info) => {
+            let (width, height, codec) =
+                info.video.as_ref().map_or((0, 0, Codec::Unknown), |video| (video.width, video.height, video.codec));
             println!(
-                "duree_ms={} largeur={} hauteur={} codec={} pistes={}",
+                "duree_ms={} largeur={width} hauteur={height} codec={} pistes={}",
                 info.duration_ms,
-                info.width,
-                info.height,
-                codec_name(info.codec),
-                info.tracks
+                codec_name(codec),
+                info.tracks.len()
             );
             ExitCode::SUCCESS
         }

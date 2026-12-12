@@ -97,6 +97,9 @@ msgstr "The video does not start"
 msgid "La lecture a été arrêtée"
 msgstr "Playback was stopped"
 
+msgid "Composant incompatible"
+msgstr "Incompatible component"
+
 msgid "L'affichage a rencontré une erreur"
 msgstr "The display ran into an error"
 
@@ -132,6 +135,9 @@ msgstr "Decoding has produced no picture for too long: it was stopped. Reopen th
 
 msgid "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."
 msgstr "The decoding module sent invalid data: it was stopped for safety. Utsushi is still usable: reopen the file or choose another one."
+
+msgid "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier."
+msgstr "A component of Utsushi is not the same version as the player: it was stopped. Utsushi is still usable. Reinstall or update Utsushi, then reopen the file."
 
 msgid "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."
 msgstr "The graphics card could not display the picture. Reopen the file to resume playback."

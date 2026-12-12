@@ -9,7 +9,7 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{ErrorCode, Message, Role, read_message, write_message};
+use utsushi_ipc::{ErrorCode, Message, Role, SeekMode, read_message, write_message};
 
 fn decoder() -> Command {
     Command::new(env!("CARGO_BIN_EXE_utsushi-decode"))
@@ -112,4 +112,77 @@ fn given_an_unexpected_message_after_the_handshake_when_read_then_internal_error
     write_message(&mut input, &Message::Hello { role: Role::Main }).unwrap();
     assert_eq!(read_message(&mut output).unwrap(), Some(Message::Error { code: ErrorCode::Internal }));
     assert_eq!(exit_code(child), 1);
+}
+
+/// Poignée de main faite : un décodeur prêt à recevoir la suite du principal.
+fn after_handshake() -> (Child, std::process::ChildStdin, std::process::ChildStdout) {
+    let mut child = start("1");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_message(&mut input, &Message::Hello { role: Role::Main }).unwrap();
+    assert_eq!(read_message(&mut output).unwrap(), Some(Message::Hello { role: Role::Decode }));
+    (child, input, output)
+}
+
+/// 2.1. GIVEN un `Step`, un `Rate` ou un `Stats` (réservés) WHEN le décodeur les lit THEN il répond
+/// `Error(NotSupported)` et s'arrête (code 1) : « non pris en charge » jusqu'à 2.9, 2.14 et 2.16.
+#[test]
+fn given_a_reserved_message_when_read_then_error_not_supported_and_exit() {
+    for reserved in
+        [Message::Step { epoch: 1 }, Message::Rate { epoch: 1, rate_permille: 1000 }, Message::Stats { epoch: 1 }]
+    {
+        let (child, mut input, mut output) = after_handshake();
+        write_message(&mut input, &reserved).unwrap();
+        assert_eq!(
+            read_message(&mut output).unwrap(),
+            Some(Message::Error { code: ErrorCode::NotSupported }),
+            "{reserved:?}"
+        );
+        assert_eq!(exit_code(child), 1);
+    }
+}
+
+/// C46 (côté décodeur). GIVEN un `Seek` avant l'`Open` WHEN le décodeur le lit THEN `Internal` et arrêt.
+#[test]
+fn given_a_seek_before_open_when_read_then_internal_error_and_exit() {
+    let (child, mut input, mut output) = after_handshake();
+    write_message(&mut input, &Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 }).unwrap();
+    assert_eq!(read_message(&mut output).unwrap(), Some(Message::Error { code: ErrorCode::Internal }));
+    assert_eq!(exit_code(child), 1);
+}
+
+/// C46 (côté décodeur). GIVEN un `Seek` d'un mode inconnu, ou une trame de contrôle surdimensionnée, WHEN le décodeur
+/// les lit THEN il s'arrête sans répondre (la trame est illisible, comme tout bruit).
+#[test]
+fn given_an_unreadable_v2_frame_when_read_then_the_decoder_stops_quietly() {
+    let mut unknown_mode = 13u32.to_le_bytes().to_vec();
+    unknown_mode.push(9);
+    unknown_mode.extend_from_slice(&2u32.to_le_bytes());
+    unknown_mode.push(7); // mode inconnu
+    unknown_mode.extend_from_slice(&0i64.to_le_bytes());
+    let mut oversize_control = 300u32.to_le_bytes().to_vec();
+    oversize_control.push(7);
+    oversize_control.extend_from_slice(&[0; 299]);
+    for bytes in [unknown_mode, oversize_control] {
+        let (child, mut input, mut output) = after_handshake();
+        input.write_all(&bytes).unwrap();
+        drop(input);
+        assert_eq!(read_message(&mut output).unwrap(), None);
+        assert_eq!(exit_code(child), 0);
+    }
+}
+
+/// C44 (côté décodeur). GIVEN un principal d'une autre version du protocole WHEN il envoie sa poignée de main
+/// THEN le décodeur s'arrête sans répondre : aucune négociation, la version est exacte.
+#[test]
+fn given_a_main_of_another_protocol_version_when_the_handshake_is_read_then_the_decoder_stops_without_answering() {
+    for version in [1u8, 3] {
+        let mut child = start("1");
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        input.write_all(&[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, 1]).unwrap();
+        drop(input);
+        assert_eq!(read_message(&mut output).unwrap(), None, "version {version}");
+        assert_eq!(exit_code(child), 0);
+    }
 }

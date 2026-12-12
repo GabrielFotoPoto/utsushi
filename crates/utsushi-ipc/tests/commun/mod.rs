@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 
 use utsushi_ipc::limits::*;
-use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Kind, Message, PoolInit, ProbeInfo, Role, encode_frame};
+use utsushi_ipc::{
+    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
+    SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
+};
 
 /// Générateur SplitMix64 : une graine, toujours la même suite (aucune dépendance).
 pub struct Rng(u64);
@@ -51,9 +54,53 @@ pub fn exemple_pool() -> PoolInit {
         height: 1080,
         matrix: ColorMatrix::Bt709,
         full_range: false,
+        pixel_format: PixelFormat::Nv12,
+        sar: None,
+        rotation: Rotation::Deg0,
         handles: vec![0x204, 0x208, 0x20C, 0x210, 0x214],
         fence: 0x218,
         decoder: "MFT ZZ-TEST".to_string(),
+    }
+}
+
+pub fn exemple_video() -> VideoInfo {
+    VideoInfo {
+        width: 1920,
+        height: 1080,
+        codec: Codec::H264,
+        pixel_format: PixelFormat::Unknown,
+        sar: None,
+        rotation: Rotation::Deg0,
+    }
+}
+
+pub fn titre(texte: &str) -> Title {
+    Title::new(texte).expect("titre d'exemple valide")
+}
+
+/// Sonde nominale : une vidéo et une piste son titrée, un chapitre.
+pub fn exemple_sonde() -> ProbeInfo {
+    ProbeInfo {
+        duration_ms: 10_000,
+        video: Some(exemple_video()),
+        tracks: vec![
+            TrackInfo { kind: TrackKind::Video, language: None, title: titre("Image ZZ-TEST") },
+            TrackInfo { kind: TrackKind::Audio, language: Some(*b"fra"), title: titre("Stéréo") },
+        ],
+        chapters: vec![ChapterInfo { start_ms: 0, title: titre("Début") }],
+    }
+}
+
+/// La sonde la plus grosse que le contrat accepte : 64 pistes et 128 chapitres, titres de 64 octets.
+pub fn sonde_pleine() -> ProbeInfo {
+    let plein = titre(&"é".repeat(MAX_TITLE_LEN / 2));
+    ProbeInfo {
+        duration_ms: MAX_DURATION_MS,
+        video: Some(VideoInfo { sar: Sar::new(65535, 65535), rotation: Rotation::Deg270, ..exemple_video() }),
+        tracks: (0..MAX_TRACKS)
+            .map(|_| TrackInfo { kind: TrackKind::Subtitle, language: Some(*b"eng"), title: plein.clone() })
+            .collect(),
+        chapters: (0..MAX_CHAPTERS as u64).map(|i| ChapterInfo { start_ms: i * 1000, title: plein.clone() }).collect(),
     }
 }
 
@@ -62,14 +109,16 @@ pub fn exemple(kind: Kind) -> Message {
     match kind {
         Kind::Hello => Message::Hello { role: Role::Main },
         Kind::Open => Message::Open { epoch: 1, file_handle: 0x1A4, start_us: 0 },
-        Kind::Probe => {
-            Message::Probe(ProbeInfo { duration_ms: 10_000, width: 1920, height: 1080, codec: Codec::H264, tracks: 1 })
-        }
+        Kind::Probe => Message::Probe(exemple_sonde()),
         Kind::PoolInit => Message::PoolInit(exemple_pool()),
         Kind::FrameReady => Message::FrameReady { epoch: 1, slot: 3, fence_val: 9, pts_us: -5 },
         Kind::FrameRelease => Message::FrameRelease { epoch: 1, slot: 3, fence_val: 9 },
         Kind::Eos => Message::Eos { epoch: 1 },
         Kind::Error => Message::Error { code: ErrorCode::CorruptMedia },
+        Kind::Seek => Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 90_000_000 },
+        Kind::Step => Message::Step { epoch: 1 },
+        Kind::Rate => Message::Rate { epoch: 1, rate_permille: 1000 },
+        Kind::Stats => Message::Stats { epoch: 1 },
     }
 }
 
@@ -127,35 +176,71 @@ pub fn pool_aleatoire(rng: &mut Rng) -> PoolInit {
         height: rng.range(1, MAX_DIMENSION as u64) as u32,
         matrix: rng.pick(ColorMatrix::ALL),
         full_range: rng.coin(),
+        pixel_format: rng.pick(&[PixelFormat::Nv12, PixelFormat::P010]),
+        sar: sar_aleatoire(rng),
+        rotation: rng.pick(Rotation::ALL),
         handles,
         fence,
         decoder,
     }
 }
 
+fn sar_aleatoire(rng: &mut Rng) -> Option<Sar> {
+    if rng.coin() {
+        return None;
+    }
+    loop {
+        if let Some(sar) = Sar::new(rng.range(1, 4096) as u16, rng.range(1, 4096) as u16) {
+            return Some(sar);
+        }
+    }
+}
+
+fn titre_aleatoire(rng: &mut Rng) -> Title {
+    const CARACTERES: &[char] = &['a', 'Z', '9', ' ', '-', 'é', 'ß', '日', '本', '🎬', '(', ')'];
+    let longueur = rng.below(40);
+    let texte: String = (0..longueur).map(|_| rng.pick(CARACTERES)).collect();
+    Title::sanitized(&texte)
+}
+
+pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
+    let video = rng.coin().then(|| VideoInfo {
+        width: rng.range(1, MAX_DIMENSION as u64) as u32,
+        height: rng.range(1, MAX_DIMENSION as u64) as u32,
+        codec: rng.pick(Codec::ALL),
+        pixel_format: rng.pick(PixelFormat::ALL),
+        sar: sar_aleatoire(rng),
+        rotation: rng.pick(Rotation::ALL),
+    });
+    let tracks = (0..rng.below(MAX_TRACKS as u64 + 1))
+        .map(|_| TrackInfo {
+            kind: rng.pick(TrackKind::ALL),
+            language: rng
+                .coin()
+                .then(|| [b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8]),
+            title: titre_aleatoire(rng),
+        })
+        .collect();
+    let mut debut = 0;
+    let chapters = (0..rng.below(MAX_CHAPTERS as u64 + 1))
+        .map(|_| {
+            debut += rng.below(60_000);
+            ChapterInfo { start_ms: debut, title: titre_aleatoire(rng) }
+        })
+        .collect();
+    ProbeInfo { duration_ms: rng.range(0, MAX_DURATION_MS), video, tracks, chapters }
+}
+
 /// Message valide tiré au hasard (toutes les variantes, valeurs dans les bornes).
 pub fn message_aleatoire(rng: &mut Rng) -> Message {
-    match rng.below(8) {
+    match rng.below(12) {
         0 => Message::Hello { role: rng.pick(Role::ALL) },
         1 => Message::Open {
             epoch: rng.next_u64() as u32,
             file_handle: poignee_aleatoire(rng),
             start_us: rng.range(0, MAX_POSITION_US as u64) as i64,
         },
-        2 => {
-            let (width, height) = if rng.coin() {
-                (0, 0)
-            } else {
-                (rng.range(1, MAX_DIMENSION as u64) as u32, rng.range(1, MAX_DIMENSION as u64) as u32)
-            };
-            Message::Probe(ProbeInfo {
-                duration_ms: rng.range(0, MAX_DURATION_MS),
-                width,
-                height,
-                codec: rng.pick(Codec::ALL),
-                tracks: rng.range(0, MAX_TRACKS as u64) as u8,
-            })
-        }
+        2 => Message::Probe(sonde_aleatoire(rng)),
         3 => Message::PoolInit(pool_aleatoire(rng)),
         4 => Message::FrameReady {
             epoch: rng.next_u64() as u32,
@@ -169,6 +254,17 @@ pub fn message_aleatoire(rng: &mut Rng) -> Message {
             fence_val: rng.range(1, u64::MAX),
         },
         6 => Message::Eos { epoch: rng.next_u64() as u32 },
-        _ => Message::Error { code: rng.pick(ErrorCode::ALL) },
+        7 => Message::Error { code: rng.pick(ErrorCode::ALL) },
+        8 => Message::Seek {
+            epoch: rng.next_u64() as u32,
+            mode: rng.pick(SeekMode::ALL),
+            target_us: rng.range(0, MAX_POSITION_US as u64) as i64,
+        },
+        9 => Message::Step { epoch: rng.next_u64() as u32 },
+        10 => Message::Rate {
+            epoch: rng.next_u64() as u32,
+            rate_permille: rng.range(MIN_RATE_PERMILLE as u64, MAX_RATE_PERMILLE as u64) as u16,
+        },
+        _ => Message::Stats { epoch: rng.next_u64() as u32 },
     }
 }

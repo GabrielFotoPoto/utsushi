@@ -98,7 +98,7 @@ stateDiagram-v2
 - **Analyse** : `Hello` du fils, puis `Open`, puis `Probe` suivi de `Failed(Exited(0))` (fin normale, `docs/PROCESSUS.md`). Le principal revalide la sonde (C19) : codec autre que H.264, aucune piste vidéo ou dimensions nulles donnent « format non pris en charge » (C11 : MKV, HEVC).
 - **Décodage** : `PoolInit` importé par le rendu (LUID, description réelle des textures), images montrées selon leur horodatage (`Pacer`). Pause : les images arrivées attendent dans une file, l'image affichée ne change pas ; la reprise recale l'horloge.
 - **Fences** : le superviseur arme 2 s à l'arrivée de chaque `FrameReady` (C13). Le moteur lui donne la dernière valeur atteinte par le GPU à chaque tour (`Renderer::fence_completed`, ajout de ce sous-lot à `utsushi-render`) : sans cela une image qui attend en pause tuait le fils au bout de 2 s.
-- **Seek** : `quiesce_for_seek`, `Open` d'époque supérieure, file d'images vidée, première image de la nouvelle époque affichée même en pause.
+- **Seek** : `quiesce_for_seek`, `Seek` précis d'époque supérieure (IPC version 2), file d'images vidée, première image de la nouvelle époque affichée même en pause.
 - **Fin du flux** : `Ended` quand la dernière image a été montrée ; Espace relit depuis le début, une flèche ou un seek relancent la lecture.
 - **Erreurs** : une seule `Failed` lisible, le moteur reste prêt pour un autre fichier (C8). Perte du GPU : le rendu est recréé au fichier suivant.
 

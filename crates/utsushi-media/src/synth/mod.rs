@@ -29,11 +29,25 @@ pub struct Spec {
     /// `false` : les types Media Foundation ne déclarent ni matrice ni primaires (cas général du H.264 sans VUI) ;
     /// les pixels sont tout de même calculés avec `matrix`.
     pub tagged: bool,
+    /// Rapport d'aspect des pixels déclaré dans le fichier (1:1 : pixels carrés).
+    pub sar: (u32, u32),
+    /// Rotation d'affichage déclarée dans le fichier, en degrés (0, 90, 180 ou 270).
+    pub rotation_degrees: u32,
 }
 
 impl Spec {
     pub const fn new(codec: VideoCodec, width: u32, height: u32, fps: u32, frames: u32) -> Spec {
-        Spec { codec, width, height, fps, frames, matrix: Matrix::Bt709, tagged: true }
+        Spec {
+            codec,
+            width,
+            height,
+            fps,
+            frames,
+            matrix: Matrix::Bt709,
+            tagged: true,
+            sar: (1, 1),
+            rotation_degrees: 0,
+        }
     }
 
     pub const fn with_matrix(self, matrix: Matrix) -> Spec {
@@ -43,6 +57,11 @@ impl Spec {
     /// La même vidéo sans matrice ni primaires déclarées.
     pub const fn untagged(self) -> Spec {
         Spec { tagged: false, ..self }
+    }
+
+    /// La même vidéo avec un rapport d'aspect de pixels et une rotation déclarés (2.1, C48).
+    pub const fn with_display(self, sar: (u32, u32), rotation_degrees: u32) -> Spec {
+        Spec { sar, rotation_degrees, ..self }
     }
 
     /// Nom de fichier stable de la spécification (le cache des tests s'en sert).
@@ -56,7 +75,12 @@ impl Spec {
             Matrix::Bt709 => "709",
         };
         let tag = if self.tagged { "" } else { "-untagged" };
-        format!("{codec}-{}x{}-{}fps-{}f-{matrix}{tag}-v1.mp4", self.width, self.height, self.fps, self.frames)
+        let display = if self.sar == (1, 1) && self.rotation_degrees == 0 {
+            String::new()
+        } else {
+            format!("-sar{}x{}-rot{}", self.sar.0, self.sar.1, self.rotation_degrees)
+        };
+        format!("{codec}-{}x{}-{}fps-{}f-{matrix}{tag}{display}-v1.mp4", self.width, self.height, self.fps, self.frames)
     }
 
     /// Instant de l'image `n`, en microsecondes.
