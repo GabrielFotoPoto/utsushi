@@ -8,6 +8,8 @@ Utilisez le signalement privé de GitHub : onglet **Security** du dépôt, puis 
 
 Indiquez si possible : la version ou le commit concerné, les étapes pour reproduire, l'effet constaté. N'incluez ni mot de passe, ni jeton, ni donnée personnelle réelle.
 
+Aucun délai de réponse n'est promis.
+
 ## Versions prises en charge
 
-Aucune version n'est publiée : le projet est au stade de la réflexion, sans code.
+Aucune version n'est publiée : le code est en développement.
