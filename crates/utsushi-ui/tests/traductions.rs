@@ -214,3 +214,17 @@ fn given_the_translation_parser_when_fed_a_continued_string_then_it_joins_the_li
     assert_eq!(entries.len(), 1);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn given_the_overlay_window_when_the_sources_are_scanned_then_its_file_is_swept_and_its_texts_are_translated() {
+    // C104 : la fenêtre de superposition de 2.8 garde ses `.slint` dans `ui/`, que ce balayage lit ; si elle en sortait,
+    // ce test échouerait et le balayage serait à étendre, pas à doubler.
+    let names: Vec<_> = slint_sources().into_iter().map(|(name, _)| name).collect();
+    assert!(names.contains(&"osd.slint".to_owned()), "osd.slint absent du balayage : {names:?}");
+    let texts = source_texts();
+    for text in ["+{} s", "-{} s"] {
+        assert!(texts.iter().any(|t| t == text), "texte de l'OSD absent des sources : « {text} »");
+    }
+    let english = po(Language::English);
+    assert_eq!(english.get("+{} s").map(String::as_str), Some("+{} sec"));
+}

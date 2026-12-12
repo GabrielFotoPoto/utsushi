@@ -15,3 +15,4 @@ pub mod dialog;
 pub mod engine;
 pub mod factory;
 pub mod map;
+pub mod osd;

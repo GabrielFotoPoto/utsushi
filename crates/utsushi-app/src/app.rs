@@ -22,6 +22,7 @@ use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, inpu
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::model::{Effect, Model, Screen};
+use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::WheelAccumulator;
@@ -41,6 +42,7 @@ use crate::data::{Change, Data, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
+use crate::osd::Overlay;
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -107,7 +109,8 @@ thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
 }
 
-fn hwnd_of(window: &slint::Window) -> Option<HWND> {
+/// La fenêtre système de `window`, une fois créée (après un tour de la boucle d'événements).
+pub fn hwnd_of(window: &slint::Window) -> Option<HWND> {
     window
         .with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
@@ -116,7 +119,7 @@ fn hwnd_of(window: &slint::Window) -> Option<HWND> {
         .flatten()
 }
 
-fn rect_of(hwnd: HWND) -> Rect {
+pub fn rect_of(hwnd: HWND) -> Rect {
     let mut r = RECT::default();
     // SAFETY : fenêtre vivante de ce processus ; `r` est locale.
     let _ = unsafe { GetWindowRect(hwnd, &mut r) };
@@ -255,6 +258,11 @@ fn build(setup: Setup) -> Result<(), StartError> {
         main_hwnd,
         bar: RefCell::new(None),
         bar_unavailable: Cell::new(false),
+        overlay: RefCell::new(None),
+        overlay_unavailable: Cell::new(false),
+        osd_notice_hidden: Cell::new(false),
+        osd: RefCell::new(Osd::new()),
+        osd_timer: Timer::default(),
         model: RefCell::new(Model::new(table)),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
@@ -299,6 +307,12 @@ struct App {
     bar: RefCell<Option<BarWindow>>,
     /// La barre n'a pas pu être créée (C103) : le plein écran continue sans elle, Échap le quitte toujours.
     bar_unavailable: Cell<bool>,
+    /// La superposition des retours à l'écran (2.8) : créée au premier retour, jamais recréée (C62).
+    overlay: RefCell<Option<Overlay>>,
+    overlay_unavailable: Cell<bool>,
+    osd_notice_hidden: Cell<bool>,
+    osd: RefCell<Osd>,
+    osd_timer: Timer,
     model: RefCell<Model>,
     engine: RefCell<Option<Engine>>,
     video: RefCell<Option<VideoWindow>>,
@@ -398,6 +412,7 @@ impl App {
             }
         });
         self.wire_data(&weak);
+        self.wire_osd(&weak);
         self.main.window().on_close_requested({
             let weak = weak.clone();
             move || {
@@ -416,6 +431,14 @@ impl App {
                     && let Some(app) = with_app(&weak)
                 {
                     app.on_drop(path.clone());
+                }
+                // La superposition suit la fenêtre sans décalage visible (C61, condition 4 du spike).
+                if matches!(
+                    event,
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ) && let Some(app) = with_app(&weak)
+                {
+                    app.sync_overlay();
                 }
                 slint::winit_030::EventResult::Propagate
             }
@@ -488,6 +511,7 @@ impl App {
                     self.note.set(PanelNote::None);
                     self.sync_data();
                 }
+                Effect::Osd(message) => self.show_osd(message),
                 Effect::FocusBar => self.focus_bar(),
             }
         }
@@ -724,6 +748,9 @@ impl App {
             if let Some(bar) = self.bar.borrow().as_ref() {
                 apply_theme_to_bar(bar, &theme);
             }
+            if let Some(overlay) = self.overlay.borrow().as_ref() {
+                overlay.set_theme(&theme);
+            }
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
@@ -825,6 +852,10 @@ impl App {
     }
 
     fn show_video(&self, visible: bool) {
+        if !visible {
+            // Plus de vidéo (autre fichier, erreur, préférences) : un retour en cours n'a plus de sens.
+            self.clear_osd();
+        }
         if let Some(video) = self.video.borrow().as_ref() {
             // SAFETY : fenêtre fille vivante, créée sur ce fil.
             let _ =
@@ -840,6 +871,7 @@ impl App {
         if let Some(video) = self.video.borrow().as_ref() {
             let _ = video.place(physical);
         }
+        self.sync_overlay();
         self.send(EngineCommand::Resize { width: physical.width, height: physical.height });
     }
 
@@ -974,12 +1006,18 @@ impl App {
     /// `show()` a rendu `Ok` mais la fenêtre système de la barre n'a pas pu être créée : l'erreur a arrêté la boucle.
     /// La barre est jetée et ne sera plus recréée. Faux si aucune fenêtre n'attendait sa création (autre erreur).
     fn drop_failed_window(&self) -> bool {
-        let failed = self.bar.borrow().as_ref().is_some_and(|bar| hwnd_of(bar.window()).is_none());
-        if failed {
+        let bar_failed = self.bar.borrow().as_ref().is_some_and(|bar| hwnd_of(bar.window()).is_none());
+        if bar_failed {
             self.bar.borrow_mut().take();
             self.bar_unavailable.set(true);
         }
-        failed
+        // La superposition des retours à l'écran de même (C62) : le lecteur continue sans elle.
+        let overlay_failed = self.overlay.borrow().as_ref().is_some_and(Overlay::has_failed);
+        if overlay_failed {
+            self.overlay.borrow_mut().take();
+            self.overlay_failed();
+        }
+        bar_failed || overlay_failed
     }
 
     fn bar_hwnd(&self) -> Option<HWND> {
@@ -1038,16 +1076,137 @@ impl App {
         }
     }
 
+    // --- Retours à l'écran (sous-lot 2.8) ----------------------------------------------------------------------------------
+
+    fn wire_osd(&self, weak: &Weak<App>) {
+        self.main.on_dismiss_osd_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.osd_notice_hidden.set(true);
+                    app.sync_osd_notice();
+                }
+            }
+        });
+    }
+
+    /// Le rectangle d'écran de la fenêtre fille de la vidéo, que la superposition couvre exactement (lu sur la fenêtre,
+    /// jamais recalculé depuis des coordonnées logiques : condition 4 du spike).
+    fn video_screen_rect(&self) -> Option<Rect> {
+        let video = self.video.try_borrow().ok()?;
+        video.as_ref().map(|video| rect_of(HWND(video.hwnd() as *mut _))).filter(|rect| rect.2 > 0 && rect.3 > 0)
+    }
+
+    /// Montre un retour à l'écran pour 1,5 s ; un second remplace le premier. Sans superposition (création impossible),
+    /// le lecteur continue sans retour (C62).
+    fn show_osd(&self, message: OsdMessage) {
+        if self.overlay_unavailable.get() {
+            return;
+        }
+        let Some(rect) = self.video_screen_rect() else { return };
+        if self.overlay.borrow().is_none() && !self.create_overlay(rect) {
+            return;
+        }
+        self.osd.borrow_mut().show(message, self.now());
+        let ready = self.overlay.borrow().as_ref().is_some_and(|overlay| {
+            overlay.set_message(Some(message));
+            overlay.place(rect, true)
+        });
+        if !ready {
+            // La fenêtre système n'existe qu'après un tour de la boucle d'événements : la demande est gardée et finie ensuite.
+            self.settle_overlay(0);
+        }
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        self.osd_timer.start(TimerMode::SingleShot, OSD_DURATION, move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.expire_osd();
+            }
+        });
+    }
+
+    fn create_overlay(&self, rect: Rect) -> bool {
+        match Overlay::create(self.main_hwnd, rect, &self.theme.borrow()) {
+            Ok(overlay) => {
+                *self.overlay.borrow_mut() = Some(overlay);
+                true
+            }
+            Err(_) => {
+                self.overlay_failed();
+                false
+            }
+        }
+    }
+
+    /// Termine la pose de la superposition dès que sa fenêtre système existe (comme la barre, `finish_setup`).
+    fn settle_overlay(&self, tries: u32) {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_millis(u64::from(tries.min(10))), move || {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return };
+            let ready = app.overlay.borrow().as_ref().is_none_or(Overlay::settle);
+            if !ready && tries < 200 {
+                app.settle_overlay(tries + 1);
+            }
+        });
+    }
+
+    /// Le retour a duré son temps : la fenêtre se cache (Win32, jamais par `hide()` de Slint).
+    fn expire_osd(&self) {
+        if self.osd.borrow_mut().expire(self.now()) {
+            self.hide_overlay();
+        }
+    }
+
+    /// Efface tout retour, échu ou non.
+    fn clear_osd(&self) {
+        if self.osd.borrow_mut().clear() {
+            self.osd_timer.stop();
+            self.hide_overlay();
+        }
+    }
+
+    fn hide_overlay(&self) {
+        if let Some(overlay) = self.overlay.borrow().as_ref() {
+            overlay.set_message(None);
+            overlay.hide();
+        }
+    }
+
+    /// La vidéo a bougé ou changé de taille, ou la fenêtre du lecteur a changé d'écran : la superposition la rejoint.
+    fn sync_overlay(&self) {
+        let Some(rect) = self.video_screen_rect() else { return };
+        if let Ok(overlay) = self.overlay.try_borrow()
+            && let Some(overlay) = overlay.as_ref()
+        {
+            overlay.place(rect, overlay.is_visible_wanted());
+        }
+    }
+
+    /// La superposition n'a pas pu être créée (C62) : le lecteur continue sans retours à l'écran, l'événement va au
+    /// journal (sans chemin, jamais en mode privé) et la fenêtre le dit une fois, sans bloquer.
+    fn overlay_failed(&self) {
+        self.overlay_unavailable.set(true);
+        self.osd.borrow_mut().clear();
+        self.osd_timer.stop();
+        self.data.borrow_mut().osd_unavailable();
+        self.sync_osd_notice();
+    }
+
+    fn sync_osd_notice(&self) {
+        self.main.set_osd_unavailable(self.overlay_unavailable.get() && !self.osd_notice_hidden.get());
+    }
+
     // --- Fermeture --------------------------------------------------------------------------------------------------------------
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
         self.leave_current();
         self.idle_timer.stop();
+        self.osd_timer.stop();
         if let Some(engine) = self.engine.borrow_mut().take() {
             engine.shutdown();
         }
         self.guard.borrow_mut().update(false);
+        self.overlay.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();
         }

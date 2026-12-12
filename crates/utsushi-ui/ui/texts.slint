@@ -29,6 +29,16 @@ export global Texts {
     out property <string> dialog-videos: @tr("" => "Vidéos MP4 (*.mp4)");
     out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
 
+    // --- Retours a l'ecran (sous-lot 2.8) : `OsdMessage::kind` et sa valeur positive, mis en phrase par la fenetre de
+    // superposition (`osd.slint`). Genre inconnu : texte vide, et la fenetre ne montre alors aucun bandeau.
+    public pure function osd(kind: string, amount: int) -> string {
+        if (kind == "forward") { return @tr("" => "+{} s", amount); }
+        if (kind == "back") { return @tr("" => "-{} s", amount); }
+        return "";
+    }
+    // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.
+    out property <string> osd-unavailable: @tr("" => "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement.");
+
     // Etat de la lecture sous la barre : 0 aucun fichier, 1 ouverture, 2 lecture, 3 fin, 4 pause, 5 erreur.
     public pure function status(code: int) -> string {
         if (code == 0) { return @tr("" => "Aucun fichier ouvert"); }

@@ -52,6 +52,15 @@ msgstr "MP4 videos (*.mp4)"
 msgid "Tous les fichiers (*.*)"
 msgstr "All files (*.*)"
 
+msgid "+{} s"
+msgstr "+{} sec"
+
+msgid "-{} s"
+msgstr "-{} sec"
+
+msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
+msgstr "On-screen messages (+5 sec, speed, bit rate) are unavailable on this computer. Playback continues normally."
+
 msgid "Lecture en cours"
 msgstr "Playing"
 

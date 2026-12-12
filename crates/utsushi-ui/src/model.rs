@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
 use crate::errors::UserError;
+use crate::osd::OsdMessage;
 
 /// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
 pub const STEP_US: i64 = 5_000_000;
@@ -76,6 +77,8 @@ pub enum Effect {
     /// Le panneau des préférences vient de s'ouvrir (la pause et la sortie du plein écran, s'il y a lieu, sont
     /// des effets à part, rendus avant) : le programme y recopie les réglages en cours.
     OpenPreferences,
+    /// Un retour à l'écran à montrer sur la vidéo (sous-lot 2.8) : il suit toujours l'effet qui l'a causé.
+    Osd(OsdMessage),
     /// Donne le focus clavier à la barre du plein écran (C37).
     FocusBar,
 }
@@ -385,7 +388,14 @@ impl Model {
 
     fn seek_by(&mut self, delta_us: i64) -> Vec<Effect> {
         // Base : la dernière cible demandée (la position suit le seek tout de suite), donc les crans s'additionnent.
-        self.seek_to(self.position_us.saturating_add(delta_us))
+        let mut effects = self.seek_to(self.position_us.saturating_add(delta_us));
+        // Le retour à l'écran dit le pas demandé, pas la distance parcourue (borné au début ou à la fin du fichier).
+        if !effects.is_empty()
+            && let Some(message) = OsdMessage::skip(delta_us)
+        {
+            effects.push(Effect::Osd(message));
+        }
+        effects
     }
 
     fn seek_to(&mut self, target_us: i64) -> Vec<Effect> {
@@ -874,5 +884,50 @@ mod tests {
         m.perform(ActionId::Preferences);
         m.opening();
         assert!(!m.preferences_open());
+    }
+
+    // --- 2.8 : retours à l'écran (C63) ---
+
+    fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
+        effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+    }
+
+    #[test]
+    fn given_a_video_when_forward_is_asked_by_key_wheel_or_button_then_the_osd_says_plus_5_seconds_after_the_seek() {
+        for effects in [
+            playing_model().handle(key(KeyCode::Right), t(0)),
+            playing_model().handle(Input::gesture(Gesture::WheelForward), t(0)),
+            playing_model().perform(ActionId::Forward),
+        ] {
+            let messages = osds(&effects);
+            assert_eq!(messages.len(), 1, "{effects:?}");
+            assert_eq!((messages[0].kind(), messages[0].amount()), ("forward", 5));
+            assert!(matches!(effects[0], Effect::Seek { .. }), "le seek part d'abord : {effects:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_video_when_back_is_asked_then_the_osd_says_minus_5_seconds() {
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        let messages = osds(&m.handle(key(KeyCode::Left), t(0)));
+        assert_eq!(messages.len(), 1);
+        assert_eq!((messages[0].kind(), messages[0].amount()), ("back", 5));
+    }
+
+    #[test]
+    fn given_no_video_or_the_panel_open_when_forward_is_asked_then_nothing_is_shown() {
+        assert!(model().perform(ActionId::Forward).is_empty(), "aucun fichier : ni saut ni retour");
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert!(osds(&m.perform(ActionId::Forward)).is_empty(), "panneau ouvert : le saut est refusé, donc muet");
+    }
+
+    #[test]
+    fn given_jumps_that_do_not_say_seconds_when_done_then_start_end_and_the_position_slider_stay_silent() {
+        let mut m = playing_model();
+        assert!(osds(&m.perform(ActionId::Start)).is_empty());
+        assert!(osds(&m.perform(ActionId::End)).is_empty());
+        assert!(osds(&m.seek_absolute(10_000_000)).is_empty(), "le curseur de position n'a pas de retour");
     }
 }
