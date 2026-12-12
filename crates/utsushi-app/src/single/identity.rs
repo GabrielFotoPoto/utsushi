@@ -136,6 +136,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn given_an_sddl_alias_when_parsed_then_it_is_the_account_it_names_like_its_text_form() {
+        // `LA` : l'administrateur local, que Windows écrit ainsi dans une liste d'accès relue (poste d'intégration continue).
+        let alias = Sid::parse("LA").unwrap();
+        assert!(alias.to_text().unwrap().ends_with("-500"));
+        assert_eq!(Sid::parse(&alias.to_text().unwrap()).unwrap(), alias);
+    }
+
+    #[test]
     fn given_the_current_process_when_its_account_is_read_then_it_is_a_user_sid_and_stable() {
         let sid = Sid::current().unwrap();
         let text = sid.to_text().unwrap();

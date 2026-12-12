@@ -164,11 +164,13 @@ fn given_the_pipe_when_its_access_list_is_read_back_then_only_the_current_accoun
     let channel = channel("c52-acl");
     let listener = channel.create_listener().expect("tube");
     let sddl = listener.access_list().expect("liste de contrôle d'accès");
-    let own = Sid::current().unwrap().to_text().unwrap();
+    let own = Sid::current().unwrap();
     assert!(sddl.starts_with("D:P"), "DACL protégée (pas d'héritage) : {sddl}");
     assert_eq!(sddl.matches("(A;").count(), 1, "une seule entrée d'autorisation : {sddl}");
     assert!(!sddl.contains("(D;") && !sddl.contains("WD") && !sddl.contains("AU") && !sddl.contains("BU"), "{sddl}");
-    assert!(sddl.contains(&format!(";;;{own})")), "l'entrée vise le compte courant : {sddl}");
+    // Windows écrit parfois un alias à la place du SID (`LA` pour l'administrateur local d'un poste d'intégration continue).
+    let trustee = sddl[sddl.find("(A;").unwrap()..].split(')').next().unwrap().rsplit(';').next().unwrap();
+    assert_eq!(Sid::parse(trustee).ok(), Some(own), "l'entrée vise le compte courant : {sddl}");
     assert!(
         sddl.contains("(ML;;NW;;;ME)"),
         "niveau d'intégrité moyen, pas d'écriture depuis un niveau inférieur : {sddl}"
