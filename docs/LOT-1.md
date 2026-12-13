@@ -252,7 +252,7 @@ Pendant toute la durée de chaque scénario, un fil échantillonne en continu l'
 - Pas de **repli logiciel** quand le GPU n'accepte pas le partage de ressources par poignée NT (D2) : erreur lisible seulement (C12).
 - **Fuite d'une poignée par seek en HEVC** (cause dans Media Foundation, mesurée, non corrigée) ; le H.264 est borné par test (C4).
 - **Glisser-déposer** et **choix d'un fichier dans le dialogue** : branchés sur le chemin de la ligne de commande, sans glisser réel simulé (`docs/INTERFACE.md`).
-- **Fuzzing court en CI** et **CodeQL** : absents des fichiers de `.github/workflows/` (CodeQL peut être activé dans les réglages GitHub, non vérifié ; un jeu fixe de plus de 50 fichiers corrompus est rejoué en test, C10). Le cadrage les prévoyait (« Intégration continue à compléter ») : écart non résolu, à traiter avant la version publique.
+- **Fuzzing court en CI** et **CodeQL** : écart soldé après la clôture par `.github/workflows/codeql.yml` (Rust et workflows) et `.github/workflows/fuzz.yml` (crate `utsushi-fuzz`, six cibles de 60 s, mutations à graine, entrée fautive publiée en artefact). Le fuzzing n'est **pas guidé par la couverture** (libFuzzer) : `cargo-fuzz` (nightly, runner Linux, outil nouveau) reste une décision de l'utilisateur.
 - Pas de **diagramme BPMN 2.0** du moteur, seulement Mermaid (`docs/INTERFACE.md`).
 
 ### Non vérifié (à la clôture)
