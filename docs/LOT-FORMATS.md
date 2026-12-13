@@ -1,0 +1,332 @@
+# Lot formats : cadrage (conteneurs, codecs vidéo et audio)
+
+Statut : **cadrage validé** (2026-12-13), aucun code écrit, aucune dépendance ajoutée. Les 7 points de la section 5 ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout », options conseillées retenues) ; prochain sous-lot : **F.1**. Document vivant, mis à jour par pull request.
+
+## Intention
+
+Répondre à la décision de l'utilisateur : « il faut prévoir la lecture de tout type de format, y compris les fichiers audio ».
+
+Aujourd'hui, sur `main`, le lecteur n'accepte que le conteneur MP4 (sonde `crates/utsushi-analyze/src/probe.rs:242`, filtre de dialogue `crates/utsushi-app/src/dialog.rs:65`, liste d'extensions `crates/utsushi-app/src/folder.rs:21`) et la vidéo H.264 / HEVC via Media Foundation (`docs/DECODAGE.md`). Le MKV est reconnu uniquement pour être refusé proprement (`probe.rs:28`, `ErrorCode::UnsupportedFormat`) et aucun fichier audio seul n'est lu (`docs/IPC.md:44` : la sonde IPC v2 l'accepte déjà, mais `map::check_probe` le refuse tant que le son n'est pas en place).
+
+Ce cadrage couvre :
+- l'inventaire des conteneurs, codecs vidéo et codecs audio avec leur voie de décodage, licence, brevets, maturité et risque de sécurité ;
+- l'articulation avec le futur **lot son** (décision D9, `docs/LOT-2.md:47`) sans la casser ;
+- un découpage en sous-lots petits et vérifiables (Hors périmètre, critères GIVEN/WHEN/THEN, alternatives écartées) ;
+- les exigences de sécurité (isolation, fuzzing, bornes) et de vie privée (RGPD) ;
+- les points à trancher par l'utilisateur.
+
+## Décisions déjà prises (à respecter)
+
+- **Moteur hybride (#11, `docs/CADRAGE.md:44-49`, `:84`)** : conteneurs, audio, sous-titres et codecs libres en Rust ; décodage matériel système pour les codecs à brevets (Media Foundation sous Windows, puis VideoToolbox sous macOS et VA-API sous Linux). Pas de FFmpeg ni libmpv embarqués (`docs/CADRAGE.md:57`).
+- **Codecs à brevets (#15, `docs/CADRAGE.md:69`)** : uniquement via le décodage du système ou un module optionnel que l'utilisateur installe lui-même, jamais téléchargé automatiquement ; avis juridique avant toute publication.
+- **Isolation en 3 processus (#16, `docs/CADRAGE.md:71`, `docs/MODELE-MENACE.md:28-40`)** : principal (broker), analyse sans aucun droit (démultiplexage, parseurs), décodage matériel restreint. Fichier transmis uniquement par poignée en lecture seule (C14).
+- **Pas de repli mémoire CPU sur la vidéo (D2, `docs/DECODAGE.md:45`)** : le décodeur vidéo produit des textures GPU partagées (copie GPU vers GPU via `CopySubresourceRegion`, `crates/utsushi-media/src/gpu.rs:220`, sans retour CPU). Tout repli logiciel (ex. AV1 via `rav1d`) demande une décision explicite.
+- **Licence et ASM de `rav1d` (#33, `docs/CADRAGE.md:87`, `:231`)** : l'issue indique « vérifier avant tout AV1 » (`rav1d` 1.1.0 est BSD-2-Clause mais embarque de l'ASM ; `rav1d-safe` 0.7.0 est AGPL-3.0-only OR commercial). Même pour un AV1 matériel seul (F.4), confirmer avec l'utilisateur que #33 ne porte que sur le décodage logiciel avant de lancer F.4.
+- **Confinement AppContainer (D10, `docs/LOT-2.md:48`)** : lot séparé après IPC v2, avec mesure et seuil de performance ; prérequis de sécurité avant d'exposer les nouveaux parseurs et décodeurs à des formats non fiables.
+- **Lot son séparé (D9 et D20, `docs/LOT-2.md:47`, `:59`)** : le lot son couvre l'audio, la lecture de fichiers audio seuls, les listes de lecture (playlists, dossier comme playlist, panneau), avec la **performance comme critère prioritaire** et chaque nouvelle dépendance validée une par une.
+- **Zéro réseau par défaut (C18, `docs/MODELE-MENACE.md:52`)**, **aucun chemin dans les journaux (C29)**, **langues FR/EN (C104, D19)**.
+
+---
+
+## 1. Inventaire des formats et codecs
+
+Rappel : les mentions de brevets ci-dessous ne constituent **pas un avis juridique** (`docs/CADRAGE.md:123`). Le statut des crates hors S1 et lot 1 est indiqué comme non vérifié quand il n'a pas été mesuré dans ce dépôt.
+
+### 1.1 Conteneurs
+
+| Conteneur (extensions) | Voie de lecture / démultiplexage | Licence (piste Rust) | Brevets | Maturité | Risque sécurité et isolation |
+|---|---|---|---|---|---|
+| **MP4 / M4V / M4A / MOV** (`.mp4`, `.m4v`, `.m4a`, `.mov`) | Sonde Rust maison (`utsushi-analyze`) + Symphonia (`isomp4`) pour l'audio ; Media Foundation pour le décodage matériel vidéo existant | Maison (GPL-3.0) ; Symphonia (MPL-2.0) | Format ISO BMFF ouvert (brevets sur les codecs internes, pas sur le conteneur de base) | Haute (MP4 en place au lot 1 ; MOV proche mais atomes spécifiques à vérifier) | Boîtes imbriquées, tailles falsifiées, atomes de 4 Gio (déjà testé sur 747 cas, `DECODAGE.md:77`). Isolé dans `utsushi-analyze` et `utsushi-decode`. |
+| **MKV / MKA** (`.mkv`, `.mka`) | Démultiplexeur Rust (Symphonia `mkv` validé en S1 pour l'audio, ou crate EBML/Matroska dédiée pour la vidéo) ; alternative : Media Foundation (Windows 10/11) | MPL-2.0 (Symphonia) | Libre (spécification ouverte) | Moyenne à haute (audio OK en S1 ; extraction vidéo Symphonia non vérifiée, `CADRAGE.md:237`) | EBML récursif, blocs compressés (zlib/header stripping), **polices et pièces jointes embarquées** (menace 4, `MODELE-MENACE.md:20`). Isolé dans `utsushi-analyze`, pièces jointes ignorées tant que hors lot sous-titres. |
+| **WebM** (`.webm`) | Sous-ensemble de Matroska (même démultiplexeur EBML que MKV) | MPL-2.0 | Libre | Haute (même base que MKV, plus simple) | Même surface qu'EBML/MKV (sans polices embarquées en standard, mais un fichier hostile peut en contenir). Isolé. |
+| **OGG / OGA / OGV** (`.ogg`, `.oga`, `.ogv`) | Symphonia (`ogg`, validé en S1 pour Vorbis) | MPL-2.0 | Libre | Haute (audio vérifié en S1) | Pages chaînées, boucles de recherche de synchronisation, tailles de paquets. Isolé dans `utsushi-analyze` / `utsushi-decode`. |
+| **WAV / AIFF** (`.wav`, `.aif`, `.aiff`) | Symphonia (`wav`, validé en S1) | MPL-2.0 | Libre | Haute (vérifié en S1) | En-têtes RIFF/chunks malformés, tailles annoncées fausses. Surface faible, isolé. |
+| **FLAC brut** (`.flac`) | Symphonia (`flac`, validé en S1) | MPL-2.0 | Libre | Haute (vérifié en S1) | Blocs de métadonnées et pochettes géantes (bornes mémoire obligatoires). Isolé. |
+| **MP3 brut** (`.mp3`) | Symphonia (`mp3`) | MPL-2.0 | Brevets expirés | Haute (non testé en S1) | Tags ID3v2 complexes (synchronisation, images embarquées), faux en-têtes de trame. Isolé. |
+| **AVI** (`.avi`) | Media Foundation (système) ou parseur RIFF Rust (non évalué) | OS / à évaluer | Format ancien, sans brevet actif connu (non vérifié) | Moyenne (MF natif Windows, support variable selon codecs internes) | Format RIFF peu strict, index `idx1` corrompus, débordements classiques dans les parseurs C. Isolé dans `utsushi-decode`. |
+| **MPEG-TS / M2TS** (`.ts`, `.m2ts`) | Media Foundation (système) ou démultiplexeur Rust (ex. `mpeg2ts-reader`, non évalué) | OS / à évaluer | Norme ISO/IEC 13818-1 (brevets anciens, à vérifier) | Moyenne (paquets 188/192 octets, pas d'index natif, seek difficile) | Flux sans table de fin, resynchronisation infinie, PID multiples, changements de format en cours de flux. Isolé. |
+| **FLV** (`.flv`) | Module optionnel ou parseur Rust (non évalué ; absent de MF natif) | À évaluer | Spécification publique (Adobe) | Faible priorité (format en fin de vie) | Tags AMF/script embarqués (à ignorer strictement). Isolé. |
+| **ASF / WMV / WMA** (`.asf`, `.wmv`, `.wma`) | Media Foundation (natif Windows) | OS | Propriétaire Microsoft (couvert par l'OS sous Windows) | Haute sous Windows, faible hors Windows | Parseur C++ système (surface MF). Isolé dans `utsushi-decode`. |
+
+### 1.2 Codecs vidéo
+
+| Codec vidéo | Voie de décodage | Licence | Brevets | Maturité | Risque sécurité et isolation |
+|---|---|---|---|---|---|
+| **H.264 / AVC** | Media Foundation (matériel GPU, déjà en place) ; VideoToolbox (macOS), VA-API (Linux) plus tard | OS | Brevets actifs (#15 : OS uniquement) | Haute (vérifié au lot 1, `DECODAGE.md`) | Décodeur C++ système + pilote GPU. Isolé dans `utsushi-decode` (AppContainer au lot 2c), liste blanche MFT (menace 6). |
+| **HEVC / H.265** | Media Foundation + extension HEVC du Microsoft Store (installée par l'utilisateur) | OS / extension utilisateur | Brevets actifs (#15 : jamais embarqué ni téléchargé) | Haute si extension présente (testé au lot 1, `DECODAGE.md:62-72`, fuite de 1 poignée/seek connue) | Même surface que H.264. Si extension absente : erreur typée explicite (jamais un plantage). |
+| **VP9** | Voie 1 : Media Foundation + extension VP9 Windows (matériel GPU, sans retour CPU D2). Voie 2 : crate Rust / module (aucun décodeur Rust pur mûr vérifié) | OS / extension | Libre de redevances (Google) | Haute via MF/GPU sur matériel récent (accélération effective à prouver par profil et GPU) | Voie MF : surface système isolée dans `utsushi-decode`. |
+| **AV1** | Voie 1 : Media Foundation + extension AV1 Windows (matériel GPU, sans retour CPU D2). Voie 2 : `rav1d` (Rust + ASM, bloqué sur #33) | OS ; `rav1d` BSD-2-Clause (`rav1d-safe` AGPL-3.0, #33) | Libre de redevances (AOM) | Voie MF : haute sur GPU récents (RTX 30+, Intel Xe+, RDNA2+ ; à prouver par profil et GPU). `rav1d` : non vérifiée (`CADRAGE.md:240`) | Voie MF : isolé GPU. Voie `rav1d` : ~160 000 lignes d'ASM (non vérifié, `CADRAGE.md:245`), impose un transport mémoire partagée hors D2. |
+| **VP8** | Media Foundation (extension Web Media Extensions) ou module optionnel | OS | Libre (Google) | Moyenne (en déclin au profit de VP9/AV1) | Isolé dans `utsushi-decode`. |
+| **MPEG-2** | Media Foundation + extension MPEG-2 Windows (installée par l'utilisateur) | OS / extension | Brevets expirés (à confirmer) | Moyenne (usage hérité, DVD écarté par `CADRAGE.md:55`) | Entrelacement fréquent (non vérifié, `DECODAGE.md:100`). Isolé dans `utsushi-decode`. |
+| **MPEG-4 Part 2 (DivX/Xvid) / VC-1 / WMV** | Media Foundation (VC-1/WMV natif Windows) ; MPEG-4 Part 2 : module optionnel ou hors v1 | OS / module | Brevets anciens / propriétaires (#15) | Faible priorité (formats hérités) | Parseurs anciens, flux souvent non conformes. Isolé dans `utsushi-decode`. |
+
+### 1.3 Codecs audio
+
+Base vérifiée : rapport du spike S1 (`spikes/s1-audio/RAPPORT.md`).
+
+| Codec audio | Voie de décodage | Licence | Brevets | Maturité (S1 / estimée) | Risque sécurité et isolation |
+|---|---|---|---|---|---|
+| **PCM / WAV** | Symphonia (`pcm`, `wav`) | MPL-2.0 (`forbid(unsafe_code)`) | Libre | **GO S1** (5.1 exact, `RAPPORT.md:21`) | Très faible (données brutes + en-tête borné). Isolé. |
+| **FLAC** | Symphonia (`flac`) | MPL-2.0 (`forbid(unsafe_code)`) | Libre | **GO S1** (5.1 et 7.1 exacts au bit près, `RAPPORT.md:19`) | Faible (Rust sûr sans `unsafe`). Isolé. |
+| **Vorbis** | Symphonia (`vorbis`) | MPL-2.0 (`forbid(unsafe_code)`) | Libre | **GO S1** (5.1 OK, SNR 139 dB, `RAPPORT.md:20`) | Faible à moyen (codebooks complexes, risques CPU/RAM). Bornes de mémoire, isolé. |
+| **MP3** | Symphonia (`mp3`) | MPL-2.0 (`forbid(unsafe_code)`) | Brevets expirés | Haute (Symphonia mature ; non testé en S1) | Faible (Rust sans `unsafe`). Isolé. |
+| **ALAC** | Symphonia (`alac`) | MPL-2.0 (`forbid(unsafe_code)`) | Libre (Apache-2.0 Apple) | Moyenne (non testé en S1) | Faible (Rust sans `unsafe`). Isolé. |
+| **AAC stéréo (LC <= 2 ch)** | **Media Foundation (OS) par défaut** conformément à #15 (`CADRAGE.md:69`) ; Symphonia (`aac`) uniquement si un avis juridique l'autorise | OS (par défaut) / MPL-2.0 | Brevets actifs (#15 : décodage par l'OS uniquement) | MF : natif Windows (à mesurer dans Utsushi). Symphonia : stéréo LC seulement, **refuse > 2 ch et SBR/HE-AAC** (`RAPPORT.md:24`) | MF : C++ système isolé dans `utsushi-decode`, liste blanche MFT. |
+| **AAC multicanal (jusqu'à 5.1, 6 ch max) et HE-AAC** | **NO-GO S1** en Rust (`RAPPORT.md:24`). Voie proposée : **Media Foundation** (décodeur AAC natif Windows, plafonné à 6 canaux) ; **> 6 canaux (7.1) hors périmètre / refus typé** | OS | Brevets actifs (#15 : OS conforme) | MF plafonne à 6 canaux (5.1 max, doc Microsoft MF AAC Decoder) ; masque de sortie et canaux non encore mesurés dans Utsushi | Décodeur C++ système. Isolé dans `utsushi-decode`, liste blanche MFT. |
+| **AC-3 / E-AC-3** | `oxideav-ac3` 0.0.12 (+ `oxideav-core`), **conditionnel** | MIT | AC-3 : brevets expirés en 2017 (sources secondaires, `CADRAGE.md:126`) ; **adoption AC-3 et E-AC-3 conditionnée à l'avis juridique (#15, `CADRAGE.md:69`)** | **GO conditionnel S1** (5.1 OK sur tonal, **écart de 22 dB sur bruit rose/voix à élucider** avant adoption, `RAPPORT.md:22,67`, crate très jeune `0.0.12`) | 12 lignes `unsafe` dans `oxideav-core`/`oxideav-ac3` (`RAPPORT.md:66`), crate très jeune : **fuzzing obligatoire** avant adoption, strictement dans `utsushi-decode`. |
+| **Opus** | **NO-GO S1** (absent de Symphonia 0.6.1, `RAPPORT.md:25`). Voies : (a) crate Rust pure (`symphonia-codec-opus` sur branche récente ou autre crate sans C) ; (b) Media Foundation (extension Web Media Extensions) | MPL-2.0 / OS | Libre (IETF RFC 6716) | Non vérifiée (branche `master` Symphonia le liste en statut « - », `CADRAGE.md:227`) | Voie Rust pure sans `unsafe` : surface faible. Voie MF : isolé dans `utsushi-decode`. |
+| **DTS** | **NO-GO S1** (`RAPPORT.md:27`). Voie : module optionnel installé par l'utilisateur (ou hors v1) | Module externe | Brevets actifs (#15 : jamais embarqué) | Non couvert en Rust pur | Surface C/module externe : frontière de confiance dédiée si retenu. |
+| **TrueHD** | **NO-GO S1** (`RAPPORT.md:26`). Voie : module optionnel installé par l'utilisateur (ou hors v1) | Module externe | Brevets actifs (#15 : jamais embarqué) | Non couvert en Rust pur | Idem DTS. |
+
+---
+
+## 2. Articulation avec le lot son (D9 et D20)
+
+La décision **D9** (`docs/LOT-2.md:47`) fixe que le **lot son** est un lot séparé qui couvre le décodage audio, l'horloge audio maître, la chaîne de sonie (S1), les **fichiers audio seuls**, les **listes de lecture (playlists, D20)** et la **performance comme critère prioritaire**, avec validation des dépendances **une par une**.
+
+Le présent lot formats **ne remplace pas** le lot son et ne duplique pas son cadrage : il définit le socle de conteneurs et de codecs qui sert à la fois à la vidéo et à l'audio, dans un ordre qui évite toute réécriture du contrat IPC ou de la sonde.
+
+### Ordre recommandé
+
+```mermaid
+flowchart LR
+  F1[F.1 Sonde multi-conteneurs et erreurs typees] --> F2[F.2 MKV et MOV video H.264 et HEVC]
+  F1 --> F3[F.3 Lot son D9 : MP4 + audio seul + playlists]
+  F2 --> F4[F.4 Video libre : WebM, VP9, AV1, VP8 materiel]
+  F3 --> F5[F.5 Audio manquant S1 : Opus, AAC 5.1/HE-AAC, ALAC]
+  F4 --> F6[F.6 Formats herites et lot dedie modules externes]
+  F5 --> F6
+```
+
+Pourquoi cet ordre :
+1. **F.1 d'abord** : poser une table unique des extensions/conteneurs reconnus, une sonde multi-conteneurs dans `utsushi-analyze` et des codes d'erreur précis (distinguer fichier corrompu, extension système absente confirmée, profil/GPU incompatible, échec MFT). Cela débloque à la fois la vidéo (F.2) et le lot son (F.3) sans retoucher `dialog.rs` et `folder.rs` à chaque format.
+2. **F.3 = lot son (D9) dès F.1, sur MP4 et fichiers audio seuls** : le lot son démarre sans attendre F.2 sur MP4 (déjà en place) et sur les fichiers audio seuls (`.flac`, `.wav`, `.ogg`, `.mp3`, `.m4a`, `.mka`, déjà permis par la sonde IPC v2 `docs/IPC.md:38-44`). Conformément à **D9 et D20 (`docs/LOT-2.md:47,59`)**, le lot son conserve en propre les **playlists** (dossier comme playlist, panneau), les **seuils de performance** (latence, CPU, mémoire, démarrage) et la **validation de chaque bibliothèque une par une**.
+3. **F.2 en parallèle ou juste après F.1** : apporter le démultiplexage **MKV et MOV** pour H.264 et HEVC (WebM est déplacé en F.4 car il transporte VP8/VP9/AV1). Le confinement D10 (`docs/LOT-2.md:48`) est exigé avant d'exposer les nouveaux parseurs.
+4. **F.4 ensuite** : ajouter **WebM** ainsi que VP9, AV1 et VP8 en vidéo (voie matérielle Media Foundation d'abord, sans retour CPU D2 ; confirmer avec l'utilisateur que #33 « avant tout AV1 » ne porte que sur `rav1d` logiciel).
+5. **F.5 après le socle son** : combler les NO-GO utiles de S1 (AAC 5.1 et HE-AAC jusqu'à 6 canaux max via Media Foundation pour respecter #15, Opus via micro-spike Rust pur ou MF conforme RFC 7845, ALAC via Symphonia).
+6. **F.6 en dernier (hors v1 recommandé)** : conteneurs hérités (AVI, TS/M2TS, FLV, ASF) ; tout chargement de **module externe** (DTS, TrueHD) relève d'un **lot dédié** (confinement, intégrité, révision `MODELE-MENACE.md`).
+
+---
+
+## 3. Découpage en sous-lots
+
+Chaque sous-lot vise un résultat observable petit, testable en TDD (rouge puis vert) avec des fichiers générés ou synthétiques fictifs (`ZZ-TEST-*`), sans média personnel. Tout message visible nouveau suit **C104** (`fr.po` et `en.po`).
+
+### F.1 : Sonde multi-conteneurs, registre d'extensions et erreurs de format typées
+
+- **Périmètre** :
+  - Table unique des formats pris en charge (centralisant ce qui est aujourd'hui en dur dans `dialog.rs:65` et `folder.rs:21`), distinguant vidéo et audio, pour la boîte de dialogue d'ouverture et « fichier suivant / précédent ».
+  - Extension de la sonde `utsushi-analyze` (toujours par poignée seule, sans droits) pour identifier par signature d'en-tête (jamais par l'extension seule) : MP4/MOV/M4A, MKV/WebM (EBML), OGG, WAV, FLAC, MP3, AVI, MPEG-TS.
+  - Évolution de `utsushi-ipc` (version 3 si le fil change, D11) : énumération `Container`, extension de `Codec` (`message.rs:57`) pour VP8, MPEG-2, codecs audio de base, et codes d'erreur distincts pour séparer **extension système absente confirmée** (`SystemExtensionMissing`), **profil ou GPU incompatible** (`UnsupportedProfile` / `GpuUnsupported`) et **échec MFT** (`DecoderFailed` / `CorruptMedia`).
+- **Dépendances** : lot 2.1 (IPC v2 fusionné). Aucune nouvelle crate requise pour la détection d'en-têtes bornée.
+- **Hors périmètre** : décodage effectif des nouveaux conteneurs, lecture audio, playlists, extraction de pochettes ou de polices MKV.
+- **Critères** :
+  - **CF1** GIVEN un fichier `ZZ-TEST-clip.mkv` renommé en `.mp4` WHEN la sonde l'analyse THEN elle l'identifie comme conteneur Matroska par sa signature EBML et non par son extension.
+  - **CF2** *(erreur)* GIVEN un fichier `ZZ-TEST-bruit.mkv` rempli d'octets aléatoires ou tronqué à 12 octets WHEN la sonde l'analyse THEN elle renvoie une erreur typée (`UnsupportedFormat` ou `CorruptMedia`), sans panique ni allocation non bornée, et le processus principal reste utilisable.
+  - **CF3** *(erreur, budgets)* GIVEN un fichier EBML synthétique dont un élément annonce une taille de 10 Gio, une profondeur de 128 niveaux (> 32) ou un index dépassant 8 Mio / 100 000 entrées WHEN la sonde l'analyse THEN elle rejette le fichier avec `LimitExceeded` ou `CorruptMedia` en <= 100 ms et sous le budget mémoire de sonde (<= 16 Mio), et une annulation ou un redémarrage du processus fils ne laisse aucune fuite de poignée.
+  - **CF4** *(langues)* GIVEN les nouveaux messages d'erreur (« format non pris en charge », « extension système requise ») THEN ils passent par le catalogue traduit `fr.po` / `en.po` (C104) et aucun chemin de fichier n'apparaît dans le message ni dans le journal (C29).
+- **Alternatives écartées** :
+  - Se fier uniquement à l'extension du fichier (contournable et source de mauvais diagnostics sur fichiers renommés).
+  - Renvoyer un seul `UnsupportedFormat` générique pour un codec absent et une extension HEVC manquante (empêche d'expliquer à l'utilisateur comment débloquer la lecture).
+
+### F.2 : Conteneurs MKV et MOV (vidéo H.264 et HEVC)
+
+- **Périmètre** :
+  - Ouverture, lecture, seek (précis et image clé) et fin de flux pour les fichiers `.mkv` et `.mov` contenant de la vidéo H.264 ou HEVC, dans le processus isolé confiné (D10), par poignée en lecture seule.
+  - Diagnostic distinct entre **extension HEVC absente confirmée** (message clair guidant l'utilisateur sans téléchargement automatique ni connexion réseau, #15 et C18), **profil ou GPU incompatible** et **échec MFT**.
+  - Mise à jour des filtres d'ouverture (`dialog.rs`) et de parcours de dossier (`folder.rs`) via la table de F.1.
+  - Corpus de régression corrompu généré pour MKV et MOV (au moins 50 cas chacun, même démarche que `crates/utsushi-analyze/src/corpus.rs` pour MP4), distinct de la campagne de fuzzing (section 4.1).
+- **Dépendances** : F.1, **confinement D10 (`docs/LOT-2.md:48`)** avant exposition des nouveaux parseurs, arbitrage utilisateur sur l'emplacement du démultiplexeur et la voie MKV/MOV (point à trancher #2 et section 4.1).
+- **Hors périmètre** : WebM et codecs VP8/VP9/AV1 (F.4), piste audio (F.3 / lot son), sous-titres intégrés MKV (lot 3, #5), polices embarquées MKV (ignorées strictement, menace 4), changement de résolution en cours de flux.
+- **Critères** :
+  - **CF5** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mkv` en H.264 de 10 s WHEN il est lu THEN les images sont décodées sur GPU (textures GPU partagées sans retour CPU, D2, copie GPU `CopySubresourceRegion`) et affichées jusqu'à `Eos`, et un `Seek` à 5 s livre une image de `pts >= 5 s` (C3).
+  - **CF6** *(erreur, diagnostic extension / profil / MFT)* GIVEN un fichier `ZZ-TEST-hevc.mkv` WHEN l'ouverture échoue THEN le lecteur distingue (1) extension HEVC absente confirmée, (2) profil ou GPU incompatible, (3) échec MFT, sans ouvrir de socket réseau (C18) et en restant utilisable ; un refus simulé ne teste que le parcours d'erreur et ne prouve pas l'absence réelle de l'extension (la preuve d'absence exige un environnement sans extension HEVC, sinon noté en « Non vérifié »).
+  - **CF7** *(erreur, corpus de régression et résilience)* GIVEN un corpus de régression d'au moins 50 fichiers MKV et MOV synthétiques tronqués ou mutés (tailles EBML fausses, clusters bouclés, pistes invalides, paquets > 16 Mio) WHEN ils sont ouverts, annulés en cours de lecture ou après redémarrage du processus fils THEN chacun renvoie une erreur typée, 0 blocage, 0 panique, 0 dépassement des budgets mémoire/files (section 4.1), 0 fuite de poignée, principal vivant.
+  - **CF8** *(sécurité)* GIVEN un fichier MKV contenant des pièces jointes (polices) et des pistes de sous-titres ASS WHEN il est ouvert THEN les pièces jointes ne sont ni lues en mémoire au-delà de leur en-tête ni extraites ni installées.
+- **Alternatives écartées** :
+  - Embarquer FFmpeg / libmpv pour couvrir MKV et tous les conteneurs d'un coup (surface d'attaque C très large, contraire à `CADRAGE.md:57` et `MODELE-MENACE.md` menace 1, gestion complexe des licences/brevets).
+  - Convertir le MKV en MP4 temporaire sur disque (coût E/S, fuite de données locales, lenteur à l'ouverture).
+
+### F.3 : Articulation Lot Son (D9) - MP4, fichiers audio seuls et pistes audio (socle S1)
+
+*Note : le cadrage complet du son (horloge maître, downmix BS.775, voix claires, mode nuit, volume, vitesse/hauteur, playlists D20, seuils de performance et validation une par une des bibliothèques selon D9, `docs/LOT-2.md:47,59`) relève du document dédié au **lot son (D9)**. Le lot son démarre sur **MP4 et fichiers audio seuls** sans attendre F.2. Cette section fixe uniquement le contrat « formats » entre F.1 et le lot son.*
+
+- **Périmètre formats** :
+  - Acceptation par le principal d'une sonde sans piste vidéo (`video = 0`, déjà prévue dans `docs/IPC.md:38-44`) pour les fichiers audio seuls : `.flac`, `.wav`, `.ogg`, `.oga`, `.mp3`, `.m4a`, `.mka`.
+  - Pistes audio prises en charge au départ (dépendances à approuver une par une par l'utilisateur selon D9) : PCM/WAV, FLAC, Vorbis, MP3 (Symphonia), **AAC stéréo (LC <= 2 ch) via l'OS / Media Foundation conformément à #15 (`docs/CADRAGE.md:69`)** ; **AC-3 et E-AC-3 conditionnels** (soumis à l'avis juridique #15, à la résolution de l'écart de qualité de 22 dB constaté en S1 `spikes/s1-audio/RAPPORT.md:22` et au fuzzing préalable d'`oxideav-ac3`).
+  - Refus explicite et propre (jamais un silence, `spikes/s1-audio/RAPPORT.md:29`) pour une piste audio non encore couverte (DTS, TrueHD, Opus, AAC > 2 ch) : si une autre piste audio lisible existe dans la vidéo, bascule ou proposition claire ; sur un fichier audio seul non couvert, erreur typée lisible.
+- **Dépendances** : F.1, validation une par une des crates S1 (D9), cadrage du lot son.
+- **Hors périmètre** : DTS, TrueHD, Opus, AAC > 2 ch (F.5 / F.6), édition de tags, téléchargement de pochettes.
+- **Critères** :
+  - **CF9** GIVEN un fichier audio seul de synthèse `ZZ-TEST-son.flac` (5.1) WHEN il est ouvert THEN la sonde annonce 0 piste vidéo et 1 piste audio, le lecteur ne crée pas de pool de textures GPU et joue le flux audio jusqu'à `Eos`.
+  - **CF10** *(erreur, codec absent)* GIVEN un fichier audio seul `ZZ-TEST-non-couvert.mka` contenant uniquement une piste DTS WHEN il est ouvert THEN le lecteur affiche une erreur typée « codec audio non pris en charge » (jamais un silence ni un plantage) et reste utilisable.
+  - **CF11** *(erreur, fichier corrompu)* GIVEN un fichier `ZZ-TEST-tronque.flac` ou un flux AC-3 muté WHEN il est ouvert THEN seul le processus isolé s'arrête avec une erreur typée et le principal reste vivant.
+  - **CF12** *(vie privée)* GIVEN un fichier audio `ZZ-TEST-prive.flac` placé dans un dossier exclu (lot 2.7) ou ouvert en mode privé (C26) THEN aucune trace n'est écrite dans les récents ni la reprise et aucun tag (titre, artiste) n'est journalisé.
+- **Alternatives écartées** :
+  - Traiter les fichiers audio seuls dans un binaire ou un lecteur séparé (duplique l'interface, les exclusions de vie privée et les playlists).
+  - Jouer du silence lorsqu'un codec audio échoue (masque la faute à l'utilisateur, interdit par `CADRAGE.md:171` et S1).
+
+### F.4 : Conteneur WebM et codecs vidéo libres modernes (VP9, AV1, VP8)
+
+- **Périmètre** :
+  - Conteneur **WebM** (`.webm`, déplacé ici depuis F.2 car WebM transporte VP8/VP9/AV1) et décodage **matériel seul** via Media Foundation et les extensions Windows correspondantes (VP9 Video Extensions, AV1 Video Extension, Web Media Extensions) dans `utsushi-decode`, en conservant des textures GPU partagées sans retour CPU (D2, copie GPU via `CopySubresourceRegion`, `crates/utsushi-media/src/gpu.rs:220`) et la liste blanche de MFT (menace 6).
+  - Conteneurs associés : WebM (corpus de régression >= 50 cas mutés), MKV, MP4 (AV1/VP9 en MP4).
+  - Preuve de l'accélération matérielle effective (aucun repli logiciel déguisé en MFT) sur les profils 8 bits (ex. VP9 profil 0, AV1 Main) et les GPU visés.
+  - Préalable #33 (`docs/CADRAGE.md:87`, qui indique « vérifier avant tout AV1 ») : confirmer avec l'utilisateur que #33 ne porte que sur le décodage logiciel `rav1d` avant d'ouvrir F.4. Option ultérieure (conditionnée au point à trancher #3 et à #33) : décodeur logiciel isolé `rav1d` sur machines sans accélération matérielle.
+- **Dépendances** : F.2 (démultiplexage EBML/MKV et pipeline MFT), confinement D10, confirmation du périmètre de #33.
+- **Hors périmètre** : HDR / 10 bits P010 (lot 4, #83 ; reste refusé par C49 tant que non rendu), décodage logiciel par défaut tant que D2 tient, encodage.
+- **Critères** :
+  - **CF13** GIVEN un fichier `ZZ-TEST-vp9.webm` ou `ZZ-TEST-av1.mkv` 8 bits sur un poste disposant du décodeur matériel système WHEN il est lu THEN l'accélération matérielle GPU effective est vérifiée sur le profil et le GPU cibles (sans retour CPU, D2) et les images sont affichées avec respect de la matrice colorimétrique (C5).
+  - **CF14** *(erreur, diagnostic extension / profil / MFT)* GIVEN un fichier `ZZ-TEST-av1.mkv` ou `ZZ-TEST-vp9.webm` WHEN l'ouverture échoue THEN le lecteur distingue (1) extension système absente confirmée, (2) profil ou GPU incompatible avec D2, (3) échec MFT, sans téléchargement automatique ni réseau (C18) et en restant utilisable ; un refus simulé ne prouve pas l'absence réelle de l'extension.
+  - **CF15** *(erreur, 10 bits)* GIVEN un fichier `ZZ-TEST-av1-10b.mkv` produisant du P010 WHEN le pool est annoncé THEN le principal le refuse proprement avec `UnsupportedFormat` (C49) jusqu'au lot HDR (#83).
+- **Alternatives écartées** :
+  - Intégrer `dav1d` ou `libvpx` en C (surface d'attaque C, contraire au principe « Rust d'abord » de `CADRAGE.md:111`).
+  - Télécharger automatiquement les extensions AV1/VP9 depuis le Microsoft Store (interdit par C18 zéro réseau et #15).
+
+### F.5 : Audio manquant du spike S1 (Opus, AAC 5.1 / HE-AAC, ALAC)
+
+- **Périmètre** :
+  - **AAC multicanal jusqu'à 6 canaux (5.1 max) et HE-AAC** : décodage via Media Foundation dans `utsushi-decode` (natif Windows, conforme à #15, zéro dépendance C embarquée ; le décodeur AAC de Microsoft plafonne à 6 canaux, cf. documentation Microsoft MF AAC Decoder), sortie PCM f32 envoyée vers la chaîne de sonie S1 après vérification du masque de canaux de sortie et de chaque canal individuellement avant downmix.
+  - **Opus** (stéréo et 5.1 multistream, en OGG, WebM, MKV, MKA) : après un micro-spike court vérifiant une piste Rust pure (`symphonia-codec-opus` ou alternative sans `unsafe`) contre Media Foundation, avec validation conforme RFC 7845 (5.1 multistream, ordre des canaux, délai initial `pre-skip`, pré-roll au seek, troncature de fin de flux).
+  - **ALAC** (en M4A/MP4/MOV) : activation et test de la fonctionnalité `alac` de Symphonia.
+- **Dépendances** : F.3 (lot son en place), confinement D10, arbitrage utilisateur (point #4).
+- **Hors périmètre** : **AAC > 6 canaux (7.1, au-delà du plafond du décodeur AAC Microsoft : refus typé propre)**, DTS, TrueHD (F.6 / lot dédié), passthrough HDMI/S/PDIF (piste 3, `CADRAGE.md:188`), Atmos / objets spatiaux (JOC).
+- **Critères** :
+  - **CF16** GIVEN un fichier de synthèse `ZZ-TEST-51.m4a` en AAC 5.1 et un fichier de synthèse HE-AAC WHEN ils sont décodés via Media Foundation THEN le masque de canaux de sortie et chacun des 6 canaux sont vérifiés individuellement avant downmix, puis passent par la chaîne BS.775 / -18 LUFS / limiteur -1 dBTP (S1) ; GIVEN un fichier AAC 7.1 (> 6 canaux) THEN il renvoie une erreur typée propre (sans silence ni plantage).
+  - **CF17** GIVEN un fichier de synthèse `ZZ-TEST-51.opus` ou `.mka` en Opus 5.1 multistream WHEN il est lu et repositionné (`Seek`) THEN sont vérifiés : le décodage multistream 5.1, l'ordre des canaux, le retrait du délai initial (`pre-skip`), le pré-roll au seek, la troncature de fin de flux (RFC 7845) et le SNR contre une référence de synthèse.
+  - **CF18** *(erreur)* GIVEN un flux AAC 5.1, HE-AAC ou Opus corrompu ou tronqué WHEN il est décodé THEN le processus isolé renvoie une erreur typée et le principal reste vivant.
+- **Alternatives écartées** :
+  - Embarquer `libopus` ou `fdk-aac` en C (surface C ; de plus `fdk-aac` a une licence non compatible GPL-3.0 et des brevets).
+  - Laisser AAC 5.1 en échec permanent (très fréquent dans les MP4/MKV modernes, bloquerait le besoin prioritaire du downmix 5.1).
+
+### F.6 : Conteneurs hérités (AVI, TS/M2TS, ASF, MPEG-2) et lot dédié aux modules externes (DTS, TrueHD, FLV, MPEG-4 Part 2)
+
+- **Périmètre** :
+  - Conteneurs hérités lisibles par Media Foundation (AVI, ASF/WMV/WMA, MPEG-TS/M2TS) et codec MPEG-2 (via extension système utilisateur), strictement isolés dans `utsushi-decode` confiné (D10) avec liste blanche MFT.
+  - **Modules externes (DTS, TrueHD, FLV, MPEG-4 Part 2)** : si retenus par l'utilisateur (point #5), le chargement de modules externes fera l'objet de **son propre lot dédié** (cadrage spécifique : confinement strict sans droit réseau ni accès fichiers, vérification d'intégrité, révision complète de `docs/MODELE-MENACE.md`, jamais téléchargé par Utsushi, #15).
+- **Dépendances** : F.1 à F.5 stabilisés, confinement D10 ; lot dédié séparé avec révision de `docs/MODELE-MENACE.md` avant tout mécanisme de module externe.
+- **Hors périmètre** : DVD / Blu-ray / menus, flux réseau / IPTV sur TS (`CADRAGE.md:55`), téléchargement automatique de codecs, filtres DirectShow (`CADRAGE.md:55`).
+- **Critères** :
+  - **CF19** GIVEN un fichier `ZZ-TEST-ancien.avi` (H.264 + PCM) WHEN il est ouvert THEN il est lu dans `utsushi-decode` sans charger de codec tiers non autorisé (liste blanche MFT, menace 6).
+  - **CF20** *(erreur, droits et intégrité)* GIVEN un module optionnel absent, corrompu ou qui tente d'ouvrir un fichier par chemin ou un socket réseau WHEN un fichier DTS est ouvert THEN le lecteur refuse proprement le format ou tue le processus isolé, zéro socket (C18), principal vivant.
+  - **CF21** *(erreur, flux hostile)* GIVEN un fichier MPEG-TS synthétique sans paquet de synchronisation valide sur 1 Mio WHEN il est sondé THEN la sonde s'arrête sur borne (`CorruptMedia` / `LimitExceeded`) en moins de 100 ms.
+- **Alternatives écartées** :
+  - Charger automatiquement les filtres DirectShow ou codecs tiers installés sur Windows (menace 6 de `MODELE-MENACE.md`, vecteur connu de détournement de DLL et d'instabilité).
+  - Embarquer un décodeur DTS/TrueHD dans le binaire Utsushi (contraire à la décision #15 sur les brevets).
+
+---
+
+## 4. Sécurité et vie privée (RGPD)
+
+### 4.1 Sécurité par conception
+
+#### Placement des parseurs, canal inter-processus et prérequis D10
+
+- **Où tourne chaque parseur (à trancher explicitement avant F.2)** :
+  - **Sonde d'en-têtes (F.1)** : dans **`utsushi-analyze`** (poignée en lecture seule C14, résultat `Probe` <= 16 Kio sur l'IPC existant).
+  - **Démultiplexage continu (paquets vidéo/audio pour la lecture)** :
+    - *Voie 1 (conforme #16 `docs/CADRAGE.md:71`)* : les parseurs/démultiplexeurs Rust tournent dans **`utsushi-analyze`**. Le protocole IPC de contrôle existant **ne peut pas transporter les paquets média** : il borne toute trame hors `Probe` à `MAX_CONTROL_FRAME_LEN` = **256 octets** (`docs/IPC.md:11`) et passe par le principal. Cette voie exige donc de **définir un canal de données dédié `utsushi-analyze` -> `utsushi-decode`** (tampon circulaire en mémoire partagée borné ou tube de paquets dédié, à spécifier et versionner avant F.2).
+    - *Voie 2 (alternative)* : le démultiplexeur (Rust ou MF) tourne dans **`utsushi-decode`** (comme `IMFSourceReader` pour MP4 aujourd'hui), ce qui évite un canal inter-fils mais déroge à la répartition stricte de #16 et nécessite une validation explicite.
+  - **Décodeurs (MFT vidéo/audio, `oxideav-ac3`, Symphonia audio, éventuel Opus/`rav1d`)** : dans **`utsushi-decode`**.
+- **Confinement D10 obligatoire avant exposition** : le confinement **AppContainer (D10, `docs/LOT-2.md:48`)** est requis avant d'exposer les nouveaux parseurs et décodeurs (F.2+) à des formats non fiables, sous le seuil de performance fixé par D10.
+- **Tests de sécurité exigés** :
+  - tests automatisés prouvant le **refus d'accès disque par chemin** et le **refus d'ouverture de socket réseau** dans les processus confinés (`utsushi-analyze` et `utsushi-decode`) ;
+  - tests automatisés vérifiant l'application de la **liste blanche des MFT** (menace 6 : refus d'une MFT tierce ou non listée).
+
+#### Budgets chiffrés, résilience et fuzzing
+
+- **Budgets chiffrés (plafonds initiaux, à contrôler par tests)** :
+  - **CPU / temps** : sonde <= 100 ms ; garde-fou `NoFrame` du principal (20 s sans image, 2 s pour une fence, `docs/DECODAGE.md:47`) ;
+  - **RAM** : <= 16 Mio par sonde (`utsushi-analyze`), <= 32 Mio par file/tampon de paquets ;
+  - **Index et structures** : profondeur d'imbrication <= 32 niveaux (EBML/ISO BMFF), index (cues/stbl) <= 8 Mio ou <= 100 000 entrées, pistes <= 64, chapitres <= 128 (`docs/IPC.md`) ;
+  - **Paquets et files d'attente** : paquet vidéo <= 16 Mio, paquet audio <= 1 Mio ; files d'attente bornées (<= 64 paquets vidéo, <= 128 paquets audio) avec contre-pression, sans allocation illimitée.
+- **Annulation et redémarrage** : tests dédiés couvrant l'annulation en cours de sonde ou de lecture (fermeture du tube, dépassement de délai) et le redémarrage propre du processus fils après crash ou arrêt forcé, sans fuite de poignée.
+- **Séparation corpus de régression / fuzzing** :
+  1. **Corpus de régression** (exécuté en CI à chaque PR, déterministe, >= 50 cas synthétiques mutés par conteneur, sur le modèle de `corpus.rs`) ;
+  2. **Campagnes de fuzzing (`cargo-fuzz`)** sur trois cibles séparées : (a) **parseurs / démultiplexeurs** (EBML, ISO BMFF, OGG, FLAC, MP3, TS, et `oxideav-ac3`), (b) **adaptateur MFT** (conversion Annex B, paramètres codec, paquets tronqués/désordonnés, flush/drain), (c) **messages IPC** (`utsushi-ipc`) ;
+  3. **Invariants vérifiables** : 0 panique, 0 dépassement des budgets CPU/RAM/index/paquets/files, erreur typée ou arrêt propre du fils, 0 fuite de poignée, principal réactif.
+
+| Frontière / composant | Qui appelle | Données reçues | Si détourné / mesure |
+|---|---|---|---|
+| **Sonde et parseurs (`utsushi-analyze`)** | Principal (poignée lecture seule, C14) | Octets bruts des conteneurs (EBML/MKV, ISO BMFF, OGG, FLAC, MP3, AVI, TS) | Processus confiné sans aucun droit (**AppContainer D10 requis avant F.2+** ; tests de refus disque/réseau). Budgets chiffrés ci-dessus, pièces jointes ignorées. Tout champ renvoyé est revalidé par le principal (`Message::validate`, `docs/IPC.md:67`). |
+| **Canal analyse -> décodage (si démux dans `utsushi-analyze`)** | `utsushi-analyze` vers `utsushi-decode` | Paquets élémentaires bornés (vidéo <= 16 Mio, audio <= 1 Mio) | Canal de données dédié distinct du tube de contrôle IPC (qui plafonne à 256 octets hors `Probe`, `docs/IPC.md:11`). Files bornées avec contre-pression et revalidation côté `utsushi-decode`. |
+| **Décodeurs vidéo et audio (`utsushi-decode`)** | Principal (poignée lecture seule) ou canal analyse -> décodage | Flux élémentaires ou conteneurs pour MFT système, `oxideav-ac3`, Symphonia audio, éventuel `rav1d` | Processus confiné (**AppContainer D10**, `SetDefaultDllDirectories` C17), tests de refus disque/réseau et **liste blanche explicite des MFT** testée (menace 6 : aucun codec tiers inconnu). Aucun texte brut ni chemin ne sort du processus. |
+| **Métadonnées (tags audio/vidéo)** | Fichiers média non fiables | Titres, artistes, albums, noms de pistes, pochettes | **Tags bornés et assainis en mémoire seulement** (`Title::sanitized`, `docs/IPC.md:50`), refusés si invalides côté principal, affichés uniquement en texte brut (Slint), jamais journalisés. **Pochettes ignorées** ; **D16 maintenue pour SMTC** (aucune publication). |
+| **Chaîne de livraison** | Dépendances Cargo | Nouvelles crates éventuelles | Validation **une par une** par l'utilisateur (D9), `cargo deny check` (licences fermées, advisories), comptage `unsafe` documenté comme en S1. |
+
+Révisions documentaires obligatoires avant implémentation :
+- `docs/MODELE-MENACE.md` : ajouter les nouveaux conteneurs/décodeurs dans « Entrées non fiables » (en particulier tags ID3/Vorbis, flux TS sans index) et, si F.6 introduit un module externe, une menace dédiée (intégrité du module, confinement).
+
+### 4.2 Vie privée (RGPD) - les cinq questions
+
+L'élargissement des formats **n'introduit aucune nouvelle donnée personnelle stockée sur disque** :
+
+| Traitement | Quelle donnée | Pourquoi | Qui la voit | Combien de temps | Comment l'effacer |
+|---|---|---|---|---|---|
+| **Lecture de nouveaux formats vidéo et audio** | Chemin du fichier (récents, reprise HMAC), comme aujourd'hui pour MP4 (`docs/DONNEES-LOCALES.md`) | Retrouver ses fichiers et reprendre la lecture | L'utilisateur, localement ; aucun réseau (C18) | Récents : 10 entrées ; reprise : 365 j (existant) | Effacer l'historique, effacer la reprise, effacer toutes les données ; **aucune écriture en mode privé (C26) ni dans les dossiers exclus (2.7)** |
+| **Métadonnées embarquées (tags titre, artiste, album, chapitres)** | Chaînes issues du fichier (potentiellement personnelles : enregistrement vocal, vidéo familiale) | Affichage à l'écran pendant la lecture (si activé) | Processus d'analyse et principal, **en mémoire seulement** | Durée d'ouverture du fichier | Fermeture du fichier ; **jamais écrit sur disque, jamais journalisé (C29), jamais publié dans SMTC tant que D16 s'applique** |
+| **Absence d'extension codec (HEVC, AV1, VP9)** | Code d'erreur typé (`SystemExtensionMissing`), sans chemin ni nom de fichier | Informer l'utilisateur | L'utilisateur (et journal local si événement fixe sans chemin) | Rotation du journal (32 Kio) | Effacement du journal ; jamais écrit en mode privé ; **aucun appel réseau** pour vérifier ou télécharger l'extension (C18) |
+
+Vérification : aucune nouvelle catégorie de donnée persistée. Le seul point de vigilance RGPD est le traitement ultérieur des **tags audio** (notamment leur publication éventuelle dans les contrôles système SMTC et les listes de lecture enregistrées), qui est déjà renvoyé au cadrage du lot son (`docs/LOT-2.md:50`, `:73`).
+
+---
+
+## 5. Points tranchés par l'utilisateur
+
+Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout » : les 7 options conseillées sont retenues telles quelles).
+
+1. **Périmètre de la première version (v1) sur les formats**
+   - *Option A* : F.1 + F.2 (MKV et MOV H.264/HEVC) + F.3 (articulation lot son D9/D20 : démarrage sur MP4 et fichiers audio seuls, playlists, seuils de performance et validation de chaque bibliothèque une par une ; FLAC, WAV, Vorbis, MP3, AAC stéréo via OS, AC-3/E-AC-3 conditionnels) + F.4 matériel (WebM, VP9/AV1/VP8) + F.5 (Opus RFC 7845, AAC 5.1/HE-AAC jusqu'à 6 ch max, ALAC) ; reporter **F.6** (AVI, TS/M2TS, FLV, MPEG-2) et le lot dédié aux modules externes (DTS, TrueHD) après la v1.
+   - *Option B* : inclure aussi F.6 (au moins AVI et TS via Media Foundation) dès la v1.
+   - **Conseil : Option A.** Elle couvre les principaux formats vidéo et audio courants (dont le 5.1 sur MP4/MKV et les fichiers audio seuls) tout en préservant le périmètre D9/D20 du lot son et sans alourdir la v1 avec des formats hérités ou des modules externes complexes.
+   - **Tranché le 2026-12-13 (D-F1) : option conseillée retenue** (Option A).
+
+2. **Démultiplexage MKV et MOV pour la vidéo (F.2) et placement des parseurs**
+   - *Option A* : démultiplexeur **Rust** (Symphonia ou crate EBML dédiée) qui extrait les paquets vidéo et alimente directement les décodeurs MFT Media Foundation (conforme à `CADRAGE.md:46` et à la séparation 3 processus ; exige de définir le canal analyse -> décodage si le démux reste dans `utsushi-analyze`, car l'IPC de contrôle plafonne à 256 octets, `docs/IPC.md:11`). Le Source Reader actuel (`crates/utsushi-media/src/source.rs:127`) ne prouve pas l'alimentation directe d'une MFT : un **micro-spike court** doit valider : formatage **Annex B**, transmission des **paramètres codec** (SPS/PPS/VPS), **ordre de décodage (DTS) et PTS**, **seek avec purge**, **fin de flux (drain/EOS)** et **sortie en texture GPU D3D11 (D2)**.
+   - *Option B* : confier le démultiplexage MKV/MOV à **Media Foundation** dans `utsushi-decode` (évite un canal inter-fils mais déroge à #16, élargit la surface C++ système et ne prépare pas macOS/Linux ; la prise en charge MF reste **à valider par conteneur et par version de Windows**).
+   - **Conseil : Option A** (avec micro-spike de validation complet en entrée de F.2 et définition du canal analyse -> décodage ; repli documenté sur B seulement après validation par conteneur et par version de Windows si le micro-spike échoue ou dépasse le seuil de performance).
+   - **Tranché le 2026-12-13 (D-F2) : option conseillée retenue** (Option A).
+
+3. **Décodage vidéo AV1, VP9 et VP8 (F.4, avec WebM)**
+   - *Option A* : **matériel système uniquement** via Media Foundation et les extensions Windows installées par l'utilisateur (textures GPU partagées sans retour CPU, D2, copie GPU via `CopySubresourceRegion`, `crates/utsushi-media/src/gpu.rs:220`, zéro dépendance C/ASM ; prouver l'accélération matérielle effective sur les profils et GPU visés ; confirmer avec l'utilisateur que #33 « avant tout AV1 », `docs/CADRAGE.md:87`, ne bloque que `rav1d` logiciel).
+   - *Option B* : matériel système + repli logiciel isolé `rav1d` pour AV1 sur les anciens GPU (exige de trancher #33 sur AGPL/ASM et d'ouvrir une exception à D2 avec transport mémoire partagée).
+   - **Conseil : Option A d'abord.** Garder l'option B pour plus tard uniquement si un besoin concret apparaît sur des postes sans décodage matériel AV1/VP9.
+   - **Tranché le 2026-12-13 (D-F3) : option conseillée retenue** (Option A).
+
+4. **Comblement des NO-GO du spike S1 : AAC 5.1 / HE-AAC et Opus (F.5)**
+   - *Option A* : **AAC 5.1 (6 canaux max) et HE-AAC via Media Foundation** dans `utsushi-decode` (respecte #15 sans brevets portés par Utsushi ; retirer toute promesse 7.1 car le décodeur AAC Microsoft plafonne à 6 canaux ; tester le masque de sortie et chaque canal avant downmix) ; **Opus via un micro-spike Rust pur** (sans C) contre MF, en validant 5.1 multistream, ordre des canaux, délai initial, pré-roll au seek et fin de flux (RFC 7845).
+   - *Option B* : laisser AAC > 2 canaux et Opus hors v1 tant que Symphonia ne les couvre pas tous les deux.
+   - **Conseil : Option A.** L'AAC 5.1 et l'Opus (WebM, MKV, audio seul) sont très répandus ; l'option A reste fidèle à #15 et à l'architecture hybride.
+   - **Tranché le 2026-12-13 (D-F4) : option conseillée retenue** (Option A).
+
+5. **Codecs propriétaires absents de l'OS (DTS, TrueHD) et mécanisme de module optionnel (F.6)**
+   - *Option A* : **refus propre avec message clair** en v1 ; le chargement de modules externes fera l'objet de **son propre lot dédié** (confinement, intégrité, révision `MODELE-MENACE.md`) après stabilisation du cœur.
+   - *Option B* : concevoir dès maintenant un protocole de module externe isolé fourni par l'utilisateur (#15).
+   - **Conseil : Option A.** Un mécanisme de plugin/module externe crée une frontière de sécurité majeure (confinement, intégrité, maintenance) qui exige son propre lot dédié et ne doit pas retarder MKV et le lot son.
+   - **Tranché le 2026-12-13 (D-F5) : option conseillée retenue** (Option A).
+
+6. **Comportement quand une extension Windows manque (HEVC, AV1, VP9, MPEG-2)**
+   - *Option A* : distinguer **extension absente confirmée** (message explicite traduit FR/EN nommant l'extension et la marche à suivre manuelle, sans lien réseau ni téléchargement automatique, C18 et #15), **profil ou GPU incompatible**, et **échec MFT** ; noter qu'un refus simulé ne prouve pas l'absence réelle de l'extension.
+   - *Option B* : proposer un bouton ouvrant le Microsoft Store (hors C18 strict, même déclenché par l'utilisateur).
+   - **Conseil : Option A.** Simple, transparent, diagnostic exact et 100 % conforme à la garantie « zéro réseau ».
+   - **Tranché le 2026-12-13 (D-F6) : option conseillée retenue** (Option A).
+
+7. **Métadonnées audio (tags titre / artiste / album et pochettes)**
+   - *Option A* : **tags bornés et assainis en mémoire seulement** (`Title::sanitized`, `docs/IPC.md:50`), **pochettes ignorées**, **D16 maintenue pour SMTC** (aucune publication aux contrôles système ; la question SMTC reste au lot son).
+   - *Option B* : décoder aussi les pochettes embarquées (exige un décodeur d'images sûr isolé dans `utsushi-analyze` et des bornes de taille).
+   - **Conseil : Option A.** Évite d'ouvrir immédiatement une surface d'attaque d'analyseurs d'images (JPEG/PNG) et préserve D16 avant le cadrage complet du lot son.
+   - **Tranché le 2026-12-13 (D-F7) : option conseillée retenue** (Option A).
+
+---
+
+## Non vérifié
+
+- **Extraction de paquets vidéo par Symphonia 0.6.1** (`isomp4` / `mkv`) et alimentation directe d'une MFT Media Foundation H.264/HEVC (Annex B, paramètres codec, DTS/PTS, seek avec purge, fin de flux, sortie GPU D3D11 ; `crates/utsushi-media/src/source.rs:127` utilise `IMFSourceReader` et ne le prouve pas ; déjà noté non vérifié dans `docs/CADRAGE.md:237,245`).
+- **Repli Media Foundation pour MKV et MOV** : prise en charge et comportement non vérifiés par conteneur et par version de Windows.
+- **Décodage matériel effectif VP9, AV1 et décodage AAC 5.1 / HE-AAC (<= 6 ch) via Media Foundation** dans `utsushi-decode` (masque de canaux, vérification par canal avant downmix, profils et GPU cibles non mesurés dans le dépôt ; seul H.264 et HEVC ont été mesurés au lot 1).
+- **Détection d'absence réelle d'extension système (HEVC, AV1, VP9)** sur un poste effectivement dépourvu de l'extension (un refus simulé ne prouve que le parcours d'erreur).
+- **Statut exact d'Opus dans Symphonia** (absent de 0.6.1 selon S1 ; présent mais non évalué sur `master` selon `docs/CADRAGE.md:227`) et conformité RFC 7845 (5.1 multistream, ordre des canaux, délai initial, pré-roll au seek, fin de flux) des crates Rust pures alternatives.
+- **Statut juridique des brevets** (notamment AC-3, E-AC-3, MPEG-2, MPEG-4 Part 2, et toute utilisation hors OS d'AAC) : aucun avis juridique n'a été rendu (`docs/CADRAGE.md:69,243`).
+- **Cause de l'écart de 22 dB d'`oxideav-ac3`** sur du bruit rose et de la voix (`spikes/s1-audio/RAPPORT.md:22,75`) et sa robustesse face au fuzzing (`RAPPORT.md:67`).
+- **Maturité, performances et comptage exact de l'ASM de `rav1d`** et portée exacte de #33 « avant tout AV1 » (`docs/CADRAGE.md:87,240,245`).
+- **Comportement sur macOS (VideoToolbox) et Linux (VA-API)** : hors périmètre immédiat (Windows d'abord, #14).
