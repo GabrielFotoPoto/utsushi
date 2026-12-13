@@ -205,13 +205,14 @@ impl<B: SmtcBackend> Smtc<B> {
         }
     }
 
-    /// Applique `snapshot` aux contrôles système s'il a changé ; ne mémorise l'état qu'après succès.
+    /// Applique `snapshot` aux contrôles système s'il a changé ; réinitialise l'état mémorisé en cas d'échec.
     pub fn apply(&mut self, snapshot: &SmtcSnapshot) {
         if self.last.as_ref() == Some(snapshot) {
             return;
         }
-        if self.try_apply(snapshot).is_ok() {
-            self.last = Some(snapshot.clone());
+        match self.try_apply(snapshot) {
+            Ok(()) => self.last = Some(snapshot.clone()),
+            Err(_) => self.last = None,
         }
     }
 
@@ -402,6 +403,27 @@ mod tests {
         assert!(!smtc.backend.enabled);
         assert!(smtc.backend.cleared);
         assert_eq!(smtc.backend.title, None);
+    }
+
+    #[test]
+    fn given_partial_failure_on_exclusion_when_exclusion_cleared_then_controls_are_reenabled() {
+        let mut smtc = Smtc::from_backend(FakeSmtc::default());
+        let playing = compute_snapshot(false, false, true, true, false, "Lecture vidéo");
+        smtc.apply(&playing);
+
+        // Échec partiel : désactivation réussie, effacement du titre en échec.
+        let excluded = compute_snapshot(false, true, true, true, false, "Lecture vidéo");
+        smtc.backend.fail_clear = true;
+        smtc.apply(&excluded);
+        assert!(!smtc.backend.enabled);
+        assert_eq!(smtc.backend.status, Some(PlaybackState::Closed));
+
+        // Retour à l'état normal sans échec : les contrôles doivent être réactivés.
+        smtc.backend.fail_clear = false;
+        smtc.apply(&playing);
+        assert!(smtc.backend.enabled);
+        assert_eq!(smtc.backend.status, Some(PlaybackState::Playing));
+        assert_eq!(smtc.backend.title.as_deref(), Some("Lecture vidéo"));
     }
 
     #[test]
