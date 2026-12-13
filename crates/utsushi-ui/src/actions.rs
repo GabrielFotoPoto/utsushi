@@ -39,10 +39,13 @@ pub enum ActionId {
     OpenLocation,
     /// Fermer le fichier sans quitter le lecteur (2.4, C84).
     CloseFile,
-    /// Sauts de 30 s et de 5 min (sous-lot 2.3, D14 : pas fixes).
+    /// Vitesse de lecture suivante dans la liste des neuf valeurs (2.11).
     Faster,
+    /// Vitesse de lecture précédente (2.11).
     Slower,
+    /// Retour à la vitesse normale, 1x (2.11).
     NormalRate,
+    /// Sauts de 30 s et de 5 min (sous-lot 2.3, D14 : pas fixes).
     ForwardMedium,
     BackMedium,
     ForwardLong,
@@ -544,6 +547,56 @@ mod tests {
         assert_eq!(table.resolve(key(KeyCode::Enter, Modifiers::ALT), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(Input::gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(key(KeyCode::Char(','), Modifiers::CTRL), none), Some(ActionId::Preferences));
+    }
+
+    #[test]
+    fn given_the_speed_keys_when_resolved_then_ctrl_shift_up_down_and_enter_drive_the_speed_and_nothing_else() {
+        let table = table();
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let expected = [
+            (KeyCode::Up, ActionId::Faster),
+            (KeyCode::Down, ActionId::Slower),
+            (KeyCode::Enter, ActionId::NormalRate),
+        ];
+        for (code, action) in expected {
+            for state in [state(false, false), state(true, false), state(false, true)] {
+                assert_eq!(table.resolve(Input::Key(code, ctrl_shift), state), Some(action), "{code:?}");
+            }
+            // Les mêmes touches sans Ctrl, ou sans Maj, ne changent pas la vitesse (flèches : volume ou position).
+            let shift = Modifiers { ctrl: false, alt: false, shift: true };
+            for modifiers in [Modifiers::NONE, Modifiers::CTRL, shift, Modifiers::ALT] {
+                assert_ne!(table.resolve(Input::Key(code, modifiers), state(false, false)), Some(action), "{code:?}");
+            }
+            assert_eq!(table.inputs_of(action), [Input::Key(code, ctrl_shift)], "une seule entrée pour {action:?}");
+        }
+    }
+
+    #[test]
+    fn given_the_speed_keys_when_compared_to_every_other_binding_then_none_shares_them() {
+        for text in ["Ctrl+Shift+Up", "Ctrl+Shift+Down", "Ctrl+Shift+Enter"] {
+            let input = Input::parse(text).expect(text);
+            let holders: Vec<_> = DEFAULT_BINDINGS
+                .iter()
+                .chain(FULLSCREEN_BINDINGS.iter())
+                .filter(|entry| Input::parse(entry.0) == Some(input))
+                .map(|entry| entry.2)
+                .collect();
+            assert_eq!(holders.len(), 1, "{text} est lié plusieurs fois : {holders:?}");
+        }
+    }
+
+    #[test]
+    fn given_the_slint_arrow_and_return_keys_with_ctrl_and_shift_when_converted_then_they_reach_the_speed_actions() {
+        let table = table();
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for (key, action) in [
+            (slint::platform::Key::UpArrow, ActionId::Faster),
+            (slint::platform::Key::DownArrow, ActionId::Slower),
+            (slint::platform::Key::Return, ActionId::NormalRate),
+        ] {
+            let input = input_from_slint(&char::from(key).to_string(), ctrl_shift).expect("touche lue");
+            assert_eq!(table.resolve(input, state(false, false)), Some(action), "{key:?}");
+        }
     }
 
     #[test]

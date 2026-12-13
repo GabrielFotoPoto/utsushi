@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Lecture vidéo
 
-- Choix de la vitesse dans la barre et au clavier. Le lecteur annonce la vitesse effective et rétablit 1x à chaque ouverture. Aucun réglage enregistré.
+- Choix de la vitesse dans la barre et au clavier. Le lecteur annonce la vitesse effective, y compris quand le décodeur ne tient pas la vitesse demandée et que la lecture est ramenée à la vitesse mesurée, et rétablit 1x à chaque ouverture. Les vitesses s'écrivent selon la langue (0,25x en français, 0.25x en anglais). Aucun réglage enregistré.
 
 ### Corrections
 

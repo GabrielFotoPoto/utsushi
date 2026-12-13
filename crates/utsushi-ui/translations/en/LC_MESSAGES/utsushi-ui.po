@@ -450,3 +450,9 @@ msgstr "Speed limit: {}x"
 
 msgid "Vitesse : {}x"
 msgstr "Speed: {}x"
+
+msgid "{},{}"
+msgstr "{}.{}"
+
+msgid "{}x"
+msgstr "{}x"

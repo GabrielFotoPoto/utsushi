@@ -803,15 +803,7 @@ impl App {
                 }
             }
             Event::Position { us, serial } => self.model.borrow_mut().position(us, serial),
-            Event::Limited { percent, serial } => {
-                let mut model = self.model.borrow_mut();
-                if model.seek_serial() == serial && model.has_video() {
-                    model.rate = percent;
-                    let requested = model.requested_rate;
-                    drop(model);
-                    self.show_osd(OsdMessage::Limited { percent, requested });
-                }
-            }
+            Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
             Event::Ended => {
                 self.model.borrow_mut().ended();
                 self.leave_current();

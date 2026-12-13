@@ -36,12 +36,20 @@ impl Pacer {
         Pacer { anchor: None, rate_percent: 100, max_late_us }
     }
 
+    /// Vitesse appliquée, en pour cent de la vitesse normale.
+    pub fn rate_percent(&self) -> u32 {
+        self.rate_percent
+    }
+
+    /// Fixe la vitesse (25 - 400 %) et oublie l'origine : la prochaine image la fixe de nouveau.
     pub fn set_rate_percent(&mut self, percent: u32) {
         self.rate_percent = percent.clamp(25, 400);
         self.reset();
     }
 
-    /// Mesure sur une seconde de lecture continue, en amont de la décision de jeter une image tardive.
+    /// Mesure sur une seconde de lecture continue, en amont de la décision de jeter une image tardive : si les
+    /// images arrivent à une cadence qui tient moins de 95 % de la vitesse appliquée (au-dessus de 1x), la vitesse que
+    /// le décodeur tient réellement, en pour cent.
     pub fn sustainable_rate(&self, pts: i64, now: u64) -> Option<u32> {
         let (first_pts, first_now) = self.anchor?;
         let elapsed = now.checked_sub(first_now)?;
@@ -85,16 +93,75 @@ mod tests {
 
     const FRAME: i64 = 16_667;
 
-    #[test]
-    fn dix_secondes_de_video_a_vitesse_double_durent_cinq_secondes() {
+    /// Joue `seconds` secondes de vidéo à `fps` images par seconde sur une horloge simulée : chaque image est attendue
+    /// jusqu'à son échéance, plus `lateness(n)` microsecondes de retard de l'appelant. Rend la durée réelle écoulée
+    /// jusqu'à la dernière image montrée, et le nombre d'images jetées.
+    fn play(rate: u32, seconds: i64, fps: i64, lateness: impl Fn(i64) -> u64) -> (u64, u32) {
         let mut pacer = Pacer::default();
-        pacer.set_rate_percent(200);
-        assert_eq!(pacer.decide(0, 0), Decision::Show);
-        for n in 1..=600 {
-            let pts = n * 1_000_000 / 60;
-            assert_eq!(pacer.decide(pts, 0), Decision::Wait(Duration::from_micros(pts as u64 / 2)));
-            assert_eq!(pacer.decide(pts, pts as u64 / 2), Decision::Show);
+        pacer.set_rate_percent(rate);
+        let (mut now, mut last_shown, mut dropped) = (0_u64, 0_u64, 0);
+        for n in 0..seconds * fps {
+            let pts = n * 1_000_000 / fps;
+            loop {
+                match pacer.decide(pts, now) {
+                    Decision::Wait(wait) => now += wait.as_micros() as u64 + lateness(n),
+                    Decision::Show => {
+                        last_shown = now;
+                        break;
+                    }
+                    Decision::Drop => {
+                        dropped += 1;
+                        break;
+                    }
+                }
+            }
         }
+        (last_shown, dropped)
+    }
+
+    /// C70 (docs/LOT-2.md, 2.11) : tolérance de 5 % sur la durée, et au plus 1 image jetée sur 100 (borne choisie ici,
+    /// le cadrage dit seulement « sous une borne »).
+    const RATE_TOLERANCE_PERCENT: u64 = 5;
+    const MAX_DROPPED_PERCENT: u32 = 1;
+
+    #[test]
+    fn dix_secondes_de_video_a_vitesse_double_durent_cinq_secondes_a_5_pour_cent_pres_sans_images_jetees() {
+        let (elapsed, dropped) = play(200, 10, 60, |_| 0);
+        let expected = 5_000_000_u64;
+        assert!(
+            elapsed.abs_diff(expected) * 100 <= expected * RATE_TOLERANCE_PERCENT,
+            "durée {elapsed} us au lieu de {expected} us à 5 % près"
+        );
+        assert_eq!(dropped, 0, "une horloge sans retard ne jette rien");
+    }
+
+    #[test]
+    fn dix_secondes_de_video_a_vitesse_double_restent_dans_la_tolerance_avec_un_appelant_en_retard_de_quelques_ms() {
+        // Un appelant qui se réveille 2 ms trop tard à chaque attente : l'ancre est la première image, le retard ne
+        // s'accumule donc pas et la durée totale reste dans la tolérance, sans dépasser la borne d'images jetées.
+        let (elapsed, dropped) = play(200, 10, 60, |n| 1_000 + (n as u64 % 3) * 500);
+        let expected = 5_000_000_u64;
+        assert!(elapsed.abs_diff(expected) * 100 <= expected * RATE_TOLERANCE_PERCENT, "durée {elapsed} us");
+        assert!(dropped * 100 <= 600 * MAX_DROPPED_PERCENT, "{dropped} images jetées sur 600");
+    }
+
+    #[test]
+    fn les_autres_vitesses_de_la_liste_tiennent_aussi_la_tolerance() {
+        for rate in [25_u32, 50, 75, 100, 125, 150, 200, 300, 400] {
+            let (elapsed, dropped) = play(rate, 10, 60, |_| 0);
+            let expected = 10_000_000 * 100 / u64::from(rate);
+            assert!(elapsed.abs_diff(expected) * 100 <= expected * RATE_TOLERANCE_PERCENT, "{rate} % : {elapsed} us");
+            assert_eq!(dropped, 0, "{rate} %");
+        }
+    }
+
+    #[test]
+    fn la_vitesse_est_ramenee_aux_bornes_25_et_400() {
+        let mut pacer = Pacer::default();
+        pacer.set_rate_percent(1);
+        assert_eq!(pacer.rate_percent(), 25);
+        pacer.set_rate_percent(10_000);
+        assert_eq!(pacer.rate_percent(), 400);
     }
 
     #[test]

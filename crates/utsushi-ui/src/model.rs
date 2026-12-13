@@ -328,6 +328,8 @@ impl Model {
         self.seek_to(target_us)
     }
 
+    /// Vitesse demandée (bouton, touches), ramenée à 25 - 400 % : l'OSD dit « limite » quand elle l'a été. Sans vidéo
+    /// courante, ou sous un panneau, elle ne fait rien.
     pub fn set_rate(&mut self, requested: i32) -> Vec<Effect> {
         if !self.has_video() || self.preferences_open || self.notice.is_some() {
             return Vec::new();
@@ -340,15 +342,27 @@ impl Model {
         ]
     }
 
+    /// Le moteur a ramené la vitesse à `percent` parce que le décodeur ne tient pas `requested` (C72). La vitesse
+    /// affichée devient celle que le moteur applique, quel que soit le seek en cours. Un avis qui porte une autre
+    /// demande que l'actuelle est périmé : l'utilisateur a changé la vitesse depuis, le moteur a reçu ou va recevoir
+    /// la nouvelle demande, et l'avis ne dit plus rien de vrai.
+    pub fn limited(&mut self, percent: i32, requested: i32) -> Vec<Effect> {
+        if !self.has_video() || requested != self.requested_rate {
+            return Vec::new();
+        }
+        self.rate = percent.clamp(25, 400);
+        vec![Effect::Osd(OsdMessage::Limited { percent: self.rate, requested })]
+    }
+
     /// L'unique exécution d'une action, quelle que soit son origine (touche, geste, bouton).
     pub fn perform(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
             ActionId::Faster | ActionId::Slower => {
                 let steps = [25, 50, 75, 100, 125, 150, 200, 300, 400];
                 let next = if action == ActionId::Faster {
-                    steps.into_iter().find(|&v| v > self.rate).unwrap_or(401)
+                    steps.into_iter().find(|&v| v > self.requested_rate).unwrap_or(401)
                 } else {
-                    steps.into_iter().rev().find(|&v| v < self.rate).unwrap_or(24)
+                    steps.into_iter().rev().find(|&v| v < self.requested_rate).unwrap_or(24)
                 };
                 self.set_rate(next)
             }
@@ -1332,6 +1346,138 @@ mod tests {
 
     fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
         effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+    }
+
+    #[test]
+    fn given_a_video_when_faster_is_performed_then_the_speed_climbs_the_nine_steps_and_the_engine_is_told() {
+        let mut m = playing_model();
+        let mut seen = vec![m.rate];
+        for _ in 0..4 {
+            let effects = m.perform(ActionId::Faster);
+            assert!(effects.contains(&Effect::Rate(m.rate)), "{effects:?}");
+            seen.push(m.rate);
+        }
+        assert_eq!(seen, [100, 125, 150, 200, 300]);
+        assert_eq!(osds(&m.perform(ActionId::Faster)), [OsdMessage::Rate { percent: 400, bounded: false }]);
+    }
+
+    #[test]
+    fn given_the_top_speed_when_faster_is_performed_then_it_stays_at_400_and_the_osd_says_the_limit() {
+        let mut m = playing_model();
+        m.set_rate(400);
+        let effects = m.perform(ActionId::Faster);
+        assert_eq!(m.rate, 400, "400 ne monte pas à 401");
+        assert_eq!(m.requested_rate, 400);
+        assert!(effects.contains(&Effect::Rate(400)), "{effects:?}");
+        assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 400, bounded: true }]);
+    }
+
+    #[test]
+    fn given_a_video_when_slower_is_performed_then_the_speed_descends_the_nine_steps() {
+        let mut m = playing_model();
+        let mut seen = vec![m.rate];
+        for _ in 0..3 {
+            let effects = m.perform(ActionId::Slower);
+            assert!(effects.contains(&Effect::Rate(m.rate)), "{effects:?}");
+            seen.push(m.rate);
+        }
+        assert_eq!(seen, [100, 75, 50, 25]);
+    }
+
+    #[test]
+    fn given_the_lowest_speed_when_slower_is_performed_then_it_stays_at_25_and_the_osd_says_the_limit() {
+        let mut m = playing_model();
+        m.set_rate(25);
+        let effects = m.perform(ActionId::Slower);
+        assert_eq!(m.rate, 25, "25 ne descend pas à 24");
+        assert_eq!(m.requested_rate, 25);
+        assert!(effects.contains(&Effect::Rate(25)), "{effects:?}");
+        assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 25, bounded: true }]);
+    }
+
+    #[test]
+    fn given_a_speed_between_two_steps_when_faster_or_slower_then_the_next_listed_step_is_taken() {
+        let mut m = playing_model();
+        m.set_rate(130);
+        m.perform(ActionId::Faster);
+        assert_eq!(m.rate, 150);
+        m.set_rate(130);
+        m.perform(ActionId::Slower);
+        assert_eq!(m.rate, 125);
+    }
+
+    #[test]
+    fn given_any_speed_when_normal_rate_is_performed_then_it_is_back_to_1x_with_its_osd() {
+        for start in [25, 400, 130] {
+            let mut m = playing_model();
+            m.set_rate(start);
+            let effects = m.perform(ActionId::NormalRate);
+            assert_eq!((m.rate, m.requested_rate), (100, 100));
+            assert!(effects.contains(&Effect::Rate(100)), "{effects:?}");
+            assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 100, bounded: false }]);
+        }
+    }
+
+    #[test]
+    fn given_no_video_or_a_panel_when_a_speed_action_is_performed_then_nothing_changes_and_nothing_is_sent() {
+        let mut empty = model();
+        for action in [ActionId::Faster, ActionId::Slower, ActionId::NormalRate] {
+            assert!(empty.perform(action).is_empty(), "{action:?} sans vidéo");
+        }
+        assert_eq!(empty.rate, 100);
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        for action in [ActionId::Faster, ActionId::Slower, ActionId::NormalRate] {
+            assert!(m.perform(action).is_empty(), "{action:?} sous les préférences");
+        }
+        assert_eq!(m.rate, 100);
+    }
+
+    #[test]
+    fn given_the_speed_keys_when_pressed_then_the_model_changes_the_speed_through_the_table() {
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let mut m = playing_model();
+        let effects = m.handle(Input::Key(KeyCode::Up, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 125);
+        assert!(effects.contains(&Effect::Rate(125)), "{effects:?}");
+        m.handle(Input::Key(KeyCode::Down, ctrl_shift), Duration::ZERO);
+        m.handle(Input::Key(KeyCode::Down, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 75);
+        m.handle(Input::Key(KeyCode::Enter, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 100);
+    }
+
+    #[test]
+    fn given_a_limited_speed_when_the_engine_reports_it_then_the_displayed_speed_is_the_applied_one_whatever_the_seek()
+    {
+        let mut m = playing_model();
+        m.set_rate(400);
+        // Un seek part, puis l'avis du moteur arrive : le numéro de seek ne le rend pas périmé.
+        m.seek_absolute(10_000_000);
+        let effects = m.limited(200, 400);
+        assert_eq!((m.rate, m.requested_rate), (200, 400));
+        assert_eq!(osds(&effects), [OsdMessage::Limited { percent: 200, requested: 400 }]);
+    }
+
+    #[test]
+    fn given_a_limit_notice_for_an_older_request_when_it_arrives_then_it_is_ignored() {
+        let mut m = playing_model();
+        m.set_rate(400);
+        m.set_rate(100);
+        assert!(m.limited(200, 400).is_empty(), "le moteur a déjà reçu la demande à 1x");
+        assert_eq!((m.rate, m.requested_rate), (100, 100));
+        let mut closed = model();
+        assert!(closed.limited(200, 400).is_empty(), "sans vidéo");
+        assert_eq!(closed.rate, 100);
+    }
+
+    #[test]
+    fn given_a_limited_speed_when_faster_is_performed_then_the_steps_start_from_the_request() {
+        let mut m = playing_model();
+        m.set_rate(300);
+        m.limited(150, 300);
+        m.perform(ActionId::Faster);
+        assert_eq!((m.rate, m.requested_rate), (400, 400), "plus vite que la demande, pas que la vitesse réelle");
     }
 
     #[test]
