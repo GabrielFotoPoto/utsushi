@@ -68,10 +68,12 @@ pub enum ActionId {
     EndChoiceConfirm,
     /// Choix de fin ouvert : Échap ferme sans changer l'action.
     CloseEndChoice,
+    /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
+    ToggleBitrate,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 36] = [
+    pub const ALL: [ActionId; 37] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -108,6 +110,7 @@ impl ActionId {
         ActionId::EndChoiceRight,
         ActionId::EndChoiceConfirm,
         ActionId::CloseEndChoice,
+        ActionId::ToggleBitrate,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -149,6 +152,7 @@ impl ActionId {
             ActionId::EndChoiceRight => "end-choice-right",
             ActionId::EndChoiceConfirm => "end-choice-confirm",
             ActionId::CloseEndChoice => "close-end-choice",
+            ActionId::ToggleBitrate => "toggle-bitrate",
         }
     }
 
@@ -404,7 +408,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 40] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 41] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -446,6 +450,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 40] = [
     ("Right", Context::EndChoiceShown, "end-choice-right"),
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
+    ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).

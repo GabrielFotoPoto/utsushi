@@ -85,6 +85,12 @@ msgstr "+{} s"
 msgid "-{} s"
 msgstr "-{} s"
 
+msgid "Débit : {} kb/s"
+msgstr "Débit : {} kb/s"
+
+msgid "Débit : -"
+msgstr "Débit : -"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 
@@ -522,3 +528,6 @@ msgstr "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas chang�
 
 msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
 msgstr "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+
+msgid "Lecture vidéo"
+msgstr "Lecture vidéo"

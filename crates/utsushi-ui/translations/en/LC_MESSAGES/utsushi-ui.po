@@ -85,6 +85,12 @@ msgstr "+{} sec"
 msgid "-{} s"
 msgstr "-{} sec"
 
+msgid "Débit : {} kb/s"
+msgstr "Bit rate: {} kb/s"
+
+msgid "Débit : -"
+msgstr "Bit rate: -"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "On-screen messages (+5 sec, speed, bit rate) are unavailable on this computer. Playback continues normally."
 
@@ -522,3 +528,6 @@ msgstr "B ({}) is past the file duration ({}). Markers unchanged."
 
 msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
 msgstr "A ({}) is too close to the end ({}): the loop cannot restart there. Markers unchanged."
+
+msgid "Lecture vidéo"
+msgstr "Video playback"
