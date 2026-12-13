@@ -10,7 +10,9 @@ use std::io;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HLOCAL, LocalFree, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, HLOCAL, LocalFree, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -21,7 +23,7 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{PCWSTR, PWSTR};
@@ -256,6 +258,16 @@ fn client_is_trusted(pipe: &Handle, session: u32) -> bool {
     Standing::of_process(pid).is_some_and(|standing| standing.is_trusted_in(session))
 }
 
+/// Le client a fermé son bout du tube (`ERROR_BROKEN_PIPE`). Tout autre résultat, y compris une erreur inattendue, compte
+/// comme « présent » : on ne refuse pas une commande valide sur un doute.
+fn client_hung_up(pipe: &Handle) -> bool {
+    // SAFETY : tube connecté ; aucun tampon n'est demandé, seul l'état de la connexion est lu.
+    match unsafe { PeekNamedPipe(pipe.0, None, 0, None, None, None) } {
+        Ok(()) => false,
+        Err(error) => pipe_io::os_error(&error) == ERROR_BROKEN_PIPE,
+    }
+}
+
 /// Traite une connexion. `false` : l'arrêt a été demandé.
 fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, pauses: Pauses) -> bool {
     let mut buffer = vec![0u8; MAX_MESSAGE + 1];
@@ -266,8 +278,10 @@ fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, 
                 if !pauses.before_take.is_zero() && wait_or_stop(stop, pauses.before_take) {
                     return false;
                 }
+                // Un client qui a raccroché a ouvert le fichier lui-même (garde de sécurité écoulée) : ne rien prendre.
                 // Un incident dans le traitement de la commande ne doit pas tuer le serveur : la commande est refusée.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false)
+                !client_hung_up(pipe)
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false)
             }
             Err(_) => false,
         },
