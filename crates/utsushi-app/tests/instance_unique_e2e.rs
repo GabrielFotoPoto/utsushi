@@ -243,6 +243,8 @@ fn given_a_player_whose_server_answers_after_2_s_when_launched_again_then_the_se
         close(&mut second, hwnd);
     }
     let first_alive = first.try_wait().unwrap().is_none();
+    // La suite (ouvrir b) part de l'instance après l'écriture de la réponse : on lui laisse le temps de s'exécuter.
+    std::thread::sleep(Duration::from_millis(1500));
     close(&mut first, first_window);
     let recents = env.data("recent.dat").expect("récents de l'instance");
 
@@ -250,4 +252,35 @@ fn given_a_player_whose_server_answers_after_2_s_when_launched_again_then_the_se
     assert!(waited >= Duration::from_millis(2500), "{waited:?}");
     assert!(first_alive, "l'instance reste ouverte");
     assert!(contains(&recents, MARKER_A) && contains(&recents, MARKER_B), "l'instance a ouvert b");
+}
+
+#[test]
+#[ignore = "fenêtres réelles, GPU et fils construits (scripts/verify.ps1)"]
+fn given_a_player_that_does_not_answer_when_launched_again_then_the_second_process_opens_nothing_and_exits_with_an_error()
+ {
+    let env = Env::new();
+    let (a, b) = (env.video(MARKER_A), env.video(MARKER_B));
+
+    // Crochet de développement : le fil du tube n'écrit sa réponse qu'à 3,5 s ; le second lancement a une garde de 1 s
+    // (30 s dans la version livrée). Il ne doit ouvrir ni seul ni par l'instance : code non nul, aucune fenêtre, et à la
+    // reprise du serveur la réponse n'arrive à personne, donc l'instance n'ouvre rien non plus.
+    let mut first = env.launch_with_env(&[], &[("UTSUSHI_TEST_DECISION_DELAY_MS", "3500")], &[&a]);
+    let first_window = wait_window(&first);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let mut second = env.launch_with_env(&[], &[("UTSUSHI_TEST_DECISION_GUARD_MS", "1000")], &[&b]);
+    let code = wait_exit(&mut second, Duration::from_secs(8));
+    if code.is_none() {
+        let hwnd = wait_window(&second);
+        close(&mut second, hwnd);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let first_alive = first.try_wait().unwrap().is_none();
+    close(&mut first, first_window);
+    let recents = env.data("recent.dat").expect("récents de l'instance");
+
+    assert_eq!(code, Some(3), "sans réponse : message et code non nul, sans ouvrir");
+    assert!(first_alive, "l'instance reste ouverte");
+    assert!(contains(&recents, MARKER_A), "l'instance garde son fichier");
+    assert!(!contains(&recents, MARKER_B), "personne n'a ouvert b");
 }

@@ -106,13 +106,13 @@ pub fn finish(
         Some(Fail::Timeout)
     };
     if let Some(reason) = outcome {
+        let mut transferred = 0u32;
         // SAFETY : annule l'opération portée par cet `OVERLAPPED`, puis attend qu'elle soit terminée.
-        unsafe {
+        let late = unsafe {
             let _ = CancelIoEx(file, Some(std::ptr::from_ref(overlapped)));
-            let mut ignored = 0u32;
-            let _ = GetOverlappedResult(file, overlapped, &mut ignored, true);
-        }
-        return Err(reason);
+            GetOverlappedResult(file, overlapped, &mut transferred, true)
+        };
+        return settle(reason, late.map(|()| transferred).map_err(|error| os_error(&error)));
     }
     let mut transferred = 0u32;
     // SAFETY : l'opération est terminée (événement signalé).
@@ -121,6 +121,11 @@ pub fn finish(
         Err(error) if os_error(&error) == ERROR_OPERATION_ABORTED => Err(Fail::Stopped),
         Err(error) => Err(Fail::Os(os_error(&error))),
     }
+}
+
+/// Le sort d'une opération annulée à l'échéance : ETAPE A (rouge), le résultat final est ignoré comme autrefois.
+fn settle(reason: Fail, _late: Result<u32, WIN32_ERROR>) -> Result<u32, Fail> {
+    Err(reason)
 }
 
 fn overlapped_with(event: &Handle) -> OVERLAPPED {
@@ -179,4 +184,29 @@ pub fn accept(pipe: &Handle, stop: &Handle) -> Result<(), Fail> {
 /// Échéance à `after` d'aujourd'hui.
 pub fn deadline_in(after: Duration) -> Instant {
     Instant::now() + after
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_an_operation_that_completed_while_being_cancelled_when_settled_then_its_result_counts() {
+        // Revue T2 : un envoi qui aboutit pendant l'annulation à l'échéance a bien eu lieu ; le client ne doit pas le
+        // prendre pour un échec et ouvrir seul le fichier que l'instance a reçu.
+        assert_eq!(settle(Fail::Timeout, Ok(10)), Ok(10));
+        assert_eq!(settle(Fail::Stopped, Ok(1)), Ok(1));
+    }
+
+    #[test]
+    fn given_an_operation_really_cancelled_when_settled_then_the_reason_stays_a_certain_failure() {
+        assert_eq!(settle(Fail::Timeout, Err(ERROR_OPERATION_ABORTED)), Err(Fail::Timeout));
+        assert_eq!(settle(Fail::Stopped, Err(ERROR_OPERATION_ABORTED)), Err(Fail::Stopped));
+    }
+
+    #[test]
+    fn given_an_operation_that_failed_for_another_reason_when_settled_then_the_system_error_is_kept() {
+        let broken = WIN32_ERROR(109);
+        assert_eq!(settle(Fail::Timeout, Err(broken)), Err(Fail::Os(broken)));
+    }
 }

@@ -153,13 +153,24 @@ impl Listener {
 
     /// Sert le tube sur un fil dédié. `handler` reçoit chaque commande valide et dit si elle est prise en charge ; il
     /// s'exécute sur le fil du serveur, jamais en parallèle de lui-même, et doit rendre la main en moins de 2 s.
-    ///
-    /// **Ce fil décide seul** : c'est lui, et non l'interface, qui écrit la réponse du second lancement, un octet
-    /// (`ACCEPTED` : commande prise, elle sera exécutée ; `REFUSED` : abandonnée ou invalide, elle ne le sera jamais).
-    /// Le second lancement n'ouvre le fichier lui-même que sur `REFUSED`, tube rompu ou garde de sécurité (`client.rs`).
+    /// Variante sans exécution différée : voir [`Listener::serve_commit`] pour ce qui s'exécute après la réponse.
     pub fn serve<H>(self, handler: H) -> io::Result<Server>
     where
         H: Fn(Command) -> bool + Send + 'static,
+    {
+        self.serve_after(bool_handler(handler), Pauses::default())
+    }
+
+    /// Comme [`Listener::serve`], mais `handler` rend la **suite** à exécuter (`Some`) si la commande est prise.
+    ///
+    /// **Ce fil décide seul** : c'est lui, et non l'interface, qui écrit la réponse du second lancement, un octet
+    /// (`ACCEPTED` : prise ; `REFUSED` : abandonnée ou invalide, elle ne sera jamais exécutée). **La suite (ouvrir le
+    /// fichier) ne s'exécute qu'après l'écriture réussie de `ACCEPTED`** : si l'écriture échoue (client parti), la
+    /// commande est abandonnée et rien ne s'ouvre. Ainsi le fichier ne s'ouvre jamais sans que le second lancement ait
+    /// pu savoir qu'il est pris en charge, et celui-ci n'ouvre jamais seul une commande que l'instance a pu ouvrir.
+    pub fn serve_commit<H>(self, handler: H) -> io::Result<Server>
+    where
+        H: Fn(Command) -> Option<Commit> + Send + 'static,
     {
         self.serve_after(handler, Pauses::default())
     }
@@ -171,6 +182,15 @@ impl Listener {
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
+        self.serve_after(bool_handler(handler), Pauses { decision: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
+    }
+
+    /// Comme [`Listener::serve_commit`] avec le crochet de [`Listener::serve_with_decision_delay`].
+    #[cfg(debug_assertions)]
+    pub fn serve_commit_with_decision_delay<H>(self, handler: H, delay: Duration) -> io::Result<Server>
+    where
+        H: Fn(Command) -> Option<Commit> + Send + 'static,
+    {
         self.serve_after(handler, Pauses { decision: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
     }
 
@@ -181,12 +201,12 @@ impl Listener {
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
-        self.serve_after(handler, Pauses { before_take: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
+        self.serve_after(bool_handler(handler), Pauses { before_take: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
     }
 
     fn serve_after<H>(self, handler: H, pauses: Pauses) -> io::Result<Server>
     where
-        H: Fn(Command) -> bool + Send + 'static,
+        H: Fn(Command) -> Option<Commit> + Send + 'static,
     {
         let session = identity::current_session()?;
         let stop = std::sync::Arc::new(Handle::event()?);
@@ -196,6 +216,15 @@ impl Listener {
             .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler, pauses))?;
         Ok(Server { stop, thread: Some(thread) })
     }
+}
+
+/// Ce qui s'exécute après l'écriture réussie de « prise » (ouvrir le fichier).
+pub type Commit = Box<dyn FnOnce() + Send>;
+
+fn bool_handler<H: Fn(Command) -> bool + Send + 'static>(
+    handler: H,
+) -> impl Fn(Command) -> Option<Commit> + Send + 'static {
+    move |command| handler(command).then(|| Box::new(|| {}) as Commit)
 }
 
 /// Le serveur en marche : l'arrêter (ou le laisser tomber) ferme le tube et libère le nom.
@@ -220,7 +249,13 @@ fn access_list_text(owner: &Sid) -> io::Result<String> {
     Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NRNW;;;ME)", owner.to_text()?))
 }
 
-fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, session: u32, handler: &H, pauses: Pauses) {
+fn serve_loop<H: Fn(Command) -> Option<Commit>>(
+    pipe: &Handle,
+    stop: &Handle,
+    session: u32,
+    handler: &H,
+    pauses: Pauses,
+) {
     let mut errors = 0u32;
     loop {
         match pipe_io::accept(pipe, stop) {
@@ -269,10 +304,10 @@ fn client_hung_up(pipe: &Handle) -> bool {
 }
 
 /// Traite une connexion. `false` : l'arrêt a été demandé.
-fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, pauses: Pauses) -> bool {
+fn serve_one<H: Fn(Command) -> Option<Commit>>(pipe: &Handle, stop: &Handle, handler: &H, pauses: Pauses) -> bool {
     let mut buffer = vec![0u8; MAX_MESSAGE + 1];
     let read = pipe_io::read(pipe, &mut buffer, Some(stop), pipe_io::deadline_in(READ_TIMEOUT));
-    let reply = match read {
+    let verdict: Option<Commit> = match read {
         Ok(length) => match wire::decode(&buffer[..length]) {
             Ok(command) => {
                 if !pauses.before_take.is_zero() && wait_or_stop(stop, pauses.before_take) {
@@ -280,19 +315,27 @@ fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, 
                 }
                 // Un client qui a raccroché a ouvert le fichier lui-même (garde de sécurité écoulée) : ne rien prendre.
                 // Un incident dans le traitement de la commande ne doit pas tuer le serveur : la commande est refusée.
-                !client_hung_up(pipe)
-                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false)
+                if client_hung_up(pipe) {
+                    None
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(None)
+                }
             }
-            Err(_) => false,
+            Err(_) => None,
         },
         Err(Fail::Stopped) => return false,
         // Trop lent, trop grand (`ERROR_MORE_DATA`) ou rompu : jeté, avec une réponse négative si le client écoute encore.
-        Err(_) => false,
+        Err(_) => None,
     };
+    let accepted = verdict.is_some();
+    // ETAPE A (rouge) : la suite s'exécute avant l'écriture de la réponse, comme l'ouverture à la prise d'autrefois.
+    if let Some(commit) = verdict {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(commit));
+    }
     if !pauses.decision.is_zero() && wait_or_stop(stop, pauses.decision) {
         return false;
     }
-    let byte = [if reply { ACCEPTED } else { REFUSED }];
+    let byte = [if accepted { ACCEPTED } else { REFUSED }];
     if pipe_io::write(pipe, &byte, Some(stop), pipe_io::deadline_in(ACK_TIMEOUT)) == Err(Fail::Stopped) {
         return false;
     }

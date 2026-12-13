@@ -22,7 +22,7 @@ use std::io as std_io;
 pub use client::Outcome;
 pub use identity::Sid;
 pub use io::PipeName;
-pub use server::{CreateError, Listener, Server};
+pub use server::{Commit, CreateError, Listener, Server};
 use utsushi_ui::cmdline::Command;
 
 /// Ce que ce lancement doit faire une fois le canal consulté.
@@ -31,6 +31,9 @@ pub enum Acquired {
     Joined,
     /// Aucune instance : celle-ci le devient, le tube est réservé ; à servir quand la fenêtre est prête.
     Primary(Listener),
+    /// La commande a pu être reçue mais l'instance n'a rien décidé (garde de sécurité écoulée, ou tube rompu avant la
+    /// décision) : ne rien ouvrir, afficher un message et sortir avec un code non nul.
+    NoAnswer,
     /// Démarrer seul, sans canal ; le cas échéant, l'événement fixe à journaliser (jamais de chemin).
     Alone(Option<Notice>),
 }
@@ -95,6 +98,7 @@ impl Channel {
                 Outcome::Unreachable => return Acquired::Alone(Some(Notice::NotJoined)),
                 Outcome::Untrusted => return Acquired::Alone(Some(Notice::PipeRefused)),
                 Outcome::NotSent => return Acquired::Alone(None),
+                Outcome::NoAnswer => return Acquired::NoAnswer,
                 Outcome::NoInstance => match self.create_listener() {
                     Ok(listener) => return Acquired::Primary(listener),
                     Err(CreateError::Taken) => {}

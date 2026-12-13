@@ -356,7 +356,7 @@ fn given_the_default_deadlines_then_the_send_is_bounded_by_2_s_and_the_safety_gu
 }
 
 #[test]
-fn given_an_instance_that_never_answers_when_a_second_launch_happens_then_it_starts_alone_only_when_the_safety_guard_runs_out()
+fn given_an_instance_that_never_answers_when_a_second_launch_happens_then_it_opens_nothing_when_the_safety_guard_runs_out()
  {
     // Le tube existe et accepte, mais personne ne le sert : processus serveur figé. Ni 2 s ni aucun délai ordinaire
     // n'autorise à ouvrir : seule la garde de sécurité (raccourcie ici) le fait. Limite connue, voir `client.rs`.
@@ -365,12 +365,12 @@ fn given_an_instance_that_never_answers_when_a_second_launch_happens_then_it_sta
     let started = Instant::now();
     let outcome = channel.forward_within(&open_command(r"C:\ZZ-TEST.mp4", false), short_guard());
     let took = started.elapsed();
-    assert_eq!(outcome, Outcome::Unreachable);
+    assert_eq!(outcome, Outcome::NoAnswer, "aucune décision : il n'ouvre rien");
     assert!(took >= Duration::from_millis(1400) && took < Duration::from_secs(4), "{took:?}");
 }
 
 #[test]
-fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_starts_alone_when_the_safety_guard_runs_out()
+fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_opens_nothing_when_the_safety_guard_runs_out()
  {
     let channel = channel("c54-gele");
     let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
@@ -382,7 +382,7 @@ fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_st
         .unwrap();
     let started = Instant::now();
     let outcome = channel.forward_within(&open_command(r"C:\ZZ-TEST.mp4", false), short_guard());
-    assert_eq!(outcome, Outcome::Unreachable, "le serveur n'a rien décidé : garde de sécurité");
+    assert_eq!(outcome, Outcome::NoAnswer, "le serveur n'a rien décidé : garde de sécurité, rien ne s'ouvre");
     assert!(started.elapsed() < Duration::from_millis(3500), "{:?}", started.elapsed());
 }
 
@@ -546,7 +546,7 @@ fn given_an_abandoned_command_whose_answer_arrives_after_2_s_when_a_second_launc
 }
 
 #[test]
-fn given_a_server_that_dies_before_deciding_when_a_second_launch_happens_then_it_opens_alone_at_once() {
+fn given_a_server_that_dies_before_deciding_when_a_second_launch_happens_then_it_opens_nothing_and_says_so_at_once() {
     // Le tube existe et la commande est écrite, mais personne ne répond : le serveur meurt (le tube est fermé). Le
     // second lancement ne doit pas attendre la garde de sécurité : un tube rompu est une réponse.
     let channel = channel("tube-rompu");
@@ -558,7 +558,7 @@ fn given_a_server_that_dies_before_deciding_when_a_second_launch_happens_then_it
     let started = Instant::now();
     let outcome = channel.forward(&open_command(r"C:\ZZ-TEST.mp4", false));
     killer.join().unwrap();
-    assert_eq!(outcome, Outcome::Unreachable, "tube rompu avant toute décision : ouvrir seul");
+    assert_eq!(outcome, Outcome::NoAnswer, "tube rompu avant toute décision : le serveur a pu ouvrir, on n'ouvre rien");
     assert!(started.elapsed() < Duration::from_millis(1800), "{:?}", started.elapsed());
 }
 
@@ -612,6 +612,71 @@ fn given_a_client_that_waits_when_the_server_resumes_after_a_pause_then_the_comm
     let outcome = channel.forward(&open_command(r"C:\ZZ-TEST\c.mp4", false));
     assert_eq!(outcome, Outcome::Forwarded);
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+// --- La suite (ouvrir) ne s'exécute qu'après l'écriture réussie de « prise » (revue T2 de Sol) ------------------------
+
+/// Une instance dont l'interface (simulée) prend la commande aussitôt, dont le fil du serveur écrit sa réponse après
+/// `decision_delay`, et dont la **suite** (ouvrir le fichier) incrémente un compteur.
+#[cfg(debug_assertions)]
+fn instance_that_opens_after_reply(
+    tag: &str,
+    decision_delay: Duration,
+) -> (Channel, Server, Arc<std::sync::atomic::AtomicU32>) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let channel = channel(tag);
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let opened = Arc::new(AtomicU32::new(0));
+    let counter = opened.clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    let server = listener
+        .serve_commit_with_decision_delay(
+            move |_command| {
+                let counter = counter.clone();
+                utsushi_app::single::handoff::hand_over(Duration::from_millis(1200), &closing, |taker| {
+                    std::thread::spawn(move || {
+                        let _ = taker.take();
+                    });
+                    true
+                })
+                .then(|| {
+                    Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }) as utsushi_app::single::Commit
+                })
+            },
+            decision_delay,
+        )
+        .unwrap();
+    (channel, server, opened)
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn given_a_server_that_freezes_before_writing_taken_when_the_guard_runs_out_then_nothing_opens_anywhere() {
+    use std::sync::atomic::Ordering;
+    // Revue T2 de Sol : l'interface avait ouvert le fichier à la prise, le serveur se figeait avant d'écrire « prise »,
+    // et après la garde le second lancement ouvrait aussi. Désormais l'ouverture suit l'écriture réussie : le serveur
+    // figé 2,5 s n'a rien ouvert, le second lancement (garde de 1 s) non plus, et à la reprise l'écriture échoue
+    // (client parti) donc la commande est abandonnée.
+    let (channel, _server, opened) = instance_that_opens_after_reply("serveur-fige", Duration::from_millis(2500));
+    let guard = Deadlines { send: Duration::from_secs(2), decision: Duration::from_secs(1) };
+    let outcome = channel.forward_within(&open_command(r"C:\ZZ-TEST.mp4", false), guard);
+    assert_eq!(outcome, Outcome::NoAnswer, "garde écoulée : le second lancement n'ouvre rien");
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "le serveur figé n'a encore rien ouvert");
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "à la reprise, la réponse n'arrive à personne : rien ne s'ouvre");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn given_a_live_client_when_the_taken_reply_is_written_then_the_file_opens_exactly_once_afterwards() {
+    use std::sync::atomic::Ordering;
+    let (channel, _server, opened) = instance_that_opens_after_reply("ouvre-apres-reponse", Duration::from_millis(300));
+    let outcome = channel.forward(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert_eq!(outcome, Outcome::Forwarded);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(opened.load(Ordering::SeqCst), 1, "une seule ouverture, après la réponse");
 }
 
 // --- C55 (pré-création) ---------------------------------------------------------------------------------------------

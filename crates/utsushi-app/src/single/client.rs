@@ -52,8 +52,19 @@ pub struct Deadlines {
 
 impl Default for Deadlines {
     fn default() -> Deadlines {
-        Deadlines { send: DEADLINE, decision: DECISION_DEADLINE }
+        Deadlines { send: DEADLINE, decision: decision_guard() }
     }
+}
+
+/// Garde de sécurité : 30 s. Crochet de test (versions de développement seulement) : `UTSUSHI_TEST_DECISION_GUARD_MS`
+/// (de 100 à 30 000) la raccourcit pour éprouver la sortie sans réponse avec de vrais processus.
+fn decision_guard() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var("UTSUSHI_TEST_DECISION_GUARD_MS").ok().and_then(|text| text.parse::<u64>().ok())
+    {
+        return Duration::from_millis(millis.clamp(100, 30_000));
+    }
+    DECISION_DEADLINE
 }
 
 /// Ce qui s'est passé en essayant de joindre l'instance.
@@ -66,6 +77,9 @@ pub enum Outcome {
     /// La commande n'a pas été prise : connexion ou envoi hors délai, réponse « abandonnée », tube rompu avant toute
     /// réponse (serveur mort) ou garde de sécurité écoulée (C54). Ce lancement la traite seul.
     Unreachable,
+    /// La commande a pu être reçue mais aucune décision n'est venue (garde de sécurité écoulée, tube rompu avant la
+    /// décision) : **ce lancement n'ouvre rien**, l'instance a pu ou pourra l'ouvrir.
+    NoAnswer,
     /// Un tube existe mais n'est pas celui d'un processus de ce compte : rien n'est envoyé (C55).
     Untrusted,
     /// La commande ne peut pas voyager (chemin impossible à rendre absolu ou trop long) : ce lancement la traite seul.
