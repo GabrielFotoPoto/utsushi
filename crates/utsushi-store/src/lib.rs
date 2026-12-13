@@ -19,6 +19,7 @@
 
 mod cng;
 mod error;
+pub mod exclusions;
 mod fsio;
 mod identity;
 mod journal;
@@ -28,13 +29,14 @@ pub mod resume;
 mod store;
 
 pub use error::StoreError;
+pub use exclusions::{ExclusionError, ExclusionFault};
 pub use identity::{ResumeId, identify};
 pub use journal::{
     Event, FILE_NAME as JOURNAL_FILE_NAME, MAX_BYTES as JOURNAL_MAX_BYTES, ROTATED_NAME as JOURNAL_ROTATED_NAME,
 };
 pub use prefs::{ColorChoice, Language, Preferences, PrefsFault, Schema, Theme, WindowPlacement};
 pub use recent::RecentEntry;
-pub use store::{CacheKind, NotWritten, SaveOutcome, Store, default_dir};
+pub use store::{AddedExclusion, CacheKind, NotWritten, SaveOutcome, Store, default_dir};
 
 /// Primitives CNG exposées pour leurs vecteurs de test (RFC 4231) et la génération de la clé locale.
 pub mod crypto {

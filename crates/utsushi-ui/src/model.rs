@@ -84,6 +84,16 @@ pub enum Effect {
     OpenPreferences,
     /// Donne le focus clavier à la barre du plein écran (C37).
     FocusBar,
+    /// Ouvrir le fichier qui suit celui qui est affiché, dans son dossier (2.4, C81). Le modèle ne connaît pas de
+    /// chemin : c'est le programme qui sait quel fichier est affiché.
+    NextFile,
+    /// Ouvrir le fichier qui précède celui qui est affiché (2.4, C81).
+    PreviousFile,
+    /// Montrer le fichier affiché dans l'Explorateur (2.4, C83).
+    OpenLocation,
+    /// Fermer le fichier affiché sans quitter le lecteur (2.4, C84) : le programme enregistre la reprise, arrête le
+    /// décodeur, puis rend la main au modèle (`Model::closed`).
+    CloseFile,
     /// Inverse « toujours au-dessus » : le réglage est dans les préférences, que le modèle ne connaît pas
     /// (sous-lot 2.6, C88). Le programme lit la valeur, l'inverse, l'enregistre et applique le niveau de fenêtre.
     ToggleAlwaysOnTop,
@@ -120,6 +130,8 @@ pub struct Model {
     bar_focused: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
+    /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
+    notice: Option<UserError>,
     goto_open: bool,
     goto_error: Option<GotoError>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
@@ -141,6 +153,7 @@ impl Model {
             bar_focused: false,
             seek_serial: 0,
             click: None,
+            notice: None,
             goto_open: false,
             goto_error: None,
             remaining: false,
@@ -202,8 +215,18 @@ impl Model {
     pub fn error(&self) -> Option<&UserError> {
         match &self.screen {
             Screen::Error(error) => Some(error),
-            _ => None,
+            _ => self.notice.as_ref(),
         }
+    }
+
+    /// Une erreur recouvre la vidéo ouverte (la zone vidéo est masquée, comme sous le panneau des préférences).
+    pub fn notice_shown(&self) -> bool {
+        self.notice.is_some()
+    }
+
+    /// Rien ne recouvre la vidéo : la souris et le clavier de lecture agissent (C40).
+    fn video_interactive(&self) -> bool {
+        self.has_video() && !self.preferences_open && self.notice.is_none()
     }
 
     pub fn table(&self) -> &ActionTable {
@@ -270,7 +293,7 @@ impl Model {
     pub fn handle(&mut self, input: Input, now: Duration) -> Vec<Effect> {
         if let Input::Gesture(gesture, _) = input {
             // C40 : la souris sur la zone n'agit que sur une vidéo ouverte, sans panneau par-dessus.
-            if !self.has_video() || self.preferences_open {
+            if !self.video_interactive() {
                 return Vec::new();
             }
             self.note_click(gesture, now);
@@ -320,7 +343,7 @@ impl Model {
             ActionId::Start => self.seek_to(0),
             ActionId::End => self.seek_to(self.last_target()),
             ActionId::ToggleFullscreen => {
-                if self.has_video() && !self.preferences_open {
+                if self.video_interactive() {
                     self.set_fullscreen(!self.fullscreen);
                     vec![Effect::SetFullscreen(self.fullscreen)]
                 } else {
@@ -341,7 +364,7 @@ impl Model {
                 Vec::new()
             }
             ActionId::DismissError => {
-                if self.error().is_some() {
+                if self.notice.take().is_none() && self.error().is_some() {
                     self.screen = Screen::Empty;
                 }
                 Vec::new()
@@ -353,6 +376,10 @@ impl Model {
                     Vec::new()
                 }
             }
+            ActionId::NextFile => self.on_video(Effect::NextFile),
+            ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
+            ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
+            ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
             ActionId::ToggleMinimal => {
                 // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
@@ -368,6 +395,11 @@ impl Model {
                 Vec::new()
             }
         }
+    }
+
+    /// Une action qui porte sur le fichier affiché : sans fichier ouvert, ou sous un panneau, elle ne fait rien.
+    fn on_video(&self, effect: Effect) -> Vec<Effect> {
+        if self.video_interactive() { vec![effect] } else { Vec::new() }
     }
 
     // --- Événements venus du moteur de lecture -----------------------------------------------------------------
@@ -411,6 +443,28 @@ impl Model {
         leave
     }
 
+    /// Une erreur qui ne vient pas du moteur (dossier illisible, emplacement impossible : 2.4, C82, C83). Avec une
+    /// vidéo ouverte elle s'affiche **par-dessus**, la lecture en pause et le fichier gardé (Échap la ferme, la
+    /// lecture ne reprend pas toute seule) ; sans vidéo c'est l'erreur ordinaire. Le plein écran est quitté pour que
+    /// l'erreur se voie.
+    pub fn report(&mut self, error: UserError) -> Vec<Effect> {
+        if !self.has_video() {
+            return self.failed(error);
+        }
+        let mut effects = Vec::new();
+        if self.fullscreen {
+            self.set_fullscreen(false);
+            effects.push(Effect::SetFullscreen(false));
+        }
+        if self.wants_playing && !self.ended {
+            self.wants_playing = false;
+            effects.push(Effect::Pause);
+        }
+        self.close_goto();
+        self.notice = Some(error);
+        effects
+    }
+
     /// Plus de fichier (fermeture).
     pub fn closed(&mut self) -> Vec<Effect> {
         self.minimal = false;
@@ -420,6 +474,7 @@ impl Model {
     }
 
     fn reset_for_new_file(&mut self) -> Vec<Effect> {
+        self.notice = None;
         self.close_goto();
         self.wants_playing = false;
         self.ended = false;
@@ -458,7 +513,7 @@ impl Model {
     /// Ouvre la boîte « Aller à un temps » dans la barre, sans toucher à la lecture. Sans vidéo, avec les préférences
     /// ouvertes ou en plein écran (la barre du plein écran n'a pas de champ), elle ne s'ouvre pas.
     fn open_goto(&mut self) -> Vec<Effect> {
-        if self.has_video() && !self.preferences_open && !self.fullscreen {
+        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
             self.goto_open = true;
         }
         Vec::new()
@@ -488,7 +543,7 @@ impl Model {
     }
 
     fn play_pause(&mut self) -> Vec<Effect> {
-        if !self.has_video() || self.preferences_open {
+        if !self.video_interactive() {
             return Vec::new();
         }
         if self.ended {
@@ -509,7 +564,7 @@ impl Model {
     }
 
     fn seek_to(&mut self, target_us: i64) -> Vec<Effect> {
-        if !self.has_video() || self.preferences_open {
+        if !self.video_interactive() {
             return Vec::new();
         }
         let target_us = target_us.clamp(0, self.last_target());
@@ -926,6 +981,119 @@ mod tests {
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
+    }
+
+    // --- Sous-lot 2.4 : fichier suivant et précédent, emplacement, fermer ---
+
+    #[test]
+    fn given_a_video_when_a_file_action_is_performed_then_the_matching_effect_is_asked() {
+        let mut m = playing_model();
+        assert_eq!(m.perform(ActionId::NextFile), [Effect::NextFile]);
+        assert_eq!(m.perform(ActionId::PreviousFile), [Effect::PreviousFile]);
+        assert_eq!(m.perform(ActionId::OpenLocation), [Effect::OpenLocation]);
+        assert_eq!(m.perform(ActionId::CloseFile), [Effect::CloseFile]);
+        // Aussi à la fin du flux : l'image reste affichée, c'est là qu'on demande le suivant.
+        m.ended();
+        assert_eq!(m.perform(ActionId::NextFile), [Effect::NextFile]);
+    }
+
+    #[test]
+    fn given_no_video_or_the_panel_open_when_a_file_action_is_performed_then_nothing_happens() {
+        let mut empty = model();
+        let mut opening = model();
+        opening.opening();
+        let mut failed = model();
+        failed.failed(UserError::new(ErrorKind::Corrupt));
+        let mut panel = playing_model();
+        panel.perform(ActionId::Preferences);
+        for m in [&mut empty, &mut opening, &mut failed, &mut panel] {
+            for action in [ActionId::NextFile, ActionId::PreviousFile, ActionId::OpenLocation, ActionId::CloseFile] {
+                assert!(m.perform(action).is_empty(), "{action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_playing_video_when_an_error_is_reported_then_it_is_shown_over_the_paused_video_and_the_file_stays() {
+        let mut m = playing_model();
+        m.position(20_000_000, m.seek_serial());
+        let effects = m.report(UserError::new(ErrorKind::FolderUnreadable));
+        assert_eq!(effects, [Effect::Pause]);
+        assert_eq!(m.error().map(|e| e.kind), Some(ErrorKind::FolderUnreadable));
+        assert!(m.notice_shown() && m.has_video() && !m.is_playing());
+        assert_eq!((m.position_us(), m.duration_us()), (20_000_000, DURATION), "le fichier courant reste");
+        assert_eq!(m.status(), Status::Paused);
+    }
+
+    #[test]
+    fn given_a_reported_error_when_escape_is_pressed_then_the_video_comes_back_paused_and_usable() {
+        let mut m = playing_model();
+        m.report(UserError::new(ErrorKind::Missing));
+        assert!(m.handle(key(KeyCode::Escape), t(0)).is_empty());
+        assert!(m.error().is_none() && !m.notice_shown());
+        assert_eq!(m.screen(), &Screen::Video);
+        assert!(!m.is_playing(), "la lecture ne reprend pas toute seule");
+        assert_eq!(m.perform(ActionId::PlayPause), [Effect::Resume]);
+        assert_eq!(m.perform(ActionId::NextFile), [Effect::NextFile]);
+    }
+
+    #[test]
+    fn given_a_reported_error_when_the_user_acts_on_the_video_then_nothing_happens_until_it_is_dismissed() {
+        let mut m = playing_model();
+        m.report(UserError::new(ErrorKind::Missing));
+        assert!(m.handle(Input::gesture(Gesture::Click), t(0)).is_empty());
+        assert!(m.perform(ActionId::PlayPause).is_empty());
+        assert!(m.perform(ActionId::Forward).is_empty());
+        assert!(m.perform(ActionId::ToggleFullscreen).is_empty());
+        assert!(!m.is_fullscreen());
+    }
+
+    #[test]
+    fn given_a_reported_error_in_fullscreen_when_reported_then_the_fullscreen_is_left_so_the_error_shows() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleFullscreen);
+        let effects = m.report(UserError::new(ErrorKind::LocationFailed));
+        assert_eq!(effects, [Effect::SetFullscreen(false), Effect::Pause]);
+        assert!(!m.is_fullscreen());
+    }
+
+    #[test]
+    fn given_a_paused_video_or_no_video_when_an_error_is_reported_then_no_pause_is_sent() {
+        let mut paused = playing_model();
+        paused.perform(ActionId::PlayPause);
+        assert!(paused.report(UserError::new(ErrorKind::Missing)).is_empty());
+        assert!(paused.notice_shown());
+        // Sans vidéo, c'est l'erreur ordinaire du lot 1 : elle remplace la zone, Échap ramène à l'accueil.
+        let mut empty = model();
+        assert!(empty.report(UserError::new(ErrorKind::Missing)).is_empty());
+        assert_eq!(empty.screen(), &Screen::Error(UserError::new(ErrorKind::Missing)));
+        assert!(!empty.notice_shown());
+        empty.perform(ActionId::DismissError);
+        assert_eq!(empty.screen(), &Screen::Empty);
+    }
+
+    #[test]
+    fn given_the_goto_box_open_when_an_error_is_reported_then_the_box_closes_and_cannot_reopen_until_dismissed() {
+        let mut m = playing_model();
+        m.perform(ActionId::GotoTime);
+        assert!(m.goto_open());
+        m.report(UserError::new(ErrorKind::Missing));
+        assert!(!m.goto_open());
+        m.perform(ActionId::GotoTime);
+        assert!(!m.goto_open(), "pas de boîte sous l'erreur");
+        m.perform(ActionId::DismissError);
+        m.perform(ActionId::GotoTime);
+        assert!(m.goto_open());
+    }
+
+    #[test]
+    fn given_a_reported_error_when_another_file_opens_then_the_error_is_forgotten() {
+        let mut m = playing_model();
+        m.report(UserError::new(ErrorKind::Missing));
+        m.opening();
+        assert!(!m.notice_shown() && m.error().is_none());
+        m.started(DURATION);
+        assert!(m.error().is_none());
     }
 
     // --- 2.6 : toujours au-dessus et vue minimale (C88, C90) ---

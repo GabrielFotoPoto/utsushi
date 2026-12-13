@@ -62,6 +62,13 @@ impl RecentList {
         Ok(())
     }
 
+    /// Retire les entrées dont le chemin satisfait `exclude` ; rend leur nombre.
+    pub(crate) fn remove_where(&mut self, exclude: impl Fn(&str) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| !exclude(&e.path));
+        before - self.entries.len()
+    }
+
     /// Purge au démarrage (C28) : au-delà de 10 entrées, les plus anciennes disparaissent.
     /// Renvoie `true` si quelque chose a été retiré.
     pub fn purge(&mut self) -> bool {

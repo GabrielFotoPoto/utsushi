@@ -223,3 +223,43 @@ fn given_no_data_folder_when_a_file_is_played_then_the_player_starts_in_private_
     assert!(env.names().is_empty(), "aucun dossier de données créé : {:?}", env.names());
     assert_eq!(std::fs::read_dir(&env.root).expect("dossier").count(), before, "rien d'écrit à côté non plus");
 }
+
+// --- Sous-lot 2.7 : dossiers exclus (C92, C102) ---
+
+impl Env {
+    /// Range la vidéo dans un sous-dossier et le met dans la liste d'exclusion écrite à la main, comme le ferait une
+    /// session précédente. Rend le contenu écrit.
+    fn exclude_video_folder(&mut self) -> Vec<u8> {
+        let folder = self.root.join("prive");
+        std::fs::create_dir_all(&folder).expect("dossier");
+        let moved = folder.join(self.video.file_name().expect("nom"));
+        std::fs::rename(&self.video, &moved).expect("déplacement");
+        self.video = moved;
+        let real = std::fs::canonicalize(&folder).expect("forme canonique");
+        let text = format!("utsushi-exclusions 1\n{}\n", real.to_string_lossy().trim_start_matches(r"\?\"));
+        std::fs::create_dir_all(self.data()).expect("dossier");
+        std::fs::write(self.data().join("exclusions.dat"), &text).expect("liste");
+        text.into_bytes()
+    }
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_an_excluded_folder_when_its_file_is_played_then_no_data_file_is_created_or_modified() {
+    let mut env = Env::new("exclu");
+    let list = env.exclude_video_folder();
+    env.session(5);
+    assert_eq!(env.names(), ["exclusions.dat"], "C92 : ni récent, ni reprise, ni clé, ni journal");
+    assert_eq!(env.read("exclusions.dat"), list, "la liste n'a pas bougé");
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_an_unreadable_exclusion_file_when_a_file_is_played_then_it_is_kept_and_nothing_is_recorded() {
+    let env = Env::new("exclusion-illisible");
+    std::fs::create_dir_all(env.data()).expect("dossier");
+    std::fs::write(env.data().join("exclusions.dat"), b"corrompu").expect("liste");
+    env.session(5);
+    assert_eq!(env.names(), ["exclusions.dat"], "C102 : rien n'est enregistré");
+    assert_eq!(env.read("exclusions.dat"), b"corrompu", "jamais écrasé");
+}

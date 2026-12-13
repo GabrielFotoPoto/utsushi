@@ -75,6 +75,10 @@ export component MainWindow inherits Window {
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
+    // Dossiers exclus de toute trace (sous-lot 2.7) : liste, retour du dernier geste (0 : rien), fichier illisible.
+    in property <[string]> excluded;
+    in property <int> excluded-note: 0;
+    in property <bool> excluded-unreadable: false;
     // Message de premiere utilisation (C25) et message « preferences illisibles » (C32, C43) : le code de la raison
     // (1 a 10, voir `fault-text`) vaut 0 quand il n'y a rien a dire.
     in property <bool> first-use: false;
@@ -84,6 +88,11 @@ export component MainWindow inherits Window {
     callback dismiss-storage-notice();
     callback pref-set(string, int);
     callback clear-recents();
+    callback add-excluded();
+    callback remove-excluded(int);
+    callback retry-excluded();
+    callback open-data-folder();
+    callback clear-resume();
     callback erase-history();
     callback reset-confirmed();
     callback open-recent(int);
@@ -404,6 +413,14 @@ export component MainWindow inherits Window {
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
             note-code: root.prefs-note;
+            excluded: root.excluded;
+            excluded-note: root.excluded-note;
+            excluded-unreadable: root.excluded-unreadable;
+            add-excluded => { root.add-excluded(); }
+            remove-excluded(index) => { root.remove-excluded(index); }
+            retry-excluded => { root.retry-excluded(); }
+            open-data-folder => { root.open-data-folder(); }
+            clear-resume => { root.clear-resume(); }
             set(name, value) => { root.pref-set(name, value); }
             clear-recents => { root.clear-recents(); }
             erase-history => { root.erase-history(); }

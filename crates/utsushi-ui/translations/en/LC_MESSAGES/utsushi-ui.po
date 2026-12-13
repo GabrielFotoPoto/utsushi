@@ -304,6 +304,72 @@ msgstr "Replace the file"
 msgid "Mode privé : rien n'est enregistré"
 msgstr "Private mode: nothing is saved"
 
+msgid "Vie privée : dossiers exclus"
+msgstr "Privacy: excluded folders"
+
+msgid "Les fichiers de ces dossiers (et de leurs sous-dossiers) ne laissent aucune trace : ni fichier récent, ni reprise de lecture, ni capture, ni entrée de journal avec chemin. Le mode privé, lui, vaut pour tous les dossiers."
+msgstr "Files in these folders (and their subfolders) leave no trace: no recent file, no resume position, no capture, no log entry with a path. Private mode, by contrast, applies to every folder."
+
+msgid "Aucun dossier exclu."
+msgstr "No excluded folder."
+
+msgid "Ajouter un dossier..."
+msgstr "Add a folder..."
+
+msgid "Supprimer"
+msgstr "Remove"
+
+msgid "Effacer la reprise de lecture"
+msgstr "Erase resume positions"
+
+msgid "La liste des dossiers exclus est illisible. Par prudence, Utsushi n'enregistre rien (ni récents, ni reprise) tant qu'elle n'est pas réparée. Le fichier n'a pas été modifié."
+msgstr "The list of excluded folders is unreadable. As a precaution, Utsushi records nothing (no recent files, no resume positions) until it is repaired. The file has not been modified."
+
+msgid "Ouvrir le dossier des données"
+msgstr "Open the data folder"
+
+msgid "Réessayer"
+msgstr "Try again"
+
+msgid "Choisir un dossier à exclure"
+msgstr "Choose a folder to exclude"
+
+msgid "Supprimer le dossier {} de la liste"
+msgstr "Remove the folder {} from the list"
+
+msgid "Dossier ajouté. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."
+msgstr "Folder added. Resume positions cannot be erased folder by folder: you can erase them all."
+
+msgid "Dossier ajouté : les fichiers récents de ce dossier ont été retirés de la liste. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."
+msgstr "Folder added: the recent files from this folder were removed from the list. Resume positions cannot be erased folder by folder: you can erase them all."
+
+msgid "Ce dossier n'a pas pu être ajouté : son chemin n'est pas complet. Choisissez un dossier complet."
+msgstr "This folder could not be added: its path is not complete. Choose a full folder path."
+
+msgid "Ce dossier n'a pas pu être ajouté : il n'existe pas, n'est pas un dossier ou n'est pas accessible."
+msgstr "This folder could not be added: it does not exist, is not a folder or is not accessible."
+
+msgid "Ce dossier n'a pas pu être ajouté : son chemin dépasse 1 024 caractères."
+msgstr "This folder could not be added: its path is longer than 1,024 characters."
+
+msgid "Ce dossier n'a pas pu être ajouté : son chemin n'est pas valide."
+msgstr "This folder could not be added: its path is not valid."
+
+msgid "Ce dossier n'a pas pu être ajouté : la liste est pleine (64 dossiers)."
+msgstr "This folder could not be added: the list is full (64 folders)."
+
+msgid "La liste des dossiers exclus est illisible : elle n'est pas modifiée."
+msgstr "The list of excluded folders is unreadable: it has not been changed."
+
+msgid "La liste des dossiers exclus n'a pas pu être enregistrée."
+msgstr "The list of excluded folders could not be saved."
+
+msgid "Mode privé : ce dossier est exclu pour cette session seulement, la liste n'est pas conservée. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."
+msgstr "Private mode: this folder is excluded for this session only, the list is not kept. Resume positions cannot be erased folder by folder: you can erase them all."
+
+msgid "Dossier retiré de la liste."
+msgstr "Folder removed from the list."
+
 msgid "Mode privé : ce réglage ne sera pas conservé."
 msgstr "Private mode: this setting will not be kept."
 
@@ -351,3 +417,15 @@ msgstr "The preferences file contains an out-of-range value."
 
 msgid "Lecture reprise à {}."
 msgstr "Playback resumed at {}."
+
+msgid "Dossier illisible"
+msgstr "Unreadable folder"
+
+msgid "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."
+msgstr "Utsushi cannot read this file's folder to find the next or previous file. The file stays open."
+
+msgid "Emplacement impossible à ouvrir"
+msgstr "Cannot open the location"
+
+msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+msgstr "File Explorer could not show this file. The file stays open."
