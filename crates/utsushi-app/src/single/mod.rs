@@ -25,6 +25,10 @@ pub use io::PipeName;
 pub use server::{Commit, CreateError, Listener, Server};
 use utsushi_ui::cmdline::Command;
 
+/// Message du second lancement qui n'a reçu aucune décision de l'instance (code de sortie 3). Il ne dit pas que le
+/// fichier n'a pas été ouvert : ce lancement l'ignore, l'instance a pu l'ouvrir.
+pub const NO_ANSWER_MESSAGE: &str = "Utsushi : une instance d'Utsushi est ouverte mais ne répond pas. Le fichier n'a peut-être pas été ouvert : réessayez dans un instant.";
+
 /// Ce que ce lancement doit faire une fois le canal consulté.
 pub enum Acquired {
     /// L'instance ouverte a pris la commande : sortir avec le code 0 (C50).
@@ -116,4 +120,16 @@ impl Channel {
 fn test_tag() -> Option<String> {
     let tag = std::env::var("UTSUSHI_TEST_PIPE_TAG").ok()?;
     (!tag.is_empty() && tag.len() <= 32 && tag.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NO_ANSWER_MESSAGE;
+
+    #[test]
+    fn given_no_answer_from_the_instance_when_the_message_is_shown_then_it_does_not_claim_the_file_was_not_opened() {
+        assert!(NO_ANSWER_MESSAGE.contains("peut-être"), "{NO_ANSWER_MESSAGE}");
+        assert!(NO_ANSWER_MESSAGE.contains("réessayez"), "{NO_ANSWER_MESSAGE}");
+        assert!(!NO_ANSWER_MESSAGE.contains("n'a pas été ouvert"), "{NO_ANSWER_MESSAGE}");
+    }
 }
