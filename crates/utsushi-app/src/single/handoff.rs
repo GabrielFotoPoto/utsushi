@@ -3,7 +3,8 @@
 //! acceptée pour toujours : le serveur répond « prise en charge » dès la prise, sans attendre l'exécution (qui peut durer,
 //! par exemple une sauvegarde disque synchrone), et aucun délai ne la refuse plus. Une commande abandonnée n'est jamais
 //! exécutée après coup. Le fichier s'ouvre donc une fois : dans l'instance (commande prise) ou dans le second lancement
-//! (commande abandonnée, donc sans réponse), jamais dans les deux.
+//! (commande abandonnée, ce que le serveur lui répond expressément : le second lancement n'ouvre jamais sur un simple
+//! délai), jamais dans les deux.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};

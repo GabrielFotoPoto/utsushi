@@ -26,13 +26,14 @@ octets 6..10  nombre d'unités UTF-16 du chemin, 32 bits petit-boutiste (0 = auc
 octets 10..   chemin UTF-16 petit-boutiste, absolu, sans unité nulle
 ```
 
-Réponse : un octet, `1` (prise en charge) ou `0`. Un tube en mode message : une écriture, un message ; la lecture se fait dans un tampon de `65 544 + 1` octets, donc un message plus grand est refusé sans jamais être lu en entier (`ERROR_MORE_DATA`). Le décodage ne tient aucun compte d'un en-tête avant d'avoir vérifié la taille réelle (aucune allocation selon l'en-tête). Le client rend le chemin absolu (le répertoire courant du second processus n'a pas de sens pour l'instance).
+Réponse : **un octet de décision**, écrit par le fil du tube du serveur (jamais par l'interface), `1` (**prise** : le serveur ouvre le fichier) ou `0` (**abandonnée** ou invalide : le serveur ne l'ouvrira jamais). Deux valeurs fixes, aucune autre commande ni réponse (D13). Un tube en mode message : une écriture, un message ; la lecture se fait dans un tampon de `65 544 + 1` octets, donc un message plus grand est refusé sans jamais être lu en entier (`ERROR_MORE_DATA`). Le décodage ne tient aucun compte d'un en-tête avant d'avoir vérifié la taille réelle (aucune allocation selon l'en-tête). Le client rend le chemin absolu (le répertoire courant du second processus n'a pas de sens pour l'instance).
 
 ## Bornes de temps
 
 | Étape | Borne |
 |---|---|
-| Second lancement, du début à la fin | 2 s (C50, C54) : au-delà il démarre normalement |
+| Second lancement, **connexion et envoi** de la commande | 2 s (C50, C54) : si elle n'est pas partie, il démarre normalement |
+| Second lancement, **attente de la décision** une fois la commande envoyée | aucun délai ordinaire : il attend l'octet du serveur (en pratique moins de 2 s). Il n'ouvre seul que sur `0`, tube rompu (serveur mort) ou **garde de sécurité de 30 s** (limite connue, écart n° 9) |
 | Lecture du message par l'instance | 500 ms |
 | **Prise** de la commande par l'interface | 1,2 s ; au-delà la commande est **abandonnée** (l'interface ne l'exécutera plus) et refusée. Une commande **prise** est acquittée aussitôt et **ne se refuse ni ne s'abandonne plus, quelle que soit la durée de son exécution** (sauvegarde disque synchrone comprise) |
 | Réponse et raccrochage | 300 ms chacun |
@@ -51,8 +52,9 @@ flowchart TD
     D -- nom déjà pris --> C
     C -- accès refusé, ou créateur d'un autre compte --> Z2[démarre seul, journal instance-pipe-refused]
     C -- ouvert, créateur du même compte --> E[envoyer la commande, attendre la réponse]
-    E -- réponse 1 en moins de 2 s --> X[sortie, code 0]
-    E -- pas de réponse, refus --> Z3[démarre seul, journal instance-not-joined]
+    E -- décision « prise » du serveur --> X[sortie, code 0]
+    E -- décision « abandonnée », tube rompu, garde de 30 s --> Z3[démarre seul, journal instance-not-joined]
+    E -- connexion ou envoi hors des 2 s, commande non partie --> Z3
 ```
 
 Côté instance, la commande est confiée au fil de l'interface (`App::open_from_instance`) : le fil de l'interface la **prend** (c'est l'acquittement), puis restauration et premier plan de la fenêtre, puis `open_path`, **le même chemin que le clavier** (C56 : `checked_path`, message d'erreur identique, l'instance reste utilisable). Un second lancement sans fichier ne fait que remonter la fenêtre.
@@ -67,6 +69,8 @@ Côté instance, la commande est confiée au fil de l'interface (`App::open_from
 6. **Une seule issue par commande, acquittée à la prise et non à l'exécution** (`single::handoff`) : un seul geste atomique décide, soit l'interface **prend** la commande (`Taker::take`), soit le serveur l'**abandonne** (délai de 1,2 s, fermeture), jamais les deux. Le serveur répond « prise en charge » dès la prise, **avant** l'ouverture : la durée de `open_from_instance` (sauvegarde disque synchrone, disque lent) n'entre plus dans aucun délai. Conséquences : (a) commande prise = le fichier s'ouvre dans l'instance et le second lancement sort sans l'ouvrir ; (b) commande non prise à temps = abandonnée, jamais exécutée après coup, le second lancement démarre seul et ouvre le fichier ; le fichier s'ouvre donc **exactement une fois**, quels que soient les délais. (c) Si la fenêtre se ferme entre la prise et l'ouverture (l'utilisateur quitte le lecteur), la commande reste acquittée et le fichier ne s'ouvre nulle part : **au plus une ouverture**, jamais deux ; c'est le comportement retenu, plutôt que de laisser le second lancement ouvrir un fichier dans un lecteur qui se ferme. L'interface ne peut plus refuser une commande prise (le canal ne transporte toujours que « ouvrir », D13). À la fermeture de la fenêtre, un drapeau libère le serveur en une vingtaine de millisecondes (il n'attend plus l'interface) avant que `Server::drop` n'attende son fil : pas d'attente mutuelle.
 7. **Noms de tube typés** (`PipeName`) : le nom passé à Windows est de type garanti terminé par un zéro et sans zéro intérieur ; un nom invalide est refusé à la construction (les API publiques sûres ne peuvent plus lire au-delà d'un tampon).
 8. **Limites connues (déni de service, sans gain de privilège)** : un processus d'un **autre compte** qui réserve le nom du tube d'avance fait démarrer le lecteur seul (`instance-pipe-refused`), et un processus **du même compte et de même niveau** peut occuper le tube quelques centaines de millisecondes par connexion (lecture à 0,5 s) : même pouvoir que de tuer le lecteur ou de lancer `utsushi.exe fichier`.
+9. **Seul le serveur décide (revue T2, double ouverture)** : l'interface ouvre le fichier dès la **prise** de la commande, avant que l'octet de réponse ne soit écrit. Un second lancement qui ouvrait seul sur un simple délai de 2 s pouvait donc ouvrir le même fichier que l'instance (réponse retardée par un fil du serveur ralenti, une machine chargée, un client qui attend derrière un autre). Désormais, **une fois la commande écrite, le second lancement n'ouvre jamais sur un délai ordinaire** : le fil du tube du serveur écrit toujours une décision explicite, « prise » dès que `Taker::take` réussit (sans attendre l'interface ni une sauvegarde disque) ou « abandonnée » quand l'abandon de 1,2 s gagne ; le client attend cette décision. Il n'ouvre seul que sur « abandonnée », sur un **tube rompu ou fermé avant toute décision** (le serveur est mort : il n'ouvrira rien, et le client ne laisse pas courir la garde) et à la **garde de sécurité de 30 s** (`client::DECISION_DEADLINE`). **Écart de C54** : « une instance qui ne répond pas dans 2 s » devient « qui ne répond pas dans 30 s » pour un processus entièrement figé ; une instance vivante mais lente répond « abandonnée » en moins de 2 s, comme avant. Le canal reste celui de D13 : une seule commande « ouvrir », deux octets de réponse fixes.
+10. **Limite connue de la garde de 30 s** : si le processus serveur est figé plus de 30 s (débogueur, suspension), le second lancement ouvre seul le fichier à l'échéance ; si ce processus reprend ensuite et lit la commande restée dans le tube, il peut l'ouvrir aussi : **double ouverture possible, seulement dans ce cas** (processus figé plus de 30 s qui reprend). Elle n'est pas fermée ici pour ne pas élargir le canal ; une fermeture simple existe (le serveur vérifie, avant de prendre une commande, que le client n'a pas raccroché) et reste à décider.
 
 ## Vie privée (cinq questions)
 
@@ -74,6 +78,8 @@ Quelle donnée : le chemin du fichier du second lancement, en transit. Pourquoi 
 
 ## Non vérifié
 
+- **La garde de 30 s avec un vrai processus figé** : testée avec une garde raccourcie (1,5 s) sur un tube que personne ne sert et sur un gestionnaire bloqué ; non éprouvée avec un processus réellement suspendu 30 s, ni la double ouverture au réveil (limite n° 10).
+- **L'abandon de bout en bout avec deux vrais processus** : couvert par un test à deux processus pour la prise tardive seulement ; l'abandon (interface qui ne prend pas en 1,2 s) est testé sur un tube réel avec une interface simulée.
 - **Un client d'un autre compte** : le refus repose sur la DACL (relue sur le tube réel : une seule entrée d'autorisation, le SID du compte courant, aucune entrée pour Tout le monde, Utilisateurs authentifiés ou Utilisateurs) ; aucun second compte n'a servi.
 - **Un client ou un serveur d'une autre session du même compte** : le refus repose sur la comparaison de numéros de session (testée sur des valeurs) ; non éprouvé avec deux vraies sessions. Le niveau d'intégrité, lui, est éprouvé avec de vrais processus de niveau Bas.
 - **Le premier plan réel** : `AllowSetForegroundWindow` puis `SetForegroundWindow` ; le test de bout en bout vérifie l'ouverture du fichier, pas que la fenêtre passe devant (Windows peut refuser selon l'activité de l'utilisateur).

@@ -1,4 +1,10 @@
-//! Le côté second lancement : joindre l'instance, lui confier la commande, ne jamais attendre plus de 2 s.
+//! Le côté second lancement : joindre l'instance et lui confier la commande, puis **attendre sa décision**.
+//!
+//! **Seul le serveur décide** (revue T2). Tant que la commande n'est pas partie, un délai de 2 s borne la connexion et
+//! l'envoi : la commande n'a alors pas été reçue, ce lancement la traite seul. Une fois la commande écrite, le serveur
+//! en répond à lui seul : « prise » (il ouvre le fichier, ce lancement sort) ou « abandonnée » (il ne l'ouvrira jamais,
+//! ce lancement l'ouvre seul). Aucun délai ordinaire ne fait ouvrir ce lancement : seulement la réponse « abandonnée »,
+//! un tube rompu (le serveur est mort : il n'ouvrira rien) ou la garde de sécurité de 30 s ([`DECISION_DEADLINE`]).
 //!
 //! Avant d'envoyer quoi que ce soit, le client vérifie que le processus qui tient le tube est du même compte : un tube
 //! créé d'avance par un autre compte ne reçoit jamais de chemin (C55). La connexion est ouverte au niveau
@@ -25,17 +31,40 @@ use super::io::{self as pipe_io, Fail, Handle, PipeName};
 use super::wire::{self, ACCEPTED};
 use utsushi_ui::cmdline::Command;
 
-/// Le second lancement abandonne et démarre normalement au bout de ce délai (C50, C54).
+/// Connexion et envoi de la commande : au bout de ce délai sans qu'elle soit partie, le second lancement démarre
+/// normalement (C50, C54).
 pub const DEADLINE: Duration = Duration::from_secs(2);
+
+/// Garde de sécurité, **après** l'envoi : le serveur répond en moins de 2 s quand il tourne (1,2 s de prise, 0,5 s de
+/// lecture). Seul un processus serveur entièrement figé laisse ce délai courir. **Limite connue** : si ce processus
+/// reprend après les 30 s, il peut encore lire la commande restée dans le tube et l'ouvrir alors que ce lancement l'a
+/// déjà ouverte seul. Aucun autre délai ne fait ouvrir ce lancement.
+pub const DECISION_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Les deux bornes du second lancement.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadlines {
+    /// Connexion au tube et envoi de la commande.
+    pub send: Duration,
+    /// Attente de la décision du serveur, une fois la commande envoyée.
+    pub decision: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Deadlines {
+        Deadlines { send: DEADLINE, decision: DECISION_DEADLINE }
+    }
+}
 
 /// Ce qui s'est passé en essayant de joindre l'instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// L'instance a pris la commande en charge : ce lancement n'a plus rien à faire.
+    /// Le serveur a **pris** la commande (réponse explicite) : il l'ouvre, ce lancement n'a plus rien à faire.
     Forwarded,
     /// Aucun tube de ce nom : pas d'instance.
     NoInstance,
-    /// Un tube existe mais ne répond pas dans les temps, ou refuse : instance bloquée (C54).
+    /// La commande n'a pas été prise : connexion ou envoi hors délai, réponse « abandonnée », tube rompu avant toute
+    /// réponse (serveur mort) ou garde de sécurité écoulée (C54). Ce lancement la traite seul.
     Unreachable,
     /// Un tube existe mais n'est pas celui d'un processus de ce compte : rien n'est envoyé (C55).
     Untrusted,
@@ -45,9 +74,9 @@ pub enum Outcome {
 
 /// `session` : celle de ce processus. Le créateur du tube doit être du même compte, de la même session et d'un niveau
 /// au moins moyen, sans quoi rien n'est envoyé.
-pub fn forward(name: &PipeName, own: &Sid, session: u32, command: &Command, timeout: Duration) -> Outcome {
+pub fn forward(name: &PipeName, own: &Sid, session: u32, command: &Command, deadlines: Deadlines) -> Outcome {
     let Some(message) = encode_absolute(command) else { return Outcome::NotSent };
-    let deadline = pipe_io::deadline_in(timeout);
+    let deadline = pipe_io::deadline_in(deadlines.send);
     let pipe = match connect(name, deadline) {
         Ok(pipe) => pipe,
         Err(outcome) => return outcome,
@@ -68,9 +97,10 @@ pub fn forward(name: &PipeName, own: &Sid, session: u32, command: &Command, time
     if pipe_io::write(&pipe, &message, None, deadline).is_err() {
         return Outcome::Unreachable;
     }
-    let mut ack = [0u8; 1];
-    match pipe_io::read(&pipe, &mut ack, None, deadline) {
-        Ok(1) if ack[0] == ACCEPTED => Outcome::Forwarded,
+    // La commande est partie : seule la décision du serveur compte, plus le délai d'envoi.
+    let mut decision = [0u8; 1];
+    match pipe_io::read(&pipe, &mut decision, None, pipe_io::deadline_in(deadlines.decision)) {
+        Ok(1) if decision[0] == ACCEPTED => Outcome::Forwarded,
         Ok(_) | Err(Fail::Timeout | Fail::Stopped | Fail::Os(_)) => Outcome::Unreachable,
     }
 }

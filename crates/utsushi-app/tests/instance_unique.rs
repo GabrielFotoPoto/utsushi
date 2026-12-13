@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use utsushi_app::single::client::Deadlines;
 use utsushi_app::single::wire::{ACCEPTED, FLAG_FULLSCREEN, HEADER_LEN, MAGIC, MAX_MESSAGE, REFUSED, VERSION};
 use utsushi_app::single::{Acquired, Channel, CreateError, Listener, Notice, Outcome, PipeName, Server, Sid};
 use utsushi_ui::cmdline::Command;
@@ -342,21 +343,35 @@ fn given_a_client_that_hangs_up_at_once_when_it_connects_then_the_instance_stays
 
 // --- C54 (instance bloquée) -----------------------------------------------------------------------------------------
 
-#[test]
-fn given_an_instance_that_does_not_answer_when_a_second_launch_happens_then_it_starts_normally_after_2_s_and_notes_it()
-{
-    // Le tube existe et accepte, mais personne ne le sert : l'interface de l'instance est figée.
-    let channel = channel("c54");
-    let _frozen = channel.create_listener().expect("tube");
-    let started = Instant::now();
-    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST\b.mp4", false));
-    let took = started.elapsed();
-    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))), "démarrage normal avec l'événement fixe");
-    assert!(took >= Duration::from_millis(1500) && took < Duration::from_secs(4), "{took:?}");
+/// Garde de sécurité courte pour les tests : la vraie dure 30 s (`client::DECISION_DEADLINE`).
+fn short_guard() -> Deadlines {
+    Deadlines { send: Duration::from_secs(2), decision: Duration::from_millis(1500) }
 }
 
 #[test]
-fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_starts_normally_within_the_bound() {
+fn given_the_default_deadlines_then_the_send_is_bounded_by_2_s_and_the_safety_guard_is_long() {
+    let defaults = Deadlines::default();
+    assert_eq!(defaults.send, Duration::from_secs(2));
+    assert_eq!(defaults.decision, Duration::from_secs(30));
+}
+
+#[test]
+fn given_an_instance_that_never_answers_when_a_second_launch_happens_then_it_starts_alone_only_when_the_safety_guard_runs_out()
+ {
+    // Le tube existe et accepte, mais personne ne le sert : processus serveur figé. Ni 2 s ni aucun délai ordinaire
+    // n'autorise à ouvrir : seule la garde de sécurité (raccourcie ici) le fait. Limite connue, voir `client.rs`.
+    let channel = channel("c54");
+    let _frozen = channel.create_listener().expect("tube");
+    let started = Instant::now();
+    let outcome = channel.forward_within(&open_command(r"C:\ZZ-TEST.mp4", false), short_guard());
+    let took = started.elapsed();
+    assert_eq!(outcome, Outcome::Unreachable);
+    assert!(took >= Duration::from_millis(1400) && took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_starts_alone_when_the_safety_guard_runs_out()
+ {
     let channel = channel("c54-gele");
     let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
     let _server = listener
@@ -366,9 +381,9 @@ fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_st
         })
         .unwrap();
     let started = Instant::now();
-    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST\b.mp4", false));
-    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))));
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    let outcome = channel.forward_within(&open_command(r"C:\ZZ-TEST.mp4", false), short_guard());
+    assert_eq!(outcome, Outcome::Unreachable, "le serveur n'a rien décidé : garde de sécurité");
+    assert!(started.elapsed() < Duration::from_millis(3500), "{:?}", started.elapsed());
 }
 
 // --- Une seule ouverture, quels que soient les délais (revue T2 : interface lente) ----------------------------------

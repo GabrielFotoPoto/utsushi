@@ -6,7 +6,7 @@
 //!
 //! - [`wire`] : le message, strict et borné ;
 //! - [`server`] : le tube, réservé au compte courant (DACL et niveau d'intégrité), lu avec des délais ;
-//! - [`client`] : le second lancement, qui vérifie le créateur du tube avant d'envoyer, et abandonne au bout de 2 s ;
+//! - [`client`] : le second lancement, qui vérifie le créateur du tube avant d'envoyer, puis attend la décision du serveur ;
 //! - ce module : choisir entre rejoindre, devenir l'instance, ou démarrer seul.
 #![allow(unsafe_code)]
 
@@ -55,12 +55,12 @@ impl Channel {
     /// Le canal du compte et de la session courants : un tube par compte et par session.
     pub fn for_current_user() -> std_io::Result<Channel> {
         let owner = Sid::current()?;
-        let mut name = format!(r"\\.\pipe\Utsushi.instance.v1.{}.{}", owner.to_text()?, identity::current_session()?);
+        let name = format!(r"\\.\pipe\Utsushi.instance.v1.{}.{}", owner.to_text()?, identity::current_session()?);
         #[cfg(debug_assertions)]
-        if let Some(tag) = test_tag() {
-            name.push_str(".test.");
-            name.push_str(&tag);
-        }
+        let name = match test_tag() {
+            Some(tag) => format!("{name}.test.{tag}"),
+            None => name,
+        };
         Channel::with_name(&name, owner)
     }
 
@@ -75,7 +75,12 @@ impl Channel {
     }
 
     pub fn forward(&self, command: &Command) -> Outcome {
-        client::forward(&self.name, &self.owner, self.session, command, client::DEADLINE)
+        self.forward_within(command, client::Deadlines::default())
+    }
+
+    /// Comme [`Channel::forward`], avec des bornes données (tests : une garde de sécurité courte).
+    pub fn forward_within(&self, command: &Command, deadlines: client::Deadlines) -> Outcome {
+        client::forward(&self.name, &self.owner, self.session, command, deadlines)
     }
 
     /// Décide du sort de ce lancement. `--new-window` n'utilise pas le canal et ne le prend pas (C51).

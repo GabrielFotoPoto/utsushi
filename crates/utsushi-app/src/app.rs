@@ -333,7 +333,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
 }
 
 /// Délai donné à l'interface pour **prendre** une commande d'un second lancement : au-delà, le second lancement démarre
-/// seul (C54, il abandonne à 2 s) et la commande est **abandonnée** : l'interface ne l'exécutera plus. Une commande
+/// seul, **sur la réponse « abandonnée » du serveur** (C54), et la commande est **abandonnée** : l'interface ne
+/// l'exécutera plus. Une commande
 /// prise est acquittée aussitôt, avant d'être exécutée : aucun délai ne la refuse ni ne l'abandonne plus.
 const INSTANCE_TAKE_WAIT: Duration = Duration::from_millis(1200);
 

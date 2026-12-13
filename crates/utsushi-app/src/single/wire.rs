@@ -12,7 +12,9 @@
 //! octets 10..   le chemin en UTF-16 petit-boutiste, absolu, sans unité nulle
 //! ```
 //!
-//! La réponse de l'instance tient en un octet : [`ACCEPTED`] ou [`REFUSED`].
+//! La réponse de l'instance tient en un octet, écrit par le fil du serveur : [`ACCEPTED`] (commande prise, elle sera
+//! exécutée) ou [`REFUSED`] (abandonnée ou invalide, elle ne le sera jamais). Le second lancement n'ouvre seul que sur
+//! [`REFUSED`] (voir `client.rs`).
 
 use std::ffi::OsString;
 use std::fmt;
@@ -27,9 +29,9 @@ pub const HEADER_LEN: usize = 10;
 /// Taille maximale d'un message valide : l'en-tête et 32 767 unités de chemin (même borne que `cmdline.rs`).
 pub const MAX_MESSAGE: usize = HEADER_LEN + 2 * MAX_PATH_UNITS;
 pub const FLAG_FULLSCREEN: u8 = 0b01;
-/// Réponse de l'instance : la commande est prise en charge (une erreur d'ouverture s'affiche dans sa fenêtre).
+/// Décision « prise » : l'instance exécute la commande (une erreur d'ouverture s'affiche dans sa fenêtre).
 pub const ACCEPTED: u8 = 1;
-/// Réponse de l'instance : la commande n'a pas été prise en charge.
+/// Décision « abandonnée » : la commande n'a pas été prise et ne sera jamais exécutée (délai, fermeture, message invalide).
 pub const REFUSED: u8 = 0;
 
 /// Pourquoi un message est refusé. Aucune variante ne porte de donnée du message.
