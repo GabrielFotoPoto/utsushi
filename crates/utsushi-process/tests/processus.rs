@@ -259,7 +259,7 @@ fn hostile_frames_kill_the_child() {
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
-// C44. GIVEN un décodeur d'une autre livraison (version 1, ou 3) WHEN la poignée de main a lieu THEN la version est
+// C44. GIVEN un décodeur d'une autre livraison (version 1, ou 4) WHEN la poignée de main a lieu THEN la version est
 // refusée (`UnsupportedVersion`), le fils est arrêté, l'erreur est reconnue comme « composant incompatible » et le
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]

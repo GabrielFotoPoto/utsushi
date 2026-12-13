@@ -12,12 +12,12 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx, MF_E_INVALID_POSITION,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
-    MFMediaType_Video, MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12,
-    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType,
+    MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute,
+    MFVideoFormat_NV12, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface};
@@ -47,6 +47,8 @@ pub struct StreamInfo {
     pub rotation: Rotation,
     /// Nom du décodeur, déjà réduit à l'alphabet du contrat.
     pub decoder: String,
+    /// Débit vidéo déclaré par le conteneur, en bits par seconde (2.16) ; `0` si le fichier ne le dit pas (C75).
+    pub video_bitrate_bps: u32,
 }
 
 /// Résultat d'une lecture.
@@ -257,7 +259,11 @@ fn read_info(reader: &IMFSourceReader) -> Result<StreamInfo, Fail> {
             .ok()
             .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_VIDEO_ROTATION).ok()))
             .map_or(Rotation::Deg0, rotation_from_mf);
-        Ok(StreamInfo { display, matrix, full_range, sar, rotation, decoder: decoder_name(reader) })
+        // Débit déclaré par le conteneur (2.16) : seul le type natif (encodé) le porte, jamais le type décodé NV12.
+        // Absent pour beaucoup de fichiers (encodage à débit variable sans moyenne déclarée) : `0`, « inconnu » (C75).
+        let video_bitrate_bps =
+            native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_AVG_BITRATE).ok()).unwrap_or(0);
+        Ok(StreamInfo { display, matrix, full_range, sar, rotation, decoder: decoder_name(reader), video_bitrate_bps })
     }
 }
 

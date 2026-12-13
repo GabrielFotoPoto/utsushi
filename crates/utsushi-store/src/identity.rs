@@ -5,15 +5,20 @@
 //! de reprise ne permet pas de lire l'historique, il permet de vérifier une hypothèse (limite documentée dans
 //! `docs/DONNEES-LOCALES.md`).
 
+#[cfg(windows)]
 use crate::cng;
+#[cfg(windows)]
 use crate::error::StoreError;
+#[cfg(windows)]
 use std::fmt;
 use std::path::Path;
 
 /// HMAC-SHA256 du chemin normalisé. Pas de chemin, pas de nom : 32 octets sans lien lisible avec le fichier.
+#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ResumeId([u8; cng::MAC_LEN]);
 
+#[cfg(windows)]
 impl ResumeId {
     /// Forme écrite dans le fichier : 64 chiffres hexadécimaux en minuscules.
     pub fn to_hex(&self) -> String {
@@ -34,6 +39,7 @@ impl ResumeId {
     }
 }
 
+#[cfg(windows)]
 impl fmt::Debug for ResumeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ResumeId({})", &self.to_hex()[..8])
@@ -47,6 +53,7 @@ pub(crate) fn normalize(path: &Path) -> String {
 }
 
 /// Identifiant de reprise d'un fichier avec la clé locale.
+#[cfg(windows)]
 pub fn identify(key: &[u8; cng::KEY_LEN], path: &Path) -> Result<ResumeId, StoreError> {
     cng::hmac_sha256(key, normalize(path).as_bytes()).map(ResumeId)
 }
