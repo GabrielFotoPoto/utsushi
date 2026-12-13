@@ -1,0 +1,50 @@
+name: fuzz
+
+# Fuzzing court des analyseurs d'entrees qui ne viennent pas du programme (crates/utsushi-fuzz) : 4 cibles (sonde MP4, trames IPC,
+# preferences, fichiers recents), 60 secondes chacune. Le message de l'instance unique et la ligne de commande n'y sont pas :
+# ils vivent dans utsushi-app et utsushi-ui, qui tirent Slint et wgpu (plus de 25 min de construction en release). Ce n'est pas un fuzzer guide par la couverture : mutations a graine (la graine change a chaque
+# passage et s'affiche, un defaut se rejoue avec `--seed`), sans nouvel outil ni nouvelle dependance.
+# Un defaut (panique, invariant viole, blocage de plus de 10 s) fait echouer le job et publie l'entree fautive
+# en artefact. Meme declenchement que ci.yml (pas de PR de documentation seule, pas de PR en brouillon).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  fuzz:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: windows-latest
+    # 4 cibles x 60 s, plus une construction d'environ 10 s (aucune crate d'interface) ; au-dela, quelque chose est bloque.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fuzzing (60 s par cible)
+        # Un numero de passage different a chaque fois, la tentative comprise : d'autres entrees a chaque passage.
+        run: cargo run --release --locked -p utsushi-fuzz -- --seconds 60 --seed ${{ github.run_id }}${{ github.run_attempt }} --artifacts fuzz-artifacts
+      - name: Entree fautive
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-entree-fautive
+          path: fuzz-artifacts
+          if-no-files-found: warn
+          retention-days: 14
