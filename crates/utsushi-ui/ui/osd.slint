@@ -1,0 +1,55 @@
+// Fenetre de superposition des retours a l'ecran (sous-lot 2.8, maquette validee le 2026-12-12) : une seconde fenetre
+// Slint, possedee par la fenetre du lecteur, a fond transparent, posee sur la zone de la video. Le programme la cree sans
+// activation, la rend insensible a la souris et la cale sur la fenetre fille de la video (`utsushi-app`, `osd.rs`).
+//
+// Seul le bandeau est dessine : son fond est opaque et aux couleurs du theme, pour que le contraste ne depende pas de la
+// video (C65) ; tout le reste de la fenetre reste a alpha 0. Le texte est mis en phrase ici d'apres le genre et la valeur
+// du retour (`Texts.osd`) : le programme ne donne jamais de texte, donc rien n'est interprete (menace du lot).
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+
+export component OsdWindow inherits Window {
+    no-frame: true;
+    background: transparent;
+    // Le moteur logiciel ne dessine que les zones qui changent : ces dimensions n'ont d'effet que dans le bandeau.
+    preferred-width: 640px;
+    preferred-height: 360px;
+
+    // Genre et valeur du retour (`OsdMessage::kind`, `OsdMessage::amount`). Genre vide : aucun bandeau.
+    in property <string> kind;
+    in property <int> amount: 0;
+
+    // Valeurs de la maquette : 12 px des bords de l'image, au plus 62 % de sa largeur, police 26 px pour un theme de
+    // 16 px (donc plus grande avec le theme a contraste eleve).
+    property <length> margin: 12px;
+    property <length> border: 2px;
+    property <length> pad-x: 16px;
+    property <length> pad-y: 6px;
+    property <float> max-width-ratio: 0.62;
+    property <string> text: Texts.osd(root.kind, root.amount);
+
+    if root.text != "" : Rectangle {
+        x: root.margin;
+        y: root.margin;
+        width: min(label.preferred-width + 2 * (root.pad-x + root.border), root.width * root.max-width-ratio);
+        height: label.preferred-height + 2 * (root.pad-y + root.border);
+        background: Theme.surface-raised;
+        border-width: root.border;
+        border-color: Theme.accent;
+        border-radius: Theme.radius;
+        accessible-role: none;
+
+        label := Text {
+            x: root.pad-x + root.border;
+            y: root.pad-y + root.border;
+            width: parent.width - 2 * (root.pad-x + root.border);
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.font-size * 1.625;
+            font-weight: 600;
+            overflow: elide;
+            wrap: no-wrap;
+            accessible-role: none;
+        }
+    }
+}

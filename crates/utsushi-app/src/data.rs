@@ -449,6 +449,14 @@ impl Data {
         }
     }
 
+    /// La superposition des retours à l'écran n'a pas pu être créée (C62) : un événement fixe va au journal, sans chemin,
+    /// et rien n'est écrit en mode privé. Le lecteur continue sans elle.
+    pub fn osd_unavailable(&mut self) {
+        if let Some(store) = &self.store {
+            store.report(Event::OperationFailed("osd-window"));
+        }
+    }
+
     /// La langue choisie n'a pas pu être appliquée : le texte courant reste, l'événement va au journal.
     pub fn language_not_applied(&mut self) {
         if let Some(store) = &self.store {
@@ -606,6 +614,23 @@ mod tests {
         let mut private = quiet.data(NOW);
         private.apply(Change::Private(true));
         private.instance_notice(Notice::NotJoined);
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    #[test]
+    fn given_an_overlay_that_cannot_be_created_when_reported_then_a_fixed_event_is_logged_without_a_path_or_in_private_mode()
+     {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.osd_unavailable();
+        let log = log_text(&dir);
+        assert!(log.contains("operation-failed osd-window"), "C62 : {log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.osd_unavailable();
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 

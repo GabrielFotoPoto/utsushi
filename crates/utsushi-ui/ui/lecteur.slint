@@ -6,8 +6,9 @@ import { Button, Focus, SeekBar } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
 import { GotoRow } from "temps.slint";
 import { Texts } from "texts.slint";
+import { OsdWindow } from "osd.slint";
 
-export { Focus, RecentRow, Theme, Texts }
+export { Focus, OsdWindow, RecentRow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -86,6 +87,9 @@ export component MainWindow inherits Window {
     // Dossier des donnees introuvable : session en mode prive, rien n'est ecrit.
     in property <bool> storage-unavailable: false;
     callback dismiss-storage-notice();
+    // La superposition des retours a l'ecran n'a pas pu etre creee (sous-lot 2.8, C62) : la lecture continue sans elle.
+    in property <bool> osd-unavailable: false;
+    callback dismiss-osd-notice();
     callback pref-set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -287,6 +291,11 @@ export component MainWindow inherits Window {
                 text: Texts.storage-notice;
                 primary-text: Texts.understood;
                 primary => { root.dismiss-storage-notice(); }
+            }
+            if root.osd-unavailable && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
+                text: Texts.osd-unavailable;
+                primary-text: Texts.close;
+                primary => { root.dismiss-osd-notice(); }
             }
             if root.fault-code != 0 && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.faulty-notice;
