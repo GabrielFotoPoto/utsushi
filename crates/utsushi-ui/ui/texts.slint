@@ -85,6 +85,8 @@ export global Texts {
         if (kind == "decoder-fault") { return @tr("" => "La lecture a été arrêtée"); }
         if (kind == "display-fault") { return @tr("" => "L'affichage a rencontré une erreur"); }
         if (kind == "incompatible") { return @tr("" => "Composant incompatible"); }
+        if (kind == "folder-unreadable") { return @tr("" => "Dossier illisible"); }
+        if (kind == "location-failed") { return @tr("" => "Emplacement impossible à ouvrir"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -101,6 +103,8 @@ export global Texts {
         if (kind == "decoder-fault") { return @tr("" => "Le module de décodage a envoyé des données invalides : il a été arrêté par sécurité. Utsushi reste utilisable : rouvrez le fichier ou choisissez-en un autre."); }
         if (kind == "display-fault") { return @tr("" => "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour reprendre la lecture."); }
         if (kind == "incompatible") { return @tr("" => "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier."); }
+        if (kind == "folder-unreadable") { return @tr("" => "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."); }
+        if (kind == "location-failed") { return @tr("" => "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 
@@ -148,6 +152,39 @@ export global Texts {
     out property <string> faulty-notice: @tr("" => "Vos préférences n'ont pas pu être lues : les valeurs par défaut sont utilisées. Le fichier n'a pas été modifié et rien n'est enregistré tant que vous n'avez pas décidé.");
     out property <string> replace-file: @tr("" => "Remplacer le fichier");
     out property <string> private-badge: @tr("" => "Mode privé : rien n'est enregistré");
+
+    // --- Dossiers exclus de toute trace (sous-lot 2.7, C92 a C96, C102) ---
+    out property <string> pref-excluded: @tr("" => "Vie privée : dossiers exclus");
+    out property <string> excluded-hint: @tr("" => "Les fichiers de ces dossiers (et de leurs sous-dossiers) ne laissent aucune trace : ni fichier récent, ni reprise de lecture, ni capture, ni entrée de journal avec chemin. Le mode privé, lui, vaut pour tous les dossiers.");
+    out property <string> excluded-none: @tr("" => "Aucun dossier exclu.");
+    out property <string> add-folder: @tr("" => "Ajouter un dossier...");
+    out property <string> remove-folder: @tr("" => "Supprimer");
+    out property <string> clear-resume: @tr("" => "Effacer la reprise de lecture");
+    out property <string> excluded-unreadable: @tr("" => "La liste des dossiers exclus est illisible. Par prudence, Utsushi n'enregistre rien (ni récents, ni reprise) tant qu'elle n'est pas réparée. Le fichier n'a pas été modifié.");
+    out property <string> open-data-folder: @tr("" => "Ouvrir le dossier des données");
+    out property <string> retry: @tr("" => "Réessayer");
+    // Titre du dialogue de dossier de Windows (lu par le programme principal).
+    out property <string> dialog-pick-folder: @tr("" => "Choisir un dossier à exclure");
+
+    public pure function remove-folder-named(path: string) -> string {
+        return @tr("" => "Supprimer le dossier {} de la liste", path);
+    }
+
+    // Reponse de la section des dossiers exclus : 1 ajoute, 2 ajoute et recents retires, 3 relatif, 4 introuvable,
+    // 5 trop long, 6 non valide, 7 liste pleine, 8 liste illisible, 9 ecriture impossible, 10 mode prive, 11 retire.
+    public pure function excluded-note(code: int) -> string {
+        if (code == 1) { return @tr("" => "Dossier ajouté. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."); }
+        if (code == 2) { return @tr("" => "Dossier ajouté : les fichiers récents de ce dossier ont été retirés de la liste. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."); }
+        if (code == 3) { return @tr("" => "Ce dossier n'a pas pu être ajouté : son chemin n'est pas complet. Choisissez un dossier complet."); }
+        if (code == 4) { return @tr("" => "Ce dossier n'a pas pu être ajouté : il n'existe pas, n'est pas un dossier ou n'est pas accessible."); }
+        if (code == 5) { return @tr("" => "Ce dossier n'a pas pu être ajouté : son chemin dépasse 1 024 caractères."); }
+        if (code == 6) { return @tr("" => "Ce dossier n'a pas pu être ajouté : son chemin n'est pas valide."); }
+        if (code == 7) { return @tr("" => "Ce dossier n'a pas pu être ajouté : la liste est pleine (64 dossiers)."); }
+        if (code == 8) { return @tr("" => "La liste des dossiers exclus est illisible : elle n'est pas modifiée."); }
+        if (code == 9) { return @tr("" => "La liste des dossiers exclus n'a pas pu être enregistrée."); }
+        if (code == 10) { return @tr("" => "Mode privé : ce dossier est exclu pour cette session seulement, la liste n'est pas conservée. La reprise de lecture ne peut pas être effacée dossier par dossier : vous pouvez l'effacer entièrement."); }
+        return @tr("" => "Dossier retiré de la liste.");
+    }
 
     // Reponse du panneau a un reglage ou un effacement : 1 mode prive, 2 fichier illisible conserve,
     // 3 ecriture impossible, 4 donnees effacees, 5 reglages reinitialises.

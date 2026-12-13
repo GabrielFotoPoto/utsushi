@@ -25,6 +25,14 @@ pub enum ActionId {
     ClosePreferences,
     DismissError,
     FocusBar,
+    /// Fichier suivant du dossier (2.4, C81).
+    NextFile,
+    /// Fichier précédent du dossier (2.4, C81).
+    PreviousFile,
+    /// Ouvrir le dossier du fichier dans l'Explorateur, fichier sélectionné (2.4, C83).
+    OpenLocation,
+    /// Fermer le fichier sans quitter le lecteur (2.4, C84).
+    CloseFile,
     /// Sauts de 30 s et de 5 min (sous-lot 2.3, D14 : pas fixes).
     ForwardMedium,
     BackMedium,
@@ -38,7 +46,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 19] = [
+    pub const ALL: [ActionId; 23] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -51,6 +59,10 @@ impl ActionId {
         ActionId::ClosePreferences,
         ActionId::DismissError,
         ActionId::FocusBar,
+        ActionId::NextFile,
+        ActionId::PreviousFile,
+        ActionId::OpenLocation,
+        ActionId::CloseFile,
         ActionId::ForwardMedium,
         ActionId::BackMedium,
         ActionId::ForwardLong,
@@ -75,6 +87,10 @@ impl ActionId {
             ActionId::ClosePreferences => "close-preferences",
             ActionId::DismissError => "dismiss-error",
             ActionId::FocusBar => "focus-bar",
+            ActionId::NextFile => "next-file",
+            ActionId::PreviousFile => "previous-file",
+            ActionId::OpenLocation => "open-location",
+            ActionId::CloseFile => "close-file",
             ActionId::ForwardMedium => "forward-medium",
             ActionId::BackMedium => "back-medium",
             ActionId::ForwardLong => "forward-long",
@@ -324,7 +340,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 23] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 27] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -338,6 +354,10 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 23] = [
     ("Alt+Enter", Context::Always, "toggle-fullscreen"),
     ("DoubleClick", Context::Always, "toggle-fullscreen"),
     ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Ctrl+PageDown", Context::Always, "next-file"),
+    ("Ctrl+PageUp", Context::Always, "previous-file"),
+    ("Ctrl+E", Context::Always, "open-location"),
+    ("Ctrl+W", Context::Always, "close-file"),
     ("Shift+Right", Context::Always, "forward-medium"),
     ("Shift+Left", Context::Always, "back-medium"),
     ("Ctrl+Shift+Right", Context::Always, "forward-long"),
@@ -824,6 +844,37 @@ mod tests {
         assert_eq!(input_from_slint("\u{14}", ctrl_shift), expected);
         // La limite connue : Ctrl+Maj+I arrive comme Tab et se lit comme Tab (voir la table : jamais liée).
         assert_eq!(input_from_slint("\t", ctrl_shift), Some(Input::Key(KeyCode::Tab, ctrl_shift)));
+    }
+
+    // --- Sous-lot 2.4 : fichier suivant et précédent, emplacement, fermer ---------------------------------------------
+
+    #[test]
+    fn given_the_file_actions_when_the_table_is_read_then_each_has_the_d15_key_and_a_stable_name() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl = |code| Input::Key(code, Modifiers::CTRL);
+        assert_eq!(table.resolve(ctrl(KeyCode::PageDown), none), Some(ActionId::NextFile));
+        assert_eq!(table.resolve(ctrl(KeyCode::PageUp), none), Some(ActionId::PreviousFile));
+        assert_eq!(table.resolve(ctrl(KeyCode::Char('e')), none), Some(ActionId::OpenLocation));
+        assert_eq!(table.resolve(ctrl(KeyCode::Char('w')), none), Some(ActionId::CloseFile));
+        for (action, name) in [
+            (ActionId::NextFile, "next-file"),
+            (ActionId::PreviousFile, "previous-file"),
+            (ActionId::OpenLocation, "open-location"),
+            (ActionId::CloseFile, "close-file"),
+        ] {
+            assert_eq!(action.name(), name);
+            assert_eq!(ActionId::from_name(name), Some(action));
+        }
+    }
+
+    #[test]
+    fn given_the_file_keys_when_pressed_without_ctrl_then_nothing_is_bound() {
+        let table = table();
+        for text in ["PageDown", "PageUp", "E", "W", "Shift+PageDown"] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, state(false, false)), None, "{text}");
+        }
     }
 
     #[test]

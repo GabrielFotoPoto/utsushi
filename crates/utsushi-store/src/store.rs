@@ -6,6 +6,7 @@
 
 use crate::cng;
 use crate::error::StoreError;
+use crate::exclusions::{self, ExclusionError, ExclusionFault, ExclusionList};
 use crate::fsio::{self, Loaded};
 use crate::identity::{ResumeId, identify};
 use crate::journal::{Event, Journal};
@@ -18,8 +19,9 @@ const PREFS_FILE: &str = "preferences.toml";
 const RESUME_FILE: &str = "resume.dat";
 const RECENT_FILE: &str = "recent.dat";
 const KEY_FILE: &str = "resume.key";
+const EXCLUSIONS_FILE: &str = "exclusions.dat";
 /// Noms de tous les fichiers de la crate : seuls ceux-là sont supprimés par l'effacement complet.
-const OWNED_FILES: [&str; 4] = [PREFS_FILE, RESUME_FILE, RECENT_FILE, KEY_FILE];
+const OWNED_FILES: [&str; 5] = [PREFS_FILE, RESUME_FILE, RECENT_FILE, KEY_FILE, EXCLUSIONS_FILE];
 
 /// Donnée de lecture jetée au démarrage parce qu'illisible ou hors bornes (le cache se reconstruit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,15 @@ pub fn default_dir() -> Result<PathBuf, StoreError> {
     Ok(base.join("Utsushi"))
 }
 
+/// Ce que rend l'ajout d'un dossier à la liste d'exclusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddedExclusion {
+    /// `NotWritten(PrivateMode)` : le dossier est exclu pour la session mais la liste n'est pas écrite (C31).
+    pub outcome: SaveOutcome,
+    /// Fichiers récents retirés tout de suite parce qu'ils venaient de ce dossier (C95).
+    pub recents_removed: usize,
+}
+
 pub struct Store {
     dir: PathBuf,
     schema: Schema<'static>,
@@ -65,6 +76,8 @@ pub struct Store {
     key: Option<[u8; cng::KEY_LEN]>,
     resume: ResumeCache,
     recents: RecentList,
+    exclusions: ExclusionList,
+    exclusions_fault: Option<ExclusionFault>,
     discarded: Vec<CacheKind>,
 }
 
@@ -79,6 +92,8 @@ impl std::fmt::Debug for Store {
             .field("has_key", &self.key.is_some())
             .field("resume_entries", &self.resume.len())
             .field("recent_entries", &self.recents.entries().len())
+            .field("excluded_folders", &self.exclusions.len())
+            .field("exclusions_fault", &self.exclusions_fault)
             .field("discarded", &self.discarded)
             .finish_non_exhaustive()
     }
@@ -112,14 +127,22 @@ impl Store {
             key: None,
             resume: ResumeCache::default(),
             recents: RecentList::default(),
+            exclusions: ExclusionList::default(),
+            exclusions_fault: None,
             discarded: Vec::new(),
         };
         store.load_preferences();
+        store.load_exclusions();
         store.load_data();
         store
     }
 
     // ----- état -----
+
+    /// Le dossier des données de la crate (celui d'Utsushi, jamais un fichier de l'utilisateur) : pour l'ouvrir.
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
 
     pub fn preferences(&self) -> &Preferences {
         &self.prefs
@@ -152,8 +175,10 @@ impl Store {
         if self.recents_active() { self.recents.entries() } else { &[] }
     }
 
+    /// Rien n'est enregistré en mode privé, tant que les préférences sont refusées ni tant que la liste d'exclusion
+    /// est illisible (C102) : jeter la liste ferait enregistrer des dossiers que l'utilisateur voulait exclure.
     fn recording_allowed(&self) -> bool {
-        !self.is_private() && self.fault.is_none()
+        !self.is_private() && self.fault.is_none() && self.exclusions_fault.is_none()
     }
 
     fn resume_active(&self) -> bool {
@@ -251,7 +276,7 @@ impl Store {
     /// Position de reprise de ce fichier, en secondes. `None` si la reprise est désactivée, en mode privé,
     /// ou si le fichier n'a pas d'entrée.
     pub fn resume_position(&self, path: &Path) -> Option<u32> {
-        if !self.resume_active() {
+        if !self.resume_active() || self.exclusions.excludes(path) {
             return None;
         }
         let id = identify(self.key.as_ref()?, path).ok()?;
@@ -263,7 +288,7 @@ impl Store {
     /// dans ce cas aucun fichier n'est créé ni modifié (C26).
     pub fn save_position(&mut self, path: &Path, position_secs: u32, now: u64) -> Result<bool, StoreError> {
         self.clock = now;
-        if !self.resume_active() {
+        if !self.resume_active() || self.exclusions.excludes(path) {
             return Ok(false);
         }
         if position_secs > resume::MAX_POSITION_SECS {
@@ -278,7 +303,7 @@ impl Store {
 
     /// Oublie la position de ce fichier (fin de lecture atteinte, par exemple).
     pub fn clear_position(&mut self, path: &Path) -> Result<(), StoreError> {
-        if !self.resume_active() {
+        if !self.resume_active() || self.exclusions.excludes(path) {
             return Ok(());
         }
         let Some(key) = self.key else { return Ok(()) };
@@ -313,7 +338,7 @@ impl Store {
     /// privé, préférences en attente). `Err(NotRecordable)` pour un chemin vide, trop long ou illisible.
     pub fn note_opened(&mut self, path: &Path, now: u64) -> Result<bool, StoreError> {
         self.clock = now;
-        if !self.recents_active() {
+        if !self.recents_active() || self.exclusions.excludes(path) {
             return Ok(false);
         }
         self.recents.push(path, now)?;
@@ -327,6 +352,120 @@ impl Store {
         }
         let text = self.recents.render();
         self.write("recents", RECENT_FILE, text.as_bytes())
+    }
+
+    // ----- exclusion de vie privée (sous-lot 2.7) -----
+
+    /// Les dossiers exclus, sous leur forme canonique (à montrer tels quels dans les préférences).
+    pub fn exclusions(&self) -> &[String] {
+        self.exclusions.entries()
+    }
+
+    /// Le fichier d'exclusion refusé, s'il y en a un : il n'est jamais écrasé, rien n'est enregistré (C102).
+    pub fn exclusions_fault(&self) -> Option<ExclusionFault> {
+        self.exclusions_fault
+    }
+
+    /// Ce fichier est-il dans un dossier exclu (C94) ? Les contournements par sous-dossier, `..`, casse, jonction,
+    /// lien symbolique, nom court 8.3 ou lettre de lecteur substituée sont résolus par le système avant la comparaison.
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.exclusions.excludes(path)
+    }
+
+    /// Ajoute un dossier à la liste. Les récents qui en viennent sont retirés tout de suite, du disque aussi (C95) ;
+    /// la reprise (identifiants hachés, sans chemin) ne se purge pas dossier par dossier : elle n'est plus proposée
+    /// pour ces fichiers, et `clear_resume` l'efface entièrement. En mode privé la liste vaut pour la session sans
+    /// être écrite (C31). Un fichier d'exclusion refusé n'est jamais écrasé (C102).
+    pub fn add_exclusion(&mut self, dir: &Path) -> Result<AddedExclusion, ExclusionError> {
+        if self.exclusions_fault.is_some() {
+            return Err(ExclusionError::FaultyFile);
+        }
+        let resolved = ExclusionList::resolve(dir)?;
+        let previous = self.exclusions.clone();
+        let changed = self.exclusions.add(resolved)?;
+        // Les récents d'abord : si la purge échoue, rien n'est écrit et l'état d'avant est rétabli, donc un nouvel
+        // essai recommence tout. La liste n'est écrite qu'une fois les chemins exclus retirés du disque.
+        let recents_removed = match self.drop_excluded_recents() {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.exclusions = previous;
+                return Err(error);
+            }
+        };
+        let outcome = if changed { self.persist_exclusions(previous)? } else { self.exclusions_outcome() };
+        Ok(AddedExclusion { outcome, recents_removed })
+    }
+
+    /// Retire le dossier de rang `index` : ses fichiers sont de nouveau enregistrés.
+    pub fn remove_exclusion(&mut self, index: usize) -> Result<SaveOutcome, ExclusionError> {
+        if self.exclusions_fault.is_some() {
+            return Err(ExclusionError::FaultyFile);
+        }
+        let previous = self.exclusions.clone();
+        self.exclusions.remove(index)?;
+        self.persist_exclusions(previous)
+    }
+
+    /// « Réessayer » : relit le fichier d'exclusion, après que l'utilisateur l'a réparé ou supprimé.
+    pub fn reload_exclusions(&mut self) {
+        self.load_exclusions();
+    }
+
+    fn exclusions_outcome(&self) -> SaveOutcome {
+        if self.prefs.private_mode { SaveOutcome::NotWritten(NotWritten::PrivateMode) } else { SaveOutcome::Written }
+    }
+
+    /// Écrit la liste (ou supprime le fichier quand elle est vide) ; en cas d'échec la liste d'avant est rétablie, pour
+    /// que ce que l'interface montre soit ce qui est sur le disque.
+    fn persist_exclusions(&mut self, previous: ExclusionList) -> Result<SaveOutcome, ExclusionError> {
+        let outcome = self.exclusions_outcome();
+        if outcome != SaveOutcome::Written {
+            return Ok(outcome);
+        }
+        let done = if self.exclusions.is_empty() {
+            fsio::remove_if_exists(&self.dir.join(EXCLUSIONS_FILE))
+        } else {
+            self.write("exclusions", EXCLUSIONS_FILE, self.exclusions.render().as_bytes())
+        };
+        match done {
+            Ok(()) => Ok(outcome),
+            Err(error) => {
+                self.exclusions = previous;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Retire des récents ceux que la liste exclut, y compris sur le disque (même en mode privé : effacer n'écrit
+    /// rien de nouveau, et un chemin exclu ne doit pas rester dans le dossier de données).
+    fn drop_excluded_recents(&mut self) -> Result<usize, ExclusionError> {
+        let before = self.recents.clone();
+        let removed = self.recents.remove_where(|path| self.exclusions.excludes(Path::new(path)));
+        if removed > 0
+            && let Err(error) = self.persist_recents()
+        {
+            self.recents = before;
+            return Err(error.into());
+        }
+        Ok(removed)
+    }
+
+    fn load_exclusions(&mut self) {
+        self.exclusions = ExclusionList::default();
+        self.exclusions_fault = None;
+        let fault = match fsio::read_bounded(&self.dir.join(EXCLUSIONS_FILE), exclusions::MAX_FILE_BYTES) {
+            Loaded::Absent => return,
+            Loaded::Bytes(bytes) => match ExclusionList::parse(&bytes) {
+                Ok(list) => {
+                    self.exclusions = list;
+                    return;
+                }
+                Err(fault) => fault,
+            },
+            Loaded::TooLarge => ExclusionFault::TooLarge,
+            Loaded::Unreadable => ExclusionFault::Unreadable,
+        };
+        self.exclusions_fault = Some(fault);
     }
 
     // ----- effacement -----

@@ -295,6 +295,22 @@ fn given_a_closed_file_when_the_engine_shuts_down_then_it_stops_promptly_without
     assert!(events.try_iter().all(|e| !matches!(e, Event::Failed(_))));
 }
 
+// --- 2.4, C84 : fermer sans quitter ---------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_playing_file_when_closed_then_the_decoder_stops_and_the_player_plays_a_new_file() {
+    let mut harness = Harness::new();
+    play(&mut harness, SHORT);
+    harness.engine.send(Command::Close);
+    // Les positions déjà en route arrivent d'abord ; ensuite plus rien : ni position, ni échec, ni fin.
+    harness.collect(Duration::from_millis(500));
+    let after = harness.collect(Duration::from_secs(2));
+    assert!(after.is_empty(), "le décodeur continue après la fermeture : {after:?}");
+    // Le lecteur reste utilisable : un autre fichier démarre.
+    play(&mut harness, SHORT);
+}
+
 // --- C31 : la matrice de couleur choisie dans les préférences ------------------------------------------------------
 
 #[test]

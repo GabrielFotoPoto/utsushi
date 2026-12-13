@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use utsushi_store::{
-    ColorChoice, Event, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError, Theme,
-    default_dir, resume::MAX_POSITION_SECS,
+    ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
+    Theme, default_dir, resume::MAX_POSITION_SECS,
 };
 
 /// En deçà de cette position, une reprise n'est ni gardée ni proposée (le début du fichier suffit).
@@ -157,6 +157,59 @@ impl From<Saved> for PanelNote {
     }
 }
 
+/// Retour de la section « dossiers exclus » (code traduit par la fenêtre, 0 : rien). Aucun texte ne porte de chemin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusionNote {
+    None,
+    /// Dossier ajouté ; la reprise ne se purge pas dossier par dossier (C95).
+    Added,
+    /// Dossier ajouté, des fichiers récents ont été retirés ; même remarque sur la reprise.
+    AddedRecentsRemoved,
+    Relative,
+    NotAFolder,
+    TooLong,
+    Invalid,
+    Full,
+    /// La liste est illisible : elle n'est pas modifiée (C102).
+    ListUnreadable,
+    SaveFailed,
+    /// Mode privé : le dossier vaut pour la session, la liste n'est pas écrite.
+    PrivateNotKept,
+    /// Dossier retiré de la liste.
+    Removed,
+}
+
+impl ExclusionNote {
+    pub fn code(self) -> i32 {
+        match self {
+            ExclusionNote::None => 0,
+            ExclusionNote::Added => 1,
+            ExclusionNote::AddedRecentsRemoved => 2,
+            ExclusionNote::Relative => 3,
+            ExclusionNote::NotAFolder => 4,
+            ExclusionNote::TooLong => 5,
+            ExclusionNote::Invalid => 6,
+            ExclusionNote::Full => 7,
+            ExclusionNote::ListUnreadable => 8,
+            ExclusionNote::SaveFailed => 9,
+            ExclusionNote::PrivateNotKept => 10,
+            ExclusionNote::Removed => 11,
+        }
+    }
+
+    fn of_error(error: ExclusionError) -> Self {
+        match error {
+            ExclusionError::Relative => ExclusionNote::Relative,
+            ExclusionError::NotAFolder | ExclusionError::NoSuchEntry => ExclusionNote::NotAFolder,
+            ExclusionError::TooLong => ExclusionNote::TooLong,
+            ExclusionError::Invalid => ExclusionNote::Invalid,
+            ExclusionError::Full => ExclusionNote::Full,
+            ExclusionError::FaultyFile => ExclusionNote::ListUnreadable,
+            ExclusionError::Io(_) => ExclusionNote::SaveFailed,
+        }
+    }
+}
+
 /// Code de message d'un fichier de préférences refusé (la fenêtre le traduit ; 1 à 10, 0 : aucun).
 pub fn fault_code(fault: Option<PrefsFault>) -> i32 {
     match fault {
@@ -292,6 +345,54 @@ impl Data {
                 true
             }
         }
+    }
+
+    /// Les dossiers exclus (forme canonique, à montrer tels quels à l'utilisateur lui-même, jamais journalisés).
+    pub fn exclusions(&self) -> Vec<String> {
+        self.store.as_ref().map(|store| store.exclusions().to_vec()).unwrap_or_default()
+    }
+
+    /// La liste d'exclusion est illisible : rien n'est enregistré tant qu'elle n'est pas réparée (C102).
+    pub fn exclusions_unreadable(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| store.exclusions_fault().is_some())
+    }
+
+    /// Ajoute un dossier à la liste d'exclusion (C93, C95). Sans dossier de données, rien n'est enregistré de toute façon.
+    pub fn add_exclusion(&mut self, dir: &Path) -> ExclusionNote {
+        let Some(store) = &mut self.store else { return ExclusionNote::PrivateNotKept };
+        match store.add_exclusion(dir) {
+            Ok(added) if added.outcome != SaveOutcome::Written => ExclusionNote::PrivateNotKept,
+            Ok(added) if added.recents_removed > 0 => ExclusionNote::AddedRecentsRemoved,
+            Ok(_) => ExclusionNote::Added,
+            Err(error) => ExclusionNote::of_error(error),
+        }
+    }
+
+    /// Retire le dossier de rang `index` de la liste d'exclusion.
+    pub fn remove_exclusion(&mut self, index: usize) -> ExclusionNote {
+        let Some(store) = &mut self.store else { return ExclusionNote::PrivateNotKept };
+        match store.remove_exclusion(index) {
+            Ok(SaveOutcome::Written) => ExclusionNote::Removed,
+            Ok(SaveOutcome::NotWritten(_)) => ExclusionNote::PrivateNotKept,
+            Err(error) => ExclusionNote::of_error(error),
+        }
+    }
+
+    /// « Réessayer » : relit la liste d'exclusion après réparation du fichier.
+    pub fn reload_exclusions(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.reload_exclusions();
+        }
+    }
+
+    /// Le dossier des données (pour l'ouvrir dans l'explorateur) ; `None` s'il est introuvable.
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.store.as_ref().map(|store| store.data_dir().to_path_buf())
+    }
+
+    /// « Effacer la reprise de lecture » : les positions et la clé locale (C95). `false` : un fichier n'a pas pu être supprimé.
+    pub fn clear_resume(&mut self) -> bool {
+        self.store.as_mut().is_none_or(|store| store.clear_resume().is_ok())
     }
 
     pub fn clear_recents(&mut self) -> bool {
@@ -907,5 +1008,147 @@ mod tests {
         assert_eq!(data.apply(Change::Theme(Theme::Light)), Saved::Failed);
         assert_eq!(data.preferences().theme, Theme::Light);
         assert_eq!(PanelNote::from(Saved::Failed), PanelNote::SaveFailed);
+    }
+
+    // --- Dossiers exclus (sous-lot 2.7, C92 à C96, C102) ---
+
+    /// Un dossier réel sous le dossier de données du test (il disparaît avec lui) et un fichier de synthèse dedans.
+    fn excluded_folder(dir: &TempDir) -> (PathBuf, PathBuf) {
+        let folder = dir.0.parent().expect("racine").join(format!("{MARKER}-dossier"));
+        fs::create_dir_all(&folder).expect("dossier");
+        let file = folder.join(format!("{MARKER}.mp4"));
+        fs::write(&file, b"x").expect("fichier");
+        (folder, file)
+    }
+
+    /// Un fichier réel hors de tout dossier exclu : un chemin que le système ne résout pas serait exclu par défaut.
+    fn outside_file(dir: &TempDir) -> PathBuf {
+        let file = dir.0.parent().expect("racine").join(format!("{MARKER}-hors.mp4"));
+        fs::create_dir_all(file.parent().expect("racine")).expect("dossier");
+        fs::write(&file, b"x").expect("fichier");
+        file
+    }
+
+    #[test]
+    fn given_an_excluded_folder_when_its_file_is_played_and_left_then_the_data_folder_does_not_change() {
+        let dir = TempDir::new();
+        let (folder, file) = excluded_folder(&dir);
+        let mut data = dir.data(NOW);
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::Added);
+        let before: Vec<_> = dir.names().into_iter().map(|n| (n.clone(), dir.read(&n))).collect();
+        assert_eq!(data.on_started(&file, DURATION, NOW), None, "pas de reprise proposée");
+        data.on_leave(&file, 120 * SECOND, DURATION, false, NOW + 60);
+        data.on_leave(&file, 0, DURATION, true, NOW + 90);
+        assert!(data.recents().is_empty());
+        let after: Vec<_> = dir.names().into_iter().map(|n| (n.clone(), dir.read(&n))).collect();
+        assert_eq!(before, after, "C92 : ni créé ni modifié");
+        // Un fichier hors du dossier est enregistré comme avant.
+        let _ = data.on_started(&outside_file(&dir), DURATION, NOW);
+        assert_eq!(data.recents().len(), 1);
+    }
+
+    #[test]
+    fn given_folders_and_errors_when_added_then_each_gets_its_own_note_and_the_list_stays_valid() {
+        let dir = TempDir::new();
+        let (folder, file) = excluded_folder(&dir);
+        let mut data = dir.data(NOW);
+        let _ = data.on_started(&file, DURATION, NOW);
+        assert_eq!(data.recents().len(), 1);
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::AddedRecentsRemoved, "C95 : récents retirés");
+        assert!(data.recents().is_empty());
+        assert_eq!(data.exclusions().len(), 1);
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::Added, "déjà là : rien de plus");
+        assert_eq!(data.add_exclusion(Path::new(r"DEMO\Prive")), ExclusionNote::Relative);
+        assert_eq!(data.add_exclusion(&folder.join("absent")), ExclusionNote::NotAFolder);
+        assert_eq!(data.add_exclusion(&file), ExclusionNote::NotAFolder, "un fichier n'est pas un dossier");
+        assert_eq!(data.add_exclusion(Path::new(&format!(r"C:\{}", "a".repeat(1100)))), ExclusionNote::TooLong);
+        assert_eq!(data.add_exclusion(Path::new("")), ExclusionNote::Invalid);
+        assert_eq!(data.exclusions().len(), 1, "la liste est restée valide");
+        assert_eq!(data.remove_exclusion(7), ExclusionNote::NotAFolder);
+        assert_eq!(data.remove_exclusion(0), ExclusionNote::Removed);
+        assert!(data.exclusions().is_empty() && !dir.names().contains(&"exclusions.dat".to_owned()));
+    }
+
+    #[test]
+    fn given_the_exclusion_notes_when_coded_then_each_code_is_distinct_and_within_the_translated_range() {
+        let notes = [
+            ExclusionNote::None,
+            ExclusionNote::Added,
+            ExclusionNote::AddedRecentsRemoved,
+            ExclusionNote::Relative,
+            ExclusionNote::NotAFolder,
+            ExclusionNote::TooLong,
+            ExclusionNote::Invalid,
+            ExclusionNote::Full,
+            ExclusionNote::ListUnreadable,
+            ExclusionNote::SaveFailed,
+            ExclusionNote::PrivateNotKept,
+            ExclusionNote::Removed,
+        ];
+        let codes: Vec<i32> = notes.iter().map(|n| n.code()).collect();
+        assert_eq!(codes, (0..=11).collect::<Vec<_>>(), "les textes de `Texts.excluded-note` vont de 1 à 11");
+    }
+
+    #[test]
+    fn given_an_unreadable_exclusion_file_when_used_then_nothing_is_recorded_and_the_file_is_never_overwritten() {
+        let dir = TempDir::new();
+        let (folder, file) = excluded_folder(&dir);
+        dir.put("exclusions.dat", b"corrompu");
+        let mut data = dir.data(NOW);
+        assert!(data.exclusions_unreadable());
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::ListUnreadable);
+        assert_eq!(data.remove_exclusion(0), ExclusionNote::ListUnreadable);
+        assert_eq!(data.on_started(&film(), DURATION, NOW), None);
+        data.on_leave(&film(), 120 * SECOND, DURATION, false, NOW + 60);
+        let _ = data.on_started(&file, DURATION, NOW);
+        assert!(data.recents().is_empty());
+        assert_eq!(dir.names(), ["exclusions.dat"], "aucun autre fichier");
+        assert_eq!(dir.read("exclusions.dat"), b"corrompu");
+        // Réparé, puis « Réessayer » : tout reprend.
+        dir.put(
+            "exclusions.dat",
+            b"utsushi-exclusions 1
+",
+        );
+        data.reload_exclusions();
+        assert!(!data.exclusions_unreadable());
+        let _ = data.on_started(&film(), DURATION, NOW);
+        assert_eq!(data.recents().len(), 1);
+    }
+
+    #[test]
+    fn given_the_private_mode_when_a_folder_is_added_then_it_is_excluded_for_the_session_but_not_written() {
+        let dir = TempDir::new();
+        let (folder, file) = excluded_folder(&dir);
+        let mut data = dir.data(NOW);
+        data.apply(Change::Private(true));
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::PrivateNotKept);
+        assert_eq!(data.exclusions().len(), 1);
+        assert!(dir.names().is_empty(), "le mode privé n'écrit rien : {:?}", dir.names());
+        assert_eq!(data.on_started(&file, DURATION, NOW), None);
+    }
+
+    #[test]
+    fn given_no_data_folder_when_a_folder_is_added_then_nothing_is_kept_and_it_says_so() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert_eq!(data.add_exclusion(Path::new(r"C:\Windows")), ExclusionNote::PrivateNotKept);
+        assert_eq!(data.remove_exclusion(0), ExclusionNote::PrivateNotKept);
+        assert!(data.exclusions().is_empty() && !data.exclusions_unreadable() && data.data_dir().is_none());
+        assert!(data.clear_resume());
+    }
+
+    #[test]
+    fn given_a_resume_when_it_is_erased_then_positions_and_key_go_but_the_exclusion_list_stays() {
+        let dir = TempDir::new();
+        let (folder, _) = excluded_folder(&dir);
+        let mut data = dir.data(NOW);
+        data.add_exclusion(&folder);
+        let _ = data.on_started(&outside_file(&dir), DURATION, NOW);
+        data.on_leave(&outside_file(&dir), 120 * SECOND, DURATION, false, NOW + 60);
+        assert!(dir.names().contains(&"resume.dat".to_owned()));
+        assert!(data.clear_resume());
+        assert!(!dir.names().contains(&"resume.dat".to_owned()) && !dir.names().contains(&"resume.key".to_owned()));
+        assert_eq!(data.exclusions().len(), 1);
+        assert_eq!(data.data_dir().as_deref(), Some(dir.0.as_path()));
     }
 }
