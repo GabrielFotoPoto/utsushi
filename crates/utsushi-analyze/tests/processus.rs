@@ -224,7 +224,7 @@ fn given_un_fichier_vide_when_le_fils_l_analyse_then_le_message_utilisateur_est_
     assert!(!text.contains(['\\', '/']) && !text.contains("ZZ-TEST") && !text.is_empty(), "{text}");
 }
 
-// --- Mesures OS réelles (CF2 / CF3 : 100 ms, 16 Mio, 0 fuite de poignée) ---------------------------
+// --- Mesures OS réelles (CF2 / CF3 : 100 ms, 16 Mio ; les poignées sont mesurées dans `fuites_poignees.rs`) ---
 
 #[repr(C)]
 #[derive(Default)]
@@ -246,8 +246,6 @@ unsafe extern "system" {
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
     fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
     fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
-    fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    fn GetProcessHandleCount(process: *mut std::ffi::c_void, handle_count: *mut u32) -> i32;
 }
 
 struct ProcessHandle(*mut std::ffi::c_void);
@@ -278,14 +276,6 @@ impl Drop for ProcessHandle {
             CloseHandle(self.0);
         }
     }
-}
-
-fn current_process_handle_count() -> u32 {
-    let mut count = 0u32;
-    // SAFETY : pseudo-poignée du processus courant.
-    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-    assert_ne!(ok, 0, "GetProcessHandleCount a échoué");
-    count
 }
 
 fn ebml_header(doctype: &[u8]) -> Vec<u8> {
@@ -363,48 +353,4 @@ fn given_cf2_cf3_hostile_ebml_when_probed_in_real_child_then_under_100ms_and_16_
         assert!(elapsed <= Duration::from_millis(100), "{name} : trop lent ({elapsed:?})");
         assert!(peak_ram <= MAX_SONDE_RAM, "{name} : pic mémoire {peak_ram} > {MAX_SONDE_RAM}");
     }
-}
-
-// CF3 : annulation en cours de sonde et redémarrage répétés du processus fils sans fuite de poignée.
-#[test]
-fn given_cancelled_and_restarted_analyze_child_when_repeated_then_no_handle_leak() {
-    let temp = Temp::new("cf3-cancel-restart");
-    let path = temp.write("ZZ-TEST-valide.mp4", &reference_file());
-    let file = open_file(&path);
-
-    // Chauffe pour stabiliser les poignées uniques du runtime / job object.
-    {
-        let mut child = spawn();
-        child.stop();
-        let mut healthy = spawn();
-        healthy.open(&file, 1, 0).expect("Open chauffe");
-        assert_eq!(expect_probe(next(&mut healthy)), reference_info());
-        assert_eq!(next(&mut healthy), Event::Failed(Failure::Exited(0)));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    let before = current_process_handle_count();
-
-    for _ in 0..8 {
-        // Annulation avant Open
-        let mut c1 = spawn();
-        c1.stop();
-        drop(c1);
-
-        // Annulation juste après Open
-        let mut c2 = spawn();
-        c2.open(&file, 1, 0).expect("Open annulé");
-        c2.stop();
-        drop(c2);
-
-        // Redémarrage sain juste après
-        let mut c3 = spawn();
-        c3.open(&file, 1, 0).expect("Open sain");
-        assert_eq!(expect_probe(next(&mut c3)), reference_info());
-        assert_eq!(next(&mut c3), Event::Failed(Failure::Exited(0)));
-    }
-
-    // Laisse les fils de lecture/écriture des tubes se fermer.
-    std::thread::sleep(Duration::from_millis(150));
-    let after = current_process_handle_count();
-    assert!(after <= before + 4, "fuite de poignées détectée : avant={before}, après={after} (24 fils)");
 }
