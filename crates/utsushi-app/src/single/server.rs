@@ -31,6 +31,19 @@ use super::io::{self as pipe_io, Fail, Handle, PipeName};
 use super::wire::{self, ACCEPTED, MAX_MESSAGE, REFUSED};
 use utsushi_ui::cmdline::Command;
 
+/// Pauses de test (versions de développement seulement ; nulles dans la version livrée).
+#[derive(Debug, Clone, Copy, Default)]
+struct Pauses {
+    /// Entre la lecture de la commande et sa prise.
+    before_take: Duration,
+    /// Entre la décision et l'écriture de la réponse.
+    decision: Duration,
+}
+
+/// Borne des pauses de test.
+#[cfg(debug_assertions)]
+const MAX_TEST_PAUSE: Duration = Duration::from_secs(5);
+
 /// Un message qui n'arrive pas en entier dans ce délai est jeté (client lent ou muet).
 pub const READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// Délai donné à l'écriture de la réponse d'un octet.
@@ -146,7 +159,7 @@ impl Listener {
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
-        self.serve_after(handler, Duration::ZERO)
+        self.serve_after(handler, Pauses::default())
     }
 
     /// Crochet de test (versions de développement seulement) : la réponse est écrite `delay` (5 s au plus) après la
@@ -156,10 +169,20 @@ impl Listener {
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
-        self.serve_after(handler, delay.min(Duration::from_secs(5)))
+        self.serve_after(handler, Pauses { decision: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
     }
 
-    fn serve_after<H>(self, handler: H, decision_delay: Duration) -> io::Result<Server>
+    /// Crochet de test (versions de développement seulement) : le fil du serveur attend `delay` (5 s au plus) entre la
+    /// lecture de la commande et sa prise, comme un processus figé à cet endroit.
+    #[cfg(debug_assertions)]
+    pub fn serve_with_pause_before_take<H>(self, handler: H, delay: Duration) -> io::Result<Server>
+    where
+        H: Fn(Command) -> bool + Send + 'static,
+    {
+        self.serve_after(handler, Pauses { before_take: delay.min(MAX_TEST_PAUSE), ..Pauses::default() })
+    }
+
+    fn serve_after<H>(self, handler: H, pauses: Pauses) -> io::Result<Server>
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
@@ -168,7 +191,7 @@ impl Listener {
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("utsushi-instance".into())
-            .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler, decision_delay))?;
+            .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler, pauses))?;
         Ok(Server { stop, thread: Some(thread) })
     }
 }
@@ -195,13 +218,7 @@ fn access_list_text(owner: &Sid) -> io::Result<String> {
     Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NRNW;;;ME)", owner.to_text()?))
 }
 
-fn serve_loop<H: Fn(Command) -> bool>(
-    pipe: &Handle,
-    stop: &Handle,
-    session: u32,
-    handler: &H,
-    decision_delay: Duration,
-) {
+fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, session: u32, handler: &H, pauses: Pauses) {
     let mut errors = 0u32;
     loop {
         match pipe_io::accept(pipe, stop) {
@@ -219,8 +236,7 @@ fn serve_loop<H: Fn(Command) -> bool>(
                 continue;
             }
         }
-        let keep_going =
-            if client_is_trusted(pipe, session) { serve_one(pipe, stop, handler, decision_delay) } else { true };
+        let keep_going = if client_is_trusted(pipe, session) { serve_one(pipe, stop, handler, pauses) } else { true };
         // SAFETY : tube valide ; la réponse a déjà été lue par le client ou abandonnée à l'échéance.
         let _ = unsafe { DisconnectNamedPipe(pipe.0) };
         if !keep_going {
@@ -241,20 +257,25 @@ fn client_is_trusted(pipe: &Handle, session: u32) -> bool {
 }
 
 /// Traite une connexion. `false` : l'arrêt a été demandé.
-fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, decision_delay: Duration) -> bool {
+fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, pauses: Pauses) -> bool {
     let mut buffer = vec![0u8; MAX_MESSAGE + 1];
     let read = pipe_io::read(pipe, &mut buffer, Some(stop), pipe_io::deadline_in(READ_TIMEOUT));
     let reply = match read {
         Ok(length) => match wire::decode(&buffer[..length]) {
-            // Un incident dans le traitement de la commande ne doit pas tuer le serveur : la commande est refusée.
-            Ok(command) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false),
+            Ok(command) => {
+                if !pauses.before_take.is_zero() && wait_or_stop(stop, pauses.before_take) {
+                    return false;
+                }
+                // Un incident dans le traitement de la commande ne doit pas tuer le serveur : la commande est refusée.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(command))).unwrap_or(false)
+            }
             Err(_) => false,
         },
         Err(Fail::Stopped) => return false,
         // Trop lent, trop grand (`ERROR_MORE_DATA`) ou rompu : jeté, avec une réponse négative si le client écoute encore.
         Err(_) => false,
     };
-    if !decision_delay.is_zero() && wait_or_stop(stop, decision_delay) {
+    if !pauses.decision.is_zero() && wait_or_stop(stop, pauses.decision) {
         return false;
     }
     let byte = [if reply { ACCEPTED } else { REFUSED }];

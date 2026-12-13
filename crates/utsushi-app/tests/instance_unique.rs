@@ -562,6 +562,58 @@ fn given_a_server_that_dies_before_deciding_when_a_second_launch_happens_then_it
     assert!(started.elapsed() < Duration::from_millis(1800), "{:?}", started.elapsed());
 }
 
+#[test]
+#[cfg(debug_assertions)]
+fn given_a_client_that_hung_up_before_the_command_is_taken_when_the_server_resumes_then_nothing_is_taken() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Le second lancement a écrit sa commande puis raccroché (garde de sécurité écoulée : il ouvre le fichier seul). Un
+    // serveur figé entre la lecture et la prise qui reprend ensuite (simulé par une pause de 1 s) ne doit rien prendre,
+    // sinon le fichier s'ouvre deux fois.
+    let channel = channel("client-raccroche");
+    let listener = channel.create_listener().expect("tube");
+    let handled = Arc::new(AtomicU32::new(0));
+    let counter = handled.clone();
+    let _server = listener
+        .serve_with_pause_before_take(
+            move |_command| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    {
+        let mut client = raw_client("client-raccroche");
+        client.write_all(&valid_message(r"C:\ZZ-TEST\b.mp4")).expect("envoi");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(1400));
+    assert_eq!(handled.load(Ordering::SeqCst), 0, "client parti : la commande n'est pas prise");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn given_a_client_that_waits_when_the_server_resumes_after_a_pause_then_the_command_is_taken() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Contrôle : la vérification ne refuse que le client parti, jamais un client qui attend sa décision.
+    let channel = channel("client-attend");
+    let listener = channel.create_listener().expect("tube");
+    let handled = Arc::new(AtomicU32::new(0));
+    let counter = handled.clone();
+    let _server = listener
+        .serve_with_pause_before_take(
+            move |_command| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            Duration::from_millis(600),
+        )
+        .unwrap();
+    let outcome = channel.forward(&open_command(r"C:\ZZ-TEST\c.mp4", false));
+    assert_eq!(outcome, Outcome::Forwarded);
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
 // --- C55 (pré-création) ---------------------------------------------------------------------------------------------
 
 #[test]
