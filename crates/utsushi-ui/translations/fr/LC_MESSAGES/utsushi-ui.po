@@ -456,3 +456,6 @@ msgstr "Emplacement impossible à ouvrir"
 
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+
+msgid "Lecture vidéo"
+msgstr "Lecture vidéo"
