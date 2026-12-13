@@ -69,6 +69,8 @@ pub enum Command {
     SetColor(ColorSetting),
     /// Fermer le fichier (sans erreur).
     Close,
+    /// Demande le débit vidéo courant (2.16, C74) : répond par [`Event::Bitrate`]. Sans effet hors lecture.
+    Stats,
     Shutdown,
 }
 
@@ -87,6 +89,7 @@ impl std::fmt::Debug for Command {
             }
             Self::SetColor(color) => f.debug_tuple("SetColor").field(color).finish(),
             Self::Close => f.write_str("Close"),
+            Self::Stats => f.write_str("Stats"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -103,6 +106,9 @@ pub enum Event {
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed(UserError),
+    /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
+    /// (C75).
+    Bitrate(Option<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -289,6 +295,11 @@ impl Worker {
                 }
             }
             Command::Close => self.close_session(),
+            Command::Stats => {
+                if let Err(kind) = self.request_stats() {
+                    self.fail(kind);
+                }
+            }
             Command::Shutdown => return false,
         }
         true
@@ -409,7 +420,7 @@ impl Worker {
         let result = match play.child.next_event(wait) {
             None => Ok(()),
             Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
-            Some(ChildEvent::Message(message)) => play.on_message(message, renderer),
+            Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink),
         }
         .map(|()| play.confirm_fences(renderer))
         .and_then(|()| play.present(renderer, sink, *serial, *origin))
@@ -422,6 +433,15 @@ impl Worker {
     fn request_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
         let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
         play.request_seek(target_us, renderer).map_err(Stop::kind)
+    }
+
+    /// Demande le débit vidéo courant (2.16) ; sans effet tant que le pool n'est pas annoncé.
+    fn request_stats(&mut self) -> Result<(), ErrorKind> {
+        let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
+        if !play.pool_ready {
+            return Ok(());
+        }
+        play.child.send(Message::Stats { epoch: play.epoch }).map_err(|e| map::kind_of_send(&e))
     }
 
     // --- Fin de session et erreurs -----------------------------------------------------------------------------
@@ -487,7 +507,7 @@ impl From<utsushi_process::SendError> for Stop {
 }
 
 impl Play {
-    fn on_message(&mut self, message: Message, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn on_message(&mut self, message: Message, renderer: &mut Renderer, sink: &Sink) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
                 self.child.open(&self._file, 1, 0)?;
@@ -498,6 +518,11 @@ impl Play {
                 self.on_frame(Frame { slot, fence_val, pts_us }, renderer)
             }
             Message::Eos { .. } => self.on_eos(renderer),
+            // 2.16 : réponse à `Command::Stats`. `0` est « inconnu » sur le fil (C75), `None` à l'interface.
+            Message::StatsReply { video_bitrate_bps, .. } => {
+                sink(Event::Bitrate((video_bitrate_bps != 0).then_some(video_bitrate_bps)));
+                Ok(())
+            }
             // Le contrat n'en laisse passer aucun autre : la session les a déjà refusés.
             _ => Err(Stop::Kind(ErrorKind::DecoderFault)),
         }

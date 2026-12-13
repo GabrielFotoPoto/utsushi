@@ -12,11 +12,13 @@ use std::time::Duration;
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
-/// Un retour à l'écran. D'autres genres s'ajoutent ici (vitesse, débit, volume : sous-lots 2.11, 2.13, 2.16).
+/// Un retour à l'écran. D'autres genres s'ajoutent ici (vitesse, volume : sous-lots 2.11, 2.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsdMessage {
     /// Un saut dans le temps, en secondes entières, signé : positif vers l'avant, négatif vers l'arrière.
     Skip { seconds: i64 },
+    /// Débit vidéo courant, en kb/s ; `None` si le flux ne le déclare pas (2.16, C75).
+    Debit { kbps: Option<u32> },
 }
 
 impl OsdMessage {
@@ -26,18 +28,26 @@ impl OsdMessage {
         (seconds != 0).then_some(OsdMessage::Skip { seconds })
     }
 
+    /// Le retour d'un débit répondu par le moteur (bits par seconde, `None` si inconnu).
+    pub fn debit(bps: Option<u32>) -> OsdMessage {
+        OsdMessage::Debit { kbps: bps.map(|bps| bps / 1000) }
+    }
+
     /// Identifiant stable du genre, traduit par `Texts.osd` (`ui/texts.slint`).
     pub fn kind(self) -> &'static str {
         match self {
             OsdMessage::Skip { seconds } if seconds > 0 => "forward",
             OsdMessage::Skip { .. } => "back",
+            OsdMessage::Debit { kbps: Some(_) } => "debit",
+            OsdMessage::Debit { kbps: None } => "debit-unknown",
         }
     }
 
-    /// La valeur affichée, toujours positive (le signe est dans le genre).
+    /// La valeur affichée, toujours positive (le signe est dans le genre) ; sans objet pour `debit-unknown`.
     pub fn amount(self) -> i32 {
         match self {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
+            OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
         }
     }
 }
@@ -110,6 +120,18 @@ mod tests {
         let message = OsdMessage::skip(i64::MIN).expect("un saut");
         assert_eq!(message.kind(), "back");
         assert!(message.amount() > 0);
+    }
+
+    #[test]
+    fn given_a_known_bitrate_when_described_then_it_is_debit_in_kbps() {
+        let message = OsdMessage::debit(Some(2_500_000));
+        assert_eq!((message.kind(), message.amount()), ("debit", 2500));
+    }
+
+    #[test]
+    fn given_an_unknown_bitrate_when_described_then_the_kind_says_so_without_an_amount() {
+        let message = OsdMessage::debit(None);
+        assert_eq!((message.kind(), message.amount()), ("debit-unknown", 0));
     }
 
     #[test]

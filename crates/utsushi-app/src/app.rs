@@ -59,6 +59,8 @@ const BAR_MARGIN: f32 = 24.0;
 const IDLE_POLL: Duration = Duration::from_millis(200);
 /// Un second fichier déposé presque en même temps que le premier est ignoré (un seul fichier à la fois).
 const DROP_WINDOW: Duration = Duration::from_millis(400);
+/// Sondage du débit vidéo (2.16, C74) : mis à jour chaque seconde tant que l'indicateur est actif.
+const BITRATE_POLL: Duration = Duration::from_secs(1);
 
 /// Le thème intégré qui correspond au choix enregistré (C22).
 pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
@@ -310,6 +312,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
+        bitrate_timer: Timer::default(),
         model: RefCell::new(Model::new(table)),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
@@ -427,6 +430,8 @@ struct App {
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
+    /// Sondage du débit vidéo, une fois par seconde tant que l'indicateur est actif (2.16, C74).
+    bitrate_timer: Timer,
     model: RefCell<Model>,
     engine: RefCell<Option<Engine>>,
     video: RefCell<Option<VideoWindow>>,
@@ -677,6 +682,7 @@ impl App {
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
                 Effect::CloseFile => self.close_file(),
+                Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
             }
         }
         self.refresh();
@@ -794,6 +800,7 @@ impl App {
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
         self.pending.borrow_mut().take();
+        self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
         let effects = self.model.borrow_mut().closed();
         self.set_notice(None, None);
@@ -847,6 +854,11 @@ impl App {
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
             }
+            // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
+            Event::Bitrate(value) if self.model.borrow().is_bitrate_shown() => {
+                self.show_osd(OsdMessage::debit(value));
+            }
+            Event::Bitrate(_) => {}
         }
         self.apply(effects);
     }
@@ -1541,6 +1553,22 @@ impl App {
         }
     }
 
+    /// Démarre ou arrête le sondage du débit (2.16, C74) : désactivé, aucune commande n'est plus envoyée (aucun
+    /// coût mesurable). Une demande immédiate évite d'attendre la première seconde.
+    fn set_bitrate_polling(&self, on: bool) {
+        if on {
+            self.send(EngineCommand::Stats);
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+            self.bitrate_timer.start(TimerMode::Repeated, BITRATE_POLL, move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.send(EngineCommand::Stats);
+                }
+            });
+        } else {
+            self.bitrate_timer.stop();
+        }
+    }
+
     fn hide_overlay(&self) {
         if let Some(overlay) = self.overlay.borrow().as_ref() {
             overlay.set_message(None);
@@ -1583,6 +1611,7 @@ impl App {
         self.leave_current();
         self.idle_timer.stop();
         self.osd_timer.stop();
+        self.bitrate_timer.stop();
         if let Some(engine) = self.engine.borrow_mut().take() {
             engine.shutdown();
         }

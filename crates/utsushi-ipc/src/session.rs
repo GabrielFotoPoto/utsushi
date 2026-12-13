@@ -130,7 +130,8 @@ impl Session {
             | Message::PoolInit(_)
             | Message::FrameReady { .. }
             | Message::Eos { .. }
-            | Message::Error { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::Error { .. }
+            | Message::StatsReply { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -186,6 +187,12 @@ impl Session {
                     return Err(self.out_of_sequence(msg));
                 }
                 self.state = State::EndOfStream;
+                Ok(Verdict::Deliver)
+            }
+            Message::StatsReply { epoch, .. } if self.is_streaming() => {
+                if self.is_stale(*epoch)? {
+                    return self.count_stale();
+                }
                 Ok(Verdict::Deliver)
             }
             Message::Open { .. }
@@ -270,8 +277,8 @@ impl Session {
         Ok(())
     }
 
-    /// `Step`, `Rate` et `Stats` (réservés) : en cours de lecture, sous l'époque courante. Le fils les refuse
-    /// (`NotSupported`) tant qu'il ne les exécute pas.
+    /// `Step`, `Rate` (réservés, le fils les refuse tant qu'il ne les exécute pas) et `Stats` (débit, 2.16,
+    /// répondu par `StatsReply`) : en cours de lecture, sous l'époque courante.
     fn send_reserved(&self, msg: &Message, epoch: u32) -> Result<(), IpcError> {
         if !self.is_streaming() {
             return Err(self.out_of_sequence(msg));
