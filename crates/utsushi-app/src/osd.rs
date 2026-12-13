@@ -14,9 +14,10 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use slint::ComponentHandle;
-use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use utsushi_ui::osd::OsdMessage;
 use utsushi_ui::theme::Theme;
 use utsushi_ui::{OsdWindow, apply_theme_to_osd};
@@ -25,8 +26,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
 };
 
-use crate::app::hwnd_of;
+use crate::app::{hwnd_of, rect_of};
 use crate::factory::{self, Rect, WindowError, WindowSpec};
+
+/// Pose la fenêtre sur `rect` si elle n'y est pas déjà (ce que le système en dit, jamais une mémoire de la dernière
+/// pose : Slint peut avoir changé la taille depuis). Ni activation ni changement d'ordre Z.
+fn fit(hwnd: HWND, rect: Rect) {
+    if rect_of(hwnd) == rect {
+        return;
+    }
+    let (x, y, width, height) = rect;
+    // SAFETY : fenêtre de la superposition, vivante, de ce processus.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            i32::try_from(width).unwrap_or(i32::MAX),
+            i32::try_from(height).unwrap_or(i32::MAX),
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
+}
 
 /// Ce que la fenêtre doit être : où, et visible ou non. Appliqué dès que la fenêtre système existe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +59,7 @@ struct Wanted {
 
 pub struct Overlay {
     window: OsdWindow,
-    wanted: Cell<Wanted>,
+    wanted: Rc<Cell<Wanted>>,
     /// Ce qui a été appliqué à la fenêtre système (rien n'est refait si rien n'a changé).
     applied: Cell<Option<Wanted>>,
     click_through: Cell<bool>,
@@ -60,12 +82,21 @@ impl Overlay {
         let window = factory::create(spec, OsdWindow::new)?;
         apply_theme_to_osd(&window, theme);
         window.show().map_err(|error| WindowError::Create(error.to_string()))?;
-        Ok(Overlay {
-            window,
-            wanted: Cell::new(Wanted { rect, visible: false }),
-            applied: Cell::new(None),
-            click_through: Cell::new(false),
-        })
+        let wanted = Rc::new(Cell::new(Wanted { rect, visible: false }));
+        // Slint remet la fenêtre à sa taille préférée (640 x 360) au moment qui lui convient, parfois après notre pose :
+        // chaque changement de taille est donc comparé à ce qui est demandé et corrigé (C61), sans attendre une durée.
+        window.window().on_winit_window_event({
+            let wanted = Rc::clone(&wanted);
+            move |window, event| {
+                if matches!(event, WindowEvent::Resized(_))
+                    && let Some(hwnd) = hwnd_of(window)
+                {
+                    fit(hwnd, wanted.get().rect);
+                }
+                EventResult::Propagate
+            }
+        });
+        Ok(Overlay { window, wanted, applied: Cell::new(None), click_through: Cell::new(false) })
     }
 
     /// La fenêtre système, une fois créée : elle n'existe qu'après un tour de la boucle d'événements.
@@ -102,21 +133,7 @@ impl Overlay {
         self.make_click_through();
         let wanted = self.wanted.get();
         let applied = self.applied.get();
-        if applied.map(|a| a.rect) != Some(wanted.rect) {
-            let (x, y, width, height) = wanted.rect;
-            // SAFETY : fenêtre de la superposition, vivante, de ce processus. Ni activation ni changement d'ordre Z.
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    i32::try_from(width).unwrap_or(i32::MAX),
-                    i32::try_from(height).unwrap_or(i32::MAX),
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                )
-            };
-        }
+        fit(hwnd, wanted.rect);
         if applied.map(|a| a.visible) != Some(wanted.visible) {
             // SAFETY : même fenêtre ; `SW_SHOWNOACTIVATE` ne donne jamais le focus clavier (condition 3 du spike).
             let _ = unsafe { ShowWindow(hwnd, if wanted.visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };

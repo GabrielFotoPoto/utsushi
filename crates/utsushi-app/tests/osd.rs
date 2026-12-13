@@ -177,7 +177,10 @@ fn given_a_playing_video_when_forward_is_pressed_then_the_overlay_shows_on_the_v
     let first = wait_for("la superposition du premier retour", Duration::from_secs(5), || {
         overlays(pid, player).into_iter().find(|hwnd| visible(*hwnd))
     });
-    assert_eq!(rect(first), rect(video_window), "C61 : la superposition couvre exactement la vidéo");
+    // Attente d'un état, pas d'une durée : Slint peut remettre la fenêtre à sa taille préférée juste après la pose.
+    wait_for("C61 : la superposition couvre exactement la vidéo", Duration::from_secs(2), || {
+        (rect(first) == rect(video_window)).then_some(())
+    });
     // SAFETY : fenêtre énumérée par le système.
     let style = unsafe { GetWindowLongPtrW(first, GWL_EXSTYLE) } as u32;
     assert!(

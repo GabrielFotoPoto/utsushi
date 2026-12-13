@@ -25,6 +25,12 @@ pub enum ActionId {
     ClosePreferences,
     DismissError,
     FocusBar,
+    /// Fenêtre au-dessus des autres, ou non (sous-lot 2.6, C88).
+    ToggleAlwaysOnTop,
+    /// Entre dans la vue minimale ou en sort (C90).
+    ToggleMinimal,
+    /// Sort de la vue minimale (Échap, bouton de l'erreur).
+    ExitMinimal,
     /// Fichier suivant du dossier (2.4, C81).
     NextFile,
     /// Fichier précédent du dossier (2.4, C81).
@@ -46,7 +52,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 23] = [
+    pub const ALL: [ActionId; 26] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -59,6 +65,9 @@ impl ActionId {
         ActionId::ClosePreferences,
         ActionId::DismissError,
         ActionId::FocusBar,
+        ActionId::ToggleAlwaysOnTop,
+        ActionId::ToggleMinimal,
+        ActionId::ExitMinimal,
         ActionId::NextFile,
         ActionId::PreviousFile,
         ActionId::OpenLocation,
@@ -87,6 +96,9 @@ impl ActionId {
             ActionId::ClosePreferences => "close-preferences",
             ActionId::DismissError => "dismiss-error",
             ActionId::FocusBar => "focus-bar",
+            ActionId::ToggleAlwaysOnTop => "toggle-always-on-top",
+            ActionId::ToggleMinimal => "toggle-minimal",
+            ActionId::ExitMinimal => "exit-minimal",
             ActionId::NextFile => "next-file",
             ActionId::PreviousFile => "previous-file",
             ActionId::OpenLocation => "open-location",
@@ -275,6 +287,8 @@ pub enum Context {
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
+    /// Vue minimale : Échap la quitte (après le plein écran, l'erreur et le panneau, plus urgents).
+    Minimal,
 }
 
 /// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
@@ -286,6 +300,8 @@ pub struct ContextState {
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
+    /// La vue minimale est active (sous-lot 2.6, C90).
+    pub minimal: bool,
 }
 
 impl ContextState {
@@ -296,6 +312,7 @@ impl ContextState {
             self.goto_shown.then_some(Context::GotoShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
+            self.minimal.then_some(Context::Minimal),
             Some(Context::Always),
         ]
         .into_iter()
@@ -340,7 +357,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 27] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 30] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -368,6 +385,9 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 27] = [
     ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
     ("Escape", Context::Fullscreen, "exit-fullscreen"),
+    ("Ctrl+Shift+A", Context::Always, "toggle-always-on-top"),
+    ("Ctrl+Shift+V", Context::Always, "toggle-minimal"),
+    ("Escape", Context::Minimal, "exit-minimal"),
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
@@ -533,6 +553,29 @@ mod tests {
             assert_eq!(table.resolve(escape, shown), Some(ActionId::ClosePreferences));
         }
         assert_eq!(table.resolve(escape, state(false, false)), None, "hors panneau, Échap ne ferme rien");
+    }
+
+    #[test]
+    fn given_the_window_keys_of_d15_when_resolved_then_always_on_top_and_the_minimal_view_are_bound() {
+        let table = table();
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let none = state(false, false);
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('a'), ctrl_shift), none), Some(ActionId::ToggleAlwaysOnTop));
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('v'), ctrl_shift), none), Some(ActionId::ToggleMinimal));
+    }
+
+    #[test]
+    fn given_the_minimal_view_when_escape_is_pressed_then_it_leaves_the_view_after_everything_more_urgent() {
+        let table = table();
+        let escape = Input::key(KeyCode::Escape);
+        let minimal = ContextState { minimal: true, ..ContextState::default() };
+        assert_eq!(table.resolve(escape, minimal), Some(ActionId::ExitMinimal));
+        assert_eq!(table.resolve(escape, ContextState { error_shown: true, ..minimal }), Some(ActionId::DismissError));
+        assert_eq!(table.resolve(escape, ContextState { fullscreen: true, ..minimal }), Some(ActionId::ExitFullscreen));
+        assert_eq!(
+            table.resolve(escape, ContextState { preferences_shown: true, ..minimal }),
+            Some(ActionId::ClosePreferences)
+        );
     }
 
     #[test]
@@ -779,7 +822,7 @@ mod tests {
     }
 
     /// Les touches proposées par la décision D15 (`docs/LOT-2.md`), écrites avec les noms de la table.
-    const D15_KEYS: [&str; 24] = [
+    const D15_KEYS: [&str; 22] = [
         "Shift+Right",
         "Shift+Left",
         "Ctrl+Shift+Right",
@@ -802,8 +845,6 @@ mod tests {
         "Ctrl+Shift+Down",
         "Ctrl+Shift+Enter",
         "Ctrl+Shift+D",
-        "Ctrl+Shift+A",
-        "Ctrl+Shift+V",
     ];
 
     #[test]
