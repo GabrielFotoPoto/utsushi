@@ -1,0 +1,43 @@
+[package]
+name = "utsushi-fuzz-guided"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+utsushi-fuzz = { path = "../crates/utsushi-fuzz" }
+
+[[bin]]
+name = "probe"
+path = "fuzz_targets/probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc"
+path = "fuzz_targets/ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preferences"
+path = "fuzz_targets/preferences.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recent"
+path = "fuzz_targets/recent.rs"
+test = false
+doc = false
+bench = false

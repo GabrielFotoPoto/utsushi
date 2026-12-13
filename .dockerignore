@@ -1,0 +1,15 @@
+.git
+target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+fuzz-out
+fuzz-artifacts
+spikes
+docs
+assets
+scripts
+.env
+.env.*
+*.pem
+*.key

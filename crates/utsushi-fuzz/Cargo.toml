@@ -15,9 +15,9 @@ path = "src/lib.rs"
 name = "utsushi-fuzz"
 path = "src/main.rs"
 
-# Les crates visées sont toutes réservées à Windows (lot 1) : celle-ci aussi. Pas de crate qui tire Slint ou wgpu
-# (utsushi-app, utsushi-ui) : leur construction en release dépasse le délai du job de la CI.
-[target.'cfg(windows)'.dependencies]
+# Pas de crate qui tire Slint ou wgpu (`utsushi-app`, `utsushi-ui`) : leur construction en release dépasse
+# le délai du job de la CI. Les analyseurs visés compilent sous Windows et sous Linux (pour `fuzz/`).
+[dependencies]
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 utsushi-store = { path = "../utsushi-store", version = "0.0.0" }
