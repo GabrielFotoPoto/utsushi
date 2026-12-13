@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="titre">
+  <title id="titre">Utsushi</title>
+  <!-- Logo 2B Prune : sept traits papier en triangle de lecture sur une tuile prune. Aplats seulement, aucun texte,
+       aucune police. Source de l'icone assets/icone/utsushi.ico (scripts/icone.ps1). -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#903fa6"/>
+  <g fill="#f6f0e4">
+    <rect x="17" y="13.1" width="6" height="4.2" rx="1"/>
+    <rect x="17" y="18.7" width="14" height="4.2" rx="1"/>
+    <rect x="17" y="24.3" width="22" height="4.2" rx="1"/>
+    <rect x="17" y="29.9" width="30" height="4.2" rx="1"/>
+    <rect x="17" y="35.5" width="22" height="4.2" rx="1"/>
+    <rect x="17" y="41.1" width="14" height="4.2" rx="1"/>
+    <rect x="17" y="46.7" width="6" height="4.2" rx="1"/>
+  </g>
+</svg>
