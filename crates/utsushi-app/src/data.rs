@@ -457,6 +457,18 @@ impl Data {
     }
 }
 
+impl Data {
+    /// Instance unique (2.2) : l'événement fixe de C54 ou C55 va au journal, jamais en mode privé, jamais avec un chemin.
+    pub fn instance_notice(&mut self, notice: crate::single::Notice) {
+        if let Some(store) = &self.store {
+            store.report(match notice {
+                crate::single::Notice::NotJoined => Event::InstanceNotJoined,
+                crate::single::Notice::PipeRefused => Event::InstancePipeRefused,
+            });
+        }
+    }
+}
+
 fn saved(outcome: SaveOutcome) -> Saved {
     match outcome {
         SaveOutcome::Written => Saved::Written,
@@ -576,6 +588,24 @@ mod tests {
         let mut private = quiet.data(NOW);
         private.apply(Change::Private(true));
         private.language_not_applied();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    #[test]
+    fn given_the_two_single_instance_notices_when_reported_then_fixed_events_are_logged_and_nothing_in_private_mode() {
+        use crate::single::Notice;
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.instance_notice(Notice::NotJoined);
+        data.instance_notice(Notice::PipeRefused);
+        let log = log_text(&dir);
+        assert!(log.contains("instance-not-joined") && log.contains("instance-pipe-refused"), "{log}");
+        assert!(!log.contains("ZZ") && !log.contains(".mp4") && !log.contains("\\"), "aucun chemin : {log}");
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.instance_notice(Notice::NotJoined);
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 

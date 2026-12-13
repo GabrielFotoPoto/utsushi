@@ -8,7 +8,7 @@ Code : `crates/utsushi-ui` (ce qui se décide sans fenêtre, plus les vues Slint
 |---|---|---|
 | `actions` | **seul** endroit qui connaît une touche ou un geste : table `(entrée, contexte) -> ActionId` (C39) | oui |
 | `model` | état de la fenêtre et **unique chemin d'exécution** (`Model::perform`) : clavier, souris et boutons y arrivent tous ; rend des `Effect` | oui |
-| `cmdline` | grammaire `utsushi.exe [--fullscreen] [--new-window] [--] [fichier]` (C42), fonction pure | oui |
+| `cmdline` | grammaire `utsushi.exe [--fullscreen] [--new-window] [--] [fichier]` (C42), fonction pure ; la `Command` est aussi ce que l'instance unique transmet (2.2, `docs/INSTANCE-UNIQUE.md`) | oui |
 | `seek` | fusion des seeks : au plus un en cours, le dernier demandé l'emporte (C40) | oui |
 | `idle` | masquage après 3 s de la barre du plein écran (sauf focus dans la barre) et du curseur (C37, C40) | oui |
 | `power` | anti-veille derrière l'interface `ExecutionState` : faux dans les tests, `SetThreadExecutionState` en vrai (C41) | oui |

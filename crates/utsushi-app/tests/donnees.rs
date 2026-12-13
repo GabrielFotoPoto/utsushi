@@ -97,6 +97,8 @@ impl Env {
     fn session(&self, secs: u64) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
         command.arg(&self.video).current_dir(&self.root);
+        // Canal d'instance unique à part (versions de développement seulement) : jamais celui du lecteur de l'utilisateur.
+        command.env("UTSUSHI_TEST_PIPE_TAG", format!("donnees{}", std::process::id()));
         if self.without_data_dir {
             command.env_remove("LOCALAPPDATA");
         } else {

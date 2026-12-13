@@ -18,3 +18,4 @@ pub mod folder;
 pub mod location;
 pub mod map;
 pub mod placement;
+pub mod single;

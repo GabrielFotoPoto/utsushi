@@ -22,6 +22,8 @@ Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked -
 Invoke-Step 'donnees de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test donnees -- --ignored --test-threads=1 }
 Invoke-Step 'fenetre de bout en bout (GPU, fils, fenetres reelles)' { cargo test -p utsushi-app --locked --test fenetre -- --ignored --test-threads=1 }
 Invoke-Step 'dialogue et Documents recents' { cargo test -p utsushi-app --locked --test dialogue_recent -- --ignored --nocapture }
+# Instance unique (sous-lot 2.2) : deux vrais processus, fenetres reelles pendant une dizaine de secondes.
+Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test instance_unique_e2e -- --ignored --test-threads=1 }
 # Recette du lot 1 (sous-lot 1.10) : C1, C18 (aucun socket dans les trois processus) et C30 (consommation, seuils de docs/LOT-1.md). En release : C30 est une mesure, le profil de debug la fausse. Un test a la fois (ils se mesurent entre eux) ; vrai lecteur, vraies fenetres (une minute au repos, vingt secondes de lecture), UTSUSHI_TEST_PIPE_TAG pose par les tests. --nocapture : les mesures s'affichent.
 Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -p utsushi-app --locked --test recette -- --ignored --test-threads=1 --nocapture }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }

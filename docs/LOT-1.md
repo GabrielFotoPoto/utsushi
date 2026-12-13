@@ -152,7 +152,7 @@ Avant de coder : **qui peut appeler quoi, avec quelles données, que se passe-t-
 | Analyse vers principal | un fils **compromettable** | une sonde de champs numériques bornés | revalidée champ par champ (C19) |
 | Principal vers décodage | le principal seul | poignée en lecture seule, LUID, taille de pool | refus si le LUID diffère (C12) ; fils lancé dans un job object, avec liste de poignées héritées et politiques d'atténuation (C34 à C36) |
 | Décodage vers principal | un fils **compromettable** | `PoolInit`, `FrameReady`, `Eos` (poignées, entiers) | séquence des messages, `slot`, `fence_val`, tailles, nombre de poignées et description réelle des ressources revérifiés (C15, C16) ; fence attendue 2 s au plus (C13) |
-| Utilisateur vers principal | fichiers, glisser-déposer, ligne de commande | chemins, noms | jamais transmis aux fils (C14), jamais journalisés (C29) |
+| Utilisateur vers principal | fichiers, glisser-déposer, ligne de commande ; second lancement par le canal de l'instance unique (2.2, menace 14) | chemins, noms | jamais transmis aux fils (C14), jamais journalisés (C29) |
 
 Menaces du [modèle de menace](MODELE-MENACE.md) touchées : 1, 2, 3, 6 (partie DLL), 7, 8, 11, 13 et 12 (cache à HMAC, sous-lot 1.9 ; la menace 12 est mise à jour dans cette PR). La version du modèle est à relire à la fin du lot (une entrée non fiable de plus : le fichier ouvert ; aucune frontière nouvelle).
 

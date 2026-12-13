@@ -27,6 +27,13 @@ slint = { version = "=1.19.1", default-features = false, features = [
 ] }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  # Instance unique (2.2) : tube nommé local, liste de contrôle d'accès, identité du processus serveur.
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
   "Win32_System_Com",
   "Win32_Globalization",
   "Win32_System_Console",
@@ -50,4 +57,9 @@ windows = { version = "0.62", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",
+  # Instance unique (sous-lot 2.2) : tube nomme, identite et niveau d'integrite du pair.
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Pipes",
+  "Win32_System_IO",
 ] }
