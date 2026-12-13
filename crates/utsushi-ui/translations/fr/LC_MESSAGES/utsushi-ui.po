@@ -438,3 +438,15 @@ msgstr "Emplacement impossible à ouvrir"
 
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+
+msgid "Vitesse {}x"
+msgstr "Vitesse {}x"
+
+msgid "Vitesse réelle {}x ({}x demandée)"
+msgstr "Vitesse réelle {}x ({}x demandée)"
+
+msgid "Limite de vitesse : {}x"
+msgstr "Limite de vitesse : {}x"
+
+msgid "Vitesse : {}x"
+msgstr "Vitesse : {}x"

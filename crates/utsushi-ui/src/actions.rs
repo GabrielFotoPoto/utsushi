@@ -40,6 +40,9 @@ pub enum ActionId {
     /// Fermer le fichier sans quitter le lecteur (2.4, C84).
     CloseFile,
     /// Sauts de 30 s et de 5 min (sous-lot 2.3, D14 : pas fixes).
+    Faster,
+    Slower,
+    NormalRate,
     ForwardMedium,
     BackMedium,
     ForwardLong,
@@ -52,7 +55,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 26] = [
+    pub const ALL: [ActionId; 29] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -72,6 +75,9 @@ impl ActionId {
         ActionId::PreviousFile,
         ActionId::OpenLocation,
         ActionId::CloseFile,
+        ActionId::Faster,
+        ActionId::Slower,
+        ActionId::NormalRate,
         ActionId::ForwardMedium,
         ActionId::BackMedium,
         ActionId::ForwardLong,
@@ -103,6 +109,9 @@ impl ActionId {
             ActionId::PreviousFile => "previous-file",
             ActionId::OpenLocation => "open-location",
             ActionId::CloseFile => "close-file",
+            ActionId::Faster => "faster",
+            ActionId::Slower => "slower",
+            ActionId::NormalRate => "normal-rate",
             ActionId::ForwardMedium => "forward-medium",
             ActionId::BackMedium => "back-medium",
             ActionId::ForwardLong => "forward-long",
@@ -357,7 +366,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 30] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 33] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -375,6 +384,9 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 30] = [
     ("Ctrl+PageUp", Context::Always, "previous-file"),
     ("Ctrl+E", Context::Always, "open-location"),
     ("Ctrl+W", Context::Always, "close-file"),
+    ("Ctrl+Shift+Up", Context::Always, "faster"),
+    ("Ctrl+Shift+Down", Context::Always, "slower"),
+    ("Ctrl+Shift+Enter", Context::Always, "normal-rate"),
     ("Shift+Right", Context::Always, "forward-medium"),
     ("Shift+Left", Context::Always, "back-medium"),
     ("Ctrl+Shift+Right", Context::Always, "forward-long"),

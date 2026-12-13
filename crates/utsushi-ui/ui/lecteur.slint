@@ -61,6 +61,10 @@ export component MainWindow inherits Window {
     in property <string> goto-duration-text: "00:00";
     // Le temps de droite est le temps restant (`duration-text` vaut alors « -mm:ss »).
     in property <bool> remaining: false;
+    in property <int> rate: 100;
+    in property <int> requested-rate: 100;
+    property <bool> rates-open;
+    callback choose-rate(int);
     callback goto-submit(string);
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
@@ -131,7 +135,7 @@ export component MainWindow inherits Window {
     init => { root-focus.focus(); }
     // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran) ou se
     // desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune touche (C21).
-    changed screen => { root-focus.focus(); }
+    changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
     changed minimal => { root-focus.focus(); }
 
@@ -394,8 +398,26 @@ export component MainWindow inherits Window {
                         clicked => { root.action("toggle-fullscreen"); }
                     }
                 }
+                if root.screen == 2 : HorizontalLayout {
+                    Button {
+                        name: "speed";
+                        text: @tr("" => "Vitesse : {}x", root.rate / 100.0);
+                        primary: root.rate != 100;
+                        clicked => { root.rates-open = !root.rates-open; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.rates-open && root.screen == 2 : HorizontalLayout {
+                    for value in [25,50,75,100,125,150,200,300,400] : Button {
+                        name: "speed-" + value;
+                        text: (value / 100.0) + "x";
+                        primary: root.rate == value;
+                        clicked => { root.choose-rate(value); root.rates-open = false; }
+                    }
+                }
                 Text {
-                    text: Texts.status(root.status);
+                    text: root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
+                        (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status);
                     color: Theme.text-muted;
                     font-size: Theme.font-size;
                     accessible-role: none;

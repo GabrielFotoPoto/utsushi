@@ -134,16 +134,16 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);
-    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"], "vidéo");
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen", "speed"], "vidéo");
 
     // Maj+Tab parcourt le même ordre à l'envers, depuis la fenêtre jusqu'au dernier arrêt.
     main.invoke_focus_window();
     let mut backwards = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         press_back_tab(main.window());
         backwards.push(focused_main(main));
     }
-    assert_eq!(backwards, ["fullscreen", "preferences", "play-pause", "open", "position"], "Maj+Tab");
+    assert_eq!(backwards, ["speed", "fullscreen", "preferences", "play-pause", "open", "position"], "Maj+Tab");
 
     // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
     main.set_screen(3);
@@ -160,7 +160,7 @@ fn keyboard_reaches_every_function(main: &MainWindow, wiring: &Wiring) {
     // seek (flèches, Début, Fin), plein écran (F11), ouvrir (Ctrl+O), préférences (Ctrl+virgule).
     main.set_screen(2);
     wiring.model.borrow_mut().started(60_000_000);
-    for stop in ["position", "open", "play-pause", "preferences", "fullscreen"] {
+    for stop in ["position", "open", "play-pause", "preferences", "fullscreen", "speed"] {
         main.invoke_focus_window();
         while focused_main(main) != stop {
             press(main.window(), Key::Tab);
@@ -391,7 +391,17 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
     // L'ordre de Tab : la position, puis la boîte, puis le reste de la barre.
     assert_eq!(
         tab_cycle(main, 12),
-        ["position", "goto-field", "goto-go", "goto-cancel", "open", "play-pause", "preferences", "fullscreen"]
+        [
+            "position",
+            "goto-field",
+            "goto-go",
+            "goto-cancel",
+            "open",
+            "play-pause",
+            "preferences",
+            "fullscreen",
+            "speed"
+        ]
     );
 
     // « Annuler » ferme par l'action de la table, jamais par une touche lue ici.
@@ -408,7 +418,7 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
     // La boîte se ferme : le focus revient à la position (jamais perdu).
     main.set_goto_open(false);
     assert_eq!(focused_main(main), "position", "le focus revient à la position");
-    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"]);
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen", "speed"]);
     main.set_screen(0);
 }
 

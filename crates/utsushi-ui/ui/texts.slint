@@ -48,7 +48,15 @@ export global Texts {
 
     // --- Retours a l'ecran (sous-lot 2.8) : `OsdMessage::kind` et sa valeur positive, mis en phrase par la fenetre de
     // superposition (`osd.slint`). Genre inconnu : texte vide, et la fenetre ne montre alors aucun bandeau.
+    public pure function speed(rate: int) -> string {
+        return @tr("" => "Vitesse {}x", rate / 100.0);
+    }
+    public pure function limited(rate: int, requested: int) -> string {
+        return @tr("" => "Vitesse réelle {}x ({}x demandée)", rate / 100.0, requested / 100.0);
+    }
     public pure function osd(kind: string, amount: int) -> string {
+        if (kind == "rate") { return speed(amount); }
+        if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", amount / 100.0); }
         if (kind == "forward") { return @tr("" => "+{} s", amount); }
         if (kind == "back") { return @tr("" => "-{} s", amount); }
         return "";

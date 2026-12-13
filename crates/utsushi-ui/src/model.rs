@@ -69,6 +69,7 @@ impl Status {
 /// Ce que le programme doit faire en réponse à une action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    Rate(i32),
     /// Dialogue d'ouverture natif (D6).
     OpenDialog,
     Pause,
@@ -135,6 +136,8 @@ pub struct Model {
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
     notice: Option<UserError>,
+    pub rate: i32,
+    pub requested_rate: i32,
     goto_open: bool,
     goto_error: Option<GotoError>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
@@ -157,6 +160,8 @@ impl Model {
             seek_serial: 0,
             click: None,
             notice: None,
+            rate: 100,
+            requested_rate: 100,
             goto_open: false,
             goto_error: None,
             remaining: false,
@@ -323,9 +328,31 @@ impl Model {
         self.seek_to(target_us)
     }
 
+    pub fn set_rate(&mut self, requested: i32) -> Vec<Effect> {
+        if !self.has_video() || self.preferences_open || self.notice.is_some() {
+            return Vec::new();
+        }
+        self.rate = requested.clamp(25, 400);
+        self.requested_rate = self.rate;
+        vec![
+            Effect::Rate(self.rate),
+            Effect::Osd(OsdMessage::Rate { percent: self.rate, bounded: self.rate != requested }),
+        ]
+    }
+
     /// L'unique exécution d'une action, quelle que soit son origine (touche, geste, bouton).
     pub fn perform(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
+            ActionId::Faster | ActionId::Slower => {
+                let steps = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+                let next = if action == ActionId::Faster {
+                    steps.into_iter().find(|&v| v > self.rate).unwrap_or(401)
+                } else {
+                    steps.into_iter().rev().find(|&v| v < self.rate).unwrap_or(24)
+                };
+                self.set_rate(next)
+            }
+            ActionId::NormalRate => self.set_rate(100),
             ActionId::Open => vec![Effect::OpenDialog],
             ActionId::PlayPause => self.play_pause(),
             ActionId::Back => self.seek_by(-STEP_US),
@@ -409,6 +436,8 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.rate = 100;
+        self.requested_rate = 100;
         self.preferences_open = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Opening;
@@ -1303,6 +1332,17 @@ mod tests {
 
     fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
         effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+    }
+
+    #[test]
+    fn speed_is_bounded_and_reset_on_open() {
+        let mut m = playing_model();
+        assert!(m.set_rate(450).contains(&Effect::Osd(OsdMessage::Rate { percent: 400, bounded: true })));
+        assert_eq!(m.rate, 400);
+        m.set_rate(-1);
+        assert_eq!(m.rate, 25);
+        m.opening();
+        assert_eq!(m.rate, 100);
     }
 
     #[test]

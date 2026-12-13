@@ -499,6 +499,15 @@ impl App {
                 }
             }
         });
+        self.main.on_choose_rate({
+            let weak = weak.clone();
+            move |rate| {
+                if let Some(app) = with_app(&weak) {
+                    let effects = app.model.borrow_mut().set_rate(rate);
+                    app.apply(effects);
+                }
+            }
+        });
         self.main.on_goto_submit({
             let weak = weak.clone();
             move |text| {
@@ -621,6 +630,7 @@ impl App {
     fn apply(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
@@ -793,6 +803,15 @@ impl App {
                 }
             }
             Event::Position { us, serial } => self.model.borrow_mut().position(us, serial),
+            Event::Limited { percent, serial } => {
+                let mut model = self.model.borrow_mut();
+                if model.seek_serial() == serial && model.has_video() {
+                    model.rate = percent;
+                    let requested = model.requested_rate;
+                    drop(model);
+                    self.show_osd(OsdMessage::Limited { percent, requested });
+                }
+            }
             Event::Ended => {
                 self.model.borrow_mut().ended();
                 self.leave_current();
@@ -1123,6 +1142,8 @@ impl App {
         let right_text = model.right_time_text();
         main.set_duration_text(right_text.as_str().into());
         main.set_remaining(model.remaining());
+        main.set_rate(model.rate);
+        main.set_requested_rate(model.requested_rate);
         main.set_goto_open(model.goto_open());
         main.set_goto_duration_text(format_time(duration).into());
         let goto_error = model.goto_error();

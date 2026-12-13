@@ -21,6 +21,7 @@ pub enum Decision {
 pub struct Pacer {
     /// (horodatage de l'image d'origine, instant où elle a été montrée), en microsecondes.
     anchor: Option<(i64, u64)>,
+    rate_percent: u32,
     max_late_us: u64,
 }
 
@@ -32,7 +33,24 @@ impl Default for Pacer {
 
 impl Pacer {
     pub fn new(max_late_us: u64) -> Pacer {
-        Pacer { anchor: None, max_late_us }
+        Pacer { anchor: None, rate_percent: 100, max_late_us }
+    }
+
+    pub fn set_rate_percent(&mut self, percent: u32) {
+        self.rate_percent = percent.clamp(25, 400);
+        self.reset();
+    }
+
+    /// Mesure sur une seconde de lecture continue, en amont de la décision de jeter une image tardive.
+    pub fn sustainable_rate(&self, pts: i64, now: u64) -> Option<u32> {
+        let (first_pts, first_now) = self.anchor?;
+        let elapsed = now.checked_sub(first_now)?;
+        if elapsed < 1_000_000 || self.rate_percent <= 100 {
+            return None;
+        }
+        let measured = (i128::from(pts) - i128::from(first_pts)) * 100 / i128::from(elapsed);
+        let measured = u32::try_from(measured).ok()?.clamp(25, 400);
+        (measured * 105 < self.rate_percent * 100).then_some(measured)
     }
 
     /// Oublie l'origine : à appeler après un seek, une pause ou une reprise, pour que la prochaine
@@ -48,7 +66,8 @@ impl Pacer {
             return Decision::Show;
         };
         // Instant visé, en i128 : un horodatage hostile (borné par le contrat, mais pas ici) ne déborde pas.
-        let due = i128::from(anchor_now) + i128::from(pts_us) - i128::from(anchor_pts);
+        let due = i128::from(anchor_now)
+            + (i128::from(pts_us) - i128::from(anchor_pts)) * 100 / i128::from(self.rate_percent);
         let now = i128::from(now_us);
         if due > now {
             Decision::Wait(Duration::from_micros(u64::try_from(due - now).unwrap_or(u64::MAX)))
@@ -65,6 +84,28 @@ mod tests {
     use super::*;
 
     const FRAME: i64 = 16_667;
+
+    #[test]
+    fn dix_secondes_de_video_a_vitesse_double_durent_cinq_secondes() {
+        let mut pacer = Pacer::default();
+        pacer.set_rate_percent(200);
+        assert_eq!(pacer.decide(0, 0), Decision::Show);
+        for n in 1..=600 {
+            let pts = n * 1_000_000 / 60;
+            assert_eq!(pacer.decide(pts, 0), Decision::Wait(Duration::from_micros(pts as u64 / 2)));
+            assert_eq!(pacer.decide(pts, pts as u64 / 2), Decision::Show);
+        }
+    }
+
+    #[test]
+    fn mesure_la_cadence_reelle_sur_une_seconde_continue() {
+        let mut p = Pacer::default();
+        p.set_rate_percent(400);
+        p.decide(0, 0);
+        assert_eq!(p.sustainable_rate(500_000, 250_000), None);
+        assert_eq!(p.sustainable_rate(2_000_000, 1_000_000), Some(200));
+        assert_eq!(p.sustainable_rate(4_000_000, 1_000_000), None);
+    }
 
     #[test]
     fn la_premiere_image_est_montree_et_fixe_l_origine() {

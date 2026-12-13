@@ -67,6 +67,7 @@ pub enum Command {
     },
     /// Matrice de couleur choisie dans les préférences (C31) : appliquée à l'image affichée et aux lectures suivantes.
     SetColor(ColorSetting),
+    Rate(i32),
     /// Fermer le fichier (sans erreur).
     Close,
     Shutdown,
@@ -86,6 +87,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("Resize").field("width", width).field("height", height).finish()
             }
             Self::SetColor(color) => f.debug_tuple("SetColor").field(color).finish(),
+            Self::Rate(rate) => f.debug_tuple("Rate").field(rate).finish(),
             Self::Close => f.write_str("Close"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
@@ -97,8 +99,15 @@ impl std::fmt::Debug for Command {
 pub enum Event {
     /// La première image est affichée.
     Started(Started),
+    Limited {
+        percent: i32,
+        serial: u32,
+    },
     /// Position de lecture (horodatage de l'image montrée).
-    Position { us: i64, serial: u32 },
+    Position {
+        us: i64,
+        serial: u32,
+    },
     /// Fin du flux : la dernière image a été montrée.
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
@@ -264,6 +273,11 @@ impl Worker {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.paused = false;
                     play.pacer.reset();
+                }
+            }
+            Command::Rate(percent) => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.pacer.set_rate_percent(percent.clamp(25, 400) as u32);
                 }
             }
             Command::Seek { target_us, serial } => {
@@ -600,6 +614,10 @@ impl Play {
                 Decision::Show
             } else {
                 let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us) {
+                    self.pacer.set_rate_percent(percent);
+                    sink(Event::Limited { percent: percent as i32, serial });
+                }
                 self.pacer.decide(frame.pts_us, now_us)
             };
             match decision {

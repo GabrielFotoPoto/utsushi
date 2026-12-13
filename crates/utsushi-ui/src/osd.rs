@@ -15,8 +15,18 @@ pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 /// Un retour à l'écran. D'autres genres s'ajoutent ici (vitesse, débit, volume : sous-lots 2.11, 2.13, 2.16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsdMessage {
+    Rate {
+        percent: i32,
+        bounded: bool,
+    },
+    Limited {
+        percent: i32,
+        requested: i32,
+    },
     /// Un saut dans le temps, en secondes entières, signé : positif vers l'avant, négatif vers l'arrière.
-    Skip { seconds: i64 },
+    Skip {
+        seconds: i64,
+    },
 }
 
 impl OsdMessage {
@@ -29,6 +39,9 @@ impl OsdMessage {
     /// Identifiant stable du genre, traduit par `Texts.osd` (`ui/texts.slint`).
     pub fn kind(self) -> &'static str {
         match self {
+            Self::Rate { bounded: true, .. } => "bound",
+            Self::Rate { .. } => "rate",
+            Self::Limited { .. } => "limited",
             OsdMessage::Skip { seconds } if seconds > 0 => "forward",
             OsdMessage::Skip { .. } => "back",
         }
@@ -37,6 +50,7 @@ impl OsdMessage {
     /// La valeur affichée, toujours positive (le signe est dans le genre).
     pub fn amount(self) -> i32 {
         match self {
+            Self::Rate { percent, .. } | Self::Limited { percent, .. } => percent,
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
         }
     }
