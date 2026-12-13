@@ -24,7 +24,7 @@ pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, 
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
-pub use model::{Effect, Model, Screen, Status};
+pub use model::{Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status};
 pub use theme::{Theme, ThemeId};
 
 /// Les vues compilées depuis `ui/*.slint`.

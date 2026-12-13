@@ -100,6 +100,67 @@ pub enum Effect {
     /// Inverse « toujours au-dessus » : le réglage est dans les préférences, que le modèle ne connaît pas
     /// (sous-lot 2.6, C88). Le programme lit la valeur, l'inverse, l'enregistre et applique le niveau de fenêtre.
     ToggleAlwaysOnTop,
+    /// Quitter le lecteur à la fin de la lecture (2.5, C60) : fermeture normale, ressources libérées.
+    Quit,
+}
+
+/// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndAction {
+    Nothing,
+    NextFile,
+    CloseFile,
+    Quit,
+}
+
+impl EndAction {
+    pub const ALL: [EndAction; 4] = [EndAction::Nothing, EndAction::NextFile, EndAction::CloseFile, EndAction::Quit];
+
+    /// Le numéro de l'action dans `Texts.end-action-label` et le choix en ligne : l'ordre de `ALL`.
+    pub fn code(self) -> i32 {
+        match self {
+            EndAction::Nothing => 0,
+            EndAction::NextFile => 1,
+            EndAction::CloseFile => 2,
+            EndAction::Quit => 3,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<EndAction> {
+        EndAction::ALL.into_iter().find(|action| action.code() == code)
+    }
+
+    /// L'action suivante du cycle (Ctrl+Maj+L) : Rien, Fichier suivant, Fermer, Quitter, puis Rien.
+    pub fn next(self) -> EndAction {
+        EndAction::from_code((self.code() + 1) % 4).expect("le cycle reste dans la liste")
+    }
+}
+
+/// Pourquoi le repère B est refusé (C58). Le genre seul est gardé ici : le message est traduit par l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerErrorKind {
+    /// B avant A (ou égal : une plage vide bouclerait sans fin).
+    BeforeA,
+    /// B après la fin du fichier.
+    AfterDuration,
+}
+
+impl MarkerErrorKind {
+    /// Le numéro du genre dans `Texts.marker-error` : 1 avant A, 2 hors durée.
+    pub fn code(self) -> i32 {
+        match self {
+            MarkerErrorKind::BeforeA => 1,
+            MarkerErrorKind::AfterDuration => 2,
+        }
+    }
+}
+
+/// Le refus du repère B, avec les temps que le message cite : B et la référence (A, ou la durée du fichier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerError {
+    pub kind: MarkerErrorKind,
+    pub b_us: i64,
+    pub ref_us: i64,
 }
 
 /// Pourquoi la saisie de la boîte « Aller à un temps » est refusée, avec une copie bornée de ce qui a été saisi
@@ -139,6 +200,16 @@ pub struct Model {
     goto_error: Option<GotoError>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
     remaining: bool,
+    /// Repères A et B de la boucle A-B (2.5) : propres au fichier, jamais enregistrés.
+    marker_a_us: Option<i64>,
+    marker_b_us: Option<i64>,
+    marker_error: Option<MarkerError>,
+    /// Boucle du fichier et action de fin (2.5) : réglages de session, jamais enregistrés.
+    file_loop: bool,
+    end_action: EndAction,
+    /// Le choix de l'action de fin est ouvert en ligne sous la barre, avec sa sélection (maquette 3d).
+    end_choice_open: bool,
+    end_choice_index: usize,
 }
 
 impl Model {
@@ -160,6 +231,13 @@ impl Model {
             goto_open: false,
             goto_error: None,
             remaining: false,
+            marker_a_us: None,
+            marker_b_us: None,
+            marker_error: None,
+            file_loop: false,
+            end_action: EndAction::Nothing,
+            end_choice_open: false,
+            end_choice_index: 0,
         }
     }
 
@@ -251,6 +329,41 @@ impl Model {
         self.remaining
     }
 
+    /// Repère A de la boucle A-B, en microsecondes (`None` : pas posé).
+    pub fn marker_a_us(&self) -> Option<i64> {
+        self.marker_a_us
+    }
+
+    /// Repère B de la boucle A-B, en microsecondes (`None` : pas posé).
+    pub fn marker_b_us(&self) -> Option<i64> {
+        self.marker_b_us
+    }
+
+    /// Le message du dernier repère B refusé (C58) ; les repères n'ont pas changé.
+    pub fn marker_error(&self) -> Option<&MarkerError> {
+        self.marker_error.as_ref()
+    }
+
+    /// La boucle du fichier est active (C59).
+    pub fn file_loop(&self) -> bool {
+        self.file_loop
+    }
+
+    /// L'action choisie pour la fin de la lecture (C60).
+    pub fn end_action(&self) -> EndAction {
+        self.end_action
+    }
+
+    /// Le choix de l'action de fin est ouvert en ligne sous la barre (maquette 3d).
+    pub fn end_choice_open(&self) -> bool {
+        self.end_choice_open
+    }
+
+    /// L'option sélectionnée dans le choix ouvert (rang dans `EndAction::ALL`).
+    pub fn end_choice_index(&self) -> usize {
+        self.end_choice_index
+    }
+
     /// Le temps de droite de la barre : la durée, ou « -mm:ss » en mode temps restant (C80).
     pub fn right_time_text(&self) -> String {
         right_time_text(self.position_us, self.duration_us, self.remaining)
@@ -271,8 +384,9 @@ impl Model {
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {
-            // La barre du plein écran n'a pas de champ de saisie (hors cadrage de 2.3).
+            // La barre du plein écran n'a pas de champ de saisie (hors cadrage de 2.3) ni de choix de fin.
             self.close_goto();
+            self.end_choice_open = false;
         }
         self.fullscreen = on;
         self.bar_focused = false;
@@ -283,6 +397,7 @@ impl Model {
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
+            end_choice_shown: self.end_choice_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
@@ -397,6 +512,47 @@ impl Model {
                 self.minimal = false;
                 Vec::new()
             }
+            ActionId::SetMarkerA => self.set_marker_a_at(self.position_us),
+            ActionId::SetMarkerB => self.set_marker_b_at(self.position_us),
+            ActionId::ClearMarkers => {
+                self.marker_a_us = None;
+                self.marker_b_us = None;
+                self.marker_error = None;
+                Vec::new()
+            }
+            ActionId::ToggleFileLoop => {
+                if self.video_interactive() {
+                    self.file_loop = !self.file_loop;
+                }
+                Vec::new()
+            }
+            ActionId::CycleEndAction => {
+                if self.video_interactive() {
+                    self.end_action = self.end_action.next();
+                }
+                Vec::new()
+            }
+            ActionId::OpenEndChoice => {
+                self.open_end_choice();
+                Vec::new()
+            }
+            ActionId::EndChoiceLeft => {
+                if self.end_choice_open {
+                    self.end_choice_index = (self.end_choice_index + 3) % 4;
+                }
+                Vec::new()
+            }
+            ActionId::EndChoiceRight => {
+                if self.end_choice_open {
+                    self.end_choice_index = (self.end_choice_index + 1) % 4;
+                }
+                Vec::new()
+            }
+            ActionId::EndChoiceConfirm => self.pick_end_choice(self.end_choice_index),
+            ActionId::CloseEndChoice => {
+                self.end_choice_open = false;
+                Vec::new()
+            }
         }
     }
 
@@ -425,17 +581,41 @@ impl Model {
     }
 
     /// Position annoncée par le moteur après le seek `serial` : ignorée si elle précède le dernier seek demandé.
-    pub fn position(&mut self, position_us: i64, serial: u32) {
+    /// La boucle A-B y reprend à A dès que B est atteint (C57) : le seek émis est une nouvelle demande, les
+    /// positions de l'époque précédente sont ignorées.
+    pub fn position(&mut self, position_us: i64, serial: u32) -> Vec<Effect> {
         if serial >= self.seek_serial {
             self.position_us = position_us.clamp(0, self.duration_us.max(0));
         }
+        if let (Some(a), Some(b)) = (self.marker_a_us, self.marker_b_us)
+            && self.position_us >= b
+            && self.video_interactive()
+        {
+            return self.seek_to(a);
+        }
+        Vec::new()
     }
 
-    /// Fin du flux (`Eos`).
-    pub fn ended(&mut self) {
-        if self.has_video() {
-            self.ended = true;
-            self.position_us = self.duration_us;
+    /// Fin du flux (`Eos`). La boucle du fichier reprend à 0 (C59) ; sinon l'action de fin choisie s'exécute
+    /// (C60) : fichier suivant, fermer, quitter. Sans action, la lecture reste terminée.
+    pub fn ended(&mut self) -> Vec<Effect> {
+        if !self.has_video() {
+            return Vec::new();
+        }
+        if self.file_loop && self.video_interactive() {
+            let mut effects = self.seek_to(0);
+            if self.wants_playing {
+                effects.push(Effect::Resume);
+            }
+            return effects;
+        }
+        self.ended = true;
+        self.position_us = self.duration_us;
+        match self.end_action {
+            EndAction::Nothing => Vec::new(),
+            EndAction::NextFile => vec![Effect::NextFile],
+            EndAction::CloseFile => vec![Effect::CloseFile],
+            EndAction::Quit => vec![Effect::Quit],
         }
     }
 
@@ -464,6 +644,7 @@ impl Model {
             effects.push(Effect::Pause);
         }
         self.close_goto();
+        self.end_choice_open = false;
         self.notice = Some(error);
         effects
     }
@@ -479,6 +660,11 @@ impl Model {
     fn reset_for_new_file(&mut self) -> Vec<Effect> {
         self.notice = None;
         self.close_goto();
+        self.end_choice_open = false;
+        // Les repères sont au fichier ; la boucle du fichier et l'action de fin sont à la session (jamais enregistrées).
+        self.marker_a_us = None;
+        self.marker_b_us = None;
+        self.marker_error = None;
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -500,6 +686,7 @@ impl Model {
         }
         let mut effects = Vec::new();
         self.close_goto();
+        self.end_choice_open = false;
         if self.fullscreen {
             self.set_fullscreen(false);
             effects.push(Effect::SetFullscreen(false));
@@ -517,6 +704,7 @@ impl Model {
     /// ouvertes ou en plein écran (la barre du plein écran n'a pas de champ), elle ne s'ouvre pas.
     fn open_goto(&mut self) -> Vec<Effect> {
         if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.end_choice_open = false;
             self.goto_open = true;
         }
         Vec::new()
@@ -525,6 +713,61 @@ impl Model {
     fn close_goto(&mut self) {
         self.goto_open = false;
         self.goto_error = None;
+    }
+
+    /// Pose le repère A à `at_us` (la position courante par l'action). Sans vidéo interactive, rien ne se passe.
+    /// Un B devenu antérieur ou égal est retiré : la plage ne peut pas s'inverser.
+    pub fn set_marker_a_at(&mut self, at_us: i64) -> Vec<Effect> {
+        if self.video_interactive() {
+            self.marker_a_us = Some(at_us);
+            self.marker_error = None;
+            if self.marker_b_us.is_some_and(|b| b <= at_us) {
+                self.marker_b_us = None;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Pose le repère B à `at_us` (la position courante par l'action). Refusé avec un message s'il n'est pas
+    /// strictement après A et dans la durée (C58) ; les repères restent alors inchangés.
+    pub fn set_marker_b_at(&mut self, at_us: i64) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        if let Some(a) = self.marker_a_us
+            && at_us <= a
+        {
+            self.marker_error = Some(MarkerError { kind: MarkerErrorKind::BeforeA, b_us: at_us, ref_us: a });
+            return Vec::new();
+        }
+        if at_us > self.duration_us {
+            self.marker_error =
+                Some(MarkerError { kind: MarkerErrorKind::AfterDuration, b_us: at_us, ref_us: self.duration_us });
+            return Vec::new();
+        }
+        self.marker_b_us = Some(at_us);
+        self.marker_error = None;
+        Vec::new()
+    }
+
+    /// Ouvre le choix de l'action de fin en ligne sous la barre (maquette 3d), sur l'action courante. Comme la
+    /// boîte « Aller à un temps » : pas en plein écran, pas sous un panneau, et les deux ne coexistent pas.
+    fn open_end_choice(&mut self) {
+        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.close_goto();
+            self.end_choice_open = true;
+            self.end_choice_index = usize::try_from(self.end_action.code()).unwrap_or(0);
+        }
+    }
+
+    /// Applique l'option `index` du choix de fin et ferme la rangée (clic ou Entrée). Une option hors liste ne
+    /// change rien.
+    pub fn pick_end_choice(&mut self, index: usize) -> Vec<Effect> {
+        if let Some(action) = EndAction::from_code(i32::try_from(index).unwrap_or(i32::MAX)) {
+            self.end_action = action;
+        }
+        self.end_choice_open = false;
+        Vec::new()
     }
 
     /// Valide la saisie de la boîte : un temps accepté ferme la boîte et se place comme un seek de la barre (C78) ;
