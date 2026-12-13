@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrections
+
+- Message du second lancement sans réponse de l'instance (suite de la PR #93, remarque du second avis) : « Le fichier n'a pas été ouvert » affirmait ce que le client ignore (l'instance a pu l'ouvrir) ; le message dit maintenant « Le fichier n'a peut-être pas été ouvert : réessayez dans un instant. ». Texte seulement (constante `single::NO_ANSWER_MESSAGE`, test sur sa formulation), code de sortie 3 et comportement inchangés. Aucune donnée, aucune dépendance.
+
 ### Documentation
 
 - Captures de `docs/captures/` refaites avec le thème « Sumi Prune » et l'icône (13 images, mêmes noms) : exécutable `release` construit depuis la branche, lancé sur un **bureau Windows privé** (`CreateDesktop`), donc rien ne s'affiche sur l'écran de l'utilisateur ; fenêtre lue par `PrintWindow`, pilotée par messages. La barre du plein écran est plus large qu'à la première série (2832 px sur ce poste, réduite à 1400) : c'est la largeur réelle prise sur ce bureau.
