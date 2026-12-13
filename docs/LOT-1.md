@@ -1,6 +1,6 @@
 # Lot 1 : premier lecteur vidéo sous Windows (vidéo seule)
 
-Statut : cadrage du 2026-12-11 ; au 2026-12-13, les sous-lots 1.0 à 1.9 sont faits et fusionnés dans `main`, la recette et la clôture (1.10) restent à faire (voir le [README](../README.md) et le [CHANGELOG](../CHANGELOG.md)). Il découle du [cadrage initial](CADRAGE.md) (lot petit, vidéo seule : `docs/CADRAGE.md:71` et `:200-213`) et des trois spikes de la piste 0 : [S1 audio](../spikes/s1-audio/RAPPORT.md) (hors lot 1), [S2 GPU](../spikes/s2-gpu/RAPPORT.md), [S3 interface](../spikes/s3-ui/README.md), plus la mesure [S4 composition](../spikes/s4-composition/README.md) qui tranche le point laissé ouvert par S2 et S3. Document vivant : mis à jour par PR si le périmètre bouge (même intention : on met à jour ; intention changée : nouveau lot).
+Statut : **lot terminé, recette et clôture du sous-lot 1.10 le 2026-12-13** ; le bilan (fait, non fait, non vérifié) est dans « Rapport de clôture du lot 1 » plus bas ; les sections de cadrage qui suivent gardent le texte d'origine (2026-12-11), avec les écarts constatés au fil des sous-lots. Il découle du [cadrage initial](CADRAGE.md) (lot petit, vidéo seule : `docs/CADRAGE.md:71` et `:200-213`) et des trois spikes de la piste 0 : [S1 audio](../spikes/s1-audio/RAPPORT.md) (hors lot 1), [S2 GPU](../spikes/s2-gpu/RAPPORT.md), [S3 interface](../spikes/s3-ui/README.md), plus la mesure [S4 composition](../spikes/s4-composition/README.md) qui tranche le point laissé ouvert par S2 et S3. Document vivant : mis à jour par PR si le périmètre bouge (même intention : on met à jour ; intention changée : nouveau lot).
 
 ## Intention
 
@@ -219,13 +219,59 @@ Aujourd'hui (`.github/workflows/`) : `spike-s2.yml` (S2) et `spike-s4.yml` (S4, 
 
 Les tests GPU (C1, C4, C30) restent **locaux** tant qu'aucun exécuteur avec GPU n'existe (décision de moyens : #20).
 
-## Non vérifié
+## Rapport de clôture du lot 1 (sous-lot 1.10, 2026-12-13)
 
-- Tout le lot : aucun code n'existe ; les critères sont des intentions de test.
+Résultat observable demandé : `scripts/verify.ps1` passe de bout en bout sur le PC fixe. **Résultat : vert, code de sortie 0, le 2026-12-13, rejoué après le rebase sur #106 (format, clippy `-D warnings`, tests, tests GPU et de bout en bout, recette en release : 7 tests passés, 113 s, construction en release, `cargo deny`)** (cité aussi dans la PR de clôture). Le sous-lot ajoute `crates/utsushi-app/tests/recette.rs` (C1, C18, C30) et une étape de `scripts/verify.ps1` qui le lance **en release** (C30 est une mesure : le profil de debug la fausse), un test à la fois, sur le vrai `utsushi.exe` avec `%LOCALAPPDATA%` redirigé et `UTSUSHI_TEST_PIPE_TAG` posé. Aucune dépendance de plus (trois fonctionnalités de la crate `windows`, déjà dépendance : arbre des processus, tables de sockets).
+
+### Mesures de C30 (release, PC fixe, RTX 5070 Ti, machine possiblement utilisée en même temps, une exécution)
+
+| Mesure | Seuil du cadrage | Mesuré le 2026-12-13 | S4 (option b) |
+|---|---|---|---|
+| CPU total (principal et fils), H.264 1080p60, 20 s | <= 12 % d'un cœur | **9,6 %** (trois exécutions : 4,5, 8,6 et 9,6) | 5,8 (médiane), 8,1 (max) |
+| Mémoire résidente du principal en lecture (maximum des échantillons) | <= 180 Mo | **104 Mo** (trois exécutions : 101, 104 et 142) | 139 |
+| Mémoire résidente du décodeur (information) | sans seuil | 84 Mo au plus | 97 |
+| CPU au repos 60 s (lecteur sans fichier) | <= 1 % | **0,00 %** (mémoire 25 Mo au plus) | 0,2 |
+| Fenêtre visible depuis le lancement | <= 300 ms | **35 ms** (trois exécutions : 35, 38 et 51) | 150 |
+| Première image vidéo, de l'ouverture du moteur à l'image montrée (médiane de 3) | <= 800 ms | **543 ms** (médianes des trois exécutions : 538, 543 et 548 ; maximum d'un démarrage : 730) | 682 (depuis `main`) |
+
+Un dépassement fait échouer le test (le comparateur de seuils a son propre test, en CI). Les seuils sont ceux proposés d'après S4 ; la machine n'était pas garantie au repos (voir « Non vérifié »).
+
+### C18 : sockets des trois processus
+
+Pendant toute la durée de chaque scénario, un fil échantillonne en continu l'arbre du processus et les tables de sockets TCP et UDP (IPv4 et IPv6, tous états) de Windows : aucun socket chez aucun processus du lot. Scénarios : le vrai `utsushi.exe` lisant 10 s (principal et décodage) ; le vrai `utsushi.exe` sur un MP4 tronqué (fenêtre qui répond, sortie propre) ; le moteur avec ses vrais fils pour une lecture de 10 s suivie d'un seek, d'une erreur et d'un nouveau fichier (le processus de test porte le moteur) ; le processus d'analyse **retenu après sa poignée de main** (il sort quelques millisecondes après sa réponse : un échantillonnage ne l'attrape pas à coup sûr), lancé par le même superviseur et les mêmes politiques que le principal. Un **contrôle négatif** (en CI, sans GPU) ouvre un vrai socket TCP et un vrai socket UDP et vérifie qu'ils sont vus, puis qu'ils disparaissent à leur fermeture : « aucun socket » ne vient donc pas d'un listeur aveugle.
+
+### Fait
+
+- Les 41 critères non retirés (C1 à C43 sauf C20 et C24, retirés le 2026-12-11) ont chacun au moins un test nommé dans le code ou une preuve dans les documents de sous-lot (`docs/IPC.md`, `PROCESSUS.md`, `DECODAGE.md`, `RENDU.md`, `INTERFACE.md`, `DONNEES-LOCALES.md`) ; C1, C18 et C30 sont refermés de bout en bout par ce sous-lot. Les tests qui exigent un GPU, Media Foundation ou une session de bureau sont `#[ignore]` et tournent par `scripts/verify.ps1` ; le reste tourne dans la CI. Le recensement des critères par fichier de test a été fait par recherche de leur numéro dans le code : il montre qu'un test existe, pas qu'il couvre tout le critère.
+- Architecture : trois processus (principal, analyse, décodage), contrats IPC versionnés, fichier transmis par poignée en lecture seule, job object, liste explicite de poignées héritées, politiques d'atténuation, aucun réseau.
+- Interface : clavier seul (ordre de focus, une touche par action), français et anglais à chaud, trois thèmes, plein écran avec barre, préférences, reprise de lecture, récents, mode privé, effacement.
+
+### Non fait (écarts du lot ; la liste détaillée est dans « Écarts constatés » plus haut)
+
+- **Audio** : lot 2 (le lot 1 est « vidéo seule »). **Confinement AppContainer** : lot 2.
+- Pas de **repli logiciel** quand le GPU n'accepte pas le partage de ressources par poignée NT (D2) : erreur lisible seulement (C12).
+- **Fuite d'une poignée par seek en HEVC** (cause dans Media Foundation, mesurée, non corrigée) ; le H.264 est borné par test (C4).
+- **Glisser-déposer** et **choix d'un fichier dans le dialogue** : branchés sur le chemin de la ligne de commande, sans glisser réel simulé (`docs/INTERFACE.md`).
+- **Fuzzing court en CI** et **CodeQL** : absents des fichiers de `.github/workflows/` (CodeQL peut être activé dans les réglages GitHub, non vérifié ; un jeu fixe de plus de 50 fichiers corrompus est rejoué en test, C10). Le cadrage les prévoyait (« Intégration continue à compléter ») : écart non résolu, à traiter avant la version publique.
+- Pas de **diagramme BPMN 2.0** du moteur, seulement Mermaid (`docs/INTERFACE.md`).
+
+### Non vérifié (à la clôture)
+
+- **Nombre d'images affichées** : le vrai exécutable ne l'expose pas ; C1 y est vérifié en **cadence réelle** (le moteur annonce la fin après 10 s à 60 i/s avec des positions croissantes ; le vrai exécutable garde son décodeur et une fenêtre qui répond pendant les 10 s), et le **compte** aux étages du dessous (`utsushi-media` : 600 images décodées justes ; `utsushi-render` : 300 images affichées justes, capture et contrôle des couleurs). L'image fausse n'est pas contrôlée sur le vrai exécutable.
+- **Première image vidéo depuis le lancement** de `utsushi.exe` : non observable de l'extérieur. Mesurée en deux parties (fenêtre depuis le lancement ; première image depuis l'ouverture du moteur), qui ne s'additionnent pas exactement.
+- **Seuils de C30 sur une machine au repos** : mesurés pendant que le poste pouvait servir à autre chose, trois exécutions par mesure (S4 : médianes de 5 ; l'écart entre nos exécutions, 4,5 à 9,6 % de CPU et 101 à 142 Mo, le rappelle : la marge sur le seuil de CPU est faible). Une seule machine, un seul GPU, release. « Fenêtre visible » est le délai jusqu'à une fenêtre visible titrée « Utsushi », pas jusqu'à son premier dessin complet.
+- **C18** sous un autre GPU ou pilote, et tout ce qui n'est pas une table TCP ou UDP (socket brut, ICMP, connexion faite par un pilote : `docs/MODELE-MENACE.md`, « Non vérifié »). Le processus de décodage n'a été listé que pendant des lectures ; le processus d'analyse que retenu après sa poignée de main et dans les échantillons du moteur.
+- **C26** (liste « Documents récents » de Windows) : le test existe mais ne prouve rien sur le PC fixe, dont le suivi des documents récents est coupé ; à rejouer sur un poste où il est actif.
+- **Contenus réels** : seulement des vidéos de synthèse encodées par Media Foundation (`docs/DECODAGE.md`) ; autres GPU (Intel), Windows 10, perte du GPU (#26), plusieurs écrans, échelle d'affichage autre que 100 %, IME, lecteurs d'écran (non prioritaire).
+- **C37** (barre du plein écran, fenêtre possédée sans activation) : pas de test automatique (vérifié à la main au sous-lot 1.7).
+
+## Non vérifié (au cadrage du 2026-12-11, conservé pour l'historique ; le point à jour est dans le rapport de clôture ci-dessus)
+
+- Tout le lot : aucun code n'existe ; les critères sont des intentions de test. *Périmé : le code et les tests existent, voir le rapport de clôture.*
 - Les tailles en jours : estimations, aucune n'est mesurée.
 - C39 à C43 : intentions de test, aucun code ; le double clic (C40) et la fusion des seeks de la molette dépendent de la réactivité de la boucle d'événements de Slint, non essayée ; `SetThreadExecutionState` en cas de bureau à distance ou de session verrouillée, non essayé ; `powercfg /requests` peut exiger les droits administrateur.
 - La transparence par pixel d'une fenêtre possédée Slint (`SUPERPOSITION.md`), non essayée : sans effet sur le lot 1.
-- Les seuils de C30 : mesurés par S4 sur une machine partagée avec l'utilisateur, à confirmer au repos.
+- Les seuils de C30 : mesurés par S4 sur une machine partagée avec l'utilisateur, à confirmer au repos. *Mesurés ensuite par le test du sous-lot 1.10 (tableau du rapport de clôture) ; non confirmés sur une machine au repos.*
 - D1 : fluidité du redimensionnement à la souris, plein écran, changement d'écran à densité différente : non essayés (voir `spikes/s4-composition/README.md`, « Non vérifié »).
 - Ouverture d'un fichier par poignée dans Media Foundation (`IMFByteStream` sur un `IStream` construit sur la poignée) : S2 passe un chemin (`spikes/s2-gpu/src/decode.rs:77`) ; c'est le **risque principal du lot**, levé par le micro-spike **1.2a** avant 1.3 et 1.4. Repli si elle échoue : le fils ouvre un chemin donné par le principal pour le seul lot 1, avec écart signalé au cadrage (`docs/CADRAGE.md:202`) et réglé avant l'AppContainer.
 - La **seconde fenêtre Slint possédée sans activation** pour la barre du plein écran (C37) : essayée (sous-lot 1.6 puis PR #60) ; possession, absence d'activation et arbre UI Automation tiennent, le moteur logiciel est retenu (D1). Restent non mesurés : interface active en moteur logiciel (règle de bascule de D1), échelle 200 %, plusieurs écrans, souris.
