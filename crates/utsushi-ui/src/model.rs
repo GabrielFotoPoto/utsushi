@@ -1233,6 +1233,45 @@ mod tests {
         assert_eq!(m.handle(Input::gesture(Gesture::DoubleClick), t(1_000)), [Effect::SetFullscreen(true)]);
     }
 
+    // --- 2.16 : indicateur de débit (C74) ---
+
+    #[test]
+    fn given_a_video_when_the_bitrate_indicator_is_toggled_then_it_switches_on_and_off() {
+        let mut m = playing_model();
+        assert!(!m.is_bitrate_shown(), "caché au démarrage");
+        assert_eq!(m.perform(ActionId::ToggleBitrate), [Effect::ToggleBitrate(true)]);
+        assert!(m.is_bitrate_shown());
+        assert_eq!(m.perform(ActionId::ToggleBitrate), [Effect::ToggleBitrate(false)]);
+        assert!(!m.is_bitrate_shown());
+    }
+
+    #[test]
+    fn given_no_video_when_the_bitrate_indicator_is_toggled_then_nothing_happens() {
+        let mut opening = model();
+        opening.opening();
+        for mut m in [model(), opening] {
+            assert!(m.perform(ActionId::ToggleBitrate).is_empty());
+            assert!(!m.is_bitrate_shown());
+        }
+    }
+
+    #[test]
+    fn given_the_preferences_panel_when_the_bitrate_indicator_is_toggled_then_nothing_changes() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert!(m.perform(ActionId::ToggleBitrate).is_empty());
+        assert!(!m.is_bitrate_shown());
+    }
+
+    #[test]
+    fn given_the_bitrate_indicator_shown_when_the_file_is_closed_then_it_is_reset() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleBitrate);
+        assert!(m.is_bitrate_shown());
+        m.closed();
+        assert!(!m.is_bitrate_shown());
+    }
+
     // --- 1.9 : panneau des préférences (maquette, choix 5) ---
 
     #[test]
