@@ -46,6 +46,44 @@ export global Texts {
     out property <string> dialog-videos: @tr("" => "Vidéos MP4 (*.mp4)");
     out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
 
+    // --- Boucle A-B, boucle du fichier, action de fin (sous-lot 2.5, C57 a C60) ---
+    // Lettres des reperes : des symboles, pas des mots (comme check-mark), identiques dans les deux langues.
+    out property <string> marker-a-letter: "A";
+    out property <string> marker-b-letter: "B";
+    out property <string> set-marker-a: @tr("" => "Poser le repère A à la position courante");
+    out property <string> set-marker-b: @tr("" => "Poser le repère B à la position courante");
+    out property <string> clear-markers: @tr("" => "Effacer les repères A et B");
+    out property <string> file-loop: @tr("" => "Boucle");
+    out property <string> file-loop-badge: @tr("" => "Boucle du fichier");
+    out property <string> end-quit-badge: @tr("" => "À la fin : quitter le lecteur");
+    out property <string> end-choice-label: @tr("" => "À la fin de la lecture :");
+    out property <string> end-nothing: @tr("" => "Rien");
+    out property <string> end-next-file: @tr("" => "Fichier suivant");
+    out property <string> end-close-file: @tr("" => "Fermer le fichier");
+    out property <string> end-quit: @tr("" => "Quitter le lecteur");
+    out property <string> end-choice-hint: @tr("" => "Non mémorisé : au prochain lancement l'action est « Rien ». « Quitter le lecteur » affiche un badge visible dans la ligne d'état.");
+    // Le bouton de fin porte l'action courante (maquette 3a, 3e).
+    public pure function end-action-label(code: int) -> string {
+        if (code == 1) { return @tr("" => "Fin : Fichier suivant"); }
+        if (code == 2) { return @tr("" => "Fin : Fermer"); }
+        if (code == 3) { return @tr("" => "Fin : Quitter"); }
+        return @tr("" => "Fin : Rien");
+    }
+    // Le badge des reperes dans la ligne d'etat : la plage complete, ou le repere pose seul.
+    public pure function ab-state(a: string, b: string, has-a: bool, has-b: bool) -> string {
+        if (has-a && has-b) { return @tr("" => "Boucle A-B : {} à {}", a, b); }
+        if (has-a) { return @tr("" => "A : {}, B pas encore posé", a); }
+        if (has-b) { return @tr("" => "B : {}, A pas encore posé", b); }
+        return "";
+    }
+    // Repere refuse (C58) : 1 B avant A, 2 B hors de la duree, 3 A trop pres de la fin. Les temps sont formats par le programme, jamais un chemin.
+    public pure function marker-error(code: int, b: string, ref: string) -> string {
+        if (code == 1) { return @tr("" => "B ({}) doit être après A ({}). Les repères n'ont pas changé.", b, ref); }
+        if (code == 2) { return @tr("" => "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé.", b, ref); }
+        if (code == 3) { return @tr("" => "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé.", b, ref); }
+        return "";
+    }
+
     // --- Controles systeme (SMTC, 2.10, C100, C104) : titre generique, jamais de nom de fichier ---
     out property <string> smtc-title: @tr("" => "Lecture vidéo");
 

@@ -5,6 +5,7 @@ import { Theme } from "theme.slint";
 import { Button, Focus, SeekBar } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
 import { GotoRow } from "temps.slint";
+import { EndChoiceRow } from "fin.slint";
 import { Texts } from "texts.slint";
 import { OsdWindow } from "osd.slint";
 
@@ -66,6 +67,22 @@ export component MainWindow inherits Window {
     property <bool> rates-open;
     callback choose-rate(int);
     callback goto-submit(string);
+
+    // --- Boucle A-B, boucle du fichier, action de fin (sous-lot 2.5) ---
+    // Reperes en secondes (-1 : pas pose) et leurs temps formats pour les badges ; le message de B refuse (C58).
+    in property <float> marker-a-seconds: -1;
+    in property <float> marker-b-seconds: -1;
+    in property <string> marker-a-text: "00:00";
+    in property <string> marker-b-text: "00:00";
+    in property <int> marker-error-code: 0;
+    in property <string> marker-error-b-text: "00:00";
+    in property <string> marker-error-ref-text: "00:00";
+    in property <bool> file-loop: false;
+    // Action de fin : 0 rien, 1 fichier suivant, 2 fermer, 3 quitter (`Texts.end-action-label`).
+    in property <int> end-action: 0;
+    in property <bool> end-choice-open: false;
+    in property <int> end-choice-index: 0;
+    callback end-choice-pick(int);
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
     in property <bool> prefs-open: false;
@@ -317,7 +334,12 @@ export component MainWindow inherits Window {
                 // La boite se ferme (Echap, Annuler, temps accepte) : le focus revient a la position (maquette).
                 property <bool> goto-shown: root.goto-open;
                 changed goto-shown => {
-                    if (!self.goto-shown && root.screen == 2) { main-seek.take-focus(); }
+                    if (!self.goto-shown && !root.end-choice-open && root.screen == 2) { main-seek.take-focus(); }
+                }
+                // Le choix de fin se ferme (Echap, Entrée, clic) : le focus revient aussi a la position.
+                property <bool> end-choice-shown: root.end-choice-open;
+                changed end-choice-shown => {
+                    if (!self.end-choice-shown && !root.goto-open && root.screen == 2) { main-seek.take-focus(); }
                 }
                 HorizontalLayout {
                     spacing: Theme.spacing;
@@ -336,6 +358,8 @@ export component MainWindow inherits Window {
                         label: Texts.position;
                         maximum: root.duration-seconds;
                         value: root.position-seconds;
+                        marker-a: root.marker-a-seconds;
+                        marker-b: root.marker-b-seconds;
                         seek-to(seconds) => { root.seek-to(seconds); }
                     }
                     // Temps de droite : un clic le bascule entre la duree et le temps restant (souligne, C80).
@@ -415,12 +439,81 @@ export component MainWindow inherits Window {
                         clicked => { root.choose-rate(value); root.rates-open = false; }
                     }
                 }
-                Text {
-                    text: root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
-                        (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status);
-                    color: Theme.text-muted;
+                // Rangée des boucles et de la fin (maquette 3a) : A, B, Boucle, Fin.
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Button {
+                        name: "marker-a";
+                        text: Texts.marker-a-letter;
+                        label: Texts.set-marker-a;
+                        enabled: root.screen == 2;
+                        clicked => { root.action("set-marker-a"); }
+                    }
+                    Button {
+                        name: "marker-b";
+                        text: Texts.marker-b-letter;
+                        label: Texts.set-marker-b;
+                        enabled: root.screen == 2;
+                        clicked => { root.action("set-marker-b"); }
+                    }
+                    Button {
+                        name: "file-loop";
+                        text: Texts.file-loop;
+                        label: Texts.file-loop-badge;
+                        primary: root.file-loop;
+                        enabled: root.screen == 2;
+                        clicked => { root.action("toggle-file-loop"); }
+                    }
+                    Button {
+                        name: "end-action";
+                        text: Texts.end-action-label(root.end-action);
+                        enabled: root.screen == 2;
+                        clicked => { root.action("open-end-choice"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.end-choice-open : EndChoiceRow {
+                    selected: root.end-choice-index;
+                    pick(index) => { root.end-choice-pick(index); }
+                }
+                if root.marker-error-code != 0 : Text {
+                    text: Texts.marker-error(root.marker-error-code, root.marker-error-b-text, root.marker-error-ref-text);
+                    color: Theme.error;
                     font-size: Theme.font-size;
-                    accessible-role: none;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
+                            (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status);
+                        color: Theme.text-muted;
+                        font-size: Theme.font-size;
+                        accessible-role: none;
+                    }
+                    property <string> ab-badge: Texts.ab-state(root.marker-a-text, root.marker-b-text, root.marker-a-seconds >= 0, root.marker-b-seconds >= 0);
+                    if ab-badge != "" : Text {
+                        text: ab-badge;
+                        color: Theme.accent;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.file-loop : Text {
+                        text: Texts.file-loop-badge;
+                        color: Theme.accent;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.end-action == 3 : Text {
+                        text: Texts.end-quit-badge;
+                        color: Theme.accent;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        accessible-role: AccessibleRole.text;
+                    }
                 }
                 if root.private-mode : Text {
                     text: Texts.private-badge;
@@ -474,6 +567,9 @@ export component BarWindow inherits Window {
     in property <float> duration-seconds: 0;
     in property <string> position-text: "00:00";
     in property <string> duration-text: "00:00";
+    // Reperes A et B de la boucle (2.5), en secondes, -1 quand ils ne sont pas poses.
+    in property <float> marker-a: -1;
+    in property <float> marker-b: -1;
 
     callback key-event(string, bool, bool, bool) -> bool;
     callback action(string);
@@ -526,6 +622,8 @@ export component BarWindow inherits Window {
                     label: Texts.position;
                     maximum: root.duration-seconds;
                     value: root.position-seconds;
+                    marker-a: root.marker-a;
+                    marker-b: root.marker-b;
                     seek-to(seconds) => { root.seek-to(seconds); }
                 }
                 Text {

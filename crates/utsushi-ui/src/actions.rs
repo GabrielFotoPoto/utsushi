@@ -55,12 +55,31 @@ pub enum ActionId {
     CloseGoto,
     /// Bascule du temps de droite : durée ou temps restant (2.3, affichage seulement).
     ToggleRemaining,
+    /// Repère A de la boucle A-B, à la position courante (2.5, C57).
+    SetMarkerA,
+    /// Repère B de la boucle A-B, à la position courante (2.5, C57, C58).
+    SetMarkerB,
+    /// Efface les deux repères A-B (2.5 ; touche hors D15, recommandation de la maquette : Ctrl+Retour arrière).
+    ClearMarkers,
+    /// Boucle du fichier entier (2.5, C59).
+    ToggleFileLoop,
+    /// Action de fin suivante, en cycle (2.5, C60).
+    CycleEndAction,
+    /// Ouvre le choix de l'action de fin en ligne sous la barre (2.5, maquette 3d ; touche proposée : Ctrl+Maj+F).
+    OpenEndChoice,
+    /// Choix de fin ouvert : la sélection va à gauche ou à droite (la rangée est horizontale).
+    EndChoiceLeft,
+    EndChoiceRight,
+    /// Choix de fin ouvert : Entrée applique la sélection et ferme la rangée.
+    EndChoiceConfirm,
+    /// Choix de fin ouvert : Échap ferme sans changer l'action.
+    CloseEndChoice,
     /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
     ToggleBitrate,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 30] = [
+    pub const ALL: [ActionId; 40] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -90,6 +109,16 @@ impl ActionId {
         ActionId::GotoTime,
         ActionId::CloseGoto,
         ActionId::ToggleRemaining,
+        ActionId::SetMarkerA,
+        ActionId::SetMarkerB,
+        ActionId::ClearMarkers,
+        ActionId::ToggleFileLoop,
+        ActionId::CycleEndAction,
+        ActionId::OpenEndChoice,
+        ActionId::EndChoiceLeft,
+        ActionId::EndChoiceRight,
+        ActionId::EndChoiceConfirm,
+        ActionId::CloseEndChoice,
         ActionId::ToggleBitrate,
     ];
 
@@ -125,6 +154,16 @@ impl ActionId {
             ActionId::GotoTime => "goto-time",
             ActionId::CloseGoto => "close-goto",
             ActionId::ToggleRemaining => "toggle-remaining",
+            ActionId::SetMarkerA => "set-marker-a",
+            ActionId::SetMarkerB => "set-marker-b",
+            ActionId::ClearMarkers => "clear-markers",
+            ActionId::ToggleFileLoop => "toggle-file-loop",
+            ActionId::CycleEndAction => "cycle-end-action",
+            ActionId::OpenEndChoice => "open-end-choice",
+            ActionId::EndChoiceLeft => "end-choice-left",
+            ActionId::EndChoiceRight => "end-choice-right",
+            ActionId::EndChoiceConfirm => "end-choice-confirm",
+            ActionId::CloseEndChoice => "close-end-choice",
             ActionId::ToggleBitrate => "toggle-bitrate",
         }
     }
@@ -149,6 +188,8 @@ pub enum KeyCode {
     Enter,
     Escape,
     Tab,
+    /// Retour arrière (2.5 : l'effacement des repères A-B, avec Ctrl).
+    Backspace,
     /// Touche de fonction, de 1 à 24.
     F(u8),
     /// Caractère imprimable, en minuscule.
@@ -245,6 +286,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "enter" => KeyCode::Enter,
         "escape" => KeyCode::Escape,
         "tab" => KeyCode::Tab,
+        "backspace" => KeyCode::Backspace,
         "comma" => KeyCode::Char(','),
         "plus" => KeyCode::Char('+'),
         _ => {
@@ -300,6 +342,8 @@ pub enum Context {
     ErrorShown,
     /// La boîte « Aller à un temps » est ouverte (2.3) : Échap la ferme.
     GotoShown,
+    /// Le choix de l'action de fin est ouvert (2.5) : flèches, Entrée et Échap y agissent avant le reste.
+    EndChoiceShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
@@ -313,6 +357,8 @@ pub struct ContextState {
     pub preferences_shown: bool,
     pub error_shown: bool,
     pub goto_shown: bool,
+    /// Le choix de l'action de fin est ouvert en ligne sous la barre (2.5).
+    pub end_choice_shown: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
@@ -326,6 +372,7 @@ impl ContextState {
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
+            self.end_choice_shown.then_some(Context::EndChoiceShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
@@ -373,7 +420,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 34] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 44] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -407,6 +454,17 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 34] = [
     ("Ctrl+Shift+A", Context::Always, "toggle-always-on-top"),
     ("Ctrl+Shift+V", Context::Always, "toggle-minimal"),
     ("Escape", Context::Minimal, "exit-minimal"),
+    ("Ctrl+B", Context::Always, "set-marker-a"),
+    ("Ctrl+Shift+B", Context::Always, "set-marker-b"),
+    // Effacement des repères : la maquette écarte Ctrl+Alt (AltGr) et recommande Ctrl+Retour arrière.
+    ("Ctrl+Backspace", Context::Always, "clear-markers"),
+    ("Ctrl+L", Context::Always, "toggle-file-loop"),
+    ("Ctrl+Shift+L", Context::Always, "cycle-end-action"),
+    ("Ctrl+Shift+F", Context::Always, "open-end-choice"),
+    ("Left", Context::EndChoiceShown, "end-choice-left"),
+    ("Right", Context::EndChoiceShown, "end-choice-right"),
+    ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
+    ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
 ];
 
@@ -470,6 +528,8 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
     use slint::platform::Key;
     let mut chars = text.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    // Ctrl+H arrive de Windows comme U+0008, le caractère de Key::Backspace : il est donc lu comme
+    // Ctrl+Retour arrière (efface les repères A-B), conséquence acceptée de la touche recommandée par la maquette.
     let special = [
         (Key::LeftArrow, KeyCode::Left),
         (Key::RightArrow, KeyCode::Right),
@@ -483,6 +543,7 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::Return, KeyCode::Enter),
         (Key::Escape, KeyCode::Escape),
         (Key::Tab, KeyCode::Tab),
+        (Key::Backspace, KeyCode::Backspace),
     ];
     if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
         return Some(Input::Key(*code, modifiers));
