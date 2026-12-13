@@ -1,6 +1,6 @@
 # Lot 1 : premier lecteur vidéo sous Windows (vidéo seule)
 
-Statut : **cadrage, aucun code de lot** (2026-12-11). Il découle du [cadrage initial](CADRAGE.md) (lot petit, vidéo seule : `docs/CADRAGE.md:71` et `:200-213`) et des trois spikes de la piste 0 : [S1 audio](../spikes/s1-audio/RAPPORT.md) (hors lot 1), [S2 GPU](../spikes/s2-gpu/RAPPORT.md), [S3 interface](../spikes/s3-ui/README.md), plus la mesure [S4 composition](../spikes/s4-composition/README.md) qui tranche le point laissé ouvert par S2 et S3. Document vivant : mis à jour par PR si le périmètre bouge (même intention : on met à jour ; intention changée : nouveau lot).
+Statut : cadrage du 2026-12-11 ; au 2026-12-13, les sous-lots 1.0 à 1.9 sont faits et fusionnés dans `main`, la recette et la clôture (1.10) restent à faire (voir le [README](../README.md) et le [CHANGELOG](../CHANGELOG.md)). Il découle du [cadrage initial](CADRAGE.md) (lot petit, vidéo seule : `docs/CADRAGE.md:71` et `:200-213`) et des trois spikes de la piste 0 : [S1 audio](../spikes/s1-audio/RAPPORT.md) (hors lot 1), [S2 GPU](../spikes/s2-gpu/RAPPORT.md), [S3 interface](../spikes/s3-ui/README.md), plus la mesure [S4 composition](../spikes/s4-composition/README.md) qui tranche le point laissé ouvert par S2 et S3. Document vivant : mis à jour par PR si le périmètre bouge (même intention : on met à jour ; intention changée : nouveau lot).
 
 ## Intention
 
