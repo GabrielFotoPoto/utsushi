@@ -221,18 +221,18 @@ Les tests GPU (C1, C4, C30) restent **locaux** tant qu'aucun exécuteur avec GPU
 
 ## Rapport de clôture du lot 1 (sous-lot 1.10, 2026-12-13)
 
-Résultat observable demandé : `scripts/verify.ps1` passe de bout en bout sur le PC fixe. **Résultat : vert, code de sortie 0, le 2026-12-13 (format, clippy `-D warnings`, tests, tests GPU et de bout en bout, recette en release : 7 tests passés, 113 s, construction en release, `cargo deny`)** (cité aussi dans la PR de clôture). Le sous-lot ajoute `crates/utsushi-app/tests/recette.rs` (C1, C18, C30) et une étape de `scripts/verify.ps1` qui le lance **en release** (C30 est une mesure : le profil de debug la fausse), un test à la fois, sur le vrai `utsushi.exe` avec `%LOCALAPPDATA%` redirigé et `UTSUSHI_TEST_PIPE_TAG` posé. Aucune dépendance de plus (trois fonctionnalités de la crate `windows`, déjà dépendance : arbre des processus, tables de sockets).
+Résultat observable demandé : `scripts/verify.ps1` passe de bout en bout sur le PC fixe. **Résultat : vert, code de sortie 0, le 2026-12-13, rejoué après le rebase sur #106 (format, clippy `-D warnings`, tests, tests GPU et de bout en bout, recette en release : 7 tests passés, 113 s, construction en release, `cargo deny`)** (cité aussi dans la PR de clôture). Le sous-lot ajoute `crates/utsushi-app/tests/recette.rs` (C1, C18, C30) et une étape de `scripts/verify.ps1` qui le lance **en release** (C30 est une mesure : le profil de debug la fausse), un test à la fois, sur le vrai `utsushi.exe` avec `%LOCALAPPDATA%` redirigé et `UTSUSHI_TEST_PIPE_TAG` posé. Aucune dépendance de plus (trois fonctionnalités de la crate `windows`, déjà dépendance : arbre des processus, tables de sockets).
 
 ### Mesures de C30 (release, PC fixe, RTX 5070 Ti, machine possiblement utilisée en même temps, une exécution)
 
 | Mesure | Seuil du cadrage | Mesuré le 2026-12-13 | S4 (option b) |
 |---|---|---|---|
-| CPU total (principal et fils), H.264 1080p60, 20 s | <= 12 % d'un cœur | **4,5 %** (première exécution isolée du même test : 8,6) | 5,8 (médiane), 8,1 (max) |
-| Mémoire résidente du principal en lecture (maximum des échantillons) | <= 180 Mo | **101 Mo** (médiane 101 ; première exécution isolée : 142) | 139 |
+| CPU total (principal et fils), H.264 1080p60, 20 s | <= 12 % d'un cœur | **9,6 %** (trois exécutions : 4,5, 8,6 et 9,6) | 5,8 (médiane), 8,1 (max) |
+| Mémoire résidente du principal en lecture (maximum des échantillons) | <= 180 Mo | **104 Mo** (trois exécutions : 101, 104 et 142) | 139 |
 | Mémoire résidente du décodeur (information) | sans seuil | 84 Mo au plus | 97 |
 | CPU au repos 60 s (lecteur sans fichier) | <= 1 % | **0,00 %** (mémoire 25 Mo au plus) | 0,2 |
-| Fenêtre visible depuis le lancement | <= 300 ms | **51 ms** (première exécution isolée : 38) | 150 |
-| Première image vidéo, de l'ouverture du moteur à l'image montrée (médiane de 3) | <= 800 ms | **548 ms** ([624, 548, 540] ; première exécution isolée : 538) | 682 (depuis `main`) |
+| Fenêtre visible depuis le lancement | <= 300 ms | **35 ms** (trois exécutions : 35, 38 et 51) | 150 |
+| Première image vidéo, de l'ouverture du moteur à l'image montrée (médiane de 3) | <= 800 ms | **543 ms** (médianes des trois exécutions : 538, 543 et 548 ; maximum d'un démarrage : 730) | 682 (depuis `main`) |
 
 Un dépassement fait échouer le test (le comparateur de seuils a son propre test, en CI). Les seuils sont ceux proposés d'après S4 ; la machine n'était pas garantie au repos (voir « Non vérifié »).
 
@@ -259,7 +259,7 @@ Pendant toute la durée de chaque scénario, un fil échantillonne en continu l'
 
 - **Nombre d'images affichées** : le vrai exécutable ne l'expose pas ; C1 y est vérifié en **cadence réelle** (le moteur annonce la fin après 10 s à 60 i/s avec des positions croissantes ; le vrai exécutable garde son décodeur et une fenêtre qui répond pendant les 10 s), et le **compte** aux étages du dessous (`utsushi-media` : 600 images décodées justes ; `utsushi-render` : 300 images affichées justes, capture et contrôle des couleurs). L'image fausse n'est pas contrôlée sur le vrai exécutable.
 - **Première image vidéo depuis le lancement** de `utsushi.exe` : non observable de l'extérieur. Mesurée en deux parties (fenêtre depuis le lancement ; première image depuis l'ouverture du moteur), qui ne s'additionnent pas exactement.
-- **Seuils de C30 sur une machine au repos** : mesurés pendant que le poste pouvait servir à autre chose, une à deux exécutions par mesure (S4 : médianes de 5 ; l'écart entre nos deux exécutions, 4,5 et 8,6 % de CPU, 101 et 142 Mo, le rappelle). Une seule machine, un seul GPU, release. « Fenêtre visible » est le délai jusqu'à une fenêtre visible titrée « Utsushi », pas jusqu'à son premier dessin complet.
+- **Seuils de C30 sur une machine au repos** : mesurés pendant que le poste pouvait servir à autre chose, trois exécutions par mesure (S4 : médianes de 5 ; l'écart entre nos exécutions, 4,5 à 9,6 % de CPU et 101 à 142 Mo, le rappelle : la marge sur le seuil de CPU est faible). Une seule machine, un seul GPU, release. « Fenêtre visible » est le délai jusqu'à une fenêtre visible titrée « Utsushi », pas jusqu'à son premier dessin complet.
 - **C18** sous un autre GPU ou pilote, et tout ce qui n'est pas une table TCP ou UDP (socket brut, ICMP, connexion faite par un pilote : `docs/MODELE-MENACE.md`, « Non vérifié »). Le processus de décodage n'a été listé que pendant des lectures ; le processus d'analyse que retenu après sa poignée de main et dans les échantillons du moteur.
 - **C26** (liste « Documents récents » de Windows) : le test existe mais ne prouve rien sur le PC fixe, dont le suivi des documents récents est coupé ; à rejouer sur un poste où il est actif.
 - **Contenus réels** : seulement des vidéos de synthèse encodées par Media Foundation (`docs/DECODAGE.md`) ; autres GPU (Intel), Windows 10, perte du GPU (#26), plusieurs écrans, échelle d'affichage autre que 100 %, IME, lecteurs d'écran (non prioritaire).
