@@ -33,6 +33,11 @@ allow = [
   "GPL-3.0-or-later",
 ]
 
+# Exception stricte pour le fuzzing guide (fuzz/, hors binaire livre) : libfuzzer-sys est sous "(MIT OR Apache-2.0) AND NCSA" (LLVM).
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

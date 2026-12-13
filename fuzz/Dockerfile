@@ -19,16 +19,28 @@ RUN groupadd --gid 10001 fuzzer \
 WORKDIR /work
 
 COPY --chown=fuzzer:fuzzer Cargo.toml Cargo.lock ./
-COPY --chown=fuzzer:fuzzer crates ./crates
-COPY --chown=fuzzer:fuzzer fuzz ./fuzz
+COPY --chown=fuzzer:fuzzer crates/utsushi-fuzz/Cargo.toml ./crates/utsushi-fuzz/
+COPY --chown=fuzzer:fuzzer crates/utsushi-fuzz/src ./crates/utsushi-fuzz/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-analyze/Cargo.toml ./crates/utsushi-analyze/
+COPY --chown=fuzzer:fuzzer crates/utsushi-analyze/src ./crates/utsushi-analyze/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-ipc/Cargo.toml ./crates/utsushi-ipc/
+COPY --chown=fuzzer:fuzzer crates/utsushi-ipc/src ./crates/utsushi-ipc/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-store/Cargo.toml ./crates/utsushi-store/
+COPY --chown=fuzzer:fuzzer crates/utsushi-store/src ./crates/utsushi-store/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-process/Cargo.toml ./crates/utsushi-process/
+COPY --chown=fuzzer:fuzzer crates/utsushi-process/src ./crates/utsushi-process/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-process/examples ./crates/utsushi-process/examples
+COPY --chown=fuzzer:fuzzer fuzz/Cargo.toml fuzz/Cargo.lock fuzz/run.sh ./fuzz/
+COPY --chown=fuzzer:fuzzer fuzz/fuzz_targets ./fuzz/fuzz_targets
 
 RUN sed -i 's/\r$//' /work/fuzz/run.sh && chmod 0755 /work/fuzz/run.sh
 
 USER fuzzer
 ENV CARGO_HOME=/home/fuzzer/.cargo
 
-# Pre-construction des 4 cibles dans l'image : l'execution peut tourner sans reseau (--network=none).
-RUN cargo fuzz build --fuzz-dir /work/fuzz
+# Pre-construction des 4 cibles dans l'image (--locked) : l'execution peut tourner sans reseau (--network=none).
+RUN cargo fetch --locked --manifest-path /work/fuzz/Cargo.toml \
+    && CARGO_NET_OFFLINE=true cargo fuzz build --fuzz-dir /work/fuzz
 
 ENTRYPOINT ["/work/fuzz/run.sh"]
 CMD ["60"]

@@ -1,37 +1,46 @@
 #!/bin/sh
 set -eu
 
-ALL_TARGETS="probe ipc preferences recent"
+MAX_SECONDS=86400
 OUT_DIR="${FUZZ_OUT_DIR:-/out}"
 
 usage() {
-    echo "Usage : run.sh [SECONDES] [CIBLE...]" >&2
-    echo "  SECONDES : entier >= 1 par cible (defaut : 60)" >&2
-    echo "  CIBLE    : parmi $ALL_TARGETS (defaut : toutes)" >&2
+    echo "Usage : run.sh SECONDES [CIBLE...]" >&2
+    echo "  SECONDES : entier entre 1 et $MAX_SECONDS par cible (obligatoire)" >&2
+    echo "  CIBLE    : un ou plusieurs arguments parmi probe, ipc, preferences, recent (defaut : toutes)" >&2
 }
 
-SECONDS_PER_TARGET="${1:-60}"
-if [ "$#" -ge 1 ]; then
-    shift
+if [ "$#" -lt 1 ]; then
+    echo "Erreur : duree manquante (entier entre 1 et $MAX_SECONDS attendu)." >&2
+    usage
+    exit 2
 fi
 
+SECONDS_PER_TARGET="$1"
+shift
+
 case "$SECONDS_PER_TARGET" in
-    ''|*[!0-9]*|0)
-        echo "Erreur : duree invalide '$SECONDS_PER_TARGET' (entier >= 1 attendu)." >&2
+    ''|*[!0-9]*|0*)
+        echo "Erreur : duree invalide '$SECONDS_PER_TARGET' (entier entre 1 et $MAX_SECONDS attendu)." >&2
         usage
         exit 2
         ;;
 esac
 
+if [ "${#SECONDS_PER_TARGET}" -gt 5 ] || [ "$SECONDS_PER_TARGET" -gt "$MAX_SECONDS" ]; then
+    echo "Erreur : duree trop grande '$SECONDS_PER_TARGET' (plafond : $MAX_SECONDS s)." >&2
+    usage
+    exit 2
+fi
+
 if [ "$#" -eq 0 ]; then
-    TARGETS="$ALL_TARGETS"
+    set -- probe ipc preferences recent
 else
-    TARGETS="$*"
-    for target in $TARGETS; do
+    for target in "$@"; do
         case "$target" in
             probe|ipc|preferences|recent) ;;
             *)
-                echo "Erreur : cible inconnue '$target' (attendu : $ALL_TARGETS)." >&2
+                echo "Erreur : cible inconnue '$target' (attendu : probe, ipc, preferences, recent)." >&2
                 usage
                 exit 2
                 ;;
@@ -39,7 +48,7 @@ else
     done
 fi
 
-for target in $TARGETS; do
+for target in "$@"; do
     corpus_dir="$OUT_DIR/corpus/$target"
     artifacts_dir="$OUT_DIR/artifacts/$target"
     mkdir -p "$corpus_dir" "$artifacts_dir"
