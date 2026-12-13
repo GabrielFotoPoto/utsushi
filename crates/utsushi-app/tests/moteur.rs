@@ -335,3 +335,30 @@ fn given_a_color_matrix_chosen_in_the_preferences_when_files_are_played_then_it_
     assert_eq!(third.matrix, Matrix::Bt709);
     assert!(!third.matrix_guessed, "la matrice est déclarée par le flux");
 }
+
+// --- 2.16 : indicateur de débit (C74, C75) ---------------------------------------------------------------------
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_running_decode_when_stats_is_sent_then_a_bitrate_event_comes_and_playback_continues() {
+    let mut harness = Harness::new();
+    play(&mut harness, SHORT);
+    harness.engine.send(Command::Stats);
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Bitrate(_)));
+    match events.last() {
+        Some(Event::Bitrate(value)) => assert!(value.is_some(), "débit déclaré par l'encodeur de synthèse"),
+        other => panic!("Bitrate attendu, reçu {other:?}"),
+    }
+    // La lecture continue : une position arrive encore après.
+    let after = harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. } | Event::Ended));
+    assert!(!after.is_empty());
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_no_file_open_when_stats_is_sent_then_nothing_happens() {
+    let harness = Harness::new();
+    harness.engine.send(Command::Stats);
+    let events = harness.collect(Duration::from_millis(500));
+    assert!(events.is_empty(), "sans lecture en cours, Stats est sans effet : {events:?}");
+}

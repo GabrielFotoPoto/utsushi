@@ -26,4 +26,4 @@ pub use session::{Peer, Session, State, Verdict};
 
 /// Version du protocole annoncée dans la poignée de main. Une autre valeur, plus ancienne ou plus récente, est
 /// refusée au décodage (`UnsupportedVersion`) : aucune négociation, les trois binaires sont livrés ensemble (D11).
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;

@@ -85,6 +85,10 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&epoch.to_le_bytes());
             out.extend_from_slice(&rate_permille.to_le_bytes());
         }
+        Message::StatsReply { epoch, video_bitrate_bps } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&video_bitrate_bps.to_le_bytes());
+        }
     }
     let len = out.len() - start - 4;
     debug_assert!(len <= msg.kind().max_frame_len(), "les bornes de validate() garantissent la taille");
@@ -172,6 +176,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
         Kind::Step => Message::Step { epoch: r.u32()? },
         Kind::Rate => Message::Rate { epoch: r.u32()?, rate_permille: r.u16()? },
         Kind::Stats => Message::Stats { epoch: r.u32()? },
+        Kind::StatsReply => Message::StatsReply { epoch: r.u32()?, video_bitrate_bps: r.u32()? },
     };
     r.finish(kind)?;
     msg.validate()?;

@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 2)
+# Protocole IPC d'Utsushi (version 3)
 
 Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -25,7 +25,8 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
 | 10 | `Step { epoch }` (réservé, 2.9) | principal vers décodage | u32 | 9 |
 | 11 | `Rate { epoch, rate_permille }` (réservé, 2.14) | principal vers décodage | u32, u16 (250 à 4000 ; 1000 = vitesse normale) | 11 |
-| 12 | `Stats { epoch }` (réservé, 2.16) | principal vers décodage | u32 | 9 |
+| 12 | `Stats { epoch }` (2.16) | principal vers décodage | u32 | 9 |
+| 13 | `StatsReply { epoch, video_bitrate_bps }` (2.16) | décodage vers principal | u32, u32 (0 = débit inconnu, C75) | 13 |
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
@@ -109,14 +110,15 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos` ni `Error` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos`, `Error` ni `StatsReply` (`WrongDirection`).
 - **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
 - **`Seek` hors séquence** : avant l'`Open`, ou tant que le pool n'est pas annoncé (`AwaitPoolInit`), ou dans une session d'analyse : `OutOfSequence`. Un mode inconnu ou une cible hors bornes sont refusés au décodage.
 - **Mode de seek** : `Precise` livre d'abord une image dont le `pts` est au moins la cible (C3) ; `Keyframe` livre l'image clé qui précède la cible, sans décoder jusqu'à elle (plus rapide).
 - **Seek et textures tenues** : `Seek` rend tous les emplacements **sans `FrameRelease`**. Avant de l'émettre, le principal doit avoir cessé de lire les textures qu'il tient (rendu en cours terminé ou abandonné), car le fils peut les réécrire dès qu'il traite le `Seek` (`quiesce_for_seek`, `docs/RENDU.md`).
-- **Messages réservés** (`Step`, `Rate`, `Stats`) : acceptés par l'automate en lecture, sous l'époque courante (`EpochMismatch` sinon) ; **le décodeur répond `Error(NotSupported)` puis s'arrête**, jusqu'à 2.9, 2.14 et 2.16. Le principal n'en envoie donc pas avant.
+- **Messages réservés** (`Step`, `Rate`) : acceptés par l'automate en lecture, sous l'époque courante (`EpochMismatch` sinon) ; **le décodeur répond `Error(NotSupported)` puis s'arrête**, jusqu'à 2.9 et 2.14. Le principal n'en envoie donc pas avant.
+- **`Stats` / `StatsReply`** (2.16) : `Stats` est accepté par l'automate en lecture, sous l'époque courante, en train de lire ou juste après `Eos` (`EpochMismatch` sinon). Le décodeur répond un `StatsReply` de la même époque avec le débit vidéo courant (bits par seconde), `0` si le flux ne le déclare pas (C75). `StatsReply` d'une époque périmée (déjà en route au moment d'un `Seek`) est jeté comme les autres messages du fils (`Verdict::Stale`).
 - **Moment du `PoolInit`** : le décodeur l'envoie après avoir lu la première image du lecteur (sa taille d'affichage et sa matrice n'étant définitives qu'alors), pas juste après l'`Open`. Le délai d'image du principal (`NoFrame`, armé à l'`Open`) couvre ce décodage complet (voir `PROCESSUS.md`).
 - **Pool** : `slot` inférieur à la taille annoncée (`SlotOutOfPool`), emplacement pas déjà tenu (`SlotBusy`), `fence_val` strictement supérieure à la précédente, toutes époques confondues (`FenceRegression`). `FrameRelease` rend un emplacement tenu avec la fence de son image (`SlotNotHeld`, `FenceMismatch`).
 - **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence.
@@ -132,6 +134,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ## Historique des versions
 
+- **3** (sous-lot 2.16) : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu).
 - **2** (sous-lot 2.1) : `Seek` distinct d'`Open` (mode précis ou image clé), un seul `Open`, format de pixel, SAR et rotation dans la sonde et le pool, sonde sans vidéo (audio seul), pistes et chapitres titrés, `MAX_FRAME_LEN` relevé à 16 Kio pour la sonde seule, messages `Step`, `Rate` et `Stats` réservés, code d'erreur `NotSupported`.
 - **1** (sous-lot 1.2) : première version.
 

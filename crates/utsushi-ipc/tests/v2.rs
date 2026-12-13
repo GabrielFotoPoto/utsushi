@@ -18,21 +18,21 @@ fn refuse(msg: &Message, champ: &'static str) {
 // ---- C44 : version exacte, sans négociation ---------------------------------------------------
 
 #[test]
-fn given_la_version_courante_when_on_la_lit_then_c_est_la_2() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+fn given_la_version_courante_when_on_la_lit_then_c_est_la_3() {
+    assert_eq!(PROTOCOL_VERSION, 3);
 }
 
-/// C44 (contrat). GIVEN une poignée de main d'un décodeur en version 1 WHEN le principal (version 2) la lit THEN
-/// `UnsupportedVersion(1)` ; et dans l'autre sens (un fils en version 2 lit un principal en version 1).
+/// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 2, avant
+/// `StatsReply`) WHEN le principal (version 3) la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 3, u16::MAX] {
+    for version in [0u16, 1, 2, u16::MAX] {
         for role in [1u8, 2, 3] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");
         }
     }
-    let frame = trame_brute(1, &charge_hello(2, 3));
+    let frame = trame_brute(1, &charge_hello(3, 3));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Decode })));
 }
 
@@ -387,12 +387,25 @@ fn given_un_rate_hors_bornes_when_valide_ou_lu_then_refuse() {
 
 #[test]
 fn given_les_messages_reserves_when_encodes_puis_decodes_then_identiques_et_sans_octet_en_trop() {
-    for kind in [Kind::Step, Kind::Rate, Kind::Stats] {
+    for kind in [Kind::Step, Kind::Rate, Kind::Stats, Kind::StatsReply] {
         let msg = exemple(kind);
         let frame = trame(&msg);
         assert_eq!(decode_frame(&frame[4..]).unwrap(), msg);
         let charge: Vec<u8> = frame[5..].iter().copied().chain([7]).collect();
         assert_eq!(lire(&trame_brute(kind as u8, &charge)), Err(IpcError::TrailingBytes(kind)));
+    }
+}
+
+// ---- StatsReply (2.16) -------------------------------------------------------------------------
+
+/// C75. `0` est le débit vidéo « inconnu », pas une valeur de débit valide à masquer : la trame porte toujours
+/// le même nombre d'octets, que le débit soit connu ou non.
+#[test]
+fn given_un_debit_video_inconnu_or_connu_when_encode_puis_decode_then_conserve() {
+    for video_bitrate_bps in [0u32, 1, 2_500_000, u32::MAX] {
+        let msg = Message::StatsReply { epoch: 1, video_bitrate_bps };
+        assert_eq!(decode_frame(&trame(&msg)[4..]).unwrap(), msg);
+        assert_eq!(trame(&msg).len(), 13);
     }
 }
 

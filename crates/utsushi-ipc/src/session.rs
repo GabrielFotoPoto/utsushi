@@ -130,7 +130,8 @@ impl Session {
             | Message::PoolInit(_)
             | Message::FrameReady { .. }
             | Message::Eos { .. }
-            | Message::Error { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::Error { .. }
+            | Message::StatsReply { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -186,6 +187,12 @@ impl Session {
                     return Err(self.out_of_sequence(msg));
                 }
                 self.state = State::EndOfStream;
+                Ok(Verdict::Deliver)
+            }
+            Message::StatsReply { epoch, .. } if self.is_streaming() => {
+                if self.is_stale(*epoch)? {
+                    return self.count_stale();
+                }
                 Ok(Verdict::Deliver)
             }
             Message::Open { .. }

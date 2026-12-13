@@ -44,6 +44,7 @@ wire_enum! {
         Step = 10,
         Rate = 11,
         Stats = 12,
+        StatsReply = 13,
     }
 }
 
@@ -72,7 +73,7 @@ wire_enum! {
         GpuSharingUnsupported = 5,
         LimitExceeded = 6,
         Internal = 7,
-        /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate`, `Stats` réservés).
+        /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate` réservés).
         NotSupported = 8,
     }
 }
@@ -300,9 +301,15 @@ pub enum Message {
         epoch: u32,
         rate_permille: u16,
     },
-    /// Réservé (2.16, indicateur de débit) : demande de statistiques de décodage.
+    /// Principal vers décodage (2.16) : demande de statistiques de décodage, répondue par [`Message::StatsReply`].
     Stats {
         epoch: u32,
+    },
+    /// Décodage vers principal (2.16) : réponse à [`Message::Stats`]. `video_bitrate_bps` est le débit vidéo en
+    /// bits par seconde, `0` pour « inconnu » (C75 : flux sans débit déclaré).
+    StatsReply {
+        epoch: u32,
+        video_bitrate_bps: u32,
     },
 }
 
@@ -321,6 +328,7 @@ impl Message {
             Message::Step { .. } => Kind::Step,
             Message::Rate { .. } => Kind::Rate,
             Message::Stats { .. } => Kind::Stats,
+            Message::StatsReply { .. } => Kind::StatsReply,
         }
     }
 
@@ -331,7 +339,8 @@ impl Message {
             | Message::Eos { .. }
             | Message::Error { .. }
             | Message::Step { .. }
-            | Message::Stats { .. } => Ok(()),
+            | Message::Stats { .. }
+            | Message::StatsReply { .. } => Ok(()),
             Message::Open { file_handle, start_us, .. } => {
                 check(is_handle(*file_handle), "file_handle")?;
                 check((0..=MAX_POSITION_US).contains(start_us), "start_us")

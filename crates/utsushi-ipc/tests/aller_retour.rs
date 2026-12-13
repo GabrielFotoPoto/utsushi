@@ -117,6 +117,7 @@ fn given_chaque_message_when_encode_then_la_taille_de_trame_est_celle_du_documen
         (Kind::Step, 9),
         (Kind::Rate, 11),
         (Kind::Stats, 9),
+        (Kind::StatsReply, 13),
         (Kind::FrameReady, 29),
         (Kind::FrameRelease, 21),
         (Kind::Eos, 9),

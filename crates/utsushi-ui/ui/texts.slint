@@ -51,6 +51,8 @@ export global Texts {
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "forward") { return @tr("" => "+{} s", amount); }
         if (kind == "back") { return @tr("" => "-{} s", amount); }
+        if (kind == "debit") { return @tr("" => "Débit : {} kb/s", amount); }
+        if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         return "";
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.

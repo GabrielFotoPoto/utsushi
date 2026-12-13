@@ -100,6 +100,9 @@ pub enum Effect {
     /// Inverse « toujours au-dessus » : le réglage est dans les préférences, que le modèle ne connaît pas
     /// (sous-lot 2.6, C88). Le programme lit la valeur, l'inverse, l'enregistre et applique le niveau de fenêtre.
     ToggleAlwaysOnTop,
+    /// Démarre ou arrête le sondage du débit vidéo, une fois par seconde (2.16, C74) ; `bool` est le nouvel état
+    /// (montré ou non). Désactivé : aucun coût, le programme ne sonde plus.
+    ToggleBitrate(bool),
 }
 
 /// Pourquoi la saisie de la boîte « Aller à un temps » est refusée, avec une copie bornée de ce qui a été saisi
@@ -129,6 +132,8 @@ pub struct Model {
     fullscreen: bool,
     /// Vue minimale (C90) : ni barre ni ligne d'état, la vidéo seule. Jamais retenue d'un lancement à l'autre.
     minimal: bool,
+    /// Indicateur de débit montré ou non (2.16, C74). Jamais retenu d'un fichier à l'autre.
+    bitrate_shown: bool,
     preferences_open: bool,
     bar_focused: bool,
     seek_serial: u32,
@@ -152,6 +157,7 @@ impl Model {
             duration_us: 0,
             fullscreen: false,
             minimal: false,
+            bitrate_shown: false,
             preferences_open: false,
             bar_focused: false,
             seek_serial: 0,
@@ -197,6 +203,11 @@ impl Model {
     /// La vue minimale est active (C90).
     pub fn is_minimal(&self) -> bool {
         self.minimal
+    }
+
+    /// L'indicateur de débit est montré (2.16, C74).
+    pub fn is_bitrate_shown(&self) -> bool {
+        self.bitrate_shown
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -393,6 +404,14 @@ impl Model {
                 }
                 Vec::new()
             }
+            ActionId::ToggleBitrate => {
+                if self.video_interactive() {
+                    self.bitrate_shown = !self.bitrate_shown;
+                    vec![Effect::ToggleBitrate(self.bitrate_shown)]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::ExitMinimal => {
                 self.minimal = false;
                 Vec::new()
@@ -471,6 +490,7 @@ impl Model {
     /// Plus de fichier (fermeture).
     pub fn closed(&mut self) -> Vec<Effect> {
         self.minimal = false;
+        self.bitrate_shown = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Empty;
         leave
