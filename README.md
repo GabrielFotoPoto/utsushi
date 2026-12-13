@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement, aucune version publiée.** Le lot 1 est branché de bout en bout (lecture, clavier, langues, préférences, reprise, récents) et une partie du lot 2 est fusionnée ; la recette du lot 1 (sous-lot 1.10) reste à faire. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
+> **Statut : en développement, aucune version publiée.** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo en trois processus (principal, analyse, décodage) **sans aucun socket réseau** ; une partie du lot 2 est fusionnée. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
 
 ## Objectifs
 
@@ -141,7 +141,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 
-Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des trois processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
 Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son.
 
