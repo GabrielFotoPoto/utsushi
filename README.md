@@ -1,5 +1,7 @@
 # Utsushi
 
+![Logo Utsushi : sept traits clairs en triangle de lecture sur une tuile prune](assets/logo/utsushi.svg)
+
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
 > **Statut : en développement, aucune version publiée.** Le lot 1 est branché de bout en bout (lecture, clavier, langues, préférences, reprise, récents) et une partie du lot 2 est fusionnée ; la recette du lot 1 (sous-lot 1.10) reste à faire. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
@@ -96,7 +98,7 @@ Liste complète et contextes : [docs/INTERFACE.md](docs/INTERFACE.md). La vue mi
 | ![Panneau des préférences en français](docs/captures/lecteur-preferences.png) | ![Preferences panel in English](docs/captures/lecteur-preferences-en.png) |
 
 - **Langue** : langue du système (français, sinon anglais), Français ou English. Le changement est immédiat, sans relancer ; le nom de chaque langue s'écrit dans cette langue.
-- **Thème** : sombre, clair ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
+- **Thème** : sombre ou clair (« Sumi Prune » : papier, encre et indigo), ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
 - **Matrice de couleur** : automatique (d'après la taille de l'image, quand le fichier n'indique rien), BT.601 ou BT.709. Elle s'applique à l'image affichée et aux suivantes.
 - **Vie privée** : reprise de la lecture, liste des fichiers récents, mode privé, « Effacer l'historique... » et « Réinitialiser les réglages... » (chacun demande confirmation), et **dossiers exclus** (les fichiers de ces dossiers ne laissent aucune trace).
 - **Fenêtre** : « toujours au-dessus » et « ouvrir en plein écran au démarrage ». La position et la taille de la fenêtre sont retenues ; le zoom ne l'est pas.
@@ -142,6 +144,15 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
 Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son.
+
+## Identité visuelle
+
+Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, encre, indigo, et un logo violet prune `#903fa6`.
+
+- **Logo** : [`assets/logo/utsushi.svg`](assets/logo/utsushi.svg), sept traits papier (`#f6f0e4`) en triangle de lecture sur une tuile prune. Aplats seulement, aucun texte ni police.
+- **Icône de `utsushi.exe`** : [`assets/icone/utsushi.ico`](assets/icone/utsushi.ico), six tailles (16, 20, 24, 32, 48, 256), régénérée par `scripts/icone.ps1` (aucune dépendance) et intégrée à l'exécutable par `crates/utsushi-app/build.rs` (`rc.exe` du kit de développement Windows, déjà exigé par l'éditeur de liens MSVC) ; la fenêtre la reprend en barre de titre et en barre des tâches.
+- **Thèmes** : `crates/utsushi-ui/themes/sombre.toml` et `clair.toml` (dix couleurs et cinq tailles, contrastes testés, voir [docs/INTERFACE.md](docs/INTERFACE.md)). Le violet n'est pas un jeton de thème : l'interface reste en indigo, le violet est celui du logo.
+- **Police** : pas de police embarquée (le rendu garde celle du système).
 
 ## Licence
 

@@ -16,8 +16,9 @@ use std::fmt;
 
 use slint::PlatformError;
 use slint::winit_030::winit::dpi::{PhysicalPosition, PhysicalSize};
-use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
-use slint::winit_030::winit::window::WindowAttributes;
+use slint::winit_030::winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+use slint::winit_030::winit::window::{Icon, WindowAttributes};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CXSMICON};
 
 /// Position et taille en pixels physiques : gauche, haut, largeur, hauteur.
 pub type Rect = (i32, i32, u32, u32);
@@ -54,9 +55,27 @@ impl WindowSpec {
                 .with_skip_taskbar(true)
                 .with_decorations(false)
                 .with_resizable(false);
+        } else {
+            let (small, large) = executable_icons();
+            attributes = attributes.with_window_icon(small).with_taskbar_icon(large);
         }
         attributes
     }
+}
+
+/// Numéro de la ressource d'icône que `build.rs` met dans `utsushi.exe`.
+const ICON_RESOURCE: u16 = 1;
+
+/// L'icône de l'exécutable aux deux tailles que Windows réclame : petite (barre de titre) et grande (barre des tâches,
+/// Alt+Tab). Sans ressource (un exécutable de test), `None` : Windows garde son icône par défaut.
+#[allow(unsafe_code)]
+fn executable_icons() -> (Option<Icon>, Option<Icon>) {
+    let load = |metric| {
+        // SAFETY : `GetSystemMetrics` ne prend qu'un indice et ne touche aucune mémoire de l'appelant.
+        let side = u32::try_from(unsafe { GetSystemMetrics(metric) }).ok().filter(|side| *side > 0)?;
+        Icon::from_resource(ICON_RESOURCE, Some(PhysicalSize::new(side, side))).ok()
+    };
+    (load(SM_CXSMICON), load(SM_CXICON))
 }
 
 /// Pourquoi une fenêtre n'a pas pu être créée (jamais d'un chemin de fichier).
