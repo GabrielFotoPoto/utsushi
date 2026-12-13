@@ -1,6 +1,6 @@
 # Fenêtre du lecteur (sous-lots 1.7 et 1.8)
 
-Code : `crates/utsushi-ui` (ce qui se décide sans fenêtre, plus les vues Slint) et `crates/utsushi-app` (moteur de lecture, fenêtres Win32, dialogue, `utsushi.exe`). Issue #46 (1.7) et #47 (1.8 : clavier et langues), [lot 1](LOT-1.md), d'après la [maquette validée](maquette/lecteur.html) du 2026-12-11. Moteur logiciel de Slint pour toute l'interface (D1, mesure C37). Captures de documentation : [`captures/`](captures/) (vidéo de synthèse, aucune donnée personnelle).
+Code : `crates/utsushi-ui` (ce qui se décide sans fenêtre, plus les vues Slint) et `crates/utsushi-app` (moteur de lecture, fenêtres Win32, dialogue, `utsushi.exe`). Issue #46 (1.7) et #47 (1.8 : clavier et langues), [lot 1](LOT-1.md), d'après la [maquette validée](maquette/lecteur.html) du 2026-12-11. Moteur logiciel de Slint pour toute l'interface (D1, mesure C37). Captures de documentation : [`captures/`](captures/), prises sur l'exécutable construit depuis `main` avec une vidéo de synthèse (aucune donnée personnelle) ; elles illustrent le [README](../README.md#utiliser-utsushi).
 
 ## Qui tient quoi
 
@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `next-file`, `previous-file`, `open-location`, `close-file` (2.4), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -67,9 +67,9 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 
 | État | Ordre de Tab |
 |---|---|
-| Aucun fichier | Ouvrir un fichier (centre), Ouvrir (barre du bas) |
-| Vidéo | Position, Ouvrir, Lecture ou Pause, Plein écran |
-| Erreur | Ouvrir un autre fichier, Fermer, Ouvrir (barre du bas) |
+| Aucun fichier | Ouvrir un fichier (centre), Ouvrir, Préférences (barre du bas) |
+| Vidéo | Position, Ouvrir, Lecture ou Pause, Préférences, Plein écran |
+| Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
 | Plein écran, barre | Lecture ou Pause, Position, Quitter le plein écran |
 
 Les touches de la table restent actives quel que soit l'arrêt : Espace (lecture ou pause, ou activation si un bouton a le focus), flèches, Début, Fin (seek de 5 s, début, fin), Entrée (active le bouton), Échap (ferme l'erreur, sinon quitte le plein écran), F11 et Alt+Entrée, Ctrl+O, Ctrl+virgule. Chaque action de la table a au moins une touche (test). **Ctrl+I (débit) de la maquette n'est pas lié** : le bouton de débit n'existe pas au lot 1 (choix validé le 2026-12-11 : ne le coder qu'avec le lot qui le remplit).
@@ -132,7 +132,7 @@ Le stockage est la crate `utsushi-store` ; ses règles côté interface sont dan
 - `cargo test -p utsushi-ui` : modèle (clavier, souris, plein écran, erreurs, cycle de vie), table d'actions, ligne de commande, thèmes, anti-veille avec faux, fusion des seeks, masquage, molette ; `tests/table_unique.rs` lit les sources et échoue si un code de touche apparaît hors de `actions.rs` (hors l'activation d'un bouton).
 - `cargo test -p utsushi-ui --test fenetre_sans_ecran` : **les vraies fenêtres** (`MainWindow`, `BarWindow`) sur une plateforme Slint logicielle sans fenêtre système : ordre de Tab et de Maj+Tab dans chaque état, touches de la table à chaque arrêt, focus rendu à la fenêtre après la disparition d'un contrôle, Tab dans la barre, langues (fr, en, repli, bascule à chaud, retour au français, aucun texte vide, genre inconnu). `tests/traductions.rs` : catalogues contre sources.
 - `cargo test -p utsushi-app` : correspondances d'erreurs, options du dialogue, `tests/ligne_de_commande.rs` sur le vrai exécutable (code 2, usage, chemin jamais affiché).
-- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 17 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture, matrice de couleur choisie).
+- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 18 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture, matrice de couleur choisie).
 - `cargo test -p utsushi-app --test donnees -- --ignored --test-threads=1` (le vrai `utsushi.exe`, `%LOCALAPPDATA%` redirigé, `scripts/verify.ps1`) : 4 tests de bout en bout du sous-lot 1.9 (reprise retrouvée, fonctions coupées, mode privé, préférences illisibles) ; `--test dialogue_recent -- --ignored` : C26 avec le dialogue et le dossier `Recent` de Windows (voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md)). `cargo test -p utsushi-app --lib` : `data` (26 tests, sans fenêtre) et `clock`.
 
 ## Vérifié à la main sur le poste de développement
@@ -162,6 +162,6 @@ Ajouts de 1.8 : sur l'exécutable réel (même méthode), Tab de la fenêtre (po
 5. `--fullscreen` sans fichier : fenêtre vide, sans plein écran (le plein écran exige une vidéo, comme le bouton). Idem avec un fichier en échec.
 6. C41 : `ES_SYSTEM_REQUIRED` en plus de `ES_DISPLAY_REQUIRED` (état d'exécution lu : 3 en lecture, 0 sinon) ; l'effet sur une vraie mise en veille du poste n'est pas éprouvé.
 7. Glisser-déposer et dialogue passent par `cmdline::checked_path` comme la ligne de commande (C42).
-8. Les 16 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.
+8. Les 18 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.
 9. 1.8 : le `Texts` d'`ui/texts.slint` remplace les textes en dur de `lecteur.slint` et de `app.rs` ; `UserError::title` et `detail` restent le texte français source (journal, `Display`), l'affichage passe par `ErrorKind::id`. Le contexte `Context::FullscreenOutsideBar` est ajouté à la table (écart à C39 : un contexte de plus, Tab dans la barre).
 10. 1.8 : pas de Ctrl+I (débit, lot 2) ; le sélecteur de langue est livré en 1.9 (panneau des préférences : `app::language_of`, `Language::apply`, bascule à chaud ; les textes du panneau, des récents et des messages de données sont dans `ui/texts.slint` et les deux `.po`).
