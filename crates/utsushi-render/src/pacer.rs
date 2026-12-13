@@ -7,6 +7,12 @@ use std::time::Duration;
 /// Retard au-delà duquel une image est jetée plutôt qu'affichée (3 images à 60 i/s).
 pub const DEFAULT_MAX_LATE_US: u64 = 50_000;
 
+/// Durée d'une fenêtre de mesure de la cadence réelle (C72).
+const WINDOW_US: u64 = 1_000_000;
+
+/// Fenêtres lentes de suite avant de ramener la vitesse (C72) : une seule serait déclenchée par un à-coup isolé.
+const SLOW_WINDOWS_TO_LIMIT: u8 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// À afficher maintenant.
@@ -21,6 +27,10 @@ pub enum Decision {
 pub struct Pacer {
     /// (horodatage de l'image d'origine, instant où elle a été montrée), en microsecondes.
     anchor: Option<(i64, u64)>,
+    /// Début de la fenêtre de mesure de la cadence (même forme que `anchor`), avancée à chaque mesure.
+    window: Option<(i64, u64)>,
+    /// Fenêtres de mesure consécutives sous le seuil.
+    slow_windows: u8,
     rate_percent: u32,
     max_late_us: u64,
 }
@@ -33,7 +43,7 @@ impl Default for Pacer {
 
 impl Pacer {
     pub fn new(max_late_us: u64) -> Pacer {
-        Pacer { anchor: None, rate_percent: 100, max_late_us }
+        Pacer { anchor: None, window: None, slow_windows: 0, rate_percent: 100, max_late_us }
     }
 
     /// Vitesse appliquée, en pour cent de la vitesse normale.
@@ -47,30 +57,41 @@ impl Pacer {
         self.reset();
     }
 
-    /// Mesure sur une seconde de lecture continue, en amont de la décision de jeter une image tardive : si les
-    /// images arrivent à une cadence qui tient moins de 95 % de la vitesse appliquée (au-dessus de 1x), la vitesse que
-    /// le décodeur tient réellement, en pour cent.
-    pub fn sustainable_rate(&self, pts: i64, now: u64) -> Option<u32> {
-        let (first_pts, first_now) = self.anchor?;
-        let elapsed = now.checked_sub(first_now)?;
-        if elapsed < 1_000_000 || self.rate_percent <= 100 {
+    /// Mesure par fenêtres d'au moins une seconde de lecture continue, en amont de la décision de jeter une image
+    /// tardive. Au-dessus de 1x, si les images arrivent à une cadence qui tient moins de 95 % de la vitesse appliquée
+    /// pendant `SLOW_WINDOWS_TO_LIMIT` fenêtres de suite, rend la vitesse que le décodeur tient réellement, en pour
+    /// cent, mesurée sur la dernière fenêtre. Un à-coup isolé (une fenêtre lente entre deux bonnes) ne déclenche rien,
+    /// et la mesure ne s'accumule pas depuis le début de la lecture.
+    pub fn sustainable_rate(&mut self, pts: i64, now: u64) -> Option<u32> {
+        let (start_pts, start_now) = self.window?;
+        let elapsed = now.checked_sub(start_now)?;
+        if elapsed < WINDOW_US || self.rate_percent <= 100 {
             return None;
         }
-        let measured = (i128::from(pts) - i128::from(first_pts)) * 100 / i128::from(elapsed);
+        self.window = Some((pts, now));
+        let measured = (i128::from(pts) - i128::from(start_pts)) * 100 / i128::from(elapsed);
         let measured = u32::try_from(measured).ok()?.clamp(25, 400);
-        (measured * 105 < self.rate_percent * 100).then_some(measured)
+        if measured * 105 >= self.rate_percent * 100 {
+            self.slow_windows = 0;
+            return None;
+        }
+        self.slow_windows += 1;
+        (self.slow_windows >= SLOW_WINDOWS_TO_LIMIT).then_some(measured)
     }
 
     /// Oublie l'origine : à appeler après un seek, une pause ou une reprise, pour que la prochaine
     /// image soit montrée aussitôt et devienne la nouvelle origine.
     pub fn reset(&mut self) {
         self.anchor = None;
+        self.window = None;
+        self.slow_windows = 0;
     }
 
     /// `now_us` : horloge monotone de l'appelant. La première image après `reset` est toujours montrée.
     pub fn decide(&mut self, pts_us: i64, now_us: u64) -> Decision {
         let Some((anchor_pts, anchor_now)) = self.anchor else {
             self.anchor = Some((pts_us, now_us));
+            self.window = self.anchor;
             return Decision::Show;
         };
         // Instant visé, en i128 : un horodatage hostile (borné par le contrat, mais pas ici) ne déborde pas.
@@ -164,14 +185,78 @@ mod tests {
         assert_eq!(pacer.rate_percent(), 400);
     }
 
+    /// Un décodeur simulé : chaque seconde d'horloge, il livre `content_us` de vidéo de plus.
+    struct Feed {
+        pacer: Pacer,
+        content_end: i64,
+    }
+
+    impl Feed {
+        fn at(rate: u32) -> Feed {
+            let mut pacer = Pacer::default();
+            pacer.set_rate_percent(rate);
+            pacer.decide(0, 0);
+            Feed { pacer, content_end: 0 }
+        }
+
+        fn second(&mut self, window: u64, content_us: i64) -> Option<u32> {
+            self.content_end += content_us;
+            self.pacer.sustainable_rate(self.content_end, window * 1_000_000)
+        }
+    }
+
     #[test]
     fn mesure_la_cadence_reelle_sur_une_seconde_continue() {
-        let mut p = Pacer::default();
-        p.set_rate_percent(400);
-        p.decide(0, 0);
-        assert_eq!(p.sustainable_rate(500_000, 250_000), None);
-        assert_eq!(p.sustainable_rate(2_000_000, 1_000_000), Some(200));
-        assert_eq!(p.sustainable_rate(4_000_000, 1_000_000), None);
+        let mut feed = Feed::at(400);
+        assert_eq!(feed.pacer.sustainable_rate(500_000, 250_000), None, "pas encore une seconde");
+        // Deux secondes de suite à 2x : la première mesure alerte seulement, la seconde déclenche le repli.
+        let mut feed = Feed::at(400);
+        assert_eq!(feed.second(1, 2_000_000), None);
+        assert_eq!(feed.second(2, 2_000_000), Some(200));
+        // La cadence que le décodeur tient (4x) ne déclenche rien, même longtemps.
+        let mut holds = Feed::at(400);
+        for window in 1..=5 {
+            assert_eq!(holds.second(window, 4_000_000), None, "seconde {window}");
+        }
+    }
+
+    #[test]
+    fn un_a_coup_isole_apres_la_premiere_seconde_ne_declenche_pas_le_repli() {
+        let mut feed = Feed::at(400);
+        assert_eq!(feed.second(1, 4_000_000), None);
+        // Une seconde à 3x (arrêt de disque, ordonnancement) entre des secondes à 4x : rien ne change.
+        assert_eq!(feed.second(2, 3_000_000), None);
+        for window in 3..=6 {
+            assert_eq!(feed.second(window, 4_000_000), None, "seconde {window}");
+        }
+        // Deux à-coups séparés par une bonne seconde ne s'additionnent pas non plus.
+        assert_eq!(feed.second(7, 3_000_000), None);
+        assert_eq!(feed.second(8, 4_000_000), None);
+        assert_eq!(feed.second(9, 3_000_000), None);
+        assert_eq!(feed.second(10, 4_000_000), None);
+    }
+
+    #[test]
+    fn une_saturation_durable_declenche_toujours_le_repli_a_la_vitesse_mesuree_apres_une_bonne_periode() {
+        let mut feed = Feed::at(400);
+        for window in 1..=5 {
+            assert_eq!(feed.second(window, 4_000_000), None);
+        }
+        assert_eq!(feed.second(6, 1_500_000), None, "première seconde lente : on attend");
+        assert_eq!(feed.second(7, 1_500_000), Some(150), "seconde seconde lente : repli à la vitesse mesurée");
+    }
+
+    #[test]
+    fn un_changement_de_vitesse_efface_la_mesure_en_cours_et_a_1x_ou_moins_il_n_y_a_pas_de_repli() {
+        let mut feed = Feed::at(400);
+        assert_eq!(feed.second(1, 2_000_000), None);
+        feed.pacer.set_rate_percent(200);
+        feed.pacer.decide(feed.content_end, 1_000_000);
+        assert_eq!(feed.second(2, 1_000_000), None, "la mesure repart de zéro après un changement de vitesse");
+        let mut normal = Feed::at(100);
+        for window in 1..=4 {
+            assert_eq!(normal.second(window, 300_000), None, "à 1x, un décodeur lent n'est pas un repli de vitesse");
+        }
     }
 
     #[test]
