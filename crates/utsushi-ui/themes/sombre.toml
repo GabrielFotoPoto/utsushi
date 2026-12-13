@@ -1,22 +1,22 @@
-# Theme integre « Sombre » : donnees seules (jetons), jamais de code. Schema : docs/INTERFACE.md.
+# Theme integre « Sumi Prune sombre » (direction artistique 2B Prune : papier, encre, indigo) : donnees seules (jetons), jamais de code. Schema : docs/INTERFACE.md.
 schema = 1
-name = "Sombre"
+name = "Sumi Prune sombre"
 
 [colors]
-background = "#101418"
-surface = "#1c232b"
-surface_raised = "#27313b"
-text = "#f2f5f8"
-text_muted = "#b4bfca"
-accent = "#5cb8ff"
-on_accent = "#06121c"
-focus = "#ffd23f"
-border = "#7d8b99"
-error = "#ff9e9e"
+background = "#15120f"
+surface = "#201c18"
+surface_raised = "#2d2721"
+text = "#f2ecdf"
+text_muted = "#bcb19f"
+accent = "#9db4ff"
+on_accent = "#0c1430"
+focus = "#ffcf5c"
+border = "#85796a"
+error = "#ff9c8a"
 
 [sizes]
 font_size = 16
-radius = 6
+radius = 2
 spacing = 12
 control_height = 44
 focus_width = 3

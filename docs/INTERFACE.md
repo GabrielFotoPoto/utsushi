@@ -125,7 +125,7 @@ Le stockage est la crate `utsushi-store` ; ses règles côté interface sont dan
 
 ## Thèmes (C22)
 
-`crates/utsushi-ui/themes/*.toml` : sombre, clair, contraste élevé (bordure pleine, focus de 5 px, texte de 20 px). Sous-ensemble strict de TOML lu à la main (zéro dépendance de plus) : table `[colors]`, table `[sizes]`, clés `nom = "#rrggbb"` ou entier, refus de toute clé inconnue, répétée ou hors bornes, taille de 16 Ko au plus. Contrastes testés sur le fichier : 4,5 pour 1 pour le texte, 3 pour 1 pour le focus, l'accent et la bordure, jeton de focus distinct. `app::run` refuse de démarrer si un des trois thèmes intégrés est invalide.
+`crates/utsushi-ui/themes/*.toml` : sombre et clair (direction artistique « Sumi Prune » du 2026-12-11 : papier, encre, indigo ; rayon de 2 px ; l'ancien thème bleu n'est plus livré), contraste élevé (bordure pleine, focus de 5 px, texte de 20 px, inchangé). Le sombre est aussi la valeur par défaut de `ui/theme.slint` (un test compare les deux). Le violet prune du logo n'est pas un jeton : l'accent de l'interface est l'indigo (`#9db4ff` en sombre, `#2a4796` en clair). L'icône de l'application (`assets/icone/utsushi.ico`) est une ressource de `utsushi.exe` (`crates/utsushi-app/build.rs`) lue par la fabrique de fenêtres (`factory.rs`) pour la barre de titre et la barre des tâches. Sous-ensemble strict de TOML lu à la main (zéro dépendance de plus) : table `[colors]`, table `[sizes]`, clés `nom = "#rrggbb"` ou entier, refus de toute clé inconnue, répétée ou hors bornes, taille de 16 Ko au plus. Contrastes testés sur le fichier : 4,5 pour 1 pour le texte, 3 pour 1 pour le focus, l'accent et la bordure, jeton de focus distinct. `app::run` refuse de démarrer si un des trois thèmes intégrés est invalide.
 
 ## Tests
 
