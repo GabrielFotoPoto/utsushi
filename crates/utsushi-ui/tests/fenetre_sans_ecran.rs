@@ -536,6 +536,20 @@ fn the_end_choice_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wi
     while focused_main(main) != "end-choice-3" {
         press(main.window(), Key::Tab);
     }
+    // Ctrl+Maj+Entrée est une action de la table (2.11) : le bouton qui a le focus ne l'avale pas.
+    wiring.received.borrow_mut().clear();
+    for modifier in [Key::Control, Key::Shift] {
+        main.window().dispatch_event(WindowEvent::KeyPressed { text: modifier.into() });
+    }
+    press(main.window(), Key::Return);
+    for modifier in [Key::Shift, Key::Control] {
+        main.window().dispatch_event(WindowEvent::KeyReleased { text: modifier.into() });
+    }
+    assert!(picked.borrow().is_empty(), "Ctrl+Maj+Entrée n'active pas l'option");
+    assert!(
+        wiring.received.borrow().iter().any(|received| *received == SharedString::from(Key::Return).as_str()),
+        "Ctrl+Maj+Entrée arrive à la table"
+    );
     press(main.window(), Key::Return);
     assert_eq!(*picked.borrow(), [3]);
     assert_eq!(wiring.model.borrow().end_action(), utsushi_ui::EndAction::Quit);
@@ -558,7 +572,15 @@ fn the_loop_texts_follow_the_language(main: &MainWindow) {
         texts.invoke_marker_error(1, "00:08".into(), "00:10".into()),
         "B (00:08) doit être après A (00:10). Les repères n'ont pas changé."
     );
+    assert_eq!(
+        texts.invoke_marker_error(3, "00:59".into(), "01:00".into()),
+        "A (00:59) est trop près de la fin (01:00) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+    );
     Language::English.apply().expect("anglais");
+    assert_eq!(
+        texts.invoke_marker_error(3, "00:59".into(), "01:00".into()),
+        "A (00:59) is too close to the end (01:00): the loop cannot restart there. Markers unchanged."
+    );
     assert_eq!(texts.get_file_loop(), "Loop");
     assert_eq!(texts.invoke_end_action_label(3), "End: Quit");
     assert_eq!(texts.invoke_ab_state("00:10".into(), "00:20".into(), true, true), "A-B loop: 00:10 to 00:20");

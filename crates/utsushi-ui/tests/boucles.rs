@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use utsushi_ui::actions::{ActionId, ActionTable, Input, KeyCode, Modifiers};
-use utsushi_ui::model::{Effect, EndAction, MarkerErrorKind, Model};
+use utsushi_ui::model::{END_GUARD_US, Effect, EndAction, MarkerErrorKind, Model};
 
 const DURATION: i64 = 60_000_000;
 const A: i64 = 10_000_000;
@@ -448,4 +448,102 @@ fn given_the_marker_and_loop_buttons_when_performed_then_they_take_the_same_path
         (m.marker_a_us(), m.file_loop())
     };
     assert_eq!(by_key, by_action);
+}
+
+// --- C57 en fin de flux : le moteur peut atteindre Eos sans annoncer une position >= B ---
+
+fn ended_with_markers(a: i64, b: i64) -> Model {
+    let mut m = playing(DURATION);
+    at(&mut m, a);
+    press(&mut m, KeyCode::Char('b'), CTRL);
+    at(&mut m, b);
+    assert!(press(&mut m, KeyCode::Char('b'), CTRL_SHIFT).is_empty());
+    assert_eq!(m.marker_b_us(), Some(b), "B posé");
+    m
+}
+
+#[test]
+fn given_b_in_the_last_250_ms_when_the_stream_ends_then_the_ab_loop_goes_back_to_a() {
+    let mut m = ended_with_markers(A, DURATION - 100_000);
+    let effects = m.ended();
+    assert_eq!(seeks(&effects), [A], "la fin de flux vaut l'atteinte de B");
+    assert!(!effects.contains(&Effect::NextFile), "pas d'action de fin");
+    assert!(!m.is_ended(), "la lecture n'est pas terminée");
+    assert_eq!(m.position_us(), A);
+}
+
+#[test]
+fn given_b_at_the_duration_when_the_stream_ends_then_the_ab_loop_goes_back_to_a_and_resumes() {
+    let mut m = ended_with_markers(A, DURATION);
+    let effects = m.ended();
+    assert_eq!(seeks(&effects), [A]);
+    assert!(effects.contains(&Effect::Resume), "le moteur reprend après Eos");
+}
+
+#[test]
+fn given_the_ab_loop_and_an_end_action_when_the_stream_ends_then_no_end_action_runs() {
+    for action in [EndAction::NextFile, EndAction::CloseFile, EndAction::Quit] {
+        let mut m = ended_with_markers(A, DURATION);
+        while m.end_action() != action {
+            press(&mut m, KeyCode::Char('l'), CTRL_SHIFT);
+        }
+        let effects = m.ended();
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::NextFile | Effect::CloseFile | Effect::Quit)),
+            "{action:?} : la boucle A-B l'emporte"
+        );
+    }
+}
+
+#[test]
+fn given_the_ab_loop_when_the_stream_ends_while_paused_then_it_restarts_at_a_without_resuming() {
+    let mut m = ended_with_markers(A, DURATION);
+    press(&mut m, KeyCode::Space, Modifiers::NONE);
+    assert!(!m.is_playing(), "mis en pause");
+    let effects = m.ended();
+    assert_eq!(seeks(&effects), [A]);
+    assert!(!effects.contains(&Effect::Resume));
+}
+
+#[test]
+fn given_only_a_when_the_stream_ends_then_the_end_action_runs_as_before() {
+    let mut m = playing(DURATION);
+    at(&mut m, A);
+    press(&mut m, KeyCode::Char('b'), CTRL);
+    assert!(seeks(&m.ended()).is_empty());
+    assert!(m.is_ended());
+}
+
+// --- A trop près de la fin : le seek de boucle est borné à `durée - END_GUARD_US` ---
+
+#[test]
+fn given_a_closer_than_the_end_guard_to_the_end_when_set_then_it_is_refused_with_a_message() {
+    let mut m = playing(DURATION);
+    at(&mut m, DURATION - END_GUARD_US + 1);
+    assert!(press(&mut m, KeyCode::Char('b'), CTRL).is_empty());
+    let error = m.marker_error().expect("un message");
+    assert_eq!(error.kind, MarkerErrorKind::TooCloseToEnd);
+    assert_eq!((error.b_us, error.ref_us), (DURATION - END_GUARD_US + 1, DURATION));
+    assert_eq!(m.marker_a_us(), None, "repères inchangés");
+}
+
+#[test]
+fn given_a_refused_a_when_the_previous_markers_exist_then_they_stay_unchanged() {
+    let mut m = ended_with_markers(A, DURATION);
+    at(&mut m, DURATION - 50_000);
+    press(&mut m, KeyCode::Char('b'), CTRL);
+    assert_eq!((m.marker_a_us(), m.marker_b_us()), (Some(A), Some(DURATION)));
+    assert!(m.marker_error().is_some());
+}
+
+#[test]
+fn given_a_exactly_at_the_last_seekable_time_when_set_then_the_loop_returns_exactly_to_a() {
+    let last = DURATION - END_GUARD_US;
+    let mut m = playing(DURATION);
+    at(&mut m, last);
+    press(&mut m, KeyCode::Char('b'), CTRL);
+    assert_eq!(m.marker_a_us(), Some(last));
+    at(&mut m, DURATION);
+    press(&mut m, KeyCode::Char('b'), CTRL_SHIFT);
+    assert_eq!(seeks(&m.ended()), [last], "la cible n'est pas rabattue sous A");
 }

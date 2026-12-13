@@ -519,3 +519,6 @@ msgstr "B ({}) doit être après A ({}). Les repères n'ont pas changé."
 
 msgid "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
 msgstr "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
+
+msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+msgstr "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."

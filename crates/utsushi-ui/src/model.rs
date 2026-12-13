@@ -143,19 +143,23 @@ pub enum MarkerErrorKind {
     BeforeA,
     /// B après la fin du fichier.
     AfterDuration,
+    /// A dans les derniers `END_GUARD_US` : le seek de boucle y serait rabattu sous A (refus du repère A).
+    TooCloseToEnd,
 }
 
 impl MarkerErrorKind {
-    /// Le numéro du genre dans `Texts.marker-error` : 1 avant A, 2 hors durée.
+    /// Le numéro du genre dans `Texts.marker-error` : 1 avant A, 2 hors durée, 3 A trop près de la fin.
     pub fn code(self) -> i32 {
         match self {
             MarkerErrorKind::BeforeA => 1,
             MarkerErrorKind::AfterDuration => 2,
+            MarkerErrorKind::TooCloseToEnd => 3,
         }
     }
 }
 
-/// Le refus du repère B, avec les temps que le message cite : B et la référence (A, ou la durée du fichier).
+/// Le refus d'un repère, avec les temps que le message cite : le repère refusé (`b_us`, même pour A) et la
+/// référence (A, ou la durée du fichier).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerError {
     pub kind: MarkerErrorKind,
@@ -596,14 +600,24 @@ impl Model {
         Vec::new()
     }
 
-    /// Fin du flux (`Eos`). La boucle du fichier reprend à 0 (C59) ; sinon l'action de fin choisie s'exécute
+    /// Fin du flux (`Eos`). Une boucle A-B reprend à A (C57) ; la boucle du fichier reprend à 0 (C59) ; sinon l'action de fin choisie s'exécute
     /// (C60) : fichier suivant, fermer, quitter. Sans action, la lecture reste terminée.
     pub fn ended(&mut self) -> Vec<Effect> {
         if !self.has_video() {
             return Vec::new();
         }
-        if self.file_loop && self.video_interactive() {
-            let mut effects = self.seek_to(0);
+        // Le moteur annonce la position tous les `POSITION_STEP_US` : un B proche de la fin peut n'être jamais
+        // annoncé avant `Eos`. Avec les deux repères posés la fin de flux vaut l'atteinte de B (C57), avant la
+        // boucle du fichier et sans action de fin.
+        let restart_at = match (self.marker_a_us, self.marker_b_us) {
+            (Some(a), Some(_)) => Some(a),
+            _ if self.file_loop => Some(0),
+            _ => None,
+        };
+        if let Some(target_us) = restart_at
+            && self.video_interactive()
+        {
+            let mut effects = self.seek_to(target_us);
             if self.wants_playing {
                 effects.push(Effect::Resume);
             }
@@ -716,14 +730,21 @@ impl Model {
     }
 
     /// Pose le repère A à `at_us` (la position courante par l'action). Sans vidéo interactive, rien ne se passe.
-    /// Un B devenu antérieur ou égal est retiré : la plage ne peut pas s'inverser.
+    /// Un B devenu antérieur ou égal est retiré : la plage ne peut pas s'inverser. Refusé avec un message dans les
+    /// derniers `END_GUARD_US` du fichier : le seek de retour à A y serait borné sous A.
     pub fn set_marker_a_at(&mut self, at_us: i64) -> Vec<Effect> {
-        if self.video_interactive() {
-            self.marker_a_us = Some(at_us);
-            self.marker_error = None;
-            if self.marker_b_us.is_some_and(|b| b <= at_us) {
-                self.marker_b_us = None;
-            }
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        if at_us > self.last_target() {
+            self.marker_error =
+                Some(MarkerError { kind: MarkerErrorKind::TooCloseToEnd, b_us: at_us, ref_us: self.duration_us });
+            return Vec::new();
+        }
+        self.marker_a_us = Some(at_us);
+        self.marker_error = None;
+        if self.marker_b_us.is_some_and(|b| b <= at_us) {
+            self.marker_b_us = None;
         }
         Vec::new()
     }

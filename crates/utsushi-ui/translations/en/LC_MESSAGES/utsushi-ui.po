@@ -519,3 +519,6 @@ msgstr "B ({}) must be after A ({}). Markers unchanged."
 
 msgid "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
 msgstr "B ({}) is past the file duration ({}). Markers unchanged."
+
+msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+msgstr "A ({}) is too close to the end ({}): the loop cannot restart there. Markers unchanged."

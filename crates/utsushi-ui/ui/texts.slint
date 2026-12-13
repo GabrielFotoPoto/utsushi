@@ -76,10 +76,11 @@ export global Texts {
         if (has-b) { return @tr("" => "B : {}, A pas encore posé", b); }
         return "";
     }
-    // Repere B refuse (C58) : 1 avant A, 2 hors de la duree. Les temps sont formats par le programme, jamais un chemin.
+    // Repere refuse (C58) : 1 B avant A, 2 B hors de la duree, 3 A trop pres de la fin. Les temps sont formats par le programme, jamais un chemin.
     public pure function marker-error(code: int, b: string, ref: string) -> string {
         if (code == 1) { return @tr("" => "B ({}) doit être après A ({}). Les repères n'ont pas changé.", b, ref); }
         if (code == 2) { return @tr("" => "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé.", b, ref); }
+        if (code == 3) { return @tr("" => "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé.", b, ref); }
         return "";
     }
 

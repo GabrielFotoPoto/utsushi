@@ -47,7 +47,9 @@ export component Button inherits Rectangle {
         accessible-enabled: root.enabled;
         accessible-action-default => { root.clicked(); }
         key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
+            // Entrée sans modificateur seulement : Ctrl+Maj+Entrée (2.11) et Alt+Entrée sont des actions de la table.
+            let plain = !event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta;
+            if (event.text == Key.Space || (event.text == Key.Return && plain)) {
                 root.clicked();
                 return accept;
             }
