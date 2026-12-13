@@ -123,9 +123,15 @@ pub fn finish(
     }
 }
 
-/// Le sort d'une opération annulée à l'échéance : ETAPE A (rouge), le résultat final est ignoré comme autrefois.
-fn settle(reason: Fail, _late: Result<u32, WIN32_ERROR>) -> Result<u32, Fail> {
-    Err(reason)
+/// Le sort d'une opération annulée à l'échéance, d'après son **résultat final** (`GetOverlappedResult` après
+/// `CancelIoEx`) : elle a pu aboutir avant que l'annulation ne l'atteigne, et ce qui a eu lieu a eu lieu (un envoi
+/// abouti n'est pas un échec). Seule une annulation réelle (`ERROR_OPERATION_ABORTED`) garde la raison de l'échéance.
+fn settle(reason: Fail, late: Result<u32, WIN32_ERROR>) -> Result<u32, Fail> {
+    match late {
+        Ok(transferred) => Ok(transferred),
+        Err(code) if code == ERROR_OPERATION_ABORTED => Err(reason),
+        Err(code) => Err(Fail::Os(code)),
+    }
 }
 
 fn overlapped_with(event: &Handle) -> OVERLAPPED {

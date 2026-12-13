@@ -1,10 +1,12 @@
 //! Le côté second lancement : joindre l'instance et lui confier la commande, puis **attendre sa décision**.
 //!
 //! **Seul le serveur décide** (revue T2). Tant que la commande n'est pas partie, un délai de 2 s borne la connexion et
-//! l'envoi : la commande n'a alors pas été reçue, ce lancement la traite seul. Une fois la commande écrite, le serveur
-//! en répond à lui seul : « prise » (il ouvre le fichier, ce lancement sort) ou « abandonnée » (il ne l'ouvrira jamais,
-//! ce lancement l'ouvre seul). Aucun délai ordinaire ne fait ouvrir ce lancement : seulement la réponse « abandonnée »,
-//! un tube rompu (le serveur est mort : il n'ouvrira rien) ou la garde de sécurité de 30 s ([`DECISION_DEADLINE`]).
+//! l'envoi ; si la connexion échoue ou si l'envoi a échoué **de façon certaine** (résultat final lu après l'annulation),
+//! la commande n'a pas été reçue et ce lancement la traite seul. Une fois la commande envoyée, le serveur en répond à
+//! lui seul : « prise » (il ouvrira le fichier **après** avoir écrit cette réponse, ce lancement sort) ou « abandonnée »
+//! (il ne l'ouvrira jamais, ce lancement l'ouvre seul). **Sans décision** (garde de sécurité de 30 s écoulée, ou tube
+//! rompu avant la décision), ce lancement **n'ouvre jamais seul** : l'instance a pu ou pourra l'ouvrir, il le dit et
+//! sort avec un code non nul ([`Outcome::NoAnswer`]).
 //!
 //! Avant d'envoyer quoi que ce soit, le client vérifie que le processus qui tient le tube est du même compte : un tube
 //! créé d'avance par un autre compte ne reçoit jamais de chemin (C55). La connexion est ouverte au niveau
@@ -28,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use super::identity::Sid;
 use super::identity::Standing;
 use super::io::{self as pipe_io, Fail, Handle, PipeName};
-use super::wire::{self, ACCEPTED};
+use super::wire::{self, ACCEPTED, REFUSED};
 use utsushi_ui::cmdline::Command;
 
 /// Connexion et envoi de la commande : au bout de ce délai sans qu'elle soit partie, le second lancement démarre
@@ -36,9 +38,8 @@ use utsushi_ui::cmdline::Command;
 pub const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Garde de sécurité, **après** l'envoi : le serveur répond en moins de 2 s quand il tourne (1,2 s de prise, 0,5 s de
-/// lecture). Seul un processus serveur entièrement figé laisse ce délai courir. **Limite connue** : si ce processus
-/// reprend après les 30 s, il peut encore lire la commande restée dans le tube et l'ouvrir alors que ce lancement l'a
-/// déjà ouverte seul. Aucun autre délai ne fait ouvrir ce lancement.
+/// lecture). Seul un processus serveur entièrement figé laisse ce délai courir ; à l'échéance ce lancement **n'ouvre
+/// rien** (message, code non nul). Si le serveur reprend ensuite, son écriture échoue (client parti) : rien ne s'ouvre.
 pub const DECISION_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Les deux bornes du second lancement.
@@ -74,11 +75,11 @@ pub enum Outcome {
     Forwarded,
     /// Aucun tube de ce nom : pas d'instance.
     NoInstance,
-    /// La commande n'a pas été prise : connexion ou envoi hors délai, réponse « abandonnée », tube rompu avant toute
-    /// réponse (serveur mort) ou garde de sécurité écoulée (C54). Ce lancement la traite seul.
+    /// La commande n'a **certainement pas** été prise : connexion échouée, envoi échoué de façon certaine, ou réponse
+    /// « abandonnée » du serveur (C54). Ce lancement la traite seul.
     Unreachable,
     /// La commande a pu être reçue mais aucune décision n'est venue (garde de sécurité écoulée, tube rompu avant la
-    /// décision) : **ce lancement n'ouvre rien**, l'instance a pu ou pourra l'ouvrir.
+    /// décision, réponse illisible) : **ce lancement n'ouvre rien**, l'instance a pu ou pourra l'ouvrir.
     NoAnswer,
     /// Un tube existe mais n'est pas celui d'un processus de ce compte : rien n'est envoyé (C55).
     Untrusted,
@@ -111,11 +112,14 @@ pub fn forward(name: &PipeName, own: &Sid, session: u32, command: &Command, dead
     if pipe_io::write(&pipe, &message, None, deadline).is_err() {
         return Outcome::Unreachable;
     }
-    // La commande est partie : seule la décision du serveur compte, plus le délai d'envoi.
+    // La commande est partie : seule la décision du serveur compte, plus le délai d'envoi. Le serveur n'ouvre qu'après
+    // avoir écrit « prise » : sans réponse lue (garde écoulée, tube rompu), ce lancement ne sait pas si l'instance
+    // ouvre, donc il n'ouvre pas.
     let mut decision = [0u8; 1];
     match pipe_io::read(&pipe, &mut decision, None, pipe_io::deadline_in(deadlines.decision)) {
         Ok(1) if decision[0] == ACCEPTED => Outcome::Forwarded,
-        Ok(_) | Err(Fail::Timeout | Fail::Stopped | Fail::Os(_)) => Outcome::Unreachable,
+        Ok(1) if decision[0] == REFUSED => Outcome::Unreachable,
+        Ok(_) | Err(Fail::Timeout | Fail::Stopped | Fail::Os(_)) => Outcome::NoAnswer,
     }
 }
 

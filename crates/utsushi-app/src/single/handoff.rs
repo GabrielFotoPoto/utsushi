@@ -1,10 +1,9 @@
 //! Confier une commande au fil de l'interface, avec **une seule issue**, décidée par un seul geste atomique : soit
-//! l'interface la **prend** (`Taker::take`), soit le serveur l'**abandonne** (délai, fermeture). Une commande prise est
-//! acceptée pour toujours : le serveur répond « prise en charge » dès la prise, sans attendre l'exécution (qui peut durer,
-//! par exemple une sauvegarde disque synchrone), et aucun délai ne la refuse plus. Une commande abandonnée n'est jamais
-//! exécutée après coup. Le fichier s'ouvre donc une fois : dans l'instance (commande prise) ou dans le second lancement
-//! (commande abandonnée, ce que le serveur lui répond expressément : le second lancement n'ouvre jamais sur un simple
-//! délai), jamais dans les deux.
+//! l'interface la **prend** (`Taker::take`), soit le serveur l'**abandonne** (délai, fermeture). La prise prouve que
+//! l'interface répond ; elle n'ouvre rien. Le fil du serveur écrit alors « prise » dans le tube et, **seulement si
+//! cette écriture réussit**, demande l'ouverture (`Listener::serve_commit`). Une commande abandonnée n'est jamais
+//! exécutée après coup. Le fichier s'ouvre donc au plus une fois : dans l'instance (commande prise et réponse écrite) ou
+//! dans le second lancement (réponse « abandonnée » expresse), jamais dans les deux.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -24,8 +23,8 @@ pub struct Taker {
 }
 
 impl Taker {
-    /// `true` : la commande est à vous et le serveur la déclare prise en charge ; exécutez-la, sans délai à tenir.
-    /// `false` : le serveur l'a abandonnée, ne faites rien. À appeler **avant** tout travail long.
+    /// `true` : la commande est prise, le serveur la déclare prise en charge ; l'ouverture viendra de lui, une fois la
+    /// réponse écrite : n'ouvrez rien ici. `false` : le serveur l'a abandonnée, ne faites rien.
     pub fn take(self) -> bool {
         let won = self.state.compare_exchange(PENDING, TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_ok();
         if won {

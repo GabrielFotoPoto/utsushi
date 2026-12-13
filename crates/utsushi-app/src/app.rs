@@ -47,7 +47,7 @@ use crate::folder::{self, Direction};
 use crate::location;
 use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
-use crate::single::{Listener, Server};
+use crate::single::{Commit, Listener, Server};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -332,31 +332,43 @@ fn build(setup: Setup) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Délai donné à l'interface pour **prendre** une commande d'un second lancement : au-delà, le second lancement démarre
-/// seul, **sur la réponse « abandonnée » du serveur** (C54), et la commande est **abandonnée** : l'interface ne
-/// l'exécutera plus. Une commande
-/// prise est acquittée aussitôt, avant d'être exécutée : aucun délai ne la refuse ni ne l'abandonne plus.
+/// Délai donné à l'interface pour **prendre** une commande d'un second lancement : au-delà, la commande est
+/// **abandonnée** (le serveur répond « abandonnée » et le second lancement démarre seul, C54) et l'interface ne
+/// l'exécutera plus. Une commande prise est acquittée aussitôt par le fil du serveur, puis ouverte : aucun délai ne
+/// l'abandonne plus (seule une écriture de réponse échouée le fait).
 const INSTANCE_TAKE_WAIT: Duration = Duration::from_millis(1200);
 
-/// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface (`open_from_instance`),
-/// seul endroit qui touche à la fenêtre. Le fil de l'interface **prend** d'abord la commande (c'est l'acquittement),
-/// puis l'exécute, si longue soit l'ouverture (sauvegarde disque synchrone) : le fichier s'ouvre une fois (`single::handoff`).
+/// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface, seul endroit qui touche
+/// à la fenêtre, **en deux temps** (`single::handoff`, `Listener::serve_commit`). 1. Le fil de l'interface **prend** la
+/// commande (elle prouve qu'elle répond) : sans prise en 1,2 s, la commande est abandonnée. 2. Le fil du serveur écrit
+/// « prise » dans le tube ; **seulement si cette écriture réussit**, il demande alors à l'interface d'ouvrir le fichier
+/// (`open_from_instance`, si longue soit l'ouverture). Le fichier ne s'ouvre donc jamais sans que le second lancement ait
+/// pu l'apprendre, ni deux fois.
 fn serve_instance(listener: Listener, closing: Arc<AtomicBool>) -> Option<Server> {
-    let handler = move |command| {
-        hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
+    let handler = move |command: Command| -> Option<Commit> {
+        let taken = hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
             slint::invoke_from_event_loop(move || {
-                let Some(app) = APP.with(|slot| slot.borrow().clone()) else { return };
-                if taker.take() {
-                    app.open_from_instance(command);
+                // Pas d'application (déjà fermée) : on ne prend pas, la commande sera abandonnée.
+                if APP.with(|slot| slot.borrow().is_some()) {
+                    let _ = taker.take();
                 }
             })
             .is_ok()
+        });
+        taken.then(|| {
+            Box::new(move || {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.open_from_instance(command);
+                    }
+                });
+            }) as Commit
         })
     };
     #[cfg(debug_assertions)]
-    let served = listener.serve_with_decision_delay(handler, decision_delay_for_test());
+    let served = listener.serve_commit_with_decision_delay(handler, decision_delay_for_test());
     #[cfg(not(debug_assertions))]
-    let served = listener.serve(handler);
+    let served = listener.serve_commit(handler);
     served.ok()
 }
 

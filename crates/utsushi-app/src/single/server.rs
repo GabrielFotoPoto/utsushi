@@ -328,16 +328,20 @@ fn serve_one<H: Fn(Command) -> Option<Commit>>(pipe: &Handle, stop: &Handle, han
         Err(_) => None,
     };
     let accepted = verdict.is_some();
-    // ETAPE A (rouge) : la suite s'exécute avant l'écriture de la réponse, comme l'ouverture à la prise d'autrefois.
-    if let Some(commit) = verdict {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(commit));
-    }
     if !pauses.decision.is_zero() && wait_or_stop(stop, pauses.decision) {
         return false;
     }
     let byte = [if accepted { ACCEPTED } else { REFUSED }];
-    if pipe_io::write(pipe, &byte, Some(stop), pipe_io::deadline_in(ACK_TIMEOUT)) == Err(Fail::Stopped) {
-        return false;
+    match pipe_io::write(pipe, &byte, Some(stop), pipe_io::deadline_in(ACK_TIMEOUT)) {
+        Ok(()) => {
+            // La suite (ouvrir le fichier) n'a lieu qu'une fois « prise » écrit : si l'écriture échoue (client parti,
+            // serveur figé puis repris), la commande est abandonnée et le second lancement n'a rien ouvert non plus.
+            if let Some(commit) = verdict {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(commit));
+            }
+        }
+        Err(Fail::Stopped) => return false,
+        Err(_) => {}
     }
     // Attendre que le client raccroche : déconnecter avant qu'il ait lu perdrait la réponse.
     let mut hangup = [0u8; 1];
