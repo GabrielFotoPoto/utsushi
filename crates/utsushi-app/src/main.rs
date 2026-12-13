@@ -31,7 +31,9 @@ fn main() -> std::process::ExitCode {
     let (listener, notice) = match acquired {
         Acquired::Joined => return ExitCode::SUCCESS,
         Acquired::NoAnswer => {
-            report("Utsushi : une instance d'Utsushi est ouverte mais ne répond pas. Le fichier n'a pas été ouvert.");
+            report(
+                "Utsushi : une instance d'Utsushi est ouverte mais ne répond pas. Le fichier n'a peut-être pas été ouvert : réessayez dans un instant.",
+            );
             return ExitCode::from(3);
         }
         Acquired::Primary(listener) => (Some(listener), None),
