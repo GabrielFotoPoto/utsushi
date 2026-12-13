@@ -474,3 +474,6 @@ msgstr "{},{}"
 
 msgid "{}x"
 msgstr "{}x"
+
+msgid "Lecture vidéo"
+msgstr "Lecture vidéo"

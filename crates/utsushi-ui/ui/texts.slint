@@ -46,6 +46,9 @@ export global Texts {
     out property <string> dialog-videos: @tr("" => "Vidéos MP4 (*.mp4)");
     out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
 
+    // --- Controles systeme (SMTC, 2.10, C100, C104) : titre generique, jamais de nom de fichier ---
+    out property <string> smtc-title: @tr("" => "Lecture vidéo");
+
     // --- Retours a l'ecran (sous-lot 2.8) : `OsdMessage::kind` et sa valeur positive, mis en phrase par la fenetre de
     // superposition (`osd.slint`). Genre inconnu : texte vide, et la fenetre ne montre alors aucun bandeau.
     // Une vitesse en pour cent, mise en nombre selon la langue : « 0,25 » en français, « 0.25 » en anglais, « 1 »,
