@@ -15,10 +15,9 @@ path = "src/lib.rs"
 name = "utsushi-fuzz"
 path = "src/main.rs"
 
-# Les crates visées sont toutes réservées à Windows (lot 1) : celle-ci aussi.
+# Les crates visées sont toutes réservées à Windows (lot 1) : celle-ci aussi. Pas de crate qui tire Slint ou wgpu
+# (utsushi-app, utsushi-ui) : leur construction en release dépasse le délai du job de la CI.
 [target.'cfg(windows)'.dependencies]
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
-utsushi-app = { path = "../utsushi-app", version = "0.0.0" }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 utsushi-store = { path = "../utsushi-store", version = "0.0.0" }
-utsushi-ui = { path = "../utsushi-ui", version = "0.0.0" }

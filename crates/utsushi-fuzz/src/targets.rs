@@ -1,35 +1,30 @@
 //! Les cibles : chaque analyseur d'une entrée qui ne vient pas du programme (fichier média, trame d'un processus
-//! fils, fichiers de données de l'utilisateur, message d'un second lancement, ligne de commande).
+//! fils, fichiers de données de l'utilisateur).
+//!
+//! Seulement des crates sans interface ni GPU (`utsushi-analyze`, `-ipc`, `-store`) : le message de l'instance unique
+//! (`utsushi-app`) et la ligne de commande (`utsushi-ui`) tirent Slint et wgpu, dont la construction en release a pris
+//! plus de 30 minutes sur le runner. Ils attendent une crate légère qui porte `cmdline` et `wire`.
 //!
 //! Chaque contrôle exige l'absence de panique et, quand l'entrée est acceptée, un aller-retour stable : ce que
 //! l'analyseur accepte, l'encodeur doit pouvoir le réécrire et le relire à l'identique.
 
-use std::ffi::OsString;
 use std::io::Cursor;
-use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 
 use utsushi_analyze::corpus::{reference_file, samples};
-use utsushi_app::single::wire;
 use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
-use utsushi_ui::cmdline::{self, Command};
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, IPC, PREFERENCES, RECENT, WIRE, CMDLINE];
-
-/// Le fichier de démonstration, jamais un chemin réel.
-const SAMPLE_PATH: &str = r"C:\Videos\ZZ-TEST-film.mp4";
+pub const ALL: &[Target] = &[PROBE, IPC, PREFERENCES, RECENT];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
-const WIRE: Target = Target { name: "wire", seeds: wire_seeds, check: wire_check };
-const CMDLINE: Target = Target { name: "cmdline", seeds: cmdline_seeds, check: cmdline_check };
 
 // --- Sonde MP4 (processus d'analyse) ---------------------------------------------------------------
 
@@ -146,50 +141,6 @@ fn recent_check(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-// --- Canal de l'instance unique (message d'un second lancement) ------------------------------------
-
-fn wire_seeds() -> Vec<Vec<u8>> {
-    let with_file = Command { open: Some(SAMPLE_PATH.into()), fullscreen: true, new_window: false };
-    [with_file, Command::default()].iter().filter_map(|command| wire::encode(command).ok()).collect()
-}
-
-fn wire_check(bytes: &[u8]) -> Result<(), String> {
-    let Ok(command) = wire::decode(bytes) else { return Ok(()) };
-    match wire::encode(&command) {
-        Ok(again) if again == bytes => Ok(()),
-        _ => Err("un message accepté ne se réécrit pas à l'identique (le format est strict)".to_owned()),
-    }
-}
-
-// --- Ligne de commande -----------------------------------------------------------------------------
-
-/// Les arguments tiennent dans un seul tampon : unités UTF-16 petit-boutistes, séparées par l'unité 0x001F.
-const ARGUMENT_SEPARATOR: u16 = 0x001F;
-
-fn cmdline_seeds() -> Vec<Vec<u8>> {
-    let lines: [&[&str]; 4] =
-        [&["--fullscreen", SAMPLE_PATH], &["--new-window", "--", "-fichier.mp4"], &[SAMPLE_PATH], &[]];
-    lines.iter().map(|args| join_arguments(args)).collect()
-}
-
-fn join_arguments(args: &[&str]) -> Vec<u8> {
-    let units = args.iter().enumerate().flat_map(|(i, arg)| {
-        let separator = (i > 0).then_some(ARGUMENT_SEPARATOR);
-        separator.into_iter().chain(arg.encode_utf16())
-    });
-    units.flat_map(u16::to_le_bytes).collect()
-}
-
-fn cmdline_check(bytes: &[u8]) -> Result<(), String> {
-    let _ = cmdline::parse(split_arguments(bytes));
-    Ok(())
-}
-
-fn split_arguments(bytes: &[u8]) -> Vec<OsString> {
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-    units.split(|unit| *unit == ARGUMENT_SEPARATOR).map(OsString::from_wide).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,14 +154,5 @@ mod tests {
                 assert_eq!((target.check)(&seed), Ok(()), "{}", target.name);
             }
         }
-    }
-
-    #[test]
-    fn given_les_arguments_d_une_commande_when_on_les_joint_puis_les_decoupe_then_on_retrouve_la_commande() {
-        let bytes = join_arguments(&["--fullscreen", SAMPLE_PATH]);
-        let args = split_arguments(&bytes);
-        let command = cmdline::parse(args).unwrap();
-        assert!(command.fullscreen);
-        assert_eq!(command.open.as_deref(), Some(Path::new(SAMPLE_PATH)));
     }
 }
