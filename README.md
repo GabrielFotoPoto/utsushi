@@ -1,8 +1,10 @@
 # Utsushi
 
+![Logo Utsushi : sept traits clairs en triangle de lecture sur une tuile prune](assets/logo/utsushi.svg)
+
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : lot 1 en cours.** `utsushi.exe fichier.mp4` lit une vidéo MP4 H.264 sans son (sous-lot 1.7) ; le clavier (ordre de focus) et les langues (français et anglais, à chaud) sont en place (sous-lot 1.8) ; la reprise de lecture, les fichiers récents et les préférences (panneau, langue, thèmes, matrice de couleur, mode privé) sont branchés (sous-lot 1.9) ; l'audio n'est pas fait.
+> **Statut : en développement, aucune version publiée.** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo en trois processus (principal, analyse, décodage) **sans aucun socket réseau** ; une partie du lot 2 est fusionnée. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
 
 ## Objectifs
 
@@ -22,6 +24,109 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
 
+## Utiliser Utsushi
+
+Aucun installateur ni binaire publié : on construit depuis les sources (voir [Développement](#développement)), puis on lance `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
+
+```
+utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
+```
+
+`--fullscreen` ouvre en plein écran (il l'emporte sur le réglage des préférences) ; `--new-window` est accepté mais sans effet dans cette version ; `--` signale que ce qui suit est un nom de fichier. Une ligne invalide affiche l'usage et sort avec le code 2, sans ouvrir de fenêtre. Sans fichier, la fenêtre s'ouvre vide ; on ouvre un fichier avec « Ouvrir » (`Ctrl+O`) ou en le glissant dans la fenêtre (non vérifié, voir plus bas).
+
+### La fenêtre
+
+| Fenêtre vide | Avec des fichiers récents |
+|---|---|
+| ![Fenêtre vide : Aucun fichier ouvert, bouton Ouvrir un fichier](docs/captures/lecteur-vide.png) | ![Écran vide avec la liste des fichiers récents](docs/captures/lecteur-recents.png) |
+
+L'écran vide dit le format lu (MP4 en H.264) et propose « Ouvrir un fichier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
+
+![Lecture d'une vidéo, barre de commandes sous l'image](docs/captures/lecteur-lecture.png)
+
+La barre de commandes est fixe sous la vidéo :
+
+![Barre de commandes : temps, position, Ouvrir, Pause, Préférences, Plein écran](docs/captures/lecteur-barre.png)
+
+De gauche à droite : le temps écoulé, la position (un curseur), la durée (en cliquant dessus ou avec `Ctrl+Maj+T`, le temps restant « -mm:ss », jamais enregistré), puis « Ouvrir », « Lecture » ou « Pause », « Préférences » et « Plein écran ». Le texte du dessous dit l'état. Un clic sur l'image met en pause puis reprend, un double clic passe en plein écran, la molette avance ou recule de 5 s par cran.
+
+### Plein écran
+
+| L'image | La barre |
+|---|---|
+| ![Plein écran : la vidéo occupe tout l'écran](docs/captures/lecteur-plein-ecran.png) | ![Barre du plein écran : Pause, temps, position, Quitter le plein écran](docs/captures/lecteur-barre-plein-ecran.png) |
+
+La barre du plein écran est une seconde fenêtre, au bas de l'écran : les deux captures sont donc prises séparément. Elle apparaît quand la souris bouge ou qu'on appuie sur une touche, et se masque après 3 s, sauf si un de ses boutons a le focus clavier. `Tab` y donne le focus ; `Échap` (ou « Quitter le plein écran ») revient à la fenêtre. Le curseur de la souris est masqué après 3 s d'immobilité.
+
+### Erreurs
+
+![Erreur lisible : Format non pris en charge](docs/captures/lecteur-erreur.png)
+
+Un fichier absent, refusé, d'un autre format (MKV, HEVC), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
+
+### Raccourcis clavier
+
+Tout se fait au clavier ; aucune lettre seule n'est liée (pour ne pas déclencher une action en tapant). `Tab` et `Maj+Tab` parcourent les boutons dans l'ordre de lecture ; la zone vidéo n'est jamais un arrêt de focus.
+
+| Touche | Action |
+|---|---|
+| `Ctrl+O` | ouvrir un fichier |
+| `Espace`, clic sur l'image | lecture ou pause |
+| `Gauche`, `Droite`, molette | reculer, avancer de 5 s |
+| `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
+| `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
+| `Début`, `Fin` | début, fin de la vidéo |
+| `Ctrl+T` | « Aller à un temps » (`mm:ss` ou `h:mm:ss`, `Entrée` valide, `Échap` annule) ; la lecture continue |
+| `Ctrl+Maj+T` | durée ou temps restant |
+| `Ctrl+Page suiv.`, `Ctrl+Page préc.` | fichier suivant, précédent du même dossier (ordre naturel : 2, 3, 10 ; sans boucle) |
+| `Ctrl+E` | ouvrir l'emplacement : l'Explorateur montre le fichier |
+| `Ctrl+W` | fermer le fichier sans quitter le lecteur |
+| `F11`, `Alt+Entrée`, double clic | plein écran |
+| `Ctrl+virgule` | préférences |
+| `Ctrl+Maj+A` | « toujours au-dessus des autres fenêtres » |
+| `Ctrl+Maj+V` | vue minimale : la vidéo seule, sans barre ni ligne d'état (`Échap` pour en sortir) |
+| `Échap` | ferme, dans l'ordre : la boîte « Aller à un temps », le panneau des préférences, l'erreur, le plein écran, la vue minimale |
+
+Liste complète et contextes : [docs/INTERFACE.md](docs/INTERFACE.md). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
+
+### Préférences
+
+`Ctrl+virgule` ou le bouton « Préférences » ouvre un panneau à la place de l'image : la lecture est mise en pause, le plein écran est quitté ; `Échap` ou « Fermer les préférences » le referme. Chaque choix s'applique tout de suite.
+
+| Français | English |
+|---|---|
+| ![Panneau des préférences en français](docs/captures/lecteur-preferences.png) | ![Preferences panel in English](docs/captures/lecteur-preferences-en.png) |
+
+- **Langue** : langue du système (français, sinon anglais), Français ou English. Le changement est immédiat, sans relancer ; le nom de chaque langue s'écrit dans cette langue.
+- **Thème** : sombre ou clair (« Sumi Prune » : papier, encre et indigo), ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
+- **Matrice de couleur** : automatique (d'après la taille de l'image, quand le fichier n'indique rien), BT.601 ou BT.709. Elle s'applique à l'image affichée et aux suivantes.
+- **Vie privée** : reprise de la lecture, liste des fichiers récents, mode privé, « Effacer l'historique... » et « Réinitialiser les réglages... » (chacun demande confirmation), et **dossiers exclus** (les fichiers de ces dossiers ne laissent aucune trace).
+- **Fenêtre** : « toujours au-dessus » et « ouvrir en plein écran au démarrage ». La position et la taille de la fenêtre sont retenues ; le zoom ne l'est pas.
+
+| Sombre | Clair | Contraste élevé |
+|---|---|---|
+| ![Thème sombre](docs/captures/lecteur-lecture.png) | ![Thème clair](docs/captures/lecteur-theme-clair.png) | ![Thème contraste élevé](docs/captures/lecteur-theme-contraste-eleve.png) |
+
+### Langues
+
+Français et anglais, tous les textes traduits (erreurs, états, panneau, messages). Au démarrage : le réglage enregistré, sinon la langue d'affichage de Windows (français si c'est le français, anglais pour toute autre langue). La barre de titre reste « Utsushi » dans les deux langues.
+
+### Données locales
+
+Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est créé tant qu'il n'y a rien à écrire.
+
+![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
+
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+
+![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
+
+À la réouverture d'un fichier, la lecture reprend là où elle s'était arrêtée (si c'est à 5 s au moins du début et de la fin) et une note le dit. Pour ne rien garder : décocher la reprise ou les récents (cela **efface** leurs données), activer le **mode privé** (aucune écriture, pour la session), exclure un dossier, « Effacer l'historique... », « Réinitialiser les réglages... », ou supprimer le dossier `Utsushi`. La liste « Documents récents » de Windows n'est jamais alimentée par le dialogue d'ouverture d'Utsushi. Détail, bornes et limites : [docs/DONNEES-LOCALES.md](docs/DONNEES-LOCALES.md).
+
+### Ce qui n'est pas vérifié
+
+Les captures viennent d'une exécution réelle sur un seul poste (Windows 11 en français, affichage à 100 %), prises par lecture de la fenêtre du processus et pilotées par des messages envoyés à ses seules fenêtres, pas par frappe réelle. Non vérifié : le glisser-déposer d'un fichier, `Maj+Tab` et les raccourcis avec `Ctrl` sur l'exécutable réel et un vrai clavier, le curseur masqué en plein écran, la boîte « Aller à un temps » et la vue minimale (pas de capture), plusieurs écrans, une échelle d'affichage autre que 100 %, l'interface en anglais d'un Windows en anglais, et les lecteurs d'écran (non prioritaire). La vidéo des captures est de synthèse : fluidité et consommation ne se jugent pas dessus (sous-lot 1.10).
+
 ## Développement
 
 Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rust 1.95 au moins) ; les spikes de `spikes/` ont chacun leur propre espace de travail et ne font pas partie du socle.
@@ -36,10 +141,19 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 
-Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des trois processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
-Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son.
+Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
+
+## Identité visuelle
+
+Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, encre, indigo, et un logo violet prune `#903fa6`.
+
+- **Logo** : [`assets/logo/utsushi.svg`](assets/logo/utsushi.svg), sept traits papier (`#f6f0e4`) en triangle de lecture sur une tuile prune. Aplats seulement, aucun texte ni police.
+- **Icône de `utsushi.exe`** : [`assets/icone/utsushi.ico`](assets/icone/utsushi.ico), six tailles (16, 20, 24, 32, 48, 256), régénérée par `scripts/icone.ps1` (aucune dépendance) et intégrée à l'exécutable par `crates/utsushi-app/build.rs` (`rc.exe` du kit de développement Windows, déjà exigé par l'éditeur de liens MSVC) ; la fenêtre la reprend en barre de titre et en barre des tâches.
+- **Thèmes** : `crates/utsushi-ui/themes/sombre.toml` et `clair.toml` (dix couleurs et cinq tailles, contrastes testés, voir [docs/INTERFACE.md](docs/INTERFACE.md)). Le violet n'est pas un jeton de thème : l'interface reste en indigo, le violet est celui du logo.
+- **Police** : pas de police embarquée (le rendu garde celle du système).
 
 ## Licence
 
-Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt reste privé jusqu'à la publication.
+Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; aucune version n'est encore publiée.

@@ -19,3 +19,4 @@ pub mod location;
 pub mod map;
 pub mod osd;
 pub mod placement;
+pub mod single;

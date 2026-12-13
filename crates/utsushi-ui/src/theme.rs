@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn given_the_three_builtin_themes_when_read_then_they_are_valid_and_named() {
         let names: Vec<_> = ThemeId::ALL.iter().map(|id| Theme::builtin(*id).expect("thème intégré").name).collect();
-        assert_eq!(names, ["Sombre", "Clair", "Contraste élevé"]);
+        assert_eq!(names, ["Sumi Prune sombre", "Sumi Prune clair", "Contraste élevé"]);
         assert!(Theme::validate_builtin().is_ok());
     }
 
@@ -339,6 +339,82 @@ mod tests {
                 assert!(contrast(a, b) >= 3.0, "{id:?} {a:?} sur {b:?} : {}", contrast(a, b));
             }
             assert!(c.focus != c.text && c.focus != c.accent, "{id:?} : jeton de focus non distinct");
+        }
+    }
+
+    /// Direction artistique 2B Prune (papier, encre, indigo) : chaque paire de C22 est vérifiée sur les valeurs du
+    /// fichier, texte à 4,5 pour 1 au moins, accent, focus et bordure à 3 pour 1 au moins.
+    #[test]
+    fn given_the_sumi_prune_themes_when_contrasts_are_computed_then_each_pair_reaches_its_threshold() {
+        for id in [ThemeId::Dark, ThemeId::Light] {
+            let theme = Theme::builtin(id).unwrap();
+            let c = &theme.colors;
+            let text = [
+                ("texte sur fond", c.text, c.background),
+                ("texte sur surface", c.text, c.surface),
+                ("texte sur surface relevée", c.text, c.surface_raised),
+                ("texte atténué sur fond", c.text_muted, c.background),
+                ("texte atténué sur surface", c.text_muted, c.surface),
+                ("texte du bouton principal", c.on_accent, c.accent),
+                ("erreur sur fond", c.error, c.background),
+                ("erreur sur surface", c.error, c.surface),
+                ("accent en texte (badge du mode privé) sur fond", c.accent, c.background),
+            ];
+            for (pair, a, b) in text {
+                assert!(contrast(a, b) >= MIN_TEXT_CONTRAST, "{id:?} {pair} : {:.2}", contrast(a, b));
+            }
+            let graphic = [
+                ("accent sur fond", c.accent, c.background),
+                ("focus sur fond", c.focus, c.background),
+                ("focus sur surface", c.focus, c.surface),
+                ("bordure sur fond", c.border, c.background),
+            ];
+            for (pair, a, b) in graphic {
+                assert!(contrast(a, b) >= MIN_GRAPHIC_CONTRAST, "{id:?} {pair} : {:.2}", contrast(a, b));
+            }
+            assert!(theme.check_contrast().is_ok(), "{id:?}");
+        }
+    }
+
+    /// Les valeurs par défaut de `ui/theme.slint` (aperçu et tests Slint, avant que le programme pose un thème) sont
+    /// celles du thème sombre intégré : ce test dit quand l'un des deux fichiers est retouché sans l'autre.
+    #[test]
+    fn given_the_slint_defaults_when_compared_to_the_dark_theme_then_every_token_matches() {
+        let slint = include_str!("../ui/theme.slint").replace("\r\n", "\n");
+        let dark = Theme::builtin(ThemeId::Dark).unwrap();
+        let c = &dark.colors;
+        let colors = [
+            ("background", c.background),
+            ("surface", c.surface),
+            ("surface-raised", c.surface_raised),
+            ("text", c.text),
+            ("text-muted", c.text_muted),
+            ("accent", c.accent),
+            ("on-accent", c.on_accent),
+            ("focus", c.focus),
+            ("border", c.border),
+            ("error", c.error),
+        ];
+        for (name, rgb) in colors {
+            let line = slint
+                .lines()
+                .find(|l| l.contains(&format!("property <color> {name}:")))
+                .unwrap_or_else(|| panic!("jeton {name} absent de theme.slint"));
+            let value = line.rsplit(':').next().unwrap_or("").trim().trim_end_matches(';');
+            assert_eq!(parse_color(value), Some(rgb), "{name} : theme.slint dit {value}");
+        }
+        let sizes = [
+            ("font-size", dark.sizes.font_size),
+            ("radius", dark.sizes.radius),
+            ("spacing", dark.sizes.spacing),
+            ("control-height", dark.sizes.control_height),
+            ("focus-width", dark.sizes.focus_width),
+        ];
+        for (name, px) in sizes {
+            assert!(
+                slint.contains(&format!("property <length> {name}: {px}px;")),
+                "{name} : theme.slint ne dit pas {px}px"
+            );
         }
     }
 
@@ -361,7 +437,7 @@ mod tests {
 
     #[test]
     fn given_a_theme_with_low_contrast_when_checked_then_it_is_refused_with_the_pair() {
-        let weak = dark().replace("text = \"#f2f5f8\"", "text = \"#2a3139\"");
+        let weak = dark().replace("text = \"#f2ecdf\"", "text = \"#2a3139\"");
         let theme = Theme::parse(&weak).unwrap();
         let error = theme.check_contrast().unwrap_err();
         assert!(matches!(error, ThemeError::Contrast { pair: "texte sur fond", .. }), "{error}");
@@ -370,7 +446,7 @@ mod tests {
 
     #[test]
     fn given_a_focus_token_equal_to_the_text_when_checked_then_it_is_refused() {
-        let same = dark().replace("focus = \"#ffd23f\"", "focus = \"#f2f5f8\"");
+        let same = dark().replace("focus = \"#ffcf5c\"", "focus = \"#f2ecdf\"");
         let error = Theme::parse(&same).unwrap().check_contrast().unwrap_err();
         assert!(matches!(error, ThemeError::Contrast { pair: "jeton de focus distinct", .. }), "{error}");
     }
@@ -379,15 +455,15 @@ mod tests {
     fn given_a_hostile_theme_file_when_parsed_then_each_defect_is_refused() {
         let cases: [(&str, String); 11] = [
             ("trop gros", format!("{}\n# {}", dark(), "x".repeat(MAX_BYTES))),
-            ("clé inconnue", dark().replace("radius = 6", "radius = 6\nscript = \"x\"")),
+            ("clé inconnue", dark().replace("radius = 2", "radius = 2\nscript = \"x\"")),
             ("table inconnue", format!("{}\n[exec]\nrun = \"x\"", dark())),
-            ("clé répétée", dark().replace("radius = 6", "radius = 6\nradius = 7")),
-            ("couleur illisible", dark().replace("#101418", "rouge")),
-            ("couleur transparente", dark().replace("#101418", "#10141800")),
+            ("clé répétée", dark().replace("radius = 2", "radius = 2\nradius = 7")),
+            ("couleur illisible", dark().replace("#15120f", "rouge")),
+            ("couleur transparente", dark().replace("#15120f", "#15120f00")),
             ("taille hors bornes", dark().replace("font_size = 16", "font_size = 400")),
-            ("taille négative", dark().replace("radius = 6", "radius = -6")),
+            ("taille négative", dark().replace("radius = 2", "radius = -2")),
             ("schéma futur", dark().replace("schema = 1", "schema = 2")),
-            ("clé manquante", dark().replace("border = \"#7d8b99\"\n", "")),
+            ("clé manquante", dark().replace("border = \"#85796a\"\n", "")),
             ("ligne sans égal", format!("{}\nn'importe quoi", dark())),
         ];
         for (label, text) in cases {

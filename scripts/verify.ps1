@@ -1,5 +1,5 @@
 ﻿# Verification locale de l'espace de travail : memes controles que la CI (.github/workflows/ci.yml).
-# S'arrete au premier echec. Les tests GPU (marques ignores : le runner n'a pas de GPU) tournent ici, sur le GPU de la machine ; le test des sockets s'ajoutera avec le sous-lot concerne.
+# S'arrete au premier echec. Les tests GPU (marques ignores : le runner n'a pas de GPU) tournent ici, sur le GPU de la machine, y compris la recette du lot 1 (sous-lot 1.10 : lecture de 10 s, sockets des trois processus, consommation C30).
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
@@ -25,6 +25,10 @@ Invoke-Step 'dialogue et Documents recents' { cargo test -p utsushi-app --locked
 # Superposition des retours a l'ecran (sous-lot 2.8) : vraies fenetres, une quinzaine de secondes a l'ecran ; le premier test n'utilise aucun GPU, le second lance le vrai utsushi.exe (touche postee sur sa fenetre seule).
 Invoke-Step 'superposition (vraies fenetres)' { cargo test -p utsushi-app --locked --test superposition -- --ignored --nocapture }
 Invoke-Step 'superposition de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test osd -- --ignored --nocapture }
+# Instance unique (sous-lot 2.2) : deux vrais processus, fenetres reelles pendant une dizaine de secondes.
+Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test instance_unique_e2e -- --ignored --test-threads=1 }
+# Recette du lot 1 (sous-lot 1.10) : C1, C18 (aucun socket dans les trois processus) et C30 (consommation, seuils de docs/LOT-1.md). En release : C30 est une mesure, le profil de debug la fausse. Un test a la fois (ils se mesurent entre eux) ; vrai lecteur, vraies fenetres (une minute au repos, vingt secondes de lecture), UTSUSHI_TEST_PIPE_TAG pose par les tests. --nocapture : les mesures s'affichent.
+Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -p utsushi-app --locked --test recette -- --ignored --test-threads=1 --nocapture }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     Invoke-Step 'cargo deny' { cargo deny --manifest-path Cargo.toml --all-features check }

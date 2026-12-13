@@ -1,22 +1,22 @@
-# Theme integre « Clair » : donnees seules (jetons), jamais de code. Schema : docs/INTERFACE.md.
+# Theme integre « Sumi Prune clair » (direction artistique 2B Prune : papier, encre, indigo) : donnees seules (jetons), jamais de code. Schema : docs/INTERFACE.md.
 schema = 1
-name = "Clair"
+name = "Sumi Prune clair"
 
 [colors]
-background = "#f5f7fa"
-surface = "#e1e7ee"
-surface_raised = "#d3dbe4"
-text = "#14181d"
-text_muted = "#44505c"
-accent = "#0b5cad"
+background = "#f4efe5"
+surface = "#e8e1d2"
+surface_raised = "#dbd2bf"
+text = "#1b1814"
+text_muted = "#51493d"
+accent = "#2a4796"
 on_accent = "#ffffff"
-focus = "#7a3e00"
-border = "#5f6d7b"
-error = "#a8141a"
+focus = "#9b2d00"
+border = "#6a5f50"
+error = "#a3201a"
 
 [sizes]
 font_size = 16
-radius = 6
+radius = 2
 spacing = 12
 control_height = 44
 focus_width = 3

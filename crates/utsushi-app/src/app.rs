@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +34,8 @@ use utsushi_ui::{
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetWindowRect, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
 use crate::clock::{local_date, unix_now};
@@ -47,6 +48,8 @@ use crate::folder::{self, Direction};
 use crate::location;
 use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
+use crate::single::handoff::hand_over;
+use crate::single::{Commit, Listener, Server};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -167,9 +170,15 @@ pub fn open_data() -> Data {
     Data::open_default(unix_now())
 }
 
-/// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
-/// fermeture de la fenêtre.
+/// Lance l'application sans canal d'instance unique (voir [`run_with_channel`]).
 pub fn run(command: Command, data: Data) -> Result<(), StartError> {
+    run_with_channel(command, data, None)
+}
+
+/// Lance l'application : crée la fenêtre, le moteur, ouvre le fichier de la ligne de commande et rend la main à la
+/// fermeture de la fenêtre. `channel` : le tube de l'instance unique (2.2), réservé au démarrage ; il n'est servi que
+/// quand la fenêtre est prête, et se ferme avec elle.
+pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>) -> Result<(), StartError> {
     Theme::validate_builtin().map_err(|(id, error)| StartError::Theme(format!("{id:?} : {error}")))?;
     let theme = Theme::builtin(theme_id_of(data.preferences().theme)).map_err(|e| StartError::Theme(e.to_string()))?;
     let table = ActionTable::standard().map_err(|e| StartError::Table(e.to_string()))?;
@@ -198,7 +207,8 @@ pub fn run(command: Command, data: Data) -> Result<(), StartError> {
         main.window().set_size(slint::PhysicalSize::new(width, height));
     }
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
-    let pending = Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data })));
+    let pending =
+        Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
     finish_setup(pending, failure.clone(), 0);
     // Une fenêtre possédée qui ne peut pas se créer arrête la boucle (C103) : elle est jetée et la boucle repart.
@@ -224,6 +234,7 @@ struct Setup {
     analyze_exe: PathBuf,
     command: Command,
     data: Data,
+    channel: Option<Listener>,
 }
 
 fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<StartError>>>, tries: u32) {
@@ -242,7 +253,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, data } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
@@ -310,6 +321,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         last_video_rect: Cell::new(None),
         last_drop: Cell::new(None),
         fullscreen_on_start: Cell::new(fullscreen_on_start),
+        instance: RefCell::new(None),
+        instance_closing: Arc::new(AtomicBool::new(false)),
     });
     app.wire(Rc::downgrade(&app));
     app.apply_window_level();
@@ -322,7 +335,68 @@ fn build(setup: Setup) -> Result<(), StartError> {
     if let Some(path) = command.open {
         app.open_path(path);
     }
+    // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
+    *app.instance.borrow_mut() = channel.and_then(|listener| serve_instance(listener, app.instance_closing.clone()));
     Ok(())
+}
+
+/// Délai donné à l'interface pour **prendre** une commande d'un second lancement : au-delà, la commande est
+/// **abandonnée** (le serveur répond « abandonnée » et le second lancement démarre seul, C54) et l'interface ne
+/// l'exécutera plus. Une commande prise est acquittée aussitôt par le fil du serveur, puis ouverte : aucun délai ne
+/// l'abandonne plus (seule une écriture de réponse échouée le fait).
+const INSTANCE_TAKE_WAIT: Duration = Duration::from_millis(1200);
+
+/// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface, seul endroit qui touche
+/// à la fenêtre, **en deux temps** (`single::handoff`, `Listener::serve_commit`). 1. Le fil de l'interface **prend** la
+/// commande (elle prouve qu'elle répond) : sans prise en 1,2 s, la commande est abandonnée. 2. Le fil du serveur écrit
+/// « prise » dans le tube ; **seulement si cette écriture réussit**, il demande alors à l'interface d'ouvrir le fichier
+/// (`open_from_instance`, si longue soit l'ouverture). Le fichier ne s'ouvre donc jamais sans que le second lancement ait
+/// pu l'apprendre, ni deux fois.
+fn serve_instance(listener: Listener, closing: Arc<AtomicBool>) -> Option<Server> {
+    let handler = move |command: Command| -> Option<Commit> {
+        let taken = hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
+            slint::invoke_from_event_loop(move || {
+                // Pas d'application (déjà fermée) : on ne prend pas, la commande sera abandonnée.
+                if APP.with(|slot| slot.borrow().is_some()) {
+                    let _ = taker.take();
+                }
+            })
+            .is_ok()
+        });
+        taken.then(|| {
+            Box::new(move || {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.open_from_instance(command);
+                    }
+                });
+            }) as Commit
+        })
+    };
+    #[cfg(debug_assertions)]
+    let served = listener.serve_commit_with_decision_delay(handler, decision_delay_for_test());
+    #[cfg(not(debug_assertions))]
+    let served = listener.serve_commit(handler);
+    served.ok()
+}
+
+/// Crochet de test (versions de développement seulement) : `UTSUSHI_TEST_DECISION_DELAY_MS` (5 000 au plus) retarde la
+/// **réponse** du serveur au second lancement, pour reproduire un fil de serveur lent (le fichier, lui, est déjà pris).
+#[cfg(debug_assertions)]
+fn decision_delay_for_test() -> Duration {
+    let delay = std::env::var("UTSUSHI_TEST_DECISION_DELAY_MS").ok().and_then(|text| text.parse::<u64>().ok());
+    Duration::from_millis(delay.unwrap_or(0).min(5_000))
+}
+
+/// Crochet de test (versions de développement seulement, absent de la version livrée) : `UTSUSHI_TEST_OPEN_DELAY_MS`
+/// (5 000 au plus) fait durer l'exécution d'une commande d'instance, pour reproduire une ouverture lente (sauvegarde
+/// disque synchrone) sans dépendre de la machine.
+#[cfg(debug_assertions)]
+fn pause_for_test() {
+    let delay = std::env::var("UTSUSHI_TEST_OPEN_DELAY_MS").ok().and_then(|text| text.parse::<u64>().ok());
+    if let Some(millis) = delay {
+        std::thread::sleep(Duration::from_millis(millis.min(5_000)));
+    }
 }
 
 struct App {
@@ -367,6 +441,10 @@ struct App {
     last_video_rect: Cell<Option<(LogicalRect, f32)>>,
     last_drop: Cell<Option<Instant>>,
     fullscreen_on_start: Cell<bool>,
+    /// Le serveur du canal de l'instance unique (2.2) : le fermer libère le nom du tube.
+    instance: RefCell<Option<Server>>,
+    /// Levé dès que la fermeture commence : le serveur cesse d'attendre l'interface (qui, elle, attend sa fin).
+    instance_closing: Arc<AtomicBool>,
 }
 
 impl App {
@@ -613,6 +691,33 @@ impl App {
         self.apply(effects);
     }
 
+    /// Commande d'un second lancement (2.2, D13) : ouvrir le fichier, éventuellement en plein écran, et passer au
+    /// premier plan. Même chemin que le clavier : `open_path` applique `checked_path` et montre l'erreur dans la fenêtre
+    /// (C56). Rien d'autre ne peut venir du canal : aucun pilotage de la lecture.
+    fn open_from_instance(&self, command: Command) {
+        #[cfg(debug_assertions)]
+        pause_for_test();
+        self.bring_to_front();
+        let Some(path) = command.open else { return };
+        // Comme à la ligne de commande : un fichier refusé n'entraîne pas de plein écran (C42).
+        if command.fullscreen && checked_path(path.clone().into_os_string()).is_ok() {
+            self.fullscreen_on_start.set(true);
+        }
+        self.open_path(path);
+    }
+
+    /// Le second lancement a autorisé le premier plan (`AllowSetForegroundWindow`) : on restaure la fenêtre si elle est
+    /// réduite, puis on la remonte.
+    fn bring_to_front(&self) {
+        // SAFETY : fenêtre principale vivante de ce processus, appelée depuis son fil.
+        unsafe {
+            if IsIconic(self.main_hwnd).as_bool() {
+                let _ = ShowWindow(self.main_hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.main_hwnd);
+        }
+    }
+
     // --- Fichier suivant, précédent, emplacement, fermer (sous-lot 2.4) -------------------------------------------------
 
     /// Le fichier affiché ; le champ `file`, pas `current` qui se vide à la fin du flux alors que l'image reste.
@@ -675,7 +780,9 @@ impl App {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
                 }
                 self.set_notice(matrix_notice(&started), resume.map(format_time));
-                if self.fullscreen_on_start.replace(false) {
+                // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
+                let wants_fullscreen = self.fullscreen_on_start.replace(false);
+                if wants_fullscreen && !self.model.borrow().is_fullscreen() {
                     effects.extend(self.model.borrow_mut().perform(ActionId::ToggleFullscreen));
                 }
                 // La zone vidéo devient visible et se redessine avec la première image.
@@ -695,6 +802,8 @@ impl App {
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.pending.borrow_mut().take();
+                // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
+                self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
             }
@@ -1399,6 +1508,10 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
+        // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
+        self.instance_closing.store(true, Ordering::SeqCst);
+        self.instance.borrow_mut().take();
         self.leave_current();
         self.idle_timer.stop();
         self.osd_timer.stop();
