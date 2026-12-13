@@ -259,10 +259,11 @@ fn given_a_folder_when_opened_then_it_is_not_reported_as_a_missing_permission() 
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn given_an_mkv_when_opened_then_the_error_says_the_format_is_not_supported() {
     let scratch = Scratch::new("c11-mkv");
-    // En-tête EBML de Matroska suivi d'octets quelconques : le conteneur n'est pas un MP4.
-    let mut bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01];
+    // En-tête EBML Matroska valide (EBMLVersion = 1, DocType = "matroska") suivi d'un Segment vide :
+    // la sonde l'identifie comme Matroska (CF1) et le principal le refuse avec Unsupported (C11).
+    let mut bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x8F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x88];
     bytes.extend_from_slice(b"matroska");
-    bytes.extend(std::iter::repeat_n(0u8, 512));
+    bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80]);
     let path = scratch.write("DEMO-film.mkv", &bytes);
     let mut harness = Harness::new();
     harness.open(&path);

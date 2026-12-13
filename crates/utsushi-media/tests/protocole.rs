@@ -176,7 +176,7 @@ fn given_an_unreadable_v2_frame_when_read_then_the_decoder_stops_quietly() {
 /// THEN le décodeur s'arrête sans répondre : aucune négociation, la version est exacte.
 #[test]
 fn given_a_main_of_another_protocol_version_when_the_handshake_is_read_then_the_decoder_stops_without_answering() {
-    for version in [1u8, 3] {
+    for version in [1u8, 2, 4] {
         let mut child = start("1");
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();

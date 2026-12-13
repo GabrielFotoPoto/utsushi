@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use utsushi_ipc::{Codec, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
+use utsushi_ipc::{Codec, Container, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
 
 use crate::ProbeError;
 
@@ -302,6 +302,7 @@ pub fn reference_file() -> Vec<u8> {
 pub fn reference_info() -> ProbeInfo {
     let track = |kind| TrackInfo { kind, language: None, title: Title::sanitized("ZZ") };
     ProbeInfo {
+        container: Container::Mp4,
         duration_ms: 12_000,
         video: Some(VideoInfo {
             width: 1920,
@@ -406,11 +407,7 @@ pub fn samples() -> Vec<Sample> {
     add("sept-octets", vec![0, 0, 0, 8, b'f', b't', b'y'], Expected::Error(ProbeError::Truncated));
     add("pas-un-mp4-texte", b"Ceci est un texte, pas une video.".to_vec(), Expected::Error(ProbeError::NotMp4));
     add("pas-un-mp4-zeros", vec![0; 64], Expected::Error(ProbeError::NotMp4));
-    add(
-        "matroska",
-        [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0x9F; 60]].concat(),
-        Expected::Error(ProbeError::UnsupportedContainer),
-    );
+    add("matroska", [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0x9F; 60]].concat(), Expected::Error(ProbeError::BoxOverflow));
     add("moov-en-premier", concat(&[&reference_moov(), &ftyp()]), Expected::Error(ProbeError::NotMp4));
     add("ftyp-seul", ftyp(), Expected::Error(ProbeError::MissingMoov));
     add("ftyp-et-mdat-sans-moov", concat(&[&ftyp(), &mdat(64)]), Expected::Error(ProbeError::MissingMoov));
