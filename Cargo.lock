@@ -4564,6 +4564,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "utsushi-fuzz"
+version = "0.0.0"
+dependencies = [
+ "utsushi-analyze",
+ "utsushi-ipc",
+ "utsushi-store",
+]
+
+[[package]]
 name = "utsushi-ipc"
 version = "0.0.0"
 
