@@ -17,9 +17,6 @@ use utsushi_ui::ErrorKind;
 /// entrées en trop sont ignorées, le fichier affiché restant toujours dans la liste.
 pub const MAX_ENTRIES: usize = 10_000;
 
-/// Les extensions que le lecteur sait lire (MP4 aujourd'hui), en minuscules.
-const EXTENSIONS: [&str; 1] = ["mp4"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Next,
@@ -93,16 +90,10 @@ fn same_name(a: &OsString, b: &std::ffi::OsStr) -> bool {
     a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-/// Un nom de fichier que la liste accepte : extension prise en charge, aucun caractère de contrôle (entrée non fiable).
+/// Un nom de fichier que la liste accepte : extension prise en charge (table unique `formats`), aucun caractère de
+/// contrôle (entrée non fiable).
 pub fn is_playable_name(name: &std::ffi::OsStr) -> bool {
-    let text = name.to_string_lossy();
-    if text.chars().any(char::is_control) {
-        return false;
-    }
-    Path::new(&*text)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+    crate::formats::is_playable_name(name)
 }
 
 /// Ordre naturel : les suites de chiffres se comparent par leur valeur (2 avant 10), le reste sans tenir compte de la

@@ -53,5 +53,16 @@ fn codec_name(codec: Codec) -> &'static str {
         Codec::Hevc => "hevc",
         Codec::Av1 => "av1",
         Codec::Vp9 => "vp9",
+        Codec::Vp8 => "vp8",
+        Codec::Mpeg2 => "mpeg2",
+        Codec::Aac => "aac",
+        Codec::Flac => "flac",
+        Codec::Vorbis => "vorbis",
+        Codec::Opus => "opus",
+        Codec::Mp3 => "mp3",
+        Codec::Pcm => "pcm",
+        Codec::Alac => "alac",
+        Codec::Ac3 => "ac3",
+        Codec::Eac3 => "eac3",
     }
 }

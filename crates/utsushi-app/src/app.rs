@@ -631,8 +631,10 @@ impl App {
     }
 
     fn on_drop(&self, path: PathBuf) {
-        let recent = self.last_drop.replace(Some(Instant::now())).is_some_and(|at| at.elapsed() < DROP_WINDOW);
-        if !recent {
+        let mut last = self.last_drop.get();
+        let accepted = accept_drop(&mut last, Instant::now(), path);
+        self.last_drop.set(last);
+        if let Some(path) = accepted {
             self.open_path(path);
         }
     }
@@ -1598,6 +1600,12 @@ fn seconds(us: i64) -> f32 {
     (us.max(0) as f64 / 1_000_000.0) as f32
 }
 
+/// Anti-rebond du glisser-déposer : aucun filtre par extension ici, la sonde décide comme pour « Tous les fichiers ».
+fn accept_drop(last_drop: &mut Option<Instant>, now: Instant, path: PathBuf) -> Option<PathBuf> {
+    let recent = last_drop.replace(now).is_some_and(|at| now.saturating_duration_since(at) < DROP_WINDOW);
+    if recent { None } else { Some(path) }
+}
+
 /// Matrice de couleur devinée (C5) : jamais silencieuse. `None` quand le fichier la déclare ; sinon le nom de la
 /// matrice et la hauteur de l'image, que l'interface met en phrase dans la langue courante.
 fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
@@ -1646,5 +1654,27 @@ mod tests {
         assert_eq!(seconds(-5), 0.0);
         assert_eq!(seconds(2_500_000), 2.5);
         assert!(seconds(i64::MAX).is_finite());
+    }
+
+    #[test]
+    fn given_a_valid_mp4_without_extension_when_dropped_then_passed_to_open_path_and_probed_as_mp4() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        let path = dir.join("ZZ-TEST-film-sans-extension");
+        std::fs::write(&path, utsushi_analyze::corpus::reference_file()).expect("écriture MP4");
+
+        let mut last = None;
+        let now = Instant::now();
+        let accepted = accept_drop(&mut last, now, path.clone()).expect("le glisser-déposer doit déléguer à la sonde");
+        let checked = checked_path(accepted.into_os_string()).expect("chemin valide");
+        let file = std::fs::File::open(&checked).expect("ouverture du fichier");
+        let info = utsushi_analyze::probe(file).expect("sonde MP4 sans extension");
+        assert_eq!(info.container, utsushi_ipc::Container::Mp4);
+
+        // Un second dépôt dans la fenêtre DROP_WINDOW reste ignoré (anti-rebond).
+        assert_eq!(accept_drop(&mut last, now + Duration::from_millis(50), path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

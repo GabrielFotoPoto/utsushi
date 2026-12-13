@@ -15,6 +15,7 @@ pub mod dialog;
 pub mod engine;
 pub mod factory;
 pub mod folder;
+pub mod formats;
 pub mod location;
 pub mod map;
 pub mod osd;

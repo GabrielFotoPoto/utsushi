@@ -9,8 +9,8 @@ use crate::PROTOCOL_VERSION;
 use crate::error::IpcError;
 use crate::limits::*;
 use crate::message::{
-    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
-    SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
+    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
 };
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
@@ -93,6 +93,7 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
 }
 
 fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
+    out.push(p.container.to_wire());
     out.extend_from_slice(&p.duration_ms.to_le_bytes());
     match &p.video {
         None => out.push(0),
@@ -179,6 +180,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
 }
 
 fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
+    let container = Container::from_wire(r.u8()?).ok_or(IpcError::InvalidField("container"))?;
     let duration_ms = r.u64()?;
     let video = match r.u8()? {
         0 => None,
@@ -214,7 +216,7 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
     for _ in 0..chapter_count {
         chapters.push(ChapterInfo { start_ms: r.u64()?, title: decode_title(r)? });
     }
-    Ok(ProbeInfo { duration_ms, video, tracks, chapters })
+    Ok(ProbeInfo { container, duration_ms, video, tracks, chapters })
 }
 
 fn decode_sar(r: &mut Cursor) -> Result<Option<Sar>, IpcError> {
@@ -307,20 +309,22 @@ pub fn read_message(r: &mut impl Read) -> Result<Option<Message>, IpcError> {
     if len > MAX_FRAME_LEN {
         return Err(IpcError::FrameTooLarge(len));
     }
+    // L'étiquette est lue seule avant la charge : une trame longue hors sonde est refusée immédiatement.
+    let mut tag = [0u8; 1];
+    read_exact(r, &mut tag)?;
+    if len > MAX_CONTROL_FRAME_LEN {
+        if Kind::from_tag(tag[0])?.max_frame_len() < len {
+            return Err(IpcError::FrameTooLarge(len));
+        }
+        let mut frame = vec![0u8; len];
+        frame[0] = tag[0];
+        read_exact(r, &mut frame[1..])?;
+        return decode_frame(&frame).map(Some);
+    }
     let mut buf = [0u8; MAX_CONTROL_FRAME_LEN];
-    let first = len.min(MAX_CONTROL_FRAME_LEN);
-    read_exact(r, &mut buf[..first])?;
-    if len <= MAX_CONTROL_FRAME_LEN {
-        return decode_frame(&buf[..len]).map(Some);
-    }
-    // Trame longue : seule la sonde y a droit ; toute autre est refusée sans lire le reste.
-    if Kind::from_tag(buf[0])?.max_frame_len() < len {
-        return Err(IpcError::FrameTooLarge(len));
-    }
-    let mut frame = vec![0u8; len];
-    frame[..first].copy_from_slice(&buf[..first]);
-    read_exact(r, &mut frame[first..])?;
-    decode_frame(&frame).map(Some)
+    buf[0] = tag[0];
+    read_exact(r, &mut buf[1..len])?;
+    decode_frame(&buf[..len]).map(Some)
 }
 
 fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), IpcError> {
