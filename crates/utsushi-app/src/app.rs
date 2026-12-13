@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::winit::window::WindowLevel;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
 use utsushi_store::ColorChoice;
@@ -37,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
-use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code};
+use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code, starts_fullscreen};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
 use crate::folder::{self, Direction};
 use crate::location;
+use crate::placement::{self, WindowState};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -179,11 +181,19 @@ pub fn run(command: Command, data: Data) -> Result<(), StartError> {
         .select()
         .map_err(|e| StartError::Window(e.to_string()))?;
 
-    let main = MainWindow::new().map_err(|e| StartError::Window(e.to_string()))?;
+    // Position et taille retenues à la dernière fermeture, ramenées sur l'écran principal si elles ne sont plus
+    // visibles (C86, C106) ; rien de retenu : le système place la fenêtre.
+    let place = placement::resolve(data.preferences().window, &placement::monitors());
+    let main = factory::create(WindowSpec { rect: place, ..WindowSpec::default() }, MainWindow::new)
+        .map_err(|e| StartError::Window(e.to_string()))?;
     // La langue se choisit après la première fenêtre (exigence de Slint) : celle du réglage, sinon celle du système.
     apply_language(&data)?;
     apply_theme_to_main(&main, &theme);
     main.show().map_err(|e| StartError::Window(e.to_string()))?;
+    // Slint reprend la taille préférée de la fenêtre à l'affichage : la taille retenue se pose après.
+    if let Some((_, _, width, height)) = place {
+        main.window().set_size(slint::PhysicalSize::new(width, height));
+    }
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
     let pending = Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
@@ -230,6 +240,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 
 fn build(setup: Setup) -> Result<(), StartError> {
     let Setup { main, theme, table, decode_exe, analyze_exe, command, data } = setup;
+    let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
     let video = VideoWindow::create(main_hwnd.0 as isize).map_err(|e| StartError::Window(e.to_string()))?;
@@ -290,9 +301,10 @@ fn build(setup: Setup) -> Result<(), StartError> {
         origin: Instant::now(),
         last_video_rect: Cell::new(None),
         last_drop: Cell::new(None),
-        fullscreen_on_start: Cell::new(command.fullscreen),
+        fullscreen_on_start: Cell::new(fullscreen_on_start),
     });
     app.wire(Rc::downgrade(&app));
+    app.apply_window_level();
     // La zone vidéo est déjà posée : les rappels de position n'étaient pas encore branchés quand elle l'a été.
     let main = &app.main;
     app.place_video(LogicalRect { x: main.get_vx(), y: main.get_vy(), width: main.get_vw(), height: main.get_vh() });
@@ -424,6 +436,7 @@ impl App {
             let weak = weak.clone();
             move || {
                 if let Some(app) = with_app(&weak) {
+                    app.remember_window();
                     app.shutdown();
                 }
                 let _ = slint::quit_event_loop();
@@ -517,6 +530,10 @@ impl App {
                     self.sync_data();
                 }
                 Effect::FocusBar => self.focus_bar(),
+                Effect::ToggleAlwaysOnTop => {
+                    let on = !self.data.borrow().preferences().always_on_top;
+                    self.on_pref_set("always-on-top", i32::from(on));
+                }
                 Effect::NextFile => self.open_neighbor(Direction::Next),
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
@@ -853,7 +870,31 @@ impl App {
         self.note.set(saved.into());
         self.excluded_note.set(ExclusionNote::None);
         self.apply_preferences();
+        self.apply_window_level();
         self.sync_data();
+    }
+
+    /// « Toujours au-dessus » (C88). La barre du plein écran est possédée par cette fenêtre : Windows la garde
+    /// au-dessus de son propriétaire, donc elle suit son niveau.
+    fn apply_window_level(&self) {
+        let level =
+            if self.data.borrow().preferences().always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+        self.main.window().with_winit_window(|window| window.set_window_level(level));
+    }
+
+    /// À la fermeture : la position et la taille de la fenêtre sont retenues pour la prochaine ouverture (D18), sauf
+    /// en plein écran, agrandie ou réduite, et sans rien écrire en mode privé (C87). Le zoom n'est pas retenu (C105).
+    fn remember_window(&self) {
+        let window = self.main.window();
+        let state = WindowState {
+            fullscreen: self.model.borrow().is_fullscreen() || window.is_fullscreen(),
+            maximized: window.is_maximized(),
+            minimized: window.is_minimized(),
+        };
+        let (position, size) = (window.position(), window.size());
+        if let Some(placement) = placement::capture((position.x, position.y), (size.width, size.height), state) {
+            self.data.borrow_mut().remember_window(placement);
+        }
     }
 
     /// Applique à la fenêtre et au moteur ce que les préférences en cours décident : thème et matrice de couleur.
@@ -897,6 +938,8 @@ impl App {
         });
         main.set_pref_resume(prefs.resume);
         main.set_pref_recents(prefs.recents);
+        main.set_pref_always_on_top(prefs.always_on_top);
+        main.set_pref_start_fullscreen(prefs.start_fullscreen);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
         main.set_prefs_note(self.note.get().code());
@@ -935,6 +978,7 @@ impl App {
         main.set_error_kind(error_kind.into());
         main.set_playing(model.is_playing());
         main.set_fullscreen(model.is_fullscreen());
+        main.set_minimal(model.is_minimal());
         let (position, duration) = (model.position_us(), model.duration_us());
         main.set_position_seconds(seconds(position));
         main.set_duration_seconds(seconds(duration));

@@ -94,6 +94,9 @@ pub enum Effect {
     /// Fermer le fichier affiché sans quitter le lecteur (2.4, C84) : le programme enregistre la reprise, arrête le
     /// décodeur, puis rend la main au modèle (`Model::closed`).
     CloseFile,
+    /// Inverse « toujours au-dessus » : le réglage est dans les préférences, que le modèle ne connaît pas
+    /// (sous-lot 2.6, C88). Le programme lit la valeur, l'inverse, l'enregistre et applique le niveau de fenêtre.
+    ToggleAlwaysOnTop,
 }
 
 /// Pourquoi la saisie de la boîte « Aller à un temps » est refusée, avec une copie bornée de ce qui a été saisi
@@ -121,6 +124,8 @@ pub struct Model {
     position_us: i64,
     duration_us: i64,
     fullscreen: bool,
+    /// Vue minimale (C90) : ni barre ni ligne d'état, la vidéo seule. Jamais retenue d'un lancement à l'autre.
+    minimal: bool,
     preferences_open: bool,
     bar_focused: bool,
     seek_serial: u32,
@@ -143,6 +148,7 @@ impl Model {
             position_us: 0,
             duration_us: 0,
             fullscreen: false,
+            minimal: false,
             preferences_open: false,
             bar_focused: false,
             seek_serial: 0,
@@ -183,6 +189,11 @@ impl Model {
 
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen
+    }
+
+    /// La vue minimale est active (C90).
+    pub fn is_minimal(&self) -> bool {
+        self.minimal
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -271,6 +282,7 @@ impl Model {
             goto_shown: self.goto_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
+            minimal: self.minimal,
         }
     }
 
@@ -368,6 +380,20 @@ impl Model {
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
+            ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
+            ActionId::ToggleMinimal => {
+                // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
+                if self.minimal {
+                    self.minimal = false;
+                } else if self.has_video() && !self.preferences_open {
+                    self.minimal = true;
+                }
+                Vec::new()
+            }
+            ActionId::ExitMinimal => {
+                self.minimal = false;
+                Vec::new()
+            }
         }
     }
 
@@ -441,6 +467,7 @@ impl Model {
 
     /// Plus de fichier (fermeture).
     pub fn closed(&mut self) -> Vec<Effect> {
+        self.minimal = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Empty;
         leave
@@ -950,6 +977,7 @@ mod tests {
             match action {
                 ActionId::Open => assert_eq!(effects, [Effect::OpenDialog]),
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
+                ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
@@ -1066,6 +1094,113 @@ mod tests {
         assert!(!m.notice_shown() && m.error().is_none());
         m.started(DURATION);
         assert!(m.error().is_none());
+    }
+
+    // --- 2.6 : toujours au-dessus et vue minimale (C88, C90) ---
+
+    const CTRL_SHIFT: Modifiers = Modifiers { ctrl: true, alt: false, shift: true };
+
+    fn ctrl_shift_v() -> Input {
+        Input::Key(KeyCode::Char('v'), CTRL_SHIFT)
+    }
+
+    #[test]
+    fn given_ctrl_shift_a_a_button_or_the_panel_when_always_on_top_is_asked_then_one_effect_takes_the_same_path() {
+        let by_key = model().handle(Input::Key(KeyCode::Char('a'), CTRL_SHIFT), t(0));
+        assert_eq!(by_key, [Effect::ToggleAlwaysOnTop]);
+        assert_eq!(playing_model().perform(ActionId::ToggleAlwaysOnTop), [Effect::ToggleAlwaysOnTop]);
+        let mut fullscreen = playing_model();
+        fullscreen.perform(ActionId::ToggleFullscreen);
+        assert_eq!(
+            fullscreen.perform(ActionId::ToggleAlwaysOnTop),
+            [Effect::ToggleAlwaysOnTop],
+            "aussi en plein écran"
+        );
+    }
+
+    #[test]
+    fn given_a_video_when_the_minimal_view_is_toggled_then_it_enters_and_the_same_key_or_escape_leaves_it() {
+        let mut m = playing_model();
+        assert!(!m.is_minimal(), "la vue normale est celle du démarrage");
+        assert!(m.handle(ctrl_shift_v(), t(0)).is_empty());
+        assert!(m.is_minimal());
+        assert!(m.is_playing(), "la lecture continue");
+        m.handle(key(KeyCode::Escape), t(1));
+        assert!(!m.is_minimal(), "Échap quitte la vue minimale");
+        m.handle(ctrl_shift_v(), t(2));
+        m.handle(ctrl_shift_v(), t(3));
+        assert!(!m.is_minimal(), "la même touche la quitte");
+    }
+
+    #[test]
+    fn given_the_normal_view_when_escape_is_pressed_then_it_changes_nothing() {
+        let mut m = playing_model();
+        assert!(m.handle(key(KeyCode::Escape), t(0)).is_empty());
+        assert!(m.is_playing() && !m.is_minimal());
+    }
+
+    #[test]
+    fn given_no_video_when_the_minimal_view_is_asked_then_nothing_happens() {
+        let mut opening = model();
+        opening.opening();
+        for mut m in [model(), opening] {
+            assert!(m.perform(ActionId::ToggleMinimal).is_empty());
+            assert!(!m.is_minimal());
+        }
+    }
+
+    #[test]
+    fn given_the_minimal_view_when_a_file_is_closed_then_the_player_goes_back_to_the_normal_view() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleMinimal);
+        m.closed();
+        assert!(!m.is_minimal());
+    }
+
+    #[test]
+    fn given_the_minimal_view_when_an_error_arrives_then_it_stays_shown_until_dismissed_then_escape_leaves_the_view() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleMinimal);
+        m.failed(UserError::new(ErrorKind::Corrupt));
+        assert!(m.is_minimal(), "la vue minimale ne cache pas l'erreur : elle reste, avec ses boutons");
+        assert_eq!(m.error(), Some(&UserError::new(ErrorKind::Corrupt)));
+        // Le bouton « Quitter la vue minimale » : l'erreur reste affichée.
+        let mut with_button = m.clone();
+        with_button.perform(ActionId::ExitMinimal);
+        assert!(!with_button.is_minimal() && with_button.error().is_some());
+        // Au clavier : Échap ferme d'abord l'erreur, puis la vue.
+        m.handle(key(KeyCode::Escape), t(0));
+        assert!(m.error().is_none() && m.is_minimal());
+        m.handle(key(KeyCode::Escape), t(1));
+        assert!(!m.is_minimal());
+    }
+
+    #[test]
+    fn given_the_minimal_view_in_fullscreen_when_escape_is_pressed_then_the_fullscreen_is_left_first() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleMinimal);
+        m.perform(ActionId::ToggleFullscreen);
+        assert_eq!(m.handle(key(KeyCode::Escape), t(0)), [Effect::SetFullscreen(false)]);
+        assert!(m.is_minimal(), "le plein écran quitté, la vue minimale reste");
+        m.handle(key(KeyCode::Escape), t(1));
+        assert!(!m.is_minimal());
+    }
+
+    #[test]
+    fn given_the_preferences_panel_when_the_minimal_view_is_toggled_then_nothing_changes() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert!(m.handle(ctrl_shift_v(), t(0)).is_empty());
+        assert!(!m.is_minimal());
+        assert!(m.preferences_open());
+    }
+
+    #[test]
+    fn given_the_minimal_view_when_playback_keys_and_gestures_are_used_then_they_still_work() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleMinimal);
+        assert_eq!(m.handle(key(KeyCode::Space), t(0)), [Effect::Pause]);
+        assert_eq!(m.handle(Input::gesture(Gesture::DoubleClick), t(1_000)), [Effect::SetFullscreen(true)]);
     }
 
     // --- 1.9 : panneau des préférences (maquette, choix 5) ---

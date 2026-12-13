@@ -12,8 +12,8 @@
 use std::fmt;
 
 /// Version du fichier de préférences écrite par ce programme.
-pub const CURRENT_VERSION: u32 = 1;
-/// Plus ancienne version que ce programme sait migrer (au lot 1 : la seule).
+pub const CURRENT_VERSION: u32 = 2;
+/// Plus ancienne version que ce programme sait migrer (la version 1 du lot 1).
 pub const OLDEST_VERSION: u32 = 1;
 /// Taille maximale du fichier, en octets : au-delà, refus avant toute lecture du contenu.
 pub const MAX_FILE_BYTES: usize = 16 * 1024;
@@ -21,6 +21,9 @@ pub const MAX_FILE_BYTES: usize = 16 * 1024;
 const MAX_KEY_LEN: usize = 32;
 const MAX_STRING_LEN: usize = 32;
 const MAX_INTEGER_DIGITS: usize = 10;
+/// Bornes d'une position ou d'une taille de fenêtre, en pixels physiques : bien au-delà de tout bureau réel,
+/// assez bas pour refuser une valeur absurde. L'ajustement à l'écran présent se fait à l'ouverture (`utsushi-app`).
+pub const MAX_WINDOW_COORD: u32 = 100_000;
 
 /// Langue de l'interface. `Auto` suit la langue du système (C23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +52,28 @@ pub enum ColorChoice {
     Bt709,
 }
 
+/// Position et taille de la fenêtre à sa fermeture, en pixels physiques (sous-lot 2.6, C86, C106) : le coin haut
+/// gauche de la fenêtre (négatif à gauche ou au-dessus de l'écran principal) et la taille de sa zone intérieure.
+/// Aucun identifiant d'écran : on contrôle la géométrie des écrans présents à l'ouverture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowPlacement {
+    /// Les valeurs tiennent dans les bornes du fichier (sinon il serait refusé à la relecture).
+    pub fn in_bounds(self) -> bool {
+        let coord = i64::from(MAX_WINDOW_COORD);
+        (1..=MAX_WINDOW_COORD).contains(&self.width)
+            && (1..=MAX_WINDOW_COORD).contains(&self.height)
+            && i64::from(self.x).abs() <= coord
+            && i64::from(self.y).abs() <= coord
+    }
+}
+
 /// Réglages de l'utilisateur. Aucun chemin ni nom de fichier (C31).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
@@ -62,6 +87,13 @@ pub struct Preferences {
     /// Mode privé : rien n'est écrit pendant la session. Il vaut `true` au démarrage seulement si le fichier
     /// a été édité à la main : une session privée n'écrit rien, donc n'écrit jamais `true`.
     pub private_mode: bool,
+    /// La fenêtre reste au-dessus des autres (sous-lot 2.6, C88).
+    pub always_on_top: bool,
+    /// Le lecteur s'ouvre en plein écran ; `--fullscreen` y mène aussi (C89).
+    pub start_fullscreen: bool,
+    /// Position et taille retenues à la fermeture, sans case à cocher (D18) ; `None` : le système place la fenêtre.
+    /// Le zoom n'est jamais retenu (C105).
+    pub window: Option<WindowPlacement>,
 }
 
 impl Default for Preferences {
@@ -73,6 +105,9 @@ impl Default for Preferences {
             resume: true,
             recents: true,
             private_mode: false,
+            always_on_top: false,
+            start_fullscreen: false,
+            window: None,
         }
     }
 }
@@ -146,6 +181,8 @@ impl std::error::Error for PrefsFault {}
 pub enum Value {
     Text(String),
     Integer(u64),
+    /// Entier précédé de `-` (position de fenêtre à gauche ou au-dessus de l'écran principal).
+    Negative(u64),
     Flag(bool),
 }
 
@@ -190,8 +227,13 @@ pub struct Schema<'a> {
     pub migrations: &'a [Migration],
 }
 
-/// Schéma du programme : version 1, table vide (aucune version antérieure à migrer au lot 1).
-pub const SCHEMA: Schema<'static> = Schema { current: CURRENT_VERSION, oldest: OLDEST_VERSION, migrations: &[] };
+/// Du lot 1 au lot 2 (C91) : les réglages de fenêtre sont nouveaux et facultatifs, une clé absente prend sa valeur
+/// par défaut ; rien d'un fichier v1 n'est renommé ni perdu.
+fn migrate_v1_to_v2(_raw: &mut RawPrefs) {}
+
+/// Schéma du programme : version 2, une migration (de la version 1).
+pub const SCHEMA: Schema<'static> =
+    Schema { current: CURRENT_VERSION, oldest: OLDEST_VERSION, migrations: &[migrate_v1_to_v2] };
 
 /// Lit et valide un fichier de préférences avec le schéma du programme.
 pub fn parse(bytes: &[u8]) -> Result<Preferences, PrefsFault> {
@@ -273,8 +315,57 @@ fn read_value(text: &str) -> Result<Value, PrefsFault> {
             && inner.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
         return if valid { Ok(Value::Text(inner.to_owned())) } else { Err(PrefsFault::Malformed) };
     }
-    let valid = !text.is_empty() && text.len() <= MAX_INTEGER_DIGITS && text.bytes().all(|b| b.is_ascii_digit());
-    if valid { text.parse().map(Value::Integer).map_err(|_| PrefsFault::Malformed) } else { Err(PrefsFault::Malformed) }
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let valid = !digits.is_empty() && digits.len() <= MAX_INTEGER_DIGITS && digits.bytes().all(|b| b.is_ascii_digit());
+    if !valid {
+        return Err(PrefsFault::Malformed);
+    }
+    let number = digits.parse().map_err(|_| PrefsFault::Malformed)?;
+    Ok(if negative { Value::Negative(number) } else { Value::Integer(number) })
+}
+
+/// Un entier signé de fenêtre : `n` ou `-n`, au plus [`MAX_WINDOW_COORD`] en valeur absolue.
+fn window_coord(value: &Value) -> Result<i32, PrefsFault> {
+    let (magnitude, sign) = match value {
+        Value::Integer(n) => (*n, 1),
+        Value::Negative(n) => (*n, -1),
+        _ => return Err(PrefsFault::OutOfRange),
+    };
+    match i32::try_from(magnitude) {
+        Ok(m) if magnitude <= u64::from(MAX_WINDOW_COORD) => Ok(sign * m),
+        _ => Err(PrefsFault::OutOfRange),
+    }
+}
+
+/// Une taille de fenêtre : de 1 à [`MAX_WINDOW_COORD`].
+fn window_size(value: &Value) -> Result<u32, PrefsFault> {
+    match value {
+        Value::Integer(n) if (1..=u64::from(MAX_WINDOW_COORD)).contains(n) => {
+            u32::try_from(*n).map_err(|_| PrefsFault::OutOfRange)
+        }
+        _ => Err(PrefsFault::OutOfRange),
+    }
+}
+
+/// Position et taille : les quatre clés ensemble ou aucune.
+fn window_of(raw: &RawPrefs) -> Result<Option<WindowPlacement>, PrefsFault> {
+    let keys = ["window_x", "window_y", "window_w", "window_h"];
+    match keys.iter().filter(|key| raw.get(key).is_some()).count() {
+        0 => Ok(None),
+        4 => {
+            let get = |key: &str| raw.get(key).ok_or(PrefsFault::OutOfRange);
+            Ok(Some(WindowPlacement {
+                x: window_coord(get("window_x")?)?,
+                y: window_coord(get("window_y")?)?,
+                width: window_size(get("window_w")?)?,
+                height: window_size(get("window_h")?)?,
+            }))
+        }
+        _ => Err(PrefsFault::OutOfRange),
+    }
 }
 
 /// Étape 3 : schéma fermé. Une clé absente prend sa valeur par défaut ; une clé inconnue refuse tout.
@@ -310,12 +401,21 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("resume", Value::Flag(b)) => prefs.resume = *b,
             ("recents", Value::Flag(b)) => prefs.recents = *b,
             ("private_mode", Value::Flag(b)) => prefs.private_mode = *b,
-            ("version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode", _) => {
+            ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
+            ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
+            // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
+            ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
+            (
+                "version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode"
+                | "always_on_top" | "start_fullscreen",
+                _,
+            ) => {
                 return Err(PrefsFault::OutOfRange);
             }
             _ => return Err(PrefsFault::UnknownKey),
         }
     }
+    prefs.window = window_of(raw)?;
     Ok(prefs)
 }
 
@@ -341,6 +441,9 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
         ColorChoice::Bt601 => "bt601",
         ColorChoice::Bt709 => "bt709",
     };
+    let window = prefs.window.filter(|w| w.in_bounds()).map_or_else(String::new, |w| {
+        format!("window_x = {}\nwindow_y = {}\nwindow_w = {}\nwindow_h = {}\n", w.x, w.y, w.width, w.height)
+    });
     format!(
         "# Preferences d'Utsushi. Ce fichier ne contient aucun chemin ni nom de fichier.\n\
          version = {version}\n\
@@ -349,7 +452,10 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          color_matrix = \"{matrix}\"\n\
          resume = {}\n\
          recents = {}\n\
-         private_mode = {}\n",
-        prefs.resume, prefs.recents, prefs.private_mode
+         private_mode = {}\n\
+         always_on_top = {}\n\
+         start_fullscreen = {}\n\
+         {window}",
+        prefs.resume, prefs.recents, prefs.private_mode, prefs.always_on_top, prefs.start_fullscreen
     )
 }
