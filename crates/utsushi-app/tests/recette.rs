@@ -368,8 +368,8 @@ impl Drop for Player {
 struct Census {
     names: BTreeSet<String>,
     pids: BTreeSet<u32>,
-    /// (nom d'exécutable du propriétaire, description) : seuls les exécutables attendus comptent à l'arrivée.
-    sockets: Vec<(String, String)>,
+    /// (pid du propriétaire, description) de tous les sockets vus dans l'arbre.
+    sockets: Vec<(u32, String)>,
     samples: u32,
 }
 
@@ -380,10 +380,15 @@ impl Census {
         self.names.extend(family.iter().map(|p| p.exe.clone()));
         self.pids.extend(pids.iter().copied());
         for row in sockets_of(&pids) {
-            let exe = family.iter().find(|p| p.pid == row.pid).map_or_else(String::new, |p| p.exe.clone());
-            self.sockets.push((exe, format!("pid {} : {}", row.pid, row.what)));
+            self.sockets.push((row.pid, format!("pid {} : {}", row.pid, row.what)));
         }
         self.samples += 1;
+    }
+
+    /// Les sockets de tout l'arbre sauf ceux de `ignored` : le processus de test lui-même, que les autres tests du
+    /// binaire (contrôle négatif) ouvrent légitimement. Tout autre descendant avec un socket compte.
+    fn sockets_outside(&self, ignored: u32) -> Vec<&String> {
+        self.sockets.iter().filter(|(pid, _)| *pid != ignored).map(|(_, what)| what).collect()
     }
 
     /// `expected` : les noms d'exécutables qu'il a fallu voir ; aucun socket TCP ni UDP chez aucun d'eux.
@@ -391,9 +396,7 @@ impl Census {
         for exe in expected {
             assert!(self.names.contains(*exe), "{context} : {exe} jamais vu parmi {:?}", self.names);
         }
-        // Un pid de l'arbre qui n'est pas l'un des exécutables attendus n'est pas un des trois processus mesurés.
-        let open: Vec<&String> =
-            self.sockets.iter().filter(|(exe, _)| expected.contains(&exe.as_str())).map(|(_, what)| what).collect();
+        let open = self.sockets_outside(std::process::id());
         assert!(open.is_empty(), "{context} : sockets ouverts : {open:?}");
         println!(
             "C18 {context} : {} échantillons, processus vus {:?} ({} pid), aucun socket TCP ni UDP",
@@ -492,6 +495,18 @@ fn given_a_process_with_children_when_its_tree_is_read_then_children_are_found_a
     assert!(found, "le fils de cmd.exe n'est pas dans l'arbre : {family:?}");
     assert!(family.iter().all(|p| p.pid == family[0].pid || p.parent != 0), "{family:?}");
     assert!(!family.iter().any(|p| p.pid == std::process::id()), "le test lui-même n'est pas un descendant");
+}
+
+#[test]
+fn given_a_synthetic_census_when_sockets_are_checked_then_only_the_test_process_is_ignored() {
+    let own = std::process::id();
+    let mut census = Census::default();
+    census.sockets.push((own, format!("pid {own} : TCP 1")));
+    assert!(census.sockets_outside(own).is_empty(), "le socket du processus de test est ignoré");
+    census.sockets.push((own + 1, format!("pid {} : UDP 2", own + 1)));
+    let open = census.sockets_outside(own);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].contains(&format!("pid {}", own + 1)));
 }
 
 #[test]

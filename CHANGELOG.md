@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrections
 
-- Recette C18 stabilisée (`recette.rs`) : lecture de la table des sockets plus tolérante (50 essais avec courte attente, échec explicite au-delà), sockets comptés seulement pour les exécutables attendus, et le contrôle négatif ne tourne plus en même temps qu'un test C18 du même processus. Aucune assertion affaiblie, aucune donnée, aucune dépendance.
+- Recette C18 stabilisée (`recette.rs`) : lecture de la table des sockets plus tolérante (50 essais avec courte attente, échec explicite au-delà), sockets de tout l'arbre comptés, sauf ceux du seul processus de test (racine du Watcher, ouverts légitimement par le contrôle négatif), donc un descendant inattendu avec un socket fait toujours échouer C18 (test unitaire sur un recensement synthétique), et le contrôle négatif ne tourne plus en même temps qu'un test C18 du même processus. Aucune assertion affaiblie, aucune donnée, aucune dépendance.
 - Message du second lancement sans réponse de l'instance (suite de la PR #93, remarque du second avis) : « Le fichier n'a pas été ouvert » affirmait ce que le client ignore (l'instance a pu l'ouvrir) ; le message dit maintenant « Le fichier n'a peut-être pas été ouvert : réessayez dans un instant. ». Texte seulement (constante `single::NO_ANSWER_MESSAGE`, test sur sa formulation), code de sortie 3 et comportement inchangés. Aucune donnée, aucune dépendance.
 
 ### Documentation
