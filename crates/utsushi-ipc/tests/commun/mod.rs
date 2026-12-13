@@ -4,8 +4,8 @@
 
 use utsushi_ipc::limits::*;
 use utsushi_ipc::{
-    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
-    SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
+    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
+    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
 };
 
 /// Générateur SplitMix64 : une graine, toujours la même suite (aucune dépendance).
@@ -81,6 +81,7 @@ pub fn titre(texte: &str) -> Title {
 /// Sonde nominale : une vidéo et une piste son titrée, un chapitre.
 pub fn exemple_sonde() -> ProbeInfo {
     ProbeInfo {
+        container: Container::Mp4,
         duration_ms: 10_000,
         video: Some(exemple_video()),
         tracks: vec![
@@ -95,6 +96,7 @@ pub fn exemple_sonde() -> ProbeInfo {
 pub fn sonde_pleine() -> ProbeInfo {
     let plein = titre(&"é".repeat(MAX_TITLE_LEN / 2));
     ProbeInfo {
+        container: Container::Mp4,
         duration_ms: MAX_DURATION_MS,
         video: Some(VideoInfo { sar: Sar::new(65535, 65535), rotation: Rotation::Deg270, ..exemple_video() }),
         tracks: (0..MAX_TRACKS)
@@ -228,7 +230,13 @@ pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
             ChapterInfo { start_ms: debut, title: titre_aleatoire(rng) }
         })
         .collect();
-    ProbeInfo { duration_ms: rng.range(0, MAX_DURATION_MS), video, tracks, chapters }
+    ProbeInfo {
+        container: rng.pick(Container::ALL),
+        duration_ms: rng.range(0, MAX_DURATION_MS),
+        video,
+        tracks,
+        chapters,
+    }
 }
 
 /// Message valide tiré au hasard (toutes les variantes, valeurs dans les bornes).

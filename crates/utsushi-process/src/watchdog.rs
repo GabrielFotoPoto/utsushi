@@ -35,6 +35,7 @@ impl Default for Timeouts {
     fn default() -> Self {
         Timeouts {
             handshake: Duration::from_secs(10),
+            // Garde-fou supervision (disque lent / antivirus, docs/PROCESSUS.md:28,33), distinct du budget CPU sonde <= 100 ms (CF3).
             probe: Duration::from_secs(10),
             frame: Duration::from_secs(20),
             fence: Duration::from_secs(2),
@@ -144,7 +145,7 @@ fn expecting_frame(session: &Session) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use utsushi_ipc::{ColorMatrix, ErrorCode, PoolInit, ProbeInfo, Role};
+    use utsushi_ipc::{ColorMatrix, Container, ErrorCode, PoolInit, ProbeInfo, Role};
 
     use super::*;
 
@@ -261,7 +262,13 @@ mod tests {
         rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
         assert_eq!(rig.failure_at(secs(10)), None);
         assert_eq!(rig.failure_at(secs(11)), Some(Failure::ProbeTimeout));
-        let probe = ProbeInfo { duration_ms: 1, video: None, tracks: Vec::new(), chapters: Vec::new() };
+        let probe = ProbeInfo {
+            container: Container::Mp4,
+            duration_ms: 1,
+            video: None,
+            tracks: Vec::new(),
+            chapters: Vec::new(),
+        };
         rig.receive(Message::Probe(probe), secs(5));
         assert_eq!(rig.failure_at(secs(3600)), None);
     }

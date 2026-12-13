@@ -34,9 +34,15 @@ pub fn serve<R: Read + Seek>(
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
 ) -> Result<(), ServeError> {
-    match receive(input)? {
-        Message::Hello { role: Role::Main } => {}
-        other => return Err(ServeError::Unexpected(other.kind())),
+    match receive(input) {
+        Ok(Message::Hello { role: Role::Main }) => {}
+        Ok(other) => return Err(ServeError::Unexpected(other.kind())),
+        Err(error @ ServeError::Ipc(IpcError::UnsupportedVersion(_))) => {
+            // Annonce notre propre Hello pour qu'un principal d'une version future diagnostique l'incompatibilité.
+            let _ = send(output, &Message::Hello { role: Role::Analyze });
+            return Err(error);
+        }
+        Err(error) => return Err(error),
     }
     send(output, &Message::Hello { role: Role::Analyze })?;
 
