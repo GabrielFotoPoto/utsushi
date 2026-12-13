@@ -1,0 +1,168 @@
+# Lot D10 : cadrage du confinement AppContainer
+
+Statut : **proposition de cadrage** (2026-12-13), aucun code produit, aucune dépendance ajoutée. Document vivant, mis à jour par pull request.
+
+Méthode (`docs/METHODE.md`) : ce cadrage fixe l'intention, le périmètre, les capacités minimales, les risques, les seuils de performance, les critères GIVEN/WHEN/THEN (qui deviennent des tests), le hors périmètre, les alternatives écartées et un découpage en petits sous-lots vérifiés, précédé d'un micro-spike pour lever les inconnues bloquantes.
+
+## 1. Intention
+
+Activer le **confinement par le système d'exploitation (AppContainer sous Windows)** sur les processus fils d'Utsushi qui traitent des fichiers média non fiables, conformément à :
+- la décision **D10** du 2026-12-11 (`docs/LOT-2.md:48,82`) : AppContainer fait l'objet d'un lot séparé, placé **après** le protocole IPC v2 (sous-lot 2.1, fusionné dans `main`), et **la performance prime** (coût mesuré, seuils fixés avant de coder) ;
+- le prérequis de sécurité du **lot formats** (`docs/LOT-FORMATS.md:25,231,251-253`) et du **micro-spike F.2** (`docs/SPIKE-F2.md`, PR #112) : D10 est obligatoire avant d'exposer les nouveaux parseurs (MKV, MOV, puis audio/vidéo libre) à des fichiers non fiables.
+
+### État réel constaté dans le code (`main`)
+
+Aujourd'hui, les fils sont séparés mais **non confinés par le système** (`docs/MODELE-MENACE.md:34`, `docs/PROCESSUS.md:74`) :
+- `Supervisor::spawn` (`crates/utsushi-process/src/child.rs:46-69`) délègue à `launch::launch` (`crates/utsushi-process/src/launch.rs:102-171`), qui crée deux tubes anonymes (`launch.rs:108-111,290-302`) et appelle `CreateProcessW` (`launch.rs:145-157`) avec `DETACHED_PROCESS`, `hStdError = 0` et quatre attributs (`launch.rs:122-130`) :
+  - `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (C35 : uniquement les deux extrémités de tube `stdin`/`stdout`, `launch.rs:118,126`) ;
+  - `PROC_THREAD_ATTRIBUTE_JOB_LIST` (C34 : `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` et `JOB_OBJECT_UILIMIT_HANDLES`, `crates/utsushi-process/src/job.rs:28-54`) ;
+  - `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` (C36 : `CHILD_PROCESS_RESTRICTED`, `launch.rs:41,120,128`) ;
+  - `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (C36 : CFG + `IMAGE_LOAD_NO_REMOTE_ALWAYS_ON`, `launch.rs:43-45,119,129`).
+- Le fichier média est dupliqué après lancement par `launch::duplicate_read_only` (`launch.rs:186-203`) avec `FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE` (C14) et pris côté fils par `child_side::take_handed_file` (`crates/utsushi-process/src/child_side.rs:40-60`).
+- Chaque fils appelle `child_side::restrict_dll_search()` en première instruction (`crates/utsushi-analyze/src/child_main.rs:23`, `crates/utsushi-media/src/main.rs:19`, `child_side.rs:25-28`).
+- **Limites actuelles** : les fils tournent avec le même compte, la même intégrité et le même environnement (`lpEnvironment = None`, `launch.rs:152`, `docs/PROCESSUS.md:78`) que le principal. Un fils compromis peut retrouver le chemin du fichier via `GetFinalPathNameByHandle`, ouvrir n'importe quel fichier du compte utilisateur, ouvrir une socket réseau ou se connecter au tube nommé de l'instance unique.
+
+---
+
+## 2. Périmètre : processus confinés et hors périmètre
+
+| Processus | Binaire et point de lancement | Confiné dans D10 ? | Raison |
+|---|---|---|---|
+| **Analyse** | `utsushi-analyze-child.exe` (`crates/utsushi-analyze/src/child_main.rs:16`), lancé par `Worker::begin_analysis` (`crates/utsushi-app/src/engine.rs:299-310`) | **Oui (AppContainer sans capacité)** | Lit directement les octets bruts des conteneurs (MP4 aujourd'hui, MKV/MOV/autres dès F.2). N'a besoin ni du disque par chemin, ni du réseau, ni du GPU, ni de Media Foundation. |
+| **Décodage** | `utsushi-decode.exe` (`crates/utsushi-media/src/main.rs:17`), lancé par `Worker::begin_decode` (`crates/utsushi-app/src/engine.rs:344-355`) | **Oui (AppContainer sans capacité)** | Expose Media Foundation, les MFT matérielles et les pilotes GPU à des flux média hostiles. Doit rester sans accès disque par chemin ni réseau. |
+| **Principal (broker)** | `utsushi.exe` (`crates/utsushi-app`) | **Non (hors périmètre)** | Ouvre les fichiers choisis par l'utilisateur (`engine.rs:300`), affiche les dialogues système, gère préférences/récents/exclusions (`utsushi-store`), tient le tube d'instance unique (`crates/utsushi-app/src/single/server.rs:92`), lance `explorer.exe` (`crates/utsushi-app/src/app.rs:135`) et ne lit jamais d'octets média (`docs/MODELE-MENACE.md:37`). Le confiner obligerait à lui accorder des capacités disque qui annuleraient l'isolation. |
+| **CLI dev d'analyse** | `utsushi-analyze.exe` (feature `dev-cli`, `crates/utsushi-analyze/src/main.rs:5`) | **Non (hors périmètre)** | Outil de développement non livré qui prend un chemin en argument. |
+
+Point particulier sur `utsushi-decode.exe` : l'argument de développement `--diag <fichier>` (`crates/utsushi-media/src/lib.rs:67-88`) écrit dans un fichier ouvert par chemin. Sous AppContainer sans accès disque, cette ouverture échoue ; D10.2 devra soit le placer derrière une fonctionnalité de compilation de développement (absent du binaire livré), soit le supprimer.
+
+---
+
+## 3. Capacités minimales par processus
+
+Les deux processus fils sont lancés en AppContainer avec **zéro capacité** (`SECURITY_CAPABILITIES { AppContainerSid, Capabilities: null, CapabilityCount: 0 }`) : aucun droit réseau (`internetClient`, `privateNetworkClientServer`), aucun droit sur les bibliothèques utilisateur, aucune capacité facultative.
+
+### Profils AppContainer
+
+Deux profils distincts recommandés (par exemple `utsushi.analyze` et `utsushi.decode`, aucun chemin ni identifiant utilisateur dans le nom) afin d'empêcher tout échange latéral entre le processus d'analyse et celui de décodage. Chaque profil n'obtient qu'un droit de lecture/exécution (`RX`) sur le dossier des exécutables fils (ou via `ALL APPLICATION PACKAGES` lorsque le dossier d'installation l'accorde déjà).
+
+### Matrice des accès réels
+
+| Ressource | `utsushi-analyze-child.exe` | `utsushi-decode.exe` | Mécanisme dans le code |
+|---|---|---|---|
+| **Fichier média** | Poignée en lecture seule uniquement | Poignée en lecture seule uniquement | `launch::duplicate_read_only` (`launch.rs:186-203`, `FILE_READ_DATA \| FILE_READ_ATTRIBUTES \| SYNCHRONIZE`, sans héritage), transmise dans `Open`, prise par `child_side::take_handed_file` (`child_side.rs:40-60`). Aucun accès par chemin. |
+| **Canal IPC principal <-> fils** | Deux tubes anonymes hérités (`stdin`/`stdout`) | Deux tubes anonymes hérités (`stdin`/`stdout`) | `CreatePipe` (`launch.rs:108-111,290-302`) + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`launch.rs:118,126`). **Précision** : l'IPC principal <-> fils utilise des **tubes anonymes**, pas un tube nommé. Le tube nommé (`crates/utsushi-app/src/single/server.rs:92`) sert uniquement à l'instance unique entre deux `utsushi.exe` et refuse les clients d'intégrité inférieure (`server.rs:4`, `MODELE-MENACE.md:60`). |
+| **Futur canal de paquets (F.2)** | Poignée anonyme (tube ou section mémoire partagée), si retenu en F.2a | Poignée anonyme correspondante | Ne jamais passer par un objet nommé global ; dupliquer ou hériter explicitement par `Supervisor` (hors périmètre D10, contrainte d'interface pour F.2a). |
+| **GPU / D3D11 et DXGI** | **Aucun** | Adaptateur par LUID, D3D11 vidéo, pool NV12 partagé + fence | `CreateDXGIFactory1`, `EnumAdapterByLuid`, `D3D11CreateDevice` (`crates/utsushi-media/src/gpu.rs:100-116`), `CreateSharedHandle` sur textures NV12 et fence (`gpu.rs:179-192`), import côté principal par `Child::import_handle` (`launch.rs:215-237`, `lib.rs:38-44`) et `ID3D12Device::OpenSharedHandle` (`crates/utsushi-render/src/d3d.rs:67-96`). |
+| **Media Foundation et MFT** | **Aucun** | COM MTA + `MFStartup` + `IMFDXGIDeviceManager` + `IMFSourceReader` / MFT système | `Runtime::start` (`crates/utsushi-media/src/lib.rs:42-53`), `gpu.rs:124-135`, `source.rs`. |
+| **Réseau (TCP/UDP/DNS)** | **Aucun** | **Aucun** | Bloqué par l'absence de capacité réseau AppContainer (en complément de C18). |
+| **Disque par chemin** | **Aucun** (hors chargement binaire/DLL `System32`) | **Aucun** (hors chargement binaire/DLL `System32` et pilotes/extensions système) | Bloqué par le jeton AppContainer ; `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` conservé (C17). |
+| **Environnement et dossier de travail** | Bloc minimal (variables système strictement nécessaires), dossier neutre | Bloc minimal (variables système strictement nécessaires), dossier neutre | Remplace `lpEnvironment = None` (`launch.rs:152`, limite notée dans `docs/PROCESSUS.md:78`). Aucune variable utilisateur (`USERPROFILE`, `APPDATA`, jetons, proxy) exposée aux fils. |
+| **Politiques et Job Object existants** | Conservés (C34, C35, C36, `DETACHED_PROCESS`, `hStdError = 0`) | Conservés (C34, C35, C36, `DETACHED_PROCESS`, `hStdError = 0`) | `launch.rs:122-138`, `job.rs:28-54`. |
+
+---
+
+## 4. Risques et compatibilité
+
+| Risque | Détail et preuve dans le dépôt | Stratégie de levée |
+|---|---|---|
+| **R1 - Partage GPU D3D11 -> D3D12 depuis un AppContainer (inconnue bloquante)** | `spikes/s12a-poignee/RAPPORT.md:8-9,23` a prouvé le décodage H.264 et HEVC en AppContainer sans capacité, **mais pas le partage de textures NV12 (`SHARED_NTHANDLE`) ni de fences vers le principal** (`RAPPORT.md:82-83`, `MODELE-MENACE.md:70-71`). Les `CreateSharedHandle` passent actuellement `None` comme `SECURITY_ATTRIBUTES` (`gpu.rs:180,191`). | Vérifier en **D10.0** l'enchaînement complet : `CreateSharedHandle` dans le fils AppContainer -> `DuplicateHandle` (`launch::import_handle`) -> `ID3D12Device::OpenSharedHandle` dans le principal, lecture GPU et attente fence. Si `None` échoue, tester un descripteur explicite accordant l'accès au SID du principal. |
+| **R2 - MFT matérielles et extensions du Microsoft Store (HEVC, VP9, AV1) hors MSIX** | Les extensions Store résident sous `WindowsApps` avec des ACL `ALL APPLICATION PACKAGES`. En `s12a`, `HEVCVideoExtension` a fonctionné en AppContainer sur une machine (Windows 11, RTX 5070 Ti), mais le comportement avec `SetDefaultDllDirectories(SYSTEM32)` + AppContainer + extensions VP9/AV1 ou sur d'autres pilotes (Intel, AMD) reste à éprouver. Un repli silencieux en décodage logiciel violerait D2. | Vérifier en **D10.0** que `MF_SA_D3D11_AWARE == 1` et la sortie `IMFDXGIBuffer` NV12 sans `Map` tiennent sous AppContainer pour H.264 et HEVC (et VP9/AV1 si installés sur le poste), et documenter ce qui reste non vérifié (autres GPU, Windows 10). |
+| **R3 - Combinaison des 5 attributs `CreateProcessW`** | `s12a` n'a testé que 2 attributs (`SECURITY_CAPABILITIES` + `HANDLE_LIST`, `spikes/s12a-poignee/src/appcontainer.rs:69-92`). Le produit en a déjà 4 (`HANDLE_LIST`, `JOB_LIST`, `CHILD_PROCESS_POLICY`, `MITIGATION_POLICY`, `launch.rs:122-130`) avec `DETACHED_PROCESS`. | Valider la combinaison des 5 attributs + bloc d'environnement minimal en **D10.0** avant toute intégration. |
+| **R4 - Gestion du profil et des ACL sans `icacls` ni droits administrateur** | `spikes/s12a-poignee/src/appcontainer.rs:50-60,133` appelle `icacls.exe` (lent, fragile) et supprime le profil à chaque sortie (incompatible avec deux lancements concurrents et coûteux en latence). Hors `Program Files` (mode portable ou `target\debug`), le dossier des binaires n'a pas toujours l'ACE `ALL APPLICATION PACKAGES:(RX)`. | Utiliser un profil persistant créé de façon idempotente (`CreateAppContainerProfile` puis `DeriveAppContainerSidFromAppContainerName` sur `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`), sans `DeleteAppContainerProfile` en fin de lecture. Pour l'ACE `(RX)` sur le dossier des binaires, utiliser les API Win32 (`GetNamedSecurityInfoW` / `SetEntriesInAclW` / `SetNamedSecurityInfoW`) uniquement si nécessaire et trancher le cas du dossier portable (section 9). |
+| **R5 - Cache de shaders et fichiers temporaires des pilotes GPU** | Certains pilotes GPU écrivent un cache de shaders dans `%LOCALAPPDATA%`. Dans un AppContainer, seul le dossier local du profil AppContainer est inscriptible ; un pilote mal conçu peut échouer ou ralentir l'initialisation D3D11 si l'environnement ne lui convient pas. | Mesurer l'initialisation à froid et à chaud en **D10.0** avec bloc d'environnement minimal et comparer les temps de 1re image. |
+| **R6 - Compatibilité Windows 10 et Windows 11** | AppContainer existe depuis Windows 8, mais les politiques d'atténuation combinées, WDDM (2.7 sur Win10 vs 3.x sur Win11) et les extensions Store peuvent différer. | Cibler Windows 10 (1903+) et Windows 11 ; signaler explicitement dans les rapports ce qui n'est testé que sur Windows 11. |
+| **R7 - Limite des runners CI (sans GPU)** | Les runners GitHub Actions Windows n'ont pas de GPU matériel (`spikes/s12a-poignee/RAPPORT.md:87-88`). | Exécuter en CI tous les tests AppContainer sans GPU (`utsushi-process`, `utsushi-analyze-child`, refus disque/réseau/tube/environnement) ; exécuter les tests GPU/MF et les mesures de performance sur poste local et joindre les résultats dans la PR. |
+
+---
+
+## 5. Coût en performance à mesurer et seuils (D10)
+
+La décision **D10** (`docs/LOT-2.md:48`) impose : **la performance prime**. Avant tout code produit (D10.1 / D10.2), le micro-spike **D10.0** mesure le coût réel en comparant **hors AppContainer** (référence `main`) contre **avec AppContainer** (profil déjà créé, puis 1er lancement à froid séparé) sur la même machine et les mêmes vidéos synthétiques (MP4 H.264 1080p, HEVC 1080p, HEVC 4K ; 30 itérations, médiane et P95).
+
+### Seuils proposés (à valider par l'utilisateur avant D10.0)
+
+| Indicateur | Mesure | Seuil maximal acceptable (surcoût AppContainer vs référence) |
+|---|---|---|
+| **Démarrage d'un fils (chaud, profil existant)** | `Supervisor::spawn` -> réception de `Hello` | `<= +15 ms` (médiane), `<= +30 ms` (P95) |
+| **Premier démarrage à froid (création du profil)** | 1re exécution uniquement | `<= +100 ms` (payé une seule fois par installation) |
+| **Latence d'ouverture -> 1re image GPU** | `Open` -> `PoolInit` + `OpenSharedHandle` + 1er `FrameReady` | `<= +20 ms` (médiane) |
+| **Latence de seek** | 30 seeks (H.264 et HEVC), médiane et P95 | `<= +5 ms` (médiane) |
+| **Voie GPU et débit (D2)** | Images NV12 sur GPU, lecture 1080p60 et 4K60 | **0 repli CPU** (100 % `IMFDXGIBuffer` NV12), **0 image sautée supplémentaire** |
+| **CPU en lecture** | % CPU moyen (`utsushi.exe` + `utsushi-decode.exe`) | `<= +1 point` de CPU (ou `<= +5 %` relatif) |
+| **Mémoire privée par fils** | `WorkingSet` / `PagefileUsage` | `<= +10 Mo` par processus fils |
+| **Fuites de poignées / mémoire** | 30 seeks H.264 et HEVC | **0 nouvelle fuite** par rapport à la référence (`docs/DECODAGE.md:62-72`) |
+
+**Règle d'arrêt (D10)** : si un indicateur dépasse son seuil lors de D10.0, l'intégration est arrêtée et les chiffres sont soumis à l'utilisateur pour décider (optimisation, ex. pré-chauffage ou ajustement ciblé, ou révision du seuil). Le confinement n'est jamais déployé en silence au-delà du seuil.
+
+---
+
+## 6. Critères d'acceptation (GIVEN / WHEN / THEN)
+
+Données de test fictives uniquement (fichiers canaris `ZZ-TEST-*` dans un répertoire temporaire nettoyé après le test). Chaque critère devient un test automatisé.
+
+- **CD1 (jeton AppContainer sans capacité)** : GIVEN `utsushi-analyze-child.exe` ou `utsushi-decode.exe` lancé par `Supervisor::spawn` WHEN le processus interroge son jeton (`GetTokenInformation` avec `TokenIsAppContainer` et `TokenCapabilities`) THEN `TokenIsAppContainer` vaut `1` et `CapabilityCount` vaut `0`.
+- **CD2 (refus lecture disque par chemin)** *(cas de refus)* : GIVEN un processus fils confiné ayant reçu une poignée de fichier valide par `Open` WHEN il tente d'ouvrir par chemin un autre fichier du disque (`ZZ-TEST-secret.txt` dans `%TEMP%`) ou de rouvrir le même fichier après avoir appelé `GetFinalPathNameByHandle` sur la poignée reçue THEN Windows refuse l'ouverture (`ERROR_ACCESS_DENIED`).
+- **CD3 (refus écriture disque)** *(cas de refus)* : GIVEN un processus fils confiné WHEN il tente de créer ou d'écrire un fichier dans `%TEMP%`, le dossier des exécutables ou le dossier du fichier média, ou d'écrire dans la poignée dupliquée THEN Windows refuse l'opération (`ERROR_ACCESS_DENIED`).
+- **CD4 (refus réseau)** *(cas de refus)* : GIVEN un processus fils confiné et un serveur TCP local en écoute sur `127.0.0.1` WHEN le fils tente d'ouvrir une socket TCP ou UDP et de se connecter THEN Windows refuse l'opération (`WSAEACCES` / erreur de permission) et le serveur ne reçoit aucune connexion.
+- **CD5 (refus accès au principal et au tube d'instance unique)** *(cas de refus)* : GIVEN `utsushi.exe` tenant son tube nommé d'instance unique (`crates/utsushi-app/src/single/server.rs`) et un fils confiné WHEN le fils tente d'ouvrir ce tube nommé ou d'ouvrir le processus principal (`OpenProcess`) THEN Windows refuse l'accès (`ERROR_ACCESS_DENIED`).
+- **CD6 (environnement minimal)** : GIVEN une variable canari `UTSUSHITEST_SECRET` et les variables utilisateur (`USERPROFILE`, `APPDATA`) présentes dans le processus principal WHEN un fils confiné lit son environnement THEN aucune de ces variables n'est visible ; seules les variables système strictement nécessaires sont présentes.
+- **CD7 (chaîne nominale analyse + décodage GPU + partage D3D12)** : GIVEN un fichier MP4 H.264 synthétique et (si l'extension HEVC est présente) un fichier MP4 HEVC synthétique WHEN le principal lance `utsushi-analyze-child` puis `utsushi-decode` confinés THEN la sonde retourne les métadonnées exactes, `utsushi-decode` décode en matériel D3D11 sans retour CPU (D2), le principal importe les poignées de textures NV12 et la fence en D3D12 (`OpenSharedHandle`), la première image a la même empreinte que hors AppContainer, et 30 seeks réussissent sans nouvelle fuite.
+- **CD8 (refus par défaut en cas d'échec du confinement)** *(cas d'erreur)* : GIVEN un échec d'initialisation du profil AppContainer ou de `CreateProcessW` avec `SECURITY_CAPABILITIES` WHEN `Supervisor::spawn` est appelé THEN il renvoie une erreur typée et ne lance **jamais** le processus fils hors AppContainer (aucun repli silencieux non confiné).
+- **CD9 (respect des seuils de performance D10)** : GIVEN le banc de mesure comparatif (section 5) WHEN il est exécuté sur poste avec GPU THEN tous les indicateurs mesurés restent sous les seuils validés.
+- **CD10 (non-régression des garde-fous existants)** : GIVEN un fils confiné en AppContainer WHEN on exécute la suite de tests existante de `utsushi-process` (C8, C13, C14, C15, C17, C34, C35, C36) THEN tous les tests passent sans affaiblir ni désactiver aucun contrôle existant.
+
+---
+
+## 7. Hors périmètre et alternatives écartées
+
+### Hors périmètre
+- Confinement du processus principal `utsushi.exe` (broker).
+- Empaquetage MSIX ou distribution Microsoft Store (AppContainer est utilisé hors paquet MSIX).
+- Confinement macOS (service XPC / sandbox) et Linux (Landlock / seccomp) : traités lors des lots de portage correspondants.
+- Confinement d'éventuels modules/plugins externes (lot séparé F.6, `docs/LOT-FORMATS.md:207`).
+- Modification du protocole IPC v2 ou ajout d'un canal de paquets pour F.2 (traité dans F.2a).
+- Signature de code Authenticode (#20).
+
+### Alternatives écartées
+- **Job object seul (état actuel)** : déjà en place (`crates/utsushi-process/src/job.rs`), tue les fils à la fermeture du principal et bloque les handles UI, mais ne bloque ni la lecture/écriture des fichiers de l'utilisateur ni le réseau (`docs/PROCESSUS.md:74`).
+- **Low Integrity Level (Low IL) seul** : empêche l'écriture sur les objets d'intégrité moyenne, mais laisse la lecture de la quasi-totalité du disque utilisateur et les connexions réseau sortantes ouverts (ne couvre ni la menace 1 en confidentialité ni la menace 7).
+- **Restricted Token sans AppContainer** : configuration fragile avec COM, Media Foundation et les pilotes GPU ; ne dispose pas du SID `ALL APPLICATION PACKAGES` requis par les pilotes et les extensions du Store.
+- **Sandbox tierce (ex. Chromium Sandbox)** : dépendance C++ lourde à maintenir et auditer, alors que les API Win32 AppContainer natives sont déjà exposées par la crate `windows` du workspace sans aucune nouvelle dépendance.
+
+---
+
+## 8. Découpage en sous-lots
+
+```mermaid
+flowchart LR
+  D100["D10.0 Micro-spike GPU/D3D12 + mesures perf"] --> D101["D10.1 Socle utsushi-process + utsushi-analyze-child"]
+  D101 --> D102["D10.2 Confinement utsushi-decode + recette GPU"]
+  D102 --> F2["F.2 Demultiplexeurs MKV / MOV (debloque)"]
+```
+
+| Sous-lot | Objectif et livrable | Effort indicatif | Vérification |
+|---|---|---|---|
+| **D10.0 - Micro-spike de levée de risques et mesures** | Code jetable (`spikes/d10-appcontainer/`), hors binaires livrés : prouver `CreateSharedHandle` (fils AppContainer) -> `DuplicateHandle` -> `ID3D12Device::OpenSharedHandle` (principal), les 5 attributs `CreateProcessW` + environnement minimal + `SetDefaultDllDirectories`, H.264/HEVC (et VP9/AV1 si présents), et produire le rapport chiffré avant/après face aux seuils D10 (**verdict GO / NO-GO**). | 1 à 2 j | Exécution locale sur poste avec GPU ; rapport `spikes/d10-appcontainer/RAPPORT.md`. |
+| **D10.1 - Socle AppContainer + `utsushi-analyze-child.exe`** | Intégrer dans `utsushi-process` le profil AppContainer idempotent (API Win32, sans `icacls`), `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, le bloc d'environnement minimal et le refus par défaut (CD8). Activer sur `utsushi-analyze-child.exe`. | 2 à 3 j | Tests automatisés **en CI Windows (sans GPU)** : CD1, CD2, CD3, CD4, CD5, CD6, CD8, CD10. |
+| **D10.2 - Confinement de `utsushi-decode.exe` + mise à jour doc** | Activer AppContainer (profil dédié) sur `utsushi-decode.exe`, retirer ou isoler `--diag` (`crates/utsushi-media/src/lib.rs:86`), appliquer l'éventuel ajustement `CreateSharedHandle` issu de D10.0, mettre à jour `docs/MODELE-MENACE.md` (lever les « Non vérifié » couverts), `docs/PROCESSUS.md` et `CHANGELOG.md`. | 2 à 3 j | CI verte (tests sans GPU) + validation locale GPU : CD7 (H.264/HEVC, 30 seeks), CD9 (seuils perf), recette `utsushi.exe`. |
+
+**Vie privée (RGPD)** : aucune nouvelle donnée personnelle collectée ni stockée. Les noms de profils AppContainer sont des constantes techniques sans donnée personnelle ; leur suppression à la désinstallation sera documentée. Le confinement renforce la protection des données personnelles en empêchant tout fils compromis de lire les fichiers ou les variables d'environnement de l'utilisateur.
+
+---
+
+## 9. Points à valider par l'utilisateur avant D10.0
+
+1. **Seuils de performance (section 5)** : accord sur les seuils proposés (`+15 ms` lancement chaud, `+20 ms` 1re image, `+5 ms` seek, 0 repli CPU, `+1 pt` CPU, `+10 Mo` RAM) et sur la règle d'arrêt GO/NO-GO en D10.0 ?
+2. **Découpage (section 8)** : accord pour enchaîner D10.0 (micro-spike) -> D10.1 (socle + `utsushi-analyze-child`) -> D10.2 (`utsushi-decode` + GPU) ?
+3. **Mode portable et ACL du dossier exécutable** : hors `Program Files` (ex. archive extraite dans un dossier utilisateur sans ACE `ALL APPLICATION PACKAGES:(RX)`), faut-il que `utsushi.exe` ajoute automatiquement une ACE `(RX)` pour le SID du profil sur le dossier des binaires fils (via API Win32, sans élévation), ou refuser de démarrer en indiquant un message clair ?
+4. **Argument `--diag <fichier>` de `utsushi-decode`** (`crates/utsushi-media/src/lib.rs:86`) : le passer derrière une fonctionnalité de compilation de développement (absent du binaire livré) ou le supprimer ?
+
+---
+
+## 10. Non vérifié dans ce cadrage
+
+- Le partage de textures GPU NV12 et de fences (`CreateSharedHandle` -> `DuplicateHandle` -> `ID3D12Device::OpenSharedHandle`) depuis un processus en AppContainer sans capacité (objet principal de **D10.0**).
+- La compatibilité des 5 attributs `CreateProcessW` simultanés avec `DETACHED_PROCESS` et un bloc d'environnement minimal (objet de **D10.0**).
+- Le comportement sur **Windows 10** et sur d'autres pilotes GPU (Intel, AMD) : les mesures antérieures (`spikes/s12a-poignee/RAPPORT.md`, `docs/SPIKE-F2.md`) proviennent d'un seul poste Windows 11 avec GPU NVIDIA RTX 5070 Ti.
+- Le fonctionnement des extensions du Microsoft Store autres que HEVC (VP9, AV1) sous AppContainer hors paquet MSIX.
+- Le surcoût exact du confinement sur un lancement à chaud avec profil persistant (objet de **D10.0**).
