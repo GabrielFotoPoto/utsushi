@@ -23,16 +23,16 @@ fn given_la_version_courante_when_on_la_lit_then_c_est_la_3() {
 }
 
 /// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 2, avant
-/// `StatsReply`) WHEN le principal (version 3) la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
+/// `StatsReply` et `container`) WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 2, u16::MAX] {
+    for version in [0u16, 1, 2, 4, u16::MAX] {
         for role in [1u8, 2, 3] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");
         }
     }
-    let frame = trame_brute(1, &charge_hello(3, 3));
+    let frame = trame_brute(1, &charge_hello(PROTOCOL_VERSION, 3));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Decode })));
 }
 
@@ -84,7 +84,8 @@ fn given_un_seek_tronque_ou_avec_des_octets_en_trop_when_lu_then_refuse() {
 
 /// Une sonde à `n` pistes et `m` chapitres dont la trame est écrite à la main (l'encodeur refuserait).
 fn sonde_forgee(pistes: u8, chapitres: u8, titre: &[u8]) -> Vec<u8> {
-    let mut charge = 10_000u64.to_le_bytes().to_vec();
+    let mut charge = vec![1u8]; // Container::Mp4
+    charge.extend_from_slice(&10_000u64.to_le_bytes());
     charge.push(0); // pas de vidéo
     charge.push(pistes);
     for _ in 0..pistes {
@@ -112,7 +113,8 @@ fn given_une_sonde_forgee_dans_les_bornes_when_lue_then_acceptee() {
 #[test]
 fn given_plus_de_pistes_que_la_borne_when_la_sonde_est_lue_ou_encodee_then_refusee() {
     // Sur le fil : refus dès le compte, sans lire les pistes (la trame n'en contient aucune).
-    let mut charge = 10_000u64.to_le_bytes().to_vec();
+    let mut charge = vec![1u8];
+    charge.extend_from_slice(&10_000u64.to_le_bytes());
     charge.extend_from_slice(&[0, MAX_TRACKS + 1]);
     assert_eq!(lire(&trame_brute(3, &charge)), Err(IpcError::InvalidField("tracks")));
     assert_eq!(lire(&sonde_forgee(255, 0, b"")), Err(IpcError::InvalidField("tracks")));
@@ -124,7 +126,8 @@ fn given_plus_de_pistes_que_la_borne_when_la_sonde_est_lue_ou_encodee_then_refus
 
 #[test]
 fn given_plus_de_chapitres_que_la_borne_when_la_sonde_est_lue_ou_encodee_then_refusee() {
-    let mut charge = 10_000u64.to_le_bytes().to_vec();
+    let mut charge = vec![1u8];
+    charge.extend_from_slice(&10_000u64.to_le_bytes());
     charge.extend_from_slice(&[0, 0, MAX_CHAPTERS as u8 + 1]);
     assert_eq!(lire(&trame_brute(3, &charge)), Err(IpcError::InvalidField("chapters")));
     assert_eq!(lire(&sonde_forgee(0, 255, b"")), Err(IpcError::InvalidField("chapters")));
@@ -156,7 +159,8 @@ fn given_un_titre_trop_long_when_construit_ou_lu_then_refuse() {
     assert!(Title::new(&"é".repeat(32)).is_ok());
     assert!(Title::new(&"é".repeat(33)).is_err());
     // Sur le fil : la longueur annoncée est contrôlée avant de lire le texte.
-    let mut charge = 10_000u64.to_le_bytes().to_vec();
+    let mut charge = vec![1u8];
+    charge.extend_from_slice(&10_000u64.to_le_bytes());
     charge.extend_from_slice(&[0, 1, 2, b'f', b'r', b'a', MAX_TITLE_LEN as u8 + 1]);
     assert_eq!(lire(&trame_brute(3, &charge)), Err(IpcError::InvalidField("title")));
     assert_eq!(lire(&sonde_forgee(1, 0, trop_long.as_bytes())), Err(IpcError::InvalidField("title")));
@@ -249,11 +253,13 @@ fn given_une_langue_invalide_when_validee_ou_lue_then_refusee() {
 
 #[test]
 fn given_un_genre_de_piste_ou_un_drapeau_video_inconnu_when_lu_then_refuse() {
-    let mut charge = 10_000u64.to_le_bytes().to_vec();
+    let mut charge = vec![1u8];
+    charge.extend_from_slice(&10_000u64.to_le_bytes());
     charge.extend_from_slice(&[2]); // drapeau vidéo ni 0 ni 1
     assert_eq!(lire(&trame_brute(3, &charge)), Err(IpcError::InvalidField("video")));
     for genre in [0u8, 5, 255] {
-        let mut charge = 10_000u64.to_le_bytes().to_vec();
+        let mut charge = vec![1u8];
+        charge.extend_from_slice(&10_000u64.to_le_bytes());
         charge.extend_from_slice(&[0, 1, genre, b'f', b'r', b'a', 0]);
         assert_eq!(lire(&trame_brute(3, &charge)), Err(IpcError::InvalidField("track_kind")), "genre {genre}");
     }
@@ -265,6 +271,7 @@ fn given_un_genre_de_piste_ou_un_drapeau_video_inconnu_when_lu_then_refuse() {
 #[test]
 fn given_une_sonde_sans_video_when_encodee_puis_decodee_then_elle_est_acceptee_et_identique() {
     let audio = ProbeInfo {
+        container: Container::Mp4,
         duration_ms: 180_000,
         video: None,
         tracks: vec![TrackInfo { kind: TrackKind::Audio, language: Some(*b"eng"), title: titre("") }],
@@ -273,7 +280,13 @@ fn given_une_sonde_sans_video_when_encodee_puis_decodee_then_elle_est_acceptee_e
     let msg = Message::Probe(audio);
     assert_eq!(msg.validate(), Ok(()));
     assert_eq!(decode_frame(&trame(&msg)[4..]).unwrap(), msg);
-    let sans_rien = Message::Probe(ProbeInfo { duration_ms: 0, video: None, tracks: vec![], chapters: vec![] });
+    let sans_rien = Message::Probe(ProbeInfo {
+        container: Container::Unknown,
+        duration_ms: 0,
+        video: None,
+        tracks: vec![],
+        chapters: vec![],
+    });
     assert_eq!(decode_frame(&trame(&sans_rien)[4..]).unwrap(), sans_rien);
 }
 
@@ -283,7 +296,13 @@ fn given_une_sonde_sans_video_when_la_session_la_recoit_then_elle_est_livree() {
     s.send(&Message::Hello { role: Role::Main }).unwrap();
     s.receive(&Message::Hello { role: Role::Analyze }).unwrap();
     s.send(&Message::Open { epoch: 1, file_handle: 0x1A4, start_us: 0 }).unwrap();
-    let audio = Message::Probe(ProbeInfo { duration_ms: 1, video: None, tracks: vec![], chapters: vec![] });
+    let audio = Message::Probe(ProbeInfo {
+        container: Container::Mp4,
+        duration_ms: 1,
+        video: None,
+        tracks: vec![],
+        chapters: vec![],
+    });
     assert_eq!(s.receive(&audio), Ok(Verdict::Deliver));
     assert_eq!(s.state(), State::Done);
 }

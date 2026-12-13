@@ -1,6 +1,6 @@
 # Protocole IPC d'Utsushi (version 3)
 
-Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
+Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
 ## Trame
 
@@ -16,7 +16,7 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 |---|---|---|---|---|
 | 1 | `Hello { role }` | les deux | marqueur `UTSU` (4), version u16, rôle u8 (1 principal, 2 analyse, 3 décodage) | 12 |
 | 2 | `Open { epoch, file_handle, start_us }` | principal vers fils, **une seule fois** | u32, u64, i64 | 25 |
-| 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 16 à 13 791 |
+| 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 17 à 13 792 |
 | 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), **format de pixel u8, SAR (u16, u16), rotation u8**, nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 52 à 235 |
 | 5 | `FrameReady { epoch, slot, fence_val, pts_us }` | décodage vers principal | u32, u32, u64, i64 | 29 |
 | 6 | `FrameRelease { epoch, slot, fence_val }` | principal vers décodage | u32, u32, u64 | 21 |
@@ -30,11 +30,12 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
-**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`) : le texte lisible est choisi par le principal.
+**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`, `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`) : le texte lisible est choisi par le principal.
 
 ### Sonde (`Probe`)
 
 ```
+conteneur u8 (0 inconnu, 1 MP4, 2 MOV, 3 MKV, 4 WebM, 5 OGG, 6 WAV, 7 FLAC, 8 MP3, 9 AVI, 10 MPEG-TS)
 durée ms u64
 vidéo u8 : 0 = aucune piste vidéo (audio seul), 1 = suivi de
     largeur u32, hauteur u32, codec u8, format de pixel u8, SAR (u16 u16), rotation u8
@@ -69,7 +70,7 @@ Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'ém
 
 ## Version
 
-La version (u16, aujourd'hui **2**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **3**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -134,7 +135,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ## Historique des versions
 
-- **3** (sous-lot 2.16) : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu).
+- **3** : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu, sous-lot 2.16) ; champ `container` (`Container`) dans `ProbeInfo`, extension de `Codec` (VP8, MPEG-2 et codecs audio de base : AAC, FLAC, Vorbis, Opus, MP3, PCM, ALAC, AC-3, E-AC-3), nouveaux codes d'erreur distincts `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed` (sous-lot F.1).
 - **2** (sous-lot 2.1) : `Seek` distinct d'`Open` (mode précis ou image clé), un seul `Open`, format de pixel, SAR et rotation dans la sonde et le pool, sonde sans vidéo (audio seul), pistes et chapitres titrés, `MAX_FRAME_LEN` relevé à 16 Kio pour la sonde seule, messages `Step`, `Rate` et `Stats` réservés, code d'erreur `NotSupported`.
 - **1** (sous-lot 1.2) : première version.
 

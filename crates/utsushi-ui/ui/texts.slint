@@ -89,6 +89,9 @@ export global Texts {
         if (kind == "incompatible") { return @tr("" => "Composant incompatible"); }
         if (kind == "folder-unreadable") { return @tr("" => "Dossier illisible"); }
         if (kind == "location-failed") { return @tr("" => "Emplacement impossible à ouvrir"); }
+        if (kind == "system-extension-missing") { return @tr("" => "Extension système requise"); }
+        if (kind == "unsupported-profile") { return @tr("" => "Profil ou matériel incompatible"); }
+        if (kind == "decoder-failed") { return @tr("" => "Échec du décodeur système"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -107,6 +110,9 @@ export global Texts {
         if (kind == "incompatible") { return @tr("" => "Un composant d'Utsushi n'est pas de la même version que le lecteur : il a été arrêté. Utsushi reste utilisable. Réinstallez ou mettez à jour Utsushi, puis rouvrez le fichier."); }
         if (kind == "folder-unreadable") { return @tr("" => "Utsushi ne peut pas lire le dossier de ce fichier pour trouver le suivant ou le précédent. Le fichier reste ouvert."); }
         if (kind == "location-failed") { return @tr("" => "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."); }
+        if (kind == "system-extension-missing") { return @tr("" => "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."); }
+        if (kind == "unsupported-profile") { return @tr("" => "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."); }
+        if (kind == "decoder-failed") { return @tr("" => "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 

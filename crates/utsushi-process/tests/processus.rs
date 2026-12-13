@@ -279,6 +279,22 @@ fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible()
     expect_message(&mut healthy, Kind::Hello);
 }
 
+// C44 (ancien fils) : un fils d'une version antérieure peut quitter après lecture du Hello v3 sans rien écrire
+// sur sa sortie ; le principal voit une fin de flux en attente de Hello et doit remonter une incompatibilité.
+#[test]
+fn a_child_that_exits_without_replying_to_hello_is_reported_as_incompatible() {
+    for (peer, role_arg) in [(Peer::Analyze, "analyze"), (Peer::Decode, "decode")] {
+        let mut child = spawn("exit-on-hello", &["--role", role_arg], peer, Timeouts::default());
+        let pid = child.pid();
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert!(failure.is_incompatible(), "{peer:?} : {failure:?} devrait être incompatible");
+        assert!(failure.user_message().contains("incompatible"), "{}", failure.user_message());
+        assert!(process_gone(pid), "le fils {peer:?} est encore vivant");
+    }
+    let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut healthy, Kind::Hello);
+}
+
 // C46. GIVEN un `Seek` avant l'`Open`, avant l'annonce du pool ou sous une époque non croissante WHEN le principal
 // l'envoie THEN il est refusé avant d'être émis et le fils n'est pas touché.
 #[test]

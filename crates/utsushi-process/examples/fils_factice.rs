@@ -93,6 +93,12 @@ fn main() {
     if options.mode == "silent-handshake" {
         park();
     }
+    if options.mode == "exit-on-hello" {
+        // Simule un ancien fils (ex. v2) qui lit le Hello v3 du principal et quitte sans répondre.
+        let _ = read_message(&mut input);
+        let code = if options.role == Role::Analyze { 3 } else { 1 };
+        std::process::exit(code);
+    }
     // Poignée de main : on lit celle du principal avant de répondre.
     let hello = expect(read_message(&mut input).expect("lecture du Hello"));
     assert_eq!(hello, Message::Hello { role: Role::Main });

@@ -19,8 +19,8 @@ mod session;
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
 pub use error::IpcError;
 pub use message::{
-    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
-    SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
+    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
 };
 pub use session::{Peer, Session, State, Verdict};
 

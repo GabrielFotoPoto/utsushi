@@ -268,10 +268,17 @@ impl Child {
     }
 
     /// Le tube est fermé : le fils s'est arrêté (code de sortie), ou il tourne encore (tué).
+    /// Si le fils quitte avant d'avoir répondu au `Hello` du principal (hors erreur d'usage code 2),
+    /// il s'agit typiquement d'une version antérieure du protocole qui a rejeté notre `Hello`.
     fn lost(&mut self) -> Failure {
-        let failure = match launch::exit_code(&self.process, EXIT_WAIT_MS) {
-            Some(code) => Failure::Exited(code),
-            None => Failure::Lost,
+        let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
+        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
+            Failure::IncompatibleHandshake(code)
+        } else {
+            match code {
+                Some(code) => Failure::Exited(code),
+                None => Failure::Lost,
+            }
         };
         self.fail(failure)
     }

@@ -54,8 +54,42 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Codec vidéo reconnu par la sonde (information, pas une promesse de lecture).
-    Codec { Unknown = 0, H264 = 1, Hevc = 2, Av1 = 3, Vp9 = 4 }
+    /// Conteneur identifié par signature d'en-tête dans la sonde (jamais par l'extension seule, CF1).
+    Container {
+        Unknown = 0,
+        Mp4 = 1,
+        Mov = 2,
+        Mkv = 3,
+        WebM = 4,
+        Ogg = 5,
+        Wav = 6,
+        Flac = 7,
+        Mp3 = 8,
+        Avi = 9,
+        MpegTs = 10,
+    }
+}
+
+wire_enum! {
+    /// Codec reconnu par la sonde (vidéo ou audio ; information, pas une promesse de lecture).
+    Codec {
+        Unknown = 0,
+        H264 = 1,
+        Hevc = 2,
+        Av1 = 3,
+        Vp9 = 4,
+        Vp8 = 5,
+        Mpeg2 = 6,
+        Aac = 7,
+        Flac = 8,
+        Vorbis = 9,
+        Opus = 10,
+        Mp3 = 11,
+        Pcm = 12,
+        Alac = 13,
+        Ac3 = 14,
+        Eac3 = 15,
+    }
 }
 
 wire_enum! {
@@ -75,6 +109,12 @@ wire_enum! {
         Internal = 7,
         /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate` réservés).
         NotSupported = 8,
+        /// Extension système codec absente confirmée (ex. HEVC, AV1, VP9, MPEG-2 ; sans téléchargement auto, D-F6).
+        SystemExtensionMissing = 9,
+        /// Profil vidéo ou matériel GPU incompatible avec le décodage matériel sans retour CPU (D2).
+        UnsupportedProfile = 10,
+        /// Échec du décodeur système / MFT, distinct d'une extension absente ou d'un média corrompu.
+        DecoderFailed = 11,
     }
 }
 
@@ -218,9 +258,11 @@ pub struct VideoInfo {
     pub rotation: Rotation,
 }
 
-/// Sonde du processus d'analyse : champs numériques bornés et titres assainis (C19, C47).
+/// Sonde du processus d'analyse : champs numériques bornés et titres assainis (C19, C47, CF1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeInfo {
+    /// Conteneur identifié par signature d'en-tête.
+    pub container: Container,
     pub duration_ms: u64,
     /// `None` : aucune piste vidéo (fichier audio seul), ce qui n'est pas une erreur du contrat.
     pub video: Option<VideoInfo>,

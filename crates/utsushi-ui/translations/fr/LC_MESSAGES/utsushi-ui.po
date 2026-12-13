@@ -148,6 +148,15 @@ msgstr "L'affichage a rencontré une erreur"
 msgid "Erreur interne"
 msgstr "Erreur interne"
 
+msgid "Extension système requise"
+msgstr "Extension système requise"
+
+msgid "Profil ou matériel incompatible"
+msgstr "Profil ou matériel incompatible"
+
+msgid "Échec du décodeur système"
+msgstr "Échec du décodeur système"
+
 msgid "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."
 msgstr "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."
 
@@ -186,6 +195,15 @@ msgstr "La carte graphique n'a pas pu afficher l'image. Rouvrez le fichier pour 
 
 msgid "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
 msgstr "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre."
+
+msgid "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."
+msgstr "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."
+
+msgid "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."
+msgstr "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."
+
+msgid "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
 
 msgid "Préférences"
 msgstr "Préférences"
