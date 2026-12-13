@@ -174,7 +174,19 @@ fn given_resume_and_recents_off_when_a_file_is_played_then_no_data_file_is_creat
     env.put_prefs(prefs);
     env.session(6);
     assert_eq!(env.names(), ["preferences.toml"], "C26 : ni reprise, ni récents, ni clé");
-    assert_eq!(env.read("preferences.toml"), prefs.as_bytes(), "préférences intactes");
+    // La fermeture retient la place de la fenêtre (2.6, D18) : le fichier passe en version 2, les réglages restent.
+    let after = String::from_utf8(env.read("preferences.toml")).expect("texte");
+    assert!(
+        after.contains(
+            "resume = false
+"
+        ) && after.contains(
+            "recents = false
+"
+        ),
+        "{after}"
+    );
+    assert!(!prefs.is_empty() && after.contains("window_x = "), "{after}");
 }
 
 #[test]

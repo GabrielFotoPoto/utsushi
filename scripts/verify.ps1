@@ -20,6 +20,7 @@ Invoke-Step 'construction des fils' { cargo build --workspace --locked }
 Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
 # Donnees locales de bout en bout (sous-lot 1.9) : le vrai utsushi.exe avec %LOCALAPPDATA% redirige, puis le dialogue d'ouverture et le dossier Recent de Windows (C26 : sort en le disant si le suivi des documents recents est coupe).
 Invoke-Step 'donnees de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test donnees -- --ignored --test-threads=1 }
+Invoke-Step 'fenetre de bout en bout (GPU, fils, fenetres reelles)' { cargo test -p utsushi-app --locked --test fenetre -- --ignored --test-threads=1 }
 Invoke-Step 'dialogue et Documents recents' { cargo test -p utsushi-app --locked --test dialogue_recent -- --ignored --nocapture }
 # Instance unique (sous-lot 2.2) : deux vrais processus, fenetres reelles pendant une dizaine de secondes.
 Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test instance_unique_e2e -- --ignored --test-threads=1 }

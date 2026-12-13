@@ -52,6 +52,9 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
 | Échap | quitte le plein écran | plein écran |
+| Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
+| Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
+| Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
 Ces quatre actions agissent sur le fichier affiché (champ `file` d'`App`, qui survit à la fin du flux) et ne font rien sans vidéo ou sous un panneau. Une erreur de dossier illisible ou d'emplacement impossible s'affiche **par-dessus** la vidéo ouverte (`Model::report`) : lecture en pause, Échap revient à la vidéo. Vérification manuelle de l'Explorateur (elle ouvre une fenêtre) : `cargo test -p utsushi-app --lib -- --ignored explorer_shows`, puis lire `FocusedItem` de la fenêtre par `Shell.Application`.

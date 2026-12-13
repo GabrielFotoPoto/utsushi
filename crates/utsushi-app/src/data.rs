@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
-    Theme, default_dir, resume::MAX_POSITION_SECS,
+    Theme, WindowPlacement, default_dir, resume::MAX_POSITION_SECS,
 };
 
 /// En deçà de cette position, une reprise n'est ni gardée ni proposée (le début du fichier suffit).
@@ -47,6 +47,12 @@ pub fn on_leave(position_us: i64, duration_us: i64, ended: bool) -> Leave {
     }
 }
 
+/// Le lecteur s'ouvre en plein écran : par la préférence, ou par `--fullscreen`, qui l'emporte (C89). L'option n'a pas
+/// de contraire : une case décochée ne peut pas annuler la ligne de commande.
+pub fn starts_fullscreen(command_line: bool, prefs: &Preferences) -> bool {
+    command_line || prefs.start_fullscreen
+}
+
 /// Un réglage modifié dans le panneau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -56,6 +62,10 @@ pub enum Change {
     Resume(bool),
     Recents(bool),
     Private(bool),
+    /// Fenêtre au-dessus des autres (sous-lot 2.6, C88).
+    AlwaysOnTop(bool),
+    /// Plein écran au démarrage (sous-lot 2.6, C89).
+    StartFullscreen(bool),
 }
 
 impl Change {
@@ -88,6 +98,8 @@ impl Change {
             "resume" => flag().map(Change::Resume),
             "recents" => flag().map(Change::Recents),
             "private" => flag().map(Change::Private),
+            "always-on-top" => flag().map(Change::AlwaysOnTop),
+            "start-fullscreen" => flag().map(Change::StartFullscreen),
             _ => None,
         }
     }
@@ -100,6 +112,8 @@ impl Change {
             Change::Resume(on) => prefs.resume = on,
             Change::Recents(on) => prefs.recents = on,
             Change::Private(on) => prefs.private_mode = on,
+            Change::AlwaysOnTop(on) => prefs.always_on_top = on,
+            Change::StartFullscreen(on) => prefs.start_fullscreen = on,
         }
     }
 }
@@ -319,6 +333,13 @@ impl Data {
             Ok(outcome) => saved(outcome),
             Err(_) => Saved::Failed,
         }
+    }
+
+    /// La fenêtre se ferme : sa position et sa taille sont retenues pour la prochaine ouverture, sans case à cocher
+    /// (D18). Rien n'est écrit en mode privé, sans dossier de données, ni avant l'acquittement du message de première
+    /// utilisation (C87). `true` : le fichier a été écrit.
+    pub fn remember_window(&mut self, placement: WindowPlacement) -> bool {
+        self.store.as_mut().is_some_and(|store| store.remember_window(placement).unwrap_or(false))
     }
 
     /// « Compris » : le message de première utilisation ne reviendra plus (le fichier de préférences est écrit).
@@ -615,6 +636,87 @@ mod tests {
         assert_eq!(on_leave(week + 60 * SECOND, week * 2, false), Leave::Forget, "au-delà de la borne du stockage");
     }
 
+    // --- Fenêtre (sous-lot 2.6) : C87, C89 ---
+
+    fn placement() -> WindowPlacement {
+        WindowPlacement { x: -1920, y: 40, width: 1280, height: 720 }
+    }
+
+    #[test]
+    fn given_the_window_settings_of_the_panel_when_translated_then_both_boxes_are_known_and_other_values_are_refused() {
+        assert_eq!(Change::from_panel("always-on-top", 1), Some(Change::AlwaysOnTop(true)));
+        assert_eq!(Change::from_panel("always-on-top", 0), Some(Change::AlwaysOnTop(false)));
+        assert_eq!(Change::from_panel("start-fullscreen", 1), Some(Change::StartFullscreen(true)));
+        for (name, value) in [("always-on-top", 2), ("start-fullscreen", -1), ("window-zoom", 1), ("zoom", 1)] {
+            assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
+        }
+    }
+
+    #[test]
+    fn given_always_on_top_chosen_when_the_player_is_relaunched_then_it_is_found_and_private_mode_keeps_it_in_memory_only()
+     {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.apply(Change::AlwaysOnTop(true)), Saved::Written);
+        assert_eq!(data.apply(Change::StartFullscreen(true)), Saved::Written);
+        let again = dir.data(NOW).preferences();
+        assert!(again.always_on_top && again.start_fullscreen);
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        assert_eq!(private.apply(Change::AlwaysOnTop(true)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(private.preferences().always_on_top, "appliqué à la session");
+        assert!(quiet.names().is_empty(), "mode privé : rien n'est écrit {:?}", quiet.names());
+    }
+
+    #[test]
+    fn c87_given_the_private_mode_when_the_window_is_moved_then_closed_then_nothing_is_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Private(true));
+        assert!(!data.remember_window(placement()));
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
+    }
+
+    #[test]
+    fn given_no_data_folder_when_the_window_is_closed_then_nothing_is_written_and_nothing_fails() {
+        let mut data = Data::from_dir(Err(StoreError::NoDataDir), NOW);
+        assert!(data.storage_unavailable());
+        assert!(!data.remember_window(placement()));
+    }
+
+    #[test]
+    fn given_the_first_use_acknowledged_when_the_window_is_closed_then_its_place_is_kept_for_the_next_start_and_only_when_it_changed()
+     {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(!data.remember_window(placement()), "avant l'acquittement du message de première utilisation");
+        assert!(dir.names().is_empty());
+        data.acknowledge_first_use();
+        assert_eq!(dir.data(NOW).preferences().window, Some(placement()), "l'acquittement écrit la place retenue");
+        let before = dir.read("preferences.toml");
+        assert!(!data.remember_window(placement()), "même place : rien à réécrire");
+        assert_eq!(dir.read("preferences.toml"), before);
+        let moved = WindowPlacement { x: 10, ..placement() };
+        assert!(data.remember_window(moved));
+        assert_eq!(dir.data(NOW).preferences().window, Some(moved));
+    }
+
+    #[test]
+    fn c89_given_the_preference_or_the_command_line_when_the_player_starts_then_it_opens_in_fullscreen_and_the_command_line_wins()
+     {
+        let on = Preferences { start_fullscreen: true, ..Preferences::default() };
+        let off = Preferences::default();
+        assert!(starts_fullscreen(false, &on), "la préférence suffit");
+        assert!(
+            starts_fullscreen(true, &off),
+            "la ligne de commande suffit : --fullscreen l'emporte sur une case décochée"
+        );
+        assert!(starts_fullscreen(true, &on));
+        assert!(!starts_fullscreen(false, &off));
+    }
+
     // --- Réglages du panneau (C31) ---
 
     #[test]
@@ -860,7 +962,7 @@ mod tests {
         let mut data = dir.data(NOW);
         assert_eq!(data.replace_faulty_file(NOW), Saved::Written);
         assert_eq!(fault_code(data.fault()), 0);
-        assert!(contains(&dir.read("preferences.toml"), "version = 1"));
+        assert!(contains(&dir.read("preferences.toml"), "version = 2"));
         let _ = data.on_started(&film(), DURATION, NOW);
         assert!(dir.names().contains(&"recent.dat".to_owned()));
     }

@@ -119,6 +119,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     the_excluded_folders_section_is_driven_by_keys(&main);
     the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
+    the_minimal_view_shows_the_video_alone_and_keeps_the_error_reachable(&main);
     languages_switch_hot_and_never_show_an_empty_text(&main);
     the_goto_texts_follow_the_language(&main);
 }
@@ -486,6 +487,32 @@ fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
 }
 
 // --- C23 ---------------------------------------------------------------------------------------------------------
+
+/// C90 : la vue minimale n'a ni barre ni ligne d'état (aucun arrêt de focus), le focus revient à la fenêtre quand
+/// elle s'active, et une erreur garde ses boutons avec « Quitter la vue minimale » en plus.
+fn the_minimal_view_shows_the_video_alone_and_keeps_the_error_reachable(main: &MainWindow) {
+    main.set_screen(2);
+    main.invoke_focus_window();
+    while focused_main(main) != "play-pause" {
+        press(main.window(), Key::Tab);
+    }
+    main.set_minimal(true);
+    settle();
+    assert_eq!(focused_main(main), "window", "le contrôle de la barre disparaît : le focus revient à la fenêtre");
+    assert!(tab_cycle(main, 10).is_empty(), "vue minimale : ni barre ni panneau, aucun arrêt de focus");
+
+    main.set_error_kind(ErrorKind::Corrupt.id().into());
+    main.set_screen(3);
+    assert_eq!(
+        tab_cycle(main, 10),
+        ["open-other", "dismiss-error", "exit-minimal"],
+        "une erreur reste affichée avec ses boutons et celui qui quitte la vue"
+    );
+
+    main.set_minimal(false);
+    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open", "preferences"], "vue normale rétablie");
+    main.set_screen(0);
+}
 
 fn texts_start_in_french(main: &MainWindow) {
     let texts = main.global::<Texts>();
