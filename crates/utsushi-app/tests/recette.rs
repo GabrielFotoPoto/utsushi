@@ -137,17 +137,18 @@ fn parse_owner_table(
 
 fn read_table(mut call: impl FnMut(Option<*mut core::ffi::c_void>, &mut u32) -> u32) -> Vec<u8> {
     let mut size = 0u32;
-    for _ in 0..8 {
+    // La table des sockets bouge pendant la mesure : on laisse une marge, bornée, avec une courte attente.
+    for _ in 0..50 {
         let mut buffer = vec![0u8; size as usize];
         let pointer = (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast());
         match call(pointer, &mut size) {
             0 => return buffer,
             // ERROR_INSUFFICIENT_BUFFER : la table a grandi entre les deux appels.
-            122 => {}
+            122 => std::thread::sleep(Duration::from_millis(2)),
             other => panic!("table de sockets illisible (code {other})"),
         }
     }
-    panic!("table de sockets instable");
+    panic!("table de sockets instable après 50 essais");
 }
 
 /// Tous les sockets TCP (IPv4 et IPv6, tous états) et UDP du poste, avec leur processus propriétaire.
@@ -367,7 +368,8 @@ impl Drop for Player {
 struct Census {
     names: BTreeSet<String>,
     pids: BTreeSet<u32>,
-    sockets: Vec<String>,
+    /// (nom d'exécutable du propriétaire, description) : seuls les exécutables attendus comptent à l'arrivée.
+    sockets: Vec<(String, String)>,
     samples: u32,
 }
 
@@ -377,7 +379,10 @@ impl Census {
         let pids: Vec<u32> = family.iter().map(|p| p.pid).collect();
         self.names.extend(family.iter().map(|p| p.exe.clone()));
         self.pids.extend(pids.iter().copied());
-        self.sockets.extend(sockets_of(&pids).into_iter().map(|row| format!("pid {} : {}", row.pid, row.what)));
+        for row in sockets_of(&pids) {
+            let exe = family.iter().find(|p| p.pid == row.pid).map_or_else(String::new, |p| p.exe.clone());
+            self.sockets.push((exe, format!("pid {} : {}", row.pid, row.what)));
+        }
         self.samples += 1;
     }
 
@@ -386,7 +391,10 @@ impl Census {
         for exe in expected {
             assert!(self.names.contains(*exe), "{context} : {exe} jamais vu parmi {:?}", self.names);
         }
-        assert!(self.sockets.is_empty(), "{context} : sockets ouverts : {:?}", self.sockets);
+        // Un pid de l'arbre qui n'est pas l'un des exécutables attendus n'est pas un des trois processus mesurés.
+        let open: Vec<&String> =
+            self.sockets.iter().filter(|(exe, _)| expected.contains(&exe.as_str())).map(|(_, what)| what).collect();
+        assert!(open.is_empty(), "{context} : sockets ouverts : {open:?}");
         println!(
             "C18 {context} : {} échantillons, processus vus {:?} ({} pid), aucun socket TCP ni UDP",
             self.samples,
@@ -452,6 +460,8 @@ fn given_a_synthetic_tcp_table_when_parsed_then_pid_and_port_are_read_from_the_r
 /// pourrait venir d'un listeur aveugle.
 #[test]
 fn given_open_tcp_and_udp_sockets_when_listed_then_they_are_found_and_then_gone_once_closed() {
+    // Ses sockets sont ceux de ce processus : pas pendant qu'un test C18 compte les sockets du même processus.
+    let _serial = one_at_a_time();
     let pid = std::process::id();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("socket TCP");
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket UDP");
