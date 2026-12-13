@@ -15,6 +15,9 @@ pub enum Failure {
     Reported(ErrorCode),
     /// Le fils s'est arrêté seul ; le code de sortie est conservé.
     Exited(u32),
+    /// Le fils a fermé le tube (ou quitté) avant de répondre au `Hello` du principal :
+    /// comportement typique d'un fils d'une version antérieure du protocole qui rejette le `Hello`.
+    IncompatibleHandshake(Option<u32>),
     /// Le tube s'est fermé alors que le fils tournait encore : il a été tué.
     Lost,
     /// Pas de poignée de main dans le délai.
@@ -33,13 +36,16 @@ impl Failure {
     /// Le fils parle une autre version du protocole (ou un autre protocole) : un composant d'une autre
     /// livraison, pas une faute du fichier. Aucune négociation (D11) : le fils est arrêté et l'erreur est typée.
     pub fn is_incompatible(&self) -> bool {
-        matches!(self, Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic))
+        matches!(
+            self,
+            Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic) | Failure::IncompatibleHandshake(_)
+        )
     }
 
     /// Texte à afficher à l'utilisateur. Le détail technique reste dans `Debug` et le journal.
     pub fn user_message(&self) -> &'static str {
         match self {
-            Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic) => {
+            Failure::Ipc(IpcError::UnsupportedVersion(_) | IpcError::BadMagic) | Failure::IncompatibleHandshake(_) => {
                 "Un composant de lecture est incompatible avec cette version d'Utsushi."
             }
             Failure::Ipc(_) => "Le processus de lecture a envoyé des données invalides et a été arrêté.",
@@ -63,6 +69,9 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::LimitExceeded => "Le fichier dépasse les limites prises en charge.",
         ErrorCode::Internal => "Le processus de lecture a rencontré une erreur interne.",
         ErrorCode::NotSupported => "Le processus de lecture ne prend pas encore en charge cette commande.",
+        ErrorCode::SystemExtensionMissing => "Une extension système requise pour ce format n'est pas installée.",
+        ErrorCode::UnsupportedProfile => "Ce profil vidéo n'est pas pris en charge par la carte graphique.",
+        ErrorCode::DecoderFailed => "Le décodeur système n'a pas pu traiter ce flux.",
     }
 }
 
@@ -85,6 +94,7 @@ mod tests {
             Failure::Ipc(IpcError::UnsupportedVersion(1)),
             Failure::Ipc(IpcError::BadMagic),
             Failure::Exited(3),
+            Failure::IncompatibleHandshake(Some(3)),
             Failure::Lost,
             Failure::HandshakeTimeout,
             Failure::ProbeTimeout,
