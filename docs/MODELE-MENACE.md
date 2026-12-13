@@ -15,7 +15,7 @@ Statut : première version courte, écrite avant tout code (2026-12-10), **revue
 
 Toute donnée venant d'un fichier ou d'un dossier est considérée comme hostile.
 
-- **Fichiers média** (MP4, MKV, flux audio et vidéo) : conteneurs et flux mal formés, tailles annoncées fausses, boucles, fichiers énormes.
+- **Fichiers média** (MP4, MOV, MKV, WebM, OGG, WAV, FLAC, MP3, AVI, MPEG-TS, flux audio et vidéo, tags ID3/Vorbis) : conteneurs et flux mal formés, tailles annoncées fausses, boucles, profondeur d'imbrication excessive, index démesurés, fichiers énormes.
 - **Sous-titres** : SRT, WebVTT et surtout **ASS** (langage de style et de mise en page : polices, dessins vectoriels, balises imbriquées), externes ou intégrés.
 - **Polices embarquées dans les fichiers MKV** : les analyseurs de polices sont une source connue de failles.
 - **Thèmes** : fichiers de données fournis par des tiers.
