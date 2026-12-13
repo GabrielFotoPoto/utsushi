@@ -255,7 +255,7 @@ fn hostile_frames_kill_the_child() {
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
     hostile_case("version", IpcError::UnsupportedVersion(1));
-    hostile_case("version-future", IpcError::UnsupportedVersion(3));
+    hostile_case("version-future", IpcError::UnsupportedVersion(4));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
@@ -264,7 +264,7 @@ fn hostile_frames_kill_the_child() {
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 1u16), ("version-future", 3)] {
+    for (kind, version) in [("version", 1u16), ("version-future", 4)] {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());
@@ -275,6 +275,22 @@ fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible()
     }
     assert!(!Failure::Ipc(IpcError::Truncated).is_incompatible());
     assert!(!Failure::Reported(ErrorCode::Internal).is_incompatible());
+    let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut healthy, Kind::Hello);
+}
+
+// C44 (ancien fils) : un fils d'une version antérieure peut quitter après lecture du Hello v3 sans rien écrire
+// sur sa sortie ; le principal voit une fin de flux en attente de Hello et doit remonter une incompatibilité.
+#[test]
+fn a_child_that_exits_without_replying_to_hello_is_reported_as_incompatible() {
+    for (peer, role_arg) in [(Peer::Analyze, "analyze"), (Peer::Decode, "decode")] {
+        let mut child = spawn("exit-on-hello", &["--role", role_arg], peer, Timeouts::default());
+        let pid = child.pid();
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert!(failure.is_incompatible(), "{peer:?} : {failure:?} devrait être incompatible");
+        assert!(failure.user_message().contains("incompatible"), "{}", failure.user_message());
+        assert!(process_gone(pid), "le fils {peer:?} est encore vivant");
+    }
     let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
     expect_message(&mut healthy, Kind::Hello);
 }
