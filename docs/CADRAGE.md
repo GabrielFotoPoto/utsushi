@@ -1,6 +1,6 @@
 # Cadrage initial d'Utsushi
 
-Statut : réflexion, aucun code. Document vivant, mis à jour par pull request. Dernière mise à jour : décisions du 2026-12-10 et avis Gemini-Carbon.
+Statut : cadrage de départ (réflexion du 2026-12-10, décisions et avis Gemini-Carbon). **Le lot 1 est réalisé** : clôture et recette du sous-lot 1.10 le 2026-12-13, bilan dans [LOT-1.md](LOT-1.md), « Rapport de clôture du lot 1 ». Ce document garde le cadrage d'origine ; le lot 2 se cadre dans [LOT-2.md](LOT-2.md). Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -213,6 +213,8 @@ Hors périmètre du lot 1 : audio et synchronisation audio/vidéo (lot 2), confi
 Alternatives écartées : lot gros avec audio 5.1, zéro-copie et critère de dérive audio/vidéo inférieure à 25 ms (Gemini-Neon-3 et Gemini-Carbon) : l'utilisateur a choisi le lot petit, la dérive dépend de l'audio du lot 2 ; deux processus au départ (Claude-Fable) : écarté, une frontière ajoutée après coup oblige à réécrire les interfaces.
 
 À préciser dans le cadrage détaillé du lot 1 (non décidé) : le démultiplexage MP4 du lot 1 est-il déjà dans le processus d'analyse sans droits, ou provisoirement dans le processus de décodage ?
+
+**Clôture du lot 1 (2026-12-13)** : les quatre critères ci-dessus sont vérifiés par `scripts/verify.ps1` sur le PC fixe (détail et limites dans [LOT-1.md](LOT-1.md)). Point par point : (1) 10 s à 60 i/s lues par le vrai `utsushi.exe` en trois processus, **cadence réelle** vérifiée par le moteur (fin annoncée après 10 s, positions croissantes) ; le **compte** d'au moins 240 images affichées n'est pas observable depuis l'exécutable : il est vérifié aux étages du dessous (600 images décodées justes, 300 images affichées justes en capture) ; (2) et (3) fils tué, fichier tronqué : erreur lisible, principal vivant ; (4) aucun socket TCP ni UDP chez le principal, le décodage et l'analyse (menace 7, [MODELE-MENACE.md](MODELE-MENACE.md)). Question laissée ouverte ci-dessus, tranchée au cadrage détaillé : la sonde bornée est dans le processus d'analyse sans droits (poignée seule) ; le décodage par Media Foundation est dans le processus de décodage.
 
 ### Vérifié
 
