@@ -7,7 +7,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Outil cargo-fuzz (licence MIT OR Apache-2.0) installe globalement en version epinglee.
-RUN cargo install --locked cargo-fuzz --version 0.13.2 --root /usr/local \
+RUN cargo install cargo-fuzz --version 0.13.2 --locked --root /usr/local \
     && rm -rf "${CARGO_HOME:-/usr/local/cargo}/registry" "${CARGO_HOME:-/usr/local/cargo}/git"
 
 # Utilisateur non root dedie a l'execution du fuzzer.

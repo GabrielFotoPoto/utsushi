@@ -60,8 +60,28 @@ jobs:
           persist-credentials: false
       - name: Tester les refus de fuzz/run.sh (CFZ4)
         run: sh fuzz/test_run.sh
-      - name: Construire l'image Docker de fuzzing guide
-        run: docker build -f fuzz/Dockerfile -t utsushi-fuzz-guided .
+      - name: Construire l'image Docker et verifier la liste blanche .dockerignore (CFZ2)
+        run: |
+          set -eu
+          cleanup() {
+            rm -f \
+              crates/utsushi-ipc/temoin-secret.txt \
+              crates/utsushi-ipc/src/temoin-secret.txt \
+              fuzz/temoin.env \
+              fuzz/fuzz_targets/temoin.env
+          }
+          trap cleanup EXIT
+          printf 'temoin-cfz2\n' > crates/utsushi-ipc/temoin-secret.txt
+          printf 'temoin-cfz2\n' > crates/utsushi-ipc/src/temoin-secret.txt
+          printf 'TEMOIN=1\n' > fuzz/temoin.env
+          printf 'TEMOIN=1\n' > fuzz/fuzz_targets/temoin.env
+          docker build -f fuzz/Dockerfile -t utsushi-fuzz-guided .
+          docker run --rm --network=none --entrypoint sh utsushi-fuzz-guided -c '
+            test ! -e /work/crates/utsushi-ipc/temoin-secret.txt &&
+            test ! -e /work/crates/utsushi-ipc/src/temoin-secret.txt &&
+            test ! -e /work/fuzz/temoin.env &&
+            test ! -e /work/fuzz/fuzz_targets/temoin.env
+          '
       - name: Lancer le fuzzing guide (120 s par cible)
         run: |
           mkdir -p fuzz-out/corpus fuzz-out/artifacts
