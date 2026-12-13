@@ -255,7 +255,7 @@ fn hostile_frames_kill_the_child() {
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
     hostile_case("version", IpcError::UnsupportedVersion(1));
-    hostile_case("version-future", IpcError::UnsupportedVersion(3));
+    hostile_case("version-future", IpcError::UnsupportedVersion(4));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
@@ -264,7 +264,7 @@ fn hostile_frames_kill_the_child() {
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 1u16), ("version-future", 3)] {
+    for (kind, version) in [("version", 1u16), ("version-future", 4)] {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());

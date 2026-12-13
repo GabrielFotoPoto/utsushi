@@ -17,11 +17,15 @@ use std::io::{Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{MAX_CHAPTERS, MAX_DIMENSION, MAX_DURATION_MS, MAX_TITLE_LEN, MAX_TRACKS};
 use utsushi_ipc::{
-    ChapterInfo, Codec, Message, PixelFormat, ProbeInfo, Rotation, Sar, Title, TrackInfo, TrackKind, VideoInfo,
+    ChapterInfo, Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Sar, Title, TrackInfo, TrackKind,
+    VideoInfo,
 };
 
 use crate::error::ProbeError;
-use crate::limits::{MAX_BOXES, MAX_BYTES_READ, MAX_MOOV_SIZE};
+use crate::limits::{
+    MAX_BOXES, MAX_BYTES_READ, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS, MAX_EBML_HEADER_SIZE,
+    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
+};
 
 type Result<T> = std::result::Result<T, ProbeError>;
 
@@ -232,25 +236,324 @@ impl<R: Read + Seek> Prober<R> {
     }
 
     fn run(mut self) -> Result<ProbeInfo> {
-        let first = self.read_at::<8>(0)?;
-        if first.first_chunk::<4>() == Some(&EBML_MAGIC) {
-            return Err(ProbeError::UnsupportedContainer);
+        if self.len < 4 {
+            return Err(ProbeError::Truncated);
         }
+        let head4 = self.read_at::<4>(0)?;
+        if head4 == EBML_MAGIC {
+            return self.probe_ebml();
+        }
+        if head4 == *b"OggS" {
+            return self.probe_ogg();
+        }
+        if head4 == *b"RIFF" {
+            return self.probe_riff();
+        }
+        if head4 == *b"fLaC" {
+            return self.probe_flac();
+        }
+        if head4.first_chunk::<3>() == Some(b"ID3") {
+            return self.probe_id3();
+        }
+        if is_mp3_frame_header(head4) {
+            return Ok(container_only(Container::Mp3));
+        }
+        if self.len < 8 {
+            return Err(ProbeError::Truncated);
+        }
+        let first = self.read_at::<8>(0)?;
         let mut fields = Fields(&first);
         fields.skip(4)?;
-        if fields.take::<4>()? != *b"ftyp" {
-            return Err(ProbeError::NotMp4);
+        if fields.take::<4>()? == *b"ftyp" {
+            return self.probe_isobmff();
         }
+        if let Some(info) = self.probe_mpeg_ts(head4)? {
+            return Ok(info);
+        }
+        Err(ProbeError::NotMp4)
+    }
+
+    fn probe_isobmff(&mut self) -> Result<ProbeInfo> {
+        let mut container = Container::Mp4;
         let mut pos = 0;
+        let mut seen_ftyp = false;
         while let Some(header) = self.next_box(&mut pos, self.len)? {
-            if header.kind == *b"moov" {
-                return self.parse_moov(&header);
+            if !seen_ftyp && header.kind == *b"ftyp" {
+                seen_ftyp = true;
+                if header.payload_len() >= 4 {
+                    let brand = self.payload::<4>(&header, 0)?;
+                    if brand == *b"qt  " {
+                        container = Container::Mov;
+                    }
+                }
+            } else if header.kind == *b"moov" {
+                return self.parse_moov(&header, container);
             }
         }
         Err(ProbeError::MissingMoov)
     }
 
-    fn parse_moov(&mut self, moov: &BoxHeader) -> Result<ProbeInfo> {
+    fn probe_ogg(&mut self) -> Result<ProbeInfo> {
+        // En-tête minimal d'une page Ogg : 27 octets, version 0 à l'offset 4.
+        if self.len < 27 {
+            return Err(ProbeError::Truncated);
+        }
+        let [version] = self.read_at::<1>(4)?;
+        if version != 0 {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        Ok(container_only(Container::Ogg))
+    }
+
+    fn probe_riff(&mut self) -> Result<ProbeInfo> {
+        if self.len < 12 {
+            return Err(ProbeError::Truncated);
+        }
+        let form = self.read_at::<4>(8)?;
+        match &form {
+            b"WAVE" => Ok(container_only(Container::Wav)),
+            b"AVI " => Ok(container_only(Container::Avi)),
+            _ => Err(ProbeError::UnsupportedContainer),
+        }
+    }
+
+    fn probe_flac(&mut self) -> Result<ProbeInfo> {
+        // 4 octets "fLaC" + 4 octets en-tête METADATA_BLOCK_STREAMINFO + 34 octets STREAMINFO.
+        if self.len < 42 {
+            return Err(ProbeError::Truncated);
+        }
+        let meta = self.read_at::<4>(4)?;
+        let block_type = meta.first().copied().unwrap_or(0xFF) & 0x7F;
+        let len_hi = u32::from(meta.get(1).copied().unwrap_or(0));
+        let len_mid = u32::from(meta.get(2).copied().unwrap_or(0));
+        let len_lo = u32::from(meta.get(3).copied().unwrap_or(0));
+        let block_len = (len_hi << 16) | (len_mid << 8) | len_lo;
+        if block_type != 0 || block_len != 34 {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        Ok(container_only(Container::Flac))
+    }
+
+    fn probe_id3(&mut self) -> Result<ProbeInfo> {
+        if self.len < 10 {
+            return Err(ProbeError::Truncated);
+        }
+        let head = self.read_at::<10>(0)?;
+        let major = head.get(3).copied().unwrap_or(0xFF);
+        let minor = head.get(4).copied().unwrap_or(0xFF);
+        if major == 0xFF || minor == 0xFF {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        let s0 = head.get(6).copied().unwrap_or(0x80);
+        let s1 = head.get(7).copied().unwrap_or(0x80);
+        let s2 = head.get(8).copied().unwrap_or(0x80);
+        let s3 = head.get(9).copied().unwrap_or(0x80);
+        if (s0 | s1 | s2 | s3) & 0x80 != 0 {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        let tag_size = (u64::from(s0) << 21) | (u64::from(s1) << 14) | (u64::from(s2) << 7) | u64::from(s3);
+        let tag_end = tag_size.checked_add(10).ok_or(ProbeError::BoxOverflow)?;
+        if tag_end > self.len {
+            return Err(ProbeError::Truncated);
+        }
+        Ok(container_only(Container::Mp3))
+    }
+
+    fn probe_mpeg_ts(&mut self, head4: [u8; 4]) -> Result<Option<ProbeInfo>> {
+        // MPEG-TS : paquets de 188 octets commençant par 0x47.
+        if head4.first().copied() == Some(0x47) && self.len >= 376 {
+            let [b1] = self.read_at::<1>(188)?;
+            if b1 == 0x47 {
+                if self.len >= 564 {
+                    let [b2] = self.read_at::<1>(376)?;
+                    if b2 != 0x47 {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(container_only(Container::MpegTs)));
+            }
+        }
+        // M2TS : paquets de 192 octets avec préfixe 4 octets puis 0x47.
+        if self.len >= 384 {
+            let [b0] = self.read_at::<1>(4)?;
+            let [b1] = self.read_at::<1>(196)?;
+            if b0 == 0x47 && b1 == 0x47 {
+                return Ok(Some(container_only(Container::MpegTs)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lecture d'un entier VINT EBML. Pour une taille (`mask_marker = true`), renvoie `None` si la taille est
+    /// inconnue (tous les bits de valeur à 1) ; pour un ID (`mask_marker = false`), refuse plus de 4 octets.
+    fn read_ebml_vint(&mut self, pos: &mut u64, end: u64, mask_marker: bool) -> Result<Option<u64>> {
+        if *pos >= end {
+            return Err(ProbeError::Truncated);
+        }
+        let [first] = self.read_at::<1>(*pos)?;
+        if first == 0 {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        let width = first.leading_zeros().saturating_add(1);
+        let max_width = if mask_marker { 8 } else { 4 };
+        if width > max_width {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        let next_pos = pos.checked_add(u64::from(width)).ok_or(ProbeError::BoxOverflow)?;
+        if next_pos > end {
+            return Err(ProbeError::Truncated);
+        }
+        let mut value: u64 = if mask_marker {
+            if width == 8 { 0 } else { u64::from(first & ((1u8 << 8u32.saturating_sub(width)).saturating_sub(1))) }
+        } else {
+            u64::from(first)
+        };
+        let mut offset = pos.checked_add(1).ok_or(ProbeError::BoxOverflow)?;
+        let mut i = 1u32;
+        while i < width {
+            let [b] = self.read_at::<1>(offset)?;
+            value = (value << 8) | u64::from(b);
+            offset = offset.checked_add(1).ok_or(ProbeError::BoxOverflow)?;
+            i = i.saturating_add(1);
+        }
+        *pos = next_pos;
+        if mask_marker {
+            let value_bits = width.saturating_mul(7);
+            let unknown_sentinel = if value_bits >= 64 { u64::MAX } else { (1u64 << value_bits).saturating_sub(1) };
+            if value == unknown_sentinel {
+                return Ok(None);
+            }
+        }
+        Ok(Some(value))
+    }
+
+    /// Sonde EBML bornée (MKV / WebM) : valide l'en-tête, identifie le `DocType`, puis vérifie les budgets
+    /// de taille, de profondeur (`MAX_EBML_DEPTH`) et d'index (`MAX_INDEX_BYTES` / `MAX_INDEX_ENTRIES`) de CF3.
+    fn probe_ebml(&mut self) -> Result<ProbeInfo> {
+        let mut pos: u64 = 4;
+        let header_size = self.read_ebml_vint(&mut pos, self.len, true)?.ok_or(ProbeError::InvalidBoxSize)?;
+        if header_size > MAX_EBML_HEADER_SIZE {
+            return Err(ProbeError::ElementTooLarge);
+        }
+        let header_end = pos.checked_add(header_size).ok_or(ProbeError::BoxOverflow)?;
+        if header_end > self.len {
+            return Err(ProbeError::Truncated);
+        }
+        let mut container = None;
+        while pos < header_end {
+            self.boxes = self.boxes.saturating_add(1);
+            if self.boxes > MAX_EBML_ELEMENTS {
+                return Err(ProbeError::TooManyBoxes);
+            }
+            let id = self.read_ebml_vint(&mut pos, header_end, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let size = self.read_ebml_vint(&mut pos, header_end, true)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let elem_end = pos.checked_add(size).ok_or(ProbeError::BoxOverflow)?;
+            if elem_end > header_end {
+                return Err(ProbeError::BoxOverflow);
+            }
+            if id == 0x4282 {
+                // DocType : "matroska" ou "webm" (au plus 16 octets).
+                if size > 16 {
+                    return Err(ProbeError::UnsupportedContainer);
+                }
+                let mut buf = [0u8; 16];
+                let count = usize::try_from(size).unwrap_or(0);
+                let mut i = 0usize;
+                while i < count {
+                    let off = pos.checked_add(i as u64).ok_or(ProbeError::BoxOverflow)?;
+                    let [b] = self.read_at::<1>(off)?;
+                    if let Some(slot) = buf.get_mut(i) {
+                        *slot = b;
+                    }
+                    i = i.saturating_add(1);
+                }
+                let doc = buf.get(..count).unwrap_or(&[]);
+                container = match doc {
+                    b"matroska" => Some(Container::Mkv),
+                    b"webm" => Some(Container::WebM),
+                    _ => return Err(ProbeError::UnsupportedContainer),
+                };
+            }
+            pos = elem_end;
+        }
+        let container = container.ok_or(ProbeError::UnsupportedContainer)?;
+
+        // Parcours itératif borné des éléments suivants (Segment, Tracks, Cues...) jusqu'au premier Cluster.
+        let mut stack = [0u64; MAX_EBML_DEPTH];
+        let mut depth: usize = 0;
+        let mut cue_entries: u32 = 0;
+        while pos < self.len {
+            while depth > 0 {
+                let top = stack.get(depth.saturating_sub(1)).copied().unwrap_or(0);
+                if top <= pos {
+                    depth = depth.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+            let limit =
+                if depth > 0 { stack.get(depth.saturating_sub(1)).copied().unwrap_or(self.len) } else { self.len };
+            self.boxes = self.boxes.saturating_add(1);
+            if self.boxes > MAX_EBML_ELEMENTS {
+                return Err(ProbeError::TooManyBoxes);
+            }
+            let id = self.read_ebml_vint(&mut pos, limit, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let size = self.read_ebml_vint(&mut pos, limit, true)?;
+            match size {
+                Some(sz) => {
+                    if id == 0x1C53_BB6B && sz > MAX_INDEX_BYTES {
+                        return Err(ProbeError::IndexTooLarge);
+                    }
+                    if sz > MAX_EBML_ELEMENT_SIZE && pos.checked_add(sz).is_none_or(|e| e > limit) {
+                        return Err(ProbeError::ElementTooLarge);
+                    }
+                    let elem_end = pos.checked_add(sz).ok_or(ProbeError::ElementTooLarge)?;
+                    if elem_end > limit {
+                        return Err(ProbeError::BoxOverflow);
+                    }
+                    if id == 0xBB {
+                        cue_entries = cue_entries.saturating_add(1);
+                        if cue_entries > MAX_INDEX_ENTRIES {
+                            return Err(ProbeError::IndexTooLarge);
+                        }
+                    }
+                    if id == 0x1F43_B675 {
+                        break;
+                    }
+                    if is_ebml_master(id) {
+                        if depth >= MAX_EBML_DEPTH {
+                            return Err(ProbeError::NestingTooDeep);
+                        }
+                        if let Some(slot) = stack.get_mut(depth) {
+                            *slot = elem_end;
+                        }
+                        depth = depth.saturating_add(1);
+                    } else {
+                        pos = elem_end;
+                    }
+                }
+                None => {
+                    if id == 0x1F43_B675 {
+                        break;
+                    }
+                    if is_ebml_master(id) {
+                        if depth >= MAX_EBML_DEPTH {
+                            return Err(ProbeError::NestingTooDeep);
+                        }
+                        if let Some(slot) = stack.get_mut(depth) {
+                            *slot = limit;
+                        }
+                        depth = depth.saturating_add(1);
+                    } else {
+                        return Err(ProbeError::InvalidBoxSize);
+                    }
+                }
+            }
+        }
+        Ok(container_only(container))
+    }
+
+    fn parse_moov(&mut self, moov: &BoxHeader, container: Container) -> Result<ProbeInfo> {
         if moov.end.saturating_sub(moov.payload_start) > MAX_MOOV_SIZE {
             return Err(ProbeError::MoovTooLarge);
         }
@@ -301,7 +604,7 @@ impl<R: Read + Seek> Prober<R> {
             }
             None => None,
         };
-        let info = ProbeInfo { duration_ms, video, tracks, chapters: chapters.unwrap_or_default() };
+        let info = ProbeInfo { container, duration_ms, video, tracks, chapters: chapters.unwrap_or_default() };
         // Ceinture et bretelles : la sonde ne sort jamais un résultat que le principal refuserait (C19).
         debug_assert!(Message::Probe(info.clone()).validate().is_ok());
         Ok(info)
@@ -608,12 +911,49 @@ fn only_once(seen: &mut bool) -> Result<()> {
     if std::mem::replace(seen, true) { Err(ProbeError::DuplicateBox) } else { Ok(()) }
 }
 
+fn container_only(container: Container) -> ProbeInfo {
+    ProbeInfo { container, duration_ms: 0, video: None, tracks: Vec::new(), chapters: Vec::new() }
+}
+
+/// Vérifie un en-tête de trame MPEG audio (sync 11 bits, version != réservée, layer != réservé,
+/// bitrate != 0xF, fréquence != réservée).
+fn is_mp3_frame_header(h: [u8; 4]) -> bool {
+    let b0 = h.first().copied().unwrap_or(0);
+    let b1 = h.get(1).copied().unwrap_or(0);
+    let b2 = h.get(2).copied().unwrap_or(0);
+    b0 == 0xFF
+        && (b1 & 0xE0) == 0xE0
+        && ((b1 >> 3) & 0x03) != 0x01
+        && ((b1 >> 1) & 0x03) != 0x00
+        && (b2 >> 4) != 0x0F
+        && ((b2 >> 2) & 0x03) != 0x03
+}
+
+/// Éléments maîtres EBML dans lesquels la sonde descend pour contrôler la profondeur et les index (CF3).
+fn is_ebml_master(id: u64) -> bool {
+    matches!(
+        id,
+        0x1A45_DFA3 // EBML
+            | 0x1853_8067 // Segment
+            | 0x114D_9B74 // SeekHead
+            | 0x4DBB // Seek
+            | 0x1549_A966 // Info
+            | 0x1654_AE6B // Tracks
+            | 0xAE // TrackEntry
+            | 0x1C53_BB6B // Cues
+            | 0xBB // CuePoint
+            | 0x1043_A770 // Chapters
+            | 0x1254_C367 // Tags
+    )
+}
+
 fn codec_of(fourcc: &[u8; 4]) -> Codec {
     match fourcc {
         b"avc1" | b"avc3" => Codec::H264,
         b"hvc1" | b"hev1" => Codec::Hevc,
         b"av01" => Codec::Av1,
         b"vp09" => Codec::Vp9,
+        b"vp08" => Codec::Vp8,
         _ => Codec::Unknown,
     }
 }

@@ -9,8 +9,8 @@ use crate::PROTOCOL_VERSION;
 use crate::error::IpcError;
 use crate::limits::*;
 use crate::message::{
-    ChapterInfo, Codec, ColorMatrix, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, Sar,
-    SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
+    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
 };
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
@@ -93,6 +93,7 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
 }
 
 fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
+    out.push(p.container.to_wire());
     out.extend_from_slice(&p.duration_ms.to_le_bytes());
     match &p.video {
         None => out.push(0),
@@ -179,6 +180,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
 }
 
 fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
+    let container = Container::from_wire(r.u8()?).ok_or(IpcError::InvalidField("container"))?;
     let duration_ms = r.u64()?;
     let video = match r.u8()? {
         0 => None,
@@ -214,7 +216,7 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
     for _ in 0..chapter_count {
         chapters.push(ChapterInfo { start_ms: r.u64()?, title: decode_title(r)? });
     }
-    Ok(ProbeInfo { duration_ms, video, tracks, chapters })
+    Ok(ProbeInfo { container, duration_ms, video, tracks, chapters })
 }
 
 fn decode_sar(r: &mut Cursor) -> Result<Option<Sar>, IpcError> {

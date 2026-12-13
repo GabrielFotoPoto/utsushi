@@ -63,6 +63,9 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::LimitExceeded => "Le fichier dépasse les limites prises en charge.",
         ErrorCode::Internal => "Le processus de lecture a rencontré une erreur interne.",
         ErrorCode::NotSupported => "Le processus de lecture ne prend pas encore en charge cette commande.",
+        ErrorCode::SystemExtensionMissing => "Une extension système requise pour ce format n'est pas installée.",
+        ErrorCode::UnsupportedProfile => "Ce profil vidéo n'est pas pris en charge par la carte graphique.",
+        ErrorCode::DecoderFailed => "Le décodeur système n'a pas pu traiter ce flux.",
     }
 }
 

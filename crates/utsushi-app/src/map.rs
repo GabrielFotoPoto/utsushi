@@ -6,7 +6,7 @@
 
 use std::io;
 
-use utsushi_ipc::{Codec, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
+use utsushi_ipc::{Codec, Container, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
 use utsushi_process::{Failure, SendError};
 use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
@@ -20,6 +20,9 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::LimitExceeded => ErrorKind::LimitExceeded,
         // Une commande réservée (`Step`, `Rate`, `Stats`) que le principal ne devrait pas envoyer avant 2.9, 2.14 et 2.16.
         ErrorCode::Internal | ErrorCode::NotSupported => ErrorKind::Internal,
+        ErrorCode::SystemExtensionMissing => ErrorKind::SystemExtensionMissing,
+        ErrorCode::UnsupportedProfile => ErrorKind::UnsupportedProfile,
+        ErrorCode::DecoderFailed => ErrorKind::DecoderFailed,
     }
 }
 
@@ -74,8 +77,11 @@ pub fn kind_of_io(error: &io::Error) -> ErrorKind {
     }
 }
 
-/// Le principal revalide la sonde avant d'en rien afficher (C19) et refuse ce que le lot ne lit pas (C11).
+/// Le principal revalide la sonde avant d'en rien afficher (C19) et refuse ce que le lot ne lit pas (C11, F.1).
 pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
+    if info.container != Container::Mp4 {
+        return Err(ErrorKind::Unsupported);
+    }
     // Un fichier sans image (audio seul) est une sonde valide du contrat ; il n'est lu qu'au lot son.
     match &info.video {
         Some(video) if !info.tracks.is_empty() && video.codec == Codec::H264 => Ok(()),
@@ -109,7 +115,13 @@ mod tests {
             rotation: Rotation::Deg0,
         });
         let track = TrackInfo { kind: TrackKind::Video, language: None, title: Title::default() };
-        ProbeInfo { duration_ms: 10_000, video, tracks: vec![track; usize::from(tracks)], chapters: Vec::new() }
+        ProbeInfo {
+            container: Container::Mp4,
+            duration_ms: 10_000,
+            video,
+            tracks: vec![track; usize::from(tracks)],
+            chapters: Vec::new(),
+        }
     }
 
     fn pool(pixel_format: PixelFormat) -> PoolInit {
@@ -160,6 +172,9 @@ mod tests {
         assert_eq!(kind_of_code(ErrorCode::GpuMismatch), ErrorKind::GpuUnsuitable);
         assert_eq!(kinds.len(), ErrorCode::ALL.len());
         assert_eq!(kind_of_code(ErrorCode::NotSupported), ErrorKind::Internal);
+        assert_eq!(kind_of_code(ErrorCode::SystemExtensionMissing), ErrorKind::SystemExtensionMissing);
+        assert_eq!(kind_of_code(ErrorCode::UnsupportedProfile), ErrorKind::UnsupportedProfile);
+        assert_eq!(kind_of_code(ErrorCode::DecoderFailed), ErrorKind::DecoderFailed);
         assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::CorruptMedia)), ErrorKind::Corrupt);
     }
 
@@ -199,9 +214,14 @@ mod tests {
         for bad in [
             probe(Codec::Hevc, 1920, 1080, 1),
             probe(Codec::Av1, 1920, 1080, 1),
+            probe(Codec::Vp9, 1920, 1080, 1),
+            probe(Codec::Vp8, 1920, 1080, 1),
             probe(Codec::Unknown, 1920, 1080, 1),
             probe(Codec::H264, 0, 0, 1),
             probe(Codec::H264, 1920, 1080, 0),
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::H264, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mov, ..probe(Codec::H264, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Flac, ..probe(Codec::Unknown, 0, 0, 1) },
         ] {
             assert_eq!(check_probe(&bad), Err(ErrorKind::Unsupported), "{bad:?}");
         }

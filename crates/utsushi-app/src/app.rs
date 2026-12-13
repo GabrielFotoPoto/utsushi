@@ -598,6 +598,10 @@ impl App {
     fn on_drop(&self, path: PathBuf) {
         let recent = self.last_drop.replace(Some(Instant::now())).is_some_and(|at| at.elapsed() < DROP_WINDOW);
         if !recent {
+            if !path.file_name().is_some_and(crate::formats::is_known_name) {
+                self.report(utsushi_ui::ErrorKind::Unsupported);
+                return;
+            }
             self.open_path(path);
         }
     }

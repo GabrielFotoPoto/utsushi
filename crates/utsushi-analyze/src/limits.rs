@@ -12,4 +12,22 @@ pub const MAX_BYTES_READ: u64 = 64 * 1024;
 /// vidéo fait quelques mégaoctets). La sonde ne le lit pas en entier : la borne écarte les tailles absurdes.
 pub const MAX_MOOV_SIZE: u64 = 64 * 1024 * 1024;
 
+/// Profondeur d'imbrication maximale des éléments EBML (CF3, section 4.1).
+pub const MAX_EBML_DEPTH: usize = 32;
+
+/// Nombre maximal d'éléments EBML examinés par une sonde.
+pub const MAX_EBML_ELEMENTS: u32 = 2048;
+
+/// Taille maximale de l'en-tête EBML initial, en octets.
+pub const MAX_EBML_HEADER_SIZE: u64 = 64 * 1024;
+
+/// Taille maximale annoncée pour un élément EBML de métadonnées avant rejet immédiat (CF3).
+pub const MAX_EBML_ELEMENT_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Taille maximale d'un index (ex. `Cues` EBML), en octets (8 Mio, CF3).
+pub const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Nombre maximal d'entrées dans un index (100 000, CF3).
+pub const MAX_INDEX_ENTRIES: u32 = 100_000;
+
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.

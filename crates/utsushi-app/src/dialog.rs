@@ -61,8 +61,9 @@ pub fn pick_file(owner: Option<HWND>, names: &FilterNames) -> Result<Option<Path
         let current = dialog.GetOptions().map_err(DialogError)?;
         dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | REQUIRED_OPTIONS.0)).map_err(DialogError)?;
         let (videos, all_files) = (HSTRING::from(names.videos.as_str()), HSTRING::from(names.all_files.as_str()));
+        let playable_spec = HSTRING::from(crate::formats::playable_dialog_spec());
         let filters = [
-            COMDLG_FILTERSPEC { pszName: PCWSTR(videos.as_ptr()), pszSpec: w!("*.mp4") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(videos.as_ptr()), pszSpec: PCWSTR(playable_spec.as_ptr()) },
             COMDLG_FILTERSPEC { pszName: PCWSTR(all_files.as_ptr()), pszSpec: w!("*.*") },
         ];
         dialog.SetFileTypes(&filters).map_err(DialogError)?;

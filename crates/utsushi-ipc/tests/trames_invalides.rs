@@ -110,7 +110,7 @@ fn given_un_role_un_code_un_codec_ou_une_matrice_inconnus_when_decodes_then_refu
     assert_eq!(lire(&trame_brute(8, &[200])), Err(IpcError::InvalidField("code")));
 
     let mut probe = trame(&exemple(Kind::Probe));
-    let codec = 4 + 1 + 8 + 1 + 4 + 4;
+    let codec = 4 + 1 + 1 + 8 + 1 + 4 + 4;
     probe[codec] = 77;
     assert_eq!(decode_frame(&probe[4..]), Err(IpcError::InvalidField("codec")));
 

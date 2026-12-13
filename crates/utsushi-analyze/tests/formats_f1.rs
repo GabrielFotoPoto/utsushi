@@ -1,0 +1,232 @@
+//! Sonde multi-conteneurs (sous-lot F.1 : CF1, CF2, CF3). Données fictives uniquement (`ZZ-TEST-*`).
+mod commun;
+
+use std::fs;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
+use commun::assert_contract;
+use utsushi_analyze::corpus::{concat, container, mvhd_v0, reference_file, video_trak};
+use utsushi_analyze::{ProbeError, probe};
+use utsushi_ipc::{Container, ErrorCode, ProbeInfo};
+
+fn sonde(bytes: &[u8]) -> Result<ProbeInfo, ProbeError> {
+    probe(Cursor::new(bytes.to_vec()))
+}
+
+/// Construit un en-tête EBML minimal valide avec le `DocType` demandé (`"matroska"` ou `"webm"`).
+fn ebml_header(doctype: &[u8]) -> Vec<u8> {
+    // DocType element : ID 0x42 0x82, taille VINT 1 octet (0x80 | len), payload.
+    assert!(doctype.len() < 127);
+    let mut body = vec![0x42, 0x82, 0x80 | (doctype.len() as u8)];
+    body.extend_from_slice(doctype);
+    let mut out = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80 | (body.len() as u8)];
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Construit un conteneur `ftyp` avec la marque majeure donnée (ex. `b"qt  "` pour MOV).
+fn ftyp_brand(brand: &[u8; 4]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(brand);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(brand);
+    let len = (8 + payload.len()) as u32;
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(&payload);
+    out
+}
+
+// --- CF1 : détection par signature (jamais par extension) ------------------------------------------
+
+#[test]
+fn given_a_mkv_file_renamed_to_mp4_when_probed_then_identified_as_matroska_by_ebml_signature() {
+    let dir = std::env::temp_dir().join(format!("utsushi-f1-cf1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("dossier temporaire");
+    let path = dir.join("ZZ-TEST-clip.mp4");
+    let mut mkv = ebml_header(b"matroska");
+    // Un Segment minimal vide (ID 0x18538067, taille 0 -> 0x80).
+    mkv.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80]);
+    fs::write(&path, &mkv).expect("ecriture fichier fictif");
+
+    let file = fs::File::open(&path).expect("ouverture poignée lecture seule");
+    let info = probe(file).expect("sonde EBML valide");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(info.container, Container::Mkv);
+    assert_contract(&info);
+}
+
+#[test]
+fn given_every_known_container_signature_when_probed_then_each_container_is_identified() {
+    // MP4
+    let mp4 = sonde(&reference_file()).expect("MP4");
+    assert_eq!(mp4.container, Container::Mp4);
+    assert_contract(&mp4);
+
+    // MOV (QuickTime)
+    let mov_bytes =
+        concat(&[&ftyp_brand(b"qt  "), &container(b"moov", &[&mvhd_v0(1000, 2000), &video_trak(b"avc1", 640, 360)])]);
+    let mov = sonde(&mov_bytes).expect("MOV");
+    assert_eq!(mov.container, Container::Mov);
+    assert_contract(&mov);
+
+    // MKV
+    let mkv = sonde(&ebml_header(b"matroska")).expect("MKV");
+    assert_eq!(mkv.container, Container::Mkv);
+    assert_contract(&mkv);
+
+    // WebM
+    let webm = sonde(&ebml_header(b"webm")).expect("WebM");
+    assert_eq!(webm.container, Container::WebM);
+    assert_contract(&webm);
+
+    // OGG (page minimale de 27 octets, version 0)
+    let mut ogg = vec![0u8; 27];
+    ogg[..4].copy_from_slice(b"OggS");
+    let ogg_info = sonde(&ogg).expect("OGG");
+    assert_eq!(ogg_info.container, Container::Ogg);
+    assert_contract(&ogg_info);
+
+    // WAV (RIFF + taille + WAVE)
+    let mut wav = b"RIFF\x24\x00\x00\x00WAVE".to_vec();
+    wav.extend_from_slice(&[0u8; 32]);
+    let wav_info = sonde(&wav).expect("WAV");
+    assert_eq!(wav_info.container, Container::Wav);
+    assert_contract(&wav_info);
+
+    // FLAC (fLaC + bloc STREAMINFO last=1 type=0 len=34 + 34 octets)
+    let mut flac = b"fLaC".to_vec();
+    flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    flac.extend_from_slice(&[0u8; 34]);
+    let flac_info = sonde(&flac).expect("FLAC");
+    assert_eq!(flac_info.container, Container::Flac);
+    assert_contract(&flac_info);
+
+    // MP3 avec en-tête ID3v2.3 (taille synchsafe = 0)
+    let id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00\xFF\xFB\x90\x00";
+    let mp3_id3 = sonde(id3).expect("MP3 ID3");
+    assert_eq!(mp3_id3.container, Container::Mp3);
+    assert_contract(&mp3_id3);
+
+    // MP3 brut (trame MPEG-1 Layer III 128 kbps 44.1 kHz)
+    let mp3_raw = sonde(&[0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00]).expect("MP3 brut");
+    assert_eq!(mp3_raw.container, Container::Mp3);
+    assert_contract(&mp3_raw);
+
+    // AVI (RIFF + taille + AVI )
+    let mut avi = b"RIFF\x24\x00\x00\x00AVI ".to_vec();
+    avi.extend_from_slice(&[0u8; 32]);
+    let avi_info = sonde(&avi).expect("AVI");
+    assert_eq!(avi_info.container, Container::Avi);
+    assert_contract(&avi_info);
+
+    // MPEG-TS (paquets 188 octets avec 0x47)
+    let mut ts = vec![0u8; 188 * 3];
+    ts[0] = 0x47;
+    ts[188] = 0x47;
+    ts[376] = 0x47;
+    let ts_info = sonde(&ts).expect("MPEG-TS");
+    assert_eq!(ts_info.container, Container::MpegTs);
+    assert_contract(&ts_info);
+
+    // M2TS (paquets 192 octets avec 0x47 à l'offset 4)
+    let mut m2ts = vec![0u8; 192 * 2];
+    m2ts[4] = 0x47;
+    m2ts[196] = 0x47;
+    let m2ts_info = sonde(&m2ts).expect("M2TS");
+    assert_eq!(m2ts_info.container, Container::MpegTs);
+    assert_contract(&m2ts_info);
+}
+
+// --- CF2 : fichiers bruités ou tronqués ------------------------------------------------------------
+
+#[test]
+fn given_random_or_truncated_mkv_when_probed_then_typed_error_without_panic() {
+    // Bruit pseudo-aléatoire déterministe (SplitMix64)
+    let mut state: u64 = 0x000F_1CF2_0001;
+    let mut noise = vec![0u8; 1024];
+    for byte in &mut noise {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *byte = (z ^ (z >> 31)) as u8;
+    }
+    let err = sonde(&noise).unwrap_err();
+    assert!(matches!(err.code(), ErrorCode::UnsupportedFormat | ErrorCode::CorruptMedia), "{err:?}");
+
+    // MKV tronqué à 12 octets (au milieu de l'en-tête EBML)
+    let full = ebml_header(b"matroska");
+    let truncated = &full[..12.min(full.len())];
+    let err = sonde(truncated).unwrap_err();
+    assert!(matches!(err.code(), ErrorCode::UnsupportedFormat | ErrorCode::CorruptMedia), "{err:?}");
+
+    // En-têtes tronqués pour OGG, WAV, FLAC, ID3, AVI
+    for bad in [
+        &b"OggS\x00\x00\x00\x00"[..],
+        &b"RIFF\x10\x00\x00\x00"[..],
+        &b"fLaC\x80\x00\x00\x22\x00\x00"[..],
+        &b"ID3\x03\x00\x00"[..],
+    ] {
+        let err = sonde(bad).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::CorruptMedia, "{bad:?} -> {err:?}");
+    }
+}
+
+// --- CF3 : budgets EBML (10 Gio, profondeur 128 > 32, index > 8 Mio / 100 000 entrées) ------------
+
+#[test]
+fn given_ebml_element_claiming_10_gib_when_probed_then_rejected_within_100ms() {
+    let mut data = ebml_header(b"matroska");
+    // Segment (0x18538067) avec taille VINT 8 octets = 10 Gio (0x0100_0002_8000_0000)
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    let ten_gib: u64 = 10 * 1024 * 1024 * 1024;
+    let vint8 = 0x0100_0000_0000_0000u64 | ten_gib;
+    data.extend_from_slice(&vint8.to_be_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert!(matches!(err.code(), ErrorCode::LimitExceeded | ErrorCode::CorruptMedia), "{err:?}");
+}
+
+#[test]
+fn given_ebml_nested_128_levels_deep_when_probed_then_rejected_with_limit_exceeded_within_100ms() {
+    let mut data = ebml_header(b"matroska");
+    // 128 éléments maîtres imbriqués (TrackEntry 0xAE de taille inconnue 0xFF, ou taille couvrant le reste).
+    let depth: usize = 128;
+    for level in 0..depth {
+        let remaining = (depth - 1 - level) * 3;
+        data.push(0xAE);
+        // Taille VINT sur 2 octets : 0x4000 | remaining
+        let vint2 = 0x4000u16 | (remaining as u16);
+        data.extend_from_slice(&vint2.to_be_bytes());
+    }
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+}
+
+#[test]
+fn given_ebml_cues_index_over_8_mib_when_probed_then_rejected_with_limit_exceeded_within_100ms() {
+    let mut data = ebml_header(b"matroska");
+    // Segment taille inconnue (0x01FFFFFFFFFFFFFF)
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // Cues (0x1C53BB6B) annonçant 9 Mio (> 8 Mio)
+    data.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    let nine_mib: u32 = 9 * 1024 * 1024;
+    let vint4 = 0x1000_0000u32 | nine_mib;
+    data.extend_from_slice(&vint4.to_be_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+}
