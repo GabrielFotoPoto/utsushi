@@ -577,10 +577,10 @@ impl Play {
     /// remplisse plus le pool en pause) ; sinon un `Step` demande au décodeur de livrer l'image suivante. Jamais de
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
+        self.paused = true;
         if !self.pool_ready || self.seeking {
             return Ok(());
         }
-        self.paused = true;
         if self.eos && self.queue.is_empty() {
             return Ok(());
         }

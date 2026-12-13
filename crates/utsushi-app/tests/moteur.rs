@@ -423,3 +423,29 @@ fn given_a_playing_video_when_step_frame_is_triggered_then_playback_pauses_and_a
     assert!(positions(&quiet).is_empty(), "la lecture ne s'est pas arrêtée après le pas : {quiet:?}");
     assert!(failure_kind(&quiet).is_none());
 }
+
+/// C68, C69. GIVEN une lecture en cours et un seek en vol WHEN `StepFrame` arrive pendant le seek THEN la lecture
+/// passe en pause sans émettre de `Step` pendant le seek : seule l'image cible est montrée et la vidéo reste en pause.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_seek_in_flight_while_playing_when_step_frame_arrives_then_playback_pauses_at_the_target() {
+    let mut harness = Harness::new();
+    play(&mut harness, LONG);
+    harness.collect(Duration::from_millis(500));
+    let target = seconds(8);
+    harness.seek(target);
+    let seek_serial = harness.serial();
+    harness.engine.send(Command::StepFrame);
+
+    let events = harness.collect(Duration::from_millis(1500));
+    assert!(failure_kind(&events).is_none(), "aucune erreur pendant le seek : {events:?}");
+    let after_seek: Vec<i64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Position { us, serial } if *serial == seek_serial => Some(*us),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after_seek.len(), 1, "la lecture devait rester en pause à la cible du seek : {after_seek:?}");
+    assert!((target..=target + 100_000).contains(&after_seek[0]), "{after_seek:?}");
+}

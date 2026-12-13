@@ -82,7 +82,7 @@ impl Watchdog {
             }
             Trigger::Sent(Message::Step { .. }) => {
                 self.stepping = true;
-                if expecting_frame(session) {
+                if session.state() == State::Streaming {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
             }
@@ -402,6 +402,26 @@ mod tests {
         rig.send(Message::Step { epoch: 1 }, secs(3600));
         assert_eq!(rig.failure_at(secs(3619)), None);
         assert_eq!(rig.failure_at(secs(3620)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un pool plein en pause WHEN le premier `Step` est envoyé puis un emplacement est rendu THEN `NoFrame` est
+    // armé dès le `Step` (C15) et suspendu une fois l'image due livrée.
+    #[test]
+    fn step_with_full_pool_arms_the_frame_delay() {
+        let mut rig = Rig::decoder_streaming();
+        rig.frame(0, 1, secs(2));
+        rig.frame(1, 2, secs(2));
+        rig.dog.fence_signaled(2);
+        assert_eq!(rig.failure_at(secs(100)), None);
+
+        rig.send(Message::Step { epoch: 1 }, secs(100));
+        rig.send(Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }, secs(100));
+        assert_eq!(rig.failure_at(secs(119)), None);
+        assert_eq!(rig.failure_at(secs(120)), Some(Failure::NoFrame));
+
+        rig.frame(0, 3, secs(105));
+        rig.dog.fence_signaled(3);
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 
     // GIVEN la fin du flux atteinte (`Eos`) WHEN `Step` est envoyé (C67) THEN aucun délai d'image ne repart.
