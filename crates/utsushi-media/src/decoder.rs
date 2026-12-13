@@ -6,7 +6,8 @@
 //! - Un seek est un `Seek` d'époque supérieure. Le lecteur est **recréé** (fuite de `SetCurrentPosition`), tous les
 //!   emplacements sont rendus. En mode `Precise`, les images **antérieures à la cible** que le lecteur décode depuis
 //!   l'image clé précédente sont jetées (C3) ; en mode `Keyframe`, la première image livrée est cette image clé.
-//! - `Step`, `Rate` et `Stats` sont réservés : réponse `Error(NotSupported)` puis arrêt, comme toute faute.
+//! - `Step` et `Rate` sont réservés : réponse `Error(NotSupported)` puis arrêt, comme toute faute. `Stats` (2.16)
+//!   répond `StatsReply` avec le débit vidéo déclaré par le conteneur (`0` si inconnu, C75).
 //! - Toute faute envoie un seul `Error` typé puis arrête le processus ; le principal ne reçoit jamais de texte.
 //!
 //! Le processus ne lit son entrée que dans un fil dédié : un décodage ou une attente d'emplacement ne
@@ -177,10 +178,11 @@ impl<W: Write> Decoder<'_, W> {
         match message {
             Message::Open { epoch, file_handle, start_us } => self.open(epoch, file_handle, start_us),
             Message::Seek { epoch, mode, target_us } => self.seek(epoch, mode, target_us),
-            // Réservés (2.9, 2.14, 2.16) : pas encore exécutés, et le dire vaut mieux que de les ignorer.
-            Message::Step { .. } | Message::Rate { .. } | Message::Stats { .. } => {
+            // Réservés (2.9, 2.14) : pas encore exécutés, et le dire vaut mieux que de les ignorer.
+            Message::Step { .. } | Message::Rate { .. } => {
                 Err(Fail::new(ErrorCode::NotSupported, "reserved message").into())
             }
+            Message::Stats { epoch } => self.stats(epoch),
             Message::FrameRelease { epoch, slot, .. } => {
                 // Une libération d'une époque périmée (images en route au moment d'un seek) est sans objet :
                 // le seek a déjà rendu tous les emplacements.
@@ -224,6 +226,19 @@ impl<W: Write> Decoder<'_, W> {
         }
         active.source = Some(source);
         Ok(())
+    }
+
+    /// Stats (2.16) : répond le débit vidéo déclaré par le conteneur, `0` si le flux ne le dit pas (C75). Une fin de
+    /// flux (lecteur libéré) répond aussi `0` : il n'y a plus de débit à montrer.
+    fn stats(&mut self, epoch: u32) -> Result<(), Exit> {
+        let Some(active) = self.active.as_ref() else {
+            return Err(Fail::new(ErrorCode::Internal, "stats before open").into());
+        };
+        if epoch != active.epoch {
+            return Err(Fail::new(ErrorCode::Internal, "stats epoch mismatch").into());
+        }
+        let video_bitrate_bps = active.source.as_ref().map_or(0, |source| source.info().video_bitrate_bps);
+        self.send(&Message::StatsReply { epoch, video_bitrate_bps })
     }
 
     fn first_open(&mut self, epoch: u32, file_handle: u64, start_us: i64) -> Result<(), Exit> {

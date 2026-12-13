@@ -373,6 +373,11 @@ impl Data {
         self.store.as_ref().map(|store| store.exclusions().to_vec()).unwrap_or_default()
     }
 
+    /// Ce fichier est-il dans un dossier exclu (2.7) ?
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.store.as_ref().is_some_and(|store| store.is_excluded(path))
+    }
+
     /// La liste d'exclusion est illisible : rien n'est enregistré tant qu'elle n'est pas réparée (C102).
     pub fn exclusions_unreadable(&self) -> bool {
         self.store.as_ref().is_some_and(|store| store.exclusions_fault().is_some())
@@ -461,6 +466,14 @@ impl Data {
     pub fn language_not_applied(&mut self) {
         if let Some(store) = &self.store {
             store.report(Event::LanguageNotApplied);
+        }
+    }
+
+    /// Les contrôles multimédia système (2.10, C101) n'ont pas pu être initialisés : événement fixe au journal,
+    /// jamais écrit en mode privé.
+    pub fn smtc_unavailable(&mut self) {
+        if let Some(store) = &self.store {
+            store.report(Event::SmtcUnavailable);
         }
     }
 }
@@ -631,6 +644,22 @@ mod tests {
         let mut private = quiet.data(NOW);
         private.apply(Change::Private(true));
         private.osd_unavailable();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    #[test]
+    fn given_smtc_unavailable_when_reported_then_a_fixed_event_is_logged_without_a_path_or_in_private_mode() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.smtc_unavailable();
+        let log = log_text(&dir);
+        assert!(log.contains("smtc-unavailable"), "C101 : {log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.smtc_unavailable();
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 

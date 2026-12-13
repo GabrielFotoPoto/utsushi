@@ -49,10 +49,12 @@ pub enum ActionId {
     CloseGoto,
     /// Bascule du temps de droite : durée ou temps restant (2.3, affichage seulement).
     ToggleRemaining,
+    /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
+    ToggleBitrate,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 26] = [
+    pub const ALL: [ActionId; 27] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -79,6 +81,7 @@ impl ActionId {
         ActionId::GotoTime,
         ActionId::CloseGoto,
         ActionId::ToggleRemaining,
+        ActionId::ToggleBitrate,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -110,6 +113,7 @@ impl ActionId {
             ActionId::GotoTime => "goto-time",
             ActionId::CloseGoto => "close-goto",
             ActionId::ToggleRemaining => "toggle-remaining",
+            ActionId::ToggleBitrate => "toggle-bitrate",
         }
     }
 
@@ -357,7 +361,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 30] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 31] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -388,6 +392,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 30] = [
     ("Ctrl+Shift+A", Context::Always, "toggle-always-on-top"),
     ("Ctrl+Shift+V", Context::Always, "toggle-minimal"),
     ("Escape", Context::Minimal, "exit-minimal"),
+    ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
