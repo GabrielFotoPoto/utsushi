@@ -438,3 +438,6 @@ msgstr "Cannot open the location"
 
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "File Explorer could not show this file. The file stays open."
+
+msgid "Lecture vidéo"
+msgstr "Video playback"

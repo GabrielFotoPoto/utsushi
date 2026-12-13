@@ -31,6 +31,8 @@ pub enum Event {
     InstanceNotJoined,
     /// Le tube de l'instance unique est déjà tenu par un autre processus ou refusé : pas de canal (2.2, C55).
     InstancePipeRefused,
+    /// Les contrôles multimédia système (SMTC) n'ont pas pu être initialisés : le lecteur continue sans eux (2.10, C101).
+    SmtcUnavailable,
 }
 
 impl Event {
@@ -46,6 +48,7 @@ impl Event {
             Self::LanguageNotApplied => "language-not-applied".to_owned(),
             Self::InstanceNotJoined => "instance-not-joined".to_owned(),
             Self::InstancePipeRefused => "instance-pipe-refused".to_owned(),
+            Self::SmtcUnavailable => "smtc-unavailable".to_owned(),
         }
     }
 }
