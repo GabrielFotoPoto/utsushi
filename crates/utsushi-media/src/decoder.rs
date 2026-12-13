@@ -6,7 +6,10 @@
 //! - Un seek est un `Seek` d'époque supérieure. Le lecteur est **recréé** (fuite de `SetCurrentPosition`), tous les
 //!   emplacements sont rendus. En mode `Precise`, les images **antérieures à la cible** que le lecteur décode depuis
 //!   l'image clé précédente sont jetées (C3) ; en mode `Keyframe`, la première image livrée est cette image clé.
-//! - `Step`, `Rate` et `Stats` sont réservés : réponse `Error(NotSupported)` puis arrêt, comme toute faute.
+//! - `Step` (2.9) fait décoder **une** image puis s'arrête en attendant un autre `Step` ou un `Seek` ; à la fin du
+//!   flux, un `Step` est sans effet ni erreur (C67) ; hors séquence (avant `Open`, ou d'une autre époque), c'est une
+//!   faute (`Error(Internal)` puis arrêt, C69).
+//! - `Rate` et `Stats` sont réservés : réponse `Error(NotSupported)` puis arrêt, comme toute faute.
 //! - Toute faute envoie un seul `Error` typé puis arrête le processus ; le principal ne reçoit jamais de texte.
 //!
 //! Le processus ne lit son entrée que dans un fil dédié : un décodage ou une attente d'emplacement ne
@@ -131,11 +134,17 @@ struct Active {
     /// `true` : l'emplacement est libre (rendu par le principal).
     free: [bool; POOL_SLOTS],
     fence_value: u64,
+    /// Combien d'images produire avant de s'arrêter : `None` en lecture libre, `Some(n)` en mode image par image (`Step`).
+    budget: Option<u32>,
 }
 
 impl Active {
     fn first_free_slot(&self) -> Option<usize> {
         self.free.iter().position(|free| *free)
+    }
+
+    fn can_decode(&self) -> bool {
+        self.source.is_some() && self.first_free_slot().is_some() && self.budget != Some(0)
     }
 }
 
@@ -148,7 +157,7 @@ impl<W: Write> Decoder<'_, W> {
         }
         self.send(&Message::Hello { role: Role::Decode })?;
         loop {
-            let can_decode = self.active.as_ref().is_some_and(|a| a.source.is_some() && a.first_free_slot().is_some());
+            let can_decode = self.active.as_ref().is_some_and(Active::can_decode);
             let next = if can_decode {
                 match self.input.try_recv() {
                     Ok(item) => Some(item),
@@ -163,7 +172,7 @@ impl<W: Write> Decoder<'_, W> {
                 Some(Input::Closed) => return Err(Exit::PrincipalGone),
                 None => {}
             }
-            if self.active.as_ref().is_some_and(|a| a.source.is_some() && a.first_free_slot().is_some()) {
+            if self.active.as_ref().is_some_and(Active::can_decode) {
                 self.step()?;
             }
         }
@@ -177,8 +186,9 @@ impl<W: Write> Decoder<'_, W> {
         match message {
             Message::Open { epoch, file_handle, start_us } => self.open(epoch, file_handle, start_us),
             Message::Seek { epoch, mode, target_us } => self.seek(epoch, mode, target_us),
-            // Réservés (2.9, 2.14, 2.16) : pas encore exécutés, et le dire vaut mieux que de les ignorer.
-            Message::Step { .. } | Message::Rate { .. } | Message::Stats { .. } => {
+            Message::Step { epoch } => self.step_one(epoch),
+            // Réservés (2.14, 2.16) : pas encore exécutés, et le dire vaut mieux que de les ignorer.
+            Message::Rate { .. } | Message::Stats { .. } => {
                 Err(Fail::new(ErrorCode::NotSupported, "reserved message").into())
             }
             Message::FrameRelease { epoch, slot, .. } => {
@@ -223,6 +233,23 @@ impl<W: Write> Decoder<'_, W> {
             return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
         }
         active.source = Some(source);
+        active.budget = None;
+        Ok(())
+    }
+
+    /// Image par image (2.9, C66 à C69) : après l'`Open` et sous l'époque courante, autorise la production d'**une**
+    /// image puis s'arrête. À la fin du flux (`active.source` est déjà libéré), rien ne change et aucune erreur n'est
+    /// annoncée (C67).
+    fn step_one(&mut self, epoch: u32) -> Result<(), Exit> {
+        let Some(active) = self.active.as_mut() else {
+            return Err(Fail::new(ErrorCode::Internal, "step before open").into());
+        };
+        if epoch != active.epoch {
+            return Err(Fail::new(ErrorCode::Internal, "step epoch mismatch").into());
+        }
+        if active.source.is_some() {
+            active.budget = Some(active.budget.unwrap_or(0).saturating_add(1));
+        }
         Ok(())
     }
 
@@ -260,6 +287,7 @@ impl<W: Write> Decoder<'_, W> {
             region: info.display,
             free: [true; POOL_SLOTS],
             fence_value: 0,
+            budget: None,
         });
         Ok(())
     }
@@ -274,6 +302,7 @@ impl<W: Write> Decoder<'_, W> {
                 let epoch = active.epoch;
                 // Plus rien à lire : le lecteur est libéré sans attendre le prochain seek.
                 active.source = None;
+                active.budget = None;
                 self.send(&Message::Eos { epoch })
             }
             Next::Frame(frame) => {
@@ -293,6 +322,9 @@ impl<W: Write> Decoder<'_, W> {
                     active.fence_value,
                 )?;
                 active.free[slot] = false;
+                if let Some(remaining) = active.budget.as_mut() {
+                    *remaining = remaining.saturating_sub(1);
+                }
                 let message = Message::FrameReady {
                     epoch: active.epoch,
                     slot: slot as u32,

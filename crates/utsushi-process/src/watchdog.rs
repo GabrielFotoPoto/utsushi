@@ -56,11 +56,14 @@ pub(crate) struct Watchdog {
     timeouts: Timeouts,
     phase: Option<(Instant, Failure)>,
     fences: VecDeque<(u64, Instant)>,
+    /// Le décodeur est en mode pas à pas (`Step`) : il ne livre qu'une image par `Step`, donc un emplacement libre
+    /// ne signifie plus qu'une image doit suivre toute seule.
+    stepping: bool,
 }
 
 impl Watchdog {
     pub(crate) fn new(peer: Peer, timeouts: Timeouts) -> Watchdog {
-        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new() }
+        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new(), stepping: false }
     }
 
     /// À appeler après chaque message accepté par `session`.
@@ -68,15 +71,22 @@ impl Watchdog {
         match trigger {
             Trigger::Sent(Message::Hello { .. }) => self.arm(now, self.timeouts.handshake, Failure::HandshakeTimeout),
             Trigger::Sent(Message::Open { .. } | Message::Seek { .. }) => {
-                // Un seek rend tous les emplacements : les fences de l'ancienne époque ne comptent plus.
+                // Un seek rend tous les emplacements et quitte le mode pas à pas : les fences de l'ancienne époque ne comptent plus.
                 self.fences.clear();
+                self.stepping = false;
                 match self.peer {
                     Peer::Analyze => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode => self.arm(now, self.timeouts.frame, Failure::NoFrame),
                 }
             }
+            Trigger::Sent(Message::Step { .. }) => {
+                self.stepping = true;
+                if expecting_frame(session) {
+                    self.arm(now, self.timeouts.frame, Failure::NoFrame);
+                }
+            }
             Trigger::Sent(Message::FrameRelease { .. }) => {
-                if self.phase.is_none() && expecting_frame(session) {
+                if !self.stepping && self.phase.is_none() && expecting_frame(session) {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
             }
@@ -127,7 +137,7 @@ impl Watchdog {
 
     fn rearm_for_frames(&mut self, session: &Session, now: Instant) {
         self.phase = None;
-        if expecting_frame(session) {
+        if !self.stepping && expecting_frame(session) {
             self.arm(now, self.timeouts.frame, Failure::NoFrame);
         }
     }
@@ -365,6 +375,35 @@ mod tests {
         assert_eq!(rig.failure_at(secs(3600)), Some(Failure::FenceTimeout));
         rig.dog.fence_signaled(1);
         assert_eq!(rig.failure_at(secs(3600)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN le mode image par image (`Step`) WHEN le décodeur livre son unique image THEN le délai d'image est
+    // suspendu bien que le pool ait des emplacements libres ; WHEN un autre `Step` (ou un `Seek`) est envoyé THEN le
+    // délai repart.
+    #[test]
+    fn step_arms_for_one_frame_then_suspends_the_frame_delay() {
+        let mut rig = Rig::decoder_streaming();
+        rig.send(Message::Step { epoch: 1 }, secs(2));
+        assert_eq!(rig.failure_at(secs(21)), None, "délai de 20 s à partir du Step");
+        assert_eq!(rig.failure_at(secs(22)), Some(Failure::NoFrame));
+        // L'image demandée arrive et est rendue : le pool est vide, mais aucun NoFrame ne court (mode pas à pas).
+        rig.frame(0, 1, secs(5));
+        rig.dog.fence_signaled(1);
+        rig.send(Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }, secs(5));
+        assert_eq!(rig.failure_at(secs(3600)), None, "en pause image par image, le délai d'image est suspendu");
+        // Un second Step réarme le délai pour l'image suivante.
+        rig.send(Message::Step { epoch: 1 }, secs(3600));
+        assert_eq!(rig.failure_at(secs(3619)), None);
+        assert_eq!(rig.failure_at(secs(3620)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN la fin du flux atteinte (`Eos`) WHEN `Step` est envoyé (C67) THEN aucun délai d'image ne repart.
+    #[test]
+    fn step_after_end_of_stream_does_not_arm_the_frame_delay() {
+        let mut rig = Rig::decoder_streaming();
+        rig.receive(Message::Eos { epoch: 1 }, secs(3));
+        rig.send(Message::Step { epoch: 1 }, secs(10));
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 
     // GIVEN une erreur annoncée par le fils WHEN elle est livrée THEN plus aucune échéance (le fils est tué à part).

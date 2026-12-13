@@ -258,6 +258,8 @@ Action « image suivante » : le décodeur livre **une** image puis le lecteur r
 
 Hors périmètre : arrière. Alternatives écartées : avancer par `Seek` précis à `pts + 1 image` (coûteux, et faux avec une fréquence d'images variable). Dépend de 2.1. Parallélisable avec 2.11.
 
+**État (2026-12-13, branche `feat/lot2-2-9-image-par-image`).** Fait : C66 à C69 et C76. Le décodeur exécute `Message::Step { epoch }` (budget d'une image puis attente, silencieux en fin de flux, `Error(Internal)` avant `Open` ou sous une autre époque) ; le chien de garde (`Watchdog`) arme 20 s à l'envoi du `Step` puis suspend le délai d'image une fois l'unique image reçue ; nouvelle action `ActionId::StepFrame` (`step-frame`, `Ctrl+Droite`, D15), `Effect::StepFrame` et `Command::StepFrame` dans le moteur (consomme d'abord les images déjà en file tout en figeant le décodeur, n'envoie jamais `Step` avant le pool ni en cours de seek, et relance la lecture libre par un `Seek` précis à `pts + 1 µs` à la reprise). Aucun texte d'interface nouveau (pas de maquette, aucun `@tr` ajouté). Non vérifié : frappe réelle `Ctrl+Droite` au clavier de Windows, flux à fréquence d'images variable réel.
+
 ### 2.11 Vitesse de lecture, partie vidéo (#69, partie 1, 2,5 j, maquette : indicateur et choix de la vitesse)
 
 Vitesse de 0,25x à 4x. Le cadencement est dans le principal (`Pacer`, `crates/utsushi-render/src/pacer.rs:1-3`) : la partie vidéo ne demande **pas** de message IPC (**inférence**, à confirmer au sous-lot) ; `rate` de 2.1 sert à la partie son (2.14).

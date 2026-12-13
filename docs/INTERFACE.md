@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `step-frame` (2.9), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -48,6 +48,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+Gauche, Ctrl+Maj+Droite | reculer, avancer de 5 min (2.3) | toujours |
 | Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
 | Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |
+| Ctrl+Droite | image suivante : met en pause si besoin, avance d'une image et reste en pause (sous-lot 2.9) ; sans effet sur la dernière image | toujours |
 | Échap | ferme la boîte « Aller à un temps » sans seek (2.3) | boîte ouverte |
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |

@@ -468,8 +468,10 @@ fn given_un_message_reserve_when_l_epoque_est_perimee_ou_la_lecture_pas_commence
     let mut s = decodeur();
     assert_eq!(s.send(&Message::Step { epoch: 0 }), Err(IpcError::EpochMismatch { expected: 1, got: 0 }));
     assert_eq!(s.send(&Message::Stats { epoch: 2 }), Err(IpcError::EpochMismatch { expected: 1, got: 2 }));
-    let mut s = session_en(Peer::Decode, State::AwaitPoolInit);
-    assert!(matches!(s.send(&Message::Step { epoch: 1 }), Err(IpcError::OutOfSequence { .. })));
+    for state in [State::AwaitMainHello, State::AwaitPeerHello, State::Idle, State::AwaitPoolInit] {
+        let mut s = session_en(Peer::Decode, state);
+        assert!(matches!(s.send(&Message::Step { epoch: 1 }), Err(IpcError::OutOfSequence { .. })), "{state:?}");
+    }
 }
 
 #[test]

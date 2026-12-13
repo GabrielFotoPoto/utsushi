@@ -72,7 +72,7 @@ wire_enum! {
         GpuSharingUnsupported = 5,
         LimitExceeded = 6,
         Internal = 7,
-        /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate`, `Stats` réservés).
+        /// Commande que le fils ne sait pas encore exécuter (`Rate`, `Stats` réservés).
         NotSupported = 8,
     }
 }
@@ -291,7 +291,8 @@ pub enum Message {
         mode: SeekMode,
         target_us: i64,
     },
-    /// Réservé (2.9, image par image) : le décodage répond `Error(NotSupported)` tant qu'il n'est pas pris en charge.
+    /// Principal vers décodage (2.9, image par image) : décoder au plus une image puis s'arrêter en attendant un
+    /// autre `Step` ou un `Seek`. À la fin du flux, reste sans effet ni erreur (C67).
     Step {
         epoch: u32,
     },

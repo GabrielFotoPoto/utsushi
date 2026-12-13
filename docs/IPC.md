@@ -23,7 +23,7 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | 7 | `Eos { epoch }` | décodage vers principal | u32 | 9 |
 | 8 | `Error { code }` | fils vers principal | code u8 | 6 |
 | 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
-| 10 | `Step { epoch }` (réservé, 2.9) | principal vers décodage | u32 | 9 |
+| 10 | `Step { epoch }` (2.9) | principal vers décodage | u32 | 9 |
 | 11 | `Rate { epoch, rate_permille }` (réservé, 2.14) | principal vers décodage | u32, u16 (250 à 4000 ; 1000 = vitesse normale) | 11 |
 | 12 | `Stats { epoch }` (réservé, 2.16) | principal vers décodage | u32 | 9 |
 
@@ -90,9 +90,9 @@ stateDiagram-v2
     Idle --> AwaitPoolInit: envoi Open (décodage)
     AwaitProbe --> Done: reçu Probe
     AwaitPoolInit --> Streaming: reçu PoolInit (époque de l'Open)
-    Streaming --> Streaming: reçu FrameReady, envoi FrameRelease, envoi Seek, envoi Step Rate Stats (réservés)
+    Streaming --> Streaming: reçu FrameReady, envoi FrameRelease, envoi Seek, envoi Step, envoi Rate Stats (réservés)
     Streaming --> EndOfStream: reçu Eos
-    EndOfStream --> EndOfStream: envoi FrameRelease, envoi Step Rate Stats (réservés)
+    EndOfStream --> EndOfStream: envoi FrameRelease, envoi Step, envoi Rate Stats (réservés)
     EndOfStream --> Streaming: envoi Seek
     AwaitMainHello --> Closed: erreur du fils ou violation
     AwaitPeerHello --> Closed: erreur du fils ou violation
@@ -116,7 +116,8 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 - **`Seek` hors séquence** : avant l'`Open`, ou tant que le pool n'est pas annoncé (`AwaitPoolInit`), ou dans une session d'analyse : `OutOfSequence`. Un mode inconnu ou une cible hors bornes sont refusés au décodage.
 - **Mode de seek** : `Precise` livre d'abord une image dont le `pts` est au moins la cible (C3) ; `Keyframe` livre l'image clé qui précède la cible, sans décoder jusqu'à elle (plus rapide).
 - **Seek et textures tenues** : `Seek` rend tous les emplacements **sans `FrameRelease`**. Avant de l'émettre, le principal doit avoir cessé de lire les textures qu'il tient (rendu en cours terminé ou abandonné), car le fils peut les réécrire dès qu'il traite le `Seek` (`quiesce_for_seek`, `docs/RENDU.md`).
-- **Messages réservés** (`Step`, `Rate`, `Stats`) : acceptés par l'automate en lecture, sous l'époque courante (`EpochMismatch` sinon) ; **le décodeur répond `Error(NotSupported)` puis s'arrête**, jusqu'à 2.9, 2.14 et 2.16. Le principal n'en envoie donc pas avant.
+- **Image par image** (`Step`, sous-lot 2.9) : accepté par l'automate en lecture (`Streaming` ou `EndOfStream`), sous l'époque courante (`EpochMismatch` sinon, `OutOfSequence` avant `Open` ou avant `PoolInit`). Le décodeur produit **une** image puis s'arrête jusqu'au prochain `Step` ou `Seek` ; à la fin du flux, un `Step` est sans effet ni erreur (C67) ; hors séquence côté décodeur (avant `Open` ou sous une autre époque), il répond `Error(Internal)` et s'arrête (C69).
+- **Messages réservés** (`Rate`, `Stats`) : acceptés par l'automate en lecture, sous l'époque courante (`EpochMismatch` sinon) ; **le décodeur répond `Error(NotSupported)` puis s'arrête**, jusqu'à 2.14 et 2.16. Le principal n'en envoie donc pas avant.
 - **Moment du `PoolInit`** : le décodeur l'envoie après avoir lu la première image du lecteur (sa taille d'affichage et sa matrice n'étant définitives qu'alors), pas juste après l'`Open`. Le délai d'image du principal (`NoFrame`, armé à l'`Open`) couvre ce décodage complet (voir `PROCESSUS.md`).
 - **Pool** : `slot` inférieur à la taille annoncée (`SlotOutOfPool`), emplacement pas déjà tenu (`SlotBusy`), `fence_val` strictement supérieure à la précédente, toutes époques confondues (`FenceRegression`). `FrameRelease` rend un emplacement tenu avec la fence de son image (`SlotNotHeld`, `FenceMismatch`).
 - **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence.

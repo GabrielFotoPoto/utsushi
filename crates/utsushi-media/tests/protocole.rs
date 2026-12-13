@@ -124,13 +124,11 @@ fn after_handshake() -> (Child, std::process::ChildStdin, std::process::ChildStd
     (child, input, output)
 }
 
-/// 2.1. GIVEN un `Step`, un `Rate` ou un `Stats` (réservés) WHEN le décodeur les lit THEN il répond
-/// `Error(NotSupported)` et s'arrête (code 1) : « non pris en charge » jusqu'à 2.9, 2.14 et 2.16.
+/// 2.1. GIVEN un `Rate` ou un `Stats` (réservés) WHEN le décodeur les lit THEN il répond
+/// `Error(NotSupported)` et s'arrête (code 1) : « non pris en charge » jusqu'à 2.14 et 2.16.
 #[test]
 fn given_a_reserved_message_when_read_then_error_not_supported_and_exit() {
-    for reserved in
-        [Message::Step { epoch: 1 }, Message::Rate { epoch: 1, rate_permille: 1000 }, Message::Stats { epoch: 1 }]
-    {
+    for reserved in [Message::Rate { epoch: 1, rate_permille: 1000 }, Message::Stats { epoch: 1 }] {
         let (child, mut input, mut output) = after_handshake();
         write_message(&mut input, &reserved).unwrap();
         assert_eq!(
@@ -140,6 +138,16 @@ fn given_a_reserved_message_when_read_then_error_not_supported_and_exit() {
         );
         assert_eq!(exit_code(child), 1);
     }
+}
+
+/// C69 (côté décodeur). GIVEN un `Step` avant l'`Open` WHEN le décodeur le lit THEN il répond `Error(Internal)` et
+/// s'arrête (code 1) ; le principal arrête le fils (C15).
+#[test]
+fn given_a_step_before_open_when_read_then_internal_error_and_exit() {
+    let (child, mut input, mut output) = after_handshake();
+    write_message(&mut input, &Message::Step { epoch: 1 }).unwrap();
+    assert_eq!(read_message(&mut output).unwrap(), Some(Message::Error { code: ErrorCode::Internal }));
+    assert_eq!(exit_code(child), 1);
 }
 
 /// C46 (côté décodeur). GIVEN un `Seek` avant l'`Open` WHEN le décodeur le lit THEN `Internal` et arrêt.
