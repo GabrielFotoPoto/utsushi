@@ -1,6 +1,6 @@
 # Lot formats : cadrage (conteneurs, codecs vidéo et audio)
 
-Statut : **cadrage validé** (2026-12-13), aucun code écrit, aucune dépendance ajoutée. Les 7 points de la section 5 ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout », options conseillées retenues) ; prochain sous-lot : **F.1**. Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-13), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2d cadré ci-dessous. Prochain prérequis avant F.2 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -131,21 +131,87 @@ Chaque sous-lot vise un résultat observable petit, testable en TDD (rouge puis 
 
 ### F.2 : Conteneurs MKV et MOV (vidéo H.264 et HEVC)
 
+Le micro-spike F.2 (PR #112, `docs/SPIKE-F2.md`) a validé en **GO conditionnel** la décision **D-F2** : un démultiplexeur Rust alimentant directement une MFT Media Foundation en mode D3D11 DXVA fonctionne pour MKV et MOV en H.264 et HEVC, en conservant une sortie 100 % GPU NV12 sans retour CPU (D2, `IMFDXGIBuffer` -> `CopySubresourceRegion`), avec 0 inversion PTS sur B-frames et un seek en 5 à 21 ms en 1080p.
+
+**Prérequis explicites (hors F.2, bloquants avant toute exposition de F.2) :**
+- **F.1** (livré, PR #110) : sonde multi-conteneurs, registre unique `crates/utsushi-app/src/formats.rs`, IPC v3 et codes d'erreur typés (`SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`).
+- **Confinement AppContainer D10 (`docs/LOT-2.md:48`)** : cadré en parallèle par un autre lot ; obligatoire avant d'exposer les nouveaux parseurs MKV/MOV et l'adaptateur MFT à des fichiers non fiables (tests de refus d'accès disque par chemin, refus de socket réseau C18, respect du seuil de performance D10).
+
+F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vérifiable indépendamment. Les critères d'ensemble CF5 à CF8 d'origine sont déclinés et tracés ci-dessous.
+
+#### F.2a : Canal de paquets `utsushi-analyze` -> `utsushi-decode` et adaptateur MFT D3D11
+
 - **Périmètre** :
-  - Ouverture, lecture, seek (précis et image clé) et fin de flux pour les fichiers `.mkv` et `.mov` contenant de la vidéo H.264 ou HEVC, dans le processus isolé confiné (D10), par poignée en lecture seule.
-  - Diagnostic distinct entre **extension HEVC absente confirmée** (message clair guidant l'utilisateur sans téléchargement automatique ni connexion réseau, #15 et C18), **profil ou GPU incompatible** et **échec MFT**.
-  - Mise à jour des filtres d'ouverture (`dialog.rs`) et de parcours de dossier (`folder.rs`) via la table de F.1.
-  - Corpus de régression corrompu généré pour MKV et MOV (au moins 50 cas chacun, même démarche que `crates/utsushi-analyze/src/corpus.rs` pour MP4), distinct de la campagne de fuzzing (section 4.1).
-- **Dépendances** : F.1, **confinement D10 (`docs/LOT-2.md:48`)** avant exposition des nouveaux parseurs, arbitrage utilisateur sur l'emplacement du démultiplexeur et la voie MKV/MOV (point à trancher #2 et section 4.1).
-- **Hors périmètre** : WebM et codecs VP8/VP9/AV1 (F.4), piste audio (F.3 / lot son), sous-titres intégrés MKV (lot 3, #5), polices embarquées MKV (ignorées strictement, menace 4), changement de résolution en cours de flux.
+  - **Canal de paquets versionné `utsushi-analyze` -> `utsushi-decode`** (conforme à #16 `docs/CADRAGE.md:71`) : contrat IPC versionné distinct du tube de contrôle (qui plafonne à `MAX_CONTROL_FRAME_LEN` = 256 octets hors `Probe`, `docs/IPC.md:11`). Version exacte sans négociation (D11), revalidation de chaque champ côté `utsushi-decode`, bornes strictes (`CodecPrivate` <= 64 Kio, paquet vidéo <= 16 Mio, file bornée <= 64 paquets et <= 32 Mio avec contre-pression), fermeture propre sur annulation ou changement d'époque.
+  - **Adaptateur `avcC`/`hvcC` -> Annex B et MFT D3D11** : vérification de chaque préfixe de longueur NALU (1, 2 ou 4 octets) contre la taille du paquet, injection SPS/PPS/VPS au démarrage, sur chaque image clé et après seek ; énumération MFT sous **liste blanche explicite** (menace 6 : `Microsoft H264 Video Decoder MFT`, `HEVCVideoExtension`), vérification `MF_SA_D3D11_AWARE == 1`, sortie `IMFDXGIBuffer` NV12 copiée sur GPU par `CopySubresourceRegion` sans retour CPU (D2).
+  - **Recréation de la MFT HEVC au seek** : le spike a mesuré une fuite d'environ **7,8 poignées par seek** avec `MFT_MESSAGE_COMMAND_FLUSH` sur `HEVCVideoExtension` (0 en H.264). F.2a recrée l'instance MFT HEVC au seek (même principe que `Source::open` pour MP4, `crates/utsushi-media/src/source.rs:3-5`), avec un test automatisé de non-fuite sur **10 cycles de seek ou plus, sans tolérance (delta exactement 0 poignée)**.
+  - **Diagnostic sur poste sans extension HEVC** : distinguer (1) `SystemExtensionMissing` (absence d'extension confirmée quand `MFTEnumEx` ne renvoie aucun candidat autorisé, sans socket réseau C18), (2) `UnsupportedProfile` (profil ou GPU incompatible avec D2), (3) `DecoderFailed` (échec MFT). Un refus simulé ne teste que le parcours d'erreur ; la preuve réelle d'absence d'extension exige un environnement sans `HEVCVideoExtension` (sinon noté « Non vérifié »).
+- **Dépendances** : F.1, confinement AppContainer **D10** (`docs/LOT-2.md:48`, prérequis explicite).
+- **Hors périmètre** : parseurs MOV et MKV (F.2b, F.2c), activation dans `formats.rs` et l'interface (F.2d), WebM et VP8/VP9/AV1 (F.4), décodage logiciel (D2), flux 10 bits P010 (lot 4, C49).
 - **Critères** :
-  - **CF5** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mkv` en H.264 de 10 s WHEN il est lu THEN les images sont décodées sur GPU (textures GPU partagées sans retour CPU, D2, copie GPU `CopySubresourceRegion`) et affichées jusqu'à `Eos`, et un `Seek` à 5 s livre une image de `pts >= 5 s` (C3).
-  - **CF6** *(erreur, diagnostic extension / profil / MFT)* GIVEN un fichier `ZZ-TEST-hevc.mkv` WHEN l'ouverture échoue THEN le lecteur distingue (1) extension HEVC absente confirmée, (2) profil ou GPU incompatible, (3) échec MFT, sans ouvrir de socket réseau (C18) et en restant utilisable ; un refus simulé ne teste que le parcours d'erreur et ne prouve pas l'absence réelle de l'extension (la preuve d'absence exige un environnement sans extension HEVC, sinon noté en « Non vérifié »).
-  - **CF7** *(erreur, corpus de régression et résilience)* GIVEN un corpus de régression d'au moins 50 fichiers MKV et MOV synthétiques tronqués ou mutés (tailles EBML fausses, clusters bouclés, pistes invalides, paquets > 16 Mio) WHEN ils sont ouverts, annulés en cours de lecture ou après redémarrage du processus fils THEN chacun renvoie une erreur typée, 0 blocage, 0 panique, 0 dépassement des budgets mémoire/files (section 4.1), 0 fuite de poignée, principal vivant.
-  - **CF8** *(sécurité)* GIVEN un fichier MKV contenant des pièces jointes (polices) et des pistes de sous-titres ASS WHEN il est ouvert THEN les pièces jointes ne sont ni lues en mémoire au-delà de leur en-tête ni extraites ni installées.
+  - **CF2a-1** GIVEN un flux de paquets synthétiques H.264 ou HEVC envoyé par `utsushi-analyze` sur le canal versionné vers `utsushi-decode` WHEN la lecture et la contre-pression s'exécutent THEN les paquets sont revalidés, convertis en Annex B et décodés sur GPU (`IMFDXGIBuffer` NV12, `CopySubresourceRegion`, sans retour CPU D2) jusqu'à `Eos` avec 0 inversion PTS.
+  - **CF2a-2** *(erreur, contrat et bornes du canal)* GIVEN une trame sur le canal portant une version différente, un `CodecPrivate` > 64 Kio, un paquet vidéo > 16 Mio, une longueur NALU dépassant le paquet ou un dépassement de la file (64 paquets / 32 Mio) WHEN `utsushi-decode` la lit THEN elle est rejetée avant allocation (`Incompatible` / `LimitExceeded` / `CorruptMedia`), le fils fautif est arrêté, 0 fuite de poignée, principal vivant.
+  - **CF2a-3** *(non-fuite HEVC au seek, tolérance zéro)* GIVEN un flux HEVC décodé par `HEVCVideoExtension` WHEN 10 cycles ou plus de `Seek` avec recréation de la MFT HEVC sont enchaînés THEN chaque seek livre l'image cible et le delta final de poignées système est exactement **0 (sans tolérance)** avec mémoire bornée.
+  - **CF2a-4** *(erreur, liste blanche MFT et poste sans extension HEVC, ex-CF6)* GIVEN une MFT tierce hors liste blanche ou l'absence de `HEVCVideoExtension` (`MFTEnumEx` vide) WHEN l'ouverture est tentée THEN la MFT tierce est refusée (menace 6) et l'absence d'extension renvoie `SystemExtensionMissing` (distinct de `UnsupportedProfile` et `DecoderFailed`), zéro socket réseau (C18) ; la preuve réelle sur poste sans extension est exécutée sur un environnement dépourvu de `HEVCVideoExtension` (sinon notée « Non vérifié »).
 - **Alternatives écartées** :
-  - Embarquer FFmpeg / libmpv pour couvrir MKV et tous les conteneurs d'un coup (surface d'attaque C très large, contraire à `CADRAGE.md:57` et `MODELE-MENACE.md` menace 1, gestion complexe des licences/brevets).
+  - Transporter les paquets vidéo sur le tube IPC de contrôle existant (plafonné à 256 octets hors `Probe` et transitant par le principal, `docs/IPC.md:11`).
+  - Garder `MFT_MESSAGE_COMMAND_FLUSH` en HEVC avec un seuil de tolérance de poignées (fuite mesurée de ~7,8 poignées/seek dans le spike, inacceptable sur une lecture longue).
+  - Placer le démultiplexeur dans `utsushi-decode` (déroge à la séparation 3 processus #16 et élargit la surface exposée au pilote GPU).
+
+#### F.2b : Démultiplexeur MOV (ISO BMFF, H.264 et HEVC)
+
+- **Périmètre** :
+  - Démultiplexeur MOV maison borné dans `utsushi-analyze` (0 `unsafe`, cohérent avec `probe.rs` ; profondeur <= 32, `moov`/`stbl` <= 8 Mio et <= 100 000 entrées, paquet <= 16 Mio), gérant `moov` en début ou fin de fichier, `stts`, `ctts` v0/v1, `stss`, `co64`, `avcC`/`hvcC` et seek par image clé.
+  - **Traitement explicite des cas identifiés par le spike** :
+    - **`edts` / `elst` (listes d'édition)** : prise en charge du cas simple d'un décalage initial unique (1 entrée d'offset/rognage de début, courant en MOV) pour aligner les PTS ; les listes `edts` complexes multi-segments (coupes multiples, boucles, changement de cadence) sont **refusées proprement** avec `UnsupportedFormat` (jamais de désynchronisation silencieuse).
+    - **MOV fragmentés (`moof` / `traf` / `trun` / `mvex`)** : **refusés proprement** avec `UnsupportedFormat` dès détection (évite d'exposer un parseur de fragments non prioritaire sans avertir l'utilisateur).
+  - Corpus de régression déterministe >= 50 fichiers MOV synthétiques mutés en CI + cible de fuzzing dédiée.
+- **Dépendances** : F.2a, confinement AppContainer **D10**.
+- **Hors périmètre** : MOV fragmentés (`moof`), `edts` multi-segments complexes, codecs hors H.264/HEVC (ProRes, MJPEG, VP9/AV1), piste audio (F.3), écriture/remuxage.
+- **Critères** :
+  - **CF2b-1** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mov` (H.264 ou HEVC, B-frames `ctts`, `moov` en fin de fichier ou `edts` simple de décalage initial) WHEN il est lu et repositionné (`Seek` à 5 s) THEN les paquets sont produits sur le canal F.2a avec décalage `edts` appliqué, 0 inversion PTS jusqu'à `Eos`, et le seek livre une image `pts >= 5 s`.
+  - **CF2b-2** *(erreur, MOV fragmenté et `edts` complexe)* GIVEN un fichier `ZZ-TEST-frag.mov` contenant `moof`/`mvex` ou `ZZ-TEST-edts-multi.mov` à plusieurs segments d'édition WHEN il est ouvert THEN `utsushi-analyze` le refuse proprement avec `UnsupportedFormat` (message traduit C104, aucun chemin journalisé C29), sans lecture silencieusement tronquée ou décalée.
+  - **CF2b-3** *(erreur, corpus de régression et bornes, ex-CF7)* GIVEN un corpus de régression >= 50 fichiers MOV synthétiques mutés (profondeur > 32, tailles falsifiées, `stbl` > 8 Mio / > 100 000 entrées, atomes bouclés, paquet > 16 Mio) WHEN ils sont ouverts ou annulés en cours de lecture THEN chacun renvoie une erreur typée (`CorruptMedia` / `LimitExceeded`), 0 panique, 0 blocage, 0 fuite de poignée, principal vivant.
+- **Alternatives écartées** :
+  - Ajouter une crate externe (`mp4parse` ou autre) pour MOV (redondante avec `probe.rs` ; le parseur maison borné tient en ~350 lignes sans `unsafe`, `docs/SPIKE-F2.md:63`).
+  - Ignorer silencieusement `moof` ou `edts` multi-segments (produirait une lecture tronquée ou désynchronisée sans erreur).
+
+#### F.2c : Démultiplexeur MKV (EBML / Matroska, H.264 et HEVC)
+
+- **Périmètre** :
+  - Démultiplexeur MKV borné dans `utsushi-analyze` (arbitrage maison 0 `unsafe` vs `symphonia-format-mkv` tranché en entrée ; recommandation du spike : maison borné ~600-800 lignes si indépendant du lot son, `docs/SPIKE-F2.md:65`), gérant `SeekHead`, `Tracks`, `Cues` (<= 8 Mio, <= 100 000 entrées), `SimpleBlock`, `BlockGroup`, profondeur EBML <= 32, paquet <= 16 Mio.
+  - **Traitement explicite des cas identifiés par le spike** :
+    - **`ContentEncodings`** : prise en charge bornée du `header stripping` (préfixe <= 64 octets, utilisé pour `00 00 00 01`) ; **refus propre** (`UnsupportedFormat`) de la compression `zlib`/bzip2/lzo et du chiffrement sur piste vidéo (évite bombes de décompression et dépendance C/zlib).
+    - **Lacing MKV sur piste vidéo** : **refus propre** (`UnsupportedFormat`) sur piste vidéo (non standard en H.264/HEVC moderne ; évite la surface de découpage Xiph/EBML/fixed-size sur entrée non fiable).
+    - **Pièces jointes et polices (`Attachments`)** et `Tags` : strictement sautés par `seek` sans jamais lire leur contenu en mémoire (menace 4, ex-CF8).
+  - Corpus de régression déterministe >= 50 fichiers MKV synthétiques mutés en CI + cible de fuzzing dédiée.
+- **Dépendances** : F.2a, confinement AppContainer **D10**.
+- **Hors périmètre** : WebM et codecs VP8/VP9/AV1 (F.4), piste audio (F.3), sous-titres intégrés MKV (lot 3, #5), compression `zlib` et lacing sur piste vidéo, extraction ou installation de polices.
+- **Critères** :
+  - **CF2c-1** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mkv` (H.264 ou HEVC, B-frames, avec ou sans `header stripping` <= 64 octets) WHEN il est lu et repositionné (`Seek` à 5 s via `Cues`) THEN les paquets sont décodés sur GPU (D2) jusqu'à `Eos` avec 0 inversion PTS et le seek livre une image `pts >= 5 s`.
+  - **CF2c-2** *(erreur, `ContentEncodings` non permis et lacing vidéo)* GIVEN un fichier `ZZ-TEST-zlib.mkv` (compression `zlib` ou chiffrement), `ZZ-TEST-strip-geante.mkv` (préfixe `header stripping` > 64 octets) ou `ZZ-TEST-lacing.mkv` (lacing sur piste vidéo) WHEN il est ouvert THEN `utsushi-analyze` le refuse proprement (`UnsupportedFormat` ou `LimitExceeded`), sans décompression ni allocation non bornée.
+  - **CF2c-3** *(sécurité, pièces jointes, ex-CF8)* GIVEN un fichier MKV contenant des pièces jointes (polices) et des pistes de sous-titres ASS WHEN il est ouvert THEN les pièces jointes sont sautées par `seek` sans être lues en mémoire au-delà de leur en-tête, ni extraites ni installées.
+  - **CF2c-4** *(erreur, corpus de régression et bornes, ex-CF7)* GIVEN un corpus de régression >= 50 fichiers MKV synthétiques mutés (profondeur EBML > 32, tailles falsifiées 10 Gio, clusters bouclés, `Cues` > 8 Mio / > 100 000 entrées, paquet > 16 Mio) WHEN ils sont ouverts ou annulés THEN chacun renvoie une erreur typée, 0 panique, 0 blocage, 0 fuite de poignée, principal vivant.
+- **Alternatives écartées** :
+  - Embarquer FFmpeg / libmpv pour couvrir MKV (surface d'attaque C très large, contraire à `CADRAGE.md:57` et menace 1).
   - Convertir le MKV en MP4 temporaire sur disque (coût E/S, fuite de données locales, lenteur à l'ouverture).
+  - Accepter la compression `zlib` ou le lacing sur piste vidéo (surface de bombes de décompression et dépendance C/zlib inutile pour H.264/HEVC).
+
+#### F.2d : Intégration lecteur, filtres, confinement D10 vérifié et validation bout en bout
+
+- **Périmètre** :
+  - Passage à `playable: true` pour `.mkv` et `.mov` dans le registre unique F.1 (`crates/utsushi-app/src/formats.rs:37-38`), mettant à jour automatiquement le dialogue d'ouverture (`dialog.rs`) et « fichier suivant / précédent » (`folder.rs`).
+  - Branchement complet de la chaîne confinée **AppContainer D10** (`utsushi-analyze` -> canal F.2a -> `utsushi-decode` -> rendu GPU) avec vérification de non-régression sur MP4.
+  - Tests bout en bout de lecture, seek, diagnostic d'erreur traduit FR/EN (C104, sans chemin C29), résilience après crash/redémarrage d'un fils, et tests de sécurité D10 (refus disque par chemin et refus réseau C18) sur MKV et MOV.
+- **Dépendances** : F.2a, F.2b, F.2c, confinement AppContainer **D10** livré et mesuré.
+- **Hors périmètre** : piste audio des MKV/MOV (F.3 / lot son), WebM/VP9/AV1 (F.4), sous-titres intégrés (lot 3, #5), changement de résolution en cours de flux, 10 bits P010 (lot 4, C49).
+- **Critères** :
+  - **CF2d-1** *(bout en bout, ex-CF5)* GIVEN des fichiers de synthèse `ZZ-TEST-1080p.mkv` et `ZZ-TEST-1080p.mov` (H.264 et HEVC) WHEN ils sont ouverts depuis le lecteur sous AppContainer D10 THEN ils apparaissent dans les filtres et « suivant / précédent », sont décodés sur GPU sans retour CPU (D2, `CopySubresourceRegion`) jusqu'à `Eos`, et un `Seek` à 5 s livre une image `pts >= 5 s` (C3), sans régression sur MP4.
+  - **CF2d-2** *(sécurité, confinement D10)* GIVEN `utsushi-analyze` et `utsushi-decode` confinés sous AppContainer D10 lisant un MKV ou MOV WHEN un test tente un accès fichier par chemin ou l'ouverture d'un socket réseau depuis l'un ou l'autre fils THEN l'OS refuse l'opération, 0 fuite de poignée, et les seuils de performance D10 sont respectés.
+  - **CF2d-3** *(erreur, diagnostic et résilience, ex-CF6/CF7)* GIVEN un MKV/MOV corrompu, un arrêt forcé d'un processus fils ou un échec d'ouverture HEVC WHEN l'événement survient THEN le principal affiche un message traduit FR/EN (C104, sans chemin C29) distinguant `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed`, ferme et nettoie le canal sans fuite de poignée, et reste utilisable pour le fichier suivant.
+- **Alternatives écartées** :
+  - Activer `.mkv` et `.mov` dans `formats.rs` avant la livraison du confinement D10 et des deux démultiplexeurs (exposerait des formats partiels ou non confinés dans l'interface).
+  - Maintenir des listes d'extensions séparées dans `dialog.rs` et `folder.rs` au lieu d'utiliser `FORMATS` de F.1.
 
 ### F.3 : Articulation Lot Son (D9) - MP4, fichiers audio seuls et pistes audio (socle S1)
 
@@ -321,7 +387,8 @@ Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« 
 
 ## Non vérifié
 
-- **Extraction de paquets vidéo par Symphonia 0.6.1** (`isomp4` / `mkv`) et alimentation directe d'une MFT Media Foundation H.264/HEVC (Annex B, paramètres codec, DTS/PTS, seek avec purge, fin de flux, sortie GPU D3D11 ; `crates/utsushi-media/src/source.rs:127` utilise `IMFSourceReader` et ne le prouve pas ; déjà noté non vérifié dans `docs/CADRAGE.md:237,245`).
+- **Extraction de paquets vidéo par Symphonia 0.6.1** (`isomp4` / `mkv`) : non vérifiée (le micro-spike F.2, PR #112, a validé la chaîne démultiplexeur Rust maison -> Annex B -> MFT Media Foundation D3D11 GPU NV12 sans retour CPU pour MKV et MOV en H.264 et HEVC, mais Symphonia vidéo n'a pas été testé).
+- **Non vérifié à l'issue du micro-spike F.2 (à couvrir dans F.2a à F.2d)** : exécution sous confinement AppContainer (D10) et surcoût du canal inter-processus `utsushi-analyze` -> `utsushi-decode` ; recréation de la MFT HEVC sur >= 10 cycles de seek avec tolérance 0 poignée ; refus propre des MOV fragmentés (`moof`), `edts` complexes, `ContentEncodings` (`zlib`/chiffrement) et lacing vidéo MKV.
 - **Repli Media Foundation pour MKV et MOV** : prise en charge et comportement non vérifiés par conteneur et par version de Windows.
 - **Décodage matériel effectif VP9, AV1 et décodage AAC 5.1 / HE-AAC (<= 6 ch) via Media Foundation** dans `utsushi-decode` (masque de canaux, vérification par canal avant downmix, profils et GPU cibles non mesurés dans le dépôt ; seul H.264 et HEVC ont été mesurés au lot 1).
 - **Détection d'absence réelle d'extension système (HEVC, AV1, VP9)** sur un poste effectivement dépourvu de l'extension (un refus simulé ne prouve que le parcours d'erreur).
