@@ -17,5 +17,5 @@ pub mod factory;
 pub mod folder;
 pub mod location;
 pub mod map;
-pub mod single;
 pub mod placement;
+pub mod single;

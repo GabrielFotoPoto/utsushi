@@ -79,13 +79,18 @@ impl Env {
     }
 
     fn launch_with(&self, options: &[&str], files: &[&Path]) -> Child {
+        self.launch_with_env(options, &[], files)
+    }
+
+    fn launch_with_env(&self, options: &[&str], variables: &[(&str, &str)], files: &[&Path]) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
         command
             .args(options)
             .args(files)
             .current_dir(&self.root)
             .env("LOCALAPPDATA", self.root.join("local"))
-            .env("UTSUSHI_TEST_PIPE_TAG", &self.tag);
+            .env("UTSUSHI_TEST_PIPE_TAG", &self.tag)
+            .envs(variables.iter().copied());
         command.spawn().expect("lancement de utsushi.exe")
     }
 
@@ -182,4 +187,34 @@ fn given_a_running_player_when_launched_again_then_the_file_opens_in_it_and_the_
             assert!(!contains(&journal, marker), "C29 : chemin dans le journal");
         }
     }
+}
+
+#[test]
+#[ignore = "fenêtres réelles, GPU et fils construits (scripts/verify.ps1)"]
+fn given_a_player_whose_open_lasts_longer_than_every_delay_when_launched_again_then_the_second_process_leaves_and_the_file_opens_once()
+ {
+    let env = Env::new();
+    let (a, b) = (env.video(MARKER_A), env.video(MARKER_B));
+
+    // Crochet de développement : l'exécution d'une commande d'instance dure 2,6 s (plus que les 2 s du second lancement et
+    // que les 1,2 s + 0,6 s de l'ancienne conception), comme une sauvegarde disque synchrone lente.
+    let mut first = env.launch_with_env(&[], &[("UTSUSHI_TEST_OPEN_DELAY_MS", "2600")], &[&a]);
+    let first_window = wait_window(&first);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let started = Instant::now();
+    let mut second = env.launch(&[&b]);
+    assert_eq!(
+        wait_exit(&mut second, Duration::from_secs(2)),
+        Some(0),
+        "la commande prise est acquittée aussitôt : le second lancement sort sans ouvrir le fichier lui-même"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+    // L'ouverture lente se termine dans l'instance, qui reste seule.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(first.try_wait().unwrap().is_none(), "l'instance reste ouverte");
+    close(&mut first, first_window);
+    let recents = env.data("recent.dat").expect("récents de l'instance");
+    assert!(contains(&recents, MARKER_A) && contains(&recents, MARKER_B), "l'instance a ouvert b, après son délai");
 }

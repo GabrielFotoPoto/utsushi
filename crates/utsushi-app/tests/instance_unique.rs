@@ -371,6 +371,93 @@ fn given_an_instance_whose_handler_hangs_when_a_second_launch_happens_then_it_st
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 }
 
+// --- Une seule ouverture, quels que soient les délais (revue T2 : interface lente) ----------------------------------
+
+/// Une instance dont le fil d'interface (simulé) prend la commande à `take_after`, puis met `open_for` à l'exécuter.
+/// Rend le compteur des ouvertures terminées. Même assemblage que `app.rs` : `hand_over` dans le gestionnaire du tube.
+fn instance_with_slow_interface(
+    tag: &str,
+    take_after: Duration,
+    open_for: Duration,
+) -> (Channel, Server, Arc<std::sync::atomic::AtomicU32>) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let channel = channel(tag);
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let opened = Arc::new(AtomicU32::new(0));
+    let counter = opened.clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    let server = listener
+        .serve(move |_command| {
+            let counter = counter.clone();
+            utsushi_app::single::handoff::hand_over(Duration::from_millis(1200), &closing, |taker| {
+                std::thread::spawn(move || {
+                    std::thread::sleep(take_after);
+                    if taker.take() {
+                        std::thread::sleep(open_for);
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                true
+            })
+        })
+        .unwrap();
+    (channel, server, opened)
+}
+
+#[test]
+fn given_an_interface_that_takes_the_command_then_opens_for_longer_than_every_delay_when_a_second_launch_happens_then_it_joins_and_the_file_opens_exactly_once()
+ {
+    use std::sync::atomic::Ordering;
+    // Prise à 1,1 s (juste avant l'abandon du serveur), ouverture de 3 s (plus que les 0,6 s de grâce et que les 2 s du
+    // client) : l'ancienne conception refusait la commande et le second lancement ouvrait le fichier une seconde fois.
+    let (channel, _server, opened) =
+        instance_with_slow_interface("une-fois-lent", Duration::from_millis(1100), Duration::from_secs(3));
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert!(matches!(outcome, Acquired::Joined), "commande prise : le second lancement s'efface");
+    assert!(started.elapsed() < Duration::from_millis(1700), "{:?}", started.elapsed());
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "l'ouverture est encore en cours");
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(opened.load(Ordering::SeqCst), 1, "le fichier s'ouvre une fois, dans l'instance");
+}
+
+#[test]
+fn given_an_interface_that_never_takes_the_command_when_a_second_launch_happens_then_it_starts_alone_and_the_instance_never_opens_it()
+ {
+    use std::sync::atomic::Ordering;
+    let (channel, _server, opened) =
+        instance_with_slow_interface("une-fois-tardif", Duration::from_millis(1800), Duration::ZERO);
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))), "abandonnée : le second lancement ouvre seul");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "et l'instance ne l'ouvre pas après coup");
+}
+
+#[test]
+fn given_a_server_that_accepts_then_closes_before_opening_when_a_second_launch_happens_then_it_joins_and_nothing_opens_twice()
+ {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let channel = channel("accepte-puis-ferme");
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let opened = Arc::new(AtomicU32::new(0));
+    let closing = Arc::new(AtomicBool::new(false));
+    let flag = closing.clone();
+    let _server = listener
+        .serve(move |_command| {
+            let flag = flag.clone();
+            utsushi_app::single::handoff::hand_over(Duration::from_millis(1200), &closing, |taker| {
+                // L'interface prend la commande, puis la fenêtre se ferme avant que l'ouverture n'ait lieu.
+                assert!(taker.take());
+                flag.store(true, Ordering::SeqCst);
+                true
+            })
+        })
+        .unwrap();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert!(matches!(outcome, Acquired::Joined), "commande acceptée : le second lancement ne rouvre pas le fichier");
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "au pire aucune ouverture, jamais deux");
+}
+
 // --- C55 (pré-création) ---------------------------------------------------------------------------------------------
 
 #[test]

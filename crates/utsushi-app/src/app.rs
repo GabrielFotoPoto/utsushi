@@ -45,9 +45,9 @@ use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Start
 use crate::factory::{self, Rect, WindowSpec};
 use crate::folder::{self, Direction};
 use crate::location;
+use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
 use crate::single::{Listener, Server};
-use crate::placement::{self, WindowState};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -332,29 +332,39 @@ fn build(setup: Setup) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Délai donné à l'interface pour prendre en charge une commande d'un second lancement : au-delà, le second lancement
-/// démarre seul (C54, il abandonne à 2 s) et la commande est **abandonnée** : l'interface ne l'exécutera plus.
-const INSTANCE_REPLY_WAIT: Duration = Duration::from_millis(1200);
+/// Délai donné à l'interface pour **prendre** une commande d'un second lancement : au-delà, le second lancement démarre
+/// seul (C54, il abandonne à 2 s) et la commande est **abandonnée** : l'interface ne l'exécutera plus. Une commande
+/// prise est acquittée aussitôt, avant d'être exécutée : aucun délai ne la refuse ni ne l'abandonne plus.
+const INSTANCE_TAKE_WAIT: Duration = Duration::from_millis(1200);
 
 /// Sert le tube de l'instance unique : chaque commande valide est confiée au fil de l'interface (`open_from_instance`),
-/// seul endroit qui touche à la fenêtre. Une commande abandonnée (délai, fermeture de la fenêtre) n'est jamais exécutée
-/// après coup (`single::handoff`), pour qu'un fichier ne s'ouvre pas deux fois.
+/// seul endroit qui touche à la fenêtre. Le fil de l'interface **prend** d'abord la commande (c'est l'acquittement),
+/// puis l'exécute, si longue soit l'ouverture (sauvegarde disque synchrone) : le fichier s'ouvre une fois (`single::handoff`).
 fn serve_instance(listener: Listener, closing: Arc<AtomicBool>) -> Option<Server> {
     listener
         .serve(move |command| {
-            hand_over(INSTANCE_REPLY_WAIT, &closing, |taker| {
+            hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
                 slint::invoke_from_event_loop(move || {
-                    let Some(reply) = taker.take() else { return };
-                    let app = APP.with(|slot| slot.borrow().clone());
-                    if let Some(app) = &app {
+                    let Some(app) = APP.with(|slot| slot.borrow().clone()) else { return };
+                    if taker.take() {
                         app.open_from_instance(command);
                     }
-                    reply.send(app.is_some());
                 })
                 .is_ok()
             })
         })
         .ok()
+}
+
+/// Crochet de test (versions de développement seulement, absent de la version livrée) : `UTSUSHI_TEST_OPEN_DELAY_MS`
+/// (5 000 au plus) fait durer l'exécution d'une commande d'instance, pour reproduire une ouverture lente (sauvegarde
+/// disque synchrone) sans dépendre de la machine.
+#[cfg(debug_assertions)]
+fn pause_for_test() {
+    let delay = std::env::var("UTSUSHI_TEST_OPEN_DELAY_MS").ok().and_then(|text| text.parse::<u64>().ok());
+    if let Some(millis) = delay {
+        std::thread::sleep(Duration::from_millis(millis.min(5_000)));
+    }
 }
 
 struct App {
@@ -637,6 +647,8 @@ impl App {
     /// premier plan. Même chemin que le clavier : `open_path` applique `checked_path` et montre l'erreur dans la fenêtre
     /// (C56). Rien d'autre ne peut venir du canal : aucun pilotage de la lecture.
     fn open_from_instance(&self, command: Command) {
+        #[cfg(debug_assertions)]
+        pause_for_test();
         self.bring_to_front();
         let Some(path) = command.open else { return };
         // Comme à la ligne de commande : un fichier refusé n'entraîne pas de plein écran (C42).
