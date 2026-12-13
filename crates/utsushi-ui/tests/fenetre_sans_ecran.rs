@@ -116,8 +116,11 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     focus_survives_the_disappearance_of_a_control(&main, &wiring);
     the_video_area_is_never_a_focus_stop(&main);
     clearing_the_recents_asks_first(&main);
+    the_excluded_folders_section_is_driven_by_keys(&main);
+    the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     languages_switch_hot_and_never_show_an_empty_text(&main);
+    the_goto_texts_follow_the_language(&main);
 }
 
 // --- C21 ---------------------------------------------------------------------------------------------------------
@@ -270,6 +273,177 @@ fn clearing_the_recents_asks_first(main: &MainWindow) {
     main.set_recents(slint::ModelRc::default());
 }
 
+/// Sous-lot 2.7 : la section « dossiers exclus » du panneau se parcourt au clavier, chaque geste arrive au programme
+/// (ajouter, retirer le dossier de tel rang, effacer la reprise, réessayer) et un fichier illisible retire « Ajouter ».
+fn the_excluded_folders_section_is_driven_by_keys(main: &MainWindow) {
+    use std::cell::Cell;
+    let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let removed = Rc::new(Cell::new(-1));
+    let c = counts.clone();
+    main.on_add_excluded(move || c[0].set(c[0].get() + 1));
+    let c = counts.clone();
+    main.on_clear_resume(move || c[1].set(c[1].get() + 1));
+    let c = counts.clone();
+    main.on_retry_excluded(move || c[2].set(c[2].get() + 1));
+    let c = counts.clone();
+    main.on_open_data_folder(move || c[3].set(c[3].get() + 1));
+    let r = removed.clone();
+    main.on_remove_excluded(move |index| r.set(index));
+
+    let rows = [r"C:\DEMO\Prive", r"D:\DEMO\Famille"].map(slint::SharedString::from);
+    main.set_excluded(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    main.set_prefs_open(true);
+    settle();
+    let go_to = |stop: &str| {
+        main.invoke_focus_window();
+        for _ in 0..80 {
+            if focused_main(main) == stop {
+                return;
+            }
+            press(main.window(), Key::Tab);
+        }
+        panic!("arrêt « {stop} » introuvable");
+    };
+    go_to("add-excluded");
+    press(main.window(), Key::Return);
+    assert_eq!(counts[0].get(), 1, "« Ajouter un dossier » n'a pas atteint le programme");
+    go_to("remove-excluded-1");
+    press(main.window(), Key::Return);
+    assert_eq!(removed.get(), 1, "« Supprimer » doit désigner le deuxième dossier");
+    go_to("remove-excluded-0");
+    press(main.window(), Key::Space);
+    assert_eq!(removed.get(), 0);
+
+    // La reprise ne se purge pas dossier par dossier : le bouton n'apparaît qu'après un ajout (notes 1, 2, 10).
+    main.set_excluded_note(0);
+    assert!(!tab_cycle(main, 80).contains(&"clear-resume".to_owned()));
+    for note in [1, 2, 10] {
+        main.set_excluded_note(note);
+        go_to("clear-resume");
+        press(main.window(), Key::Return);
+    }
+    assert_eq!(counts[1].get(), 3);
+    main.set_excluded_note(3);
+    assert!(
+        !tab_cycle(main, 80).contains(&"clear-resume".to_owned()),
+        "une erreur ne propose pas d'effacer la reprise"
+    );
+    main.set_excluded_note(0);
+
+    // Fichier illisible (C102) : on ne peut plus ajouter, seulement ouvrir le dossier des données ou réessayer.
+    main.set_excluded_unreadable(true);
+    let stops = tab_cycle(main, 80);
+    assert!(!stops.contains(&"add-excluded".to_owned()), "ajout possible sur une liste illisible : {stops:?}");
+    go_to("retry-excluded");
+    press(main.window(), Key::Return);
+    go_to("open-data-folder");
+    press(main.window(), Key::Return);
+    assert_eq!((counts[2].get(), counts[3].get()), (1, 1));
+
+    main.set_excluded_unreadable(false);
+    main.set_excluded(slint::ModelRc::default());
+    main.set_prefs_open(false);
+    settle();
+}
+
+/// Boîte « Aller à un temps » (2.3, C21) : le champ prend le focus à l'ouverture, Tab parcourt le champ, « Aller » et
+/// « Annuler » avant le reste de la barre, Entrée envoie la saisie, Échap et Ctrl+T remontent à la table, un chiffre
+/// tapé reste dans le champ, et la fermeture rend le focus à la position.
+fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: &Wiring) {
+    let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = submitted.clone();
+    main.on_goto_submit(move |text| sink.borrow_mut().push(text.to_string()));
+    main.set_screen(2);
+    // `changed screen` rend le focus à la fenêtre : la boîte s'ouvre après, comme dans l'application.
+    assert_eq!(focused_main(main), "window");
+    main.set_goto_open(true);
+    // Sans écran, rien ne dessine : un événement de pointeur fait créer la rangée (en vrai, c'est l'image suivante).
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    assert_eq!(focused_main(main), "goto-field", "le champ prend le focus à l'ouverture");
+
+    // Les touches de saisie restent dans le champ : la table ne les voit pas.
+    wiring.received.borrow_mut().clear();
+    for text in ["0", "1", ":", "3", "0"] {
+        press(main.window(), text);
+    }
+    assert!(wiring.received.borrow().is_empty(), "la saisie ne doit pas arriver à la table : {:?}", wiring.received);
+    // Entrée valide : la saisie part au programme.
+    press(main.window(), Key::Return);
+    assert_eq!(*submitted.borrow(), ["01:30"]);
+
+    // Échap et Ctrl+T ne sont pas lus par le champ : ils remontent à la table d'actions.
+    for (text, ctrl) in [(SharedString::from(Key::Escape), false), (SharedString::from("t"), true)] {
+        wiring.received.borrow_mut().clear();
+        if ctrl {
+            main.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        }
+        press(main.window(), text.clone());
+        if ctrl {
+            main.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        }
+        assert!(
+            wiring.received.borrow().iter().any(|received| *received == text.as_str()),
+            "{text:?} doit arriver à la table"
+        );
+    }
+
+    // L'ordre de Tab : la position, puis la boîte, puis le reste de la barre.
+    assert_eq!(
+        tab_cycle(main, 12),
+        ["position", "goto-field", "goto-go", "goto-cancel", "open", "play-pause", "preferences", "fullscreen"]
+    );
+
+    // « Annuler » ferme par l'action de la table, jamais par une touche lue ici.
+    let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = actions.clone();
+    main.on_action(move |name| seen.borrow_mut().push(name.to_string()));
+    main.invoke_focus_window();
+    while focused_main(main) != "goto-cancel" {
+        press(main.window(), Key::Tab);
+    }
+    press(main.window(), Key::Return);
+    assert_eq!(*actions.borrow(), ["close-goto"]);
+
+    // La boîte se ferme : le focus revient à la position (jamais perdu).
+    main.set_goto_open(false);
+    assert_eq!(focused_main(main), "position", "le focus revient à la position");
+    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"]);
+    main.set_screen(0);
+}
+
+fn the_goto_texts_follow_the_language(main: &MainWindow) {
+    let texts = main.global::<Texts>();
+    Language::French.apply().expect("français");
+    assert_eq!(texts.get_goto_label(), "Aller à");
+    assert_eq!(texts.invoke_goto_hint("02:30".into()), "Durée : 02:30");
+    assert_eq!(
+        texts.invoke_goto_error(1, "abc".into(), "02:30".into()),
+        "« abc » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm:ss."
+    );
+    assert_eq!(
+        texts.invoke_goto_error(2, "99:00".into(), "02:30".into()),
+        "« 99:00 » dépasse la durée du fichier (02:30). Saisissez un temps entre 00:00 et 02:30."
+    );
+    Language::English.apply().expect("anglais");
+    assert_eq!(texts.get_goto_label(), "Go to");
+    assert_eq!(texts.invoke_goto_hint("02:30".into()), "Duration: 02:30");
+    for code in [1, 2] {
+        let english = texts.invoke_goto_error(code, "99:00".into(), "02:30".into());
+        assert!(english.contains("99:00") && !english.contains('«') && !english.contains('{'), "{english}");
+    }
+    assert!(texts.invoke_goto_error(2, "99:00".into(), "02:30".into()).contains("02:30"));
+    for text in [
+        texts.get_goto_go(),
+        texts.get_goto_field(),
+        texts.get_goto_placeholder(),
+        texts.get_show_remaining(),
+        texts.get_show_duration(),
+    ] {
+        assert!(!text.trim().is_empty());
+    }
+    Language::French.apply().expect("français");
+}
+
 fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
     // La barre du plein écran : Tab la parcourt de bout en bout (lecture, position, quitter) sans retomber sur le
     // premier contrôle, Échap quitte le plein écran. C'est la table qui décide si Tab est « lié » : dans la barre,
@@ -385,6 +559,14 @@ fn panel_texts_follow_the_language(main: &MainWindow) {
         assert_eq!(distinct.len(), list.len(), "{list:?}");
         assert!(list.iter().all(|text| !text.trim().is_empty()));
     }
+    // Sous-lot 2.7 : les onze retours de la section « dossiers exclus » sont distincts, traduits, sans chemin.
+    let excluded: Vec<_> = (1..=11).map(|code| texts.invoke_excluded_note(code).to_string()).collect();
+    let distinct: std::collections::BTreeSet<_> = excluded.iter().collect();
+    assert_eq!(distinct.len(), excluded.len(), "{excluded:?}");
+    assert!(excluded.iter().all(|text| !text.trim().is_empty() && !text.contains('{') && !text.contains('\\')));
+    assert!(excluded[0].starts_with("Folder added"), "{}", excluded[0]);
+    let named = texts.invoke_remove_folder_named(r"C:\DEMO\Prive".into());
+    assert!(named.contains("DEMO") && named.starts_with("Remove"), "{named}");
     // Aucun chemin ni contenu de fichier : ces textes sont ceux du catalogue, sans paramètre.
     assert!(notes.iter().chain(&faults).all(|text| !text.contains('{') && !text.contains('\\')));
     Language::French.apply().expect("français");

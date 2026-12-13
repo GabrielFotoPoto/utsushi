@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,10 +38,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
-use crate::data::{Change, Data, PanelNote, fault_code};
+use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code};
 use crate::dialog::{self, FilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
+use crate::folder::{self, Direction};
+use crate::location;
 use crate::single::handoff::hand_over;
 use crate::single::{Listener, Server};
 
@@ -117,6 +119,15 @@ fn hwnd_of(window: &slint::Window) -> Option<HWND> {
             _ => None,
         })
         .flatten()
+}
+
+/// Ouvre le dossier des données d'Utsushi dans l'explorateur. Le chemin vient de `%LOCALAPPDATA%`, jamais d'un fichier
+/// de l'utilisateur, et il est passé comme un seul argument : aucune ligne de commande construite à la main.
+fn open_folder(dir: &std::path::Path) {
+    let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|root| root.is_absolute()) else {
+        return;
+    };
+    let _ = std::process::Command::new(root.join("explorer.exe")).arg(dir).spawn();
 }
 
 fn rect_of(hwnd: HWND) -> Rect {
@@ -277,6 +288,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         pending: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
+        excluded_note: Cell::new(ExclusionNote::None),
         first_use_hidden: Cell::new(false),
         fault_hidden: Cell::new(false),
         storage_notice_hidden: Cell::new(false),
@@ -354,6 +366,8 @@ struct App {
     /// Les chemins des lignes de la liste des récents, dans l'ordre affiché (la ligne choisie arrive par son rang).
     recent_paths: RefCell<Vec<PathBuf>>,
     note: Cell<PanelNote>,
+    /// Retour du dernier geste sur la liste des dossiers exclus (sous-lot 2.7).
+    excluded_note: Cell<ExclusionNote>,
     first_use_hidden: Cell<bool>,
     fault_hidden: Cell<bool>,
     storage_notice_hidden: Cell<bool>,
@@ -422,6 +436,14 @@ impl App {
             move |seconds| {
                 if let Some(app) = with_app(&weak) {
                     app.on_seek((f64::from(seconds) * 1_000_000.0) as i64);
+                }
+            }
+        });
+        self.main.on_goto_submit({
+            let weak = weak.clone();
+            move |text| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_goto_submit(&text);
                 }
             }
         });
@@ -497,6 +519,12 @@ impl App {
         self.apply(effects);
     }
 
+    /// Entrée ou « Aller » dans la boîte « Aller à un temps » : le modèle lit la saisie (C78, C79).
+    fn on_goto_submit(&self, text: &str) {
+        let effects = self.model.borrow_mut().submit_goto(text);
+        self.apply(effects);
+    }
+
     fn on_drop(&self, path: PathBuf) {
         let recent = self.last_drop.replace(Some(Instant::now())).is_some_and(|at| at.elapsed() < DROP_WINDOW);
         if !recent {
@@ -533,6 +561,10 @@ impl App {
                     self.sync_data();
                 }
                 Effect::FocusBar => self.focus_bar(),
+                Effect::NextFile => self.open_neighbor(Direction::Next),
+                Effect::PreviousFile => self.open_neighbor(Direction::Previous),
+                Effect::OpenLocation => self.open_location(),
+                Effect::CloseFile => self.close_file(),
             }
         }
         self.refresh();
@@ -607,6 +639,50 @@ impl App {
             }
             let _ = SetForegroundWindow(self.main_hwnd);
         }
+    }
+
+    // --- Fichier suivant, précédent, emplacement, fermer (sous-lot 2.4) -------------------------------------------------
+
+    /// Le fichier affiché ; le champ `file`, pas `current` qui se vide à la fin du flux alors que l'image reste.
+    fn shown_file(&self) -> Option<PathBuf> {
+        self.file.borrow().path().map(Path::to_path_buf)
+    }
+
+    /// Une erreur lisible sans quitter le fichier affiché (C82, C83) : jamais le chemin dans le message.
+    fn report(&self, kind: utsushi_ui::ErrorKind) {
+        let effects = self.model.borrow_mut().report(utsushi_ui::UserError::new(kind));
+        self.apply(effects);
+    }
+
+    /// Ouvre le voisin du fichier affiché dans son dossier : par le chemin d'ouverture ordinaire (C42, reprise,
+    /// récents, filtre d'exclusion de 2.7). Au bout de la liste, rien ne se passe (C81).
+    fn open_neighbor(&self, direction: Direction) {
+        let Some(path) = self.shown_file() else { return };
+        match folder::neighbor(&path, direction) {
+            Ok(Some(neighbor)) => self.open_path(neighbor),
+            Ok(None) => {}
+            Err(error) => self.report(error.kind()),
+        }
+    }
+
+    fn open_location(&self) {
+        let Some(path) = self.shown_file() else { return };
+        if let Err(error) = location::reveal(&path) {
+            self.report(error.kind());
+        }
+    }
+
+    /// Ferme le fichier sans quitter le lecteur (C84) : la reprise est enregistrée comme à tout changement de fichier,
+    /// le décodeur est arrêté, l'anti-veille libéré par le rafraîchissement, et la fenêtre revient à l'accueil.
+    fn close_file(&self) {
+        self.leave_current();
+        self.file.borrow_mut().closed();
+        self.pending.borrow_mut().take();
+        self.send(EngineCommand::Close);
+        let effects = self.model.borrow_mut().closed();
+        self.set_notice(None, None);
+        self.sync_data();
+        self.apply(effects);
     }
 
     fn drain_events(&self) {
@@ -703,6 +779,50 @@ impl App {
                 }
             }
         });
+        self.main.on_add_excluded({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.add_excluded();
+                }
+            }
+        });
+        self.main.on_remove_excluded({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with(&weak) {
+                    let note = usize::try_from(index)
+                        .map_or(ExclusionNote::NotAFolder, |index| app.data.borrow_mut().remove_exclusion(index));
+                    app.after_exclusion(note);
+                }
+            }
+        });
+        self.main.on_retry_excluded({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.data.borrow_mut().reload_exclusions();
+                    app.after_exclusion(ExclusionNote::None);
+                }
+            }
+        });
+        self.main.on_open_data_folder({
+            let weak = weak.clone();
+            move || {
+                if let Some(dir) = with(&weak).and_then(|app| app.data.borrow().data_dir()) {
+                    open_folder(&dir);
+                }
+            }
+        });
+        self.main.on_clear_resume({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let done = app.data.borrow_mut().clear_resume();
+                    app.after_erase(done);
+                }
+            }
+        });
         self.main.on_erase_history({
             let weak = weak.clone();
             move || {
@@ -775,6 +895,27 @@ impl App {
 
     fn after_erase(&self, done: bool) {
         self.note.set(if done { PanelNote::Erased } else { PanelNote::SaveFailed });
+        self.excluded_note.set(ExclusionNote::None);
+        self.sync_data();
+    }
+
+    /// « Ajouter un dossier... » : dialogue de dossier de Windows, puis la liste d'exclusion (C93, C95). Le chemin
+    /// choisi n'est ni journalisé ni mis dans un message : seul un code est montré.
+    fn add_excluded(&self) {
+        let title = self.main.global::<Texts>().get_dialog_pick_folder().to_string();
+        match dialog::pick_folder(Some(self.main_hwnd), &title) {
+            Ok(Some(dir)) => {
+                let note = self.data.borrow_mut().add_exclusion(&dir);
+                self.after_exclusion(note);
+            }
+            Ok(None) => {}
+            Err(_) => self.after_exclusion(ExclusionNote::NotAFolder),
+        }
+    }
+
+    fn after_exclusion(&self, note: ExclusionNote) {
+        self.excluded_note.set(note);
+        self.note.set(PanelNote::None);
         self.sync_data();
     }
 
@@ -783,6 +924,7 @@ impl App {
         let Some(change) = Change::from_panel(name, value) else { return };
         let saved = self.data.borrow_mut().apply(change);
         self.note.set(saved.into());
+        self.excluded_note.set(ExclusionNote::None);
         self.apply_preferences();
         self.sync_data();
     }
@@ -835,6 +977,10 @@ impl App {
         let fault = if self.fault_hidden.get() { None } else { data.fault() };
         main.set_fault_code(fault_code(fault));
         main.set_recents_enabled(data.recents_enabled());
+        let excluded: Vec<slint::SharedString> = data.exclusions().into_iter().map(Into::into).collect();
+        main.set_excluded(ModelRc::new(VecModel::from(excluded)));
+        main.set_excluded_note(self.excluded_note.get().code());
+        main.set_excluded_unreadable(data.exclusions_unreadable());
         let items = data.recents();
         let rows: Vec<RecentRow> = items
             .iter()
@@ -852,7 +998,8 @@ impl App {
         let (screen, error_kind) = match model.screen() {
             Screen::Empty => (0, ""),
             Screen::Opening => (1, ""),
-            Screen::Video => (2, ""),
+            // Une erreur de 2.4 (dossier illisible) recouvre la vidéo ouverte sans la fermer.
+            Screen::Video => model.error().map_or((2, ""), |error| (3, error.kind.id())),
             Screen::Error(error) => (3, error.kind.id()),
         };
         let main = &self.main;
@@ -865,20 +1012,29 @@ impl App {
         main.set_position_seconds(seconds(position));
         main.set_duration_seconds(seconds(duration));
         main.set_position_text(format_time(position).into());
-        main.set_duration_text(format_time(duration).into());
+        // Le temps de droite : la durée, ou le temps restant « -mm:ss » (2.3, C80).
+        let right_text = model.right_time_text();
+        main.set_duration_text(right_text.as_str().into());
+        main.set_remaining(model.remaining());
+        main.set_goto_open(model.goto_open());
+        main.set_goto_duration_text(format_time(duration).into());
+        let goto_error = model.goto_error();
+        main.set_goto_error_code(goto_error.map_or(0, |error| error.kind.code()));
+        main.set_goto_error_input(goto_error.map_or("", |error| error.input.as_str()).into());
         main.set_status(model.status().code());
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.set_playing(model.is_playing());
             bar.set_position_seconds(seconds(position));
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
-            bar.set_duration_text(format_time(duration).into());
+            bar.set_duration_text(right_text.as_str().into());
         }
         main.set_prefs_open(model.preferences_open());
-        self.show_video(model.has_video() && !model.preferences_open());
-        let was_open = self.prefs_were_open.replace(model.preferences_open());
-        if was_open && !model.preferences_open() {
-            // Le panneau se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
+        let covered = model.preferences_open() || model.notice_shown();
+        self.show_video(model.has_video() && !covered);
+        let was_open = self.prefs_were_open.replace(covered);
+        if was_open && !covered {
+            // Le panneau (ou l'erreur posée sur la vidéo) se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
             main.invoke_focus_window();
             if let Some(engine) = self.engine.borrow().as_ref() {
                 let size = self.video_size();
