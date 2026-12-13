@@ -50,6 +50,7 @@ use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
+use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -255,7 +256,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, command, mut data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
@@ -288,6 +289,19 @@ fn build(setup: Setup) -> Result<(), StartError> {
     )
     .map_err(|e| StartError::Engine(e.to_string()))?;
 
+    let smtc = Smtc::try_init(
+        || {
+            WindowsSmtc::new(main_hwnd, |command| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.on_media_command(command);
+                    }
+                });
+            })
+        },
+        || data.smtc_unavailable(),
+    );
+
     let app = Rc::new(App {
         main,
         main_hwnd,
@@ -307,6 +321,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         data: RefCell::new(data),
         current: RefCell::default(),
         file: RefCell::default(),
+        file_excluded: Cell::new(false),
         pending: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -326,6 +341,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         fullscreen_on_start: Cell::new(fullscreen_on_start),
         instance: RefCell::new(None),
         instance_closing: Arc::new(AtomicBool::new(false)),
+        smtc: RefCell::new(smtc),
     });
     app.wire(Rc::downgrade(&app));
     app.apply_window_level();
@@ -450,6 +466,10 @@ struct App {
     instance: RefCell<Option<Server>>,
     /// Levé dès que la fermeture commence : le serveur cesse d'attendre l'interface (qui, elle, attend sa fin).
     instance_closing: Arc<AtomicBool>,
+    /// Contrôles multimédia système Windows (sous-lot 2.10).
+    smtc: RefCell<Option<Smtc>>,
+    /// Résultat du filtre d'exclusion pour le fichier affiché, calculé à l'ouverture (pas à chaque position).
+    file_excluded: Cell<bool>,
 }
 
 impl App {
@@ -589,6 +609,21 @@ impl App {
         self.apply(effects);
     }
 
+    /// Commande reçue des contrôles multimédia système (2.10, C97 à C100).
+    fn on_media_command(&self, command: MediaCommand) {
+        if self.data.borrow().is_private() || self.file_excluded.get() {
+            return;
+        }
+        let action = {
+            let model = self.model.borrow();
+            resolve_action(command, model.has_video(), model.is_playing(), model.is_ended())
+        };
+        if let Some(action) = action {
+            let effects = self.model.borrow_mut().perform(action);
+            self.apply(effects);
+        }
+    }
+
     fn on_seek(&self, target_us: i64) {
         let effects = self.model.borrow_mut().seek_absolute(target_us);
         self.apply(effects);
@@ -689,6 +724,7 @@ impl App {
         // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
         self.leave_current();
         self.file.borrow_mut().opening();
+        self.file_excluded.set(false);
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
             let effects = model.opening();
@@ -762,6 +798,7 @@ impl App {
     fn close_file(&self) {
         self.leave_current();
         self.file.borrow_mut().closed();
+        self.file_excluded.set(false);
         self.pending.borrow_mut().take();
         self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
@@ -810,6 +847,7 @@ impl App {
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
+                self.file_excluded.set(false);
                 self.pending.borrow_mut().take();
                 // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
                 self.fullscreen_on_start.set(false);
@@ -834,9 +872,15 @@ impl App {
         let path = self.pending.borrow_mut().take()?;
         let target = self.data.borrow_mut().on_started(&path, duration_us, unix_now());
         self.file.borrow_mut().started(path.clone());
+        self.refresh_file_excluded();
         *self.current.borrow_mut() = Some(path);
         self.sync_data();
         target
+    }
+
+    fn refresh_file_excluded(&self) {
+        let excluded = self.file.borrow().path().is_some_and(|path| self.data.borrow().is_excluded(path));
+        self.file_excluded.set(excluded);
     }
 
     /// On quitte le fichier courant (autre fichier, fin du flux, fermeture) : sa position est gardée ou oubliée.
@@ -1007,6 +1051,7 @@ impl App {
     fn after_exclusion(&self, note: ExclusionNote) {
         self.excluded_note.set(note);
         self.note.set(PanelNote::None);
+        self.refresh_file_excluded();
         self.sync_data();
     }
 
@@ -1108,6 +1153,8 @@ impl App {
             .collect();
         main.set_recents(ModelRc::new(VecModel::from(rows)));
         *self.recent_paths.borrow_mut() = items.into_iter().map(|item| item.path).collect();
+        drop(data);
+        self.sync_smtc();
     }
 
     // --- Affichage ------------------------------------------------------------------------------------------------------
@@ -1163,6 +1210,25 @@ impl App {
             }
         }
         self.guard.borrow_mut().update(model.is_playing());
+        drop(model);
+        self.sync_smtc();
+    }
+
+    fn sync_smtc(&self) {
+        let mut slot = self.smtc.borrow_mut();
+        let Some(smtc) = slot.as_mut() else { return };
+        let data = self.data.borrow();
+        let model = self.model.borrow();
+        let title = self.main.global::<Texts>().get_smtc_title();
+        let snapshot = compute_snapshot(
+            data.is_private(),
+            self.file_excluded.get(),
+            model.has_video(),
+            model.is_playing(),
+            model.is_ended(),
+            &title,
+        );
+        smtc.apply(&snapshot);
     }
 
     /// Note sur la matrice de couleur devinée (C5) : le nom de la matrice et le nombre de lignes, ou rien.
@@ -1550,6 +1616,7 @@ impl App {
             engine.shutdown();
         }
         self.guard.borrow_mut().update(false);
+        self.smtc.borrow_mut().take();
         self.overlay.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();
