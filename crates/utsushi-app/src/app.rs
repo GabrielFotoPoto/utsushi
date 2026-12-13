@@ -341,19 +341,30 @@ const INSTANCE_TAKE_WAIT: Duration = Duration::from_millis(1200);
 /// seul endroit qui touche à la fenêtre. Le fil de l'interface **prend** d'abord la commande (c'est l'acquittement),
 /// puis l'exécute, si longue soit l'ouverture (sauvegarde disque synchrone) : le fichier s'ouvre une fois (`single::handoff`).
 fn serve_instance(listener: Listener, closing: Arc<AtomicBool>) -> Option<Server> {
-    listener
-        .serve(move |command| {
-            hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
-                slint::invoke_from_event_loop(move || {
-                    let Some(app) = APP.with(|slot| slot.borrow().clone()) else { return };
-                    if taker.take() {
-                        app.open_from_instance(command);
-                    }
-                })
-                .is_ok()
+    let handler = move |command| {
+        hand_over(INSTANCE_TAKE_WAIT, &closing, |taker| {
+            slint::invoke_from_event_loop(move || {
+                let Some(app) = APP.with(|slot| slot.borrow().clone()) else { return };
+                if taker.take() {
+                    app.open_from_instance(command);
+                }
             })
+            .is_ok()
         })
-        .ok()
+    };
+    #[cfg(debug_assertions)]
+    let served = listener.serve_with_decision_delay(handler, decision_delay_for_test());
+    #[cfg(not(debug_assertions))]
+    let served = listener.serve(handler);
+    served.ok()
+}
+
+/// Crochet de test (versions de développement seulement) : `UTSUSHI_TEST_DECISION_DELAY_MS` (5 000 au plus) retarde la
+/// **réponse** du serveur au second lancement, pour reproduire un fil de serveur lent (le fichier, lui, est déjà pris).
+#[cfg(debug_assertions)]
+fn decision_delay_for_test() -> Duration {
+    let delay = std::env::var("UTSUSHI_TEST_DECISION_DELAY_MS").ok().and_then(|text| text.parse::<u64>().ok());
+    Duration::from_millis(delay.unwrap_or(0).min(5_000))
 }
 
 /// Crochet de test (versions de développement seulement, absent de la version livrée) : `UTSUSHI_TEST_OPEN_DELAY_MS`

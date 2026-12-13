@@ -458,6 +458,95 @@ fn given_a_server_that_accepts_then_closes_before_opening_when_a_second_launch_h
     assert_eq!(opened.load(Ordering::SeqCst), 0, "au pire aucune ouverture, jamais deux");
 }
 
+// --- Seul le serveur décide (revue T2 : réponse tardive) ------------------------------------------------------------
+
+/// Une instance (simulée comme dans `app.rs`) dont l'interface prend la commande à `take_after` et dont le **fil du
+/// serveur** n'écrit sa réponse qu'après `decision_delay`. Rend le compteur des ouvertures faites par l'instance.
+#[cfg(debug_assertions)]
+fn instance_with_late_decision(
+    tag: &str,
+    take_after: Duration,
+    decision_delay: Duration,
+) -> (Channel, Server, Arc<std::sync::atomic::AtomicU32>) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let channel = channel(tag);
+    let Acquired::Primary(listener) = channel.acquire(&Command::default()) else { panic!("instance") };
+    let opened = Arc::new(AtomicU32::new(0));
+    let counter = opened.clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    let server = listener
+        .serve_with_decision_delay(
+            move |_command| {
+                let counter = counter.clone();
+                utsushi_app::single::handoff::hand_over(Duration::from_millis(1200), &closing, |taker| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(take_after);
+                        if taker.take() {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                    true
+                })
+            },
+            decision_delay,
+        )
+        .unwrap();
+    (channel, server, opened)
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn given_a_taken_command_whose_answer_arrives_after_2_s_when_a_second_launch_happens_then_it_waits_and_the_file_opens_once()
+ {
+    use std::sync::atomic::Ordering;
+    // Prise aussitôt (l'instance ouvre déjà le fichier), mais le fil du serveur n'écrit « pris » qu'à 2,5 s : plus que les
+    // 2 s d'autrefois. Le second lancement ne décide pas sur un délai : il attend la décision et ne rouvre rien.
+    let (channel, _server, opened) =
+        instance_with_late_decision("decision-tardive-prise", Duration::ZERO, Duration::from_millis(2500));
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert!(matches!(outcome, Acquired::Joined), "commande prise : le second lancement s'efface, même tard");
+    assert!(started.elapsed() >= Duration::from_millis(2400), "il a attendu la décision : {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(opened.load(Ordering::SeqCst), 1, "le fichier s'ouvre une seule fois, dans l'instance");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn given_an_abandoned_command_whose_answer_arrives_after_2_s_when_a_second_launch_happens_then_it_opens_alone_only_on_the_decision()
+ {
+    use std::sync::atomic::Ordering;
+    // Non prise dans les 1,2 s : abandonnée (une prise tardive, à 1,8 s, est refusée). Le serveur le dit à 2,5 s : c'est
+    // cette décision, et non un délai, qui autorise le second lancement à ouvrir seul. L'instance, elle, n'ouvre jamais.
+    let (channel, _server, opened) = instance_with_late_decision(
+        "decision-tardive-abandon",
+        Duration::from_millis(1800),
+        Duration::from_millis(2500),
+    );
+    let started = Instant::now();
+    let outcome = channel.acquire(&open_command(r"C:\ZZ-TEST.mp4", false));
+    assert!(matches!(outcome, Acquired::Alone(Some(Notice::NotJoined))), "abandonnée : le second lancement ouvre seul");
+    assert!(started.elapsed() >= Duration::from_millis(2400), "il a attendu la décision : {:?}", started.elapsed());
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "le serveur n'ouvre jamais une commande abandonnée");
+}
+
+#[test]
+fn given_a_server_that_dies_before_deciding_when_a_second_launch_happens_then_it_opens_alone_at_once() {
+    // Le tube existe et la commande est écrite, mais personne ne répond : le serveur meurt (le tube est fermé). Le
+    // second lancement ne doit pas attendre la garde de sécurité : un tube rompu est une réponse.
+    let channel = channel("tube-rompu");
+    let listener = channel.create_listener().expect("tube");
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(listener);
+    });
+    let started = Instant::now();
+    let outcome = channel.forward(&open_command(r"C:\ZZ-TEST.mp4", false));
+    killer.join().unwrap();
+    assert_eq!(outcome, Outcome::Unreachable, "tube rompu avant toute décision : ouvrir seul");
+    assert!(started.elapsed() < Duration::from_millis(1800), "{:?}", started.elapsed());
+}
+
 // --- C55 (pré-création) ---------------------------------------------------------------------------------------------
 
 #[test]

@@ -10,7 +10,7 @@ use std::io;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HLOCAL, LocalFree, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -23,6 +23,7 @@ use windows::Win32::System::Pipes::{
     CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_MESSAGE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{PCWSTR, PWSTR};
 
 use super::identity::{self, Sid, Standing};
@@ -137,7 +138,28 @@ impl Listener {
 
     /// Sert le tube sur un fil dédié. `handler` reçoit chaque commande valide et dit si elle est prise en charge ; il
     /// s'exécute sur le fil du serveur, jamais en parallèle de lui-même, et doit rendre la main en moins de 2 s.
+    ///
+    /// **Ce fil décide seul** : c'est lui, et non l'interface, qui écrit la réponse du second lancement, un octet
+    /// (`ACCEPTED` : commande prise, elle sera exécutée ; `REFUSED` : abandonnée ou invalide, elle ne le sera jamais).
+    /// Le second lancement n'ouvre le fichier lui-même que sur `REFUSED`, tube rompu ou garde de sécurité (`client.rs`).
     pub fn serve<H>(self, handler: H) -> io::Result<Server>
+    where
+        H: Fn(Command) -> bool + Send + 'static,
+    {
+        self.serve_after(handler, Duration::ZERO)
+    }
+
+    /// Crochet de test (versions de développement seulement) : la réponse est écrite `delay` (5 s au plus) après la
+    /// décision, pour reproduire un fil de serveur lent sans dépendre de la machine.
+    #[cfg(debug_assertions)]
+    pub fn serve_with_decision_delay<H>(self, handler: H, delay: Duration) -> io::Result<Server>
+    where
+        H: Fn(Command) -> bool + Send + 'static,
+    {
+        self.serve_after(handler, delay.min(Duration::from_secs(5)))
+    }
+
+    fn serve_after<H>(self, handler: H, decision_delay: Duration) -> io::Result<Server>
     where
         H: Fn(Command) -> bool + Send + 'static,
     {
@@ -146,7 +168,7 @@ impl Listener {
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("utsushi-instance".into())
-            .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler))?;
+            .spawn(move || serve_loop(&self.pipe, &thread_stop, session, &handler, decision_delay))?;
         Ok(Server { stop, thread: Some(thread) })
     }
 }
@@ -173,7 +195,13 @@ fn access_list_text(owner: &Sid) -> io::Result<String> {
     Ok(format!("D:P(A;;FRFW;;;{})S:(ML;;NRNW;;;ME)", owner.to_text()?))
 }
 
-fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, session: u32, handler: &H) {
+fn serve_loop<H: Fn(Command) -> bool>(
+    pipe: &Handle,
+    stop: &Handle,
+    session: u32,
+    handler: &H,
+    decision_delay: Duration,
+) {
     let mut errors = 0u32;
     loop {
         match pipe_io::accept(pipe, stop) {
@@ -191,7 +219,8 @@ fn serve_loop<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, session: u32
                 continue;
             }
         }
-        let keep_going = if client_is_trusted(pipe, session) { serve_one(pipe, stop, handler) } else { true };
+        let keep_going =
+            if client_is_trusted(pipe, session) { serve_one(pipe, stop, handler, decision_delay) } else { true };
         // SAFETY : tube valide ; la réponse a déjà été lue par le client ou abandonnée à l'échéance.
         let _ = unsafe { DisconnectNamedPipe(pipe.0) };
         if !keep_going {
@@ -212,7 +241,7 @@ fn client_is_trusted(pipe: &Handle, session: u32) -> bool {
 }
 
 /// Traite une connexion. `false` : l'arrêt a été demandé.
-fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) -> bool {
+fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H, decision_delay: Duration) -> bool {
     let mut buffer = vec![0u8; MAX_MESSAGE + 1];
     let read = pipe_io::read(pipe, &mut buffer, Some(stop), pipe_io::deadline_in(READ_TIMEOUT));
     let reply = match read {
@@ -225,6 +254,9 @@ fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) 
         // Trop lent, trop grand (`ERROR_MORE_DATA`) ou rompu : jeté, avec une réponse négative si le client écoute encore.
         Err(_) => false,
     };
+    if !decision_delay.is_zero() && wait_or_stop(stop, decision_delay) {
+        return false;
+    }
     let byte = [if reply { ACCEPTED } else { REFUSED }];
     if pipe_io::write(pipe, &byte, Some(stop), pipe_io::deadline_in(ACK_TIMEOUT)) == Err(Fail::Stopped) {
         return false;
@@ -232,4 +264,12 @@ fn serve_one<H: Fn(Command) -> bool>(pipe: &Handle, stop: &Handle, handler: &H) 
     // Attendre que le client raccroche : déconnecter avant qu'il ait lu perdrait la réponse.
     let mut hangup = [0u8; 1];
     !matches!(pipe_io::read(pipe, &mut hangup, Some(stop), pipe_io::deadline_in(LINGER_TIMEOUT)), Err(Fail::Stopped))
+}
+
+/// Attend `delay` ; `true` si l'arrêt a été demandé pendant ce temps.
+fn wait_or_stop(stop: &Handle, delay: Duration) -> bool {
+    let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY : événement valide pendant l'appel.
+    let woke = unsafe { WaitForSingleObject(stop.0, millis) };
+    woke == WAIT_OBJECT_0
 }

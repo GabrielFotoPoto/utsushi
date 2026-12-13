@@ -218,3 +218,36 @@ fn given_a_player_whose_open_lasts_longer_than_every_delay_when_launched_again_t
     let recents = env.data("recent.dat").expect("récents de l'instance");
     assert!(contains(&recents, MARKER_A) && contains(&recents, MARKER_B), "l'instance a ouvert b, après son délai");
 }
+
+#[test]
+#[ignore = "fenêtres réelles, GPU et fils construits (scripts/verify.ps1)"]
+fn given_a_player_whose_server_answers_after_2_s_when_launched_again_then_the_second_process_waits_and_the_file_opens_once()
+ {
+    let env = Env::new();
+    let (a, b) = (env.video(MARKER_A), env.video(MARKER_B));
+
+    // Crochet de développement : le fil du tube n'écrit sa réponse qu'à 2,6 s (plus que les 2 s d'autrefois). Le second
+    // processus doit attendre cette décision au lieu de démarrer seul : s'il ouvrait lui-même, il garderait une fenêtre
+    // et ne sortirait pas.
+    let mut first = env.launch_with_env(&[], &[("UTSUSHI_TEST_DECISION_DELAY_MS", "2600")], &[&a]);
+    let first_window = wait_window(&first);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let started = Instant::now();
+    let mut second = env.launch(&[&b]);
+    let code = wait_exit(&mut second, Duration::from_secs(8));
+    let waited = started.elapsed();
+    if code.is_none() {
+        // Il a démarré seul : sa fenêtre reste, on la ferme avant de conclure (aucun processus ne doit rester).
+        let hwnd = wait_window(&second);
+        close(&mut second, hwnd);
+    }
+    let first_alive = first.try_wait().unwrap().is_none();
+    close(&mut first, first_window);
+    let recents = env.data("recent.dat").expect("récents de l'instance");
+
+    assert_eq!(code, Some(0), "le second lancement a attendu la décision « prise » puis est sorti sans ouvrir");
+    assert!(waited >= Duration::from_millis(2500), "{waited:?}");
+    assert!(first_alive, "l'instance reste ouverte");
+    assert!(contains(&recents, MARKER_A) && contains(&recents, MARKER_B), "l'instance a ouvert b");
+}
