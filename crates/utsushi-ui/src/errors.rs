@@ -37,10 +37,16 @@ pub enum ErrorKind {
     FolderUnreadable,
     /// L'Explorateur n'a pas pu montrer le fichier (2.4, C83).
     LocationFailed,
+    /// Extension système codec absente confirmée (ex. HEVC, AV1, VP9 ; F.1, D-F6, CF4).
+    SystemExtensionMissing,
+    /// Profil vidéo ou matériel GPU incompatible avec le décodage matériel sans retour CPU (F.1, D2).
+    UnsupportedProfile,
+    /// Échec du décodeur système (Media Foundation), distinct d'une extension absente ou d'un média corrompu (F.1).
+    DecoderFailed,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 15] = [
+    pub const ALL: [ErrorKind; 18] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -56,6 +62,9 @@ impl ErrorKind {
         ErrorKind::Incompatible,
         ErrorKind::FolderUnreadable,
         ErrorKind::LocationFailed,
+        ErrorKind::SystemExtensionMissing,
+        ErrorKind::UnsupportedProfile,
+        ErrorKind::DecoderFailed,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -77,6 +86,9 @@ impl ErrorKind {
             ErrorKind::Incompatible => "incompatible",
             ErrorKind::FolderUnreadable => "folder-unreadable",
             ErrorKind::LocationFailed => "location-failed",
+            ErrorKind::SystemExtensionMissing => "system-extension-missing",
+            ErrorKind::UnsupportedProfile => "unsupported-profile",
+            ErrorKind::DecoderFailed => "decoder-failed",
         }
     }
 
@@ -139,6 +151,18 @@ impl ErrorKind {
             ErrorKind::LocationFailed => (
                 "Emplacement impossible à ouvrir",
                 "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert.",
+            ),
+            ErrorKind::SystemExtensionMissing => (
+                "Extension système requise",
+                "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier.",
+            ),
+            ErrorKind::UnsupportedProfile => (
+                "Profil ou matériel incompatible",
+                "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel.",
+            ),
+            ErrorKind::DecoderFailed => (
+                "Échec du décodeur système",
+                "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre.",
             ),
         }
     }
@@ -211,7 +235,33 @@ mod tests {
             let text = format!("{} {}", error.title(), error.detail());
             assert!(!text.contains(['\\', '/']), "{text}");
             assert!(!text.contains("0x") && !text.contains(".mp4") && !text.contains("HRESULT"), "{text}");
-            assert!(!text.replace("H.264", "").replace("MP4", "").chars().any(|c| c.is_ascii_digit()), "{text}");
+            assert!(
+                !text
+                    .replace("H.264", "")
+                    .replace("MP4", "")
+                    .replace("AV1", "")
+                    .replace("VP9", "")
+                    .chars()
+                    .any(|c| c.is_ascii_digit()),
+                "{text}"
+            );
+            assert!(!text.contains("http") && !text.contains("ms-windows-store"), "{text}");
+        }
+    }
+
+    #[test]
+    fn given_the_kinds_of_f1_when_compared_then_extension_profile_and_decoder_failed_are_distinct() {
+        let ext = UserError::new(ErrorKind::SystemExtensionMissing);
+        let prof = UserError::new(ErrorKind::UnsupportedProfile);
+        let dec = UserError::new(ErrorKind::DecoderFailed);
+        let unsup = UserError::new(ErrorKind::Unsupported);
+        let gpu = UserError::new(ErrorKind::GpuUnsuitable);
+        let all = [ext, prof, dec, unsup, gpu];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.title(), b.title());
+                assert_ne!(a.detail(), b.detail());
+            }
         }
     }
 

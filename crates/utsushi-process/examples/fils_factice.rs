@@ -93,6 +93,12 @@ fn main() {
     if options.mode == "silent-handshake" {
         park();
     }
+    if options.mode == "exit-on-hello" {
+        // Simule un ancien fils (ex. v2) qui lit le Hello v3 du principal et quitte sans répondre.
+        let _ = read_message(&mut input);
+        let code = if options.role == Role::Analyze { 3 } else { 1 };
+        std::process::exit(code);
+    }
     // Poignée de main : on lit celle du principal avant de répondre.
     let hello = expect(read_message(&mut input).expect("lecture du Hello"));
     assert_eq!(hello, Message::Hello { role: Role::Main });
@@ -104,7 +110,7 @@ fn main() {
         _ => {}
     }
     // C44 : un fils d'une autre livraison, plus ancien (version 1) ou plus récent (version 3).
-    for (kind, version) in [("version", 1u8), ("version-future", 3)] {
+    for (kind, version) in [("version", 1u8), ("version-future", 4)] {
         if options.mode == "hostile" && options.kind == kind {
             raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
             park();

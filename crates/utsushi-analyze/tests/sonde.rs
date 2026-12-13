@@ -54,12 +54,12 @@ fn given_une_duree_non_entiere_en_millisecondes_when_on_la_sonde_then_elle_est_a
 }
 
 #[test]
-fn given_un_mkv_when_on_le_sonde_then_erreur_de_format_non_pris_en_charge_et_non_de_corruption() {
-    // C11 : un MKV n'est pas un MP4 abîmé, le message est distinct.
+fn given_un_mkv_malforme_when_on_le_sonde_then_erreur_de_corruption_et_non_de_panique() {
+    // Un en-tête EBML suivi d'octets nuls a une taille VINT invalide : média corrompu (CF2).
     let mkv = [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0; 40]].concat();
     let error = sonde(&mkv).unwrap_err();
-    assert_eq!(error, ProbeError::UnsupportedContainer);
-    assert_eq!(error.code(), ErrorCode::UnsupportedFormat);
+    assert_eq!(error, ProbeError::InvalidBoxSize);
+    assert_eq!(error.code(), ErrorCode::CorruptMedia);
 }
 
 #[test]

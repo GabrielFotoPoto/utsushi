@@ -128,3 +128,14 @@ fn given_un_tube_de_sortie_rompu_when_le_fils_repond_then_erreur_d_ecriture() {
     let result = serve(&mut input.as_slice(), &mut Broken, |_| Ok(Cursor::new(reference_file())));
     assert!(matches!(result, Err(ServeError::Ipc(IpcError::Io(io::ErrorKind::BrokenPipe)))), "{result:?}");
 }
+
+#[test]
+fn given_un_hello_d_une_autre_version_when_serve_le_lit_then_il_annonce_son_hello_avant_de_quitter() {
+    // Hello du principal en version 99 : le fils v3 annonce son Hello avant de quitter afin que le principal
+    // puisse diagnostiquer immédiatement la version incompatible au lieu d'une fin de flux muette.
+    let input: [u8; 12] = [8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', 99, 0, Role::Main as u8];
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_file())));
+    assert!(matches!(result, Err(ServeError::Ipc(IpcError::UnsupportedVersion(99)))), "{result:?}");
+    assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }]);
+}

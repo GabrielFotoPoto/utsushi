@@ -31,6 +31,12 @@ pub enum ProbeError {
     ReadBudgetExceeded,
     /// `moov` annonce plus de `limits::MAX_MOOV_SIZE` octets.
     MoovTooLarge,
+    /// Profondeur d'imbrication EBML au-delà de `limits::MAX_EBML_DEPTH` (CF3).
+    NestingTooDeep,
+    /// Index (ex. `Cues`) dépassant `limits::MAX_INDEX_BYTES` ou `limits::MAX_INDEX_ENTRIES` (CF3).
+    IndexTooLarge,
+    /// Élément annonçant une taille au-delà du budget autorisé (CF3).
+    ElementTooLarge,
     /// Pas de boîte `moov` : le fichier n'a pas de description des pistes.
     MissingMoov,
     /// `moov` sans `mvhd` : pas de durée.
@@ -62,6 +68,9 @@ impl ProbeError {
             ProbeError::TooManyBoxes
             | ProbeError::ReadBudgetExceeded
             | ProbeError::MoovTooLarge
+            | ProbeError::NestingTooDeep
+            | ProbeError::IndexTooLarge
+            | ProbeError::ElementTooLarge
             | ProbeError::DurationOutOfRange
             | ProbeError::TooManyTracks
             | ProbeError::DimensionOutOfRange => ErrorCode::LimitExceeded,
@@ -89,6 +98,9 @@ impl fmt::Display for ProbeError {
             ProbeError::TooManyBoxes
             | ProbeError::ReadBudgetExceeded
             | ProbeError::MoovTooLarge
+            | ProbeError::NestingTooDeep
+            | ProbeError::IndexTooLarge
+            | ProbeError::ElementTooLarge
             | ProbeError::DurationOutOfRange
             | ProbeError::TooManyTracks
             | ProbeError::DimensionOutOfRange => "ce fichier dépasse les limites de lecture",
