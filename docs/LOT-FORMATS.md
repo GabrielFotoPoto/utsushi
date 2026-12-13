@@ -1,6 +1,6 @@
-# Lot formats : proposition de cadrage (conteneurs, codecs vidéo et audio)
+# Lot formats : cadrage (conteneurs, codecs vidéo et audio)
 
-Statut : **proposition de cadrage** (2026-12-13), aucun code écrit, aucune dépendance ajoutée. L'utilisateur choisit le périmètre point par point et tranche les questions de la section « Points à trancher ». Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-13), aucun code écrit, aucune dépendance ajoutée. Les 7 points de la section 5 ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout », options conseillées retenues) ; prochain sous-lot : **F.1**. Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -271,44 +271,51 @@ Vérification : aucune nouvelle catégorie de donnée persistée. Le seul point 
 
 ---
 
-## 5. Points à trancher par l'utilisateur
+## 5. Points tranchés par l'utilisateur
 
-Chaque point propose des options et un conseil. Aucun code ne démarre avant vos décisions.
+Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout » : les 7 options conseillées sont retenues telles quelles).
 
 1. **Périmètre de la première version (v1) sur les formats**
    - *Option A* : F.1 + F.2 (MKV et MOV H.264/HEVC) + F.3 (articulation lot son D9/D20 : démarrage sur MP4 et fichiers audio seuls, playlists, seuils de performance et validation de chaque bibliothèque une par une ; FLAC, WAV, Vorbis, MP3, AAC stéréo via OS, AC-3/E-AC-3 conditionnels) + F.4 matériel (WebM, VP9/AV1/VP8) + F.5 (Opus RFC 7845, AAC 5.1/HE-AAC jusqu'à 6 ch max, ALAC) ; reporter **F.6** (AVI, TS/M2TS, FLV, MPEG-2) et le lot dédié aux modules externes (DTS, TrueHD) après la v1.
    - *Option B* : inclure aussi F.6 (au moins AVI et TS via Media Foundation) dès la v1.
    - **Conseil : Option A.** Elle couvre les principaux formats vidéo et audio courants (dont le 5.1 sur MP4/MKV et les fichiers audio seuls) tout en préservant le périmètre D9/D20 du lot son et sans alourdir la v1 avec des formats hérités ou des modules externes complexes.
+   - **Tranché le 2026-12-13 (D-F1) : option conseillée retenue** (Option A).
 
 2. **Démultiplexage MKV et MOV pour la vidéo (F.2) et placement des parseurs**
    - *Option A* : démultiplexeur **Rust** (Symphonia ou crate EBML dédiée) qui extrait les paquets vidéo et alimente directement les décodeurs MFT Media Foundation (conforme à `CADRAGE.md:46` et à la séparation 3 processus ; exige de définir le canal analyse -> décodage si le démux reste dans `utsushi-analyze`, car l'IPC de contrôle plafonne à 256 octets, `docs/IPC.md:11`). Le Source Reader actuel (`crates/utsushi-media/src/source.rs:127`) ne prouve pas l'alimentation directe d'une MFT : un **micro-spike court** doit valider : formatage **Annex B**, transmission des **paramètres codec** (SPS/PPS/VPS), **ordre de décodage (DTS) et PTS**, **seek avec purge**, **fin de flux (drain/EOS)** et **sortie en texture GPU D3D11 (D2)**.
    - *Option B* : confier le démultiplexage MKV/MOV à **Media Foundation** dans `utsushi-decode` (évite un canal inter-fils mais déroge à #16, élargit la surface C++ système et ne prépare pas macOS/Linux ; la prise en charge MF reste **à valider par conteneur et par version de Windows**).
    - **Conseil : Option A** (avec micro-spike de validation complet en entrée de F.2 et définition du canal analyse -> décodage ; repli documenté sur B seulement après validation par conteneur et par version de Windows si le micro-spike échoue ou dépasse le seuil de performance).
+   - **Tranché le 2026-12-13 (D-F2) : option conseillée retenue** (Option A).
 
 3. **Décodage vidéo AV1, VP9 et VP8 (F.4, avec WebM)**
    - *Option A* : **matériel système uniquement** via Media Foundation et les extensions Windows installées par l'utilisateur (textures GPU partagées sans retour CPU, D2, copie GPU via `CopySubresourceRegion`, `crates/utsushi-media/src/gpu.rs:220`, zéro dépendance C/ASM ; prouver l'accélération matérielle effective sur les profils et GPU visés ; confirmer avec l'utilisateur que #33 « avant tout AV1 », `docs/CADRAGE.md:87`, ne bloque que `rav1d` logiciel).
    - *Option B* : matériel système + repli logiciel isolé `rav1d` pour AV1 sur les anciens GPU (exige de trancher #33 sur AGPL/ASM et d'ouvrir une exception à D2 avec transport mémoire partagée).
    - **Conseil : Option A d'abord.** Garder l'option B pour plus tard uniquement si un besoin concret apparaît sur des postes sans décodage matériel AV1/VP9.
+   - **Tranché le 2026-12-13 (D-F3) : option conseillée retenue** (Option A).
 
 4. **Comblement des NO-GO du spike S1 : AAC 5.1 / HE-AAC et Opus (F.5)**
    - *Option A* : **AAC 5.1 (6 canaux max) et HE-AAC via Media Foundation** dans `utsushi-decode` (respecte #15 sans brevets portés par Utsushi ; retirer toute promesse 7.1 car le décodeur AAC Microsoft plafonne à 6 canaux ; tester le masque de sortie et chaque canal avant downmix) ; **Opus via un micro-spike Rust pur** (sans C) contre MF, en validant 5.1 multistream, ordre des canaux, délai initial, pré-roll au seek et fin de flux (RFC 7845).
    - *Option B* : laisser AAC > 2 canaux et Opus hors v1 tant que Symphonia ne les couvre pas tous les deux.
    - **Conseil : Option A.** L'AAC 5.1 et l'Opus (WebM, MKV, audio seul) sont très répandus ; l'option A reste fidèle à #15 et à l'architecture hybride.
+   - **Tranché le 2026-12-13 (D-F4) : option conseillée retenue** (Option A).
 
 5. **Codecs propriétaires absents de l'OS (DTS, TrueHD) et mécanisme de module optionnel (F.6)**
    - *Option A* : **refus propre avec message clair** en v1 ; le chargement de modules externes fera l'objet de **son propre lot dédié** (confinement, intégrité, révision `MODELE-MENACE.md`) après stabilisation du cœur.
    - *Option B* : concevoir dès maintenant un protocole de module externe isolé fourni par l'utilisateur (#15).
    - **Conseil : Option A.** Un mécanisme de plugin/module externe crée une frontière de sécurité majeure (confinement, intégrité, maintenance) qui exige son propre lot dédié et ne doit pas retarder MKV et le lot son.
+   - **Tranché le 2026-12-13 (D-F5) : option conseillée retenue** (Option A).
 
 6. **Comportement quand une extension Windows manque (HEVC, AV1, VP9, MPEG-2)**
    - *Option A* : distinguer **extension absente confirmée** (message explicite traduit FR/EN nommant l'extension et la marche à suivre manuelle, sans lien réseau ni téléchargement automatique, C18 et #15), **profil ou GPU incompatible**, et **échec MFT** ; noter qu'un refus simulé ne prouve pas l'absence réelle de l'extension.
    - *Option B* : proposer un bouton ouvrant le Microsoft Store (hors C18 strict, même déclenché par l'utilisateur).
    - **Conseil : Option A.** Simple, transparent, diagnostic exact et 100 % conforme à la garantie « zéro réseau ».
+   - **Tranché le 2026-12-13 (D-F6) : option conseillée retenue** (Option A).
 
 7. **Métadonnées audio (tags titre / artiste / album et pochettes)**
    - *Option A* : **tags bornés et assainis en mémoire seulement** (`Title::sanitized`, `docs/IPC.md:50`), **pochettes ignorées**, **D16 maintenue pour SMTC** (aucune publication aux contrôles système ; la question SMTC reste au lot son).
    - *Option B* : décoder aussi les pochettes embarquées (exige un décodeur d'images sûr isolé dans `utsushi-analyze` et des bornes de taille).
    - **Conseil : Option A.** Évite d'ouvrir immédiatement une surface d'attaque d'analyseurs d'images (JPEG/PNG) et préserve D16 avant le cadrage complet du lot son.
+   - **Tranché le 2026-12-13 (D-F7) : option conseillée retenue** (Option A).
 
 ---
 
