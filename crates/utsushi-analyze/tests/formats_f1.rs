@@ -228,5 +228,76 @@ fn given_ebml_cues_index_over_8_mib_when_probed_then_rejected_with_limit_exceede
     let start = Instant::now();
     let err = sonde(&data).unwrap_err();
     assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err, ProbeError::IndexTooLarge);
     assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+}
+
+#[test]
+fn given_ebml_cues_after_cluster_over_8_mib_when_probed_then_rejected_with_index_too_large() {
+    let mut data = ebml_header(b"matroska");
+    // Segment taille inconnue
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // Cluster (0x1F43B675) de 32 octets avant les Cues
+    data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xA0]);
+    data.extend_from_slice(&[0u8; 32]);
+    // Cues (0x1C53BB6B) après le Cluster annonçant 9 Mio (> 8 Mio)
+    data.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    let nine_mib: u32 = 9 * 1024 * 1024;
+    let vint4 = 0x1000_0000u32 | nine_mib;
+    data.extend_from_slice(&vint4.to_be_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err, ProbeError::IndexTooLarge);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_ebml_cues_after_cluster_over_100000_entries_when_probed_then_rejected_with_index_too_large() {
+    let mut data = ebml_header(b"matroska");
+    // Segment taille inconnue
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // Cluster (0x1F43B675) de 16 octets avant les Cues
+    data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x90]);
+    data.extend_from_slice(&[0u8; 16]);
+    // Cues (0x1C53BB6B) contenant 100 001 CuePoint minimaux ([0xBB, 0x80] = 2 octets chacun, ~200 Kio <= 8 Mio)
+    let entries: u32 = 100_001;
+    let cues_size = entries * 2;
+    data.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    let vint4 = 0x1000_0000u32 | cues_size;
+    data.extend_from_slice(&vint4.to_be_bytes());
+    data.reserve(cues_size as usize);
+    for _ in 0..entries {
+        data.extend_from_slice(&[0xBB, 0x80]);
+    }
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err, ProbeError::IndexTooLarge);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_ebml_cues_after_cluster_within_limits_when_probed_then_mkv_accepted() {
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x90]);
+    data.extend_from_slice(&[0u8; 16]);
+    // 3 000 CuePoint (> MAX_EBML_ELEMENTS 2048, <= MAX_INDEX_ENTRIES 100 000)
+    let entries: u32 = 3_000;
+    let cues_size = entries * 2;
+    data.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    let vint4 = 0x1000_0000u32 | cues_size;
+    data.extend_from_slice(&vint4.to_be_bytes());
+    for _ in 0..entries {
+        data.extend_from_slice(&[0xBB, 0x80]);
+    }
+
+    let start = Instant::now();
+    let info = sonde(&data).expect("MKV avec Cues dans les bornes");
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(info.container, Container::Mkv);
 }

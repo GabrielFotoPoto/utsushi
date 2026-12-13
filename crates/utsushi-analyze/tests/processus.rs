@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use utsushi_analyze::corpus::{Expected, Sample, reference_file, reference_info, samples};
 use utsushi_analyze::probe;
@@ -222,4 +222,189 @@ fn given_un_fichier_vide_when_le_fils_l_analyse_then_le_message_utilisateur_est_
     assert!(matches!(failure, Failure::Reported(_)), "{failure:?}");
     let text = failure.to_string();
     assert!(!text.contains(['\\', '/']) && !text.contains("ZZ-TEST") && !text.is_empty(), "{text}");
+}
+
+// --- Mesures OS réelles (CF2 / CF3 : 100 ms, 16 Mio, 0 fuite de poignée) ---------------------------
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+    fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+    fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetProcessHandleCount(process: *mut std::ffi::c_void, handle_count: *mut u32) -> i32;
+}
+
+struct ProcessHandle(*mut std::ffi::c_void);
+
+impl ProcessHandle {
+    fn open_query(pid: u32) -> Self {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        // SAFETY : handle de lecture seule sur le processus fils du test, fermé dans Drop.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!raw.is_null(), "OpenProcess({pid}) a échoué");
+        Self(raw)
+    }
+
+    fn peak_working_set_bytes(&self) -> usize {
+        let mut counters =
+            ProcessMemoryCounters { cb: std::mem::size_of::<ProcessMemoryCounters>() as u32, ..Default::default() };
+        // SAFETY : poignée valide et structure dimensionnée par `cb`.
+        let ok = unsafe { K32GetProcessMemoryInfo(self.0, &mut counters, counters.cb) };
+        assert_ne!(ok, 0, "K32GetProcessMemoryInfo a échoué");
+        counters.peak_working_set_size
+    }
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY : poignée ouverte par `OpenProcess`.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn current_process_handle_count() -> u32 {
+    let mut count = 0u32;
+    // SAFETY : pseudo-poignée du processus courant.
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    assert_ne!(ok, 0, "GetProcessHandleCount a échoué");
+    count
+}
+
+fn ebml_header(doctype: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x42, 0x82, 0x80 | (doctype.len() as u8)];
+    body.extend_from_slice(doctype);
+    let mut out = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80 | (body.len() as u8)];
+    out.extend_from_slice(&body);
+    out
+}
+
+// CF2 / CF3 : en vrai processus `utsushi-analyze-child`, chaque fichier EBML hostile ou tronqué est
+// rejeté avec une erreur typée en <= 100 ms et sous le budget mémoire de sonde (<= 16 Mio).
+#[test]
+fn given_cf2_cf3_hostile_ebml_when_probed_in_real_child_then_under_100ms_and_16_mib() {
+    const MAX_SONDE_RAM: usize = 16 * 1024 * 1024;
+    let temp = Temp::new("cf3-process");
+
+    // 1. Élément 10 Gio
+    let mut ten_gib = ebml_header(b"matroska");
+    ten_gib.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    ten_gib.extend_from_slice(&(0x0100_0000_0000_0000u64 | (10 * 1024 * 1024 * 1024)).to_be_bytes());
+    ten_gib.extend_from_slice(&[0u8; 32]);
+
+    // 2. Profondeur 128 (> 32)
+    let mut deep = ebml_header(b"matroska");
+    for level in 0..128usize {
+        let remaining = (127 - level) * 3;
+        deep.push(0xAE);
+        deep.extend_from_slice(&(0x4000u16 | (remaining as u16)).to_be_bytes());
+    }
+
+    // 3. Cues après Cluster avec 100 001 entrées
+    let mut cues = ebml_header(b"matroska");
+    cues.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    cues.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x90]);
+    cues.extend_from_slice(&[0u8; 16]);
+    let entries: u32 = 100_001;
+    let cues_size = entries * 2;
+    cues.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    cues.extend_from_slice(&(0x1000_0000u32 | cues_size).to_be_bytes());
+    for _ in 0..entries {
+        cues.extend_from_slice(&[0xBB, 0x80]);
+    }
+
+    // 4. MKV tronqué à 12 octets (CF2)
+    let trunc = ebml_header(b"matroska")[..12].to_vec();
+
+    let cases: [(&str, Vec<u8>, bool); 4] = [
+        ("ZZ-TEST-10gio.mkv", ten_gib, true),
+        ("ZZ-TEST-prof128.mkv", deep, true),
+        ("ZZ-TEST-cues100k.mkv", cues, true),
+        ("ZZ-TEST-tronque.mkv", trunc, false),
+    ];
+
+    for (name, bytes, expect_limit) in cases {
+        let path = temp.write(name, &bytes);
+        let file = open_file(&path);
+        let mut child = spawn();
+        let proc_handle = ProcessHandle::open_query(child.pid());
+
+        let start = Instant::now();
+        child.open(&file, 1, 0).expect("Open");
+        let event = next(&mut child);
+        let elapsed = start.elapsed();
+        let peak_ram = proc_handle.peak_working_set_bytes();
+
+        let Event::Failed(Failure::Reported(code)) = event else {
+            panic!("{name} : erreur typée attendue, reçu {event:?}");
+        };
+        if expect_limit {
+            assert_eq!(code, ErrorCode::LimitExceeded, "{name}");
+        } else {
+            assert!(matches!(code, ErrorCode::CorruptMedia | ErrorCode::UnsupportedFormat), "{name} : {code:?}");
+        }
+        assert!(elapsed <= Duration::from_millis(100), "{name} : trop lent ({elapsed:?})");
+        assert!(peak_ram <= MAX_SONDE_RAM, "{name} : pic mémoire {peak_ram} > {MAX_SONDE_RAM}");
+    }
+}
+
+// CF3 : annulation en cours de sonde et redémarrage répétés du processus fils sans fuite de poignée.
+#[test]
+fn given_cancelled_and_restarted_analyze_child_when_repeated_then_no_handle_leak() {
+    let temp = Temp::new("cf3-cancel-restart");
+    let path = temp.write("ZZ-TEST-valide.mp4", &reference_file());
+    let file = open_file(&path);
+
+    // Chauffe pour stabiliser les poignées uniques du runtime / job object.
+    {
+        let mut child = spawn();
+        child.stop();
+        let mut healthy = spawn();
+        healthy.open(&file, 1, 0).expect("Open chauffe");
+        assert_eq!(expect_probe(next(&mut healthy)), reference_info());
+        assert_eq!(next(&mut healthy), Event::Failed(Failure::Exited(0)));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let before = current_process_handle_count();
+
+    for _ in 0..8 {
+        // Annulation avant Open
+        let mut c1 = spawn();
+        c1.stop();
+        drop(c1);
+
+        // Annulation juste après Open
+        let mut c2 = spawn();
+        c2.open(&file, 1, 0).expect("Open annulé");
+        c2.stop();
+        drop(c2);
+
+        // Redémarrage sain juste après
+        let mut c3 = spawn();
+        c3.open(&file, 1, 0).expect("Open sain");
+        assert_eq!(expect_probe(next(&mut c3)), reference_info());
+        assert_eq!(next(&mut c3), Event::Failed(Failure::Exited(0)));
+    }
+
+    // Laisse les fils de lecture/écriture des tubes se fermer.
+    std::thread::sleep(Duration::from_millis(150));
+    let after = current_process_handle_count();
+    assert!(after <= before + 4, "fuite de poignées détectée : avant={before}, après={after} (24 fils)");
 }

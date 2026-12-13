@@ -309,20 +309,22 @@ pub fn read_message(r: &mut impl Read) -> Result<Option<Message>, IpcError> {
     if len > MAX_FRAME_LEN {
         return Err(IpcError::FrameTooLarge(len));
     }
+    // L'étiquette est lue seule avant la charge : une trame longue hors sonde est refusée immédiatement.
+    let mut tag = [0u8; 1];
+    read_exact(r, &mut tag)?;
+    if len > MAX_CONTROL_FRAME_LEN {
+        if Kind::from_tag(tag[0])?.max_frame_len() < len {
+            return Err(IpcError::FrameTooLarge(len));
+        }
+        let mut frame = vec![0u8; len];
+        frame[0] = tag[0];
+        read_exact(r, &mut frame[1..])?;
+        return decode_frame(&frame).map(Some);
+    }
     let mut buf = [0u8; MAX_CONTROL_FRAME_LEN];
-    let first = len.min(MAX_CONTROL_FRAME_LEN);
-    read_exact(r, &mut buf[..first])?;
-    if len <= MAX_CONTROL_FRAME_LEN {
-        return decode_frame(&buf[..len]).map(Some);
-    }
-    // Trame longue : seule la sonde y a droit ; toute autre est refusée sans lire le reste.
-    if Kind::from_tag(buf[0])?.max_frame_len() < len {
-        return Err(IpcError::FrameTooLarge(len));
-    }
-    let mut frame = vec![0u8; len];
-    frame[..first].copy_from_slice(&buf[..first]);
-    read_exact(r, &mut frame[first..])?;
-    decode_frame(&frame).map(Some)
+    buf[0] = tag[0];
+    read_exact(r, &mut buf[1..len])?;
+    decode_frame(&buf[..len]).map(Some)
 }
 
 fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), IpcError> {

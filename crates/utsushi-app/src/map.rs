@@ -30,6 +30,7 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
 pub fn kind_of_failure(failure: &Failure) -> ErrorKind {
     match failure {
         // Un fils d'une autre version du protocole : composant incompatible (C44), pas des données invalides.
+        Failure::IncompatibleHandshake(_) => ErrorKind::Incompatible,
         failure if failure.is_incompatible() => ErrorKind::Incompatible,
         Failure::Ipc(_) => ErrorKind::DecoderFault,
         Failure::Reported(code) => kind_of_code(*code),

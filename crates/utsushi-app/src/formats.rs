@@ -1,11 +1,11 @@
 //! Table unique des formats et extensions connus d'Utsushi (sous-lot F.1).
 //!
-//! Centralise en un seul endroit ce qui était dupliqué dans `dialog.rs` et `folder.rs`, et sert aussi au
-//! glisser-déposer (`app.rs`). Distingue vidéo et audio, ainsi que ce que la version courante sait lire
-//! (`playable`) de ce que la sonde reconnaît déjà pour préparer F.2 à F.6.
+//! Centralise en un seul endroit ce qui était dupliqué dans `dialog.rs` et `folder.rs`. Distingue vidéo et audio,
+//! ainsi que ce que la version courante sait lire (`playable`) de ce que la sonde reconnaît déjà pour préparer
+//! F.2 à F.6.
 //!
 //! La table ne remplace jamais la sonde par signature d'en-tête (`utsushi-analyze`, CF1) : elle filtre
-//! uniquement les dialogues, le parcours de dossier et le rejet rapide d'extensions manifestement hors média.
+//! uniquement le dialogue d'ouverture (hors « Tous les fichiers ») et le parcours de dossier.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -66,12 +66,6 @@ pub fn is_playable_name(name: &OsStr) -> bool {
     extract_clean_extension(name).is_some_and(is_playable_extension)
 }
 
-/// `true` si le nom de fichier (glisser-déposer) n'a aucun caractère de contrôle et porte une extension média connue
-/// (vidéo ou audio, lisible ou reconnue par la sonde). Une extension inconnue est refusée proprement.
-pub fn is_known_name(name: &OsStr) -> bool {
-    extract_clean_extension(name).is_some_and(|ext| find_extension(ext).is_some())
-}
-
 /// Spécification de filtre Windows (`"*.mp4"` ou `"*.mp4;*.mkv"`) pour les formats actuellement lisibles.
 pub fn playable_dialog_spec() -> String {
     join_dialog_spec(FORMATS.iter().filter(|entry| entry.playable))
@@ -120,17 +114,15 @@ mod tests {
     }
 
     #[test]
-    fn given_known_and_unknown_extensions_when_checked_then_playable_and_known_are_distinct() {
+    fn given_known_and_unknown_extensions_when_checked_then_only_playable_passes_folder_filter() {
         assert!(is_playable_name(OsStr::new("ZZ-TEST-film.mp4")));
         assert!(is_playable_name(OsStr::new("ZZ-TEST-film.MP4")));
-        // MKV et FLAC sont connus (glisser-déposer passe à la sonde) mais pas encore lisibles (suivant/précédent).
+        // MKV et FLAC sont dans la table mais pas encore lisibles (suivant/précédent).
         assert!(!is_playable_name(OsStr::new("ZZ-TEST-clip.mkv")));
         assert!(!is_playable_name(OsStr::new("ZZ-TEST-son.flac")));
-        assert!(is_known_name(OsStr::new("ZZ-TEST-clip.mkv")));
-        assert!(is_known_name(OsStr::new("ZZ-TEST-son.FLAC")));
-        // Extensions inconnues ou noms piégés : refusés partout.
+        assert!(find_extension("mkv").is_some());
+        assert!(find_extension("FLAC").is_some());
         for bad in ["ZZ-TEST.txt", "ZZ-TEST.exe", "ZZ-TEST", "", "ZZ-TEST\n.mp4", "ZZ-TEST\u{0}.mkv"] {
-            assert!(!is_known_name(OsStr::new(bad)), "{bad:?}");
             assert!(!is_playable_name(OsStr::new(bad)), "{bad:?}");
         }
     }

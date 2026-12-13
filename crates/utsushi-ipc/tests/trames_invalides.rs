@@ -28,16 +28,15 @@ fn given_une_longueur_egale_a_la_borne_when_lue_then_la_charge_est_lue() {
     assert_eq!(lire(&frame), Err(IpcError::UnknownTag(99)));
 }
 
-// 2.1 (D11) : seule la sonde peut dépasser `MAX_CONTROL_FRAME_LEN` ; tout autre message trop long est refusé avant
-// que sa charge soit lue, sans réserver de mémoire.
+// 2.1 (D11) : seule la sonde peut dépasser `MAX_CONTROL_FRAME_LEN` ; tout autre message trop long est refusé dès
+// la lecture de son étiquette (5 octets), avant de lire la charge et sans réserver de mémoire.
 #[test]
 fn given_un_message_de_controle_plus_long_que_la_borne_when_lu_then_refuse_sans_lire_la_charge() {
     for tag in (1u8..=12).filter(|tag| *tag != 3) {
         for len in [MAX_CONTROL_FRAME_LEN + 1, 4096, MAX_FRAME_LEN] {
-            // L'en-tête et le premier bloc seulement : lire la suite donnerait `Truncated`, pas `FrameTooLarge`.
+            // L'en-tête (4 octets) et l'étiquette (1 octet) seulement : lire la charge donnerait `Truncated`.
             let mut flux = (len as u32).to_le_bytes().to_vec();
             flux.push(tag);
-            flux.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN - 1));
             assert_eq!(lire(&flux), Err(IpcError::FrameTooLarge(len)), "étiquette {tag}, longueur {len}");
         }
     }
@@ -47,7 +46,6 @@ fn given_un_message_de_controle_plus_long_que_la_borne_when_lu_then_refuse_sans_
 fn given_une_trame_longue_d_etiquette_inconnue_when_lue_then_refusee_sans_lire_la_charge() {
     let mut flux = (MAX_FRAME_LEN as u32).to_le_bytes().to_vec();
     flux.push(200);
-    flux.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN - 1));
     assert_eq!(lire(&flux), Err(IpcError::UnknownTag(200)));
 }
 

@@ -478,10 +478,11 @@ impl<R: Read + Seek> Prober<R> {
         }
         let container = container.ok_or(ProbeError::UnsupportedContainer)?;
 
-        // Parcours itératif borné des éléments suivants (Segment, Tracks, Cues...) jusqu'au premier Cluster.
+        // Parcours itératif borné des éléments suivants (Segment, Tracks, Cluster sauté, Cues...).
         let mut stack = [0u64; MAX_EBML_DEPTH];
         let mut depth: usize = 0;
         let mut cue_entries: u32 = 0;
+        let mut cues_bytes: u64 = 0;
         while pos < self.len {
             while depth > 0 {
                 let top = stack.get(depth.saturating_sub(1)).copied().unwrap_or(0);
@@ -501,8 +502,18 @@ impl<R: Read + Seek> Prober<R> {
             let size = self.read_ebml_vint(&mut pos, limit, true)?;
             match size {
                 Some(sz) => {
-                    if id == 0x1C53_BB6B && sz > MAX_INDEX_BYTES {
-                        return Err(ProbeError::IndexTooLarge);
+                    if id == 0x1C53_BB6B {
+                        cues_bytes = cues_bytes.saturating_add(sz);
+                        if cues_bytes > MAX_INDEX_BYTES {
+                            return Err(ProbeError::IndexTooLarge);
+                        }
+                        let elem_end = pos.checked_add(sz).ok_or(ProbeError::ElementTooLarge)?;
+                        if elem_end > limit {
+                            return Err(ProbeError::BoxOverflow);
+                        }
+                        self.scan_ebml_cues(pos, elem_end, &mut cue_entries)?;
+                        pos = elem_end;
+                        continue;
                     }
                     if sz > MAX_EBML_ELEMENT_SIZE && pos.checked_add(sz).is_none_or(|e| e > limit) {
                         return Err(ProbeError::ElementTooLarge);
@@ -510,15 +521,6 @@ impl<R: Read + Seek> Prober<R> {
                     let elem_end = pos.checked_add(sz).ok_or(ProbeError::ElementTooLarge)?;
                     if elem_end > limit {
                         return Err(ProbeError::BoxOverflow);
-                    }
-                    if id == 0xBB {
-                        cue_entries = cue_entries.saturating_add(1);
-                        if cue_entries > MAX_INDEX_ENTRIES {
-                            return Err(ProbeError::IndexTooLarge);
-                        }
-                    }
-                    if id == 0x1F43_B675 {
-                        break;
                     }
                     if is_ebml_master(id) {
                         if depth >= MAX_EBML_DEPTH {
@@ -551,6 +553,122 @@ impl<R: Read + Seek> Prober<R> {
             }
         }
         Ok(container_only(container))
+    }
+
+    /// Parcourt un bloc `Cues` borné (`end - start <= MAX_INDEX_BYTES`) dans un tampon fixe de 8 Kio
+    /// sur la pile (aucune allocation) afin d'appliquer `MAX_INDEX_ENTRIES` sans être bloqué par
+    /// `MAX_EBML_ELEMENTS` ni par `MAX_BYTES_READ`.
+    fn scan_ebml_cues(&mut self, start: u64, end: u64, cue_entries: &mut u32) -> Result<()> {
+        let mut buf = [0u8; 8192];
+        let mut buf_pos: usize = 0;
+        let mut buf_len: usize = 0;
+        let mut cur = start;
+        let mut file_pos = start;
+        let mut seen: u32 = 0;
+        let max_children = MAX_INDEX_ENTRIES.saturating_mul(2);
+
+        self.reader.seek(SeekFrom::Start(start)).map_err(|e| ProbeError::Io(e.kind()))?;
+
+        let read_byte = |reader: &mut R,
+                         buf: &mut [u8; 8192],
+                         buf_pos: &mut usize,
+                         buf_len: &mut usize,
+                         cur: &mut u64,
+                         file_pos: &mut u64|
+         -> Result<u8> {
+            if *cur >= end {
+                return Err(ProbeError::Truncated);
+            }
+            if *buf_pos >= *buf_len {
+                let remaining = end.saturating_sub(*file_pos);
+                let want = usize::try_from(remaining).unwrap_or(buf.len()).min(buf.len());
+                let slice = buf.get_mut(..want).ok_or(ProbeError::Truncated)?;
+                let n = reader.read(slice).map_err(|e| ProbeError::Io(e.kind()))?;
+                if n == 0 {
+                    return Err(ProbeError::Truncated);
+                }
+                *buf_pos = 0;
+                *buf_len = n;
+                *file_pos = file_pos.saturating_add(u64::try_from(n).unwrap_or(0));
+            }
+            let b = buf.get(*buf_pos).copied().ok_or(ProbeError::Truncated)?;
+            *buf_pos = buf_pos.saturating_add(1);
+            *cur = cur.saturating_add(1);
+            Ok(b)
+        };
+
+        let read_vint = |reader: &mut R,
+                         buf: &mut [u8; 8192],
+                         buf_pos: &mut usize,
+                         buf_len: &mut usize,
+                         cur: &mut u64,
+                         file_pos: &mut u64,
+                         mask_marker: bool|
+         -> Result<Option<u64>> {
+            let first = read_byte(reader, buf, buf_pos, buf_len, cur, file_pos)?;
+            if first == 0 {
+                return Err(ProbeError::InvalidBoxSize);
+            }
+            let width = first.leading_zeros().saturating_add(1);
+            let max_width = if mask_marker { 8 } else { 4 };
+            if width > max_width {
+                return Err(ProbeError::InvalidBoxSize);
+            }
+            let mut value: u64 = if mask_marker {
+                if width == 8 { 0 } else { u64::from(first & ((1u8 << 8u32.saturating_sub(width)).saturating_sub(1))) }
+            } else {
+                u64::from(first)
+            };
+            let mut i = 1u32;
+            while i < width {
+                let b = read_byte(reader, buf, buf_pos, buf_len, cur, file_pos)?;
+                value = (value << 8) | u64::from(b);
+                i = i.saturating_add(1);
+            }
+            if mask_marker {
+                let value_bits = width.saturating_mul(7);
+                let unknown_sentinel = if value_bits >= 64 { u64::MAX } else { (1u64 << value_bits).saturating_sub(1) };
+                if value == unknown_sentinel {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(value))
+        };
+
+        while cur < end {
+            seen = seen.saturating_add(1);
+            if seen > max_children {
+                return Err(ProbeError::IndexTooLarge);
+            }
+            let id = read_vint(&mut self.reader, &mut buf, &mut buf_pos, &mut buf_len, &mut cur, &mut file_pos, false)?
+                .ok_or(ProbeError::InvalidBoxSize)?;
+            let sz = read_vint(&mut self.reader, &mut buf, &mut buf_pos, &mut buf_len, &mut cur, &mut file_pos, true)?
+                .ok_or(ProbeError::InvalidBoxSize)?;
+            let elem_end = cur.checked_add(sz).ok_or(ProbeError::BoxOverflow)?;
+            if elem_end > end {
+                return Err(ProbeError::BoxOverflow);
+            }
+            if id == 0xBB {
+                *cue_entries = cue_entries.saturating_add(1);
+                if *cue_entries > MAX_INDEX_ENTRIES {
+                    return Err(ProbeError::IndexTooLarge);
+                }
+            }
+            let buffered = buf_len.saturating_sub(buf_pos);
+            if let Ok(skip_usize) = usize::try_from(sz)
+                && skip_usize <= buffered
+            {
+                buf_pos = buf_pos.saturating_add(skip_usize);
+                cur = elem_end;
+            } else {
+                cur = elem_end;
+                file_pos = elem_end;
+                buf_pos = 0;
+                buf_len = 0;
+                self.reader.seek(SeekFrom::Start(elem_end)).map_err(|e| ProbeError::Io(e.kind()))?;
+            }
+        }
+        Ok(())
     }
 
     fn parse_moov(&mut self, moov: &BoxHeader, container: Container) -> Result<ProbeInfo> {
@@ -940,8 +1058,6 @@ fn is_ebml_master(id: u64) -> bool {
             | 0x1549_A966 // Info
             | 0x1654_AE6B // Tracks
             | 0xAE // TrackEntry
-            | 0x1C53_BB6B // Cues
-            | 0xBB // CuePoint
             | 0x1043_A770 // Chapters
             | 0x1254_C367 // Tags
     )

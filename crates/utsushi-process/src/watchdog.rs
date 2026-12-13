@@ -35,6 +35,7 @@ impl Default for Timeouts {
     fn default() -> Self {
         Timeouts {
             handshake: Duration::from_secs(10),
+            // Garde-fou supervision (disque lent / antivirus, docs/PROCESSUS.md:28,33), distinct du budget CPU sonde <= 100 ms (CF3).
             probe: Duration::from_secs(10),
             frame: Duration::from_secs(20),
             fence: Duration::from_secs(2),
