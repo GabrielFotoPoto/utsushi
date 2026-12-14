@@ -33,7 +33,9 @@ mod watchdog;
 pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
 pub use child::{Child, Event, SendError, Supervisor};
 pub use failure::Failure;
-pub use launch::{ChildSpec, Confinement, Policies, SpawnError};
+pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
+#[cfg(any(test, feature = "test-faults"))]
+pub use launch::{ConfinementFault, with_confinement_fault};
 pub use watchdog::Timeouts;
 
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne

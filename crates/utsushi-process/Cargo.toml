@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Injection de fautes AppContainer pour les tests CD8 uniquement (absent des binaires livrés).
+test-faults = []
+
 [target.'cfg(windows)'.dependencies]
 utsushi-ipc = { version = "0.0.0", path = "../utsushi-ipc" }
 windows = { version = "0.62", features = [
@@ -22,6 +26,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+utsushi-process = { path = ".", version = "0.0.0", features = ["test-faults"] }
 windows = { version = "0.62", features = [
   "Win32_NetworkManagement_WindowsFirewall",
   "Win32_Networking_WinSock",
