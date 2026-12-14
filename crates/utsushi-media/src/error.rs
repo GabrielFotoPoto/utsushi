@@ -134,13 +134,13 @@ mod tests {
         for fail in samples {
             let line = fail.to_string();
             let lower = line.to_ascii_lowercase();
-            assert!(!line.contains('\\'), "CD6 : separateur de chemin dans --diag : {line}");
-            assert!(!line.contains(":/"), "CD6 : chemin dans --diag : {line}");
+            assert!(!line.contains('\\'), "CD6 : separateur de chemin dans --diag");
+            assert!(!line.contains(":/"), "CD6 : chemin dans --diag");
             if !username.is_empty() {
-                assert!(!lower.contains(&username), "CD6 : USERNAME dans --diag : {line}");
+                assert!(!lower.contains(&username), "CD6 : fuite de variable utilisateur dans --diag");
             }
             if !local_app.is_empty() {
-                assert!(!lower.contains(&local_app), "CD6 : LOCALAPPDATA dans --diag : {line}");
+                assert!(!lower.contains(&local_app), "CD6 : fuite de chemin local dans --diag");
             }
         }
     }

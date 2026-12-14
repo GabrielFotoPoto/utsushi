@@ -33,8 +33,8 @@ use windows::Win32::System::Threading::{
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::appcontainer::{
-    AppContainerProfile, AppContainerSid, TokenInfo, build_minimal_env_block, exe_readable_by_appcontainer,
-    inspect_process_token,
+    AppContainerProfile, AppContainerSid, DaclVerdict, TokenInfo, build_minimal_env_block,
+    exe_readable_by_appcontainer, inspect_process_token,
 };
 use crate::job::Job;
 
@@ -102,6 +102,9 @@ pub enum SpawnError {
     /// En mode AppContainer (ex. dossier portable), le dossier des binaires n'accorde pas la lecture/exécution
     /// au profil ciblé (`ERROR_ACCESS_DENIED`). Aucune ACL n'est modifiée et aucun repli non confiné n'a lieu.
     ExecutableUnreadableByAppContainer,
+    /// Impossible de calculer les droits effectifs sur l'exécutable (erreur Win32 de lecture/évaluation DACL) ;
+    /// distinct d'un refus prouvé (`ExecutableUnreadableByAppContainer`).
+    ExecutableAccessCheckFailed { code: Option<i32> },
     /// Autre échec système lors de la création des tubes, attributs ou du processus.
     LaunchFailed { code: Option<i32> },
     /// Échec d'envoi de la poignée de main initiale après création.
@@ -120,6 +123,9 @@ impl std::fmt::Display for SpawnError {
                 f,
                 "le dossier de l'application n'est pas lisible par le confinement Windows : installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible"
             ),
+            SpawnError::ExecutableAccessCheckFailed { .. } => {
+                write!(f, "impossible de vérifier les droits de l'exécutable pour le confinement Windows")
+            }
             SpawnError::LaunchFailed { .. } => write!(f, "échec de lancement du processus fils"),
             SpawnError::HandshakeFailed => write!(f, "poignée de main initiale impossible"),
         }
@@ -157,7 +163,33 @@ pub(crate) struct Launched {
 /// du principal, en parallèle, les hérite par une autre voie.
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum ConfinementFault {
+    None,
+    /// Injecte un champ `Reserved` non nul dans `SECURITY_CAPABILITIES` pour provoquer un échec réel de `CreateProcessW`.
+    InvalidSecurityCapabilities,
+    /// Injecte un SID non-AppContainer (`S-1-1-0`) dans `SECURITY_CAPABILITIES`.
+    InvalidAppContainerSid,
+}
+
 pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
+    #[cfg(test)]
+    {
+        launch_with_fault(job, spec, ConfinementFault::None)
+    }
+    #[cfg(not(test))]
+    {
+        launch_inner(job, spec)
+    }
+}
+
+#[cfg(test)]
+fn launch_with_fault(job: &Job, spec: &ChildSpec, fault: ConfinementFault) -> Result<Launched, SpawnError> {
+    launch_inner(job, spec, fault)
+}
+
+fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFault) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
     }
@@ -183,7 +215,7 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError
             let sid = AppContainerSid::ensure(profile)?;
             // CD11/CD15 : verifier en lecture seule que l'executable est lisible/executable par le profil
             // AppContainer (ou ALL APPLICATION PACKAGES), sans jamais modifier aucune ACL.
-            if spec.exe.exists() && !exe_readable_by_appcontainer(&spec.exe, sid.raw())? {
+            if spec.exe.exists() && matches!(exe_readable_by_appcontainer(&spec.exe, sid.raw())?, DaclVerdict::Denied) {
                 return Err(SpawnError::ExecutableUnreadableByAppContainer);
             }
             let local_app = std::env::var_os("LOCALAPPDATA")
@@ -196,12 +228,34 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError
     };
     let work_dir = spec.work_dir.as_ref().or(default_work_dir.as_ref()).map(|dir| wide(dir.as_os_str()));
 
+    #[cfg(test)]
+    let mut injected_sid: Option<windows::Win32::Security::PSID> = None;
     let mut sec_caps = ac_sid.as_ref().map(|sid| SECURITY_CAPABILITIES {
         AppContainerSid: sid.raw(),
         Capabilities: std::ptr::null_mut(),
         CapabilityCount: 0,
         Reserved: 0,
     });
+    #[cfg(test)]
+    if let Some(caps) = sec_caps.as_mut() {
+        match fault {
+            ConfinementFault::None => {}
+            ConfinementFault::InvalidSecurityCapabilities => caps.Reserved = 1,
+            ConfinementFault::InvalidAppContainerSid => {
+                let mut world = windows::Win32::Security::PSID::default();
+                // SAFETY : conversion de `S-1-1-0` (Everyone, SID valide mais non-AppContainer) pour le test CD8.
+                unsafe {
+                    windows::Win32::Security::Authorization::ConvertStringSidToSidW(
+                        windows::core::w!("S-1-1-0"),
+                        &mut world,
+                    )
+                    .expect("S-1-1-0");
+                }
+                caps.AppContainerSid = world;
+                injected_sid = Some(world);
+            }
+        }
+    }
 
     let attr_count = if sec_caps.is_some() { 5 } else { 4 };
     let mut attributes =
@@ -266,6 +320,13 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError
             &mut info,
         )
     };
+    #[cfg(test)]
+    if let Some(sid) = injected_sid {
+        // SAFETY : libère le SID de test alloué par `ConvertStringSidToSidW`.
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0)));
+        }
+    }
     if let Err(err) = created {
         let io_err = io::Error::from(err);
         let code = io_err.raw_os_error();
@@ -575,5 +636,49 @@ mod tests {
         };
         let error = launch(&job, &spec).expect_err("chemin relatif");
         assert_eq!(error, SpawnError::InvalidExecutable);
+    }
+
+    #[test]
+    fn cd8_invalid_security_capabilities_fails_closed_without_launching_unconfined() {
+        let job = Job::new().expect("job");
+        let comspec = std::path::PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec"));
+        let marker = std::env::temp_dir().join(format!("ZZ-TEST-cd8-unit-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cmd_args = vec!["/C".into(), "break".into(), ">".into(), marker.to_string_lossy().into_owned()];
+
+        // Temoin non confine : l'executable valide demarre et cree reellement le marqueur.
+        let unconfined_spec = ChildSpec {
+            exe: comspec.clone(),
+            args: cmd_args.clone(),
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::Unconfined,
+        };
+        let launched = launch(&job, &unconfined_spec).expect("temoin non confine");
+        assert_eq!(exit_code(&launched.process, 5_000), Some(0));
+        assert!(marker.exists(), "CD8 temoin : le marqueur doit exister en non confine");
+        std::fs::remove_file(&marker).expect("nettoyage marqueur");
+
+        // Echec reel de CreateProcessW avec SECURITY_CAPABILITIES invalide (Reserved != 0) sur cet executable valide.
+        let confined_spec = ChildSpec {
+            exe: comspec,
+            args: cmd_args,
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+        };
+        let err = launch_with_fault(&job, &confined_spec, ConfinementFault::InvalidSecurityCapabilities)
+            .expect_err("CD8 : doit echouer avec SECURITY_CAPABILITIES invalide");
+        assert!(matches!(err, SpawnError::LaunchFailed { code: Some(_) }), "CD8 : LaunchFailed attendu, recu {err:?}");
+        assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance");
+
+        // Echec reel avec un SID non-AppContainer injecte dans SECURITY_CAPABILITIES.
+        let err_sid = launch_with_fault(&job, &confined_spec, ConfinementFault::InvalidAppContainerSid)
+            .expect_err("CD8 : doit echouer avec un SID invalide");
+        assert!(
+            matches!(err_sid, SpawnError::LaunchFailed { code: Some(_) }),
+            "CD8 : LaunchFailed attendu pour SID invalide, recu {err_sid:?}"
+        );
+        assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance (SID invalide)");
     }
 }

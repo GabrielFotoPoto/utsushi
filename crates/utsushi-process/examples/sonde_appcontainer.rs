@@ -148,7 +148,10 @@ fn check_tcp(addr: &str) -> String {
             let _ = stream.write_all(b"ping");
             "CONNECTED".into()
         }
-        Err(e) => format!("ERR({})", e.raw_os_error().unwrap_or(-1)),
+        Err(e) => match e.raw_os_error() {
+            Some(code) => format!("ERR({code})"),
+            None => format!("ERR_KIND({:?})", e.kind()),
+        },
     }
 }
 
@@ -165,6 +168,9 @@ fn check_udp(addr: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(marker) = arg(&args, "--touch") {
+        let _ = std::fs::write(&marker, b"ran");
+    }
     if arg(&args, "--harden").as_deref() != Some("0") {
         child_side::restrict_dll_search().expect("restrict_dll_search");
     }
@@ -268,11 +274,23 @@ fn main() {
             if let Some(addr) = arg(&args, "--udp") {
                 entries.push(format!("udp={}", check_udp(&addr)));
             }
+            if let Some(addr) = arg(&args, "--tcp6") {
+                entries.push(format!("tcp6={}", check_tcp(&addr)));
+            }
+            if let Some(addr) = arg(&args, "--udp6") {
+                entries.push(format!("udp6={}", check_udp(&addr)));
+            }
             if let Some(addr) = arg(&args, "--tcp-ext") {
                 entries.push(format!("tcp_ext={}", check_tcp(&addr)));
             }
             if let Some(addr) = arg(&args, "--udp-ext") {
                 entries.push(format!("udp_ext={}", check_udp(&addr)));
+            }
+            if let Some(addr) = arg(&args, "--tcp6-ext") {
+                entries.push(format!("tcp6_ext={}", check_tcp(&addr)));
+            }
+            if let Some(addr) = arg(&args, "--udp6-ext") {
+                entries.push(format!("udp6_ext={}", check_udp(&addr)));
             }
         }
         "parent" => {

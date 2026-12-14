@@ -114,11 +114,75 @@ pub fn ensure_appcontainer_profile(profile: &AppContainerProfile) -> Result<(), 
 /// Droits minimaux de lecture et d'execution sur un binaire fils (`FILE_READ_DATA | FILE_EXECUTE`).
 const FILE_READ_AND_EXECUTE: u32 = 0x0001 | 0x0020;
 
+/// Verdict du controle DACL en lecture seule pour un executable cible en mode AppContainer (CD11, CD15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaclVerdict {
+    /// Le SID du profil ou `ALL APPLICATION PACKAGES` dispose de `(RX)`.
+    Allowed,
+    /// Refus prouve : le calcul a reussi pour les deux SID et aucun ne dispose de `(RX)`.
+    Denied,
+}
+
+/// Combine le resultat du controle sur le SID du profil et celui sur `ALL APPLICATION PACKAGES` :
+/// une erreur de calcul ne produit jamais un faux `DaclVerdict::Denied`.
+pub(crate) fn combine_dacl_checks(
+    profile_check: Result<bool, u32>,
+    all_app_packages_check: impl FnOnce() -> Result<bool, u32>,
+) -> Result<DaclVerdict, SpawnError> {
+    match profile_check {
+        Ok(true) => Ok(DaclVerdict::Allowed),
+        Ok(false) => match all_app_packages_check() {
+            Ok(true) => Ok(DaclVerdict::Allowed),
+            Ok(false) => Ok(DaclVerdict::Denied),
+            Err(code) => Err(SpawnError::ExecutableAccessCheckFailed { code: Some(code as i32) }),
+        },
+        Err(code) => match all_app_packages_check() {
+            Ok(true) => Ok(DaclVerdict::Allowed),
+            Ok(false) | Err(_) => Err(SpawnError::ExecutableAccessCheckFailed { code: Some(code as i32) }),
+        },
+    }
+}
+
+fn check_dacl_for_sid(dacl: *const ACL, sid: PSID) -> Result<bool, u32> {
+    let trustee = TRUSTEE_W {
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_UNKNOWN,
+        ptstrName: PWSTR(sid.0.cast()),
+        ..Default::default()
+    };
+    let mut access = 0u32;
+    // SAFETY : `dacl` et `sid` sont fournis valides par l'appelant le temps de l'appel.
+    let res = unsafe { GetEffectiveRightsFromAclW(dacl, &trustee, &mut access) };
+    if res.0 != 0 {
+        return Err(res.0);
+    }
+    Ok((access & FILE_READ_AND_EXECUTE) == FILE_READ_AND_EXECUTE)
+}
+
+/// Evalue une DACL deja lue pour `profile_sid` puis `S-1-15-2-1` (`ALL APPLICATION PACKAGES`).
+pub(crate) fn evaluate_dacl_for_sids(dacl: *const ACL, profile_sid: PSID) -> Result<DaclVerdict, SpawnError> {
+    let profile_res = check_dacl_for_sid(dacl, profile_sid);
+    combine_dacl_checks(profile_res, || {
+        let mut all_app_packages = PSID::default();
+        // SAFETY : conversion de la chaine SDDL bien connue `S-1-15-2-1` (ALL APPLICATION PACKAGES).
+        if let Err(err) = unsafe { ConvertStringSidToSidW(w!("S-1-15-2-1"), &mut all_app_packages) } {
+            return Err(err.code().0 as u32);
+        }
+        let res = check_dacl_for_sid(dacl, all_app_packages);
+        // SAFETY : libere le SID alloue par `ConvertStringSidToSidW`.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(all_app_packages.0)));
+        }
+        res
+    })
+}
+
 /// Verifie **en lecture seule** (sans jamais modifier aucune ACL) si `exe` accorde au moins la lecture et
 /// l'execution au SID propre du profil AppContainer ou a `ALL APPLICATION PACKAGES` (`S-1-15-2-1`).
 ///
-/// Renvoie `Ok(true)` si l'un des deux SID dispose des droits `(RX)`, `Ok(false)` sinon (CD11, CD15).
-pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Result<bool, SpawnError> {
+/// Distingue un refus prouve (`Ok(DaclVerdict::Denied)`) d'une erreur de calcul de la DACL
+/// (`Err(SpawnError::ExecutableAccessCheckFailed)`), sans jamais produire de faux refus (CD11, CD15).
+pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Result<DaclVerdict, SpawnError> {
     let wide_path = HSTRING::from(exe.as_os_str());
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -136,38 +200,14 @@ pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Res
         )
     };
     if err.0 != 0 {
-        return Err(SpawnError::LaunchFailed { code: Some(err.0 as i32) });
+        return Err(SpawnError::ExecutableAccessCheckFailed { code: Some(err.0 as i32) });
     }
-    let check_sid = |sid: PSID| -> bool {
-        let trustee = TRUSTEE_W {
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: PWSTR(sid.0.cast()),
-            ..Default::default()
-        };
-        let mut access = 0u32;
-        // SAFETY : `dacl` appartient a `sd` encore vivant ; `sid` est valide.
-        let res = unsafe { GetEffectiveRightsFromAclW(dacl, &trustee, &mut access) };
-        res.0 == 0 && (access & FILE_READ_AND_EXECUTE) == FILE_READ_AND_EXECUTE
-    };
-
-    let mut allowed = check_sid(profile_sid);
-    if !allowed {
-        let mut all_app_packages = PSID::default();
-        // SAFETY : conversion de la chaine SDDL bien connue `S-1-15-2-1` (ALL APPLICATION PACKAGES).
-        if unsafe { ConvertStringSidToSidW(w!("S-1-15-2-1"), &mut all_app_packages) }.is_ok() {
-            allowed = check_sid(all_app_packages);
-            // SAFETY : libere le SID alloue par `ConvertStringSidToSidW`.
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(all_app_packages.0)));
-            }
-        }
-    }
+    let verdict = evaluate_dacl_for_sids(dacl, profile_sid);
     // SAFETY : libere le descripteur alloue par `GetNamedSecurityInfoW`.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
-    Ok(allowed)
+    verdict
 }
 
 /// Dossier `AC` nativement cree par Windows pour le profil AppContainer (`%LOCALAPPDATA%\Packages\<profil>\AC`).
@@ -313,5 +353,56 @@ mod tests {
         for bad in ["", ".", "..", "a..b", "a/b", r"a\b", "a b", &"a".repeat(65)] {
             assert_eq!(AppContainerProfile::new(bad), Err(SpawnError::InvalidProfile), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cd11_dacl_check_distinguishes_proven_denial_from_computation_error() {
+        let profile = AppContainerProfile::ANALYZE;
+        let sid = AppContainerSid::ensure(&profile).expect("profil");
+
+        // Cas 1 : refus prouve (fichier temporaire sans droit RX pour le profil).
+        let denied_file = std::env::temp_dir().join(format!("ZZ-TEST-dacl-denied-{}.bin", std::process::id()));
+        std::fs::write(&denied_file, b"test").expect("ecriture fichier test");
+        let verdict = exe_readable_by_appcontainer(&denied_file, sid.raw());
+        let _ = std::fs::remove_file(&denied_file);
+        assert_eq!(verdict, Ok(DaclVerdict::Denied), "CD11 : refus prouve attendu");
+
+        // Cas 2 : autorise (fichier dans le dossier AC du profil).
+        let allowed_file =
+            profile_ac_dir(&profile).expect("AC").join(format!("ZZ-TEST-dacl-allowed-{}.bin", std::process::id()));
+        std::fs::write(&allowed_file, b"test").expect("ecriture fichier AC");
+        let verdict_ok = exe_readable_by_appcontainer(&allowed_file, sid.raw());
+        let _ = std::fs::remove_file(&allowed_file);
+        assert_eq!(verdict_ok, Ok(DaclVerdict::Allowed), "CD15 : acces autorise attendu");
+
+        // Cas 3 : impossible de calculer (ACL malformee -> GetEffectiveRightsFromAclW echoue avec ERROR_INVALID_ACL).
+        let bad_acl = ACL { AclRevision: 99, Sbz1: 0, AclSize: 8, AceCount: 1, Sbz2: 0 };
+        let err = evaluate_dacl_for_sids(&raw const bad_acl, sid.raw())
+            .expect_err("CD11 : une erreur de calcul DACL ne doit jamais produire un faux refus");
+        assert!(
+            matches!(err, SpawnError::ExecutableAccessCheckFailed { code: Some(_) }),
+            "CD11 : ExecutableAccessCheckFailed attendu, recu {err:?}"
+        );
+        assert_ne!(err, SpawnError::ExecutableUnreadableByAppContainer);
+    }
+
+    #[test]
+    fn cd11_dacl_combinator_never_turns_error_into_proven_denial() {
+        assert_eq!(combine_dacl_checks(Ok(true), || unreachable!()), Ok(DaclVerdict::Allowed));
+        assert_eq!(combine_dacl_checks(Ok(false), || Ok(true)), Ok(DaclVerdict::Allowed));
+        assert_eq!(combine_dacl_checks(Ok(false), || Ok(false)), Ok(DaclVerdict::Denied));
+        assert_eq!(
+            combine_dacl_checks(Ok(false), || Err(1332)),
+            Err(SpawnError::ExecutableAccessCheckFailed { code: Some(1332) })
+        );
+        assert_eq!(combine_dacl_checks(Err(1332), || Ok(true)), Ok(DaclVerdict::Allowed));
+        assert_eq!(
+            combine_dacl_checks(Err(1332), || Ok(false)),
+            Err(SpawnError::ExecutableAccessCheckFailed { code: Some(1332) })
+        );
+        assert_eq!(
+            combine_dacl_checks(Err(1332), || Err(1336)),
+            Err(SpawnError::ExecutableAccessCheckFailed { code: Some(1332) })
+        );
     }
 }
