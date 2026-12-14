@@ -68,30 +68,35 @@ impl Drop for Runtime {
     }
 }
 
-/// Arguments du processus : `--luid <hexadécimal>` (obligatoire) et `--diag <fichier>` (développement : une ligne
-/// de diagnostic sans chemin ni nom de la vidéo est ajoutée au fichier quand le décodeur échoue).
+/// Arguments du processus : `--luid <hexadécimal>` (obligatoire), `--diag <fichier>` (optionnel) et
+/// `--packet-channel` (mode canal de paquets v1 F.2a sur l'entrée standard).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub luid: u64,
     pub diag: Option<std::path::PathBuf>,
+    pub packet_channel: bool,
 }
 
 /// Lit les arguments ; tout ce qui n'est pas connu est refusé (le principal est le seul à lancer ce processus).
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'static str> {
     let mut args = args.into_iter();
-    let (mut luid, mut diag) = (None, None);
+    let (mut luid, mut diag, mut packet_channel) = (None, None, false);
     while let Some(name) = args.next() {
-        let value = args.next().ok_or("missing value")?;
         match name.as_str() {
+            "--packet-channel" => packet_channel = true,
             "--luid" => {
+                let value = args.next().ok_or("missing value")?;
                 let digits = !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_hexdigit());
                 luid = Some(u64::from_str_radix(&value, 16).ok().filter(|_| digits).ok_or("bad --luid")?);
             }
-            "--diag" => diag = Some(std::path::PathBuf::from(value)),
+            "--diag" => {
+                let value = args.next().ok_or("missing value")?;
+                diag = Some(std::path::PathBuf::from(value));
+            }
             _ => return Err("unknown argument"),
         }
     }
-    Ok(Args { luid: luid.ok_or("missing --luid")?, diag })
+    Ok(Args { luid: luid.ok_or("missing --luid")?, diag, packet_channel })
 }
 
 #[cfg(test)]
@@ -104,8 +109,12 @@ mod tests {
 
     #[test]
     fn given_a_luid_when_parsed_then_it_is_read_as_hexadecimal() {
-        assert_eq!(parse(&["--luid", "1f2a"]).unwrap(), Args { luid: 0x1f2a, diag: None });
+        assert_eq!(parse(&["--luid", "1f2a"]).unwrap(), Args { luid: 0x1f2a, diag: None, packet_channel: false });
         assert_eq!(parse(&["--luid", "ffffffffffffffff"]).unwrap().luid, u64::MAX);
+        assert_eq!(
+            parse(&["--luid", "1f2a", "--packet-channel"]).unwrap(),
+            Args { luid: 0x1f2a, diag: None, packet_channel: true }
+        );
     }
 
     #[test]

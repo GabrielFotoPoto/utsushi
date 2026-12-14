@@ -532,10 +532,32 @@ pub fn read_packet_message_bounded(
 }
 
 /// Comme [`read_packet_message_bounded`], et si `nal_length_size` est fourni (`Some(1 | 2 | 4)`),
-/// valide chaque préfixe NALU d'un `VideoPacket` au fil de la lecture avant d'allouer ou de copier
-/// les octets du NALU (évite toute allocation sur un paquet à préfixe NALU corrompu).
+/// valide toute la structure NALU (tailles et préfixes) avant d'allouer le paquet de sortie.
 pub fn read_packet_message_validated(
     r: &mut impl Read,
+    remaining_items: usize,
+    remaining_bytes: usize,
+    nal_length_size: Option<usize>,
+) -> Result<Option<PacketMessage>, PacketError> {
+    read_packet_message_inner(r, None, remaining_items, remaining_bytes, nal_length_size)
+}
+
+/// Comme [`read_packet_message_validated`], avec un tampon réutilisable fourni par l'appelant pour
+/// valider les paquets dépassant le tampon pile (64 Kio) sans aucune allocation tas sur un préfixe
+/// NALU invalide tardif.
+pub fn read_packet_message_with_scratch(
+    r: &mut impl Read,
+    scratch: &mut Vec<u8>,
+    remaining_items: usize,
+    remaining_bytes: usize,
+    nal_length_size: Option<usize>,
+) -> Result<Option<PacketMessage>, PacketError> {
+    read_packet_message_inner(r, Some(scratch), remaining_items, remaining_bytes, nal_length_size)
+}
+
+fn read_packet_message_inner(
+    r: &mut impl Read,
+    scratch: Option<&mut Vec<u8>>,
     remaining_items: usize,
     remaining_bytes: usize,
     nal_length_size: Option<usize>,
@@ -573,7 +595,9 @@ pub fn read_packet_message_validated(
     }
     match kind {
         PacketKind::StreamInit => read_stream_init_direct(r, len, remaining_bytes).map(Some),
-        PacketKind::VideoPacket => read_video_packet_direct(r, len, remaining_bytes, nal_length_size).map(Some),
+        PacketKind::VideoPacket => {
+            read_video_packet_direct(r, scratch, len, remaining_bytes, nal_length_size).map(Some)
+        }
         PacketKind::Hello | PacketKind::Eos | PacketKind::Cancel | PacketKind::Credit | PacketKind::Error => {
             let mut buf = [0u8; MAX_PACKET_CONTROL_FRAME_LEN];
             buf[0] = tag[0];
@@ -661,6 +685,7 @@ fn read_stream_init_direct(
 
 fn read_video_packet_direct(
     r: &mut impl Read,
+    scratch: Option<&mut Vec<u8>>,
     frame_len: usize,
     remaining_bytes: usize,
     nal_length_size: Option<usize>,
@@ -709,7 +734,7 @@ fn read_video_packet_direct(
     }
 
     let data = match nal_length_size {
-        Some(n) => read_validated_nalu_payload(r, data_len, n)?,
+        Some(n) => read_validated_nalu_payload(r, scratch, data_len, n)?,
         None => {
             let mut buf = vec![0u8; data_len];
             read_exact(r, &mut buf)?;
@@ -728,17 +753,37 @@ fn read_video_packet_direct(
     Ok(msg)
 }
 
-/// Lit un paquet length-prefixed NALU par NALU en validant chaque préfixe contre le reste du paquet
-/// avant d'allouer ou de copier les octets du NALU.
+/// Tampon pile utilisé pour valider toute la structure NALU des paquets <= 64 Kio avec zéro
+/// allocation tas en cas de préfixe NALU invalide (même en dernière position).
+const STACK_NALU_VALIDATION_BUF: usize = 64 * 1024;
+
+/// Valide toute la structure NALU (tailles et préfixes) d'un paquet length-prefixed avant toute
+/// allocation par NALU. Les paquets jusqu'à 64 Kio sont validés entièrement sur la pile (zéro
+/// allocation tas sur rejet) ; au-delà, un tampon `scratch` réutilisable évite toute allocation
+/// jusqu'à validation complète de tous les NALU.
 fn read_validated_nalu_payload(
     r: &mut impl Read,
+    scratch: Option<&mut Vec<u8>>,
     data_len: usize,
     nal_length_size: usize,
 ) -> Result<Vec<u8>, PacketError> {
     if !matches!(nal_length_size, 1 | 2 | 4) {
         return Err(PacketError::InvalidNalu);
     }
-    let mut out = Vec::new();
+
+    let mut stack_buf = [0u8; STACK_NALU_VALIDATION_BUF];
+    let mut stack_written = 0usize;
+    let mut spilled: Option<Vec<u8>> = None;
+    let mut using_scratch = false;
+    let mut scratch = scratch;
+
+    if let Some(buf) = scratch.as_deref_mut() {
+        buf.clear();
+        if data_len > STACK_NALU_VALIDATION_BUF {
+            using_scratch = true;
+        }
+    }
+
     let mut remaining = data_len;
     let mut non_empty_nalus = 0usize;
     let mut prefix = [0u8; 4];
@@ -758,19 +803,56 @@ fn read_validated_nalu_payload(
         if nal_len > remaining {
             return Err(PacketError::InvalidNalu);
         }
-        out.extend_from_slice(&prefix[..nal_length_size]);
+        let chunk_len = nal_length_size + nal_len;
         if nal_len > 0 {
             non_empty_nalus += 1;
-            let start = out.len();
-            out.resize(start + nal_len, 0);
-            read_exact(r, &mut out[start..start + nal_len])?;
-            remaining -= nal_len;
+        }
+
+        if using_scratch {
+            let buf = scratch.as_deref_mut().expect("scratch présent");
+            let start = buf.len();
+            buf.extend_from_slice(&prefix[..nal_length_size]);
+            if nal_len > 0 {
+                buf.resize(start + chunk_len, 0);
+                read_exact(r, &mut buf[start + nal_length_size..start + chunk_len])?;
+                remaining -= nal_len;
+            }
+        } else if spilled.is_none() && stack_written + chunk_len <= STACK_NALU_VALIDATION_BUF {
+            stack_buf[stack_written..stack_written + nal_length_size].copy_from_slice(&prefix[..nal_length_size]);
+            stack_written += nal_length_size;
+            if nal_len > 0 {
+                read_exact(r, &mut stack_buf[stack_written..stack_written + nal_len])?;
+                stack_written += nal_len;
+                remaining -= nal_len;
+            }
+        } else {
+            let out = spilled.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(data_len);
+                v.extend_from_slice(&stack_buf[..stack_written]);
+                v
+            });
+            out.extend_from_slice(&prefix[..nal_length_size]);
+            if nal_len > 0 {
+                let start = out.len();
+                out.resize(start + nal_len, 0);
+                read_exact(r, &mut out[start..start + nal_len])?;
+                remaining -= nal_len;
+            }
         }
     }
+
     if non_empty_nalus == 0 {
         return Err(PacketError::InvalidNalu);
     }
-    Ok(out)
+
+    if using_scratch {
+        let buf = scratch.as_deref().expect("scratch présent");
+        Ok(buf.to_vec())
+    } else if let Some(out) = spilled {
+        Ok(out)
+    } else {
+        Ok(stack_buf[..stack_written].to_vec())
+    }
 }
 
 /// File bornée côté consommateur (au plus 64 paquets et 32 Mio).

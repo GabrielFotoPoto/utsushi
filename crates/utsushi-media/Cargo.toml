@@ -23,6 +23,9 @@ utsushi-process = { version = "0.0.0", path = "../utsushi-process" }
 # déjà dans l'arbre par `windows`, même dépôt et même version (voir spikes/s12a-poignee/RAPPORT.md).
 windows-core = "0.62"
 windows = { version = "0.62", features = [
+  "ApplicationModel",
+  "Foundation_Collections",
+  "Management_Deployment",
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Storage_FileSystem",
@@ -34,6 +37,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_IO",
+  "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_UI_Shell_PropertiesSystem",

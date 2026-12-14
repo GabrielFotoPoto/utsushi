@@ -9,9 +9,14 @@
 //! - Recréation de l'instance MFT HEVC au seek (contournement de la fuite ~7,8 poignées/seek de
 //!   `MFT_MESSAGE_COMMAND_FLUSH` sur `HEVCVideoExtension`, tolérance zéro CF2a-3).
 
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::path::{Component, Path, PathBuf};
 
 use utsushi_ipc::{Codec, ErrorCode};
+use windows::ApplicationModel::PackageSignatureKind;
+use windows::Management::Deployment::PackageManager;
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -26,7 +31,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, Interface, PWSTR};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+    GetModuleHandleExW,
+};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::error::Fail;
 use crate::gpu::{Gpu, Pool, Region};
@@ -59,16 +68,102 @@ const MFT_APPX_PACKAGE_FAMILY_ATTR: GUID = GUID::from_u128(0x9d8b61a8_6bc8_4bff_
 /// Attribut `IMFActivate` exposant l'`ActivatableClassId` WinRT d'une MFT d'extension AppX Windows.
 const MFT_APPX_ACTIVATABLE_CLASS_ATTR: GUID = GUID::from_u128(0xde106d30_42fb_4767_808d_0fcc6811b0b9);
 
-/// Identité technique d'une MFT renvoyée par `MFTEnumEx` (CLSID COM et/ou identité AppX signée).
+/// Éditeur officiel Microsoft requis pour les paquets AppX de l'extension HEVC (menace 6).
+pub const ALLOWED_MICROSOFT_PUBLISHER: &str =
+    "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
+
+/// Type de signature d'un paquet AppX vérifié par le système (`Package.SignatureKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppxSignatureKind {
+    Store,
+    System,
+    Other,
+}
+
+/// Preuve système d'un paquet AppX réellement installé et vérifié via `PackageManager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAppxPackage {
+    pub package_family_name: String,
+    pub publisher: String,
+    pub signature_kind: AppxSignatureKind,
+    pub install_dir: PathBuf,
+}
+
+/// Identité technique d'une MFT renvoyée par `MFTEnumEx` (CLSID COM ou identité AppX vérifiée).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MftIdentity {
     pub clsid: Option<GUID>,
     pub package_family_name: Option<String>,
     pub activatable_class_id: Option<String>,
+    /// Preuve issue de `PackageManager` (signature Store/System, éditeur Microsoft, dossier d'installation).
+    pub verified_appx: Option<VerifiedAppxPackage>,
+    /// Chemin du module DLL effectivement chargé par l'objet COM activé (`GetModuleHandleExW`), s'il est connu.
+    pub module_path: Option<PathBuf>,
 }
 
-/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec par CLSID (ou identité AppX
-/// Microsoft pour l'extension Store HEVC) et nom (menace 6).
+/// Vérifie qu'un paquet AppX installé provient bien de Microsoft avec une signature `Store` ou `System`.
+pub fn is_trusted_microsoft_appx(pkg: &VerifiedAppxPackage) -> bool {
+    ALLOWED_HEVC_APPX_FAMILIES.contains(&pkg.package_family_name.as_str())
+        && matches!(pkg.signature_kind, AppxSignatureKind::Store | AppxSignatureKind::System)
+        && pkg.publisher == ALLOWED_MICROSOFT_PUBLISHER
+        && !pkg.install_dir.as_os_str().is_empty()
+}
+
+/// Vérifie que `module_path` réside strictement à l'intérieur du dossier d'installation `install_dir`
+/// (comparaison insensible à la casse par composants sur Windows, sans collision de préfixe).
+pub fn is_module_in_package_dir(module_path: &Path, install_dir: &Path) -> bool {
+    let mod_norm = normalize_windows_components(module_path);
+    let dir_norm = normalize_windows_components(install_dir);
+    !dir_norm.is_empty() && mod_norm.len() > dir_norm.len() && mod_norm[..dir_norm.len()] == dir_norm[..]
+}
+
+fn normalize_windows_components(path: &Path) -> Vec<String> {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    Path::new(stripped)
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            Component::RootDir => None,
+            Component::CurDir => None,
+            Component::ParentDir => Some("..".to_string()),
+            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+        })
+        .collect()
+}
+
+/// Interroge Windows (`PackageManager`) pour vérifier qu'un paquet AppX de cette famille est
+/// réellement installé, signé `Store` ou `System` et édité par Microsoft.
+pub fn query_verified_appx_package(package_family_name: &str) -> Option<VerifiedAppxPackage> {
+    if !ALLOWED_HEVC_APPX_FAMILIES.contains(&package_family_name) {
+        return None;
+    }
+    let pm = PackageManager::new().ok()?;
+    let empty_sid = HSTRING::new();
+    let family = HSTRING::from(package_family_name);
+    let packages = pm.FindPackagesByUserSecurityIdPackageFamilyName(&empty_sid, &family).ok()?;
+    for pkg in packages {
+        let sig = match pkg.SignatureKind().ok()? {
+            PackageSignatureKind::Store => AppxSignatureKind::Store,
+            PackageSignatureKind::System => AppxSignatureKind::System,
+            _ => AppxSignatureKind::Other,
+        };
+        let id = pkg.Id().ok()?;
+        let actual_family = id.FamilyName().ok()?.to_string();
+        let publisher = id.Publisher().ok()?.to_string();
+        let install_dir = PathBuf::from(pkg.InstalledPath().ok()?.to_string());
+        let verified =
+            VerifiedAppxPackage { package_family_name: actual_family, publisher, signature_kind: sig, install_dir };
+        if verified.package_family_name == package_family_name && is_trusted_microsoft_appx(&verified) {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec par CLSID (ou paquet AppX
+/// Microsoft effectivement installé, signé `Store`/`System` et vérifié) et nom (menace 6).
 pub fn is_allowed_mft(codec: Codec, identity: &MftIdentity, friendly_name: &str) -> bool {
     match codec {
         Codec::H264 => identity.clsid == Some(ALLOWED_H264_MFT_CLSID) && friendly_name == ALLOWED_H264_MFT,
@@ -79,10 +174,30 @@ pub fn is_allowed_mft(codec: Codec, identity: &MftIdentity, friendly_name: &str)
             if identity.clsid == Some(ALLOWED_HEVC_MFT_CLSID) {
                 return true;
             }
-            let family_ok =
-                identity.package_family_name.as_deref().is_some_and(|f| ALLOWED_HEVC_APPX_FAMILIES.contains(&f));
-            let class_ok = identity.activatable_class_id.as_deref() == Some(ALLOWED_HEVC_ACTIVATABLE_CLASS);
-            identity.clsid.is_none() && family_ok && class_ok
+            if identity.clsid.is_some() {
+                return false;
+            }
+            let Some(declared_family) = identity.package_family_name.as_deref() else {
+                return false;
+            };
+            if !ALLOWED_HEVC_APPX_FAMILIES.contains(&declared_family) {
+                return false;
+            }
+            if identity.activatable_class_id.as_deref() != Some(ALLOWED_HEVC_ACTIVATABLE_CLASS) {
+                return false;
+            }
+            let Some(pkg) = identity.verified_appx.as_ref() else {
+                return false;
+            };
+            if pkg.package_family_name != declared_family || !is_trusted_microsoft_appx(pkg) {
+                return false;
+            }
+            if let Some(mod_path) = identity.module_path.as_deref()
+                && !is_module_in_package_dir(mod_path, &pkg.install_dir)
+            {
+                return false;
+            }
+            true
         }
         _ => false,
     }
@@ -573,10 +688,10 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             let Some(act) = slot.take() else {
                 continue;
             };
-            let identity = read_mft_identity(&act);
+            let mut identity = read_mft_identity(&act);
             let friendly_name = read_friendly_name(&act);
             if !is_allowed_mft(codec, &identity, &friendly_name) {
-                // MFT tierce hors liste blanche : jamais activée (menace 6).
+                // MFT tierce hors liste blanche ou paquet AppX non vérifié : jamais activée (menace 6).
                 candidates.push(MftCandidate {
                     identity,
                     friendly_name,
@@ -598,6 +713,28 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 activated_instances.push(None);
                 continue;
             };
+            // Pour l'extension Store HEVC (AppX), vérifie que la DLL effectivement chargée par
+            // l'objet COM activé réside dans le dossier d'installation du paquet signé Microsoft.
+            if codec == Codec::Hevc && identity.clsid.is_none() {
+                let mod_path = com_object_module_path(&mft);
+                let in_package = match (&mod_path, identity.verified_appx.as_ref()) {
+                    (Some(p), Some(pkg)) => is_module_in_package_dir(p, &pkg.install_dir),
+                    _ => false,
+                };
+                identity.module_path = mod_path;
+                if !in_package {
+                    let _discard = MftInstance { mft: Some(mft), activate: act, friendly_name: friendly_name.clone() };
+                    candidates.push(MftCandidate {
+                        identity,
+                        friendly_name,
+                        activated: false,
+                        d3d11_aware: false,
+                        d3d_manager_accepted: false,
+                    });
+                    activated_instances.push(None);
+                    continue;
+                }
+            }
             let d3d11_aware =
                 mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).map(|v| v != 0).unwrap_or(false);
             let mgr_raw = gpu.device_manager().as_raw() as usize;
@@ -752,11 +889,40 @@ unsafe fn select_nv12_output(mft: &IMFTransform, fallback_w: u32, fallback_h: u3
 }
 
 unsafe fn read_mft_identity(act: &IMFActivate) -> MftIdentity {
-    MftIdentity {
-        clsid: unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() },
-        package_family_name: unsafe { read_string_attr(act, &MFT_APPX_PACKAGE_FAMILY_ATTR) },
-        activatable_class_id: unsafe { read_string_attr(act, &MFT_APPX_ACTIVATABLE_CLASS_ATTR) },
+    let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() };
+    let package_family_name = unsafe { read_string_attr(act, &MFT_APPX_PACKAGE_FAMILY_ATTR) };
+    let activatable_class_id = unsafe { read_string_attr(act, &MFT_APPX_ACTIVATABLE_CLASS_ATTR) };
+    let verified_appx =
+        if clsid.is_none() { package_family_name.as_deref().and_then(query_verified_appx_package) } else { None };
+    MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path: None }
+}
+
+/// Résout le chemin de la DLL qui implémente l'objet COM `mft` à partir du pointeur de fonction
+/// `QueryInterface` de sa vtable (`GetModuleHandleExW` + `GetModuleFileNameW`).
+unsafe fn com_object_module_path(mft: &IMFTransform) -> Option<PathBuf> {
+    let raw = mft.as_raw();
+    if raw.is_null() {
+        return None;
     }
+    // SAFETY : un objet COM valide commence par un pointeur vers sa vtable, dont la première
+    // entrée est `IUnknown::QueryInterface` dans la DLL qui implémente l'objet.
+    let vtable = unsafe { *(raw as *const *const *const c_void) };
+    if vtable.is_null() {
+        return None;
+    }
+    let qi_fn = unsafe { *vtable };
+    if qi_fn.is_null() {
+        return None;
+    }
+    let mut hmod = HMODULE::default();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    unsafe { GetModuleHandleExW(flags, PCWSTR(qi_fn.cast::<u16>()), &mut hmod) }.ok()?;
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(Some(hmod), &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
 unsafe fn read_string_attr(act: &IMFActivate, key: &GUID) -> Option<String> {

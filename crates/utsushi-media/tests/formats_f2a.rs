@@ -12,8 +12,10 @@ mod commun;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::process::Command;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -29,9 +31,8 @@ fn ensure_mf_runtime() {
 
 use commun::{default_luid, video};
 use utsushi_ipc::packet::{
-    MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC,
-    PacketError, PacketKind, PacketMessage, StreamInit, VideoPacket, nal_length_size_from_codec_private,
-    read_packet_message, read_packet_message_bounded, read_packet_message_validated, write_packet_message,
+    MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC, PacketError, PacketKind,
+    PacketMessage, StreamInit, VideoPacket, read_packet_message, read_packet_message_bounded, write_packet_message,
 };
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Role, Rotation, Sar};
 use utsushi_media::Runtime;
@@ -39,8 +40,9 @@ use utsushi_media::annexb::{CodecConfig, packet_to_annexb};
 use utsushi_media::gpu::Gpu;
 use utsushi_media::mft::{
     ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_ACTIVATABLE_CLASS, ALLOWED_HEVC_APPX_FAMILIES,
-    ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, MftCandidate, MftDecoder, MftIdentity, enumerate_mft_descriptors,
-    is_allowed_mft, select_mft_candidate,
+    ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, ALLOWED_MICROSOFT_PUBLISHER, AppxSignatureKind, MftCandidate, MftDecoder,
+    MftIdentity, VerifiedAppxPackage, enumerate_mft_descriptors, is_allowed_mft, is_module_in_package_dir,
+    select_mft_candidate,
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_media::synth::{Spec, VideoCodec};
@@ -109,27 +111,76 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     let fake_clsid = GUID::from_u128(0xdeadbeef_1234_5678_9abc_def012345678);
     let h264_ok = MftIdentity { clsid: Some(ALLOWED_H264_MFT_CLSID), ..Default::default() };
     let hevc_com_ok = MftIdentity { clsid: Some(ALLOWED_HEVC_MFT_CLSID), ..Default::default() };
+    let install_dir =
+        PathBuf::from(r"C:\Program Files\WindowsApps\Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
+    let verified_store_pkg = VerifiedAppxPackage {
+        package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
+        publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
+        signature_kind: AppxSignatureKind::Store,
+        install_dir: install_dir.clone(),
+    };
     let hevc_appx_ok = MftIdentity {
         clsid: None,
         package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
         activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        verified_appx: Some(verified_store_pkg.clone()),
+        module_path: Some(install_dir.join("x64").join("HEVCVideoExtension.dll")),
     };
     let fake_id = MftIdentity { clsid: Some(fake_clsid), ..Default::default() };
     let empty_id = MftIdentity::default();
+    // Faux descripteur reprenant EXACTEMENT les mêmes noms déclaratifs (nom, famille, classe WinRT)
+    // sans paquet signé vérifié derrière : doit être refusé (menace 6).
+    let spoof_exact_names_no_pkg = MftIdentity {
+        clsid: None,
+        package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+        activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        verified_appx: None,
+        module_path: None,
+    };
+    // Même noms mais signature non Store/System (ex. Developer/sideload).
+    let spoof_dev_sig = MftIdentity {
+        verified_appx: Some(VerifiedAppxPackage {
+            signature_kind: AppxSignatureKind::Other,
+            ..verified_store_pkg.clone()
+        }),
+        ..hevc_appx_ok.clone()
+    };
+    // Même noms mais éditeur différent de Microsoft.
+    let spoof_wrong_publisher = MftIdentity {
+        verified_appx: Some(VerifiedAppxPackage { publisher: "CN=Evil Corp".into(), ..verified_store_pkg.clone() }),
+        ..hevc_appx_ok.clone()
+    };
+    // Paquet signé Microsoft mais DLL activée hors du dossier d'installation (y compris collision de préfixe).
+    let spoof_outside_dir =
+        MftIdentity { module_path: Some(PathBuf::from(r"C:\Temp\HEVCVideoExtension.dll")), ..hevc_appx_ok.clone() };
+    let spoof_prefix_collision = MftIdentity {
+        module_path: Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe_evil\HEVCVideoExtension.dll",
+        )),
+        ..hevc_appx_ok.clone()
+    };
     let spoof_appx = MftIdentity {
         clsid: None,
         package_family_name: Some("ThirdParty.HEVCVideoExtension_0000000000000".into()),
         activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        verified_appx: None,
+        module_path: None,
     };
 
-    // Menace 6 : liste blanche stricte par CLSID (ou identité AppX signée Microsoft) ET nom.
+    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + dossier).
     assert!(is_allowed_mft(Codec::H264, &h264_ok, ALLOWED_H264_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_com_ok, ALLOWED_HEVC_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_appx_ok, ALLOWED_HEVC_MFT));
+    assert!(is_module_in_package_dir(&install_dir.join("x64\\hevc.dll"), &install_dir));
     assert!(!is_allowed_mft(Codec::H264, &fake_id, ALLOWED_H264_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &fake_id, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::H264, &empty_id, ALLOWED_H264_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &empty_id, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_exact_names_no_pkg, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_dev_sig, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_wrong_publisher, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_outside_dir, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_prefix_collision, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &spoof_appx, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::H264, &hevc_com_ok, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &h264_ok, ALLOWED_H264_MFT));
@@ -140,10 +191,17 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     let err = select_mft_candidate(Codec::Hevc, &[]).unwrap_err();
     assert_eq!(err.code, ErrorCode::SystemExtensionMissing);
 
-    // 2. Uniquement des MFT tierces (y compris usurpant le nom exact avec un faux CLSID/AppX) -> SystemExtensionMissing.
+    // 2. Uniquement des MFT tierces ou faux descripteur HEVC sans paquet signé -> SystemExtensionMissing.
     let third_party = [
         MftCandidate {
             identity: fake_id.clone(),
+            friendly_name: ALLOWED_HEVC_MFT.into(),
+            activated: true,
+            d3d11_aware: true,
+            d3d_manager_accepted: true,
+        },
+        MftCandidate {
+            identity: spoof_exact_names_no_pkg,
             friendly_name: ALLOWED_HEVC_MFT.into(),
             activated: true,
             d3d11_aware: true,
@@ -223,15 +281,25 @@ fn cf2a_4_given_real_mft_enum_and_spoofed_candidate_when_opened_then_whitelist_e
             "MFTEnumEx ({codec:?}) ne contient aucun candidat autorisé : {descriptors:?}"
         );
 
-        // Injecte un faux candidat usurpant le nom autorisé devant les vrais résultats de MFTEnumEx.
-        let spoof_name = match codec {
-            Codec::H264 => ALLOWED_H264_MFT,
-            Codec::Hevc => ALLOWED_HEVC_MFT,
+        // Injecte devant les vrais résultats un faux candidat usurpant les mêmes noms déclaratifs
+        // (y compris famille AppX et classe WinRT en HEVC) sans paquet signé derrière.
+        let (spoof_name, spoof_identity) = match codec {
+            Codec::H264 => (ALLOWED_H264_MFT, fake_id.clone()),
+            Codec::Hevc => (
+                ALLOWED_HEVC_MFT,
+                MftIdentity {
+                    clsid: None,
+                    package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+                    activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+                    verified_appx: None,
+                    module_path: None,
+                },
+            ),
             _ => unreachable!(),
         };
         let mut with_spoof = Vec::with_capacity(descriptors.len() + 1);
         with_spoof.push(MftCandidate {
-            identity: fake_id.clone(),
+            identity: spoof_identity,
             friendly_name: spoof_name.into(),
             activated: true,
             d3d11_aware: true,
@@ -336,16 +404,38 @@ fn run_cf2a_1(synth_codec: VideoCodec, ipc_codec: Codec, frames: u32) {
     run_cf2a_1_on_track(ipc_codec, extracted);
 }
 
+fn spawn_packet_child(luid: u64) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_utsushi-decode"))
+        .args(["--luid", &format!("{luid:x}"), "--packet-channel"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("lancement du processus fils utsushi-decode --packet-channel")
+}
+
+fn process_handle_count_of(child: &Child) -> u32 {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::GetProcessHandleCount;
+    let mut count = 0u32;
+    // SAFETY : `child.as_raw_handle()` est la poignée valide du processus fils vivant.
+    unsafe {
+        GetProcessHandleCount(HANDLE(child.as_raw_handle()), &mut count).expect("GetProcessHandleCount fils");
+    }
+    count
+}
+
 fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
     let expected_frames = extracted.packets.len();
-    ensure_mf_runtime();
-    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
-    let (mut pipe_rx, mut pipe_tx) = std::io::pipe().expect("tube OS anonyme pour canal paquets v1");
+    let luid = default_luid();
+    let mut child = spawn_packet_child(luid);
+    let mut child_stdin = child.stdin.take().expect("stdin fils");
+    let child_stdout = child.stdout.take().expect("stdout fils");
 
     let producer = thread::spawn(move || {
-        write_packet_message(&mut pipe_tx, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
+        write_packet_message(&mut child_stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
         write_packet_message(
-            &mut pipe_tx,
+            &mut child_stdin,
             &PacketMessage::StreamInit(StreamInit {
                 epoch: 1,
                 codec: ipc_codec,
@@ -360,31 +450,254 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
         )
         .expect("stream init");
         for pkt in extracted.packets {
-            write_packet_message(&mut pipe_tx, &PacketMessage::VideoPacket(pkt)).expect("envoi paquet");
+            write_packet_message(&mut child_stdin, &PacketMessage::VideoPacket(pkt)).expect("envoi paquet");
         }
-        write_packet_message(&mut pipe_tx, &PacketMessage::Eos { epoch: 1 }).expect("eos");
+        write_packet_message(&mut child_stdin, &PacketMessage::Eos { epoch: 1 }).expect("eos");
+        child_stdin.flush().expect("flush stdin fils");
     });
 
-    let mut decoder = PacketDecoder::new(&gpu);
-    let mut nal_length_size = None;
     let mut pts_list = Vec::new();
-    while let Some(msg) =
-        read_packet_message_validated(&mut pipe_rx, MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES, nal_length_size)
-            .expect("lecture et revalidation v1 sur le tube")
-    {
-        if let PacketMessage::StreamInit(ref init) = msg {
-            nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
-            assert!(nal_length_size.is_some(), "nal_length_size extrait de CodecPrivate");
-        }
-        let decoded = decoder.handle_message(&msg).expect("traitement message");
-        for f in decoded {
-            pts_list.push(f.pts_us);
+    let mut saw_eos = false;
+    for line in BufReader::new(child_stdout).lines() {
+        let line = line.expect("lecture stdout fils");
+        if let Some(pts_str) = line.strip_prefix("FRAME ") {
+            pts_list.push(pts_str.parse::<i64>().expect("pts entier"));
+        } else if line == "EOS" {
+            saw_eos = true;
+        } else {
+            panic!("réponse inattendue du fils utsushi-decode : {line}");
         }
     }
     producer.join().expect("thread producteur");
-
+    let status = child.wait().expect("attente fin fils");
+    assert!(status.success(), "utsushi-decode doit se terminer proprement (code={status:?})");
+    assert!(saw_eos, "le fils utsushi-decode doit annoncer EOS");
     assert_eq!(pts_list.len(), expected_frames, "toutes les images décodées jusqu'à Eos");
     assert!(pts_list.windows(2).all(|w| w[0] < w[1]), "0 inversion PTS attendue sur tout le flux");
+}
+
+/// CF2a-2 (inter-processus réel) : trame fautive sur le tube v1 -> le fils `utsushi-decode` rejette
+/// avant allocation, annonce l'erreur typée et s'arrête ; 0 fuite de poignée côté principal ; le
+/// principal survit et relance un fils neuf avec succès.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let luid = default_luid();
+
+    // Génère la piste synthétique et chauffe le lancement de fils AVANT la mesure de poignées du principal.
+    let mp4 = video(Spec::new(VideoCodec::H264, 320, 180, 30, 15));
+    let extracted = extract_mp4_video_packets(&mp4);
+    {
+        let mut warm = spawn_packet_child(luid);
+        drop(warm.stdin.take());
+        drop(warm.stdout.take());
+        let _ = warm.wait();
+    }
+    let parent_handles_before = current_process_handle_count();
+
+    // 1. Version != 1 -> Incompatible.
+    let mut bad_ver = Vec::new();
+    bad_ver.extend_from_slice(&8u32.to_le_bytes());
+    bad_ver.push(PacketKind::Hello as u8);
+    bad_ver.extend_from_slice(&PACKET_MAGIC);
+    bad_ver.extend_from_slice(&2u16.to_le_bytes());
+    bad_ver.push(Role::Analyze as u8);
+
+    // 2. CodecPrivate > 64 Kio -> LimitExceeded.
+    let mut huge_cp = Vec::new();
+    huge_cp.extend_from_slice(&((1 + 25 + MAX_CODEC_PRIVATE_LEN + 1) as u32).to_le_bytes());
+    huge_cp.push(PacketKind::StreamInit as u8);
+
+    // 3. VideoPacket > 16 Mio -> LimitExceeded.
+    let mut huge_pkt = Vec::new();
+    huge_pkt.extend_from_slice(&((1 + 25 + MAX_VIDEO_PACKET_LEN + 1) as u32).to_le_bytes());
+    huge_pkt.push(PacketKind::VideoPacket as u8);
+
+    for (label, raw_frame, expected_err) in [
+        ("version!=1", bad_ver, "ERR Incompatible"),
+        ("CodecPrivate>64Kio", huge_cp, "ERR LimitExceeded"),
+        ("VideoPacket>16Mio", huge_pkt, "ERR LimitExceeded"),
+    ] {
+        let mut child = spawn_packet_child(luid);
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            let _ = stdin.write_all(&raw_frame);
+            let _ = stdin.flush();
+        }
+        let stdout = child.stdout.take().expect("stdout");
+        let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
+        let status = child.wait().expect("wait fils fautif");
+        assert!(!status.success(), "CF2a-2 ({label}) : le fils fautif doit s'arrêter en erreur");
+        assert!(lines.iter().any(|l| l == expected_err), "CF2a-2 ({label}) : attendu `{expected_err}`, reçu {lines:?}");
+    }
+
+    // 4. NALU invalide en dernière position après Hello + StreamInit -> CorruptMedia.
+    {
+        let mut child = spawn_packet_child(luid);
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
+            write_packet_message(&mut stdin, &make_stream_init(1, Codec::H264, &extracted)).expect("init");
+            let mut bad_payload = Vec::new();
+            bad_payload.extend_from_slice(&4u32.to_be_bytes());
+            bad_payload.extend_from_slice(&[0x65, 0x01, 0x02, 0x03]);
+            bad_payload.extend_from_slice(&999u32.to_be_bytes()); // dernier NALU dépasse le paquet
+            bad_payload.extend_from_slice(&[0x41, 0x00]);
+            let frame_len = (1 + 25 + bad_payload.len()) as u32;
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&frame_len.to_le_bytes());
+            wire.push(PacketKind::VideoPacket as u8);
+            wire.extend_from_slice(&1u32.to_le_bytes());
+            wire.extend_from_slice(&0i64.to_le_bytes());
+            wire.extend_from_slice(&0i64.to_le_bytes());
+            wire.push(0x05);
+            wire.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&bad_payload);
+            let _ = stdin.write_all(&wire);
+            let _ = stdin.flush();
+        }
+        let stdout = child.stdout.take().expect("stdout");
+        let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
+        let status = child.wait().expect("wait fils NALU invalide");
+        assert!(!status.success(), "CF2a-2 (NALU invalide) : le fils fautif doit s'arrêter");
+        assert!(
+            lines.iter().any(|l| l == "ERR CorruptMedia"),
+            "CF2a-2 (NALU invalide) : attendu `ERR CorruptMedia`, reçu {lines:?}"
+        );
+    }
+
+    let parent_handles_after = current_process_handle_count();
+    assert_eq!(
+        parent_handles_after, parent_handles_before,
+        "CF2a-2 : 0 fuite de poignée côté principal après arrêt des fils fautifs \
+         (avant={parent_handles_before}, après={parent_handles_after})"
+    );
+
+    // Preuve de survie du principal : relance d'un fils neuf sur un flux H.264 valide jusqu'à Eos.
+    run_cf2a_1_on_track(Codec::H264, extracted);
+}
+
+/// CF2a-3 (recyclage inter-processus #131) : enchaînement de seeks HEVC sur un vrai fils
+/// `utsushi-decode --packet-channel` ; lorsque le compteur de poignées OS du fils dépasse le seuil,
+/// le fils est arrêté sans fuite côté principal et recyclé vers un fils neuf dont les poignées
+/// reviennent à la ligne de base et qui livre l'image cible exacte.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let luid = default_luid();
+    let mp4 = video(Spec::new(VideoCodec::Hevc, 1280, 720, 30, 180));
+    let extracted = extract_mp4_video_packets(&mp4);
+    let targets = build_distinct_seek_targets(&extracted.packets, 12);
+
+    let send_seek_to_child = |stdin: &mut std::process::ChildStdin,
+                              stdout: &mut BufReader<std::process::ChildStdout>,
+                              epoch: u32,
+                              target: &SeekTarget|
+     -> i64 {
+        write_packet_message(stdin, &make_stream_init(epoch, Codec::Hevc, &extracted)).expect("init seek");
+        let mut got_pts = None;
+        let mut pkt_idx = target.keyframe_idx;
+        while pkt_idx < extracted.packets.len() {
+            let mut pkt = extracted.packets[pkt_idx].clone();
+            pkt.epoch = epoch;
+            pkt.discontinuity = pkt_idx == target.keyframe_idx;
+            write_packet_message(stdin, &PacketMessage::VideoPacket(pkt)).expect("pkt seek");
+            pkt_idx += 1;
+            if pkt_idx >= target.keyframe_idx + 12 {
+                break;
+            }
+        }
+        write_packet_message(stdin, &PacketMessage::Eos { epoch }).expect("eos seek");
+        stdin.flush().expect("flush seek");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).expect("lecture stdout seek");
+            assert!(n > 0, "EOF inattendu du fils HEVC pendant le seek");
+            let trimmed = line.trim();
+            if let Some(pts_str) = trimmed.strip_prefix("FRAME ") {
+                let pts: i64 = pts_str.parse().expect("pts");
+                if pts >= target.target_pts_us && got_pts.is_none() {
+                    got_pts = Some(pts);
+                }
+            } else if trimmed == "EOS" {
+                break;
+            } else {
+                panic!("réponse inattendue du fils HEVC : {trimmed}");
+            }
+        }
+        got_pts.expect("image cible obtenue sur seek")
+    };
+
+    // Chauffe le lancement de fils avant la mesure de poignées du principal.
+    {
+        let mut warm = spawn_packet_child(luid);
+        drop(warm.stdin.take());
+        drop(warm.stdout.take());
+        let _ = warm.wait();
+    }
+    let parent_handles_before = current_process_handle_count();
+
+    // 1. Premier fils : chauffe + 10 seeks HEVC, mesure du compteur OS `GetProcessHandleCount` du fils.
+    let (baseline_handles, peak_handles, recycled_at) = {
+        let mut child1 = spawn_packet_child(luid);
+        let mut stdin1 = child1.stdin.take().expect("stdin1");
+        let mut stdout1 = BufReader::new(child1.stdout.take().expect("stdout1"));
+        write_packet_message(&mut stdin1, &PacketMessage::Hello { role: Role::Analyze }).expect("hello1");
+        let _ = send_seek_to_child(&mut stdin1, &mut stdout1, 1, &targets[0]);
+        let baseline_handles = process_handle_count_of(&child1);
+
+        // Seuil de recyclage testé (même logique que #131, abaissé pour finir en quelques secondes).
+        let recycle_threshold = baseline_handles + 4;
+        let mut peak_handles = baseline_handles;
+        let mut recycled_at = None;
+        for (i, target) in targets.iter().enumerate().take(10) {
+            let epoch = 10 + i as u32;
+            let pts = send_seek_to_child(&mut stdin1, &mut stdout1, epoch, target);
+            assert_eq!(pts, target.target_pts_us, "CF2a-3 fils 1 cycle {i} : PTS cible exact");
+            let h = process_handle_count_of(&child1);
+            peak_handles = peak_handles.max(h);
+            if h >= recycle_threshold {
+                recycled_at = Some(i);
+                break;
+            }
+        }
+
+        // 2. Arrêt propre du premier fils (recyclage #131) et fermeture de sa poignée `Child`.
+        drop(stdin1);
+        drop(stdout1);
+        let status1 = child1.wait().expect("wait fils 1");
+        assert!(status1.success(), "le fils recyclé doit s'arrêter proprement");
+        (baseline_handles, peak_handles, recycled_at)
+    };
+
+    // 3. Relance d'un fils neuf : poignées revenues à la base et livraison exacte du seek suivant.
+    {
+        let mut child2 = spawn_packet_child(luid);
+        let mut stdin2 = child2.stdin.take().expect("stdin2");
+        let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+        write_packet_message(&mut stdin2, &PacketMessage::Hello { role: Role::Analyze }).expect("hello2");
+        let next_target = &targets[recycled_at.map_or(10, |i| (i + 1).min(targets.len() - 1))];
+        let pts2 = send_seek_to_child(&mut stdin2, &mut stdout2, 1, next_target);
+        assert_eq!(pts2, next_target.target_pts_us, "CF2a-3 fils recyclé : PTS cible exact");
+        let handles_after_recycle = process_handle_count_of(&child2);
+        assert!(
+            handles_after_recycle <= peak_handles + 2,
+            "CF2a-3 (#131) : après recyclage, le fils neuf ({handles_after_recycle}) doit revenir près de la base ({baseline_handles}, pic={peak_handles})"
+        );
+        drop(stdin2);
+        drop(stdout2);
+        let status2 = child2.wait().expect("wait fils 2");
+        assert!(status2.success(), "le fils recyclé doit se terminer proprement");
+    }
+
+    let parent_handles_after = current_process_handle_count();
+    assert!(
+        parent_handles_after <= parent_handles_before,
+        "CF2a-3 (#131) : 0 fuite de poignée côté principal après recyclage (avant={parent_handles_before}, après={parent_handles_after})"
+    );
 }
 
 /// CF2a-3 (HEVC, ajusté #124 / #131) : au moins 10 cycles de Seek HEVC vers des cibles différentes avec
@@ -426,9 +739,9 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
     let before = current_process_handle_snapshot();
     let mem_before_mb = current_process_working_set_mb();
     let cycles = targets.len() as u32;
-    let mut last_fence = 0u64;
     for (i, target) in targets.iter().enumerate() {
         let epoch = 20 + i as u32;
+        let seek_before = current_process_handle_snapshot();
         let (got_pts, fence_val) = run_one_seek_cycle(
             &mut decoder,
             &init_for_epoch(epoch),
@@ -442,22 +755,62 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
             "CF2a-3 ({ipc_codec:?}) cycle {i} : PTS cible attendu {}, obtenu {got_pts}",
             target.target_pts_us
         );
-        last_fence = fence_val;
-    }
-    if let Some(mft) = decoder.mft() {
-        mft.pool().wait_fence(last_fence);
-    }
-    gpu.flush();
-    // Laisse au plus 200 ms au nettoyage asynchrone WDDM/DXVA pour fermer ses `Section`s transitoires.
-    let mut after = current_process_handle_snapshot();
-    for _ in 0..20 {
-        if !has_non_semaphore_growth(&before, &after) && (allow_hevc_semaphore || after.total <= before.total) {
-            break;
+        if let Some(mft) = decoder.mft() {
+            mft.pool().wait_fence(fence_val);
         }
-        thread::sleep(std::time::Duration::from_millis(10));
         gpu.flush();
-        after = current_process_handle_snapshot();
+        // Mesure par seek (avec au plus 200 ms pour le nettoyage asynchrone WDDM/DXVA des `Section`s transitoires).
+        let mut seek_after = current_process_handle_snapshot();
+        for _ in 0..20 {
+            if !has_non_semaphore_growth(&seek_before, &seek_after)
+                && (allow_hevc_semaphore || seek_after.total <= seek_before.total)
+            {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+            gpu.flush();
+            seek_after = current_process_handle_snapshot();
+        }
+        let seek_diffs: Vec<(String, i64)> = seek_after
+            .by_type
+            .iter()
+            .filter_map(|(k, &v)| {
+                let prev = seek_before.by_type.get(k).copied().unwrap_or(0);
+                let d = v as i64 - prev as i64;
+                (d != 0).then(|| (k.clone(), d))
+            })
+            .collect();
+        for (kind, d) in &seek_diffs {
+            if allow_hevc_semaphore && kind == "Semaphore" {
+                assert!(
+                    *d <= 1,
+                    "CF2a-3 HEVC cycle {i} : delta Semaphore ({d:+}) > +1 sur un seek (diffs={seek_diffs:?})"
+                );
+            } else {
+                assert!(
+                    *d <= 0,
+                    "CF2a-3 ({ipc_codec:?}) cycle {i} : croissance du type de poignée {kind} ({d:+}) sur un seek \
+                     (avant={}, après={}, diffs={seek_diffs:?})",
+                    seek_before.total,
+                    seek_after.total
+                );
+            }
+        }
+        let seek_delta = seek_after.total as i64 - seek_before.total as i64;
+        if allow_hevc_semaphore {
+            assert!(
+                seek_delta <= 1,
+                "CF2a-3 HEVC cycle {i} : delta poignées ({seek_delta:+}) > +1 sur un seek (diffs={seek_diffs:?})"
+            );
+        } else {
+            assert_eq!(
+                seek_delta, 0,
+                "CF2a-3 témoin H.264 cycle {i} : delta poignées attendu 0 sur un seek, obtenu {seek_delta:+} \
+                 (diffs={seek_diffs:?})"
+            );
+        }
     }
+    let after = current_process_handle_snapshot();
     let mem_after_mb = current_process_working_set_mb();
     let mem_delta_mb = mem_after_mb - mem_before_mb;
     assert!(
@@ -834,13 +1187,13 @@ fn current_process_handle_snapshot() -> HandleSnapshot {
                 )
             };
             if st != 0 {
-                return String::new();
+                return format!("UnknownType({:#x})", entry.object_type_index);
             }
             // SAFETY : le premier champ de `PUBLIC_OBJECT_TYPE_INFORMATION` est `UNICODE_STRING`.
             unsafe {
                 let us = &*(type_buf.as_ptr().cast::<UnicodeString>());
                 if us.buffer.is_null() || us.length == 0 {
-                    return String::new();
+                    return format!("UnknownType({:#x})", entry.object_type_index);
                 }
                 let units = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
                 String::from_utf16_lossy(units)
@@ -849,9 +1202,7 @@ fn current_process_handle_snapshot() -> HandleSnapshot {
         if type_name == "Semaphore" {
             semaphores += 1;
         }
-        if !type_name.is_empty() {
-            *by_type.entry(type_name.clone()).or_insert(0) += 1;
-        }
+        *by_type.entry(type_name.clone()).or_insert(0) += 1;
     }
 
     HandleSnapshot { total, semaphores, by_type }

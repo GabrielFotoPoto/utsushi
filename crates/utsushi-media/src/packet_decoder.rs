@@ -3,8 +3,13 @@
 //! Relie `utsushi_ipc::packet` (revalidation de session et bornes) à l'adaptateur Annex B ([`crate::annexb`])
 //! et au décodeur MFT D3D11 ([`crate::mft`]). Zéro `unsafe`.
 
+use std::io::{BufReader, Read, Write};
+
 use utsushi_ipc::ErrorCode;
-use utsushi_ipc::packet::{PacketMessage, PacketSession};
+use utsushi_ipc::packet::{
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketMessage, PacketSession, nal_length_size_from_codec_private,
+    read_packet_message_with_scratch,
+};
 
 use crate::annexb::{CodecConfig, packet_to_annexb};
 use crate::error::Fail;
@@ -102,5 +107,70 @@ impl<'a> PacketDecoder<'a> {
             self.last_pts_us = Some(frame.pts_us);
         }
         Ok(())
+    }
+}
+
+/// Boucle processus fils du canal de paquets v1 (`utsushi-decode --luid <hex> --packet-channel`).
+///
+/// Lit les trames `PacketMessage` sur `input` via `read_packet_message_with_scratch` (revalidation
+/// complète avant allocation), décode sur GPU D3D11 sans retour CPU (D2) et écrit sur `output` une
+/// ligne par image décodée (`FRAME <pts_us>`), fin de flux (`EOS`) ou faute typée (`ERR <code>`).
+pub fn run_packet_channel(luid: u64, input: impl Read, output: &mut impl Write) -> Result<(), Fail> {
+    let gpu = Gpu::new(luid)?;
+    let mut decoder = PacketDecoder::new(&gpu);
+    let mut reader = BufReader::new(input);
+    let mut scratch = Vec::with_capacity(256 * 1024);
+    let mut nal_length_size = None;
+
+    loop {
+        let msg = match read_packet_message_with_scratch(
+            &mut reader,
+            &mut scratch,
+            MAX_PACKET_QUEUE_ITEMS,
+            MAX_PACKET_QUEUE_BYTES,
+            nal_length_size,
+        ) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                let code = err.to_error_code();
+                if err.is_incompatible() {
+                    let _ = writeln!(output, "ERR Incompatible");
+                } else {
+                    let _ = writeln!(output, "ERR {code:?}");
+                }
+                let _ = output.flush();
+                return Err(Fail::new(code, "packet read"));
+            }
+        };
+
+        if let PacketMessage::StreamInit(ref init) = msg {
+            nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
+        }
+
+        let is_eos = matches!(msg, PacketMessage::Eos { .. });
+        match decoder.handle_message(&msg) {
+            Ok(frames) => {
+                for frame in frames {
+                    if let Some(mft) = decoder.mft() {
+                        mft.pool().wait_fence(frame.fence_val);
+                    }
+                    if writeln!(output, "FRAME {}", frame.pts_us).is_err() {
+                        return Ok(());
+                    }
+                }
+                if is_eos && writeln!(output, "EOS").is_err() {
+                    return Ok(());
+                }
+                if output.flush().is_err() {
+                    return Ok(());
+                }
+            }
+            Err(fail) => {
+                let _ = writeln!(output, "ERR {:?}", fail.code);
+                let _ = output.flush();
+                return Err(fail);
+            }
+        }
     }
 }
