@@ -33,6 +33,9 @@ pub use failure::Failure;
 pub use launch::{ChildSpec, Policies};
 pub use watchdog::Timeouts;
 
+/// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
+pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
+
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne
 /// demande que ce qu'il utilise, jamais l'accès de la source.
 pub mod access {

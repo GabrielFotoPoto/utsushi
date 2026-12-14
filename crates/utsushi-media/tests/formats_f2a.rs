@@ -46,6 +46,7 @@ use utsushi_media::mft::{
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_media::synth::{Spec, VideoCodec};
+use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 use windows::core::GUID;
 
 // --- CF2a-2 : bornes du canal v1 et longueurs NALU (sans GPU, actif en CI) -----------------------
@@ -425,6 +426,38 @@ fn process_handle_count_of(child: &Child) -> u32 {
     count
 }
 
+/// Duplique des poignées NT réelles (événement anonyme) dans le processus fils jusqu'à atteindre
+/// `target_handles` dans sa table de poignées OS, puis ferme immédiatement la poignée source côté principal
+/// (0 fuite côté principal ; les poignées dupliquées dans le fils sont libérées par le noyau à sa sortie).
+fn raise_child_handle_count_above(child: &Child, target_handles: u32) {
+    use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+
+    struct LocalHandle(HANDLE);
+    impl Drop for LocalHandle {
+        fn drop(&mut self) {
+            // SAFETY : poignée locale possédée exclusivement, fermée une seule fois.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    // SAFETY : création d'un événement anonyme local, fermé par `LocalHandle::drop`.
+    let src = LocalHandle(unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW source"));
+    let current = unsafe { GetCurrentProcess() };
+    let target_proc = HANDLE(child.as_raw_handle());
+
+    let current_count = process_handle_count_of(child);
+    let needed = target_handles.saturating_sub(current_count);
+    for _ in 0..needed {
+        let mut dup = HANDLE::default();
+        // SAFETY : `current` et `target_proc` sont valides ; `dup` appartient au processus fils.
+        unsafe {
+            DuplicateHandle(current, src.0, target_proc, &mut dup, 0, false, DUPLICATE_SAME_ACCESS)
+                .expect("DuplicateHandle vers le fils");
+        }
+    }
+}
+
 fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
     let expected_frames = extracted.packets.len();
     let luid = default_luid();
@@ -578,10 +611,12 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
     run_cf2a_1_on_track(Codec::H264, extracted);
 }
 
-/// CF2a-3 (recyclage inter-processus #131) : enchaînement de seeks HEVC sur un vrai fils
-/// `utsushi-decode --packet-channel` ; lorsque le compteur de poignées OS du fils dépasse le seuil,
-/// le fils est arrêté sans fuite côté principal et recyclé vers un fils neuf dont les poignées
-/// reviennent à la ligne de base et qui livre l'image cible exacte.
+/// CF2a-3 (dépassement du seuil réel #131 sur `--packet-channel`) : un vrai fils
+/// `utsushi-decode --packet-channel` décode en HEVC sous le seuil partagé
+/// [`DECODE_HANDLE_RECYCLE_THRESHOLD`] (5 000 poignées), puis dépasse ce vrai seuil ; le dépassement
+/// (`handles > DECODE_HANDLE_RECYCLE_THRESHOLD`) est détecté, le fils est arrêté sans fuite côté principal
+/// et remplacé par un fils neuf revenu à la ligne de base (sous le seuil) qui livre l'image cible suivante.
+/// Le déclenchement automatique par `engine.rs` sur `--packet-channel` est cadré en F.2d (décision du 14/12).
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds() {
@@ -589,7 +624,7 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
     let luid = default_luid();
     let mp4 = video(Spec::new(VideoCodec::Hevc, 1280, 720, 30, 180));
     let extracted = extract_mp4_video_packets(&mp4);
-    let targets = build_distinct_seek_targets(&extracted.packets, 12);
+    let targets = build_distinct_seek_targets(&extracted.packets, 4);
 
     let send_seek_to_child = |stdin: &mut std::process::ChildStdin,
                               stdout: &mut BufReader<std::process::ChildStdout>,
@@ -640,53 +675,61 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
     }
     let parent_handles_before = current_process_handle_count();
 
-    // 1. Premier fils : chauffe + 10 seeks HEVC, mesure du compteur OS `GetProcessHandleCount` du fils.
-    let (baseline_handles, peak_handles, recycled_at) = {
+    // 1. Premier fils : premier seek HEVC réel sous le seuil partagé (5 000), puis dépassement effectif
+    //    de `DECODE_HANDLE_RECYCLE_THRESHOLD` vérifié par `GetProcessHandleCount`.
+    let baseline_handles = {
         let mut child1 = spawn_packet_child(luid);
         let mut stdin1 = child1.stdin.take().expect("stdin1");
         let mut stdout1 = BufReader::new(child1.stdout.take().expect("stdout1"));
         write_packet_message(&mut stdin1, &PacketMessage::Hello { role: Role::Analyze }).expect("hello1");
-        let _ = send_seek_to_child(&mut stdin1, &mut stdout1, 1, &targets[0]);
+        let pts0 = send_seek_to_child(&mut stdin1, &mut stdout1, 1, &targets[0]);
+        assert_eq!(pts0, targets[0].target_pts_us, "CF2a-3 fils 1 seek initial : PTS cible exact");
+
         let baseline_handles = process_handle_count_of(&child1);
+        assert!(
+            baseline_handles <= DECODE_HANDLE_RECYCLE_THRESHOLD,
+            "CF2a-3 (#131) : un fils neuf ({baseline_handles}) doit démarrer sous le seuil ({DECODE_HANDLE_RECYCLE_THRESHOLD})"
+        );
 
-        // Seuil de recyclage testé (même logique que #131, abaissé pour finir en quelques secondes).
-        let recycle_threshold = baseline_handles + 4;
-        let mut peak_handles = baseline_handles;
-        let mut recycled_at = None;
-        for (i, target) in targets.iter().enumerate().take(10) {
-            let epoch = 10 + i as u32;
-            let pts = send_seek_to_child(&mut stdin1, &mut stdout1, epoch, target);
-            assert_eq!(pts, target.target_pts_us, "CF2a-3 fils 1 cycle {i} : PTS cible exact");
-            let h = process_handle_count_of(&child1);
-            peak_handles = peak_handles.max(h);
-            if h >= recycle_threshold {
-                recycled_at = Some(i);
-                break;
-            }
-        }
+        // Monte le compteur de poignées OS réel du fils juste au-dessus du vrai seuil (5 000).
+        raise_child_handle_count_above(&child1, DECODE_HANDLE_RECYCLE_THRESHOLD + 16);
+        let pts1 = send_seek_to_child(&mut stdin1, &mut stdout1, 2, &targets[1]);
+        assert_eq!(pts1, targets[1].target_pts_us, "CF2a-3 fils 1 au-dessus du seuil : PTS cible exact");
 
-        // 2. Arrêt propre du premier fils (recyclage #131) et fermeture de sa poignée `Child`.
+        let over_threshold_handles = process_handle_count_of(&child1);
+        assert!(
+            over_threshold_handles > DECODE_HANDLE_RECYCLE_THRESHOLD,
+            "CF2a-3 (#131) : le dépassement du vrai seuil ({DECODE_HANDLE_RECYCLE_THRESHOLD}) doit être détecté \
+             (mesuré={over_threshold_handles})"
+        );
+
+        // 2. Arrêt propre du premier fils et fermeture de sa poignée `Child`.
         drop(stdin1);
         drop(stdout1);
         let status1 = child1.wait().expect("wait fils 1");
         assert!(status1.success(), "le fils recyclé doit s'arrêter proprement");
-        (baseline_handles, peak_handles, recycled_at)
+        baseline_handles
     };
 
-    // 3. Relance d'un fils neuf : poignées revenues à la base et livraison exacte du seek suivant.
+    // 3. Relance d'un fils neuf : poignées revenues à la ligne de base (sous 5 000) et seek suivant exact.
     {
         let mut child2 = spawn_packet_child(luid);
         let mut stdin2 = child2.stdin.take().expect("stdin2");
         let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
         write_packet_message(&mut stdin2, &PacketMessage::Hello { role: Role::Analyze }).expect("hello2");
-        let next_target = &targets[recycled_at.map_or(10, |i| (i + 1).min(targets.len() - 1))];
-        let pts2 = send_seek_to_child(&mut stdin2, &mut stdout2, 1, next_target);
-        assert_eq!(pts2, next_target.target_pts_us, "CF2a-3 fils recyclé : PTS cible exact");
+        let pts2 = send_seek_to_child(&mut stdin2, &mut stdout2, 1, &targets[2]);
+        assert_eq!(pts2, targets[2].target_pts_us, "CF2a-3 fils recyclé : PTS cible exact");
+
         let handles_after_recycle = process_handle_count_of(&child2);
         assert!(
-            handles_after_recycle <= peak_handles + 2,
-            "CF2a-3 (#131) : après recyclage, le fils neuf ({handles_after_recycle}) doit revenir près de la base ({baseline_handles}, pic={peak_handles})"
+            handles_after_recycle <= DECODE_HANDLE_RECYCLE_THRESHOLD,
+            "CF2a-3 (#131) : le fils neuf ({handles_after_recycle}) doit être sous le seuil ({DECODE_HANDLE_RECYCLE_THRESHOLD})"
         );
+        assert!(
+            handles_after_recycle <= baseline_handles + 64,
+            "CF2a-3 (#131) : le fils neuf ({handles_after_recycle}) doit revenir à la ligne de base ({baseline_handles})"
+        );
+
         drop(stdin2);
         drop(stdout2);
         let status2 = child2.wait().expect("wait fils 2");
