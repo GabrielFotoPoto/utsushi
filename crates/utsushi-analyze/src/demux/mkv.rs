@@ -1,0 +1,1152 @@
+//! Démultiplexeur MKV (EBML / Matroska) maison et borné (F.2c).
+//!
+//! 0 `unsafe`, zéro dépendance. Couvre `SeekHead`, `Info`, `Tracks` (<= 64 pistes), `Cues`
+//! (<= 8 Mio, <= 100 000 entrées), `SimpleBlock`, `BlockGroup`, `header stripping` <= 64 octets.
+//! Refuse proprement `zlib`/chiffrement, `header stripping` > 64 octets et lacing sur piste vidéo.
+//! Saute `Attachments` et `Tags` par `seek` sans jamais lire leur contenu en mémoire (CF2c-3).
+
+use std::io::{Read, Seek, SeekFrom};
+
+use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
+use utsushi_ipc::{Codec, ColorMatrix, Rotation};
+
+use super::{DemuxError, DemuxPacket, VideoTrackConfig};
+use crate::limits::{
+    MAX_CODEC_PRIVATE_BYTES, MAX_DEMUX_OPEN_ELEMENTS, MAX_DEMUX_STEP_ELEMENTS, MAX_EBML_DEPTH, MAX_EBML_HEADER_SIZE,
+    MAX_HEADER_STRIP_BYTES, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_SEEKHEAD_ENTRIES, MAX_VIDEO_PACKET_BYTES,
+};
+
+// --- Identifiants EBML / Matroska ------------------------------------------------------------------
+
+const ID_EBML: u32 = 0x1A45_DFA3;
+const ID_DOC_TYPE: u32 = 0x4282;
+
+const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const ID_SEEK: u32 = 0x4DBB;
+const ID_SEEK_ID: u32 = 0x53AB;
+const ID_SEEK_POSITION: u32 = 0x53AC;
+
+const ID_INFO: u32 = 0x1549_A966;
+const ID_TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
+const ID_DURATION: u32 = 0x4489;
+
+const ID_TRACKS: u32 = 0x1654_AE6B;
+const ID_TRACK_ENTRY: u32 = 0xAE;
+const ID_TRACK_NUMBER: u32 = 0xD7;
+const ID_TRACK_TYPE: u32 = 0x83;
+const ID_CODEC_ID: u32 = 0x86;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_VIDEO: u32 = 0xE0;
+const ID_PIXEL_WIDTH: u32 = 0xB0;
+const ID_PIXEL_HEIGHT: u32 = 0xBA;
+
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
+const ID_CONTENT_ENCODING: u32 = 0x6240;
+const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033;
+const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
+const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
+const ID_CONTENT_ENCRYPTION: u32 = 0x5035;
+
+const ID_CUES: u32 = 0x1C53_BB6B;
+const ID_CUE_POINT: u32 = 0xBB;
+const ID_CUE_TIME: u32 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+
+const ID_CLUSTER: u32 = 0x1F43_B675;
+const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_REFERENCE_BLOCK: u32 = 0xFB;
+
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
+const ID_TAGS: u32 = 0x1254_C367;
+const ID_VOID: u32 = 0xEC;
+const ID_CRC32: u32 = 0xBF;
+
+const TRACK_TYPE_VIDEO: u64 = 1;
+const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
+const MAX_DOC_TYPE_BYTES: usize = 64;
+const MAX_CODEC_ID_BYTES: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct RawCue {
+    cue_time: u64,
+    track: u64,
+    cluster_abs_pos: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CueEntry {
+    pts_us: i64,
+    cluster_abs_pos: u64,
+}
+
+#[derive(Default)]
+struct SeekTargets {
+    info: Option<u64>,
+    tracks: Option<u64>,
+    cues: Option<u64>,
+    extra_seekheads: Vec<u64>,
+}
+
+struct ParsedVideoTrack {
+    track_number: u64,
+    config: VideoTrackConfig,
+    header_strip: Vec<u8>,
+}
+
+/// Lecteur EBML bas niveau borné sur un `Read + Seek`.
+struct EbmlCursor<R> {
+    reader: R,
+    pos: u64,
+    len: u64,
+}
+
+impl<R: Read + Seek> EbmlCursor<R> {
+    fn new(mut reader: R) -> Result<Self, DemuxError> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(Self { reader, pos: 0, len })
+    }
+
+    fn seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
+        if target > self.len {
+            return Err(DemuxError::Truncated);
+        }
+        if target != self.pos {
+            self.reader.seek(SeekFrom::Start(target))?;
+            self.pos = target;
+        }
+        Ok(())
+    }
+
+    fn read_exact_bounded(&mut self, mut buf: &mut [u8], limit: u64) -> Result<(), DemuxError> {
+        let end = self.pos.checked_add(buf.len() as u64).ok_or(DemuxError::MalformedData)?;
+        if end > limit {
+            return Err(DemuxError::Truncated);
+        }
+        // On n'utilise pas `Read::read_exact` qui boucle indéfiniment sur `ErrorKind::Interrupted` :
+        // une annulation doit remonter immédiatement (`DemuxError::Cancelled`).
+        while !buf.is_empty() {
+            match self.reader.read(buf) {
+                Ok(0) => return Err(DemuxError::Truncated),
+                Ok(n) => {
+                    self.pos += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(e) => return Err(DemuxError::from(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_byte(&mut self, limit: u64) -> Result<u8, DemuxError> {
+        let mut b = [0u8; 1];
+        self.read_exact_bounded(&mut b, limit)?;
+        Ok(b[0])
+    }
+
+    /// Lit un VINT EBML. Pour une taille (`mask_marker = true`), renvoie `None` si tous les bits
+    /// utiles valent 1 (taille inconnue).
+    fn read_vint(&mut self, limit: u64, mask_marker: bool) -> Result<Option<u64>, DemuxError> {
+        let first = self.read_byte(limit)?;
+        if first == 0 {
+            return Err(DemuxError::MalformedData);
+        }
+        let width = first.leading_zeros() as usize + 1;
+        if !mask_marker && width > 4 {
+            return Err(DemuxError::MalformedData);
+        }
+        let mut val = if mask_marker {
+            let mask = 0xFFu8.checked_shr(width as u32).unwrap_or(0);
+            u64::from(first & mask)
+        } else {
+            u64::from(first)
+        };
+        for _ in 1..width {
+            let next = self.read_byte(limit)?;
+            val = (val << 8) | u64::from(next);
+        }
+        if mask_marker {
+            let all_ones = (1u64 << (7 * width)) - 1;
+            if val == all_ones {
+                return Ok(None);
+            }
+        }
+        Ok(Some(val))
+    }
+
+    fn read_header(&mut self, limit: u64) -> Result<(u32, Option<u64>), DemuxError> {
+        let id = self.read_vint(limit, false)?.ok_or(DemuxError::MalformedData)?;
+        let id = u32::try_from(id).map_err(|_| DemuxError::MalformedData)?;
+        let size = self.read_vint(limit, true)?;
+        Ok((id, size))
+    }
+
+    fn resolve_end(&self, size: Option<u64>, parent_end: u64, allow_unknown: bool) -> Result<u64, DemuxError> {
+        match size {
+            Some(sz) => {
+                let end = self.pos.checked_add(sz).ok_or(DemuxError::MalformedData)?;
+                if end > parent_end {
+                    return Err(DemuxError::MalformedData);
+                }
+                Ok(end)
+            }
+            None if allow_unknown => Ok(parent_end),
+            None => Err(DemuxError::MalformedData),
+        }
+    }
+
+    fn read_uint(&mut self, size: u64, limit: u64) -> Result<u64, DemuxError> {
+        if size > 8 {
+            return Err(DemuxError::MalformedData);
+        }
+        let mut buf = [0u8; 8];
+        let n = size as usize;
+        self.read_exact_bounded(&mut buf[8 - n..], limit)?;
+        Ok(u64::from_be_bytes(buf))
+    }
+
+    fn read_float(&mut self, size: u64, limit: u64) -> Result<f64, DemuxError> {
+        match size {
+            0 => Ok(0.0),
+            4 => {
+                let mut b = [0u8; 4];
+                self.read_exact_bounded(&mut b, limit)?;
+                Ok(f64::from(f32::from_be_bytes(b)))
+            }
+            8 => {
+                let mut b = [0u8; 8];
+                self.read_exact_bounded(&mut b, limit)?;
+                Ok(f64::from_be_bytes(b))
+            }
+            _ => Err(DemuxError::MalformedData),
+        }
+    }
+
+    fn read_bytes_bounded(&mut self, size: u64, max_len: usize, limit: u64) -> Result<Vec<u8>, DemuxError> {
+        let n = usize::try_from(size).map_err(|_| DemuxError::LimitExceeded)?;
+        if n > max_len {
+            return Err(DemuxError::LimitExceeded);
+        }
+        let mut out = vec![0u8; n];
+        self.read_exact_bounded(&mut out, limit)?;
+        Ok(out)
+    }
+}
+
+/// Démultiplexeur Matroska (`.mkv`) pour pistes vidéo H.264 et HEVC.
+pub struct MkvDemuxer<R> {
+    cursor: EbmlCursor<R>,
+    config: VideoTrackConfig,
+    video_track_number: u64,
+    header_strip: Vec<u8>,
+    timestamp_scale_ns: u64,
+    segment_end: u64,
+    first_cluster_pos: Option<u64>,
+    cues: Vec<CueEntry>,
+    attachments_skipped: u32,
+    current_cluster_end: Option<u64>,
+    current_cluster_unknown_size: bool,
+    current_cluster_ts: u64,
+    pending_discontinuity: bool,
+    at_eos: bool,
+}
+
+impl<R: Read + Seek> MkvDemuxer<R> {
+    /// Ouvre un flux MKV, valide l'en-tête EBML, lit `Info`, `Tracks`, `SeekHead` et `Cues`,
+    /// puis positionne le lecteur sur le premier `Cluster`.
+    pub fn open(reader: R) -> Result<Self, DemuxError> {
+        let mut cursor = EbmlCursor::new(reader)?;
+        parse_ebml_header(&mut cursor)?;
+        let (segment_data_start, segment_end) = locate_segment(&mut cursor)?;
+
+        let mut budget = MAX_DEMUX_OPEN_ELEMENTS;
+        let mut seek_targets = SeekTargets::default();
+        let mut visited_seekheads: Vec<u64> = Vec::new();
+        let mut timestamp_scale_ns: Option<u64> = None;
+        let mut duration_ticks: Option<f64> = None;
+        let mut video_track: Option<ParsedVideoTrack> = None;
+        let mut raw_cues: Vec<RawCue> = Vec::new();
+        let mut parsed_cues = false;
+        let mut first_cluster_pos: Option<u64> = None;
+        let mut attachments_skipped = 0u32;
+
+        // Parcours linéaire du niveau racine de Segment jusqu'au premier Cluster (ou fin de Segment).
+        while cursor.pos < segment_end {
+            tick_budget(&mut budget)?;
+            let elem_start = cursor.pos;
+            let (id, size) = cursor.read_header(segment_end)?;
+            match id {
+                ID_SEEK_HEAD => {
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    visited_seekheads.push(elem_start);
+                    parse_seek_head(&mut cursor, end, segment_data_start, segment_end, &mut seek_targets, &mut budget)?;
+                    cursor.seek_to(end)?;
+                }
+                ID_INFO => {
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    let (scale, dur) = parse_info(&mut cursor, end, &mut budget)?;
+                    timestamp_scale_ns = Some(scale);
+                    duration_ticks = dur;
+                    cursor.seek_to(end)?;
+                }
+                ID_TRACKS => {
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
+                    cursor.seek_to(end)?;
+                }
+                ID_CUES => {
+                    if let Some(sz) = size
+                        && sz > MAX_INDEX_BYTES
+                    {
+                        return Err(DemuxError::IndexTooLarge);
+                    }
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut raw_cues)?;
+                    parsed_cues = true;
+                    cursor.seek_to(end)?;
+                }
+                ID_ATTACHMENTS => {
+                    // CF2c-3 : sauter strictement par seek sans lire un octet du corps.
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    attachments_skipped = attachments_skipped.saturating_add(1);
+                    cursor.seek_to(end)?;
+                }
+                ID_TAGS | ID_VOID | ID_CRC32 => {
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    cursor.seek_to(end)?;
+                }
+                ID_CLUSTER => {
+                    first_cluster_pos = Some(elem_start);
+                    break;
+                }
+                ID_SEGMENT => {
+                    // Segment imbriqué (anormal) : contrôle itératif de profondeur <= MAX_EBML_DEPTH.
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    check_nested_depth(&mut cursor, end, 2, &mut budget)?;
+                    cursor.seek_to(end)?;
+                }
+                _ => {
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    cursor.seek_to(end)?;
+                }
+            }
+        }
+
+        // Suit les SeekHead secondaires si besoin (en refusant toute boucle).
+        let mut sh_idx = 0usize;
+        while sh_idx < seek_targets.extra_seekheads.len() {
+            let target = seek_targets.extra_seekheads[sh_idx];
+            sh_idx += 1;
+            if visited_seekheads.contains(&target) {
+                return Err(DemuxError::MalformedData);
+            }
+            if visited_seekheads.len() >= MAX_SEEKHEAD_ENTRIES as usize {
+                return Err(DemuxError::LimitExceeded);
+            }
+            visited_seekheads.push(target);
+            cursor.seek_to(target)?;
+            let (id, size) = cursor.read_header(segment_end)?;
+            if id != ID_SEEK_HEAD {
+                return Err(DemuxError::MalformedData);
+            }
+            let end = cursor.resolve_end(size, segment_end, false)?;
+            parse_seek_head(&mut cursor, end, segment_data_start, segment_end, &mut seek_targets, &mut budget)?;
+        }
+
+        // Complète Info, Tracks et Cues via SeekHead s'ils se trouvent en fin de fichier.
+        if timestamp_scale_ns.is_none()
+            && let Some(pos) = seek_targets.info
+        {
+            cursor.seek_to(pos)?;
+            let (id, size) = cursor.read_header(segment_end)?;
+            if id != ID_INFO {
+                return Err(DemuxError::MalformedData);
+            }
+            let end = cursor.resolve_end(size, segment_end, false)?;
+            let (scale, dur) = parse_info(&mut cursor, end, &mut budget)?;
+            timestamp_scale_ns = Some(scale);
+            duration_ticks = dur;
+        }
+        if video_track.is_none()
+            && let Some(pos) = seek_targets.tracks
+        {
+            cursor.seek_to(pos)?;
+            let (id, size) = cursor.read_header(segment_end)?;
+            if id != ID_TRACKS {
+                return Err(DemuxError::MalformedData);
+            }
+            let end = cursor.resolve_end(size, segment_end, false)?;
+            video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
+        }
+        if !parsed_cues && let Some(pos) = seek_targets.cues {
+            cursor.seek_to(pos)?;
+            let (id, size) = cursor.read_header(segment_end)?;
+            if id != ID_CUES {
+                return Err(DemuxError::MalformedData);
+            }
+            if let Some(sz) = size
+                && sz > MAX_INDEX_BYTES
+            {
+                return Err(DemuxError::IndexTooLarge);
+            }
+            let end = cursor.resolve_end(size, segment_end, false)?;
+            parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut raw_cues)?;
+        }
+
+        let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
+        let scale_ns = timestamp_scale_ns.unwrap_or(DEFAULT_TIMESTAMP_SCALE_NS);
+        if scale_ns == 0 {
+            return Err(DemuxError::InvalidTimestamp);
+        }
+        if let Some(ticks) = duration_ticks {
+            if !ticks.is_finite() || ticks < 0.0 {
+                return Err(DemuxError::InvalidTimestamp);
+            }
+            let us = (ticks * (scale_ns as f64) / 1000.0).round();
+            if us.is_finite() && us >= 0.0 && us <= (u64::MAX as f64) {
+                track.config.duration_us = us as u64;
+            }
+        }
+
+        // Convertit les Cues de la piste vidéo sélectionnée en microsecondes et trie par PTS.
+        let mut cues = Vec::new();
+        for rc in raw_cues {
+            if rc.track == track.track_number {
+                let pts_us = ticks_to_us(i128::from(rc.cue_time), scale_ns)?;
+                cues.push(CueEntry { pts_us, cluster_abs_pos: rc.cluster_abs_pos });
+            }
+        }
+        cues.sort_by_key(|c| c.pts_us);
+
+        // Repositionne au premier Cluster (ou en fin de segment si aucun Cluster).
+        let start_pos = first_cluster_pos.unwrap_or(segment_end);
+        cursor.seek_to(start_pos)?;
+
+        Ok(Self {
+            cursor,
+            config: track.config,
+            video_track_number: track.track_number,
+            header_strip: track.header_strip,
+            timestamp_scale_ns: scale_ns,
+            segment_end,
+            first_cluster_pos,
+            cues,
+            attachments_skipped,
+            current_cluster_end: None,
+            current_cluster_unknown_size: false,
+            current_cluster_ts: 0,
+            pending_discontinuity: false,
+            at_eos: first_cluster_pos.is_none(),
+        })
+    }
+
+    /// Configuration de la piste vidéo sélectionnée.
+    pub fn video_config(&self) -> &VideoTrackConfig {
+        &self.config
+    }
+
+    /// Nombre d'entrées d'index (`Cues`) retenues pour la piste vidéo.
+    pub fn cues_count(&self) -> usize {
+        self.cues.len()
+    }
+
+    /// Nombre d'éléments `Attachments` sautés par `seek` sans lecture de contenu.
+    pub fn attachments_skipped(&self) -> u32 {
+        self.attachments_skipped
+    }
+
+    /// Lit le paquet vidéo suivant dans l'ordre du conteneur. Renvoie `Ok(None)` en fin de flux.
+    pub fn next_packet(&mut self) -> Result<Option<DemuxPacket>, DemuxError> {
+        if self.at_eos {
+            return Ok(None);
+        }
+        let mut steps = MAX_DEMUX_STEP_ELEMENTS;
+        loop {
+            tick_budget(&mut steps)?;
+            if let Some(cluster_end) = self.current_cluster_end {
+                if self.cursor.pos >= cluster_end {
+                    self.current_cluster_end = None;
+                    self.current_cluster_unknown_size = false;
+                    continue;
+                }
+                let elem_start = self.cursor.pos;
+                let (id, size) = self.cursor.read_header(cluster_end)?;
+                if self.current_cluster_unknown_size
+                    && matches!(
+                        id,
+                        ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS
+                    )
+                {
+                    self.cursor.seek_to(elem_start)?;
+                    self.current_cluster_end = None;
+                    self.current_cluster_unknown_size = false;
+                    continue;
+                }
+                match id {
+                    ID_CLUSTER_TIMESTAMP => {
+                        let sz = size.ok_or(DemuxError::MalformedData)?;
+                        self.current_cluster_ts = self.cursor.read_uint(sz, cluster_end)?;
+                    }
+                    ID_SIMPLE_BLOCK => {
+                        let sz = size.ok_or(DemuxError::MalformedData)?;
+                        if sz > MAX_VIDEO_PACKET_BYTES as u64 {
+                            return Err(DemuxError::PacketTooLarge);
+                        }
+                        let end = self.cursor.resolve_end(Some(sz), cluster_end, false)?;
+                        if let Some(pkt) = self.read_block_payload(end, true)? {
+                            self.cursor.seek_to(end)?;
+                            return Ok(Some(pkt));
+                        }
+                        self.cursor.seek_to(end)?;
+                    }
+                    ID_BLOCK_GROUP => {
+                        let end = self.cursor.resolve_end(size, cluster_end, false)?;
+                        if let Some(pkt) = self.read_block_group(end, &mut steps)? {
+                            self.cursor.seek_to(end)?;
+                            return Ok(Some(pkt));
+                        }
+                        self.cursor.seek_to(end)?;
+                    }
+                    _ => {
+                        let end = self.cursor.resolve_end(size, cluster_end, false)?;
+                        self.cursor.seek_to(end)?;
+                    }
+                }
+            } else {
+                if self.cursor.pos >= self.segment_end {
+                    self.at_eos = true;
+                    return Ok(None);
+                }
+                let (id, size) = self.cursor.read_header(self.segment_end)?;
+                match id {
+                    ID_CLUSTER => {
+                        let end = self.cursor.resolve_end(size, self.segment_end, true)?;
+                        self.current_cluster_end = Some(end);
+                        self.current_cluster_unknown_size = size.is_none();
+                        self.current_cluster_ts = 0;
+                    }
+                    ID_ATTACHMENTS => {
+                        let end = self.cursor.resolve_end(size, self.segment_end, false)?;
+                        self.attachments_skipped = self.attachments_skipped.saturating_add(1);
+                        self.cursor.seek_to(end)?;
+                    }
+                    _ => {
+                        let end = self.cursor.resolve_end(size, self.segment_end, false)?;
+                        self.cursor.seek_to(end)?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Repositionne le démultiplexeur via `Cues` sur l'image clé la plus proche `<= target_us`.
+    pub fn seek(&mut self, target_us: i64) -> Result<(), DemuxError> {
+        self.current_cluster_end = None;
+        self.current_cluster_unknown_size = false;
+        self.current_cluster_ts = 0;
+        self.pending_discontinuity = true;
+        self.at_eos = false;
+
+        let idx = self.cues.partition_point(|c| c.pts_us <= target_us);
+        let target_pos = if idx > 0 {
+            self.cues[idx - 1].cluster_abs_pos
+        } else if let Some(first) = self.first_cluster_pos {
+            first
+        } else {
+            self.at_eos = true;
+            return Ok(());
+        };
+        self.cursor.seek_to(target_pos)
+    }
+
+    /// Restitue le lecteur sous-jacent.
+    pub fn into_inner(self) -> R {
+        self.cursor.reader
+    }
+
+    fn read_block_payload(&mut self, block_end: u64, is_simple_block: bool) -> Result<Option<DemuxPacket>, DemuxError> {
+        let track_num = self.cursor.read_vint(block_end, true)?.ok_or(DemuxError::MalformedData)?;
+        if track_num == 0 {
+            return Err(DemuxError::MalformedData);
+        }
+        let mut hdr = [0u8; 3];
+        if self.cursor.pos.checked_add(3).is_none_or(|e| e > block_end) {
+            return Err(DemuxError::MalformedData);
+        }
+        self.cursor.read_exact_bounded(&mut hdr, block_end)?;
+        if track_num != self.video_track_number {
+            return Ok(None);
+        }
+        let rel_ts = i16::from_be_bytes([hdr[0], hdr[1]]);
+        let flags = hdr[2];
+        // CF2c-2 : lacing vidéo (bits 1..2 non nuls) strictement refusé.
+        if (flags & 0x06) != 0 {
+            return Err(DemuxError::UnsupportedLacing);
+        }
+        let keyframe = is_simple_block && (flags & 0x80) != 0;
+        let payload_len =
+            usize::try_from(block_end.saturating_sub(self.cursor.pos)).map_err(|_| DemuxError::PacketTooLarge)?;
+        let total_len = self.header_strip.len().checked_add(payload_len).ok_or(DemuxError::PacketTooLarge)?;
+        if total_len > MAX_VIDEO_PACKET_BYTES {
+            return Err(DemuxError::PacketTooLarge);
+        }
+        let ticks = i128::from(self.current_cluster_ts) + i128::from(rel_ts);
+        let pts_us = ticks_to_us(ticks, self.timestamp_scale_ns)?;
+
+        let mut data = Vec::with_capacity(total_len);
+        data.extend_from_slice(&self.header_strip);
+        let start = data.len();
+        data.resize(total_len, 0);
+        self.cursor.read_exact_bounded(&mut data[start..], block_end)?;
+        let discontinuity = std::mem::take(&mut self.pending_discontinuity);
+        Ok(Some(DemuxPacket { pts_us, dts_us: None, is_keyframe: keyframe, discontinuity, data }))
+    }
+
+    fn read_block_group(&mut self, group_end: u64, steps: &mut u32) -> Result<Option<DemuxPacket>, DemuxError> {
+        let mut packet: Option<DemuxPacket> = None;
+        let mut has_reference = false;
+        while self.cursor.pos < group_end {
+            tick_budget(steps)?;
+            let (id, size) = self.cursor.read_header(group_end)?;
+            match id {
+                ID_BLOCK => {
+                    let sz = size.ok_or(DemuxError::MalformedData)?;
+                    if sz > MAX_VIDEO_PACKET_BYTES as u64 {
+                        return Err(DemuxError::PacketTooLarge);
+                    }
+                    let end = self.cursor.resolve_end(Some(sz), group_end, false)?;
+                    if let Some(pkt) = self.read_block_payload(end, false)? {
+                        packet = Some(pkt);
+                    }
+                    self.cursor.seek_to(end)?;
+                }
+                ID_REFERENCE_BLOCK => {
+                    let end = self.cursor.resolve_end(size, group_end, false)?;
+                    has_reference = true;
+                    self.cursor.seek_to(end)?;
+                }
+                _ => {
+                    let end = self.cursor.resolve_end(size, group_end, false)?;
+                    self.cursor.seek_to(end)?;
+                }
+            }
+        }
+        if let Some(pkt) = &mut packet {
+            pkt.is_keyframe = !has_reference;
+        }
+        Ok(packet)
+    }
+}
+
+// --- Fonctions de parsing bornées ------------------------------------------------------------------
+
+fn tick_budget(budget: &mut u32) -> Result<(), DemuxError> {
+    if *budget == 0 {
+        return Err(DemuxError::LimitExceeded);
+    }
+    *budget -= 1;
+    Ok(())
+}
+
+fn ticks_to_us(ticks: i128, scale_ns: u64) -> Result<i64, DemuxError> {
+    let ns = ticks.checked_mul(i128::from(scale_ns)).ok_or(DemuxError::InvalidTimestamp)?;
+    let us = ns / 1000;
+    let us = i64::try_from(us).map_err(|_| DemuxError::InvalidTimestamp)?;
+    if us.abs() > MAX_POSITION_US {
+        return Err(DemuxError::InvalidTimestamp);
+    }
+    Ok(us)
+}
+
+fn parse_ebml_header<R: Read + Seek>(cursor: &mut EbmlCursor<R>) -> Result<(), DemuxError> {
+    if cursor.len < 4 {
+        return Err(DemuxError::Truncated);
+    }
+    let mut magic = [0u8; 4];
+    cursor.read_exact_bounded(&mut magic, cursor.len)?;
+    if magic != ID_EBML.to_be_bytes() {
+        return Err(DemuxError::UnsupportedContainer);
+    }
+    let size = cursor.read_vint(cursor.len, true)?.ok_or(DemuxError::MalformedData)?;
+    if size > MAX_EBML_HEADER_SIZE {
+        return Err(DemuxError::LimitExceeded);
+    }
+    let header_end = cursor.pos.checked_add(size).ok_or(DemuxError::MalformedData)?;
+    if header_end > cursor.len {
+        return Err(DemuxError::Truncated);
+    }
+
+    let mut doctype: Option<Vec<u8>> = None;
+    let mut elems = 64u32;
+    while cursor.pos < header_end {
+        tick_budget(&mut elems)?;
+        let (id, sz) = cursor.read_header(header_end)?;
+        let end = cursor.resolve_end(sz, header_end, false)?;
+        if id == ID_DOC_TYPE {
+            let raw = cursor.read_bytes_bounded(end - cursor.pos, MAX_DOC_TYPE_BYTES, end)?;
+            // Retire les éventuels octets nuls de remplissage en fin de chaîne EBML.
+            let trimmed = raw.into_iter().take_while(|&b| b != 0).collect();
+            doctype = Some(trimmed);
+        }
+        cursor.seek_to(end)?;
+    }
+
+    match doctype.as_deref() {
+        Some(b"matroska") => Ok(()),
+        _ => Err(DemuxError::UnsupportedContainer),
+    }
+}
+
+fn locate_segment<R: Read + Seek>(cursor: &mut EbmlCursor<R>) -> Result<(u64, u64), DemuxError> {
+    let mut skipped = 16u32;
+    while cursor.pos < cursor.len {
+        tick_budget(&mut skipped)?;
+        let (id, size) = cursor.read_header(cursor.len)?;
+        if id == ID_SEGMENT {
+            let data_start = cursor.pos;
+            let end = cursor.resolve_end(size, cursor.len, true)?;
+            return Ok((data_start, end));
+        }
+        let end = cursor.resolve_end(size, cursor.len, false)?;
+        cursor.seek_to(end)?;
+    }
+    Err(DemuxError::Truncated)
+}
+
+fn check_nested_depth<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    initial_end: u64,
+    start_depth: usize,
+    budget: &mut u32,
+) -> Result<(), DemuxError> {
+    if start_depth > MAX_EBML_DEPTH {
+        return Err(DemuxError::NestingTooDeep);
+    }
+    let mut stack = vec![initial_end];
+    while let Some(&limit) = stack.last() {
+        if cursor.pos >= limit {
+            stack.pop();
+            continue;
+        }
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(limit)?;
+        let end = cursor.resolve_end(size, limit, false)?;
+        if id == ID_SEGMENT {
+            let next_depth = start_depth + stack.len();
+            if next_depth > MAX_EBML_DEPTH {
+                return Err(DemuxError::NestingTooDeep);
+            }
+            stack.push(end);
+        } else {
+            cursor.seek_to(end)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_seek_head<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    segment_data_start: u64,
+    segment_end: u64,
+    targets: &mut SeekTargets,
+    budget: &mut u32,
+) -> Result<(), DemuxError> {
+    let mut entries = 0u32;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_SEEK {
+            entries += 1;
+            if entries > MAX_SEEKHEAD_ENTRIES {
+                return Err(DemuxError::LimitExceeded);
+            }
+            let mut seek_id: Option<u32> = None;
+            let mut seek_pos: Option<u64> = None;
+            while cursor.pos < elem_end {
+                tick_budget(budget)?;
+                let (cid, csz) = cursor.read_header(elem_end)?;
+                let cend = cursor.resolve_end(csz, elem_end, false)?;
+                match cid {
+                    ID_SEEK_ID => {
+                        let raw = cursor.read_bytes_bounded(cend - cursor.pos, 4, cend)?;
+                        if raw.is_empty() || raw.len() > 4 {
+                            return Err(DemuxError::MalformedData);
+                        }
+                        let mut v = 0u32;
+                        for b in raw {
+                            v = (v << 8) | u32::from(b);
+                        }
+                        seek_id = Some(v);
+                    }
+                    ID_SEEK_POSITION => {
+                        seek_pos = Some(cursor.read_uint(cend - cursor.pos, cend)?);
+                    }
+                    _ => {}
+                }
+                cursor.seek_to(cend)?;
+            }
+            if let (Some(sid), Some(rel)) = (seek_id, seek_pos) {
+                let abs = segment_data_start.checked_add(rel).ok_or(DemuxError::MalformedData)?;
+                if abs >= segment_end {
+                    return Err(DemuxError::MalformedData);
+                }
+                match sid {
+                    ID_INFO => targets.info = Some(abs),
+                    ID_TRACKS => targets.tracks = Some(abs),
+                    ID_CUES => targets.cues = Some(abs),
+                    ID_SEEK_HEAD => targets.extra_seekheads.push(abs),
+                    _ => {}
+                }
+            }
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(())
+}
+
+fn parse_info<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<(u64, Option<f64>), DemuxError> {
+    let mut scale = DEFAULT_TIMESTAMP_SCALE_NS;
+    let mut duration: Option<f64> = None;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_TIMESTAMP_SCALE => {
+                scale = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                if scale == 0 {
+                    return Err(DemuxError::InvalidTimestamp);
+                }
+            }
+            ID_DURATION => {
+                duration = Some(cursor.read_float(elem_end - cursor.pos, elem_end)?);
+            }
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok((scale, duration))
+}
+
+fn parse_tracks<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<ParsedVideoTrack, DemuxError> {
+    let mut track_count = 0u32;
+    let mut selected: Option<ParsedVideoTrack> = None;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_TRACK_ENTRY {
+            track_count += 1;
+            if track_count > u32::from(MAX_TRACKS) {
+                return Err(DemuxError::TooManyTracks);
+            }
+            let parsed = parse_track_entry(cursor, elem_end, budget)?;
+            if selected.is_none()
+                && let Some(video) = parsed
+            {
+                selected = Some(video);
+            }
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    selected.ok_or(DemuxError::NoVideoTrack)
+}
+
+fn parse_track_entry<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Option<ParsedVideoTrack>, DemuxError> {
+    let mut track_number: Option<u64> = None;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<Vec<u8>> = None;
+    let mut codec_private: Vec<u8> = Vec::new();
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut header_strip: Vec<u8> = Vec::new();
+    let mut has_encoding_error: Option<DemuxError> = None;
+
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        if id == ID_CODEC_PRIVATE
+            && let Some(sz) = size
+            && sz > MAX_CODEC_PRIVATE_BYTES as u64
+        {
+            return Err(DemuxError::CodecPrivateTooLarge);
+        }
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_TRACK_NUMBER => {
+                let n = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                if n == 0 {
+                    return Err(DemuxError::MalformedData);
+                }
+                track_number = Some(n);
+            }
+            ID_TRACK_TYPE => {
+                track_type = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
+            }
+            ID_CODEC_ID => {
+                let raw = cursor.read_bytes_bounded(elem_end - cursor.pos, MAX_CODEC_ID_BYTES, elem_end)?;
+                codec_id = Some(raw.into_iter().take_while(|&b| b != 0).collect());
+            }
+            ID_CODEC_PRIVATE => {
+                codec_private = cursor.read_bytes_bounded(elem_end - cursor.pos, MAX_CODEC_PRIVATE_BYTES, elem_end)?;
+            }
+            ID_VIDEO => {
+                let (w, h) = parse_video_settings(cursor, elem_end, budget)?;
+                width = w;
+                height = h;
+            }
+            ID_CONTENT_ENCODINGS => match parse_content_encodings(cursor, elem_end, budget) {
+                Ok(strip) => header_strip = strip,
+                Err(e) => has_encoding_error = Some(e),
+            },
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+
+    let Some(num) = track_number else {
+        return Err(DemuxError::MalformedData);
+    };
+    if track_type != Some(TRACK_TYPE_VIDEO) {
+        return Ok(None);
+    }
+    if let Some(err) = has_encoding_error {
+        return Err(err);
+    }
+    let codec = match codec_id.as_deref() {
+        Some(b"V_MPEG4/ISO/AVC") => Codec::H264,
+        Some(b"V_MPEGH/ISO/HEVC") => Codec::Hevc,
+        _ => return Err(DemuxError::UnsupportedCodec),
+    };
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(DemuxError::InvalidDimensions);
+    }
+    Ok(Some(ParsedVideoTrack {
+        track_number: num,
+        config: VideoTrackConfig {
+            codec,
+            width,
+            height,
+            duration_us: 0,
+            matrix: ColorMatrix::Unknown,
+            full_range: false,
+            sar: None,
+            rotation: Rotation::Deg0,
+            codec_private,
+        },
+        header_strip,
+    }))
+}
+
+fn parse_video_settings<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<(u32, u32), DemuxError> {
+    let mut width = 0u32;
+    let mut height = 0u32;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_PIXEL_WIDTH => {
+                let v = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                width = u32::try_from(v).map_err(|_| DemuxError::InvalidDimensions)?;
+            }
+            ID_PIXEL_HEIGHT => {
+                let v = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                height = u32::try_from(v).map_err(|_| DemuxError::InvalidDimensions)?;
+            }
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok((width, height))
+}
+
+fn parse_content_encodings<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Vec<u8>, DemuxError> {
+    let mut seen_encoding = false;
+    let mut header_strip = Vec::new();
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_CONTENT_ENCODING {
+            if seen_encoding {
+                return Err(DemuxError::UnsupportedEncoding);
+            }
+            seen_encoding = true;
+            header_strip = parse_single_content_encoding(cursor, elem_end, budget)?;
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(header_strip)
+}
+
+fn parse_single_content_encoding<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Vec<u8>, DemuxError> {
+    let mut scope: u64 = 1; // Défaut Matroska : contenu des trames
+    let mut enc_type: u64 = 0; // Défaut Matroska : compression
+    let mut strip: Option<Vec<u8>> = None;
+
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_CONTENT_ENCODING_SCOPE => {
+                scope = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+            }
+            ID_CONTENT_ENCODING_TYPE => {
+                enc_type = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+            }
+            ID_CONTENT_ENCRYPTION => {
+                return Err(DemuxError::UnsupportedEncoding);
+            }
+            ID_CONTENT_COMPRESSION => {
+                strip = Some(parse_content_compression(cursor, elem_end, budget)?);
+            }
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+
+    if enc_type != 0 || scope != 1 {
+        return Err(DemuxError::UnsupportedEncoding);
+    }
+    strip.ok_or(DemuxError::UnsupportedEncoding)
+}
+
+fn parse_content_compression<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Vec<u8>, DemuxError> {
+    // Défaut Matroska : ContentCompAlgo = 0 (zlib) -> refusé en F.2c si absent.
+    let mut algo: u64 = 0;
+    let mut settings: Vec<u8> = Vec::new();
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        if id == ID_CONTENT_COMP_SETTINGS
+            && let Some(sz) = size
+            && sz > MAX_HEADER_STRIP_BYTES as u64
+        {
+            return Err(DemuxError::HeaderStripTooLarge);
+        }
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_CONTENT_COMP_ALGO => {
+                algo = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+            }
+            ID_CONTENT_COMP_SETTINGS => {
+                settings = cursor.read_bytes_bounded(elem_end - cursor.pos, MAX_HEADER_STRIP_BYTES, elem_end)?;
+            }
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    if algo != 3 {
+        return Err(DemuxError::UnsupportedEncoding);
+    }
+    Ok(settings)
+}
+
+fn parse_cues<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    segment_data_start: u64,
+    segment_end: u64,
+    out: &mut Vec<RawCue>,
+) -> Result<(), DemuxError> {
+    let mut cue_points = 0u32;
+    let mut non_cue_elems = MAX_DEMUX_OPEN_ELEMENTS;
+    while cursor.pos < end {
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_CUE_POINT {
+            cue_points += 1;
+            if cue_points > MAX_INDEX_ENTRIES {
+                return Err(DemuxError::IndexTooLarge);
+            }
+            let mut cue_time: Option<u64> = None;
+            let mut positions: Vec<(u64, u64)> = Vec::new();
+            let mut point_elems = 64u32;
+            while cursor.pos < elem_end {
+                tick_budget(&mut point_elems)?;
+                let (cid, csz) = cursor.read_header(elem_end)?;
+                let cend = cursor.resolve_end(csz, elem_end, false)?;
+                match cid {
+                    ID_CUE_TIME => {
+                        cue_time = Some(cursor.read_uint(cend - cursor.pos, cend)?);
+                    }
+                    ID_CUE_TRACK_POSITIONS => {
+                        let mut track: Option<u64> = None;
+                        let mut cluster_pos: Option<u64> = None;
+                        while cursor.pos < cend {
+                            tick_budget(&mut point_elems)?;
+                            let (pid, psz) = cursor.read_header(cend)?;
+                            let pend = cursor.resolve_end(psz, cend, false)?;
+                            match pid {
+                                ID_CUE_TRACK => track = Some(cursor.read_uint(pend - cursor.pos, pend)?),
+                                ID_CUE_CLUSTER_POSITION => {
+                                    cluster_pos = Some(cursor.read_uint(pend - cursor.pos, pend)?);
+                                }
+                                _ => {}
+                            }
+                            cursor.seek_to(pend)?;
+                        }
+                        if let (Some(t), Some(rel)) = (track, cluster_pos) {
+                            let abs = segment_data_start.checked_add(rel).ok_or(DemuxError::MalformedData)?;
+                            if abs >= segment_end {
+                                return Err(DemuxError::MalformedData);
+                            }
+                            positions.push((t, abs));
+                        }
+                    }
+                    _ => {}
+                }
+                cursor.seek_to(cend)?;
+            }
+            if let Some(ct) = cue_time {
+                for (t, abs) in positions {
+                    out.push(RawCue { cue_time: ct, track: t, cluster_abs_pos: abs });
+                }
+            }
+        } else {
+            tick_budget(&mut non_cue_elems)?;
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(())
+}
