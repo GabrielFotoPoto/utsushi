@@ -730,6 +730,98 @@ fn cf2c_1_given_seek_initial_deplace_puis_echoue_when_restauration_ok_ou_ko_then
 }
 
 #[test]
+fn cf2c_1_given_seek_saut_element_echoue_dans_next_packet_when_suite_ou_seek_appele_then_poisoned_sans_lecture() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct FailingSkipSeekReader {
+        inner: Cursor<Vec<u8>>,
+        fail_next_seek: Rc<Cell<bool>>,
+        reads: Rc<Cell<usize>>,
+        seeks: Rc<Cell<usize>>,
+    }
+    impl Read for FailingSkipSeekReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for FailingSkipSeekReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.seeks.set(self.seeks.get() + 1);
+            if self.fail_next_seek.replace(false) {
+                let _ = self.inner.seek(pos);
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "seek saut element echoue apres deplacement"));
+            }
+            self.inner.seek(pos)
+        }
+    }
+
+    let info = make_info(1_000_000, 2_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    // Element Void (0xEC) saute par seek_to(end) dans next_packet().
+    cluster_body.extend_from_slice(&ebml_elem(0xEC, &[0u8; 16]));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01])));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 1000, 0x00, &[0x41, 0x02])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    let cluster_rel = (info.len() + tracks.len()) as u64;
+    let mut cp = ebml_uint(0xB3, 0);
+    let mut ctp = ebml_uint(0xF7, 1);
+    ctp.extend_from_slice(&ebml_uint(0xF1, cluster_rel));
+    cp.extend_from_slice(&ebml_elem(0xB7, &ctp));
+    let cues = ebml_elem(0x1C53_BB6B, &ebml_elem(0xBB, &cp));
+
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&info);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&cluster);
+    seg.extend_from_slice(&cues);
+
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let fail_next_seek = Rc::new(Cell::new(false));
+    let reads = Rc::new(Cell::new(0));
+    let seeks = Rc::new(Cell::new(0));
+    let reader = FailingSkipSeekReader {
+        inner: Cursor::new(mkv),
+        fail_next_seek: Rc::clone(&fail_next_seek),
+        reads: Rc::clone(&reads),
+        seeks: Rc::clone(&seeks),
+    };
+    let mut demux = MkvDemuxer::open(reader).expect("ouverture MKV avec Void dans Cluster");
+
+    // Declenche l'echec du Seek lors du saut de l'element Void dans next_packet().
+    fail_next_seek.set(true);
+    assert_eq!(demux.next_packet(), Err(DemuxError::Cancelled));
+
+    // L'appel suivant a next_packet() doit renvoyer l'erreur sans aucune lecture ni seek.
+    reads.set(0);
+    seeks.set(0);
+    assert_eq!(demux.next_packet(), Err(DemuxError::Cancelled));
+    assert_eq!(reads.get(), 0, "aucune lecture ne doit avoir lieu sur un demux empoisonne");
+    assert_eq!(seeks.get(), 0, "aucun seek ne doit avoir lieu sur un demux empoisonne");
+
+    // seek() doit aussi renvoyer l'erreur sans restaurer une position perimee ni toucher au lecteur.
+    assert_eq!(demux.seek(0), Err(DemuxError::Cancelled));
+    assert_eq!(reads.get(), 0, "seek() ne doit pas lire sur un demux empoisonne");
+    assert_eq!(seeks.get(), 0, "seek() ne doit pas restaurer ni deplacer le lecteur apres empoisonnement");
+}
+
+#[test]
 fn cf2c_3_given_cluster_taille_inconnue_suivi_cues_when_ouvert_then_ok_et_zero_lecture_offset_non_verifie() {
     let info = make_info(1_000_000, 2_000.0);
     let tracks = ebml_elem(

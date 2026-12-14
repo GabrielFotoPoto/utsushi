@@ -5,7 +5,7 @@
 //! Refuse proprement `zlib`/chiffrement, `header stripping` > 64 octets et lacing sur piste vidéo.
 //! Saute `Attachments` et `Tags` par `seek` sans jamais lire leur contenu en mémoire (CF2c-3).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
 use utsushi_ipc::{Codec, ColorMatrix, Rotation};
@@ -112,45 +112,92 @@ struct ParsedVideoTrack {
     header_strip: Vec<u8>,
 }
 
+/// Jeton de position valide capturé avant une tentative de repositionnement réversible.
+#[derive(Clone, Copy)]
+struct CursorCheckpoint(u64);
+
 /// Lecteur EBML bas niveau borné sur un `Read + Seek`.
 struct EbmlCursor<R> {
     reader: R,
     pos: u64,
     pos_known: bool,
     len: u64,
+    poisoned: Option<DemuxError>,
 }
 
 impl<R: Read + Seek> EbmlCursor<R> {
     fn new(mut reader: R) -> Result<Self, DemuxError> {
         let len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
-        Ok(Self { reader, pos: 0, pos_known: true, len })
+        let start = reader.seek(SeekFrom::Start(0))?;
+        if start != 0 {
+            return Err(DemuxError::Io(ErrorKind::InvalidData));
+        }
+        Ok(Self { reader, pos: 0, pos_known: true, len, poisoned: None })
     }
 
-    fn seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
-        if target > self.len {
-            return Err(DemuxError::Truncated);
+    fn check_usable(&self) -> Result<(), DemuxError> {
+        if let Some(err) = self.poisoned {
+            return Err(err);
         }
-        if !self.pos_known || target != self.pos {
-            return self.force_seek_to(target);
+        if !self.pos_known {
+            return Err(DemuxError::Io(ErrorKind::Other));
         }
         Ok(())
     }
 
-    fn force_seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
+    fn checkpoint(&self) -> Result<CursorCheckpoint, DemuxError> {
+        self.check_usable()?;
+        Ok(CursorCheckpoint(self.pos))
+    }
+
+    fn seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
+        self.check_usable()?;
         if target > self.len {
             return Err(DemuxError::Truncated);
         }
-        // Le contrat de `std::io::Seek` ne garantit pas la position apres une erreur :
-        // invalider la position memorisee avant l'appel force un vrai `Seek` au prochain repositionnement.
+        if target != self.pos {
+            return self.seek_raw(target);
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, checkpoint: CursorCheckpoint) -> Result<(), DemuxError> {
+        self.seek_raw(checkpoint.0)?;
+        self.poisoned = None;
+        Ok(())
+    }
+
+    fn seek_raw(&mut self, target: u64) -> Result<(), DemuxError> {
+        if target > self.len {
+            let err = DemuxError::Truncated;
+            self.pos_known = false;
+            self.poisoned = Some(err);
+            return Err(err);
+        }
+        // Le contrat de `std::io::Seek` ne garantit pas la position après une erreur :
+        // tout échec invalide la position et marque le curseur inutilisable jusqu'à une
+        // restauration réussie et prouvée via `restore`.
         self.pos_known = false;
-        self.reader.seek(SeekFrom::Start(target))?;
-        self.pos = target;
+        let actual = match self.reader.seek(SeekFrom::Start(target)) {
+            Ok(pos) => pos,
+            Err(e) => {
+                let err = DemuxError::from(e);
+                self.poisoned = Some(err);
+                return Err(err);
+            }
+        };
+        if actual != target {
+            let err = DemuxError::Io(ErrorKind::InvalidData);
+            self.poisoned = Some(err);
+            return Err(err);
+        }
+        self.pos = actual;
         self.pos_known = true;
         Ok(())
     }
 
     fn read_exact_bounded(&mut self, mut buf: &mut [u8], limit: u64) -> Result<(), DemuxError> {
+        self.check_usable()?;
         let end = self.pos.checked_add(buf.len() as u64).ok_or(DemuxError::MalformedData)?;
         if end > limit {
             return Err(DemuxError::Truncated);
@@ -283,7 +330,6 @@ pub struct MkvDemuxer<R> {
     current_cluster_ts: u64,
     pending_discontinuity: bool,
     at_eos: bool,
-    poisoned: Option<DemuxError>,
 }
 
 impl<R: Read + Seek> MkvDemuxer<R> {
@@ -491,7 +537,6 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             current_cluster_ts: 0,
             pending_discontinuity: false,
             at_eos: first_cluster_pos.is_none(),
-            poisoned: None,
         })
     }
 
@@ -512,9 +557,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
 
     /// Lit le paquet vidéo suivant dans l'ordre du conteneur. Renvoie `Ok(None)` en fin de flux.
     pub fn next_packet(&mut self) -> Result<Option<DemuxPacket>, DemuxError> {
-        if let Some(err) = self.poisoned {
-            return Err(err);
-        }
+        self.cursor.check_usable()?;
         if self.at_eos {
             return Ok(None);
         }
@@ -604,9 +647,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     /// En cas de refus ou d'erreur, l'état de lecture et la position du curseur restent inchangés ;
     /// si la restauration du curseur échoue, le démultiplexeur est marqué inutilisable.
     pub fn seek(&mut self, target_us: i64) -> Result<(), DemuxError> {
-        if let Some(err) = self.poisoned {
-            return Err(err);
-        }
+        self.cursor.check_usable()?;
         let idx = self.cues.partition_point(|c| c.pts_us <= target_us);
         let target_pos = if idx > 0 {
             self.cues[idx - 1].cluster_abs_pos
@@ -623,7 +664,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         if self.cluster_positions.binary_search(&target_pos).is_err() {
             return Err(DemuxError::MalformedData);
         }
-        let saved_pos = self.cursor.pos;
+        let checkpoint = self.cursor.checkpoint()?;
         let res = (|| -> Result<(u64, bool), DemuxError> {
             self.cursor.seek_to(target_pos)?;
             let (id, size) = self.cursor.read_header(self.segment_end)?;
@@ -636,8 +677,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let (end, unknown_size) = match res {
             Ok(v) => v,
             Err(e) => {
-                if let Err(restore_err) = self.cursor.force_seek_to(saved_pos) {
-                    self.poisoned = Some(restore_err);
+                if let Err(restore_err) = self.cursor.restore(checkpoint) {
                     self.current_cluster_end = None;
                     self.current_cluster_unknown_size = false;
                     return Err(restore_err);
