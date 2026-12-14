@@ -236,9 +236,8 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
     );
 }
 
-/// C4 (HEVC, fuite de poignées connue de 1.2a). GIVEN 1000 seeks sur un HEVC WHEN la mémoire privée est mesurée THEN
-/// elle reste plate (le lecteur recréé supprime la fuite de 11 à 37 Mio par seek) ; les poignées croissent d'environ une
-/// par seek (cause dans Media Foundation, non corrigée) : le plafond documenté est de 1,2 par seek (mesuré : 1,0).
+/// C4 (HEVC, issue #124). GIVEN 1000 seeks sur un HEVC WHEN la mémoire privée et les poignées sont mesurées THEN
+/// la mémoire reste plate et la croissance des poignées après échauffement est d'au plus 20 sur 980 seeks.
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
@@ -249,8 +248,8 @@ fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handl
     assert!(growth_mib < SEEK_MEMORY_BUDGET_HEVC_MIB, "croissance de {growth_mib:.1} Mio sur 980 seeks");
     let leaked = last.handles.saturating_sub(run.before.handles);
     assert!(
-        leaked <= 980 * SEEK_HEVC_HANDLES_PER_SEEK_X10 / 10,
-        "{leaked} poignées de plus sur 980 seeks (plafond 1,2 par seek)"
+        leaked <= SEEK_HEVC_HANDLE_BUDGET,
+        "{leaked} poignées de plus sur 980 seeks (budget +{SEEK_HEVC_HANDLE_BUDGET})"
     );
 }
 
@@ -258,8 +257,7 @@ fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handl
 const SEEK_MEMORY_BUDGET_MIB: f64 = 16.0;
 const SEEK_HANDLE_BUDGET: u32 = 12;
 const SEEK_MEMORY_BUDGET_HEVC_MIB: f64 = 16.0;
-/// Poignées perdues au plus par seek en HEVC (mesuré : une par seek).
-const SEEK_HEVC_HANDLES_PER_SEEK_X10: u32 = 12;
+const SEEK_HEVC_HANDLE_BUDGET: u32 = 20;
 
 // --- C5 : couleurs -------------------------------------------------------------------------------------------------
 
