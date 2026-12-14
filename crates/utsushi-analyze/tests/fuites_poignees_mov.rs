@@ -84,16 +84,38 @@ fn expect_probe(event: Event) -> ProbeInfo {
     }
 }
 
-fn spawn(supervisor: &Supervisor) -> Child {
-    let spec = ChildSpec {
-        exe: PathBuf::from(env!("CARGO_BIN_EXE_utsushi-analyze-child")),
-        args: Vec::new(),
-        work_dir: None,
-        policies: Policies::STRICT,
-    };
+fn spawn_child(supervisor: &Supervisor, exe: PathBuf, args: Vec<String>) -> Child {
+    let spec = ChildSpec { exe, args, work_dir: None, policies: Policies::STRICT };
     let mut child = supervisor.spawn(&spec, Peer::Analyze, Timeouts::default()).expect("lancement du fils");
     assert_eq!(next(&mut child), Event::Message(Message::Hello { role: Role::Analyze }));
     child
+}
+
+fn spawn_analyze(supervisor: &Supervisor) -> Child {
+    spawn_child(supervisor, PathBuf::from(env!("CARGO_BIN_EXE_utsushi-analyze-child")), Vec::new())
+}
+
+fn spawn_blocking_demux(supervisor: &Supervisor) -> Child {
+    spawn_child(
+        supervisor,
+        PathBuf::from(env!("CARGO_BIN_EXE_mov-demux-test-child")),
+        vec!["--signal-and-block".into()],
+    )
+}
+
+fn wait_job_empty(supervisor: &Supervisor, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if supervisor.active_processes().expect("active_processes") == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        supervisor.active_processes().expect("active_processes"),
+        0,
+        "le job object contient encore des processus actifs"
+    );
 }
 
 fn run_demux_file_cancel_cycle(mov_path: &Path) {
@@ -106,36 +128,38 @@ fn run_demux_file_cancel_cycle(mov_path: &Path) {
     drop(demux);
 }
 
-fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, long_mov: &File, healthy_mp4: &File) {
-    let mut cancelled = spawn(supervisor);
-    cancelled.open(long_mov, 1, 0).expect("Open MOV long");
-    // Preuve que le fils a ouvert MovDemuxer et démuxé au moins le premier paquet avant d'émettre Probe.
+fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, mov_file: &File, healthy_mp4: &File) {
+    let mut cancelled = spawn_blocking_demux(supervisor);
+    cancelled.open(mov_file, 1, 0).expect("Open MOV");
+    // Signal déterministe : le fils a ouvert MovDemuxer sur la poignée OS, démuxé 2 paquets réels
+    // et entre dans le 3e paquet où son flux bloque volontairement jusqu'à stop().
     let probe_info = expect_probe(next(&mut cancelled));
     assert_eq!(probe_info.container, Container::Mov);
-    // Preuve que le démux MOV est toujours activement en cours au moment exact de l'annulation :
-    // si le fils avait déjà terminé, next_event renverrait Event::Failed(Failure::Exited(0)).
-    assert_eq!(
-        cancelled.next_event(Duration::from_millis(5)),
-        None,
-        "le démux MOV dans le fils doit encore être en cours au moment de l'annulation"
+    assert!(
+        !cancelled.wait_exited(Duration::ZERO),
+        "le processus OS fils doit encore être vivant au milieu du démux avant stop()"
     );
-    assert!(cancelled.is_running(), "le fils doit encore tourner au moment de l'annulation");
     cancelled.stop();
+    assert!(cancelled.wait_exited(WAIT), "la poignée OS du processus fils doit être signalée après stop()");
     drop(cancelled);
+    wait_job_empty(supervisor, WAIT);
 
-    // Contrôle de survie du principal : le superviseur reste opérationnel et un fils sain répond.
-    let mut healthy = spawn(supervisor);
+    // Contrôle de survie du principal : le superviseur reste opérationnel et un vrai fils sain répond.
+    let mut healthy = spawn_analyze(supervisor);
     healthy.open(healthy_mp4, 1, 0).expect("Open sain");
     assert_eq!(expect_probe(next(&mut healthy)), reference_info());
     assert_eq!(next(&mut healthy), Event::Failed(Failure::Exited(0)));
+    assert!(healthy.wait_exited(WAIT), "le fils sain doit avoir réellement quitté");
+    drop(healthy);
+    wait_job_empty(supervisor, WAIT);
 }
 
 #[test]
 fn cf2b_3_given_annulations_mov_et_fils_when_repetees_then_zero_fuite_poignee_et_principal_vivant() {
     let temp = Temp::new("cf2b-3");
     let mov_path = temp.write("ZZ-TEST-1080p.mov", &reference_mov_h264());
-    let long_mov_bytes = build_synth_mov(&SynthMovSpec { frame_count: 60_000, ..SynthMovSpec::default() });
-    let long_mov_path = temp.write("ZZ-TEST-long.mov", &long_mov_bytes);
+    let multi_mov_bytes = build_synth_mov(&SynthMovSpec { frame_count: 10, ..SynthMovSpec::default() });
+    let multi_mov_path = temp.write("ZZ-TEST-multi.mov", &multi_mov_bytes);
     let mp4_path = temp.write("ZZ-TEST-valide.mp4", &reference_file());
 
     // Phase 1 : annulations répétées de MovDemuxer sur vraies poignées OS (4 échauffement + 24 cycles).
@@ -163,19 +187,20 @@ fn cf2b_3_given_annulations_mov_et_fils_when_repetees_then_zero_fuite_poignee_et
         "delta de poignées MovDemuxer non nul à 24 cycles : baseline={baseline_demux}, after_24={after_24_demux}"
     );
 
-    // Phase 2 : annulations de fils utsushi-analyze-child en plein démux MOV + survie du principal (delta == 0).
+    // Phase 2 : annulations déterministes de fils en plein démux MOV + fin réelle + survie (delta == 0).
     let supervisor = Supervisor::new().expect("job object");
-    let long_mov_file = open_file(&long_mov_path);
+    let multi_mov_file = open_file(&multi_mov_path);
     let healthy_file = open_file(&mp4_path);
 
     for _ in 0..4 {
-        run_child_cancel_and_survival_cycle(&supervisor, &long_mov_file, &healthy_file);
+        run_child_cancel_and_survival_cycle(&supervisor, &multi_mov_file, &healthy_file);
     }
     let baseline_child = stable_handle_count();
 
     for _ in 0..12 {
-        run_child_cancel_and_survival_cycle(&supervisor, &long_mov_file, &healthy_file);
+        run_child_cancel_and_survival_cycle(&supervisor, &multi_mov_file, &healthy_file);
     }
+    wait_job_empty(&supervisor, WAIT);
     let after_12_child = stable_handle_count();
 
     assert_eq!(

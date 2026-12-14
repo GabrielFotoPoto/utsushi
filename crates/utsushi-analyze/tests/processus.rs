@@ -354,3 +354,43 @@ fn given_cf2_cf3_hostile_ebml_when_probed_in_real_child_then_under_100ms_and_16_
         assert!(peak_ram <= MAX_SONDE_RAM, "{name} : pic mémoire {peak_ram} > {MAX_SONDE_RAM}");
     }
 }
+
+// GIVEN un flux MOV qui ne se termine jamais pendant le démux dans `serve`
+// WHEN le principal lance l'analyse avec une échéance courte
+// THEN le principal reçoit `ProbeTimeout` sans bloquer au-delà de l'échéance, le fils est tué
+// et un fils sain répond ensuite normalement.
+#[test]
+fn given_un_flux_mov_bloquant_when_serve_demuxe_then_principal_non_bloque_au_dela_de_l_echeance() {
+    use utsushi_analyze::corpus_mov::reference_mov_h264;
+    use utsushi_ipc::Container;
+
+    let temp = Temp::new("mov-flux-bloquant");
+    let mov_path = temp.write("ZZ-TEST-bloquant.mov", &reference_mov_h264());
+    let mov_file = open_file(&mov_path);
+
+    let spec = ChildSpec {
+        exe: PathBuf::from(env!("CARGO_BIN_EXE_mov-demux-test-child")),
+        args: vec!["--block-in-serve".into()],
+        work_dir: None,
+        policies: Policies::STRICT,
+    };
+    let probe_timeout = Duration::from_millis(300);
+    let timeouts = Timeouts { probe: probe_timeout, ..Timeouts::default() };
+    let mut child = supervisor().spawn(&spec, Peer::Analyze, timeouts).expect("lancement du fils bloquant");
+    assert_eq!(next(&mut child), Event::Message(Message::Hello { role: Role::Analyze }));
+
+    let start = Instant::now();
+    child.open(&mov_file, 1, 0).expect("Open MOV bloquant");
+    let event = child.next_event(Duration::from_secs(5));
+    let elapsed = start.elapsed();
+
+    assert_eq!(event, Some(Event::Failed(Failure::ProbeTimeout)));
+    assert!(elapsed < Duration::from_secs(3), "le principal a bloqué au-delà de l'échéance : {elapsed:?}");
+    assert!(child.wait_exited(WAIT), "le fils bloquant doit être réellement terminé après ProbeTimeout");
+    drop(child);
+
+    // Un vrai fils d'analyse sur un MOV sain doit répondre `Probe` puis `Exited(0)` sans boucle après Probe.
+    let (probe_event, after) = analyse_file(&mov_path);
+    assert_eq!(expect_probe(probe_event).container, Container::Mov);
+    assert_eq!(after, Some(Event::Failed(Failure::Exited(0))));
+}

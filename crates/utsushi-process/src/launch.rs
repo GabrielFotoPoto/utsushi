@@ -247,6 +247,13 @@ pub(crate) fn terminate(process: &OwnedHandle, wait_ms: u32) {
     }
 }
 
+/// Attend la signalisation réelle de la poignée de processus (fin OS effective), au plus `wait_ms`.
+pub(crate) fn wait_exited(process: &OwnedHandle, wait_ms: u32) -> bool {
+    let handle = HANDLE(process.as_raw_handle());
+    // SAFETY : poignée de processus valide que nous possédons (droit `SYNCHRONIZE` inclus).
+    unsafe { WaitForSingleObject(handle, wait_ms) == WAIT_OBJECT_0 }
+}
+
 /// Code de sortie si le processus s'arrête dans les `wait_ms` ms, sinon `None`.
 pub(crate) fn exit_code(process: &OwnedHandle, wait_ms: u32) -> Option<u32> {
     let handle = HANDLE(process.as_raw_handle());

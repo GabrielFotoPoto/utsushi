@@ -23,6 +23,13 @@ required-features = ["dev-cli"]
 name = "utsushi-analyze-child"
 path = "src/child_main.rs"
 
+# Fils de test F.2b (corpus uniquement, absent du binaire livré) : preuve déterministe d'annulation
+# et de non-blocage sur flux bloquant pendant le démux MOV.
+[[bin]]
+name = "mov-demux-test-child"
+path = "src/bin/mov_demux_test_child.rs"
+required-features = ["corpus"]
+
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }

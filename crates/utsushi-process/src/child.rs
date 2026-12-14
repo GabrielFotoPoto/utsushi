@@ -41,6 +41,11 @@ impl Supervisor {
         Ok(Supervisor { job: Job::new()? })
     }
 
+    /// Nombre de processus encore actifs dans le job object du superviseur.
+    pub fn active_processes(&self) -> io::Result<u32> {
+        self.job.active_processes()
+    }
+
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> io::Result<Child> {
@@ -144,6 +149,12 @@ impl Child {
     /// `true` tant que le fils n'a ni échoué ni été arrêté.
     pub fn is_running(&self) -> bool {
         self.failure.is_none() && !self.stopped
+    }
+
+    /// `true` si la poignée OS du processus fils est signalée (fin réelle du processus) avant `wait`.
+    pub fn wait_exited(&self, wait: Duration) -> bool {
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+        launch::wait_exited(&self.process, wait_ms)
     }
 
     /// Nombre de poignées NT actuellement ouvertes dans le fils (lu par le principal sur sa propre poignée).

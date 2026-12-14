@@ -1,0 +1,140 @@
+//! Fils de test F.2b (feature `corpus` uniquement, absent du binaire livré `utsushi-analyze-child`).
+//!
+//! Deux modes déterministes pour les tests d'intégration :
+//! - `--signal-and-block` : ouvre `MovDemuxer` sur la vraie poignée OS reçue par `Open`, démuxe 2 paquets
+//!   réels, émet `Probe` comme signal déterministe puis entre dans le 3e paquet dont la lecture bloque
+//!   volontairement jusqu'à `stop()`.
+//! - `--block-in-serve` : exécute `utsushi_analyze::serve` sur la vraie poignée OS enveloppée dans un flux
+//!   qui bloque indéfiniment dès le retour à 0 qui lance le démux MOV.
+
+#![forbid(unsafe_code)]
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    use std::fs::File;
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use utsushi_analyze::{MovDemuxer, probe, serve};
+    use utsushi_ipc::{Message, Role, read_message, write_message};
+    use utsushi_process::child_side;
+
+    struct ArmedBlockingReader {
+        inner: File,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Read for ArmedBlockingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.armed.load(Ordering::SeqCst) {
+                loop {
+                    thread::park();
+                }
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for ArmedBlockingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    struct BlockAfterRewind {
+        inner: File,
+        rewound: bool,
+    }
+
+    impl Read for BlockAfterRewind {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.rewound {
+                loop {
+                    thread::park();
+                }
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for BlockAfterRewind {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let offset = self.inner.seek(pos)?;
+            if pos == SeekFrom::Start(0) {
+                self.rewound = true;
+            }
+            Ok(offset)
+        }
+    }
+
+    if child_side::restrict_dll_search().is_err() {
+        return ExitCode::from(4);
+    }
+    let mut args = std::env::args().skip(1);
+    let (Some(mode), None) = (args.next(), args.next()) else {
+        return ExitCode::from(2);
+    };
+
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+
+    match mode.as_str() {
+        "--block-in-serve" => {
+            let served = serve(&mut stdin, &mut stdout, |handle| {
+                let file = child_side::take_handed_file(handle)?;
+                Ok(BlockAfterRewind { inner: file, rewound: false })
+            });
+            match served {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(3),
+            }
+        }
+        "--signal-and-block" => {
+            let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
+                return ExitCode::from(3);
+            };
+            if write_message(&mut stdout, &Message::Hello { role: Role::Analyze }).is_err() || stdout.flush().is_err() {
+                return ExitCode::from(3);
+            }
+            let Ok(Some(Message::Open { file_handle, .. })) = read_message(&mut stdin) else {
+                return ExitCode::from(3);
+            };
+            let Ok(mut file) = child_side::take_handed_file(file_handle) else {
+                return ExitCode::from(3);
+            };
+            let Ok(info) = probe(&mut file) else {
+                return ExitCode::from(3);
+            };
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return ExitCode::from(3);
+            }
+            let armed = Arc::new(AtomicBool::new(false));
+            let reader = ArmedBlockingReader { inner: file, armed: Arc::clone(&armed) };
+            let Ok(mut demux) = MovDemuxer::open(reader) else {
+                return ExitCode::from(3);
+            };
+            // Démuxe 2 paquets réels avant d'émettre le signal déterministe.
+            for _ in 0..2 {
+                if !matches!(demux.next_packet(), Ok(Some(_))) {
+                    return ExitCode::from(3);
+                }
+            }
+            armed.store(true, Ordering::SeqCst);
+            if write_message(&mut stdout, &Message::Probe(info)).is_err() || stdout.flush().is_err() {
+                return ExitCode::from(3);
+            }
+            // Entre dans le 3e paquet : bloque volontairement au milieu du démux jusqu'à stop().
+            let _ = demux.next_packet();
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::from(2),
+    }
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(1)
+}

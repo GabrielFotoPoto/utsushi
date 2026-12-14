@@ -71,10 +71,7 @@ pub fn serve<R: Read + Seek>(
     if let Err(error) = demux.next_packet() {
         return send(output, &Message::Error { code: error.code() });
     }
-    send(output, &Message::Probe(info))?;
-    let _ = output.flush();
-    while let Ok(Some(_)) = demux.next_packet() {}
-    Ok(())
+    send(output, &Message::Probe(info))
 }
 
 fn receive(input: &mut impl Read) -> Result<Message, ServeError> {

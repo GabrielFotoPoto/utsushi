@@ -162,3 +162,41 @@ fn given_un_mov_valide_ou_fragmente_when_serve_le_lit_then_demux_puis_probe_ou_e
         [Message::Hello { role: Role::Analyze }, Message::Error { code: ErrorCode::UnsupportedFormat }]
     );
 }
+
+#[test]
+fn given_un_mov_en_erreur_de_lecture_au_demux_when_serve_le_lit_then_erreur_remontee_et_aucune_boucle_apres_probe() {
+    use std::io::{Read, Seek, SeekFrom};
+    use utsushi_analyze::corpus_mov::reference_mov_h264;
+
+    struct FailAfterRewind {
+        inner: Cursor<Vec<u8>>,
+        rewound: bool,
+    }
+
+    impl Read for FailAfterRewind {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.rewound {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for FailAfterRewind {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let offset = self.inner.seek(pos)?;
+            if pos == SeekFrom::Start(0) {
+                self.rewound = true;
+            }
+            Ok(offset)
+        }
+    }
+
+    let input = frames(&[hello_main(), open(7)]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| {
+        Ok(FailAfterRewind { inner: Cursor::new(reference_mov_h264()), rewound: false })
+    });
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }, Message::Error { code: ErrorCode::OpenFailed }]);
+}
