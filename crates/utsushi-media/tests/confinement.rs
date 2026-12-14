@@ -18,13 +18,13 @@ use utsushi_process::{
 };
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetEffectiveRightsFromAclW, GetNamedSecurityInfoW,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW, GetEffectiveRightsFromAclW,
+    GetNamedSecurityInfoW, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, FreeSid, PSECURITY_DESCRIPTOR, PSID};
-use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -114,13 +114,10 @@ fn read_dacl_sddl(path: &Path) -> String {
     }
 }
 
-fn effective_rights_for_profile(path: &Path, profile: &AppContainerProfile) -> u32 {
-    ensure_appcontainer_profile(profile).expect("profil");
+fn effective_rights_for_sid(path: &Path, sid: PSID) -> u32 {
     let wide_path = HSTRING::from(path.as_os_str());
-    let wide_profile = HSTRING::from(profile.name());
-    // SAFETY : lecture seule de la DACL et du SID du profil ; ressources liberees avant retour.
+    // SAFETY : lecture seule de la DACL d'un chemin existant pour un SID valide ; `sd` est libere par `LocalFree`.
     unsafe {
-        let sid: PSID = DeriveAppContainerSidFromAppContainerName(&wide_profile).expect("DeriveAppContainerSid");
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let err = GetNamedSecurityInfoW(
@@ -143,14 +140,38 @@ fn effective_rights_for_profile(path: &Path, profile: &AppContainerProfile) -> u
         let mut access = 0u32;
         let eff = GetEffectiveRightsFromAclW(dacl, &trustee, &mut access);
         let _ = LocalFree(Some(HLOCAL(sd.0)));
-        FreeSid(sid);
         assert_eq!(eff.0, 0, "GetEffectiveRightsFromAclW a echoue");
+        access
+    }
+}
+
+fn effective_rights_for_profile(path: &Path, profile: &AppContainerProfile) -> u32 {
+    ensure_appcontainer_profile(profile).expect("profil");
+    let wide_profile = HSTRING::from(profile.name());
+    // SAFETY : derivation en lecture seule du SID du profil ; libere par `FreeSid` avant retour.
+    unsafe {
+        let sid: PSID = DeriveAppContainerSidFromAppContainerName(&wide_profile).expect("DeriveAppContainerSid");
+        let access = effective_rights_for_sid(path, sid);
+        FreeSid(sid);
+        access
+    }
+}
+
+fn effective_rights_for_all_app_packages(path: &Path) -> u32 {
+    let mut sid = PSID::default();
+    // SAFETY : conversion du SID bien connu `S-1-15-2-1` (ALL APPLICATION PACKAGES) ; libere par `LocalFree`.
+    unsafe {
+        ConvertStringSidToSidW(w!("S-1-15-2-1"), &mut sid).expect("ConvertStringSidToSidW");
+        let access = effective_rights_for_sid(path, sid);
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
         access
     }
 }
 
 #[test]
 fn decode_child_in_unreadable_portable_folder_is_refused_fail_closed() {
+    const READ_OR_EXECUTE: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+
     let profile = AppContainerProfile::DECODE;
     let blocked_dir = std::env::temp_dir().join(format!("ZZ-TEST-decode-portable-bloque-{}", std::process::id()));
     let _ = fs::remove_dir_all(&blocked_dir);
@@ -158,12 +179,23 @@ fn decode_child_in_unreadable_portable_folder_is_refused_fail_closed() {
     let blocked_exe = blocked_dir.join("utsushi-decode.exe");
     fs::copy(env!("CARGO_BIN_EXE_utsushi-decode"), &blocked_exe).expect("copy");
 
-    let eff = effective_rights_for_profile(&blocked_exe, &profile);
-    assert_eq!(eff & FILE_GENERIC_READ.0, 0, "precondition CD11 : le profil decode ne doit pas avoir lecture");
-    let dacl_before = read_dacl_sddl(&blocked_dir);
+    let eff_profile = effective_rights_for_profile(&blocked_exe, &profile);
+    assert_eq!(
+        eff_profile & READ_OR_EXECUTE,
+        0,
+        "precondition CD11 : le profil decode ne doit pas avoir lecture/execution"
+    );
+    let eff_all_app = effective_rights_for_all_app_packages(&blocked_exe);
+    assert_eq!(
+        eff_all_app & READ_OR_EXECUTE,
+        0,
+        "precondition CD11 : ALL APPLICATION PACKAGES ne doit pas avoir lecture/execution"
+    );
+    let dir_dacl_before = read_dacl_sddl(&blocked_dir);
+    let exe_dacl_before = read_dacl_sddl(&blocked_exe);
 
     let spec = ChildSpec {
-        exe: blocked_exe,
+        exe: blocked_exe.clone(),
         args: vec!["--luid".into(), "1".into()],
         work_dir: None,
         policies: Policies::STRICT,
@@ -171,8 +203,10 @@ fn decode_child_in_unreadable_portable_folder_is_refused_fail_closed() {
     };
     let err = supervisor().spawn(&spec, Peer::Decode, Timeouts::default()).expect_err("CD8/CD11 : refus attendu");
     assert_eq!(err, SpawnError::ExecutableUnreadableByAppContainer, "CD11 : erreur typee attendue, recu {err:?}");
-    let dacl_after = read_dacl_sddl(&blocked_dir);
-    assert_eq!(dacl_before, dacl_after, "CD11 : la DACL ne doit jamais etre modifiee");
+    let dir_dacl_after = read_dacl_sddl(&blocked_dir);
+    let exe_dacl_after = read_dacl_sddl(&blocked_exe);
+    assert_eq!(dir_dacl_before, dir_dacl_after, "CD11 : la DACL du dossier ne doit jamais etre modifiee");
+    assert_eq!(exe_dacl_before, exe_dacl_after, "CD11 : la DACL de l'executable ne doit jamais etre modifiee");
     assert!(!err.to_string().contains("ZZ-TEST-decode-portable-bloque"), "CD11 : aucun chemin dans l'erreur");
 
     let _ = fs::remove_dir_all(&blocked_dir);
