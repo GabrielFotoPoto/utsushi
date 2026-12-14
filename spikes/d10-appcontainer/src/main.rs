@@ -31,7 +31,7 @@ use crate::launch::{
 };
 use crate::sec_probe::inspect_process_token;
 use crate::stats::{
-    MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
+    BenchVerdictKind, MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
     MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS, MIN_PAIRED_SEEK_RUNS, PairedSeekRun,
     PlaybackStats, SEEK_30_TARGET, SeekLeakAssessment, SeekSamplePoint, Summary, VideoVerdict, classify_video_verdict,
     compute_bench_verdict, cpu_within_threshold, evaluate_paired_seek_30_leaks, evaluate_paired_seek_leaks,
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         return run_child(&args[1..]);
     }
     match run_parent(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(verdict) => ExitCode::from(verdict.exit_code()),
         Err(e) => {
             eprintln!("ERREUR: {e}");
             ExitCode::FAILURE
@@ -274,7 +274,7 @@ struct VideoBenchResult {
     seek_leak_300: SeekLeakAssessment,
 }
 
-fn run_parent(args: &[String]) -> Result<(), String> {
+fn run_parent(args: &[String]) -> Result<BenchVerdictKind, String> {
     let mut videos_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -442,9 +442,9 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_file(&hot_exe);
 
     let verdict_refs: Vec<(&str, VideoVerdict)> = video_verdicts.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-    let (_, verdict_line) = compute_bench_verdict(base_ok, &verdict_refs);
+    let (verdict_kind, verdict_line) = compute_bench_verdict(base_ok, &verdict_refs);
     println!("\n=== VERDICT D10.0 : {verdict_line} ===");
-    Ok(())
+    Ok(verdict_kind)
 }
 
 fn run_security_probe(

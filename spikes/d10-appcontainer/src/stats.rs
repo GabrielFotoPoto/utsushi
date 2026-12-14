@@ -95,6 +95,18 @@ pub enum BenchVerdictKind {
     NoGo,
 }
 
+impl BenchVerdictKind {
+    /// Code de sortie du banc `--bench` : 0 uniquement pour GO ou GO limite ;
+    /// non nul pour NON CONCLUANT (controle obligatoire 30 seeks) ou NO-GO.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Go | Self::GoLimited => 0,
+            Self::NoGo => 1,
+            Self::Inconclusive => 2,
+        }
+    }
+}
+
 pub fn classify_video_verdict(thresholds_ok: bool, leak_30: LeakStatus, leak_300: LeakStatus) -> VideoVerdict {
     if !thresholds_ok || leak_30 == LeakStatus::Fail || leak_300 == LeakStatus::Fail {
         VideoVerdict::Fail
@@ -661,5 +673,35 @@ mod tests {
         assert_eq!(kind, BenchVerdictKind::NoGo);
         let (kind, _) = compute_bench_verdict(true, &[]);
         assert_eq!(kind, BenchVerdictKind::NoGo);
+    }
+
+    #[test]
+    fn bench_verdict_exit_code_is_zero_only_for_go_and_go_limited() {
+        assert_eq!(BenchVerdictKind::Go.exit_code(), 0);
+        assert_eq!(BenchVerdictKind::GoLimited.exit_code(), 0);
+        assert_ne!(BenchVerdictKind::Inconclusive.exit_code(), 0);
+        assert_ne!(BenchVerdictKind::NoGo.exit_code(), 0);
+
+        // Endurance 300 seeks HEVC 4K non concluante -> GO limite -> code 0.
+        let (kind, _) = compute_bench_verdict(
+            true,
+            &[
+                ("h264_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_4k.mp4", VideoVerdict::Extra300Inconclusive),
+            ],
+        );
+        assert_eq!(kind.exit_code(), 0);
+
+        // Controle obligatoire 30 seeks non concluant -> code non nul.
+        let (kind, _) = compute_bench_verdict(
+            true,
+            &[("h264_1080p.mp4", VideoVerdict::Ok), ("hevc_4k.mp4", VideoVerdict::Required30Inconclusive)],
+        );
+        assert_ne!(kind.exit_code(), 0);
+
+        // NO-GO -> code non nul.
+        let (kind, _) = compute_bench_verdict(true, &[("hevc_4k.mp4", VideoVerdict::Fail)]);
+        assert_ne!(kind.exit_code(), 0);
     }
 }
