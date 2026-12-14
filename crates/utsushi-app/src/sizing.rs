@@ -1,0 +1,124 @@
+//! Branchement de `ratio` sur `WM_SIZING` (issue #128) : pendant un glissement à la souris, la fenêtre garde le ratio
+//! de la vidéo ; Maj maintenue, la forme est libre (l'image garde son ratio, avec des bandes noires).
+//!
+//! Aucune touche n'est envoyée et aucun focus n'est pris : l'état de Maj est lu (`GetKeyState`), rien n'est simulé.
+//! Sans vidéo, en plein écran ou en vue minimale, le message passe tel quel. Windows seulement (le crate l'est déjà).
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::mem::size_of;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, WM_SIZING};
+
+use crate::placement::MIN_SIZE;
+use crate::ratio::{Constraint, Edge, constrain};
+
+/// Identifiant de notre sous-classe, propre à ce module.
+const SUBCLASS_ID: usize = 0x0128;
+
+#[derive(Debug, Clone, Copy)]
+struct State {
+    /// Ratio d'affichage de la vidéo ouverte (largeur, hauteur), `None` sans vidéo.
+    aspect: Option<(u32, u32)>,
+    /// Plein écran ou vue minimale : le ratio n'est pas imposé.
+    suspended: bool,
+    /// La fenêtre fille de la vidéo : sa taille donne la zone vidéo, donc ce que la fenêtre ajoute autour.
+    video: isize,
+}
+
+thread_local! {
+    // Le fil de l'interface est le seul à recevoir `WM_SIZING` et à mettre à jour l'état.
+    static STATE: Cell<State> = const { Cell::new(State { aspect: None, suspended: false, video: 0 }) };
+}
+
+/// Branche la sous-classe sur la fenêtre principale ; `video` est la fenêtre fille de la vidéo.
+pub fn install(main: HWND, video: isize) {
+    STATE.with(|state| state.set(State { video, ..state.get() }));
+    // SAFETY : `main` est la fenêtre principale, vivante et créée sur ce fil ; la procédure est une `extern "system"`
+    // de ce module et n'utilise aucune donnée de référence. Un échec laisse le redimensionnement libre.
+    let _ = unsafe { SetWindowSubclass(main, Some(subclass_proc), SUBCLASS_ID, 0) };
+}
+
+/// Le ratio de la vidéo ouverte (`None` : plus de vidéo, redimensionnement libre).
+pub fn set_aspect(aspect: Option<(u32, u32)>) {
+    let aspect = aspect.filter(|(width, height)| *width > 0 && *height > 0);
+    STATE.with(|state| state.set(State { aspect, ..state.get() }));
+}
+
+/// Plein écran ou vue minimale : le ratio n'est pas imposé.
+pub fn set_suspended(suspended: bool) {
+    STATE.with(|state| state.set(State { suspended, ..state.get() }));
+}
+
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_SIZING {
+        // SAFETY : pour `WM_SIZING`, `lparam` pointe sur le `RECT` de la fenêtre, valide pendant ce message.
+        unsafe { adjust(hwnd, wparam, lparam) };
+    }
+    // SAFETY : on passe le message inchangé à la procédure suivante de la chaîne.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Ajuste le rectangle proposé. Toute lecture qui échoue laisse le rectangle tel que Windows l'a proposé.
+///
+/// # Safety
+/// `lparam` doit pointer sur le `RECT` d'un `WM_SIZING` en cours.
+unsafe fn adjust(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let state = STATE.with(Cell::get);
+    let Some(aspect) = state.aspect.filter(|_| !state.suspended) else { return };
+    // SAFETY : lecture de l'état de Maj, sans effet de bord (rien n'est envoyé à une autre fenêtre).
+    if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
+        return;
+    }
+    let Some(edge) = Edge::from_wmsz(wparam.0) else { return };
+    let proposed = lparam.0 as *mut RECT;
+    if proposed.is_null() {
+        return;
+    }
+    // SAFETY : voir la section Safety de la fonction.
+    let rect = unsafe { &mut *proposed };
+    let Some(constraint) = constraint_for(hwnd, &state, aspect, *rect) else { return };
+    let (left, top, right, bottom) = constrain((rect.left, rect.top, rect.right, rect.bottom), edge, constraint);
+    *rect = RECT { left, top, right, bottom };
+}
+
+/// Ce que la fenêtre ajoute autour de la zone vidéo, le minimum et la zone de travail de l'écran voisin.
+fn constraint_for(hwnd: HWND, state: &State, aspect: (u32, u32), proposed: RECT) -> Option<Constraint> {
+    let video = HWND(state.video as *mut _);
+    let (mut window, mut zone, mut client) = (RECT::default(), RECT::default(), RECT::default());
+    // SAFETY : fenêtres vivantes de ce processus ; les `RECT` sont locaux.
+    unsafe {
+        GetWindowRect(hwnd, &mut window).ok()?;
+        GetWindowRect(video, &mut zone).ok()?;
+        GetClientRect(hwnd, &mut client).ok()?;
+    }
+    let size = |rect: RECT| (rect.right - rect.left, rect.bottom - rect.top);
+    let (window_size, zone_size, client_size) = (size(window), size(zone), size(client));
+    // Zone vidéo non placée (taille nulle) : on ne sait pas ce qui l'entoure, pas de ratio.
+    if zone_size.0 <= 0 || zone_size.1 <= 0 {
+        return None;
+    }
+    let chrome = (u32::try_from(window_size.0 - zone_size.0).ok()?, u32::try_from(window_size.1 - zone_size.1).ok()?);
+    // La taille minimale de `placement` est celle de la zone intérieure : on y ajoute le cadre.
+    let frame = (window_size.0 - client_size.0, window_size.1 - client_size.1);
+    let min = (MIN_SIZE.0 + u32::try_from(frame.0).ok()?, MIN_SIZE.1 + u32::try_from(frame.1).ok()?);
+    let mut info = MONITORINFO { cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?, ..Default::default() };
+    // SAFETY : rectangle local, écran donné par le système, `info` locale et sa taille annoncée.
+    let found = unsafe { GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &mut info) };
+    if !found.as_bool() {
+        return None;
+    }
+    let work = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom);
+    Some(Constraint { aspect, chrome, min, work })
+}

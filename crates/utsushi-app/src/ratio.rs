@@ -1,0 +1,209 @@
+//! Ratio de la vidéo pendant le redimensionnement à la souris (issue #128) : calcul pur du rectangle de la fenêtre,
+//! sans écran ni appel système, donc testable. `sizing` le branche sur `WM_SIZING`.
+//!
+//! Tout est en pixels physiques, en rectangle de bords (gauche, haut, droite, bas) comme `WM_SIZING`. Le ratio
+//! porte sur la **zone vidéo** : la fenêtre moins `chrome` (cadre, barre de commandes, ligne d'état).
+
+/// Bords du rectangle : gauche, haut, droite, bas.
+pub type Edges = (i32, i32, i32, i32);
+
+/// Le bord ou le coin tiré (valeurs `WMSZ_*` de Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Edge {
+    /// Convertit le paramètre `WPARAM` de `WM_SIZING` ; `None` pour une valeur inconnue (le rectangle reste intact).
+    pub fn from_wmsz(value: usize) -> Option<Self> {
+        Some(match value {
+            1 => Self::Left,
+            2 => Self::Right,
+            3 => Self::Top,
+            4 => Self::TopLeft,
+            5 => Self::TopRight,
+            6 => Self::Bottom,
+            7 => Self::BottomLeft,
+            8 => Self::BottomRight,
+            _ => return None,
+        })
+    }
+
+    const fn moves_left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    const fn moves_top(self) -> bool {
+        matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+
+    const fn is_corner(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight)
+    }
+
+    /// Gauche et droite font varier la largeur ; haut et bas, la hauteur.
+    const fn drives_width(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// Ce qu'il faut savoir pour tenir le ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Constraint {
+    /// Ratio d'affichage de la vidéo : largeur, hauteur.
+    pub aspect: (u32, u32),
+    /// Ce que la fenêtre ajoute à la zone vidéo : largeur et hauteur (cadre, barres).
+    pub chrome: (u32, u32),
+    /// Taille minimale de la fenêtre entière.
+    pub min: (u32, u32),
+    /// Zone de travail de l'écran (gauche, haut, droite, bas) : la fenêtre n'en dépasse pas la taille.
+    pub work: Edges,
+}
+
+/// Le rectangle à imposer pour `proposed` quand on tire `edge`, en gardant le ratio de la zone vidéo.
+/// Le bord opposé (ou le coin opposé) ne bouge pas. Un ratio nul laisse `proposed` tel quel.
+pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
+    let (aw, ah) = (i64::from(c.aspect.0), i64::from(c.aspect.1));
+    if aw == 0 || ah == 0 {
+        return proposed;
+    }
+    let (cw, ch) = (i64::from(c.chrome.0), i64::from(c.chrome.1));
+    let width = i64::from(proposed.2) - i64::from(proposed.0);
+    let height = i64::from(proposed.3) - i64::from(proposed.1);
+
+    // Largeur de la zone vidéo visée : un bord de côté suit la largeur, haut et bas la hauteur, un coin la plus grande.
+    let from_width = width - cw;
+    let from_height = ceil_div((height - ch) * aw, ah);
+    let wanted = if edge.drives_width() {
+        from_width
+    } else if edge.is_corner() {
+        from_width.max(from_height)
+    } else {
+        from_height
+    };
+
+    // Bornes de la largeur vidéo : le minimum de la fenêtre dans les deux sens, la zone de travail dans les deux sens.
+    let min_video = (i64::from(c.min.0) - cw).max(ceil_div((i64::from(c.min.1) - ch) * aw, ah)).max(1);
+    let work_width = i64::from(c.work.2) - i64::from(c.work.0);
+    let work_height = i64::from(c.work.3) - i64::from(c.work.1);
+    let max_video = (work_width - cw).min((work_height - ch) * aw / ah);
+    let video_width = wanted.clamp(min_video, max_video.max(min_video));
+    let video_height = ceil_div(video_width * ah, aw);
+
+    let (new_width, new_height) = (video_width + cw, video_height + ch);
+    let left = if edge.moves_left() { i64::from(proposed.2) - new_width } else { i64::from(proposed.0) };
+    let top = if edge.moves_top() { i64::from(proposed.3) - new_height } else { i64::from(proposed.1) };
+    (clamp_i32(left), clamp_i32(top), clamp_i32(left + new_width), clamp_i32(top + new_height))
+}
+
+/// Division entière arrondie vers le haut : la hauteur ne rogne jamais l'image.
+fn ceil_div(numerator: i64, denominator: i64) -> i64 {
+    numerator.div_euclid(denominator) + i64::from(numerator.rem_euclid(denominator) != 0)
+}
+
+fn clamp_i32(value: i64) -> i32 {
+    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Zone vidéo 16:9, cadre et barres : 16 pixels de large, 100 de haut ; minimum 656 x 420 ; écran 1920 x 1040.
+    fn sixteen_nine() -> Constraint {
+        Constraint { aspect: (16, 9), chrome: (16, 100), min: (656, 420), work: (0, 0, 1920, 1040) }
+    }
+
+    fn video_of(rect: Edges, c: Constraint) -> (i64, i64) {
+        (i64::from(rect.2 - rect.0) - i64::from(c.chrome.0), i64::from(rect.3 - rect.1) - i64::from(c.chrome.1))
+    }
+
+    fn keeps_ratio(rect: Edges, c: Constraint) -> bool {
+        let (vw, vh) = video_of(rect, c);
+        (vw * 9 - vh * 16).abs() < 16
+    }
+
+    #[test]
+    fn given_a_16_9_video_when_the_right_edge_is_dragged_then_the_height_follows_to_keep_16_9() {
+        let c = sixteen_nine();
+        let result = constrain((100, 50, 100 + 1616, 50 + 676), Edge::Right, c);
+        assert_eq!(video_of(result, c), (1600, 900));
+        assert_eq!((result.0, result.1), (100, 50), "le coin haut gauche ne bouge pas");
+    }
+
+    #[test]
+    fn given_a_16_9_video_when_the_bottom_edge_is_dragged_then_the_width_follows() {
+        let c = sixteen_nine();
+        let result = constrain((0, 0, 800, 100 + 450), Edge::Bottom, c);
+        assert_eq!(video_of(result, c), (800, 450));
+    }
+
+    #[test]
+    fn given_the_left_edge_when_dragged_then_the_right_and_top_edges_stay() {
+        let c = sixteen_nine();
+        let result = constrain((300, 50, 1316, 50 + 100 + 450), Edge::Left, c);
+        assert_eq!((result.1, result.2), (50, 1316));
+        assert_eq!(video_of(result, c), (1000, 563)); // 1000 x 9 / 16 = 562,5 : arrondi vers le haut
+    }
+
+    #[test]
+    fn given_a_corner_when_dragged_then_the_size_follows_the_ratio_and_the_opposite_corner_stays() {
+        let c = sixteen_nine();
+        let result = constrain((200, 100, 1000, 600), Edge::TopLeft, c);
+        assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
+        assert_eq!((result.2, result.3), (1000, 600), "le coin bas droit ne bouge pas");
+    }
+
+    #[test]
+    fn given_a_corner_dragged_beyond_the_work_area_when_constrained_then_the_window_never_exceeds_it() {
+        let c = sixteen_nine();
+        let result = constrain((0, 0, 5000, 4000), Edge::BottomRight, c);
+        assert!(result.2 - result.0 <= 1920 && result.3 - result.1 <= 1040, "{result:?}");
+        assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
+    }
+
+    #[test]
+    fn given_the_minimum_reached_when_the_user_shrinks_more_then_the_window_stays_at_the_minimum_with_the_ratio() {
+        let c = sixteen_nine();
+        for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom, Edge::TopLeft, Edge::BottomRight] {
+            let result = constrain((0, 0, 100, 80), edge, c);
+            assert!(result.2 - result.0 >= 656 && result.3 - result.1 >= 420, "{edge:?} : {result:?}");
+            assert!(keeps_ratio(result, c), "{edge:?} : {:?}", video_of(result, c));
+        }
+    }
+
+    #[test]
+    fn given_an_invalid_aspect_when_constrained_then_the_rectangle_is_left_alone() {
+        let c = Constraint { aspect: (0, 9), ..sixteen_nine() };
+        assert_eq!(constrain((1, 2, 300, 400), Edge::Right, c), (1, 2, 300, 400));
+    }
+
+    #[test]
+    fn given_a_portrait_video_when_the_right_edge_is_dragged_then_the_height_grows_faster_than_the_width() {
+        let c = Constraint { aspect: (9, 16), work: (0, 0, 1920, 1440), ..sixteen_nine() };
+        let result = constrain((0, 0, 16 + 720, 700), Edge::Right, c);
+        assert_eq!(video_of(result, c), (720, 1280)); // 720 x 16 / 9 = 1280 : arrondi vers le haut
+    }
+
+    #[test]
+    fn given_the_wmsz_values_when_converted_then_known_edges_map_and_unknown_ones_are_refused() {
+        assert_eq!(Edge::from_wmsz(1), Some(Edge::Left));
+        assert_eq!(Edge::from_wmsz(8), Some(Edge::BottomRight));
+        assert_eq!(Edge::from_wmsz(0), None);
+        assert_eq!(Edge::from_wmsz(9), None);
+    }
+
+    #[test]
+    fn given_a_work_area_smaller_than_the_minimum_when_constrained_then_it_does_not_panic() {
+        let c = Constraint { work: (0, 0, 300, 200), ..sixteen_nine() };
+        let result = constrain((0, 0, 400, 300), Edge::BottomRight, c);
+        assert!(result.2 - result.0 >= 656);
+    }
+}

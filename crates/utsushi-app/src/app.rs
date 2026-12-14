@@ -50,6 +50,7 @@ use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
+use crate::sizing;
 use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
@@ -264,6 +265,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
     // Cachée jusqu'à la première image : pendant l'ouverture, la zone montre l'interface.
     // SAFETY : fenêtre fille créée à l'instant sur ce fil.
     let _ = unsafe { ShowWindow(HWND(video.hwnd() as *mut _), SW_HIDE) };
+    sizing::install(main_hwnd, video.hwnd());
 
     let size = main.window().size();
     let queue: Arc<Mutex<VecDeque<Event>>> = Arc::default();
@@ -822,6 +824,7 @@ impl App {
     /// Ferme le fichier sans quitter le lecteur (C84) : la reprise est enregistrée comme à tout changement de fichier,
     /// le décodeur est arrêté, l'anti-veille libéré par le rafraîchissement, et la fenêtre revient à l'accueil.
     fn close_file(&self) {
+        sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
@@ -847,6 +850,7 @@ impl App {
         match event {
             Event::Started(started) => {
                 self.model.borrow_mut().started(started.duration_us);
+                sizing::set_aspect(Some((started.width, started.height)));
                 let resume = self.on_file_started(started.duration_us);
                 if let Some(target_us) = resume {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
@@ -1209,6 +1213,7 @@ impl App {
         main.set_playing(model.is_playing());
         main.set_fullscreen(model.is_fullscreen());
         main.set_minimal(model.is_minimal());
+        sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
         let (position, duration) = (model.position_us(), model.duration_us());
         main.set_position_seconds(seconds(position));
         main.set_duration_seconds(seconds(duration));
