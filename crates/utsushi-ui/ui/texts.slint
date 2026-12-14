@@ -89,7 +89,30 @@ export global Texts {
 
     // --- Retours a l'ecran (sous-lot 2.8) : `OsdMessage::kind` et sa valeur positive, mis en phrase par la fenetre de
     // superposition (`osd.slint`). Genre inconnu : texte vide, et la fenetre ne montre alors aucun bandeau.
+    // Une vitesse en pour cent, mise en nombre selon la langue : « 0,25 » en français, « 0.25 » en anglais, « 1 »,
+    // « 1,5 » ou « 1.5 », « 1,25 » ou « 1.25 » sans zéro inutile. Les pas de 1 % de la vitesse mesurée passent aussi.
+    public pure function speed-number(percent: int) -> string {
+        if (Math.mod(percent, 100) == 0) { return "" + Math.floor(percent / 100); }
+        if (Math.mod(percent, 10) == 0) {
+            return @tr("" => "{},{}", Math.floor(percent / 100), Math.mod(percent, 100) / 10);
+        }
+        return @tr("" => "{},{}", Math.floor(percent / 100), (Math.mod(percent, 100) < 10 ? "0" : "") + Math.mod(percent, 100));
+    }
+    public pure function speed-choice(percent: int) -> string {
+        return @tr("" => "{}x", speed-number(percent));
+    }
+    public pure function speed(rate: int) -> string {
+        return @tr("" => "Vitesse {}x", speed-number(rate));
+    }
+    public pure function speed-button(rate: int) -> string {
+        return @tr("" => "Vitesse : {}x", speed-number(rate));
+    }
+    public pure function limited(rate: int, requested: int) -> string {
+        return @tr("" => "Vitesse réelle {}x ({}x demandée)", speed-number(rate), speed-number(requested));
+    }
     public pure function osd(kind: string, amount: int) -> string {
+        if (kind == "rate") { return speed(amount); }
+        if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
         if (kind == "forward") { return @tr("" => "+{} s", amount); }
         if (kind == "back") { return @tr("" => "-{} s", amount); }
         if (kind == "debit") { return @tr("" => "Débit : {} kb/s", amount); }

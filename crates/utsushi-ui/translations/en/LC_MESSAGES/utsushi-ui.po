@@ -463,6 +463,24 @@ msgstr "Cannot open the location"
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "File Explorer could not show this file. The file stays open."
 
+msgid "Vitesse {}x"
+msgstr "Speed {}x"
+
+msgid "Vitesse réelle {}x ({}x demandée)"
+msgstr "Actual speed {}x ({}x requested)"
+
+msgid "Limite de vitesse : {}x"
+msgstr "Speed limit: {}x"
+
+msgid "Vitesse : {}x"
+msgstr "Speed: {}x"
+
+msgid "{},{}"
+msgstr "{}.{}"
+
+msgid "{}x"
+msgstr "{}x"
+
 msgid "Poser le repère A à la position courante"
 msgstr "Set marker A at the current position"
 

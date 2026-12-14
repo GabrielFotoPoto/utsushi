@@ -144,6 +144,7 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
             "play-pause",
             "preferences",
             "fullscreen",
+            "speed",
             "marker-a",
             "marker-b",
             "file-loop",
@@ -155,11 +156,11 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
     // Maj+Tab parcourt le même ordre à l'envers, depuis la fenêtre jusqu'au dernier arrêt.
     main.invoke_focus_window();
     let mut backwards = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         press_back_tab(main.window());
         backwards.push(focused_main(main));
     }
-    assert_eq!(backwards, ["end-action", "file-loop", "marker-b", "marker-a", "fullscreen"], "Maj+Tab");
+    assert_eq!(backwards, ["end-action", "file-loop", "marker-b", "marker-a", "speed", "fullscreen"], "Maj+Tab");
 
     // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
     main.set_screen(3);
@@ -182,6 +183,7 @@ fn keyboard_reaches_every_function(main: &MainWindow, wiring: &Wiring) {
         "play-pause",
         "preferences",
         "fullscreen",
+        "speed",
         "marker-a",
         "marker-b",
         "file-loop",
@@ -426,6 +428,7 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
             "play-pause",
             "preferences",
             "fullscreen",
+            "speed",
             "marker-a",
             "marker-b",
             "file-loop",
@@ -455,6 +458,7 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
             "play-pause",
             "preferences",
             "fullscreen",
+            "speed",
             "marker-a",
             "marker-b",
             "file-loop",
@@ -493,6 +497,7 @@ fn the_end_choice_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wi
             "play-pause",
             "preferences",
             "fullscreen",
+            "speed",
             "marker-a",
             "marker-b",
             "file-loop",

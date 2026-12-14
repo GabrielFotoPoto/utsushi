@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Lecture vidéo
+
+- Choix de la vitesse dans la barre et au clavier. Le lecteur annonce la vitesse effective, y compris quand le décodeur ne tient pas la vitesse demandée et que la lecture est ramenée à la vitesse mesurée, et rétablit 1x à chaque ouverture. Les vitesses s'écrivent selon la langue (0,25x en français, 0.25x en anglais). Aucun réglage enregistré.
+
 ### Corrections
 
 - Message du second lancement sans réponse de l'instance (suite de la PR #93, remarque du second avis) : « Le fichier n'a pas été ouvert » affirmait ce que le client ignore (l'instance a pu l'ouvrir) ; le message dit maintenant « Le fichier n'a peut-être pas été ouvert : réessayez dans un instant. ». Texte seulement (constante `single::NO_ANSWER_MESSAGE`, test sur sa formulation), code de sortie 3 et comportement inchangés. Aucune donnée, aucune dépendance.

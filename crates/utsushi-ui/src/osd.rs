@@ -12,9 +12,13 @@ use std::time::Duration;
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
-/// Un retour à l'écran. D'autres genres s'ajoutent ici (vitesse, volume : sous-lots 2.11, 2.13).
+/// Un retour à l'écran. D'autres genres s'ajoutent ici (volume : sous-lot 2.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsdMessage {
+    /// Vitesse choisie, en pour cent ; `bounded` quand la demande a été ramenée à 25 ou 400 (C71).
+    Rate { percent: i32, bounded: bool },
+    /// Vitesse réellement appliquée, en pour cent, parce que le décodeur ne tient pas la `requested` (C72).
+    Limited { percent: i32, requested: i32 },
     /// Un saut dans le temps, en secondes entières, signé : positif vers l'avant, négatif vers l'arrière.
     Skip { seconds: i64 },
     /// Débit vidéo courant, en kb/s ; `None` si le flux ne le déclare pas (2.16, C75).
@@ -36,6 +40,9 @@ impl OsdMessage {
     /// Identifiant stable du genre, traduit par `Texts.osd` (`ui/texts.slint`).
     pub fn kind(self) -> &'static str {
         match self {
+            Self::Rate { bounded: true, .. } => "bound",
+            Self::Rate { .. } => "rate",
+            Self::Limited { .. } => "limited",
             OsdMessage::Skip { seconds } if seconds > 0 => "forward",
             OsdMessage::Skip { .. } => "back",
             OsdMessage::Debit { kbps: Some(_) } => "debit",
@@ -46,6 +53,7 @@ impl OsdMessage {
     /// La valeur affichée, toujours positive (le signe est dans le genre) ; sans objet pour `debit-unknown`.
     pub fn amount(self) -> i32 {
         match self {
+            Self::Rate { percent, .. } | Self::Limited { percent, .. } => percent,
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
         }
