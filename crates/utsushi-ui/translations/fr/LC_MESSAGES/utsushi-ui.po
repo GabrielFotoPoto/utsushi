@@ -463,5 +463,89 @@ msgstr "Emplacement impossible à ouvrir"
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 
+msgid "Vitesse {}x"
+msgstr "Vitesse {}x"
+
+msgid "Vitesse réelle {}x ({}x demandée)"
+msgstr "Vitesse réelle {}x ({}x demandée)"
+
+msgid "Limite de vitesse : {}x"
+msgstr "Limite de vitesse : {}x"
+
+msgid "Vitesse : {}x"
+msgstr "Vitesse : {}x"
+
+msgid "{},{}"
+msgstr "{},{}"
+
+msgid "{}x"
+msgstr "{}x"
+
+msgid "Poser le repère A à la position courante"
+msgstr "Poser le repère A à la position courante"
+
+msgid "Poser le repère B à la position courante"
+msgstr "Poser le repère B à la position courante"
+
+msgid "Effacer les repères A et B"
+msgstr "Effacer les repères A et B"
+
+msgid "Boucle"
+msgstr "Boucle"
+
+msgid "Boucle du fichier"
+msgstr "Boucle du fichier"
+
+msgid "À la fin : quitter le lecteur"
+msgstr "À la fin : quitter le lecteur"
+
+msgid "À la fin de la lecture :"
+msgstr "À la fin de la lecture :"
+
+msgid "Rien"
+msgstr "Rien"
+
+msgid "Fichier suivant"
+msgstr "Fichier suivant"
+
+msgid "Fermer le fichier"
+msgstr "Fermer le fichier"
+
+msgid "Quitter le lecteur"
+msgstr "Quitter le lecteur"
+
+msgid "Non mémorisé : au prochain lancement l'action est « Rien ». « Quitter le lecteur » affiche un badge visible dans la ligne d'état."
+msgstr "Non mémorisé : au prochain lancement l'action est « Rien ». « Quitter le lecteur » affiche un badge visible dans la ligne d'état."
+
+msgid "Fin : Fichier suivant"
+msgstr "Fin : Fichier suivant"
+
+msgid "Fin : Fermer"
+msgstr "Fin : Fermer"
+
+msgid "Fin : Quitter"
+msgstr "Fin : Quitter"
+
+msgid "Fin : Rien"
+msgstr "Fin : Rien"
+
+msgid "Boucle A-B : {} à {}"
+msgstr "Boucle A-B : {} à {}"
+
+msgid "A : {}, B pas encore posé"
+msgstr "A : {}, B pas encore posé"
+
+msgid "B : {}, A pas encore posé"
+msgstr "B : {}, A pas encore posé"
+
+msgid "B ({}) doit être après A ({}). Les repères n'ont pas changé."
+msgstr "B ({}) doit être après A ({}). Les repères n'ont pas changé."
+
+msgid "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
+msgstr "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
+
+msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+msgstr "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+
 msgid "Lecture vidéo"
 msgstr "Lecture vidéo"

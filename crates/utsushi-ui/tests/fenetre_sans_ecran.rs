@@ -118,10 +118,12 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     clearing_the_recents_asks_first(&main);
     the_excluded_folders_section_is_driven_by_keys(&main);
     the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
+    the_end_choice_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&wiring);
     the_minimal_view_shows_the_video_alone_and_keeps_the_error_reachable(&main);
     languages_switch_hot_and_never_show_an_empty_text(&main);
     the_goto_texts_follow_the_language(&main);
+    the_loop_texts_follow_the_language(&main);
 }
 
 // --- C21 ---------------------------------------------------------------------------------------------------------
@@ -134,16 +136,31 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);
-    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"], "vidéo");
+    assert_eq!(
+        tab_cycle(main, 12),
+        [
+            "position",
+            "open",
+            "play-pause",
+            "preferences",
+            "fullscreen",
+            "speed",
+            "marker-a",
+            "marker-b",
+            "file-loop",
+            "end-action"
+        ],
+        "vidéo"
+    );
 
     // Maj+Tab parcourt le même ordre à l'envers, depuis la fenêtre jusqu'au dernier arrêt.
     main.invoke_focus_window();
     let mut backwards = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         press_back_tab(main.window());
         backwards.push(focused_main(main));
     }
-    assert_eq!(backwards, ["fullscreen", "preferences", "play-pause", "open", "position"], "Maj+Tab");
+    assert_eq!(backwards, ["end-action", "file-loop", "marker-b", "marker-a", "speed", "fullscreen"], "Maj+Tab");
 
     // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
     main.set_screen(3);
@@ -160,7 +177,18 @@ fn keyboard_reaches_every_function(main: &MainWindow, wiring: &Wiring) {
     // seek (flèches, Début, Fin), plein écran (F11), ouvrir (Ctrl+O), préférences (Ctrl+virgule).
     main.set_screen(2);
     wiring.model.borrow_mut().started(60_000_000);
-    for stop in ["position", "open", "play-pause", "preferences", "fullscreen"] {
+    for stop in [
+        "position",
+        "open",
+        "play-pause",
+        "preferences",
+        "fullscreen",
+        "speed",
+        "marker-a",
+        "marker-b",
+        "file-loop",
+        "end-action",
+    ] {
         main.invoke_focus_window();
         while focused_main(main) != stop {
             press(main.window(), Key::Tab);
@@ -390,8 +418,22 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
 
     // L'ordre de Tab : la position, puis la boîte, puis le reste de la barre.
     assert_eq!(
-        tab_cycle(main, 12),
-        ["position", "goto-field", "goto-go", "goto-cancel", "open", "play-pause", "preferences", "fullscreen"]
+        tab_cycle(main, 16),
+        [
+            "position",
+            "goto-field",
+            "goto-go",
+            "goto-cancel",
+            "open",
+            "play-pause",
+            "preferences",
+            "fullscreen",
+            "speed",
+            "marker-a",
+            "marker-b",
+            "file-loop",
+            "end-action"
+        ]
     );
 
     // « Annuler » ferme par l'action de la table, jamais par une touche lue ici.
@@ -408,8 +450,151 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
     // La boîte se ferme : le focus revient à la position (jamais perdu).
     main.set_goto_open(false);
     assert_eq!(focused_main(main), "position", "le focus revient à la position");
-    assert_eq!(tab_cycle(main, 10), ["position", "open", "play-pause", "preferences", "fullscreen"]);
+    assert_eq!(
+        tab_cycle(main, 12),
+        [
+            "position",
+            "open",
+            "play-pause",
+            "preferences",
+            "fullscreen",
+            "speed",
+            "marker-a",
+            "marker-b",
+            "file-loop",
+            "end-action"
+        ]
+    );
     main.set_screen(0);
+}
+
+/// Choix de l'action de fin (2.5, C21, maquette 3d) : l'option courante prend le focus à l'ouverture, Tab parcourt
+/// les quatre options, les flèches et Échap remontent à la table, Entrée et le clic appliquent par le même chemin,
+/// et la fermeture rend le focus à la position.
+fn the_end_choice_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: &Wiring) {
+    let picked = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let sink = picked.clone();
+    let model = wiring.model.clone();
+    main.on_end_choice_pick(move |index| {
+        sink.borrow_mut().push(index);
+        model.borrow_mut().pick_end_choice(usize::try_from(index).unwrap_or(0));
+    });
+    wiring.model.borrow_mut().started(60_000_000);
+    main.set_screen(2);
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::OpenEndChoice);
+    main.set_end_choice_open(true);
+    main.set_end_choice_index(0);
+    // Sans écran, rien ne dessine : un événement de pointeur fait créer la rangée (comme dans la boîte de 2.3).
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    assert_eq!(focused_main(main), "end-choice-0", "l'option courante prend le focus à l'ouverture");
+
+    // L'ordre de Tab : la barre, puis les quatre options.
+    assert_eq!(
+        tab_cycle(main, 20),
+        [
+            "position",
+            "open",
+            "play-pause",
+            "preferences",
+            "fullscreen",
+            "speed",
+            "marker-a",
+            "marker-b",
+            "file-loop",
+            "end-action",
+            "end-choice-0",
+            "end-choice-1",
+            "end-choice-2",
+            "end-choice-3"
+        ]
+    );
+
+    // Flèche droite : la sélection bouge et le focus la suit ; Entrée applique et ferme.
+    press(main.window(), Key::RightArrow);
+    assert_eq!(wiring.model.borrow().end_choice_index(), 1);
+    main.set_end_choice_index(1);
+    assert_eq!(focused_main(main), "end-choice-1", "le focus suit la sélection");
+    press(main.window(), Key::Return);
+    assert_eq!(wiring.model.borrow().end_action(), utsushi_ui::EndAction::NextFile);
+    assert!(!wiring.model.borrow().end_choice_open());
+    main.set_end_choice_open(false);
+    assert_eq!(focused_main(main), "position", "le focus revient à la position");
+
+    // Échap ferme sans changer l'action.
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::OpenEndChoice);
+    main.set_end_choice_open(true);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    press(main.window(), Key::RightArrow);
+    main.set_end_choice_index(i32::try_from(wiring.model.borrow().end_choice_index()).unwrap_or(0));
+    press(main.window(), Key::Escape);
+    assert!(!wiring.model.borrow().end_choice_open());
+    assert_eq!(wiring.model.borrow().end_action(), utsushi_ui::EndAction::NextFile, "Échap ne change rien");
+    main.set_end_choice_open(false);
+    assert_eq!(focused_main(main), "position");
+
+    // Le clic (ou Espace/Entrée sur l'option qui a le focus) passe par le programme, comme les touches.
+    picked.borrow_mut().clear();
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::OpenEndChoice);
+    main.set_end_choice_open(true);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    main.invoke_focus_window();
+    while focused_main(main) != "end-choice-3" {
+        press(main.window(), Key::Tab);
+    }
+    // Ctrl+Maj+Entrée est une action de la table (2.11) : le bouton qui a le focus ne l'avale pas.
+    wiring.received.borrow_mut().clear();
+    for modifier in [Key::Control, Key::Shift] {
+        main.window().dispatch_event(WindowEvent::KeyPressed { text: modifier.into() });
+    }
+    press(main.window(), Key::Return);
+    for modifier in [Key::Shift, Key::Control] {
+        main.window().dispatch_event(WindowEvent::KeyReleased { text: modifier.into() });
+    }
+    assert!(picked.borrow().is_empty(), "Ctrl+Maj+Entrée n'active pas l'option");
+    assert!(
+        wiring.received.borrow().iter().any(|received| *received == SharedString::from(Key::Return).as_str()),
+        "Ctrl+Maj+Entrée arrive à la table"
+    );
+    press(main.window(), Key::Return);
+    assert_eq!(*picked.borrow(), [3]);
+    assert_eq!(wiring.model.borrow().end_action(), utsushi_ui::EndAction::Quit);
+    main.set_end_choice_open(false);
+    wiring.model.borrow_mut().closed();
+    main.set_screen(0);
+}
+
+fn the_loop_texts_follow_the_language(main: &MainWindow) {
+    let texts = main.global::<Texts>();
+    Language::French.apply().expect("français");
+    assert_eq!(texts.get_file_loop(), "Boucle");
+    assert_eq!(texts.get_file_loop_badge(), "Boucle du fichier");
+    assert_eq!(texts.invoke_end_action_label(0), "Fin : Rien");
+    assert_eq!(texts.invoke_end_action_label(3), "Fin : Quitter");
+    assert_eq!(texts.invoke_ab_state("00:10".into(), "00:20".into(), true, true), "Boucle A-B : 00:10 à 00:20");
+    assert_eq!(texts.invoke_ab_state("00:10".into(), "".into(), true, false), "A : 00:10, B pas encore posé");
+    assert_eq!(texts.invoke_ab_state("".into(), "".into(), false, false), "");
+    assert_eq!(
+        texts.invoke_marker_error(1, "00:08".into(), "00:10".into()),
+        "B (00:08) doit être après A (00:10). Les repères n'ont pas changé."
+    );
+    assert_eq!(
+        texts.invoke_marker_error(3, "00:59".into(), "01:00".into()),
+        "A (00:59) est trop près de la fin (01:00) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+    );
+    Language::English.apply().expect("anglais");
+    assert_eq!(
+        texts.invoke_marker_error(3, "00:59".into(), "01:00".into()),
+        "A (00:59) is too close to the end (01:00): the loop cannot restart there. Markers unchanged."
+    );
+    assert_eq!(texts.get_file_loop(), "Loop");
+    assert_eq!(texts.invoke_end_action_label(3), "End: Quit");
+    assert_eq!(texts.invoke_ab_state("00:10".into(), "00:20".into(), true, true), "A-B loop: 00:10 to 00:20");
+    assert_eq!(
+        texts.invoke_marker_error(1, "00:08".into(), "00:10".into()),
+        "B (00:08) must be after A (00:10). Markers unchanged."
+    );
+    assert_eq!(texts.invoke_marker_error(0, "".into(), "".into()), "");
+    Language::French.apply().expect("français");
 }
 
 fn the_goto_texts_follow_the_language(main: &MainWindow) {

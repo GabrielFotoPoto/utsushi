@@ -2,6 +2,7 @@
 // Ce fichier est le seul de l'interface a lire des touches (activation du controle qui a le focus : Espace ou
 // Entree sur un bouton). Toutes les autres touches remontent a la fenetre, puis a la table d'actions (C39).
 import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
 
 // Quel controle a le focus clavier (nom du controle, "window" pour la fenetre, vide si aucun) : lu par les tests
 // de l'ordre de focus (C21) et par aucune autre logique. Un global par fenetre.
@@ -46,7 +47,9 @@ export component Button inherits Rectangle {
         accessible-enabled: root.enabled;
         accessible-action-default => { root.clicked(); }
         key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
+            // Entrée sans modificateur seulement : Ctrl+Maj+Entrée (2.11) et Alt+Entrée sont des actions de la table.
+            let plain = !event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta;
+            if (event.text == Key.Space || (event.text == Key.Return && plain)) {
                 root.clicked();
                 return accept;
             }
@@ -70,17 +73,25 @@ export component Button inherits Rectangle {
 }
 
 // Curseur de position : un clic ou un glisser-relacher demande un seek. Les fleches ne sont pas lues ici : elles
-// remontent a la table d'actions (reculer, avancer, debut, fin).
+// remontent a la table d'actions (reculer, avancer, debut, fin). Les reperes A et B (2.5) sont des traits verticaux
+// etiquetes par une lettre, avec la plage soulignee entre les deux (la forme et la lettre portent le sens).
 export component SeekBar inherits Rectangle {
     in property <float> maximum: 1;
     in property <float> value;
     in property <bool> enabled: true;
     in property <string> label;
     in property <string> name;
+    // Reperes A et B en secondes, -1 quand ils ne sont pas poses.
+    in property <float> marker-a: -1;
+    in property <float> marker-b: -1;
     callback seek-to(float);
     out property <bool> has-focus: fs.has-focus;
     changed has-focus => { Focus.current = root.has-focus ? root.name : (Focus.current == root.name ? "" : Focus.current); }
     public function take-focus() { fs.focus(); }
+
+    function ratio(time: float) -> float {
+        return root.maximum > 0 ? Math.clamp(time / root.maximum, 0, 1) : 0;
+    }
 
     height: Theme.control-height;
     min-width: 120px;
@@ -92,12 +103,48 @@ export component SeekBar inherits Rectangle {
         border-width: 1px;
         border-color: Theme.border;
         background: Theme.surface-raised;
+        if root.marker-a >= 0 && root.marker-b >= 0 && root.maximum > 0 : Rectangle {
+            x: parent.width * ratio(root.marker-a);
+            width: parent.width * (ratio(root.marker-b) - ratio(root.marker-a));
+            background: Theme.accent;
+            opacity: 0.35;
+        }
         Rectangle {
             x: 0px;
             width: root.maximum > 0 ? parent.width * Math.clamp(root.value / root.maximum, 0, 1) : 0px;
             border-radius: 4px;
             background: root.enabled ? Theme.accent : Theme.text-muted;
         }
+    }
+    if root.marker-a >= 0 && root.maximum > 0 : Rectangle {
+        x: root.width * ratio(root.marker-a) - 1px;
+        y: root.height / 2 - 8px;
+        width: 2px;
+        height: 16px;
+        background: Theme.text;
+    }
+    if root.marker-b >= 0 && root.maximum > 0 : Rectangle {
+        x: root.width * ratio(root.marker-b) - 1px;
+        y: root.height / 2 - 8px;
+        width: 2px;
+        height: 16px;
+        background: Theme.text;
+    }
+    if root.marker-a >= 0 && root.maximum > 0 : Text {
+        x: root.width * ratio(root.marker-a) - self.preferred-width / 2;
+        y: root.height / 2 + 8px;
+        text: Texts.marker-a-letter;
+        color: Theme.text;
+        font-size: Theme.font-size * 0.75;
+        accessible-role: none;
+    }
+    if root.marker-b >= 0 && root.maximum > 0 : Text {
+        x: root.width * ratio(root.marker-b) - self.preferred-width / 2;
+        y: root.height / 2 + 8px;
+        text: Texts.marker-b-letter;
+        color: Theme.text;
+        font-size: Theme.font-size * 0.75;
+        accessible-role: none;
     }
     fs := FocusScope {
         enabled: root.enabled;

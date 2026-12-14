@@ -6,18 +6,10 @@
 //!
 //! Code de sortie : 0 aucun défaut, 1 au moins un défaut ou un blocage, 2 mauvais arguments.
 
-#[cfg(windows)]
 fn main() {
     std::process::exit(cli::run(std::env::args().skip(1)));
 }
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("utsushi-fuzz : Windows seulement (les crates visées le sont).");
-    std::process::exit(2);
-}
-
-#[cfg(windows)]
 mod cli {
     use std::path::PathBuf;
     use std::time::Duration;

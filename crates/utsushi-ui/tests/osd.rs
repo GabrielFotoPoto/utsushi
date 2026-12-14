@@ -147,4 +147,39 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
     assert_eq!(texts.invoke_osd("forward".into(), 5), "+5 sec");
     assert_eq!(texts.invoke_osd("back".into(), 30), "-30 sec");
     Language::French.apply().expect("langue");
+
+    // C104 (2.11) : la vitesse est écrite avec la virgule en français et le point en anglais, jusque dans les neuf
+    // boutons de choix, le bouton de la barre et le message « vitesse réelle » de C72.
+    let rates = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+    let french = ["0,25x", "0,5x", "0,75x", "1x", "1,25x", "1,5x", "2x", "3x", "4x"];
+    let english = ["0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"];
+    for (rate, expected) in rates.into_iter().zip(french) {
+        assert_eq!(texts.invoke_speed_choice(rate), expected, "français, {rate} %");
+    }
+    assert_eq!(texts.invoke_speed_button(25), "Vitesse : 0,25x");
+    assert_eq!(texts.invoke_osd("rate".into(), 150), "Vitesse 1,5x");
+    assert_eq!(texts.invoke_osd("bound".into(), 400), "Limite de vitesse : 4x");
+    assert_eq!(texts.invoke_limited(137, 400), "Vitesse réelle 1,37x (4x demandée)");
+    assert_eq!(texts.invoke_limited(205, 400), "Vitesse réelle 2,05x (4x demandée)");
+    Language::English.apply().expect("langue");
+    for (rate, expected) in rates.into_iter().zip(english) {
+        assert_eq!(texts.invoke_speed_choice(rate), expected, "anglais, {rate} %");
+    }
+    assert_eq!(texts.invoke_speed_button(25), "Speed: 0.25x");
+    assert_eq!(texts.invoke_osd("rate".into(), 150), "Speed 1.5x");
+    assert_eq!(texts.invoke_osd("bound".into(), 25), "Speed limit: 0.25x");
+    assert_eq!(texts.invoke_limited(137, 400), "Actual speed 1.37x (4x requested)");
+    assert_eq!(texts.invoke_limited(205, 400), "Actual speed 2.05x (4x requested)");
+    // La fenêtre de superposition compose ce même texte : un genre « limited » dessine un bandeau, plus long que « rate ».
+    osd.set_kind("rate".into());
+    osd.set_amount(200);
+    let plain = draw(&osd, &stash, 640, 360);
+    osd.set_kind("limited".into());
+    osd.set_requested(400);
+    let limited = draw(&osd, &stash, 640, 360);
+    assert!(
+        limited.right_edge(20).unwrap() > plain.right_edge(20).unwrap(),
+        "le message « vitesse réelle » est montré, et plus long que « vitesse »"
+    );
+    Language::French.apply().expect("langue");
 }

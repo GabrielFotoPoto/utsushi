@@ -524,11 +524,28 @@ impl App {
                 }
             }
         });
+        self.main.on_choose_rate({
+            let weak = weak.clone();
+            move |rate| {
+                if let Some(app) = with_app(&weak) {
+                    let effects = app.model.borrow_mut().set_rate(rate);
+                    app.apply(effects);
+                }
+            }
+        });
         self.main.on_goto_submit({
             let weak = weak.clone();
             move |text| {
                 if let Some(app) = with_app(&weak) {
                     app.on_goto_submit(&text);
+                }
+            }
+        });
+        self.main.on_end_choice_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_end_choice_pick(index);
                 }
             }
         });
@@ -635,6 +652,12 @@ impl App {
         self.apply(effects);
     }
 
+    /// Clic sur une option du choix de fin (2.5, maquette 3d) : même chemin que les touches, par le modèle.
+    fn on_end_choice_pick(&self, index: i32) {
+        let effects = self.model.borrow_mut().pick_end_choice(usize::try_from(index).unwrap_or(0));
+        self.apply(effects);
+    }
+
     fn on_drop(&self, path: PathBuf) {
         let mut last = self.last_drop.get();
         let accepted = accept_drop(&mut last, Instant::now(), path);
@@ -663,6 +686,7 @@ impl App {
     fn apply(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
@@ -682,6 +706,7 @@ impl App {
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
                 Effect::CloseFile => self.close_file(),
+                Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
             }
         }
@@ -838,10 +863,15 @@ impl App {
                     engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
                 }
             }
-            Event::Position { us, serial } => self.model.borrow_mut().position(us, serial),
+            Event::Position { us, serial } => effects.extend(self.model.borrow_mut().position(us, serial)),
+            Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
             Event::Ended => {
-                self.model.borrow_mut().ended();
-                self.leave_current();
+                let ended = self.model.borrow_mut().ended();
+                // Boucle du fichier (C59) : le fichier n'est pas quitté, sa reprise n'est pas enregistrée.
+                if self.model.borrow().is_ended() {
+                    self.leave_current();
+                }
+                effects.extend(ended);
             }
             Event::Failed(error) => {
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
@@ -1184,18 +1214,35 @@ impl App {
         let right_text = model.right_time_text();
         main.set_duration_text(right_text.as_str().into());
         main.set_remaining(model.remaining());
+        main.set_rate(model.rate);
+        main.set_requested_rate(model.requested_rate);
         main.set_goto_open(model.goto_open());
         main.set_goto_duration_text(format_time(duration).into());
         let goto_error = model.goto_error();
         main.set_goto_error_code(goto_error.map_or(0, |error| error.kind.code()));
         main.set_goto_error_input(goto_error.map_or("", |error| error.input.as_str()).into());
         main.set_status(model.status().code());
+        // Boucles et action de fin (2.5) : les temps sont formats ici, l'interface les met en phrase.
+        main.set_marker_a_seconds(model.marker_a_us().map_or(-1.0, seconds));
+        main.set_marker_b_seconds(model.marker_b_us().map_or(-1.0, seconds));
+        main.set_marker_a_text(format_time(model.marker_a_us().unwrap_or(0)).into());
+        main.set_marker_b_text(format_time(model.marker_b_us().unwrap_or(0)).into());
+        let marker_error = model.marker_error();
+        main.set_marker_error_code(marker_error.map_or(0, |error| error.kind.code()));
+        main.set_marker_error_b_text(format_time(marker_error.map_or(0, |error| error.b_us)).into());
+        main.set_marker_error_ref_text(format_time(marker_error.map_or(0, |error| error.ref_us)).into());
+        main.set_file_loop(model.file_loop());
+        main.set_end_action(model.end_action().code());
+        main.set_end_choice_open(model.end_choice_open());
+        main.set_end_choice_index(i32::try_from(model.end_choice_index()).unwrap_or(0));
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.set_playing(model.is_playing());
             bar.set_position_seconds(seconds(position));
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
             bar.set_duration_text(right_text.as_str().into());
+            bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
+            bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
         }
         main.set_prefs_open(model.preferences_open());
         let covered = model.preferences_open() || model.notice_shown();
@@ -1601,6 +1648,14 @@ impl App {
     }
 
     // --- Fermeture --------------------------------------------------------------------------------------------------------------
+
+    /// Action de fin « quitter le lecteur » (2.5, C60) : fermeture normale, même chemin que le bouton de fermeture
+    /// de la fenêtre (position retenue, moteur arrêté, ressources libérées).
+    fn quit(&self) {
+        self.remember_window();
+        self.shutdown();
+        let _ = slint::quit_event_loop();
+    }
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
