@@ -40,6 +40,8 @@ pub struct Config {
 
 /// Ajoute au fichier `path` une ligne de diagnostic (code, endroit, `HRESULT` ; jamais de chemin ni de nom).
 /// Écrite **avant** l'annonce d'`Error` : le principal tue le fils dès qu'il la lit.
+/// Compilée uniquement sous la fonctionnalité de développement `dev-diag` (CD12).
+#[cfg(feature = "dev-diag")]
 fn write_diag(path: &std::path::Path, fail: &Fail) {
     use std::io::Write as _;
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -103,9 +105,12 @@ pub fn run(
     let mut decoder = Decoder { output, input: spawn_reader(input), luid: config.luid, active: None };
     let result = decoder.serve();
     if let Err(Exit::Failed(fail)) = &result {
+        #[cfg(feature = "dev-diag")]
         if let Some(path) = diag {
             write_diag(path, fail);
         }
+        #[cfg(not(feature = "dev-diag"))]
+        let _ = diag;
         // Au mieux : si le tube est déjà fermé, le principal sait déjà.
         let _ = write_message(decoder.output, &Message::Error { code: fail.code });
     }
@@ -362,6 +367,7 @@ mod tests {
         assert!((-7_000_000..=7_000_000).all(|pts| pts >= discard_threshold(SeekMode::Keyframe, 5)));
     }
 
+    #[cfg(feature = "dev-diag")]
     #[test]
     fn cd6_diag_file_output_never_contains_username_or_paths() {
         let diag_path = std::env::temp_dir().join(format!("ZZ-TEST-cd6-diag-{}.log", std::process::id()));

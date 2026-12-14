@@ -1,6 +1,6 @@
 # Lot D10 : cadrage du confinement AppContainer
 
-Statut : **cadrage validé** (2026-12-13), aucun code produit, aucune dépendance ajoutée. Document vivant, mis à jour par pull request.
+Statut : **D10.0 fusionné** (GO limité, #122), **D10.1 en revue** (#135), **D10.2 implémenté** (confinement `utsushi-decode.exe`, `--diag` derrière `dev-diag`, documentation à jour), aucune dépendance ajoutée. Document vivant, mis à jour par pull request.
 
 Méthode (`docs/METHODE.md`) : ce cadrage fixe l'intention, le périmètre, les capacités minimales, les risques, les seuils de performance, les critères GIVEN/WHEN/THEN (qui deviennent des tests), le hors périmètre, les alternatives écartées et un découpage en petits sous-lots vérifiés, précédé d'un micro-spike pour lever les inconnues bloquantes.
 

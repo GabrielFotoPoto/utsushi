@@ -531,14 +531,7 @@ impl Worker {
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
-        let spec = ChildSpec {
-            exe: self.config.decode_exe.clone(),
-            args: vec!["--luid".into(), format!("{luid:x}")],
-            work_dir: None,
-            policies: Policies::STRICT,
-            // Confinement AppContainer de `utsushi-decode` active en D10.2.
-            confinement: Confinement::Unconfined,
-        };
+        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
         let child = self
             .supervisor
             .spawn(&spec, Peer::Decode, self.config.timeouts)
@@ -644,14 +637,7 @@ impl Worker {
         if let Some(renderer) = &mut self.renderer {
             renderer.prepare_recycle().map_err(|e| map::kind_of_render(&e))?;
         }
-        let spec = ChildSpec {
-            exe: self.config.decode_exe.clone(),
-            args: vec!["--luid".into(), format!("{luid:x}")],
-            work_dir: None,
-            policies: Policies::STRICT,
-            // Confinement AppContainer de `utsushi-decode` active en D10.2.
-            confinement: Confinement::Unconfined,
-        };
+        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
         let child = self
             .supervisor
             .spawn(&spec, Peer::Decode, self.config.timeouts)
@@ -717,6 +703,18 @@ impl Worker {
             Stop::Kind(kind) => self.fail(kind),
             Stop::Render(error) => self.fail_render(&error),
         }
+    }
+}
+
+/// Descripteur commun de lancement de `utsushi-decode` (ouverture initiale et recyclage #131),
+/// confine sous le profil AppContainer dedie `utsushi.decode` (lot D10.2).
+fn decode_child_spec(exe: PathBuf, luid: u64) -> ChildSpec {
+    ChildSpec {
+        exe,
+        args: vec!["--luid".into(), format!("{luid:x}")],
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
     }
 }
 
@@ -1679,5 +1677,13 @@ mod recyclage_fils_tests {
         assert!(play.paused);
         assert!(play.eos);
         assert!(events.lock().expect("events").is_empty(), "aucune régression de Position ni doublon Ended");
+    }
+
+    #[test]
+    fn given_decode_child_spec_when_built_then_it_uses_decode_appcontainer_and_strict_policies() {
+        let spec = decode_child_spec(PathBuf::from(r"C:\Program Files\Utsushi\utsushi-decode.exe"), 0x185cd);
+        assert_eq!(spec.args, vec!["--luid", "185cd"]);
+        assert_eq!(spec.policies, Policies::STRICT);
+        assert_eq!(spec.confinement, Confinement::AppContainer(AppContainerProfile::DECODE));
     }
 }
