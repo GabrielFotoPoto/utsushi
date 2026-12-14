@@ -160,7 +160,7 @@ impl<P, H> PoolHold<P, H> {
 
     fn on_show(&mut self, presented: Presented, held: H) -> (Option<H>, Option<P>) {
         if presented == Presented::Skipped {
-            return (Some(held), None);
+            return (None, None);
         }
         let old_held = self.current.replace(held);
         let old_pool = self.preserved.take().map(|(p, _)| p);
@@ -181,9 +181,8 @@ impl<P, H> PoolHold<P, H> {
         if self.current.is_some() { self.current.as_mut() } else { self.preserved.as_mut().map(|(_, h)| h) }
     }
 
-    fn clear_frames(&mut self) -> Option<P> {
+    fn clear_current(&mut self) {
         self.current = None;
-        self.preserved.take().map(|(p, _)| p)
     }
 
     fn release_pool(&mut self) -> (Option<P>, Option<P>) {
@@ -487,12 +486,13 @@ impl Renderer {
     }
 
     /// À appeler **avant** d'émettre l'`Open` d'un seek (`docs/IPC.md`) : attend la fin de tout rendu en cours,
-    /// puis oublie toutes les images tenues, que le fils peut réécrire dès qu'il traite l'`Open`. L'écran reste
-    /// noir jusqu'à la première image de la nouvelle époque.
+    /// puis oublie les images du pool actif, que le fils peut réécrire dès qu'il traite l'`Open`. Hors recyclage,
+    /// l'écran reste noir jusqu'à la première image de la nouvelle époque ; pendant un recyclage, l'image
+    /// préservée de l'ancien fils reste affichée jusqu'à la première présentation réelle du nouveau fils.
     pub fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
         self.check_device()?;
         self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
-        self.hold.clear_frames();
+        self.hold.clear_current();
         self.retired.clear();
         self.redraw().map(drop)
     }
@@ -509,9 +509,11 @@ impl Renderer {
 
     /// Abandonne le pool (fin de session ou nouveau fichier) : le prochain `import_pool` est permis.
     pub fn release_pool(&mut self) -> Result<(), RenderError> {
-        self.quiesce_for_seek()?;
+        self.check_device()?;
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
         self.hold.release_pool();
-        Ok(())
+        self.retired.clear();
+        self.redraw().map(drop)
     }
 
     /// Relit l'image courante à la taille de la vidéo (vérification, tests) : la dessine hors écran avec le
@@ -722,9 +724,9 @@ mod tests {
         hold.import_pool("pool2");
 
         // Fenêtre occultée ou délai dépassé : `show` n'a rien présenté, l'ancien pool reste en place et l'image
-        // sautée est rendue immédiatement au décodeur.
+        // sautée n'est pas consommée ni rendue (le moteur la garde en file pour le prochain redessin).
         let (retired_skipped, old_pool) = hold.on_show(Presented::Skipped, 1);
-        assert_eq!(retired_skipped, Some(1));
+        assert_eq!(retired_skipped, None);
         assert_eq!(old_pool, None);
         assert_eq!(hold.redraw_source(), Some((&"pool1", &7, false)));
 
@@ -736,14 +738,17 @@ mod tests {
     }
 
     #[test]
-    fn given_preserved_pool_when_quiesced_then_everything_clears_to_black() {
+    fn given_preserved_pool_when_quiesced_for_seek_then_preserved_stays_and_release_pool_clears_to_black() {
         let mut hold: PoolHold<&str, u32> = PoolHold::default();
         hold.import_pool("pool1");
         hold.on_show(Presented::Yes, 3);
         hold.prepare_recycle();
         hold.import_pool("pool2");
-        let cleared_preserved = hold.clear_frames();
-        assert_eq!(cleared_preserved, Some("pool1"));
+        hold.clear_current();
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &3, false)));
+
+        let (active, preserved) = hold.release_pool();
+        assert_eq!((active, preserved), (Some("pool2"), Some("pool1")));
         assert_eq!(hold.redraw_source(), None);
     }
 }

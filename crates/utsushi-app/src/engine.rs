@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
 use utsushi_render::{
-    ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, SourceProcess, WindowTarget,
+    ColorSetting, Decision, Matrix, Pacer, PoolReport, Presented, Release, RenderError, Renderer, RendererConfig,
+    SourceProcess, WindowTarget,
 };
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
@@ -245,8 +246,68 @@ impl SeekState {
     }
 }
 
-struct Play {
-    child: Child,
+trait DecodeChild {
+    fn source_process(&self) -> SourceProcess<'_>;
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError>;
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError>;
+    fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError>;
+    fn fence_signaled(&mut self, value: u64);
+}
+
+impl DecodeChild for Child {
+    fn source_process(&self) -> SourceProcess<'_> {
+        SourceProcess::Child(self)
+    }
+
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
+        Child::open(self, file, epoch, start_us)
+    }
+
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+        Child::seek(self, epoch, mode, target_us)
+    }
+
+    fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError> {
+        Child::send(self, message)
+    }
+
+    fn fence_signaled(&mut self, value: u64) {
+        Child::fence_signaled(self, value);
+    }
+}
+
+trait VideoRenderer {
+    fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError>;
+    fn quiesce_for_seek(&mut self) -> Result<(), RenderError>;
+    fn fence_completed(&self) -> Option<u64>;
+    fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError>;
+    fn show(&mut self, slot: u32, fence_val: u64) -> Result<Presented, RenderError>;
+}
+
+impl VideoRenderer for Renderer {
+    fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
+        Renderer::import_pool(self, pool, source)
+    }
+
+    fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
+        Renderer::quiesce_for_seek(self)
+    }
+
+    fn fence_completed(&self) -> Option<u64> {
+        Renderer::fence_completed(self)
+    }
+
+    fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError> {
+        Renderer::take_releasable(self)
+    }
+
+    fn show(&mut self, slot: u32, fence_val: u64) -> Result<Presented, RenderError> {
+        Renderer::show(self, slot, fence_val)
+    }
+}
+
+struct Play<C = Child> {
+    child: C,
     _file: File,
     /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
     open_start_us: i64,
@@ -640,6 +701,7 @@ impl Worker {
 }
 
 /// Pourquoi la lecture s'arrête.
+#[derive(Debug)]
 enum Stop {
     Kind(ErrorKind),
     Render(RenderError),
@@ -666,8 +728,8 @@ impl From<utsushi_process::SendError> for Stop {
     }
 }
 
-impl Play {
-    fn on_message(&mut self, message: Message, renderer: &mut Renderer, sink: &Sink) -> Result<(), Stop> {
+impl<C: DecodeChild> Play<C> {
+    fn on_message(&mut self, message: Message, renderer: &mut impl VideoRenderer, sink: &Sink) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
                 self.child.open(&self._file, 1, self.open_start_us)?;
@@ -688,9 +750,9 @@ impl Play {
         }
     }
 
-    fn on_pool(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn on_pool(&mut self, pool: &PoolInit, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         map::check_pool(pool).map_err(Stop::Kind)?;
-        let report = renderer.import_pool(pool, SourceProcess::Child(&self.child))?;
+        let report = renderer.import_pool(pool, self.child.source_process())?;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
         if let Some(target) = self.seek.on_pool_ready() {
             return self.begin_seek(target, renderer);
@@ -698,7 +760,7 @@ impl Play {
         Ok(())
     }
 
-    fn on_frame(&mut self, frame: Frame, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn on_frame(&mut self, frame: Frame, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         if self.seeking {
             self.seeking = false;
             if let Some(next) = self.seek.on_seek_landed() {
@@ -712,7 +774,7 @@ impl Play {
         Ok(())
     }
 
-    fn on_eos(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn on_eos(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.eos = true;
         if self.seeking {
             self.seeking = false;
@@ -723,7 +785,7 @@ impl Play {
         Ok(())
     }
 
-    fn request_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn request_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         if let Some(target) = self.seek.request_seek(target_us) {
             return self.begin_seek(target, renderer);
         }
@@ -755,7 +817,7 @@ impl Play {
 
     /// Reprend la lecture libre. Si le décodeur a été figé en mode image par image (`Step`), un `Seek` précis à
     /// `last_shown_pts + 1` microseconde rouvre la lecture libre juste après l'image affichée.
-    fn request_resume(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn request_resume(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.paused = false;
         self.pending_steps = 0;
         self.show_one = false;
@@ -769,7 +831,7 @@ impl Play {
 
     /// Abandonne les textures tenues puis demande la nouvelle position au décodeur (C3 : il jette ses images
     /// antérieures à la cible, et le principal jette celles de l'époque précédente).
-    fn begin_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn begin_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         renderer.quiesce_for_seek()?;
         self.epoch = self.epoch.wrapping_add(1);
         // Un seek de l'utilisateur est précis (C3) ; le mode image clé servira aux grands sauts (lots suivants).
@@ -794,7 +856,7 @@ impl Play {
 
     /// Dit au superviseur jusqu'où le GPU est arrivé : le délai de 2 s de C13 court de l'arrivée d'un `FrameReady`
     /// à la fence atteinte, pas jusqu'à la présentation (une image peut attendre longtemps en pause).
-    fn confirm_fences(&mut self, renderer: &Renderer) {
+    fn confirm_fences(&mut self, renderer: &impl VideoRenderer) {
         if let Some(value) = renderer.fence_completed()
             && value > self.confirmed_fence
         {
@@ -804,7 +866,7 @@ impl Play {
     }
 
     /// Rend au décodeur les emplacements que le GPU a fini de lire.
-    fn release_done(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn release_done(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         for release in renderer.take_releasable()? {
             self.child.send(Message::FrameRelease {
                 epoch: self.epoch,
@@ -815,7 +877,13 @@ impl Play {
         Ok(())
     }
 
-    fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
+    fn present(
+        &mut self,
+        renderer: &mut impl VideoRenderer,
+        sink: &Sink,
+        serial: u32,
+        origin: Instant,
+    ) -> Result<(), Stop> {
         while let Some(frame) = self.queue.front().copied() {
             let stepping = self.paused && (self.show_one || self.pending_steps > 0);
             if self.paused && !stepping {
@@ -834,8 +902,10 @@ impl Play {
                     self.release(frame)?;
                 }
                 Decision::Show => {
+                    if renderer.show(frame.slot, frame.fence_val)? == Presented::Skipped {
+                        break;
+                    }
                     self.queue.pop_front();
-                    renderer.show(frame.slot, frame.fence_val)?;
                     let announce_step = if self.show_one {
                         self.show_one = false;
                         false
@@ -1160,5 +1230,216 @@ mod recyclage_fils_tests {
         assert_eq!(seek.on_seek_landed(), Some(30_000_000));
         assert_eq!(seek.on_seek_landed(), None);
         assert!(!seek.is_in_flight());
+    }
+
+    use std::sync::{Arc, Mutex};
+    use utsushi_ipc::{ColorMatrix, PixelFormat, PoolInit, Rotation};
+    use utsushi_render::{MatrixSource, ResolvedMatrix};
+
+    #[derive(Default)]
+    struct FakeChild {
+        sent: Vec<Message>,
+    }
+
+    impl DecodeChild for FakeChild {
+        fn source_process(&self) -> SourceProcess<'_> {
+            SourceProcess::Current
+        }
+
+        fn open(&mut self, _file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(Message::Open { epoch, file_handle: 0, start_us });
+            Ok(())
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(Message::Seek { epoch, mode, target_us });
+            Ok(())
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(message);
+            Ok(())
+        }
+
+        fn fence_signaled(&mut self, _value: u64) {}
+    }
+
+    struct FakeRenderer {
+        outcomes: VecDeque<Presented>,
+        preserved: bool,
+        has_current: bool,
+        black_draws: usize,
+        retired: Vec<Release>,
+    }
+
+    impl FakeRenderer {
+        fn new(outcomes: impl IntoIterator<Item = Presented>, preserved: bool) -> Self {
+            Self {
+                outcomes: outcomes.into_iter().collect(),
+                preserved,
+                has_current: false,
+                black_draws: 0,
+                retired: Vec::new(),
+            }
+        }
+    }
+
+    impl VideoRenderer for FakeRenderer {
+        fn import_pool(&mut self, pool: &PoolInit, _source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
+            Ok(PoolReport {
+                width: pool.width,
+                height: pool.height,
+                slots: pool.handles.len(),
+                matrix: ResolvedMatrix { matrix: Matrix::Bt709, source: MatrixSource::Stream },
+                full_range: pool.full_range,
+            })
+        }
+
+        fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
+            self.has_current = false;
+            if !self.has_current && !self.preserved {
+                self.black_draws += 1;
+            }
+            Ok(())
+        }
+
+        fn fence_completed(&self) -> Option<u64> {
+            None
+        }
+
+        fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError> {
+            Ok(std::mem::take(&mut self.retired))
+        }
+
+        fn show(&mut self, _slot: u32, _fence_val: u64) -> Result<Presented, RenderError> {
+            let outcome = self.outcomes.pop_front().unwrap_or(Presented::Yes);
+            if outcome == Presented::Yes {
+                self.has_current = true;
+                self.preserved = false;
+            }
+            Ok(outcome)
+        }
+    }
+
+    fn test_play(child: FakeChild, paused: bool) -> Play<FakeChild> {
+        let dir = std::env::temp_dir();
+        let file = File::open(dir.join("utsushi_fake_test_file")).unwrap_or_else(|_| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("utsushi_fake_test_file"))
+                .expect("fichier temporaire")
+        });
+        Play {
+            child,
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 60_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek: SeekState::new(),
+            seeking: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+        }
+    }
+
+    fn test_pool_init() -> PoolInit {
+        PoolInit {
+            epoch: 1,
+            luid: 1,
+            width: 640,
+            height: 360,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            pixel_format: PixelFormat::Nv12,
+            sar: None,
+            rotation: Rotation::Deg0,
+            handles: vec![2, 3],
+            fence: 1,
+            decoder: "fake".into(),
+        }
+    }
+
+    #[test]
+    fn given_paused_seek_when_show_is_skipped_then_frame_stays_queued_and_is_presented_on_next_redraw() {
+        let mut play = test_play(FakeChild::default(), true);
+        play.show_one = true;
+        play.announce_position = true;
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 12_000_000 });
+
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        let mut renderer = FakeRenderer::new([Presented::Skipped, Presented::Yes], true);
+        let origin = Instant::now();
+
+        // 1er appel : `Skipped`. L'image ne doit être ni consommée, ni annoncée, ni relâchée.
+        play.present(&mut renderer, &sink, 7, origin).expect("present 1");
+        assert!(play.show_one, "show_one doit rester actif après Skipped");
+        assert_eq!(play.queue.len(), 1, "l'image doit rester en file pour le prochain redessin");
+        assert!(events.lock().expect("events").is_empty(), "aucune position ne doit être annoncée sur Skipped");
+        assert!(renderer.preserved, "l'ancienne image préservée doit rester affichée");
+
+        // 2e appel : `Presented::Yes`. La première image du nouveau fils s'affiche et s'annonce enfin.
+        play.present(&mut renderer, &sink, 7, origin).expect("present 2");
+        assert!(!play.show_one);
+        assert!(play.queue.is_empty());
+        assert!(!renderer.preserved);
+        assert_eq!(play.last_shown_pts, Some(12_000_000));
+        assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 12_000_000, serial: 7 }]);
+    }
+
+    #[test]
+    fn given_recycling_child_when_seek_before_pool_init_then_pool_init_sends_ipc_seek_without_black() {
+        let mut play = test_play(FakeChild::default(), true);
+        play.seek.on_recycle();
+        play.seeking = true;
+
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        let mut renderer = FakeRenderer::new([Presented::Yes], true);
+
+        // `Command::Seek` pendant le recyclage (avant `PoolInit`) : mémorisé sans toucher au rendu.
+        play.request_seek(25_000_000, &mut renderer).expect("seek mémorisé");
+        assert!(play.child.sent.is_empty());
+        assert_eq!(renderer.black_draws, 0);
+        assert!(renderer.preserved);
+
+        // Arrivée de `PoolInit` du nouveau fils : envoi du message IPC `Seek` avec la cible, sans noir.
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink).expect("PoolInit");
+        assert_eq!(play.child.sent, vec![Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 25_000_000 }]);
+        assert_eq!(renderer.black_draws, 0, "aucun écran noir pendant le recyclage");
+        assert!(renderer.preserved, "l'image préservée reste jusqu'à la première image réelle");
+
+        // Première image du nouveau fils : présentée en pause, libère l'image préservée.
+        play.on_message(
+            Message::FrameReady { epoch: 2, slot: 0, fence_val: 1, pts_us: 25_000_000 },
+            &mut renderer,
+            &sink,
+        )
+        .expect("FrameReady");
+        play.present(&mut renderer, &sink, 9, Instant::now()).expect("present");
+        assert!(!renderer.preserved);
+        assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 25_000_000, serial: 9 }]);
     }
 }
