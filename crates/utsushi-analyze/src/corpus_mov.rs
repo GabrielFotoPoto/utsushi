@@ -122,18 +122,55 @@ fn build_hdlr(handler: &[u8; 4]) -> Vec<u8> {
     full_box(b"hdlr", 0, [0, 0, 0], &body)
 }
 
-fn build_stsd(spec: &SynthMovSpec) -> Vec<u8> {
+fn build_stsd_entry(spec: &SynthMovSpec) -> Vec<u8> {
     let mut visual = vec![0u8; 78];
     visual[24..26].copy_from_slice(&spec.width.to_be_bytes());
     visual[26..28].copy_from_slice(&spec.height.to_be_bytes());
     let cfg = mov_box(&spec.config_fourcc, &spec.config_bytes);
     visual.extend_from_slice(&cfg);
-    let entry = mov_box(&spec.codec_fourcc, &visual);
+    mov_box(&spec.codec_fourcc, &visual)
+}
 
+fn build_stsd(spec: &SynthMovSpec) -> Vec<u8> {
+    let entry = build_stsd_entry(spec);
     let mut body = Vec::with_capacity(4 + entry.len());
     body.extend_from_slice(&1u32.to_be_bytes());
     body.extend_from_slice(&entry);
     full_box(b"stsd", 0, [0, 0, 0], &body)
+}
+
+/// MOV valide avec deux descriptions `stsd` existantes et un `stsc` pointant sur `stsc_desc_idx`.
+pub fn multi_stsd_description_mov(stsc_desc_idx: u32) -> Vec<u8> {
+    let spec = SynthMovSpec { frame_count: 1, simple_edts_media_time: None, ..SynthMovSpec::default() };
+    let entry1 = build_stsd_entry(&spec);
+    let entry2 = build_stsd_entry(&spec);
+    let mut stsd_body = Vec::with_capacity(4 + entry1.len() + entry2.len());
+    stsd_body.extend_from_slice(&2u32.to_be_bytes());
+    stsd_body.extend_from_slice(&entry1);
+    stsd_body.extend_from_slice(&entry2);
+    let stsd = full_box(b"stsd", 0, [0, 0, 0], &stsd_body);
+
+    let ftyp = ftyp_mov();
+    let payload = [0u8, 0, 0, 8, 0x65, 0x88, 0x84, 0x21, 0, 0, 0, 0];
+    let mdat = mov_box(b"mdat", &payload);
+    let mdat_data = (ftyp.len() + 8) as u32;
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stsd);
+    stbl_payload.extend_from_slice(&build_stts(1, 1_000));
+    stbl_payload.extend_from_slice(&build_stsc_entries(&[(1, 1, stsc_desc_idx)]));
+    stbl_payload.extend_from_slice(&build_stsz(&[payload.len() as u32]));
+    stbl_payload.extend_from_slice(&build_stco_list(&[mdat_data]));
+    let minf = mov_box(b"minf", &mov_box(b"stbl", &stbl_payload));
+
+    let mut mdia_payload = build_mdhd(30_000, 1_000);
+    mdia_payload.extend_from_slice(&build_hdlr(b"vide"));
+    mdia_payload.extend_from_slice(&minf);
+    let trak = mov_box(b"trak", &mov_box(b"mdia", &mdia_payload));
+
+    let mut moov_payload = build_mvhd(30_000, 1_000);
+    moov_payload.extend_from_slice(&trak);
+    [ftyp, mdat, mov_box(b"moov", &moov_payload)].concat()
 }
 
 fn build_stts(frame_count: u32, frame_delta: u32) -> Vec<u8> {

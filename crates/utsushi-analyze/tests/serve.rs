@@ -139,3 +139,26 @@ fn given_un_hello_d_une_autre_version_when_serve_le_lit_then_il_annonce_son_hell
     assert!(matches!(result, Err(ServeError::Ipc(IpcError::UnsupportedVersion(99)))), "{result:?}");
     assert_eq!(sent(&output), [Message::Hello { role: Role::Analyze }]);
 }
+
+#[test]
+fn given_un_mov_valide_ou_fragmente_when_serve_le_lit_then_demux_puis_probe_ou_erreur() {
+    use utsushi_analyze::corpus_mov::{fragmented_mov_moof, reference_mov_h264};
+    use utsushi_ipc::Container;
+
+    let input = frames(&[hello_main(), open(7)]);
+    let mut output = Vec::new();
+    let result = serve(&mut input.as_slice(), &mut output, |_| Ok(Cursor::new(reference_mov_h264())));
+    assert!(result.is_ok(), "{result:?}");
+    let msgs = sent(&output);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0], Message::Hello { role: Role::Analyze });
+    assert!(matches!(&msgs[1], Message::Probe(info) if info.container == Container::Mov));
+
+    let mut output_frag = Vec::new();
+    let result_frag = serve(&mut input.as_slice(), &mut output_frag, |_| Ok(Cursor::new(fragmented_mov_moof())));
+    assert!(result_frag.is_ok(), "{result_frag:?}");
+    assert_eq!(
+        sent(&output_frag),
+        [Message::Hello { role: Role::Analyze }, Message::Error { code: ErrorCode::UnsupportedFormat }]
+    );
+}

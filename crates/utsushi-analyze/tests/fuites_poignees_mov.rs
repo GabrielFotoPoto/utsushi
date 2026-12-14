@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_file, reference_info};
-use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264};
-use utsushi_ipc::{Message, Peer, ProbeInfo, Role};
+use utsushi_analyze::corpus_mov::{SynthMovSpec, build_synth_mov, reference_mov_h264};
+use utsushi_ipc::{Container, Message, Peer, ProbeInfo, Role};
 use utsushi_process::{Child, ChildSpec, Event, Failure, Policies, Supervisor, Timeouts};
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -106,9 +106,20 @@ fn run_demux_file_cancel_cycle(mov_path: &Path) {
     drop(demux);
 }
 
-fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, mutated_mov: &File, healthy_mp4: &File) {
+fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, long_mov: &File, healthy_mp4: &File) {
     let mut cancelled = spawn(supervisor);
-    cancelled.open(mutated_mov, 1, 0).expect("Open MOV muté");
+    cancelled.open(long_mov, 1, 0).expect("Open MOV long");
+    // Preuve que le fils a ouvert MovDemuxer et démuxé au moins le premier paquet avant d'émettre Probe.
+    let probe_info = expect_probe(next(&mut cancelled));
+    assert_eq!(probe_info.container, Container::Mov);
+    // Preuve que le démux MOV est toujours activement en cours au moment exact de l'annulation :
+    // si le fils avait déjà terminé, next_event renverrait Event::Failed(Failure::Exited(0)).
+    assert_eq!(
+        cancelled.next_event(Duration::from_millis(5)),
+        None,
+        "le démux MOV dans le fils doit encore être en cours au moment de l'annulation"
+    );
+    assert!(cancelled.is_running(), "le fils doit encore tourner au moment de l'annulation");
     cancelled.stop();
     drop(cancelled);
 
@@ -123,9 +134,8 @@ fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, mutated_mov: &Fi
 fn cf2b_3_given_annulations_mov_et_fils_when_repetees_then_zero_fuite_poignee_et_principal_vivant() {
     let temp = Temp::new("cf2b-3");
     let mov_path = temp.write("ZZ-TEST-1080p.mov", &reference_mov_h264());
-    let mutated_sample =
-        mov_samples().into_iter().find(|s| s.name.contains("profondeur-36")).expect("cas profondeur-36");
-    let mutated_path = temp.write("ZZ-TEST-mute.mov", &mutated_sample.bytes);
+    let long_mov_bytes = build_synth_mov(&SynthMovSpec { frame_count: 60_000, ..SynthMovSpec::default() });
+    let long_mov_path = temp.write("ZZ-TEST-long.mov", &long_mov_bytes);
     let mp4_path = temp.write("ZZ-TEST-valide.mp4", &reference_file());
 
     // Phase 1 : annulations répétées de MovDemuxer sur vraies poignées OS (4 échauffement + 24 cycles).
@@ -144,32 +154,32 @@ fn cf2b_3_given_annulations_mov_et_fils_when_repetees_then_zero_fuite_poignee_et
     }
     let after_24_demux = stable_handle_count();
 
-    assert!(
-        after_12_demux <= baseline_demux,
-        "fuite de poignées MovDemuxer à 12 cycles : baseline={baseline_demux}, after_12={after_12_demux}"
+    assert_eq!(
+        after_12_demux, baseline_demux,
+        "delta de poignées MovDemuxer non nul à 12 cycles : baseline={baseline_demux}, after_12={after_12_demux}"
     );
-    assert!(
-        after_24_demux <= baseline_demux,
-        "fuite de poignées MovDemuxer à 24 cycles : baseline={baseline_demux}, after_24={after_24_demux}"
+    assert_eq!(
+        after_24_demux, baseline_demux,
+        "delta de poignées MovDemuxer non nul à 24 cycles : baseline={baseline_demux}, after_24={after_24_demux}"
     );
 
-    // Phase 2 : annulations de fils utsushi-analyze-child sur MOV muté + survie du principal (0 fuite).
+    // Phase 2 : annulations de fils utsushi-analyze-child en plein démux MOV + survie du principal (delta == 0).
     let supervisor = Supervisor::new().expect("job object");
-    let mutated_file = open_file(&mutated_path);
+    let long_mov_file = open_file(&long_mov_path);
     let healthy_file = open_file(&mp4_path);
 
     for _ in 0..4 {
-        run_child_cancel_and_survival_cycle(&supervisor, &mutated_file, &healthy_file);
+        run_child_cancel_and_survival_cycle(&supervisor, &long_mov_file, &healthy_file);
     }
     let baseline_child = stable_handle_count();
 
     for _ in 0..12 {
-        run_child_cancel_and_survival_cycle(&supervisor, &mutated_file, &healthy_file);
+        run_child_cancel_and_survival_cycle(&supervisor, &long_mov_file, &healthy_file);
     }
     let after_12_child = stable_handle_count();
 
-    assert!(
-        after_12_child <= baseline_child,
-        "fuite de poignées fils MOV à 12 cycles : baseline={baseline_child}, after_12={after_12_child}"
+    assert_eq!(
+        after_12_child, baseline_child,
+        "delta de poignées fils MOV non nul à 12 cycles : baseline={baseline_child}, after_12={after_12_child}"
     );
 }

@@ -34,6 +34,7 @@ pub enum DemuxError {
     FragmentedMov,
     UnsupportedEditList,
     UnsupportedCodec,
+    UnsupportedSampleDescription,
     InvalidBoxSize,
     BoxOverflow,
     BoxTooShort,
@@ -64,7 +65,8 @@ impl DemuxError {
             DemuxError::NotIsoBmff
             | DemuxError::FragmentedMov
             | DemuxError::UnsupportedEditList
-            | DemuxError::UnsupportedCodec => ErrorCode::UnsupportedFormat,
+            | DemuxError::UnsupportedCodec
+            | DemuxError::UnsupportedSampleDescription => ErrorCode::UnsupportedFormat,
             DemuxError::TooManyBoxes
             | DemuxError::NestingTooDeep
             | DemuxError::MoovTooLarge
@@ -98,7 +100,8 @@ impl fmt::Display for DemuxError {
             DemuxError::NotIsoBmff
             | DemuxError::FragmentedMov
             | DemuxError::UnsupportedEditList
-            | DemuxError::UnsupportedCodec => "ce format vidéo n'est pas pris en charge",
+            | DemuxError::UnsupportedCodec
+            | DemuxError::UnsupportedSampleDescription => "ce format vidéo n'est pas pris en charge",
             DemuxError::TooManyBoxes
             | DemuxError::NestingTooDeep
             | DemuxError::MoovTooLarge
@@ -711,6 +714,9 @@ impl<R: Read + Seek> Parser<R> {
         if entry_count == 0 {
             return Err(DemuxError::IncompleteSampleTable);
         }
+        if entry_count > MAX_DEMUX_BOXES {
+            return Err(DemuxError::TooManyBoxes);
+        }
 
         let mut pos = stsd.payload_start.checked_add(8).ok_or(DemuxError::BoxOverflow)?;
         let Some(entry) = self.next_box(&mut pos, stsd.end)? else {
@@ -753,6 +759,14 @@ impl<R: Read + Seek> Parser<R> {
             }
         }
         let codec_private = codec_private.ok_or(DemuxError::MissingCodecPrivate)?;
+        // Vérifie que les autres descriptions déclarées par entry_count existent réellement dans stsd.
+        let mut actual_entries = 1u32;
+        while actual_entries < entry_count {
+            let Some(_) = self.next_box(&mut pos, stsd.end)? else {
+                return Err(DemuxError::BoxTooShort);
+            };
+            actual_entries = actual_entries.saturating_add(1);
+        }
         Ok(Some((DemuxTrackInfo { codec, width, height, duration_us: 0, codec_private }, entry_count)))
     }
 
@@ -968,7 +982,8 @@ fn build_sample_index(
     // Validation stricte de stsc avant d'émettre les paquets :
     // - first_chunk commence à 1, strictement croissant, <= total_chunks ;
     // - samples_per_chunk > 0 ;
-    // - sample_description_index == 1 (seule la description 1 de stsd est analysée) et <= stsd_entry_count ;
+    // - sample_description_index dans 1..=stsd_entry_count (sinon table corrompue) ;
+    //   une description existante > 1 sort du périmètre mono-configuration (UnsupportedFormat) ;
     // - le nombre total d'échantillons couverts par tous les runs égale exactement stsz.len().
     let total_chunks = chunk_offsets.len();
     let mut total_stsc_samples = 0usize;
@@ -977,8 +992,11 @@ fn build_sample_index(
         if run.samples_per_chunk == 0 {
             return Err(DemuxError::IncompleteSampleTable);
         }
-        if run.sample_description_index != 1 || run.sample_description_index > stsd_entry_count {
+        if run.sample_description_index == 0 || run.sample_description_index > stsd_entry_count {
             return Err(DemuxError::IncompleteSampleTable);
+        }
+        if run.sample_description_index != 1 {
+            return Err(DemuxError::UnsupportedSampleDescription);
         }
         let first_chunk_0 = usize::try_from(run.first_chunk.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?)
             .map_err(|_| DemuxError::IncompleteSampleTable)?;

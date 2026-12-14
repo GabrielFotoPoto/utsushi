@@ -4,8 +4,8 @@ use std::io::Cursor;
 
 use utsushi_analyze::corpus_mov::{
     MovExpected, edts_multi_segment_mov, edts_rate_change_mov, fragmented_mov_moof, fragmented_mov_mvex,
-    inconsistent_table_mov_cases, mov_samples, out_of_mdat_mov_cases, reference_mov_h264, reference_mov_hevc,
-    unsupported_codec_mov,
+    inconsistent_table_mov_cases, mov_samples, multi_stsd_description_mov, out_of_mdat_mov_cases, reference_mov_h264,
+    reference_mov_hevc, unsupported_codec_mov,
 };
 use utsushi_analyze::{DemuxError, MovDemuxer};
 use utsushi_ipc::{Codec, ErrorCode};
@@ -204,6 +204,25 @@ fn given_tables_incoherentes_stts_ctts_stsc_when_ouvert_then_corrupt_media() {
             .unwrap_or_else(|| panic!("{name} devait être refusé pour table incohérente"));
         assert_eq!(err, DemuxError::IncompleteSampleTable, "{name}");
         assert_eq!(err.code(), ErrorCode::CorruptMedia, "{name}");
+    }
+}
+
+#[test]
+fn given_stsc_index_description_stsd_when_existant_ou_hors_bornes_then_unsupported_ou_corrupt() {
+    // Cas 1 : MOV valide avec 2 descriptions stsd existantes, stsc pointe sur la 2e -> UnsupportedFormat.
+    let err_existing = MovDemuxer::open(Cursor::new(multi_stsd_description_mov(2)))
+        .err()
+        .expect("une 2e description stsd existante doit renvoyer UnsupportedFormat");
+    assert_eq!(err_existing, DemuxError::UnsupportedSampleDescription);
+    assert_eq!(err_existing.code(), ErrorCode::UnsupportedFormat);
+
+    // Cas 2 : index hors bornes (0 ou > stsd_entry_count) -> CorruptMedia.
+    for (label, idx) in [("index-0", 0u32), ("index-3-hors-bornes", 3u32)] {
+        let err_oob = MovDemuxer::open(Cursor::new(multi_stsd_description_mov(idx)))
+            .err()
+            .unwrap_or_else(|| panic!("{label} devait échouer en CorruptMedia"));
+        assert_eq!(err_oob, DemuxError::IncompleteSampleTable, "{label}");
+        assert_eq!(err_oob.code(), ErrorCode::CorruptMedia, "{label}");
     }
 }
 

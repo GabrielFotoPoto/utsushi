@@ -290,11 +290,17 @@ mod tests {
                 assert!(!text.contains("ZZ-TEST") && !text.contains('\\') && !text.contains('/'), "{text}");
             }
 
-            // Vérifie la présence d'une traduction EN non vide dans le catalogue C104.
-            let expected_msgid = format!("msgid \"{title_fr}\"\nmsgstr \"");
-            let rest = po_en.split(&expected_msgid).nth(1).expect("traduction EN du titre C104 absente");
-            let title_en = rest.split('"').next().unwrap_or("");
-            assert!(!title_en.is_empty() && title_en != title_fr, "titre EN manquant pour {title_fr}");
+            // Vérifie la présence d'une traduction EN complète (titre + détail) dans le catalogue C104.
+            for (part, fr) in [("titre", title_fr), ("détail", detail_fr)] {
+                let expected_msgid = format!("msgid \"{fr}\"\nmsgstr \"");
+                let rest = po_en
+                    .split(&expected_msgid)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("traduction EN ({part}) C104 absente pour {fr}"));
+                let en = rest.split('"').next().unwrap_or("");
+                assert!(!en.is_empty() && en != fr, "traduction EN ({part}) manquante pour {fr}");
+                assert!(!en.contains("ZZ-TEST") && !en.contains('\\') && !en.contains('/'), "{en}");
+            }
         }
     }
 }
