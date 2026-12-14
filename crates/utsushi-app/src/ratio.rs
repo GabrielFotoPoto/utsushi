@@ -106,8 +106,11 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
     };
     let max_video = (room_width - cw).min((room_height - ch) * aw / ah);
     // La zone de travail prime sur le minimum : s'il n'y tient pas depuis le bord fixe, on prend la plus grande largeur
-    // qui tient (au moins 1, pour ne jamais produire une zone vidéo vide).
-    let max_video = max_video.max(1);
+    // qui tient. Si aucune zone vidéo d'au moins 1 ne tient (cadre et barres déjà trop grands), le ratio ne peut pas
+    // être tenu : la zone de travail prime encore, on renvoie le rectangle proposé ramené dedans.
+    if max_video < 1 {
+        return into_work(proposed, c.work);
+    }
     let video_width = wanted.clamp(min_video.min(max_video), max_video);
     let video_height = ceil_div(video_width * ah, aw);
 
@@ -115,6 +118,17 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
     let left = if edge.moves_left() { i64::from(proposed.2) - new_width } else { i64::from(proposed.0) };
     let top = if edge.moves_top() { i64::from(proposed.3) - new_height } else { i64::from(proposed.1) };
     (clamp_i32(left), clamp_i32(top), clamp_i32(left + new_width), clamp_i32(top + new_height))
+}
+
+/// Ramène chaque bord dans la zone de travail (cas dégénéré : le ratio est abandonné, la zone de travail prime).
+fn into_work(rect: Edges, work: Edges) -> Edges {
+    let clamp = |value: i32, low: i32, high: i32| value.max(low).min(high);
+    (
+        clamp(rect.0, work.0, work.2),
+        clamp(rect.1, work.1, work.3),
+        clamp(rect.2, work.0, work.2),
+        clamp(rect.3, work.1, work.3),
+    )
 }
 
 /// Taille minimale de la fenêtre entière en pixels physiques : le minimum, exprimé en pixels logiques, est converti
@@ -304,5 +318,39 @@ mod tests {
         assert!(inside(result, c), "{result:?}");
         assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
         assert_ne!(video_of(result, c), (668, 220), "la forme libre n'est pas gardée");
+    }
+
+    #[test]
+    fn given_no_video_size_fitting_from_the_fixed_corner_when_dragged_then_the_work_area_wins_over_the_ratio() {
+        // Coin haut gauche fixe en (100, 1000), zone de travail jusqu'à 1040, 100 de barres : aucune zone vidéo ne tient.
+        let c = sixteen_nine();
+        let result = constrain((100, 1000, 500, 1200), Edge::BottomRight, c);
+        assert!(inside(result, c), "{result:?}");
+        assert!(result.3 <= 1040, "{result:?}");
+        assert_eq!((result.0, result.1), (100, 1000), "le coin fixe ne bouge pas");
+    }
+
+    #[test]
+    fn given_a_top_right_corner_when_dragged_then_the_bottom_left_stays_and_the_ratio_holds_inside_the_work_area() {
+        let c = sixteen_nine();
+        let result = constrain((200, -500, 1400, 900), Edge::TopRight, c);
+        assert_eq!((result.0, result.3), (200, 900), "le coin bas gauche ne bouge pas");
+        assert!(inside(result, c) && keeps_ratio(result, c), "{result:?}");
+        // Zone de travail dépassée en haut et à droite.
+        let result = constrain((1000, -3000, 5000, 600), Edge::TopRight, c);
+        assert_eq!((result.0, result.3), (1000, 600));
+        assert!(inside(result, c) && keeps_ratio(result, c), "{result:?}");
+    }
+
+    #[test]
+    fn given_a_bottom_left_corner_when_dragged_then_the_top_right_stays_and_the_ratio_holds_inside_the_work_area() {
+        let c = sixteen_nine();
+        let result = constrain((300, 100, 1500, 900), Edge::BottomLeft, c);
+        assert_eq!((result.2, result.1), (1500, 100), "le coin haut droit ne bouge pas");
+        assert!(inside(result, c) && keeps_ratio(result, c), "{result:?}");
+        // Zone de travail dépassée à gauche et en bas.
+        let result = constrain((-3000, 200, 1500, 4000), Edge::BottomLeft, c);
+        assert_eq!((result.2, result.1), (1500, 200));
+        assert!(inside(result, c) && keeps_ratio(result, c), "{result:?}");
     }
 }
