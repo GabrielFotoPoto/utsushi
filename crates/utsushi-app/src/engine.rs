@@ -39,9 +39,10 @@ pub enum RecyclePoint {
     Playback,
 }
 
-/// Décision pure de recycler le fils `utsushi-decode` : seulement au-delà du seuil et seulement à une pause.
-pub fn should_recycle_decode_child(handles: u32, point: RecyclePoint) -> bool {
-    matches!(point, RecyclePoint::Pause) && handles > DECODE_HANDLE_RECYCLE_THRESHOLD
+/// Décision pure de recycler le fils `utsushi-decode` : seulement au-delà du seuil, seulement à une pause, et
+/// jamais tant qu'un seek est en cours (reporté à la prochaine pause stable pour ne pas perdre la cible).
+pub fn should_recycle_decode_child(handles: u32, point: RecyclePoint, seek_in_progress: bool) -> bool {
+    matches!(point, RecyclePoint::Pause) && !seek_in_progress && handles > DECODE_HANDLE_RECYCLE_THRESHOLD
 }
 
 /// Fenêtre sur laquelle présenter (pixels physiques). `None` dans les tests : rendu hors écran.
@@ -489,7 +490,10 @@ impl Worker {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
             play.paused = true;
-            play.child.handle_count().is_ok_and(|handles| should_recycle_decode_child(handles, RecyclePoint::Pause))
+            let seek_in_progress = play.seeking || play.gate.is_in_flight() || !play.pool_ready;
+            play.child
+                .handle_count()
+                .is_ok_and(|handles| should_recycle_decode_child(handles, RecyclePoint::Pause, seek_in_progress))
         };
         if should_recycle {
             self.recycle_decode_child()?;
@@ -498,14 +502,15 @@ impl Worker {
     }
 
     /// Relance `utsushi-decode` à la pause quand son nombre de poignées dépasse le seuil (issue #124), en
-    /// conservant le fichier, la position courante et l'état pause.
+    /// conservant le fichier, la position courante, l'état pause et l'image affichée jusqu'à la première image
+    /// du nouveau fils.
     fn recycle_decode_child(&mut self) -> Result<(), ErrorKind> {
         let luid = self.ensure_renderer()?.luid();
         if let Phase::Playing(play) = &mut self.phase {
             play.child.stop();
         }
         if let Some(renderer) = &mut self.renderer {
-            renderer.release_pool().map_err(|e| map::kind_of_render(&e))?;
+            renderer.prepare_recycle().map_err(|e| map::kind_of_render(&e))?;
         }
         let spec = ChildSpec {
             exe: self.config.decode_exe.clone(),
@@ -1069,19 +1074,25 @@ mod recyclage_fils_tests {
 
     #[test]
     fn given_handles_above_threshold_when_paused_then_recycles() {
-        assert!(should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Pause));
-        assert!(should_recycle_decode_child(10_000, RecyclePoint::Pause));
+        assert!(should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Pause, false));
+        assert!(should_recycle_decode_child(10_000, RecyclePoint::Pause, false));
+    }
+
+    #[test]
+    fn given_handles_above_threshold_when_paused_during_seek_then_does_not_recycle() {
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Pause, true));
+        assert!(!should_recycle_decode_child(10_000, RecyclePoint::Pause, true));
     }
 
     #[test]
     fn given_handles_at_or_below_threshold_when_paused_then_does_not_recycle() {
-        assert!(!should_recycle_decode_child(0, RecyclePoint::Pause));
-        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Pause));
+        assert!(!should_recycle_decode_child(0, RecyclePoint::Pause, false));
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Pause, false));
     }
 
     #[test]
     fn given_handles_above_threshold_when_playing_then_never_recycles() {
-        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Playback));
-        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Playback));
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Playback, false));
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Playback, false));
     }
 }
