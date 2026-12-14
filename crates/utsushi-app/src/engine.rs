@@ -19,6 +19,7 @@ use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, SourceProcess, WindowTarget,
+    display_aspect,
 };
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
@@ -126,6 +127,8 @@ pub struct Started {
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
+    /// Ratio d'affichage (SAR compris), le même pour le rendu et pour la fenêtre.
+    pub aspect: (u32, u32),
     pub matrix: Matrix,
     /// La matrice est une supposition (aucune dans le flux) : l'interface le signale (C5).
     pub matrix_guessed: bool,
@@ -217,6 +220,10 @@ struct Play {
     confirmed_fence: u64,
     /// Largeur, hauteur, matrice appliquée et « devinée » : lus à l'import du pool, annoncés avec la première image.
     matrix: Option<(u32, u32, Matrix, bool)>,
+    /// SAR de la sonde, appliqué à l'import du pool pour obtenir le ratio d'affichage.
+    sar: Option<(u32, u32)>,
+    /// Ratio d'affichage calculé une seule fois à l'import du pool.
+    aspect: (u32, u32),
 }
 
 enum Phase {
@@ -421,6 +428,8 @@ impl Worker {
             announce_position: false,
             confirmed_fence: 0,
             matrix: None,
+            sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
+            aspect: (0, 0),
         }));
         Ok(())
     }
@@ -581,6 +590,8 @@ impl Play {
         let report = renderer.import_pool(pool, SourceProcess::Child(&self.child))?;
         self.pool_ready = true;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
+        self.aspect = display_aspect(report.width, report.height, self.sar);
+        renderer.set_display_aspect(self.aspect);
         Ok(())
     }
 
@@ -751,7 +762,14 @@ impl Play {
         if !self.started {
             self.started = true;
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
-            sink(Event::Started(Started { duration_us: self.duration_us, width, height, matrix, matrix_guessed }));
+            sink(Event::Started(Started {
+                duration_us: self.duration_us,
+                width,
+                height,
+                aspect: self.aspect,
+                matrix,
+                matrix_guessed,
+            }));
         }
         let moved = self.last_position_sent.is_none_or(|last| (frame.pts_us - last).abs() >= POSITION_STEP_US);
         if moved || self.announce_position || force_position {

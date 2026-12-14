@@ -42,6 +42,8 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_HiDpi",
+  # Ratio au redimensionnement (#128) : état de Maj lu sans rien envoyer.
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Graphics_Gdi",
   # Contrôles système (2.10) : SMTC sur le HWND existant, sans nouvelle crate.
   "Media",
