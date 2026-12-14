@@ -158,15 +158,27 @@ impl<P, H> PoolHold<P, H> {
         self.active = Some(pool);
     }
 
-    fn on_show(&mut self, held: H) -> (Option<H>, Option<P>) {
+    fn on_show(&mut self, presented: Presented, held: H) -> (Option<H>, Option<P>) {
+        if presented == Presented::Skipped {
+            return (Some(held), None);
+        }
         let old_held = self.current.replace(held);
         let old_pool = self.preserved.take().map(|(p, _)| p);
         (old_held, old_pool)
     }
 
-    #[cfg(test)]
-    fn target_for_redraw(&self) -> Option<(&P, &H)> {
-        self.active.as_ref().zip(self.current.as_ref()).or_else(|| self.preserved.as_ref().map(|(p, h)| (p, h)))
+    fn redraw_source(&self) -> Option<(&P, &H, bool)> {
+        if let Some((pool, current)) = self.active.as_ref().zip(self.current.as_ref()) {
+            Some((pool, current, true))
+        } else if let Some((pool, preserved)) = self.preserved.as_ref() {
+            Some((pool, preserved, false))
+        } else {
+            None
+        }
+    }
+
+    fn current_or_preserved_mut(&mut self) -> Option<&mut H> {
+        if self.current.is_some() { self.current.as_mut() } else { self.preserved.as_mut().map(|(_, h)| h) }
     }
 
     fn clear_frames(&mut self) -> Option<P> {
@@ -408,7 +420,7 @@ impl Renderer {
         let index = check_slot(slot, pool.slots.len())?;
         d3d::wait_fence(&pool.fence, fence_val, self.fence_timeout, &mut self.event)?;
         let (presented, done) = self.draw(DrawSource::Active(index))?;
-        let (old_held, old_pool) = self.hold.on_show(Held { slot, fence_val, done });
+        let (old_held, old_pool) = self.hold.on_show(presented, Held { slot, fence_val, done });
         if let Some(old) = old_held {
             self.retired.push(old);
         }
@@ -430,19 +442,17 @@ impl Renderer {
     /// Redessine l'image courante (redimensionnement, fenêtre exposée, pause), ou du noir s'il n'y en a pas.
     pub fn redraw(&mut self) -> Result<Presented, RenderError> {
         self.check_device()?;
-        let source = if let Some(current) = self.hold.current.as_ref() {
-            DrawSource::Active(current.slot as usize)
-        } else if let Some((_, preserved)) = self.hold.preserved.as_ref() {
-            DrawSource::Preserved(preserved.slot as usize)
-        } else {
-            DrawSource::Black
+        let source = match self.hold.redraw_source() {
+            Some((_, held, true)) => DrawSource::Active(held.slot as usize),
+            Some((_, held, false)) => DrawSource::Preserved(held.slot as usize),
+            None => DrawSource::Black,
         };
         let (presented, done) = self.draw(source)?;
-        if let Some(current) = self.hold.current.as_mut() {
+        if presented == Presented::Yes
+            && let Some(held) = self.hold.current_or_preserved_mut()
+        {
             // Les lectures se terminent dans l'ordre de la file : la dernière soumission suffit.
-            current.done = done;
-        } else if let Some((_, preserved)) = self.hold.preserved.as_mut() {
-            preserved.done = done;
+            held.done = done;
         }
         Ok(presented)
     }
@@ -683,31 +693,57 @@ mod tests {
     fn given_shown_frame_when_pool_reimported_for_recycle_then_old_frame_stays_visible_until_new_frame_shown() {
         let mut hold: PoolHold<&str, u32> = PoolHold::default();
         hold.import_pool("pool1");
-        let retired = hold.on_show(7);
+        let retired = hold.on_show(Presented::Yes, 7);
         assert!(retired.0.is_none() && retired.1.is_none());
-        assert_eq!(hold.target_for_redraw(), Some((&"pool1", &7)));
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &7, true)));
 
         // Recyclage : l'ancien pool est préservé et le nouveau pool est importé.
         assert!(hold.prepare_recycle().is_none());
         hold.import_pool("pool2");
-        assert_eq!(hold.target_for_redraw(), Some((&"pool1", &7)), "l'ancienne image reste affichée sans écran noir");
+        assert_eq!(
+            hold.redraw_source(),
+            Some((&"pool1", &7, false)),
+            "l'ancienne image reste affichée sans écran noir"
+        );
 
         // La 1re image du nouveau fils est montrée : l'ancien pool est enfin libéré.
-        let (old_held, old_pool) = hold.on_show(2);
+        let (old_held, old_pool) = hold.on_show(Presented::Yes, 2);
         assert!(old_held.is_none());
         assert_eq!(old_pool, Some("pool1"));
-        assert_eq!(hold.target_for_redraw(), Some((&"pool2", &2)));
+        assert_eq!(hold.redraw_source(), Some((&"pool2", &2, true)));
+    }
+
+    #[test]
+    fn given_recycled_pool_when_show_is_skipped_then_preserved_pool_stays_until_presented() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        hold.on_show(Presented::Yes, 7);
+        hold.prepare_recycle();
+        hold.import_pool("pool2");
+
+        // Fenêtre occultée ou délai dépassé : `show` n'a rien présenté, l'ancien pool reste en place et l'image
+        // sautée est rendue immédiatement au décodeur.
+        let (retired_skipped, old_pool) = hold.on_show(Presented::Skipped, 1);
+        assert_eq!(retired_skipped, Some(1));
+        assert_eq!(old_pool, None);
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &7, false)));
+
+        // Présentation réelle suivante : l'ancien pool est libéré et `redraw` bascule sur le nouveau.
+        let (retired, old_pool) = hold.on_show(Presented::Yes, 2);
+        assert_eq!(retired, None);
+        assert_eq!(old_pool, Some("pool1"));
+        assert_eq!(hold.redraw_source(), Some((&"pool2", &2, true)));
     }
 
     #[test]
     fn given_preserved_pool_when_quiesced_then_everything_clears_to_black() {
         let mut hold: PoolHold<&str, u32> = PoolHold::default();
         hold.import_pool("pool1");
-        hold.on_show(3);
+        hold.on_show(Presented::Yes, 3);
         hold.prepare_recycle();
         hold.import_pool("pool2");
         let cleared_preserved = hold.clear_frames();
         assert_eq!(cleared_preserved, Some("pool1"));
-        assert_eq!(hold.target_for_redraw(), None);
+        assert_eq!(hold.redraw_source(), None);
     }
 }

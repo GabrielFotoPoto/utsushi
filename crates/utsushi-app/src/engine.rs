@@ -201,6 +201,50 @@ struct Analysis {
     probe: Option<ProbeInfo>,
 }
 
+/// État des seeks vis-à-vis de la disponibilité du pool : mémorise un seek reçu pendant un recyclage
+/// (ou avant le premier `PoolInit`) et l'applique dès que le pool du fils est prêt (la dernière cible gagne).
+struct SeekState {
+    pool_ready: bool,
+    gate: SeekGate,
+    pending_seek: Option<i64>,
+}
+
+impl SeekState {
+    fn new() -> Self {
+        Self { pool_ready: false, gate: SeekGate::new(), pending_seek: None }
+    }
+
+    fn is_pool_ready(&self) -> bool {
+        self.pool_ready
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.gate.is_in_flight()
+    }
+
+    fn on_recycle(&mut self) {
+        self.pool_ready = false;
+        self.pending_seek = None;
+    }
+
+    fn request_seek(&mut self, target_us: i64) -> Option<i64> {
+        if !self.pool_ready {
+            self.pending_seek = Some(target_us);
+            return None;
+        }
+        self.gate.request(target_us)
+    }
+
+    fn on_pool_ready(&mut self) -> Option<i64> {
+        self.pool_ready = true;
+        self.pending_seek.take().and_then(|target_us| self.gate.request(target_us))
+    }
+
+    fn on_seek_landed(&mut self) -> Option<i64> {
+        self.gate.completed()
+    }
+}
+
 struct Play {
     child: Child,
     _file: File,
@@ -213,11 +257,10 @@ struct Play {
     /// Dernière vitesse demandée par l'utilisateur, en pour cent (le cadencement peut lire moins vite, C72).
     requested_rate: i32,
     paused: bool,
-    pool_ready: bool,
     eos: bool,
     ended_sent: bool,
     started: bool,
-    gate: SeekGate,
+    seek: SeekState,
     /// Un seek est parti : on attend la première image (ou la fin) de la nouvelle époque.
     seeking: bool,
     /// Après un seek en pause : la première image est montrée quand même (on voit où l'on est).
@@ -425,11 +468,10 @@ impl Worker {
             pacer: Pacer::default(),
             requested_rate: 100,
             paused: false,
-            pool_ready: false,
             eos: false,
             ended_sent: false,
             started: false,
-            gate: SeekGate::new(),
+            seek: SeekState::new(),
             seeking: false,
             show_one: false,
             pending_steps: 0,
@@ -490,7 +532,7 @@ impl Worker {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
             play.paused = true;
-            let seek_in_progress = play.seeking || play.gate.is_in_flight() || !play.pool_ready;
+            let seek_in_progress = play.seeking || play.seek.is_in_flight() || !play.seek.is_pool_ready();
             play.child
                 .handle_count()
                 .is_ok_and(|handles| should_recycle_decode_child(handles, RecyclePoint::Pause, seek_in_progress))
@@ -528,7 +570,7 @@ impl Worker {
         play.queue.clear();
         play.pacer.reset();
         play.paused = true;
-        play.pool_ready = false;
+        play.seek.on_recycle();
         play.eos = false;
         play.seeking = true;
         play.show_one = false;
@@ -556,7 +598,7 @@ impl Worker {
     /// Demande le débit vidéo courant (2.16) ; sans effet tant que le pool n'est pas annoncé.
     fn request_stats(&mut self) -> Result<(), ErrorKind> {
         let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
-        if !play.pool_ready {
+        if !play.seek.is_pool_ready() {
             return Ok(());
         }
         play.child.send(Message::Stats { epoch: play.epoch }).map_err(|e| map::kind_of_send(&e))
@@ -649,15 +691,17 @@ impl Play {
     fn on_pool(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
         map::check_pool(pool).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, SourceProcess::Child(&self.child))?;
-        self.pool_ready = true;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
+        if let Some(target) = self.seek.on_pool_ready() {
+            return self.begin_seek(target, renderer);
+        }
         Ok(())
     }
 
     fn on_frame(&mut self, frame: Frame, renderer: &mut Renderer) -> Result<(), Stop> {
         if self.seeking {
             self.seeking = false;
-            if let Some(next) = self.gate.completed() {
+            if let Some(next) = self.seek.on_seek_landed() {
                 // Une demande plus récente attend : cette image est inutile, on la rend et on repart.
                 self.release(frame)?;
                 return self.begin_seek(next, renderer);
@@ -672,7 +716,7 @@ impl Play {
         self.eos = true;
         if self.seeking {
             self.seeking = false;
-            if let Some(next) = self.gate.completed() {
+            if let Some(next) = self.seek.on_seek_landed() {
                 return self.begin_seek(next, renderer);
             }
         }
@@ -680,13 +724,10 @@ impl Play {
     }
 
     fn request_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
-        if !self.pool_ready {
-            return Ok(());
+        if let Some(target) = self.seek.request_seek(target_us) {
+            return self.begin_seek(target, renderer);
         }
-        match self.gate.request(target_us) {
-            Some(target) => self.begin_seek(target, renderer),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
@@ -695,7 +736,7 @@ impl Play {
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
         self.paused = true;
-        if !self.pool_ready || self.seeking {
+        if !self.seek.is_pool_ready() || self.seeking {
             return Ok(());
         }
         if self.eos && self.queue.is_empty() {
@@ -719,7 +760,7 @@ impl Play {
         self.pending_steps = 0;
         self.show_one = false;
         self.pacer.reset();
-        if self.child_stepping && self.pool_ready && !self.eos {
+        if self.child_stepping && self.seek.is_pool_ready() && !self.eos {
             let resume_at = self.last_shown_pts.map_or(0, |pts| pts.saturating_add(1).max(0));
             return self.request_seek(resume_at, renderer);
         }
@@ -1094,5 +1135,30 @@ mod recyclage_fils_tests {
     fn given_handles_above_threshold_when_playing_then_never_recycles() {
         assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Playback, false));
         assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Playback, false));
+    }
+
+    #[test]
+    fn given_recycling_child_when_seek_received_before_pool_ready_then_last_target_applies_on_pool_ready() {
+        let mut seek = SeekState::new();
+        assert_eq!(seek.on_pool_ready(), None);
+        assert!(seek.is_pool_ready());
+
+        seek.on_recycle();
+        assert!(!seek.is_pool_ready());
+
+        // Deux seeks reçus pendant le recyclage : mémorisés, la dernière cible gagne.
+        assert_eq!(seek.request_seek(10_000_000), None);
+        assert_eq!(seek.request_seek(25_000_000), None);
+
+        // Dès que le pool du nouveau fils est prêt, le dernier seek est appliqué.
+        assert_eq!(seek.on_pool_ready(), Some(25_000_000));
+        assert!(seek.is_pool_ready());
+        assert!(seek.is_in_flight());
+
+        // Un seek suivant pendant le vol est enchaîné via SeekGate, puis l'atterrissage le libère.
+        assert_eq!(seek.request_seek(30_000_000), None);
+        assert_eq!(seek.on_seek_landed(), Some(30_000_000));
+        assert_eq!(seek.on_seek_landed(), None);
+        assert!(!seek.is_in_flight());
     }
 }
