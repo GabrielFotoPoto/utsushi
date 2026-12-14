@@ -6,7 +6,6 @@
 //! Saute `Attachments` et `Tags` par `seek` sans jamais lire leur contenu en mémoire (CF2c-3).
 
 use std::io::{Read, Seek, SeekFrom};
-use std::ops::Range;
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
 use utsushi_ipc::{Codec, ColorMatrix, Rotation};
@@ -67,8 +66,6 @@ const ID_REFERENCE_BLOCK: u32 = 0xFB;
 
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
 const ID_TAGS: u32 = 0x1254_C367;
-const ID_VOID: u32 = 0xEC;
-const ID_CRC32: u32 = 0xBF;
 
 const TRACK_TYPE_VIDEO: u64 = 1;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -94,7 +91,17 @@ struct SeekTargets {
     tracks: Option<u64>,
     cues: Option<u64>,
     extra_seekheads: Vec<u64>,
-    attachments: Vec<u64>,
+}
+
+struct SegmentIndex {
+    /// Carte triée `(elem_start, id)` des éléments de premier niveau du `Segment`.
+    top_level: Vec<(u64, u32)>,
+    /// Positions de début des `Cluster` découverts au premier niveau (triées).
+    cluster_positions: Vec<u64>,
+    /// Nombre d'éléments `Attachments` sautés par `seek` sans lecture du corps.
+    attachments_skipped: u32,
+    /// Limite atteinte par le scan top-level (pour éviter un double comptage d'`Attachments`).
+    scanned_end: u64,
 }
 
 struct ParsedVideoTrack {
@@ -252,8 +259,9 @@ pub struct MkvDemuxer<R> {
     timestamp_scale_ns: u64,
     segment_end: u64,
     first_cluster_pos: Option<u64>,
+    cluster_positions: Vec<u64>,
     cues: Vec<CueEntry>,
-    attachment_ranges: Vec<Range<u64>>,
+    scanned_end: u64,
     attachments_skipped: u32,
     current_cluster_end: Option<u64>,
     current_cluster_unknown_size: bool,
@@ -263,12 +271,18 @@ pub struct MkvDemuxer<R> {
 }
 
 impl<R: Read + Seek> MkvDemuxer<R> {
-    /// Ouvre un flux MKV, valide l'en-tête EBML, lit `Info`, `Tracks`, `SeekHead` et `Cues`,
-    /// puis positionne le lecteur sur le premier `Cluster`.
+    /// Ouvre un flux MKV, valide l'en-tête EBML, cartographie les éléments de premier niveau du
+    /// `Segment`, lit `Info`, `Tracks`, `SeekHead` et `Cues`, puis positionne le lecteur sur le
+    /// premier `Cluster`.
     pub fn open(reader: R) -> Result<Self, DemuxError> {
         let mut cursor = EbmlCursor::new(reader)?;
         parse_ebml_header(&mut cursor)?;
         let (segment_data_start, segment_end) = locate_segment(&mut cursor)?;
+
+        // Passe 1 (CF2c-3) : parcours borné des en-têtes de premier niveau du Segment uniquement.
+        // Aucun corps d'Attachments n'est lu ; la carte sert de liste blanche avant tout seek.
+        let seg_index = scan_segment_top_level(&mut cursor, segment_data_start, segment_end)?;
+        let first_cluster_pos = seg_index.cluster_positions.first().copied();
 
         let mut budget = MAX_DEMUX_OPEN_ELEMENTS;
         let mut seek_targets = SeekTargets::default();
@@ -280,35 +294,37 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut total_cues_bytes: u64 = 0;
         let mut total_cue_points: u32 = 0;
         let mut parsed_cues = false;
-        let mut first_cluster_pos: Option<u64> = None;
-        let mut attachment_ranges: Vec<Range<u64>> = Vec::new();
-        let mut attachments_skipped = 0u32;
 
-        // Parcours linéaire du niveau racine de Segment jusqu'au premier Cluster (ou fin de Segment).
-        while cursor.pos < segment_end {
-            tick_budget(&mut budget)?;
-            let elem_start = cursor.pos;
-            let (id, size) = cursor.read_header(segment_end)?;
+        // Passe 2 : lit les métadonnées situées avant le premier Cluster (en-têtes déjà validés).
+        for &(elem_start, id) in &seg_index.top_level {
+            if id == ID_CLUSTER {
+                break;
+            }
             match id {
                 ID_SEEK_HEAD => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
                     let end = cursor.resolve_end(size, segment_end, false)?;
                     visited_seekheads.push(elem_start);
                     parse_seek_head(&mut cursor, end, segment_data_start, segment_end, &mut seek_targets, &mut budget)?;
-                    cursor.seek_to(end)?;
                 }
                 ID_INFO => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
                     let end = cursor.resolve_end(size, segment_end, false)?;
                     let (scale, dur) = parse_info(&mut cursor, end, &mut budget)?;
                     timestamp_scale_ns = Some(scale);
                     duration_ticks = dur;
-                    cursor.seek_to(end)?;
                 }
                 ID_TRACKS => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
                     let end = cursor.resolve_end(size, segment_end, false)?;
                     video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
-                    cursor.seek_to(end)?;
                 }
                 ID_CUES => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
                     let sz = size.ok_or(DemuxError::MalformedData)?;
                     total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
                     if total_cues_bytes > MAX_INDEX_BYTES {
@@ -324,52 +340,19 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         &mut raw_cues,
                     )?;
                     parsed_cues = true;
-                    cursor.seek_to(end)?;
                 }
-                ID_ATTACHMENTS => {
-                    // CF2c-3 : sauter strictement par seek sans lire un octet du corps.
-                    let end = cursor.resolve_end(size, segment_end, false)?;
-                    attachment_ranges.push(elem_start..end);
-                    attachments_skipped = attachments_skipped.saturating_add(1);
-                    cursor.seek_to(end)?;
-                }
-                ID_TAGS | ID_VOID | ID_CRC32 => {
-                    let end = cursor.resolve_end(size, segment_end, false)?;
-                    cursor.seek_to(end)?;
-                }
-                ID_CLUSTER => {
-                    first_cluster_pos = Some(elem_start);
-                    break;
-                }
-                ID_SEGMENT => {
-                    // Segment imbriqué (anormal) : contrôle itératif de profondeur <= MAX_EBML_DEPTH.
-                    let end = cursor.resolve_end(size, segment_end, false)?;
-                    check_nested_depth(&mut cursor, end, 2, &mut budget)?;
-                    cursor.seek_to(end)?;
-                }
-                _ => {
-                    let end = cursor.resolve_end(size, segment_end, false)?;
-                    cursor.seek_to(end)?;
-                }
+                _ => {}
             }
         }
 
-        // Enregistre les plages des `Attachments` référencés par `SeekHead` (en-tête seul, jamais le corps).
-        let mut att_idx = 0usize;
-        record_seekhead_attachments(
-            &mut cursor,
-            segment_end,
-            &seek_targets.attachments,
-            &mut att_idx,
-            &mut attachment_ranges,
-        )?;
-
-        // Suit les SeekHead secondaires si besoin (en refusant toute boucle ou cible dans Attachments).
+        // Suit les SeekHead secondaires en validant chaque cible contre la carte AVANT toute lecture.
         let mut sh_idx = 0usize;
         while sh_idx < seek_targets.extra_seekheads.len() {
             let target = seek_targets.extra_seekheads[sh_idx];
             sh_idx += 1;
-            if visited_seekheads.contains(&target) || offset_in_ranges(target, &attachment_ranges) {
+            if visited_seekheads.contains(&target)
+                || lookup_top_level(&seg_index.top_level, target) != Some(ID_SEEK_HEAD)
+            {
                 return Err(DemuxError::MalformedData);
             }
             if visited_seekheads.len() >= MAX_SEEKHEAD_ENTRIES as usize {
@@ -377,68 +360,51 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             }
             visited_seekheads.push(target);
             cursor.seek_to(target)?;
-            let (id, size) = cursor.read_header(segment_end)?;
-            if id != ID_SEEK_HEAD {
-                return Err(DemuxError::MalformedData);
-            }
+            let (_, size) = cursor.read_header(segment_end)?;
             let end = cursor.resolve_end(size, segment_end, false)?;
             parse_seek_head(&mut cursor, end, segment_data_start, segment_end, &mut seek_targets, &mut budget)?;
-            record_seekhead_attachments(
-                &mut cursor,
-                segment_end,
-                &seek_targets.attachments,
-                &mut att_idx,
-                &mut attachment_ranges,
-            )?;
         }
 
-        // Complète Info, Tracks et Cues via SeekHead s'ils se trouvent en fin de fichier.
-        if timestamp_scale_ns.is_none()
-            && let Some(pos) = seek_targets.info
-        {
-            if offset_in_ranges(pos, &attachment_ranges) {
+        // Valide et complète Info, Tracks et Cues via SeekHead (liste blanche top_level avant lecture).
+        if let Some(pos) = seek_targets.info {
+            if lookup_top_level(&seg_index.top_level, pos) != Some(ID_INFO) {
                 return Err(DemuxError::MalformedData);
             }
-            cursor.seek_to(pos)?;
-            let (id, size) = cursor.read_header(segment_end)?;
-            if id != ID_INFO {
-                return Err(DemuxError::MalformedData);
+            if timestamp_scale_ns.is_none() {
+                cursor.seek_to(pos)?;
+                let (_, size) = cursor.read_header(segment_end)?;
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                let (scale, dur) = parse_info(&mut cursor, end, &mut budget)?;
+                timestamp_scale_ns = Some(scale);
+                duration_ticks = dur;
             }
-            let end = cursor.resolve_end(size, segment_end, false)?;
-            let (scale, dur) = parse_info(&mut cursor, end, &mut budget)?;
-            timestamp_scale_ns = Some(scale);
-            duration_ticks = dur;
         }
-        if video_track.is_none()
-            && let Some(pos) = seek_targets.tracks
-        {
-            if offset_in_ranges(pos, &attachment_ranges) {
+        if let Some(pos) = seek_targets.tracks {
+            if lookup_top_level(&seg_index.top_level, pos) != Some(ID_TRACKS) {
                 return Err(DemuxError::MalformedData);
             }
-            cursor.seek_to(pos)?;
-            let (id, size) = cursor.read_header(segment_end)?;
-            if id != ID_TRACKS {
-                return Err(DemuxError::MalformedData);
+            if video_track.is_none() {
+                cursor.seek_to(pos)?;
+                let (_, size) = cursor.read_header(segment_end)?;
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
             }
-            let end = cursor.resolve_end(size, segment_end, false)?;
-            video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
         }
-        if !parsed_cues && let Some(pos) = seek_targets.cues {
-            if offset_in_ranges(pos, &attachment_ranges) {
+        if let Some(pos) = seek_targets.cues {
+            if lookup_top_level(&seg_index.top_level, pos) != Some(ID_CUES) {
                 return Err(DemuxError::MalformedData);
             }
-            cursor.seek_to(pos)?;
-            let (id, size) = cursor.read_header(segment_end)?;
-            if id != ID_CUES {
-                return Err(DemuxError::MalformedData);
+            if !parsed_cues {
+                cursor.seek_to(pos)?;
+                let (_, size) = cursor.read_header(segment_end)?;
+                let sz = size.ok_or(DemuxError::MalformedData)?;
+                total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
+                if total_cues_bytes > MAX_INDEX_BYTES {
+                    return Err(DemuxError::IndexTooLarge);
+                }
+                let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+                parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues)?;
             }
-            let sz = size.ok_or(DemuxError::MalformedData)?;
-            total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
-            if total_cues_bytes > MAX_INDEX_BYTES {
-                return Err(DemuxError::IndexTooLarge);
-            }
-            let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-            parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues)?;
         }
 
         let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
@@ -457,12 +423,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
 
         // Convertit les Cues de la piste vidéo sélectionnée en microsecondes et trie par PTS.
-        // CF2c-3 : refuse tout offset de Cues qui tombe dans un `Attachments` ou avant le premier `Cluster`.
+        // CF2c-3 : chaque offset de Cues doit être exactement le début d'un Cluster connu (aucune lecture).
         let mut cues = Vec::new();
         for rc in raw_cues {
-            if offset_in_ranges(rc.cluster_abs_pos, &attachment_ranges)
-                || first_cluster_pos.is_none_or(|first| rc.cluster_abs_pos < first)
-            {
+            if seg_index.cluster_positions.binary_search(&rc.cluster_abs_pos).is_err() {
                 return Err(DemuxError::MalformedData);
             }
             if rc.track == track.track_number {
@@ -472,7 +436,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
         cues.sort_by_key(|c| c.pts_us);
 
-        // CF2c-2 : vérifie dès l'ouverture (lecture bornée d'en-tête uniquement) que le premier bloc vidéo n'est pas lacé.
+        // CF2c-2 : sondage borné du premier bloc vidéo dès l'ouverture (refus si lacé ou introuvable dans la borne).
         if let Some(cluster_pos) = first_cluster_pos {
             probe_first_video_block_lacing(&mut cursor, cluster_pos, segment_end, track.track_number)?;
         }
@@ -489,9 +453,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             timestamp_scale_ns: scale_ns,
             segment_end,
             first_cluster_pos,
+            cluster_positions: seg_index.cluster_positions,
             cues,
-            attachment_ranges,
-            attachments_skipped,
+            scanned_end: seg_index.scanned_end,
+            attachments_skipped: seg_index.attachments_skipped,
             current_cluster_end: None,
             current_cluster_unknown_size: false,
             current_cluster_ts: 0,
@@ -588,11 +553,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     }
                     ID_ATTACHMENTS => {
                         let end = self.cursor.resolve_end(size, self.segment_end, false)?;
-                        if self.attachment_ranges.len() < 1024 && !offset_in_ranges(elem_start, &self.attachment_ranges)
-                        {
-                            self.attachment_ranges.push(elem_start..end);
+                        if elem_start >= self.scanned_end {
+                            self.attachments_skipped = self.attachments_skipped.saturating_add(1);
                         }
-                        self.attachments_skipped = self.attachments_skipped.saturating_add(1);
                         self.cursor.seek_to(end)?;
                     }
                     _ => {
@@ -605,34 +568,46 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     }
 
     /// Repositionne le démultiplexeur via `Cues` sur l'image clé la plus proche `<= target_us`.
+    /// En cas de refus ou d'erreur, l'état de lecture et la position du curseur restent inchangés.
     pub fn seek(&mut self, target_us: i64) -> Result<(), DemuxError> {
-        self.current_cluster_end = None;
-        self.current_cluster_unknown_size = false;
-        self.current_cluster_ts = 0;
-        self.pending_discontinuity = true;
-        self.at_eos = false;
-
         let idx = self.cues.partition_point(|c| c.pts_us <= target_us);
         let target_pos = if idx > 0 {
             self.cues[idx - 1].cluster_abs_pos
         } else if let Some(first) = self.first_cluster_pos {
             first
         } else {
+            self.current_cluster_end = None;
+            self.current_cluster_unknown_size = false;
+            self.current_cluster_ts = 0;
+            self.pending_discontinuity = true;
             self.at_eos = true;
             return Ok(());
         };
-        if offset_in_ranges(target_pos, &self.attachment_ranges) {
+        if self.cluster_positions.binary_search(&target_pos).is_err() {
             return Err(DemuxError::MalformedData);
         }
-        self.cursor.seek_to(target_pos)?;
-        let (id, size) = self.cursor.read_header(self.segment_end)?;
-        if id != ID_CLUSTER {
-            return Err(DemuxError::MalformedData);
-        }
-        let end = self.cursor.resolve_end(size, self.segment_end, true)?;
+        let saved_pos = self.cursor.pos;
+        let res = (|| -> Result<(u64, bool), DemuxError> {
+            self.cursor.seek_to(target_pos)?;
+            let (id, size) = self.cursor.read_header(self.segment_end)?;
+            if id != ID_CLUSTER {
+                return Err(DemuxError::MalformedData);
+            }
+            let end = self.cursor.resolve_end(size, self.segment_end, true)?;
+            Ok((end, size.is_none()))
+        })();
+        let (end, unknown_size) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.cursor.seek_to(saved_pos);
+                return Err(e);
+            }
+        };
         self.current_cluster_end = Some(end);
-        self.current_cluster_unknown_size = size.is_none();
+        self.current_cluster_unknown_size = unknown_size;
         self.current_cluster_ts = 0;
+        self.pending_discontinuity = true;
+        self.at_eos = false;
         Ok(())
     }
 
@@ -656,8 +631,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
         let rel_ts = i16::from_be_bytes([hdr[0], hdr[1]]);
         let flags = hdr[2];
-        // CF2c-2 : lacing vidéo (bits 1..2 non nuls) strictement refusé.
+        // CF2c-2 : lacing vidéo (bits 1..2 non nuls) strictement refusé ; la lecture s'arrête proprement.
         if (flags & 0x06) != 0 {
+            self.current_cluster_end = None;
+            self.current_cluster_unknown_size = false;
+            self.at_eos = true;
             return Err(DemuxError::UnsupportedLacing);
         }
         let keyframe = is_simple_block && (flags & 0x80) != 0;
@@ -737,101 +715,162 @@ fn ticks_to_us(ticks: i128, scale_ns: u64) -> Result<i64, DemuxError> {
     Ok(us)
 }
 
-fn offset_in_ranges(pos: u64, ranges: &[Range<u64>]) -> bool {
-    ranges.iter().any(|r| pos >= r.start && pos < r.end)
+fn lookup_top_level(top_level: &[(u64, u32)], pos: u64) -> Option<u32> {
+    top_level.binary_search_by_key(&pos, |&(p, _)| p).ok().map(|i| top_level[i].1)
 }
 
-fn record_seekhead_attachments<R: Read + Seek>(
+/// Parcourt de façon bornée les en-têtes des éléments de premier niveau du `Segment` en sautant
+/// tous les corps par leur taille (CF2c-3 : aucun octet du corps d'`Attachments` n'est jamais lu).
+fn scan_segment_top_level<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
+    segment_data_start: u64,
     segment_end: u64,
-    att_positions: &[u64],
-    att_idx: &mut usize,
-    attachment_ranges: &mut Vec<Range<u64>>,
-) -> Result<(), DemuxError> {
-    while *att_idx < att_positions.len() {
-        let pos = att_positions[*att_idx];
-        *att_idx += 1;
-        if offset_in_ranges(pos, attachment_ranges) || pos >= segment_end {
-            continue;
-        }
-        cursor.seek_to(pos)?;
+) -> Result<SegmentIndex, DemuxError> {
+    cursor.seek_to(segment_data_start)?;
+    let mut elem_budget = MAX_DEMUX_OPEN_ELEMENTS;
+    let mut depth_budget = MAX_DEMUX_OPEN_ELEMENTS;
+    let mut top_level = Vec::new();
+    let mut cluster_positions = Vec::new();
+    let mut attachments_skipped = 0u32;
+    let mut total_cues_bytes = 0u64;
+
+    while cursor.pos < segment_end {
+        tick_budget(&mut elem_budget)?;
+        let elem_start = cursor.pos;
         let (id, size) = cursor.read_header(segment_end)?;
-        if id == ID_ATTACHMENTS {
-            let end = cursor.resolve_end(size, segment_end, false)?;
-            attachment_ranges.push(pos..end);
+        top_level.push((elem_start, id));
+        match id {
+            ID_CLUSTER => {
+                cluster_positions.push(elem_start);
+                if size.is_none() {
+                    // Cluster de taille inconnue : impossible de sauter son corps sans lire son contenu.
+                    // Tout offset SeekHead/Cue au-delà sera absent de la carte et refusé sans lecture.
+                    return Ok(SegmentIndex {
+                        top_level,
+                        cluster_positions,
+                        attachments_skipped,
+                        scanned_end: cursor.pos,
+                    });
+                }
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                cursor.seek_to(end)?;
+            }
+            ID_ATTACHMENTS => {
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                attachments_skipped = attachments_skipped.saturating_add(1);
+                cursor.seek_to(end)?;
+            }
+            ID_CUES => {
+                let sz = size.ok_or(DemuxError::MalformedData)?;
+                total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
+                if total_cues_bytes > MAX_INDEX_BYTES {
+                    return Err(DemuxError::IndexTooLarge);
+                }
+                let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+                cursor.seek_to(end)?;
+            }
+            ID_SEGMENT => {
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                check_nested_depth(cursor, end, 2, &mut depth_budget)?;
+                cursor.seek_to(end)?;
+            }
+            _ => {
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                cursor.seek_to(end)?;
+            }
         }
     }
-    Ok(())
+
+    Ok(SegmentIndex { top_level, cluster_positions, attachments_skipped, scanned_end: cursor.pos })
 }
 
-/// Inspecte de manière bornée l'en-tête du premier bloc vidéo dans le premier `Cluster`
+/// Inspecte de manière bornée l'en-tête du premier bloc vidéo à partir du premier `Cluster`
 /// pour refuser le lacing vidéo dès l'ouverture (CF2c-2), sans lire de charge utile.
+/// Renvoie `LimitExceeded` si aucun bloc vidéo n'est atteint dans la borne (jamais d'acceptation silencieuse).
 fn probe_first_video_block_lacing<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
-    cluster_pos: u64,
+    first_cluster_pos: u64,
     segment_end: u64,
     video_track_number: u64,
 ) -> Result<(), DemuxError> {
-    cursor.seek_to(cluster_pos)?;
-    let (cid, csize) = match cursor.read_header(segment_end) {
-        Ok(v) => v,
-        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
-        Err(_) => return Ok(()),
-    };
-    if cid != ID_CLUSTER {
-        return Ok(());
-    }
-    let Ok(cluster_end) = cursor.resolve_end(csize, segment_end, true) else {
-        return Ok(());
-    };
-    let unknown_size = csize.is_none();
-    let mut steps = 64u32;
-    while cursor.pos < cluster_end && steps > 0 {
-        steps -= 1;
-        let (id, size) = match cursor.read_header(cluster_end) {
-            Ok(v) => v,
-            Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
-            Err(_) => return Ok(()),
-        };
-        if unknown_size
-            && matches!(id, ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS)
-        {
-            return Ok(());
-        }
-        let Ok(end) = cursor.resolve_end(size, cluster_end, false) else {
-            return Ok(());
-        };
-        match id {
-            ID_SIMPLE_BLOCK => {
-                if let Some(laced) = inspect_block_lacing(cursor, end, video_track_number)? {
-                    return if laced { Err(DemuxError::UnsupportedLacing) } else { Ok(()) };
-                }
+    cursor.seek_to(first_cluster_pos)?;
+    let mut steps = MAX_DEMUX_STEP_ELEMENTS;
+    let mut current_cluster_end: Option<u64> = None;
+    let mut current_cluster_unknown = false;
+
+    loop {
+        tick_budget(&mut steps)?;
+        if let Some(cluster_end) = current_cluster_end {
+            if cursor.pos >= cluster_end {
+                current_cluster_end = None;
+                current_cluster_unknown = false;
+                continue;
             }
-            ID_BLOCK_GROUP => {
-                let mut bg_steps = 16u32;
-                while cursor.pos < end && bg_steps > 0 {
-                    bg_steps -= 1;
-                    let (bid, bsize) = match cursor.read_header(end) {
-                        Ok(v) => v,
-                        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
-                        Err(_) => return Ok(()),
-                    };
-                    let Ok(bend) = cursor.resolve_end(bsize, end, false) else {
-                        return Ok(());
-                    };
-                    if bid == ID_BLOCK
-                        && let Some(laced) = inspect_block_lacing(cursor, bend, video_track_number)?
-                    {
+            let elem_start = cursor.pos;
+            let (id, size) = cursor.read_header(cluster_end)?;
+            if current_cluster_unknown
+                && matches!(id, ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS)
+            {
+                cursor.seek_to(elem_start)?;
+                current_cluster_end = None;
+                current_cluster_unknown = false;
+                continue;
+            }
+            match id {
+                ID_SIMPLE_BLOCK => {
+                    let sz = size.ok_or(DemuxError::MalformedData)?;
+                    if sz > MAX_VIDEO_PACKET_BYTES as u64 {
+                        return Err(DemuxError::PacketTooLarge);
+                    }
+                    let end = cursor.resolve_end(Some(sz), cluster_end, false)?;
+                    if let Some(laced) = inspect_block_lacing(cursor, end, video_track_number)? {
                         return if laced { Err(DemuxError::UnsupportedLacing) } else { Ok(()) };
                     }
-                    cursor.seek_to(bend)?;
+                    cursor.seek_to(end)?;
+                }
+                ID_BLOCK_GROUP => {
+                    let end = cursor.resolve_end(size, cluster_end, false)?;
+                    while cursor.pos < end {
+                        tick_budget(&mut steps)?;
+                        let (bid, bsize) = cursor.read_header(end)?;
+                        if bid == ID_BLOCK {
+                            let bsz = bsize.ok_or(DemuxError::MalformedData)?;
+                            if bsz > MAX_VIDEO_PACKET_BYTES as u64 {
+                                return Err(DemuxError::PacketTooLarge);
+                            }
+                            let bend = cursor.resolve_end(Some(bsz), end, false)?;
+                            if let Some(laced) = inspect_block_lacing(cursor, bend, video_track_number)? {
+                                return if laced { Err(DemuxError::UnsupportedLacing) } else { Ok(()) };
+                            }
+                            cursor.seek_to(bend)?;
+                        } else {
+                            let bend = cursor.resolve_end(bsize, end, false)?;
+                            cursor.seek_to(bend)?;
+                        }
+                    }
+                    cursor.seek_to(end)?;
+                }
+                _ => {
+                    let end = cursor.resolve_end(size, cluster_end, false)?;
+                    cursor.seek_to(end)?;
                 }
             }
-            _ => {}
+        } else {
+            if cursor.pos >= segment_end {
+                return Ok(());
+            }
+            let (id, size) = cursor.read_header(segment_end)?;
+            if id == ID_CLUSTER {
+                let end = cursor.resolve_end(size, segment_end, true)?;
+                current_cluster_end = Some(end);
+                current_cluster_unknown = size.is_none();
+            } else {
+                // Saute strictement par seek (y compris Attachments) sans lire le corps.
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                cursor.seek_to(end)?;
+            }
         }
-        cursor.seek_to(end)?;
     }
-    Ok(())
 }
 
 fn inspect_block_lacing<R: Read + Seek>(
@@ -839,20 +878,15 @@ fn inspect_block_lacing<R: Read + Seek>(
     block_end: u64,
     video_track_number: u64,
 ) -> Result<Option<bool>, DemuxError> {
-    let track_num = match cursor.read_vint(block_end, true) {
-        Ok(Some(n)) if n != 0 => n,
-        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
-        _ => return Ok(None),
-    };
+    let track_num = cursor.read_vint(block_end, true)?.ok_or(DemuxError::MalformedData)?;
+    if track_num == 0 {
+        return Err(DemuxError::MalformedData);
+    }
     if cursor.pos.checked_add(3).is_none_or(|e| e > block_end) {
-        return Ok(None);
+        return Err(DemuxError::MalformedData);
     }
     let mut hdr = [0u8; 3];
-    match cursor.read_exact_bounded(&mut hdr, block_end) {
-        Ok(()) => {}
-        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
-        Err(_) => return Ok(None),
-    }
+    cursor.read_exact_bounded(&mut hdr, block_end)?;
     if track_num != video_track_number {
         return Ok(None);
     }
@@ -998,7 +1032,6 @@ fn parse_seek_head<R: Read + Seek>(
                     ID_TRACKS => targets.tracks = Some(abs),
                     ID_CUES => targets.cues = Some(abs),
                     ID_SEEK_HEAD => targets.extra_seekheads.push(abs),
-                    ID_ATTACHMENTS => targets.attachments.push(abs),
                     _ => {}
                 }
             }
