@@ -53,9 +53,11 @@ pub struct Job(OwnedHandle);
 
 impl Job {
     pub fn new() -> io::Result<Self> {
-        // SAFETY : creation et configuration d'un job object local.
+        // SAFETY : creation et configuration d'un job object local ; OwnedHandle ferme la poignee en cas d'erreur.
         unsafe {
-            let handle = CreateJobObjectW(None, PCWSTR::null()).map_err(io::Error::from)?;
+            let raw = CreateJobObjectW(None, PCWSTR::null()).map_err(io::Error::from)?;
+            let owned = OwnedHandle::from_raw_handle(raw.0);
+            let handle = HANDLE(owned.as_raw_handle());
             let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
@@ -73,7 +75,7 @@ impl Job {
                 size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
             )
             .map_err(io::Error::from)?;
-            Ok(Self(OwnedHandle::from_raw_handle(handle.0)))
+            Ok(Self(owned))
         }
     }
 
@@ -134,8 +136,10 @@ pub fn profile_ac_dir(profile_name: &str) -> io::Result<PathBuf> {
 
 #[derive(Clone, Copy)]
 pub enum LaunchMode<'a> {
-    /// Reference `main` : 4 attributs, environnement herite.
-    Reference,
+    /// Temoin non confine avec environnement herite (sonde securite uniquement).
+    ReferenceInherited,
+    /// Temoin comparable hors confinement : 4 attributs, meme bloc d'environnement minimal.
+    ReferenceComparable { ac_dir: &'a Path },
     /// D10 : 5 attributs (+ SECURITY_CAPABILITIES 0 capacite), environnement minimal, dossier neutre.
     AppContainer { sid: &'a AppContainerSid, ac_dir: &'a Path },
 }
@@ -167,6 +171,33 @@ impl Launched {
     }
 }
 
+struct AttrListGuard {
+    _storage: Vec<u8>,
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+
+impl AttrListGuard {
+    fn new(attr_count: u32) -> io::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY : premiere requete pour obtenir la taille de la liste d'attributs.
+        let _ = unsafe { InitializeProcThreadAttributeList(None, attr_count, None, &mut size) };
+        let mut storage = vec![0u8; size];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        // SAFETY : tampon alloue a la taille exacte ; libere dans `Drop`.
+        unsafe { InitializeProcThreadAttributeList(Some(list), attr_count, None, &mut size).map_err(io::Error::from)? };
+        Ok(Self { _storage: storage, list })
+    }
+}
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY : `self.list` a ete initialise avec succes par `InitializeProcThreadAttributeList`.
+        unsafe {
+            DeleteProcThreadAttributeList(self.list);
+        }
+    }
+}
+
 pub fn launch_child(
     job: &Job,
     exe: &Path,
@@ -174,28 +205,25 @@ pub fn launch_child(
     work_dir: &Path,
     mode: LaunchMode<'_>,
 ) -> io::Result<Launched> {
+    // Toutes les poignees de pipe sont gerees par RAII (`OwnedHandle`) : aucun chemin d'erreur ne fuit.
     let (to_r, to_w) = create_pipe()?;
     let (from_r, from_w) = create_pipe()?;
-    keep_private(to_w)?;
-    keep_private(from_r)?;
+    keep_private(&to_w)?;
+    keep_private(&from_r)?;
 
+    let to_r_raw = HANDLE(to_r.as_raw_handle());
+    let from_w_raw = HANDLE(from_w.as_raw_handle());
     let app = wide(exe.as_os_str());
     let mut cmd = wide_string(&command_line(exe, args));
     let wd = wide(work_dir.as_os_str());
     let job_handle = job.raw();
-    let inherited = [to_r, from_w];
+    let inherited = [to_r_raw, from_w_raw];
     let child_policy: u32 = CHILD_PROCESS_RESTRICTED;
     let mitigation: u64 = MITIGATION_CFG_ALWAYS_ON | MITIGATION_NO_REMOTE_IMAGES;
 
     let is_ac = matches!(mode, LaunchMode::AppContainer { .. });
     let attr_count = if is_ac { 5 } else { 4 };
-    let mut size = 0usize;
-    // SAFETY : premiere requete pour obtenir la taille de la liste d'attributs.
-    let _ = unsafe { InitializeProcThreadAttributeList(None, attr_count, None, &mut size) };
-    let mut storage = vec![0u8; size];
-    let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-    // SAFETY : tampon alloue a la taille exacte.
-    unsafe { InitializeProcThreadAttributeList(Some(list), attr_count, None, &mut size).map_err(io::Error::from)? };
+    let attr_guard = AttrListGuard::new(attr_count)?;
 
     let caps = match mode {
         LaunchMode::AppContainer { sid, .. } => Some(SECURITY_CAPABILITIES {
@@ -204,13 +232,13 @@ pub fn launch_child(
             CapabilityCount: 0,
             Reserved: 0,
         }),
-        LaunchMode::Reference => None,
+        LaunchMode::ReferenceInherited | LaunchMode::ReferenceComparable { .. } => None,
     };
 
     // SAFETY : toutes les valeurs pointees vivent au-dela de `CreateProcessW`.
-    let set_res: io::Result<()> = unsafe {
+    unsafe {
         UpdateProcThreadAttribute(
-            list,
+            attr_guard.list,
             0,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
             Some(inherited.as_ptr().cast()),
@@ -220,7 +248,7 @@ pub fn launch_child(
         )
         .map_err(|e| io::Error::other(format!("attr HANDLE_LIST: {e}")))?;
         UpdateProcThreadAttribute(
-            list,
+            attr_guard.list,
             0,
             PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
             Some((&raw const job_handle).cast()),
@@ -230,7 +258,7 @@ pub fn launch_child(
         )
         .map_err(|e| io::Error::other(format!("attr JOB_LIST: {e}")))?;
         UpdateProcThreadAttribute(
-            list,
+            attr_guard.list,
             0,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
             Some((&raw const child_policy).cast()),
@@ -240,7 +268,7 @@ pub fn launch_child(
         )
         .map_err(|e| io::Error::other(format!("attr CHILD_PROCESS_POLICY: {e}")))?;
         UpdateProcThreadAttribute(
-            list,
+            attr_guard.list,
             0,
             PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
             Some((&raw const mitigation).cast()),
@@ -251,7 +279,7 @@ pub fn launch_child(
         .map_err(|e| io::Error::other(format!("attr MITIGATION_POLICY: {e}")))?;
         if let Some(ref c) = caps {
             UpdateProcThreadAttribute(
-                list,
+                attr_guard.list,
                 0,
                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
                 Some((c as *const SECURITY_CAPABILITIES).cast()),
@@ -261,23 +289,13 @@ pub fn launch_child(
             )
             .map_err(|e| io::Error::other(format!("attr SECURITY_CAPABILITIES: {e}")))?;
         }
-        Ok(())
-    };
-    if let Err(e) = set_res {
-        // SAFETY : nettoyage de la liste initialisee avant retour d'erreur.
-        unsafe {
-            DeleteProcThreadAttributeList(list);
-            let _ = CloseHandle(to_r);
-            let _ = CloseHandle(to_w);
-            let _ = CloseHandle(from_r);
-            let _ = CloseHandle(from_w);
-        }
-        return Err(e);
     }
 
     let env_block = match mode {
-        LaunchMode::AppContainer { ac_dir, .. } => Some(build_minimal_env_block(ac_dir)),
-        LaunchMode::Reference => None,
+        LaunchMode::AppContainer { ac_dir, .. } | LaunchMode::ReferenceComparable { ac_dir } => {
+            Some(build_minimal_env_block(ac_dir))
+        }
+        LaunchMode::ReferenceInherited => None,
     };
     let env_ptr = env_block.as_ref().map(|b| b.as_ptr().cast::<c_void>());
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
@@ -285,16 +303,16 @@ pub fn launch_child(
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
-    let mut startup = STARTUPINFOEXW { lpAttributeList: list, ..Default::default() };
+    let mut startup = STARTUPINFOEXW { lpAttributeList: attr_guard.list, ..Default::default() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = to_r;
-    startup.StartupInfo.hStdOutput = from_w;
+    startup.StartupInfo.hStdInput = to_r_raw;
+    startup.StartupInfo.hStdOutput = from_w_raw;
     startup.StartupInfo.hStdError = HANDLE::default();
 
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY : tous les tampons UTF-16, la liste d'attributs et `env_block` vivent pendant l'appel.
-    let create_res = unsafe {
+    unsafe {
         CreateProcessW(
             PCWSTR(app.as_ptr()),
             Some(PWSTR(cmd.as_mut_ptr())),
@@ -307,32 +325,12 @@ pub fn launch_child(
             &startup.StartupInfo,
             &mut info,
         )
-        .map_err(|e| io::Error::other(format!("CreateProcessW(is_ac={is_ac}): {e}")))
-    };
-
-    // SAFETY : nettoyage systematiquement execute apres `CreateProcessW`.
-    unsafe {
-        DeleteProcThreadAttributeList(list);
-        let _ = CloseHandle(to_r);
-        let _ = CloseHandle(from_w);
-    }
-
-    if let Err(e) = create_res {
-        // SAFETY : fermeture des extremites parent en cas d'echec.
-        unsafe {
-            let _ = CloseHandle(to_w);
-            let _ = CloseHandle(from_r);
-        }
-        return Err(e);
-    }
-
-    // SAFETY : `CreateProcessW` a reussi, les poignees nous appartiennent.
-    unsafe {
+        .map_err(|e| io::Error::other(format!("CreateProcessW(is_ac={is_ac}): {e}")))?;
         let _ = CloseHandle(info.hThread);
         Ok(Launched {
             process: OwnedHandle::from_raw_handle(info.hProcess.0),
-            to_child: File::from_raw_handle(to_w.0),
-            from_child: File::from_raw_handle(from_r.0),
+            to_child: File::from(to_w),
+            from_child: File::from(from_r),
         })
     }
 }
@@ -412,21 +410,25 @@ pub fn current_process_cpu_100ns() -> io::Result<u64> {
     Ok(read_proc_metrics(current)?.cpu_100ns)
 }
 
-fn create_pipe() -> io::Result<(HANDLE, HANDLE)> {
+fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         bInheritHandle: true.into(),
         ..Default::default()
     };
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-    // SAFETY : sorties locales, `sa` vit pendant l'appel.
-    unsafe { CreatePipe(&mut r, &mut w, Some(&sa), PIPE_BYTES).map_err(io::Error::from)? };
-    Ok((r, w))
+    // SAFETY : sorties locales, `sa` vit pendant l'appel ; les deux poignees sont immediatement possedees.
+    unsafe {
+        CreatePipe(&mut r, &mut w, Some(&sa), PIPE_BYTES).map_err(io::Error::from)?;
+        Ok((OwnedHandle::from_raw_handle(r.0), OwnedHandle::from_raw_handle(w.0)))
+    }
 }
 
-fn keep_private(h: HANDLE) -> io::Result<()> {
+fn keep_private(h: &OwnedHandle) -> io::Result<()> {
     // SAFETY : poignee valide tout juste creee.
-    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).map_err(io::Error::from) }
+    unsafe {
+        SetHandleInformation(HANDLE(h.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).map_err(io::Error::from)
+    }
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {

@@ -31,15 +31,20 @@ use crate::launch::{
 };
 use crate::sec_probe::inspect_process_token;
 use crate::stats::{
-    MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
-    MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS, Summary, cpu_within_threshold,
+    MAX_COLD_SPAWN_DELTA_MS, MAX_EXTRA_HANDLES_PER_SEEK, MAX_EXTRA_MEM_MB_PER_SEEK, MAX_FIRST_FRAME_MEDIAN_DELTA_MS,
+    MAX_HOT_SPAWN_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS,
+    SeekLeakStats, Summary, cpu_within_threshold, seek_leak_within_threshold,
 };
 
 const HOT_PROFILE: &str = "utsushi.spike.d10.hot";
 const COLD_PROFILE: &str = "utsushi.spike.d10.cold";
 const WARM_ITERS: usize = 30;
-const SEEK_ITERS: usize = 30;
-const PLAY_FRAMES: usize = 120;
+const SEEK_WARMUP: usize = 10;
+const SEEK_EARLY: usize = 100;
+const SEEK_ESTABLISHED: usize = 200;
+const SEEK_TOTAL: usize = SEEK_EARLY + SEEK_ESTABLISHED;
+const PLAY_FRAMES: usize = 180;
+const PLAY_TARGET_FPS: f64 = 60.0;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -160,30 +165,21 @@ fn run_child(args: &[String]) -> ExitCode {
                 })();
                 res.unwrap_or_else(|e| format!("ERR {e}"))
             }
-            "PLAY" if parts.len() >= 2 => {
+            "STEP" => {
                 let res: Result<String, String> = (|| {
-                    let count: usize = parts[1].parse().map_err(|_| "count invalide")?;
                     let g = gpu.as_ref().ok_or("gpu non initialise")?;
                     let p = pool.as_ref().ok_or("pool non cree")?;
                     let r = reader.as_mut().ok_or("lecteur non ouvert")?;
-                    let mut decoded = 0usize;
-                    let mut last_slot = 0usize;
-                    let mut last_fv = fence_val;
-                    while decoded < count {
-                        match r.next_sample()? {
-                            Some((sample, _pts)) => {
-                                fence_val += 1;
-                                let cur_slot = slot;
-                                slot = (slot + 1) % POOL_SLOTS;
-                                g.copy_sample_to_pool(p, cur_slot, &sample, fence_val)?;
-                                last_slot = cur_slot;
-                                last_fv = fence_val;
-                                decoded += 1;
-                            }
-                            None => break,
+                    match r.next_sample()? {
+                        Some((sample, pts)) => {
+                            fence_val += 1;
+                            let cur_slot = slot;
+                            slot = (slot + 1) % POOL_SLOTS;
+                            g.copy_sample_to_pool(p, cur_slot, &sample, fence_val)?;
+                            Ok(format!("FRAME_OK {cur_slot} {fence_val} {pts}"))
                         }
+                        None => Ok("EOF".to_string()),
                     }
-                    Ok(format!("PLAY_OK {decoded} {last_slot} {last_fv}"))
                 })();
                 res.unwrap_or_else(|e| format!("ERR {e}"))
             }
@@ -249,10 +245,13 @@ struct VideoBenchResult {
     name: String,
     width: u32,
     height: u32,
+    open_iters: usize,
     ref_hash: u64,
     ac_hash: u64,
     ref_d3d11_aware: u32,
     ac_d3d11_aware: u32,
+    ref_open_cold_ms: f64,
+    ac_open_cold_ms: f64,
     ref_open: Summary,
     ac_open: Summary,
     ref_seek: Summary,
@@ -267,10 +266,8 @@ struct VideoBenchResult {
     ac_priv_mb: f64,
     ref_ws_mb: f64,
     ac_ws_mb: f64,
-    ref_seek_mem_delta_mb: f64,
-    ac_seek_mem_delta_mb: f64,
-    ref_seek_handle_delta: i64,
-    ac_seek_handle_delta: i64,
+    ref_seek_leak: SeekLeakStats,
+    ac_seek_leak: SeekLeakStats,
 }
 
 fn run_parent(args: &[String]) -> Result<(), String> {
@@ -329,23 +326,35 @@ fn run_parent(args: &[String]) -> Result<(), String> {
         "Demarrage a froid (profil cree={created_cold}): total={cold_total_ms:.2} ms (dont spawn->Hello={cold_spawn_only_ms:.2} ms)"
     );
 
-    // 3. Mesure demarrage a chaud (30 iterations ref vs ac).
+    // 3. Mesure demarrage a chaud (meme binaire, meme emplacement, meme environnement minimal,
+    // 1 paire d'echauffement puis 30 paires alternees ref/ac et ac/ref).
+    let ref_mode = LaunchMode::ReferenceComparable { ac_dir: &hot_ac_dir };
+    let ac_mode = LaunchMode::AppContainer { sid: &hot_sid, ac_dir: &hot_ac_dir };
+    let (w_ref, _) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ref_mode)?;
+    w_ref.close();
+    let (w_ac, _) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ac_mode)?;
+    w_ac.close();
+
     let mut ref_spawns = Vec::with_capacity(WARM_ITERS);
     let mut ac_spawns = Vec::with_capacity(WARM_ITERS);
-    for _ in 0..WARM_ITERS {
-        let (s_ref, ms_ref) = ChildSession::spawn(&job, &self_exe, &child_args, &neutral_wd, LaunchMode::Reference)?;
-        ref_spawns.push(ms_ref);
-        s_ref.close();
+    for iter in 0..WARM_ITERS {
+        if iter % 2 == 0 {
+            let (s_ref, ms_ref) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ref_mode)?;
+            ref_spawns.push(ms_ref);
+            s_ref.close();
 
-        let (s_ac, ms_ac) = ChildSession::spawn(
-            &job,
-            &hot_exe,
-            &child_args,
-            &neutral_wd,
-            LaunchMode::AppContainer { sid: &hot_sid, ac_dir: &hot_ac_dir },
-        )?;
-        ac_spawns.push(ms_ac);
-        s_ac.close();
+            let (s_ac, ms_ac) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ac_mode)?;
+            ac_spawns.push(ms_ac);
+            s_ac.close();
+        } else {
+            let (s_ac, ms_ac) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ac_mode)?;
+            ac_spawns.push(ms_ac);
+            s_ac.close();
+
+            let (s_ref, ms_ref) = ChildSession::spawn(&job, &hot_exe, &child_args, &neutral_wd, ref_mode)?;
+            ref_spawns.push(ms_ref);
+            s_ref.close();
+        }
     }
     let ref_spawn_sum = Summary::from_samples(&ref_spawns);
     let ac_spawn_sum = Summary::from_samples(&ac_spawns);
@@ -353,7 +362,7 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     let spawn_p95_delta = ac_spawn_sum.p95_ms - ref_spawn_sum.p95_ms;
     let cold_delta = cold_total_ms - ref_spawn_sum.median_ms;
     println!(
-        "Spawn chaud ({WARM_ITERS} iters): ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_HOT_SPAWN_MEDIAN_DELTA_MS}) P95={:+.2} ms (seuil <=+{MAX_HOT_SPAWN_P95_DELTA_MS})",
+        "Spawn chaud ({WARM_ITERS} paires alt, meme binaire/env): ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_HOT_SPAWN_MEDIAN_DELTA_MS}) P95={:+.2} ms (seuil <=+{MAX_HOT_SPAWN_P95_DELTA_MS})",
         ref_spawn_sum.median_ms,
         ref_spawn_sum.p95_ms,
         ac_spawn_sum.median_ms,
@@ -364,17 +373,18 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     println!("Spawn froid vs ref med: delta={:+.2} ms (seuil <=+{MAX_COLD_SPAWN_DELTA_MS})", cold_delta);
 
     // 4. Sonde securite (jeton cote principal + cote fils, env, disque, TCP/UDP local, DNS ponctuel).
-    run_security_probe(&job, &self_exe, &hot_exe, &neutral_wd, &hot_sid, &hot_ac_dir, &child_args)?;
+    let sec_ok = run_security_probe(&job, &hot_exe, &neutral_wd, &hot_sid, &hot_ac_dir, &child_args)?;
 
     // 5. Banc GPU sur les videos synthetiques.
     let required_videos = ["h264_1080p.mp4", "hevc_1080p.mp4", "hevc_4k.mp4"];
     let optional_videos = ["vp9_1080p.mp4", "av1_1080p.mp4"];
-    let mut all_ok = spawn_med_delta <= MAX_HOT_SPAWN_MEDIAN_DELTA_MS
+    let mut all_ok = sec_ok
+        && spawn_med_delta <= MAX_HOT_SPAWN_MEDIAN_DELTA_MS
         && spawn_p95_delta <= MAX_HOT_SPAWN_P95_DELTA_MS
         && cold_delta <= MAX_COLD_SPAWN_DELTA_MS;
 
     let mut results = Vec::new();
-    for &fname in &required_videos {
+    for (idx, &fname) in required_videos.iter().enumerate() {
         let p = videos_dir.join(fname);
         if !p.exists() {
             let _ = std::fs::remove_file(&hot_exe);
@@ -383,7 +393,6 @@ fn run_parent(args: &[String]) -> Result<(), String> {
         let r = bench_video(
             &mut d3d12,
             &job,
-            &self_exe,
             &hot_exe,
             &neutral_wd,
             &hot_sid,
@@ -391,6 +400,7 @@ fn run_parent(args: &[String]) -> Result<(), String> {
             &child_args,
             &p,
             WARM_ITERS,
+            idx % 2 == 1,
         )?;
         print_video_result(&r);
         if !check_video_thresholds(&r) {
@@ -399,13 +409,12 @@ fn run_parent(args: &[String]) -> Result<(), String> {
         results.push(r);
     }
 
-    for &fname in &optional_videos {
+    for (idx, &fname) in optional_videos.iter().enumerate() {
         let p = videos_dir.join(fname);
         if p.exists() {
             match bench_video(
                 &mut d3d12,
                 &job,
-                &self_exe,
                 &hot_exe,
                 &neutral_wd,
                 &hot_sid,
@@ -413,6 +422,7 @@ fn run_parent(args: &[String]) -> Result<(), String> {
                 &child_args,
                 &p,
                 5,
+                idx % 2 == 1,
             ) {
                 Ok(r) => {
                     println!("--- Codec Store optionnel ({fname}) ---");
@@ -434,13 +444,12 @@ fn run_parent(args: &[String]) -> Result<(), String> {
 
 fn run_security_probe(
     job: &Job,
-    ref_exe: &Path,
-    ac_exe: &Path,
+    exe: &Path,
     neutral_wd: &Path,
     hot_sid: &AppContainerSid,
     hot_ac_dir: &Path,
     child_args: &[String],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let canary_path = std::env::temp_dir().join("ZZ-TEST-d10-canary.txt");
     std::fs::write(&canary_path, b"canary").map_err(|e| format!("write canary: {e}"))?;
     let tcp_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tcp bind: {e}"))?;
@@ -448,23 +457,31 @@ fn run_security_probe(
     let _ = tcp_listener.set_nonblocking(true);
     let udp_sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp bind: {e}"))?;
     let udp_port = udp_sock.local_addr().map_err(|e| format!("udp addr: {e}"))?.port();
-    let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(100)));
 
     let cmd = format!("PROBE_SEC {} {} {} example.com", canary_path.display(), tcp_port, udp_port);
 
-    let (mut s_ref, _) = ChildSession::spawn(job, ref_exe, child_args, neutral_wd, LaunchMode::Reference)?;
+    // Temoin non confine avec environnement herite pour verifier positivement la reception serveur et les canaris.
+    let (mut s_ref, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, LaunchMode::ReferenceInherited)?;
     let ref_tok_parent = inspect_process_token(s_ref.launched.process_handle())?;
     let ref_out = s_ref.cmd(&cmd)?;
     s_ref.close();
 
-    // Vider les connexions du temoin non confine.
-    while tcp_listener.accept().is_ok() {}
+    let mut ref_tcp_received = false;
+    while tcp_listener.accept().is_ok() {
+        ref_tcp_received = true;
+    }
+    let mut ref_udp_received = false;
     let mut drain = [0u8; 64];
-    while udp_sock.recv(&mut drain).is_ok() {}
+    while let Ok(n) = udp_sock.recv(&mut drain) {
+        if &drain[..n] == b"ping" {
+            ref_udp_received = true;
+        }
+    }
 
     let (mut s_ac, _) = ChildSession::spawn(
         job,
-        ac_exe,
+        exe,
         child_args,
         neutral_wd,
         LaunchMode::AppContainer { sid: hot_sid, ac_dir: hot_ac_dir },
@@ -477,97 +494,41 @@ fn run_security_probe(
     let ac_udp_received = udp_sock.recv(&mut drain).is_ok();
     let _ = std::fs::remove_file(&canary_path);
 
+    let sec_ok = ref_tcp_received
+        && ref_udp_received
+        && !ac_tcp_received
+        && !ac_udp_received
+        && ac_tok_parent.is_appcontainer == 1
+        && ac_tok_parent.capability_count == 0
+        && ac_tok_parent.integrity_rid == 0x1000;
+
     println!("\n=== Sonde securite (temoin ref vs AppContainer) ===");
     println!(
         "Parent inspecte ref: ac={} caps={} il=0x{:x}",
         ref_tok_parent.is_appcontainer, ref_tok_parent.capability_count, ref_tok_parent.integrity_rid
     );
     println!("Fils ref: {ref_out}");
+    println!("Serveur local recoit depuis ref: tcp={ref_tcp_received} udp={ref_udp_received}");
     println!(
         "Parent inspecte ac : ac={} caps={} il=0x{:x}",
         ac_tok_parent.is_appcontainer, ac_tok_parent.capability_count, ac_tok_parent.integrity_rid
     );
     println!("Fils ac : {ac_out}");
     println!("Serveur local recoit depuis ac : tcp={ac_tcp_received} udp={ac_udp_received}");
-    Ok(())
+    println!("Sonde securite OK={sec_ok}");
+    Ok(sec_ok)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bench_video(
-    d3d12: &mut D3D12Parent,
-    job: &Job,
-    ref_exe: &Path,
-    ac_exe: &Path,
-    neutral_wd: &Path,
-    hot_sid: &AppContainerSid,
-    hot_ac_dir: &Path,
-    child_args: &[String],
-    video_path: &Path,
-    open_iters: usize,
-) -> Result<VideoBenchResult, String> {
-    let name = video_path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
-    let file = File::open(video_path).map_err(|e| format!("open {name}: {e}"))?;
-
-    let ref_run =
-        bench_one_mode(d3d12, job, ref_exe, neutral_wd, LaunchMode::Reference, child_args, &file, open_iters)?;
-    let ac_run = bench_one_mode(
-        d3d12,
-        job,
-        ac_exe,
-        neutral_wd,
-        LaunchMode::AppContainer { sid: hot_sid, ac_dir: hot_ac_dir },
-        child_args,
-        &file,
-        open_iters,
-    )?;
-
-    Ok(VideoBenchResult {
-        name,
-        width: ac_run.width,
-        height: ac_run.height,
-        ref_hash: ref_run.first_frame_hash,
-        ac_hash: ac_run.first_frame_hash,
-        ref_d3d11_aware: ref_run.d3d11_aware,
-        ac_d3d11_aware: ac_run.d3d11_aware,
-        ref_open: ref_run.open_summary,
-        ac_open: ac_run.open_summary,
-        ref_seek: ref_run.seek_summary,
-        ac_seek: ac_run.seek_summary,
-        ref_play_frames: ref_run.play_frames,
-        ac_play_frames: ac_run.play_frames,
-        ref_play_fps: ref_run.play_fps,
-        ac_play_fps: ac_run.play_fps,
-        ref_cpu_pct: ref_run.cpu_pct,
-        ac_cpu_pct: ac_run.cpu_pct,
-        ref_priv_mb: ref_run.priv_mb,
-        ac_priv_mb: ac_run.priv_mb,
-        ref_ws_mb: ref_run.ws_mb,
-        ac_ws_mb: ac_run.ws_mb,
-        ref_seek_mem_delta_mb: ref_run.seek_mem_delta_mb,
-        ac_seek_mem_delta_mb: ac_run.seek_mem_delta_mb,
-        ref_seek_handle_delta: ref_run.seek_handle_delta,
-        ac_seek_handle_delta: ac_run.seek_handle_delta,
-    })
-}
-
-struct ModeRun {
+struct OpenMeasure {
+    elapsed_ms: f64,
     width: u32,
     height: u32,
-    first_frame_hash: u64,
     d3d11_aware: u32,
-    open_summary: Summary,
-    seek_summary: Summary,
-    play_frames: usize,
-    play_fps: f64,
-    cpu_pct: f64,
-    priv_mb: f64,
-    ws_mb: f64,
-    seek_mem_delta_mb: f64,
-    seek_handle_delta: i64,
+    first_frame_hash: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench_one_mode(
+fn measure_open_once(
     d3d12: &mut D3D12Parent,
     job: &Job,
     exe: &Path,
@@ -575,44 +536,137 @@ fn bench_one_mode(
     mode: LaunchMode<'_>,
     child_args: &[String],
     file: &File,
+    compute_hash: bool,
+) -> Result<OpenMeasure, String> {
+    let (mut sess, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, mode)?;
+    let dup_val =
+        duplicate_file_read_only(file, &sess.launched.process).map_err(|e| format!("duplicate_file_read_only: {e}"))?;
+    let t0 = Instant::now();
+    let reply = sess.cmd(&format!("OPEN {dup_val}"))?;
+    let open = parse_open_ok(&reply)?;
+    let th0 = import_child_handle(&sess.launched.process, open.h0, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t0: {e}"))?;
+    let th1 = import_child_handle(&sess.launched.process, open.h1, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t1: {e}"))?;
+    let th2 = import_child_handle(&sess.launched.process, open.h2, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t2: {e}"))?;
+    let fh = import_child_handle(&sess.launched.process, open.hf, SHARED_FENCE_READ)
+        .map_err(|e| format!("dup fence: {e}"))?;
+    let pool = d3d12.import_pool(&[th0, th1, th2], &fh, open.w, open.h)?;
+    d3d12.wait_fence(&pool.fence, open.fv, 5_000)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let first_frame_hash = if compute_hash { Some(d3d12.readback_y_hash(&pool, 0)?) } else { None };
+    sess.close();
+    Ok(OpenMeasure { elapsed_ms, width: open.w, height: open.h, d3d11_aware: open.aware, first_frame_hash })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_video(
+    d3d12: &mut D3D12Parent,
+    job: &Job,
+    exe: &Path,
+    neutral_wd: &Path,
+    hot_sid: &AppContainerSid,
+    hot_ac_dir: &Path,
+    child_args: &[String],
+    video_path: &Path,
     open_iters: usize,
-) -> Result<ModeRun, String> {
-    // 1. Latence Open -> PoolInit + DuplicateHandle + OpenSharedHandle + 1er FrameReady + wait_fence.
-    let mut open_samples = Vec::with_capacity(open_iters);
-    let mut first_hash = 0u64;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut d3d11_aware = 0u32;
+    ac_first_session: bool,
+) -> Result<VideoBenchResult, String> {
+    let name = video_path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
+    let file = File::open(video_path).map_err(|e| format!("open {name}: {e}"))?;
+    let ref_mode = LaunchMode::ReferenceComparable { ac_dir: hot_ac_dir };
+    let ac_mode = LaunchMode::AppContainer { sid: hot_sid, ac_dir: hot_ac_dir };
 
+    // 1. Ouverture froide (1re paire isolee hors des paires chaudes) + empreinte 1re image Y.
+    let (ref_cold, ac_cold) = if ac_first_session {
+        let a = measure_open_once(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file, true)?;
+        let r = measure_open_once(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file, true)?;
+        (r, a)
+    } else {
+        let r = measure_open_once(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file, true)?;
+        let a = measure_open_once(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file, true)?;
+        (r, a)
+    };
+
+    // 2. Ouvertures chaudes en paires alternees (ref/ac puis ac/ref).
+    let mut ref_open_samples = Vec::with_capacity(open_iters);
+    let mut ac_open_samples = Vec::with_capacity(open_iters);
     for iter in 0..open_iters {
-        let (mut sess, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, mode)?;
-        let dup_val = duplicate_file_read_only(file, &sess.launched.process)
-            .map_err(|e| format!("duplicate_file_read_only: {e}"))?;
-        let t0 = Instant::now();
-        let reply = sess.cmd(&format!("OPEN {dup_val}"))?;
-        let open = parse_open_ok(&reply)?;
-        let th0 = import_child_handle(&sess.launched.process, open.h0, SHARED_TEXTURE_READ)
-            .map_err(|e| format!("dup t0: {e}"))?;
-        let th1 = import_child_handle(&sess.launched.process, open.h1, SHARED_TEXTURE_READ)
-            .map_err(|e| format!("dup t1: {e}"))?;
-        let th2 = import_child_handle(&sess.launched.process, open.h2, SHARED_TEXTURE_READ)
-            .map_err(|e| format!("dup t2: {e}"))?;
-        let fh = import_child_handle(&sess.launched.process, open.hf, SHARED_FENCE_READ)
-            .map_err(|e| format!("dup fence: {e}"))?;
-        let pool = d3d12.import_pool(&[th0, th1, th2], &fh, open.w, open.h)?;
-        d3d12.wait_fence(&pool.fence, open.fv, 5_000)?;
-        open_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
-
-        if iter == 0 {
-            first_hash = d3d12.readback_y_hash(&pool, 0)?;
-            width = open.w;
-            height = open.h;
-            d3d11_aware = open.aware;
+        if iter % 2 == 0 {
+            let r = measure_open_once(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file, false)?;
+            let a = measure_open_once(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file, false)?;
+            ref_open_samples.push(r.elapsed_ms);
+            ac_open_samples.push(a.elapsed_ms);
+        } else {
+            let a = measure_open_once(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file, false)?;
+            let r = measure_open_once(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file, false)?;
+            ac_open_samples.push(a.elapsed_ms);
+            ref_open_samples.push(r.elapsed_ms);
         }
-        sess.close();
     }
 
-    // 2. Session persistante pour lecture continue (debit, CPU, RAM) + 30 seeks (latence + fuites).
+    // 3. Sessions persistantes (lecture cadencee 60 i/s + 300 seeks + suivi de fuites), ordre alterne.
+    let (ref_sess, ac_sess) = if ac_first_session {
+        let a = bench_persistent_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+        let r = bench_persistent_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+        (r, a)
+    } else {
+        let r = bench_persistent_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+        let a = bench_persistent_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+        (r, a)
+    };
+
+    Ok(VideoBenchResult {
+        name,
+        width: ac_cold.width,
+        height: ac_cold.height,
+        open_iters,
+        ref_hash: ref_cold.first_frame_hash.unwrap_or(0),
+        ac_hash: ac_cold.first_frame_hash.unwrap_or(0),
+        ref_d3d11_aware: ref_cold.d3d11_aware,
+        ac_d3d11_aware: ac_cold.d3d11_aware,
+        ref_open_cold_ms: ref_cold.elapsed_ms,
+        ac_open_cold_ms: ac_cold.elapsed_ms,
+        ref_open: Summary::from_samples(&ref_open_samples),
+        ac_open: Summary::from_samples(&ac_open_samples),
+        ref_seek: ref_sess.seek_summary,
+        ac_seek: ac_sess.seek_summary,
+        ref_play_frames: ref_sess.play_frames,
+        ac_play_frames: ac_sess.play_frames,
+        ref_play_fps: ref_sess.play_fps,
+        ac_play_fps: ac_sess.play_fps,
+        ref_cpu_pct: ref_sess.cpu_pct,
+        ac_cpu_pct: ac_sess.cpu_pct,
+        ref_priv_mb: ref_sess.priv_mb,
+        ac_priv_mb: ac_sess.priv_mb,
+        ref_ws_mb: ref_sess.ws_mb,
+        ac_ws_mb: ac_sess.ws_mb,
+        ref_seek_leak: ref_sess.seek_leak,
+        ac_seek_leak: ac_sess.seek_leak,
+    })
+}
+
+struct SessionRun {
+    seek_summary: Summary,
+    play_frames: usize,
+    play_fps: f64,
+    cpu_pct: f64,
+    priv_mb: f64,
+    ws_mb: f64,
+    seek_leak: SeekLeakStats,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_persistent_session(
+    d3d12: &mut D3D12Parent,
+    job: &Job,
+    exe: &Path,
+    neutral_wd: &Path,
+    mode: LaunchMode<'_>,
+    child_args: &[String],
+    file: &File,
+) -> Result<SessionRun, String> {
     let (mut sess, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, mode)?;
     let dup_val =
         duplicate_file_read_only(file, &sess.launched.process).map_err(|e| format!("duplicate_file_read_only: {e}"))?;
@@ -629,13 +683,27 @@ fn bench_one_mode(
     let pool = d3d12.import_pool(&[th0, th1, th2], &fh, open.w, open.h)?;
     d3d12.wait_fence(&pool.fence, open.fv, 5_000)?;
 
-    // Lecture continue de PLAY_FRAMES images + mesure CPU (parent + fils) et RAM.
+    // Lecture cadencee a 60 i/s sur PLAY_FRAMES images (3 s) : mesure CPU (parent + fils) et RAM.
     let m_play_start = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
     let parent_cpu_start = current_process_cpu_100ns().map_err(|e| format!("parent cpu: {e}"))?;
     let t_play = Instant::now();
-    let play_reply = sess.cmd(&format!("PLAY {PLAY_FRAMES}"))?;
-    let (play_frames, _last_slot, last_fv) = parse_play_ok(&play_reply)?;
-    d3d12.wait_fence(&pool.fence, last_fv, 5_000)?;
+    let mut play_frames = 0usize;
+    for frame_idx in 0..PLAY_FRAMES {
+        let step_reply = sess.cmd("STEP")?;
+        if step_reply == "EOF" {
+            break;
+        }
+        let (_, fv) = parse_frame_ok(&step_reply)?;
+        d3d12.wait_fence(&pool.fence, fv, 5_000)?;
+        play_frames += 1;
+
+        let next_deadline = t_play + Duration::from_secs_f64((frame_idx + 1) as f64 / PLAY_TARGET_FPS);
+        if let Some(rem) = next_deadline.checked_duration_since(Instant::now())
+            && rem >= Duration::from_millis(1)
+        {
+            std::thread::sleep(rem);
+        }
+    }
     let play_elapsed = t_play.elapsed().as_secs_f64();
     let m_play_end = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
     let parent_cpu_end = current_process_cpu_100ns().map_err(|e| format!("parent cpu: {e}"))?;
@@ -652,44 +720,48 @@ fn bench_one_mode(
     let priv_mb = m_play_end.private_bytes as f64 / (1024.0 * 1024.0);
     let ws_mb = m_play_end.working_set_bytes as f64 / (1024.0 * 1024.0);
 
-    // 3 seeks d'echauffement hors mesure, puis 30 seeks mesures + fuites memoire / poignees.
+    // 10 seeks d'echauffement hors mesure, puis 300 seeks mesures avec releves a 0, 100 et 300.
     let positions = [0i64, 15_000_000, 30_000_000]; // 0 s, 1.5 s, 3.0 s
-    for k in 0..3 {
+    for k in 0..SEEK_WARMUP {
         let r = sess.cmd(&format!("SEEK {}", positions[k % positions.len()]))?;
         let (_, sfv) = parse_frame_ok(&r)?;
         d3d12.wait_fence(&pool.fence, sfv, 5_000)?;
     }
-    let m_seek_before = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
-    let mut seek_samples = Vec::with_capacity(SEEK_ITERS);
-    for k in 0..SEEK_ITERS {
+    let m_seek_0 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+    let mut m_seek_100 = m_seek_0;
+    let mut seek_samples = Vec::with_capacity(SEEK_TOTAL);
+    for k in 0..SEEK_TOTAL {
         let pos = positions[k % positions.len()];
         let t0 = Instant::now();
         let r = sess.cmd(&format!("SEEK {pos}"))?;
         let (_, sfv) = parse_frame_ok(&r)?;
         d3d12.wait_fence(&pool.fence, sfv, 5_000)?;
         seek_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        if k + 1 == SEEK_EARLY {
+            m_seek_100 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+        }
     }
-    let m_seek_after = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
-    let seek_mem_delta_mb =
-        (m_seek_after.private_bytes as f64 - m_seek_before.private_bytes as f64) / (1024.0 * 1024.0);
-    let seek_handle_delta = i64::from(m_seek_after.handles) - i64::from(m_seek_before.handles);
+    let m_seek_300 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+
+    let seek_leak = SeekLeakStats {
+        established_seeks: SEEK_ESTABLISHED,
+        mem_delta_early_mb: (m_seek_100.private_bytes as f64 - m_seek_0.private_bytes as f64) / (1024.0 * 1024.0),
+        mem_delta_established_mb: (m_seek_300.private_bytes as f64 - m_seek_100.private_bytes as f64)
+            / (1024.0 * 1024.0),
+        handles_delta_early: i64::from(m_seek_100.handles) - i64::from(m_seek_0.handles),
+        handles_delta_established: i64::from(m_seek_300.handles) - i64::from(m_seek_100.handles),
+    };
 
     sess.close();
 
-    Ok(ModeRun {
-        width,
-        height,
-        first_frame_hash: first_hash,
-        d3d11_aware,
-        open_summary: Summary::from_samples(&open_samples),
+    Ok(SessionRun {
         seek_summary: Summary::from_samples(&seek_samples),
         play_frames,
         play_fps,
         cpu_pct,
         priv_mb,
         ws_mb,
-        seek_mem_delta_mb,
-        seek_handle_delta,
+        seek_leak,
     })
 }
 
@@ -729,53 +801,65 @@ fn parse_frame_ok(line: &str) -> Result<(usize, u64), String> {
     Ok((p[1].parse().map_err(|_| "slot")?, p[2].parse().map_err(|_| "fv")?))
 }
 
-fn parse_play_ok(line: &str) -> Result<(usize, usize, u64), String> {
-    let p: Vec<&str> = line.split_whitespace().collect();
-    if p.len() < 4 || p[0] != "PLAY_OK" {
-        return Err(format!("PLAY_OK inattendu: {line}"));
-    }
-    Ok((p[1].parse().map_err(|_| "decoded")?, p[2].parse().map_err(|_| "slot")?, p[3].parse().map_err(|_| "fv")?))
-}
-
 fn print_video_result(r: &VideoBenchResult) {
+    let open_cold_delta = r.ac_open_cold_ms - r.ref_open_cold_ms;
     let open_delta = r.ac_open.median_ms - r.ref_open.median_ms;
     let seek_delta = r.ac_seek.median_ms - r.ref_seek.median_ms;
     let mem_delta = r.ac_priv_mb - r.ref_priv_mb;
     let cpu_delta = r.ac_cpu_pct - r.ref_cpu_pct;
+    let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
     println!("\n=== Video: {} ({}x{}) ===", r.name, r.width, r.height);
     println!(
-        "  Hash 1re image Y : ref=0x{:016x} ac=0x{:016x} (identique={})",
+        "  Hash 1re image Y  : ref=0x{:016x} ac=0x{:016x} (identique={})",
         r.ref_hash,
         r.ac_hash,
         r.ref_hash == r.ac_hash
     );
-    println!("  MF_SA_D3D11_AWARE: ref={} ac={} (0 repli CPU prouve)", r.ref_d3d11_aware, r.ac_d3d11_aware);
+    println!("  MF_SA_D3D11_AWARE : ref={} ac={} (0 repli CPU prouve)", r.ref_d3d11_aware, r.ac_d3d11_aware);
     println!(
-        "  Open->1re image  : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_FIRST_FRAME_MEDIAN_DELTA_MS})",
-        r.ref_open.median_ms, r.ref_open.p95_ms, r.ac_open.median_ms, r.ac_open.p95_ms, open_delta
+        "  Open froid        : ref={:.2} ms | ac={:.2} ms | delta={:+.2} ms",
+        r.ref_open_cold_ms, r.ac_open_cold_ms, open_cold_delta
     );
     println!(
-        "  Seek ({SEEK_ITERS}x)       : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_SEEK_MEDIAN_DELTA_MS})",
+        "  Open chaud ({}x)  : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_FIRST_FRAME_MEDIAN_DELTA_MS})",
+        r.open_iters, r.ref_open.median_ms, r.ref_open.p95_ms, r.ac_open.median_ms, r.ac_open.p95_ms, open_delta
+    );
+    println!(
+        "  Seek ({SEEK_TOTAL}x)      : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_SEEK_MEDIAN_DELTA_MS})",
         r.ref_seek.median_ms, r.ref_seek.p95_ms, r.ac_seek.median_ms, r.ac_seek.p95_ms, seek_delta
     );
     println!(
-        "  Debit lecture    : ref={} imgs ({:.1} fps) | ac={} imgs ({:.1} fps)",
+        "  Lecture 60 i/s    : ref={} imgs ({:.1} fps) | ac={} imgs ({:.1} fps)",
         r.ref_play_frames, r.ref_play_fps, r.ac_play_frames, r.ac_play_fps
     );
     println!(
-        "  CPU lecture      : ref={:.2}% | ac={:.2}% | delta={:+.2} pt (OK={})",
+        "  CPU lecture 60i/s : ref={:.2}% | ac={:.2}% | delta={:+.2} pt (OK={})",
         r.ref_cpu_pct,
         r.ac_cpu_pct,
         cpu_delta,
         cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct)
     );
     println!(
-        "  RAM fils         : ref priv={:.2} Mo (WS={:.2}) | ac priv={:.2} Mo (WS={:.2}) | delta priv={:+.2} Mo (seuil <=+{MAX_MEM_DELTA_MB})",
+        "  RAM fils          : ref priv={:.2} Mo (WS={:.2}) | ac priv={:.2} Mo (WS={:.2}) | delta priv={:+.2} Mo (seuil <=+{MAX_MEM_DELTA_MB})",
         r.ref_priv_mb, r.ref_ws_mb, r.ac_priv_mb, r.ac_ws_mb, mem_delta
     );
     println!(
-        "  Fuites 30 seeks  : ref mem={:+.2} Mo handles={:+} | ac mem={:+.2} Mo handles={:+}",
-        r.ref_seek_mem_delta_mb, r.ref_seek_handle_delta, r.ac_seek_mem_delta_mb, r.ac_seek_handle_delta
+        "  Fuites 0->100     : ref mem={:+.2} Mo h={:+} | ac mem={:+.2} Mo h={:+}",
+        r.ref_seek_leak.mem_delta_early_mb,
+        r.ref_seek_leak.handles_delta_early,
+        r.ac_seek_leak.mem_delta_early_mb,
+        r.ac_seek_leak.handles_delta_early
+    );
+    println!(
+        "  Fuites 100->300   : ref mem={:+.2} Mo ({:+.4} Mo/s) h={:+} ({:+.4}/s) | ac mem={:+.2} Mo ({:+.4} Mo/s) h={:+} ({:+.4}/s) | OK={leak_ok} (seuils <=+{MAX_EXTRA_MEM_MB_PER_SEEK} Mo/s, <=+{MAX_EXTRA_HANDLES_PER_SEEK} h/s)",
+        r.ref_seek_leak.mem_delta_established_mb,
+        r.ref_seek_leak.mem_mb_per_seek(),
+        r.ref_seek_leak.handles_delta_established,
+        r.ref_seek_leak.handles_per_seek(),
+        r.ac_seek_leak.mem_delta_established_mb,
+        r.ac_seek_leak.mem_mb_per_seek(),
+        r.ac_seek_leak.handles_delta_established,
+        r.ac_seek_leak.handles_per_seek()
     );
 }
 
@@ -783,8 +867,9 @@ fn check_video_thresholds(r: &VideoBenchResult) -> bool {
     let hash_ok = r.ref_hash == r.ac_hash;
     let open_ok = (r.ac_open.median_ms - r.ref_open.median_ms) <= MAX_FIRST_FRAME_MEDIAN_DELTA_MS;
     let seek_ok = (r.ac_seek.median_ms - r.ref_seek.median_ms) <= MAX_SEEK_MEDIAN_DELTA_MS;
-    let fps_ok = r.ac_play_frames == r.ref_play_frames && r.ac_play_fps >= 60.0;
+    let fps_ok = r.ac_play_frames == r.ref_play_frames && r.ac_play_fps >= 58.0;
     let cpu_ok = cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct);
     let mem_ok = (r.ac_priv_mb - r.ref_priv_mb) <= MAX_MEM_DELTA_MB;
-    hash_ok && open_ok && seek_ok && fps_ok && cpu_ok && mem_ok
+    let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
+    hash_ok && open_ok && seek_ok && fps_ok && cpu_ok && mem_ok && leak_ok
 }
