@@ -7,6 +7,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 ### Lecture vidéo
 
 - Choix de la vitesse dans la barre et au clavier. Le lecteur annonce la vitesse effective, y compris quand le décodeur ne tient pas la vitesse demandée et que la lecture est ramenée à la vitesse mesurée, et rétablit 1x à chaque ouverture. Les vitesses s'écrivent selon la langue (0,25x en français, 0.25x en anglais). Aucun réglage enregistré.
+- Indicateur continu du débit vidéo (sous-lot 2.16, issue #4, critères C74 et C75 de `docs/LOT-2.md`, PR #119) : `Ctrl+Maj+D` affiche ou masque un bandeau « Débit : X kb/s » en superposition, mis à jour chaque seconde ; désactivé, plus aucun sondage n'est envoyé. Protocole IPC **version 3** : `Stats` n'est plus réservé, le décodeur répond `StatsReply { epoch, video_bitrate_bps }` (0 = inconnu, affiché « - » sans erreur). Remis à zéro à la fermeture du fichier. Débit audio hors périmètre (lot son). **Non vérifié** : le rendu à l'écran du bandeau, et le cas « débit inconnu » sur une vraie piste (couvert par les tests unitaires seulement). **Vie privée** : aucune donnée nouvelle, rien n'est écrit ni journalisé.
 
 ### Corrections
 
