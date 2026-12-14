@@ -6,6 +6,7 @@
 //! Saute `Attachments` et `Tags` par `seek` sans jamais lire leur contenu en mémoire (CF2c-3).
 
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
 use utsushi_ipc::{Codec, ColorMatrix, Rotation};
@@ -93,6 +94,7 @@ struct SeekTargets {
     tracks: Option<u64>,
     cues: Option<u64>,
     extra_seekheads: Vec<u64>,
+    attachments: Vec<u64>,
 }
 
 struct ParsedVideoTrack {
@@ -251,6 +253,7 @@ pub struct MkvDemuxer<R> {
     segment_end: u64,
     first_cluster_pos: Option<u64>,
     cues: Vec<CueEntry>,
+    attachment_ranges: Vec<Range<u64>>,
     attachments_skipped: u32,
     current_cluster_end: Option<u64>,
     current_cluster_unknown_size: bool,
@@ -274,8 +277,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut duration_ticks: Option<f64> = None;
         let mut video_track: Option<ParsedVideoTrack> = None;
         let mut raw_cues: Vec<RawCue> = Vec::new();
+        let mut total_cues_bytes: u64 = 0;
+        let mut total_cue_points: u32 = 0;
         let mut parsed_cues = false;
         let mut first_cluster_pos: Option<u64> = None;
+        let mut attachment_ranges: Vec<Range<u64>> = Vec::new();
         let mut attachments_skipped = 0u32;
 
         // Parcours linéaire du niveau racine de Segment jusqu'au premier Cluster (ou fin de Segment).
@@ -303,19 +309,27 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     cursor.seek_to(end)?;
                 }
                 ID_CUES => {
-                    if let Some(sz) = size
-                        && sz > MAX_INDEX_BYTES
-                    {
+                    let sz = size.ok_or(DemuxError::MalformedData)?;
+                    total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
+                    if total_cues_bytes > MAX_INDEX_BYTES {
                         return Err(DemuxError::IndexTooLarge);
                     }
-                    let end = cursor.resolve_end(size, segment_end, false)?;
-                    parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut raw_cues)?;
+                    let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+                    parse_cues(
+                        &mut cursor,
+                        end,
+                        segment_data_start,
+                        segment_end,
+                        &mut total_cue_points,
+                        &mut raw_cues,
+                    )?;
                     parsed_cues = true;
                     cursor.seek_to(end)?;
                 }
                 ID_ATTACHMENTS => {
                     // CF2c-3 : sauter strictement par seek sans lire un octet du corps.
                     let end = cursor.resolve_end(size, segment_end, false)?;
+                    attachment_ranges.push(elem_start..end);
                     attachments_skipped = attachments_skipped.saturating_add(1);
                     cursor.seek_to(end)?;
                 }
@@ -340,12 +354,22 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             }
         }
 
-        // Suit les SeekHead secondaires si besoin (en refusant toute boucle).
+        // Enregistre les plages des `Attachments` référencés par `SeekHead` (en-tête seul, jamais le corps).
+        let mut att_idx = 0usize;
+        record_seekhead_attachments(
+            &mut cursor,
+            segment_end,
+            &seek_targets.attachments,
+            &mut att_idx,
+            &mut attachment_ranges,
+        )?;
+
+        // Suit les SeekHead secondaires si besoin (en refusant toute boucle ou cible dans Attachments).
         let mut sh_idx = 0usize;
         while sh_idx < seek_targets.extra_seekheads.len() {
             let target = seek_targets.extra_seekheads[sh_idx];
             sh_idx += 1;
-            if visited_seekheads.contains(&target) {
+            if visited_seekheads.contains(&target) || offset_in_ranges(target, &attachment_ranges) {
                 return Err(DemuxError::MalformedData);
             }
             if visited_seekheads.len() >= MAX_SEEKHEAD_ENTRIES as usize {
@@ -359,12 +383,22 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             }
             let end = cursor.resolve_end(size, segment_end, false)?;
             parse_seek_head(&mut cursor, end, segment_data_start, segment_end, &mut seek_targets, &mut budget)?;
+            record_seekhead_attachments(
+                &mut cursor,
+                segment_end,
+                &seek_targets.attachments,
+                &mut att_idx,
+                &mut attachment_ranges,
+            )?;
         }
 
         // Complète Info, Tracks et Cues via SeekHead s'ils se trouvent en fin de fichier.
         if timestamp_scale_ns.is_none()
             && let Some(pos) = seek_targets.info
         {
+            if offset_in_ranges(pos, &attachment_ranges) {
+                return Err(DemuxError::MalformedData);
+            }
             cursor.seek_to(pos)?;
             let (id, size) = cursor.read_header(segment_end)?;
             if id != ID_INFO {
@@ -378,6 +412,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         if video_track.is_none()
             && let Some(pos) = seek_targets.tracks
         {
+            if offset_in_ranges(pos, &attachment_ranges) {
+                return Err(DemuxError::MalformedData);
+            }
             cursor.seek_to(pos)?;
             let (id, size) = cursor.read_header(segment_end)?;
             if id != ID_TRACKS {
@@ -387,18 +424,21 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
         }
         if !parsed_cues && let Some(pos) = seek_targets.cues {
+            if offset_in_ranges(pos, &attachment_ranges) {
+                return Err(DemuxError::MalformedData);
+            }
             cursor.seek_to(pos)?;
             let (id, size) = cursor.read_header(segment_end)?;
             if id != ID_CUES {
                 return Err(DemuxError::MalformedData);
             }
-            if let Some(sz) = size
-                && sz > MAX_INDEX_BYTES
-            {
+            let sz = size.ok_or(DemuxError::MalformedData)?;
+            total_cues_bytes = total_cues_bytes.checked_add(sz).ok_or(DemuxError::IndexTooLarge)?;
+            if total_cues_bytes > MAX_INDEX_BYTES {
                 return Err(DemuxError::IndexTooLarge);
             }
-            let end = cursor.resolve_end(size, segment_end, false)?;
-            parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut raw_cues)?;
+            let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+            parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues)?;
         }
 
         let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
@@ -417,14 +457,25 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
 
         // Convertit les Cues de la piste vidéo sélectionnée en microsecondes et trie par PTS.
+        // CF2c-3 : refuse tout offset de Cues qui tombe dans un `Attachments` ou avant le premier `Cluster`.
         let mut cues = Vec::new();
         for rc in raw_cues {
+            if offset_in_ranges(rc.cluster_abs_pos, &attachment_ranges)
+                || first_cluster_pos.is_none_or(|first| rc.cluster_abs_pos < first)
+            {
+                return Err(DemuxError::MalformedData);
+            }
             if rc.track == track.track_number {
                 let pts_us = ticks_to_us(i128::from(rc.cue_time), scale_ns)?;
                 cues.push(CueEntry { pts_us, cluster_abs_pos: rc.cluster_abs_pos });
             }
         }
         cues.sort_by_key(|c| c.pts_us);
+
+        // CF2c-2 : vérifie dès l'ouverture (lecture bornée d'en-tête uniquement) que le premier bloc vidéo n'est pas lacé.
+        if let Some(cluster_pos) = first_cluster_pos {
+            probe_first_video_block_lacing(&mut cursor, cluster_pos, segment_end, track.track_number)?;
+        }
 
         // Repositionne au premier Cluster (ou en fin de segment si aucun Cluster).
         let start_pos = first_cluster_pos.unwrap_or(segment_end);
@@ -439,6 +490,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             segment_end,
             first_cluster_pos,
             cues,
+            attachment_ranges,
             attachments_skipped,
             current_cluster_end: None,
             current_cluster_unknown_size: false,
@@ -525,6 +577,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     self.at_eos = true;
                     return Ok(None);
                 }
+                let elem_start = self.cursor.pos;
                 let (id, size) = self.cursor.read_header(self.segment_end)?;
                 match id {
                     ID_CLUSTER => {
@@ -535,6 +588,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     }
                     ID_ATTACHMENTS => {
                         let end = self.cursor.resolve_end(size, self.segment_end, false)?;
+                        if self.attachment_ranges.len() < 1024 && !offset_in_ranges(elem_start, &self.attachment_ranges)
+                        {
+                            self.attachment_ranges.push(elem_start..end);
+                        }
                         self.attachments_skipped = self.attachments_skipped.saturating_add(1);
                         self.cursor.seek_to(end)?;
                     }
@@ -564,7 +621,19 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             self.at_eos = true;
             return Ok(());
         };
-        self.cursor.seek_to(target_pos)
+        if offset_in_ranges(target_pos, &self.attachment_ranges) {
+            return Err(DemuxError::MalformedData);
+        }
+        self.cursor.seek_to(target_pos)?;
+        let (id, size) = self.cursor.read_header(self.segment_end)?;
+        if id != ID_CLUSTER {
+            return Err(DemuxError::MalformedData);
+        }
+        let end = self.cursor.resolve_end(size, self.segment_end, true)?;
+        self.current_cluster_end = Some(end);
+        self.current_cluster_unknown_size = size.is_none();
+        self.current_cluster_ts = 0;
+        Ok(())
     }
 
     /// Restitue le lecteur sous-jacent.
@@ -598,7 +667,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         if total_len > MAX_VIDEO_PACKET_BYTES {
             return Err(DemuxError::PacketTooLarge);
         }
-        let ticks = i128::from(self.current_cluster_ts) + i128::from(rel_ts);
+        let ticks =
+            i128::from(self.current_cluster_ts).checked_add(i128::from(rel_ts)).ok_or(DemuxError::InvalidTimestamp)?;
         let pts_us = ticks_to_us(ticks, self.timestamp_scale_ns)?;
 
         let mut data = Vec::with_capacity(total_len);
@@ -660,10 +730,133 @@ fn ticks_to_us(ticks: i128, scale_ns: u64) -> Result<i64, DemuxError> {
     let ns = ticks.checked_mul(i128::from(scale_ns)).ok_or(DemuxError::InvalidTimestamp)?;
     let us = ns / 1000;
     let us = i64::try_from(us).map_err(|_| DemuxError::InvalidTimestamp)?;
-    if us.abs() > MAX_POSITION_US {
+    let abs_us = us.checked_abs().ok_or(DemuxError::InvalidTimestamp)?;
+    if abs_us > MAX_POSITION_US {
         return Err(DemuxError::InvalidTimestamp);
     }
     Ok(us)
+}
+
+fn offset_in_ranges(pos: u64, ranges: &[Range<u64>]) -> bool {
+    ranges.iter().any(|r| pos >= r.start && pos < r.end)
+}
+
+fn record_seekhead_attachments<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    segment_end: u64,
+    att_positions: &[u64],
+    att_idx: &mut usize,
+    attachment_ranges: &mut Vec<Range<u64>>,
+) -> Result<(), DemuxError> {
+    while *att_idx < att_positions.len() {
+        let pos = att_positions[*att_idx];
+        *att_idx += 1;
+        if offset_in_ranges(pos, attachment_ranges) || pos >= segment_end {
+            continue;
+        }
+        cursor.seek_to(pos)?;
+        let (id, size) = cursor.read_header(segment_end)?;
+        if id == ID_ATTACHMENTS {
+            let end = cursor.resolve_end(size, segment_end, false)?;
+            attachment_ranges.push(pos..end);
+        }
+    }
+    Ok(())
+}
+
+/// Inspecte de manière bornée l'en-tête du premier bloc vidéo dans le premier `Cluster`
+/// pour refuser le lacing vidéo dès l'ouverture (CF2c-2), sans lire de charge utile.
+fn probe_first_video_block_lacing<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    cluster_pos: u64,
+    segment_end: u64,
+    video_track_number: u64,
+) -> Result<(), DemuxError> {
+    cursor.seek_to(cluster_pos)?;
+    let (cid, csize) = match cursor.read_header(segment_end) {
+        Ok(v) => v,
+        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+        Err(_) => return Ok(()),
+    };
+    if cid != ID_CLUSTER {
+        return Ok(());
+    }
+    let Ok(cluster_end) = cursor.resolve_end(csize, segment_end, true) else {
+        return Ok(());
+    };
+    let unknown_size = csize.is_none();
+    let mut steps = 64u32;
+    while cursor.pos < cluster_end && steps > 0 {
+        steps -= 1;
+        let (id, size) = match cursor.read_header(cluster_end) {
+            Ok(v) => v,
+            Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+            Err(_) => return Ok(()),
+        };
+        if unknown_size
+            && matches!(id, ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS)
+        {
+            return Ok(());
+        }
+        let Ok(end) = cursor.resolve_end(size, cluster_end, false) else {
+            return Ok(());
+        };
+        match id {
+            ID_SIMPLE_BLOCK => {
+                if let Some(laced) = inspect_block_lacing(cursor, end, video_track_number)? {
+                    return if laced { Err(DemuxError::UnsupportedLacing) } else { Ok(()) };
+                }
+            }
+            ID_BLOCK_GROUP => {
+                let mut bg_steps = 16u32;
+                while cursor.pos < end && bg_steps > 0 {
+                    bg_steps -= 1;
+                    let (bid, bsize) = match cursor.read_header(end) {
+                        Ok(v) => v,
+                        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+                        Err(_) => return Ok(()),
+                    };
+                    let Ok(bend) = cursor.resolve_end(bsize, end, false) else {
+                        return Ok(());
+                    };
+                    if bid == ID_BLOCK
+                        && let Some(laced) = inspect_block_lacing(cursor, bend, video_track_number)?
+                    {
+                        return if laced { Err(DemuxError::UnsupportedLacing) } else { Ok(()) };
+                    }
+                    cursor.seek_to(bend)?;
+                }
+            }
+            _ => {}
+        }
+        cursor.seek_to(end)?;
+    }
+    Ok(())
+}
+
+fn inspect_block_lacing<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    block_end: u64,
+    video_track_number: u64,
+) -> Result<Option<bool>, DemuxError> {
+    let track_num = match cursor.read_vint(block_end, true) {
+        Ok(Some(n)) if n != 0 => n,
+        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+        _ => return Ok(None),
+    };
+    if cursor.pos.checked_add(3).is_none_or(|e| e > block_end) {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 3];
+    match cursor.read_exact_bounded(&mut hdr, block_end) {
+        Ok(()) => {}
+        Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+        Err(_) => return Ok(None),
+    }
+    if track_num != video_track_number {
+        return Ok(None);
+    }
+    Ok(Some((hdr[2] & 0x06) != 0))
 }
 
 fn parse_ebml_header<R: Read + Seek>(cursor: &mut EbmlCursor<R>) -> Result<(), DemuxError> {
@@ -805,6 +998,7 @@ fn parse_seek_head<R: Read + Seek>(
                     ID_TRACKS => targets.tracks = Some(abs),
                     ID_CUES => targets.cues = Some(abs),
                     ID_SEEK_HEAD => targets.extra_seekheads.push(abs),
+                    ID_ATTACHMENTS => targets.attachments.push(abs),
                     _ => {}
                 }
             }
@@ -1087,16 +1281,16 @@ fn parse_cues<R: Read + Seek>(
     end: u64,
     segment_data_start: u64,
     segment_end: u64,
+    total_cue_points: &mut u32,
     out: &mut Vec<RawCue>,
 ) -> Result<(), DemuxError> {
-    let mut cue_points = 0u32;
     let mut non_cue_elems = MAX_DEMUX_OPEN_ELEMENTS;
     while cursor.pos < end {
         let (id, size) = cursor.read_header(end)?;
         let elem_end = cursor.resolve_end(size, end, false)?;
         if id == ID_CUE_POINT {
-            cue_points += 1;
-            if cue_points > MAX_INDEX_ENTRIES {
+            *total_cue_points = total_cue_points.saturating_add(1);
+            if *total_cue_points > MAX_INDEX_ENTRIES {
                 return Err(DemuxError::IndexTooLarge);
             }
             let mut cue_time: Option<u64> = None;
@@ -1140,6 +1334,9 @@ fn parse_cues<R: Read + Seek>(
             }
             if let Some(ct) = cue_time {
                 for (t, abs) in positions {
+                    if out.len() >= MAX_INDEX_ENTRIES as usize {
+                        return Err(DemuxError::IndexTooLarge);
+                    }
                     out.push(RawCue { cue_time: ct, track: t, cluster_abs_pos: abs });
                 }
             }

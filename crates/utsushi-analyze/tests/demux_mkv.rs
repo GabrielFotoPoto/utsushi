@@ -5,11 +5,13 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use utsushi_analyze::corpus_mkv::{
-    MkvExpected, mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc,
+    MkvExpected, SynthVideoTrack, ebml_elem, ebml_elem_declared_size, ebml_header, ebml_uint, make_block_payload,
+    make_info, make_video_track_entry, mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc,
     reference_mkv_with_attachments_and_ass,
 };
 use utsushi_analyze::demux::DemuxError;
 use utsushi_analyze::demux::mkv::MkvDemuxer;
+use utsushi_analyze::limits::{MAX_INDEX_BYTES, MAX_INDEX_ENTRIES};
 use utsushi_ipc::{Codec, ErrorCode};
 
 /// Lecteur instrumenté qui échoue si une lecture touche une plage interdite (preuve CF2c-3).
@@ -121,15 +123,13 @@ fn cf2c_1_given_mkv_avec_header_stripping_4_octets_when_lu_then_prefixe_reinject
 // --- CF2c-2 : refus zlib, chiffrement, header stripping > 64 o et lacing vidéo ---------------------
 
 #[test]
-fn cf2c_2_given_encodages_interdits_et_lacing_video_when_ouverts_ou_lus_then_refus_propre() {
+fn cf2c_2_given_encodages_interdits_et_lacing_video_when_ouverts_then_refus_propre() {
     let samples = mkv_samples();
     let check_sample = |name: &str, expected_code: ErrorCode| {
         let sample = samples.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} absent"));
-        let res = MkvDemuxer::open(Cursor::new(sample.bytes.clone())).and_then(|mut d| {
-            while d.next_packet()?.is_some() {}
-            Ok(())
-        });
-        let err = res.expect_err(&format!("{name} aurait dû être refusé"));
+        let err = MkvDemuxer::open(Cursor::new(sample.bytes.clone()))
+            .err()
+            .unwrap_or_else(|| panic!("{name} aurait dû être refusé à l'ouverture"));
         assert_eq!(err.code(), expected_code, "{name} : erreur obtenue {err:?}");
     };
 
@@ -142,6 +142,33 @@ fn cf2c_2_given_encodages_interdits_et_lacing_video_when_ouverts_ou_lus_then_ref
     check_sample("ZZ-TEST-lacing-fixed.mkv", ErrorCode::UnsupportedFormat);
     check_sample("ZZ-TEST-lacing-ebml.mkv", ErrorCode::UnsupportedFormat);
     check_sample("ZZ-TEST-lacing-blockgroup.mkv", ErrorCode::UnsupportedFormat);
+}
+
+#[test]
+fn cf2c_2_given_lacing_video_sur_second_bloc_when_lu_then_refus_au_paquet() {
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01])));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 33, 0x02, &[0x01, 0x41])));
+    let mut seg = make_info(1_000_000, 1_000.0);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_body));
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(mkv)).expect("ouverture OK quand le 1er bloc n'est pas lacé");
+    assert!(demux.next_packet().expect("1er paquet OK").is_some());
+    assert_eq!(demux.next_packet().unwrap_err(), DemuxError::UnsupportedLacing);
 }
 
 // --- CF2c-3 : pièces jointes (polices) et sous-titres ASS sautés sans lecture en mémoire -----------
@@ -206,4 +233,159 @@ fn cf2c_4_given_lecture_annulee_when_io_interrupted_then_erreur_cancelled_sans_p
         });
         assert_eq!(res, Err(DemuxError::Cancelled));
     }
+}
+
+#[test]
+fn cf2c_4_given_horodatage_i64_min_when_lu_then_erreur_invalid_timestamp_sans_panique() {
+    // (-32768 * 281_474_976_710_656_000) / 1000 == i64::MIN : ne doit jamais paniquer dans abs().
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, i16::MIN, 0x80, &[0x65, 0x01])));
+    let mut seg = make_info(281_474_976_710_656_000, 1.0);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_body));
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(mkv)).expect("ouverture OK");
+    assert_eq!(demux.next_packet().unwrap_err(), DemuxError::InvalidTimestamp);
+}
+
+#[test]
+fn cf2c_4_given_plusieurs_cues_depassant_plafonds_cumules_when_ouverts_then_index_too_large() {
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    // Cas 1 : deux Cues de 50 001 entrées chacun => 100 002 entrées cumulées (> MAX_INDEX_ENTRIES).
+    let half_entries = (MAX_INDEX_ENTRIES as usize / 2) + 1;
+    let mut half_cues_body = Vec::with_capacity(half_entries * 2);
+    for _ in 0..half_entries {
+        half_cues_body.extend_from_slice(&[0xBB, 0x80]);
+    }
+    let half_cues = ebml_elem(0x1C53_BB6B, &half_cues_body);
+    let mut seg_entries = make_info(1_000_000, 1_000.0);
+    seg_entries.extend_from_slice(&tracks);
+    seg_entries.extend_from_slice(&half_cues);
+    seg_entries.extend_from_slice(&half_cues);
+    seg_entries.extend_from_slice(&cluster);
+    let mut mkv_entries = ebml_header("matroska");
+    mkv_entries.extend_from_slice(&ebml_elem(0x1853_8067, &seg_entries));
+    assert_eq!(MkvDemuxer::open(Cursor::new(mkv_entries)).err(), Some(DemuxError::IndexTooLarge));
+
+    // Cas 2 : deux Cues de (4 Mio + 1) octets chacun => > 8 Mio cumulés (> MAX_INDEX_BYTES).
+    let half_bytes = (MAX_INDEX_BYTES / 2) + 1;
+    let void_payload = vec![0u8; (half_bytes as usize) - 5];
+    let first_cues = ebml_elem(0x1C53_BB6B, &ebml_elem(0xEC, &void_payload));
+    let second_cues = ebml_elem_declared_size(0x1C53_BB6B, half_bytes, &[0xBB, 0x80]);
+    let mut seg_bytes = make_info(1_000_000, 1_000.0);
+    seg_bytes.extend_from_slice(&tracks);
+    seg_bytes.extend_from_slice(&first_cues);
+    seg_bytes.extend_from_slice(&second_cues);
+    seg_bytes.extend_from_slice(&cluster);
+    let mut mkv_bytes = ebml_header("matroska");
+    mkv_bytes.extend_from_slice(&ebml_elem(0x1853_8067, &seg_bytes));
+    assert_eq!(MkvDemuxer::open(Cursor::new(mkv_bytes)).err(), Some(DemuxError::IndexTooLarge));
+}
+
+#[test]
+fn cf2c_3_given_cue_et_seekhead_pointant_dans_attachments_when_ouverts_then_refuses_sans_lire_piece_jointe() {
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+    let info = make_info(1_000_000, 1_000.0);
+    let fake_font = vec![0xF0u8; 4096];
+    let attachments = ebml_elem(0x1941_A469, &fake_font);
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    // Cas 1 : CueClusterPosition pointe au milieu du corps de Attachments.
+    let att_rel_start = (info.len() + tracks.len()) as u64;
+    let att_body_rel = att_rel_start + 64;
+    let mut tp = ebml_uint(0xF7, 1);
+    tp.extend_from_slice(&ebml_uint(0xF1, att_body_rel));
+    let mut cp = ebml_uint(0xB3, 0);
+    cp.extend_from_slice(&ebml_elem(0xB7, &tp));
+    let cues = ebml_elem(0x1C53_BB6B, &ebml_elem(0xBB, &cp));
+
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&info);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&attachments);
+    seg.extend_from_slice(&cues);
+    seg.extend_from_slice(&cluster);
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let marker = [0x19u8, 0x41, 0xA4, 0x69];
+    let pos = mkv.windows(4).position(|w| w == marker).expect("Attachments absent");
+    let vint_len = mkv[pos + 4].leading_zeros() as usize + 1;
+    let forbidden = ((pos + 4 + vint_len) as u64)..((pos + 4 + vint_len + fake_font.len()) as u64);
+
+    let mut reader = GuardedReader::new(mkv, forbidden);
+    let res = MkvDemuxer::open(&mut reader).and_then(|mut d| {
+        d.seek(0)?;
+        let _ = d.next_packet()?;
+        Ok(())
+    });
+    assert_eq!(res.err(), Some(DemuxError::MalformedData));
+    assert!(!reader.touched_forbidden, "le corps de Attachments a été lu via Cues (violation CF2c-3)");
+
+    // Cas 2 : SeekHead pointe ID_CUES au milieu du corps de Attachments.
+    let sh_placeholder = 48usize;
+    let att_rel_start_2 = (sh_placeholder + info.len() + tracks.len()) as u64;
+    let mut sh_entry = ebml_elem(0x53AB, &0x1C53_BB6Bu32.to_be_bytes());
+    sh_entry.extend_from_slice(&ebml_uint(0x53AC, att_rel_start_2 + 64));
+    let mut seekhead = ebml_elem(0x114D_9B74, &ebml_elem(0x4DBB, &sh_entry));
+    let pad = sh_placeholder - seekhead.len() - 2;
+    seekhead.push(0xEC);
+    seekhead.push((pad as u8) | 0x80);
+    seekhead.resize(sh_placeholder, 0);
+
+    let mut seg2 = Vec::new();
+    seg2.extend_from_slice(&seekhead);
+    seg2.extend_from_slice(&info);
+    seg2.extend_from_slice(&tracks);
+    seg2.extend_from_slice(&attachments);
+    seg2.extend_from_slice(&cluster);
+    let mut mkv2 = ebml_header("matroska");
+    mkv2.extend_from_slice(&ebml_elem(0x1853_8067, &seg2));
+
+    let pos2 = mkv2.windows(4).position(|w| w == marker).expect("Attachments absent");
+    let vint_len2 = mkv2[pos2 + 4].leading_zeros() as usize + 1;
+    let forbidden2 = ((pos2 + 4 + vint_len2) as u64)..((pos2 + 4 + vint_len2 + fake_font.len()) as u64);
+
+    let mut reader2 = GuardedReader::new(mkv2, forbidden2);
+    assert_eq!(MkvDemuxer::open(&mut reader2).err(), Some(DemuxError::MalformedData));
+    assert!(!reader2.touched_forbidden, "le corps de Attachments a été lu via SeekHead (violation CF2c-3)");
 }
