@@ -44,7 +44,8 @@ use utsushi_media::mft::{
     ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_ACTIVATABLE_CLASS, ALLOWED_HEVC_APPX_FAMILIES,
     ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, ALLOWED_MICROSOFT_PUBLISHER, AppxSignatureKind, MftCandidate, MftDecoder,
     MftIdentity, VerifiedAppxPackage, enumerate_mft_descriptors, is_allowed_mft, is_module_in_package_dir,
-    resolve_verified_appx_dll, select_mft_candidate, verify_mft_identity, verify_pe_signature_file,
+    is_package_dir_protected_dacl, query_verified_appx_package, resolve_verified_appx_dll, select_mft_candidate,
+    verify_mft_identity,
 };
 use utsushi_media::packet_decoder::{PacketDecoder, run_packet_channel_with_hooks};
 use utsushi_media::synth::{Spec, VideoCodec};
@@ -129,20 +130,45 @@ impl Drop for TempDirGuard {
 #[test]
 fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct_errors() {
     let tmp = TempDirGuard::new("mft-whitelist");
-    let install_dir = tmp.0.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
+    let writable_install_dir = tmp.0.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
     let evil_prefix_dir = tmp.0.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe_evil");
     let outside_dir = tmp.0.join("outside");
-    std::fs::create_dir_all(install_dir.join("x64")).expect("install_dir/x64");
+    std::fs::create_dir_all(writable_install_dir.join("x64")).expect("writable_install_dir/x64");
     std::fs::create_dir_all(&evil_prefix_dir).expect("evil_prefix_dir");
     std::fs::create_dir_all(&outside_dir).expect("outside_dir");
-    let valid_dll = install_dir.join("x64").join("HEVCDECODER_STORE.dll");
+    let writable_dll = writable_install_dir.join("x64").join("HEVCDECODER_STORE.dll");
     let evil_prefix_dll = evil_prefix_dir.join("HEVCDECODER_STORE.dll");
     let outside_dll = outside_dir.join("HEVCDECODER_STORE.dll");
-    std::fs::write(&valid_dll, b"fake-dll").expect("valid_dll");
+    std::fs::write(&writable_dll, b"fake-dll").expect("writable_dll");
     std::fs::write(&evil_prefix_dll, b"fake-dll").expect("evil_prefix_dll");
     std::fs::write(&outside_dll, b"fake-dll").expect("outside_dll");
     let manifest_ok = r#"<Package><Applications><Application><Extensions><uap4:Extension Category="windows.mediaCodec"><uap4:MediaCodec DisplayName="HEVCVideoExtension" Category="videoDecoder" wincap3:ActivatableClassId="H265Decoder.CH265DecoderTransform" wincap3:Path="x64\HEVCDECODER_STORE.dll" wincap3:ProcessorArchitecture="x64" /></uap4:Extension></Extensions></Application></Applications></Package>"#;
-    std::fs::write(install_dir.join("AppxManifest.xml"), manifest_ok).expect("AppxManifest.xml");
+    std::fs::write(writable_install_dir.join("AppxManifest.xml"), manifest_ok).expect("AppxManifest.xml");
+
+    // Un dossier temporaire inscriptible par l'utilisateur courant doit être refusé par le contrôle DACL.
+    assert!(!is_package_dir_protected_dacl(&writable_install_dir));
+    let writable_store_pkg = VerifiedAppxPackage {
+        package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
+        publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
+        signature_kind: AppxSignatureKind::Store,
+        install_dir: writable_install_dir.clone(),
+    };
+    assert!(
+        resolve_verified_appx_dll(&writable_store_pkg, ALLOWED_HEVC_MFT, ALLOWED_HEVC_ACTIVATABLE_CLASS).is_none(),
+        "un dossier d'installation inscriptible doit être refusé par resolve_verified_appx_dll"
+    );
+    let spoof_writable_dir = MftIdentity {
+        clsid: None,
+        package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+        activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        verified_appx: Some(writable_store_pkg),
+        module_path: Some(writable_dll.clone()),
+    };
+
+    // Dossier système protégé par DACL (TrustedInstaller/SYSTEM/Administrateurs) pour les cas positifs hors GPU.
+    let protected_dir = PathBuf::from(r"C:\Windows\System32");
+    let protected_dll = protected_dir.join("kernel32.dll");
+    assert!(is_package_dir_protected_dacl(&protected_dir));
 
     let fake_clsid = GUID::from_u128(0xdeadbeef_1234_5678_9abc_def012345678);
     let h264_ok = MftIdentity { clsid: Some(ALLOWED_H264_MFT_CLSID), ..Default::default() };
@@ -151,16 +177,14 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
         package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
         publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
         signature_kind: AppxSignatureKind::Store,
-        install_dir: install_dir.clone(),
+        install_dir: protected_dir.clone(),
     };
-    let resolved_dll = resolve_verified_appx_dll(&verified_store_pkg, ALLOWED_HEVC_MFT, ALLOWED_HEVC_ACTIVATABLE_CLASS)
-        .expect("DLL résolue depuis AppxManifest.xml avant activation");
     let hevc_appx_ok = MftIdentity {
         clsid: None,
         package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
         activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
         verified_appx: Some(verified_store_pkg.clone()),
-        module_path: Some(resolved_dll),
+        module_path: Some(protected_dll),
     };
     let fake_id = MftIdentity { clsid: Some(fake_clsid), ..Default::default() };
     let empty_id = MftIdentity::default();
@@ -174,10 +198,8 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     // Faux descripteur sans module_path résolu avant activation : refusé (anti-TOCTOU).
     let spoof_no_module = MftIdentity { module_path: None, ..hevc_appx_ok.clone() };
     // Faux descripteur avec chemin inexistant (canonicalisation en échec) : refusé (pas de fallback lexical).
-    let spoof_nonexistent_dll = MftIdentity {
-        module_path: Some(install_dir.join("x64").join("missing_nonexistent.dll")),
-        ..hevc_appx_ok.clone()
-    };
+    let spoof_nonexistent_dll =
+        MftIdentity { module_path: Some(protected_dir.join("missing_nonexistent.dll")), ..hevc_appx_ok.clone() };
     // Même noms mais signature non Store/System (ex. Developer/sideload).
     let spoof_dev_sig = MftIdentity {
         verified_appx: Some(VerifiedAppxPackage {
@@ -195,12 +217,13 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     let spoof_outside_dir = MftIdentity { module_path: Some(outside_dll), ..hevc_appx_ok.clone() };
     let spoof_prefix_collision = MftIdentity { module_path: Some(evil_prefix_dll), ..hevc_appx_ok.clone() };
 
-    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + DLL canonicalisée).
+    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + DACL + DLL canonicalisée).
     assert!(is_allowed_mft(Codec::H264, &h264_ok, ALLOWED_H264_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_com_ok, ALLOWED_HEVC_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_appx_ok, ALLOWED_HEVC_MFT));
-    assert!(is_module_in_package_dir(&valid_dll, &install_dir));
-    assert!(!is_module_in_package_dir(&install_dir.join("x64").join("inexistant.dll"), &install_dir));
+    assert!(is_module_in_package_dir(&writable_dll, &writable_install_dir));
+    assert!(!is_module_in_package_dir(&writable_install_dir.join("x64").join("inexistant.dll"), &writable_install_dir));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_writable_dir, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::H264, &fake_id, ALLOWED_H264_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &fake_id, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::H264, &empty_id, ALLOWED_H264_MFT));
@@ -373,8 +396,36 @@ fn cf2a_4_given_real_mft_enum_and_spoofed_candidate_when_opened_then_whitelist_e
 
     // Ouverture réelle des MFT D3D11 + contrôle C18 (zéro socket TCP/UDP).
     let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
-    let _h264 = MftDecoder::open(&gpu, Codec::H264, 1280, 720).expect("ouverture MFT H.264");
-    let _hevc = MftDecoder::open(&gpu, Codec::Hevc, 1280, 720).expect("ouverture MFT HEVC");
+    let h264 = MftDecoder::open(&gpu, Codec::H264, 1280, 720).expect("ouverture MFT H.264");
+    assert!(h264.loaded_appx_module_path().is_none(), "H.264 doit utiliser la MFT COM système");
+    let mut hevc = MftDecoder::open(&gpu, Codec::Hevc, 1280, 720).expect("ouverture MFT HEVC");
+    if let Some(store_pkg) = ALLOWED_HEVC_APPX_FAMILIES.iter().find_map(|f| query_verified_appx_package(f)) {
+        assert!(
+            is_package_dir_protected_dacl(&store_pkg.install_dir),
+            "le dossier WindowsApps de l'extension Store HEVC doit passer le contrôle DACL : {:?}",
+            store_pkg.install_dir
+        );
+        let loaded_path = hevc
+            .loaded_appx_module_path()
+            .expect("quand l'extension Store HEVC est présente, MftDecoder doit charger sa DLL Store directement et non la MFT système")
+            .to_path_buf();
+        assert!(
+            is_module_in_package_dir(&loaded_path, &store_pkg.install_dir),
+            "la DLL HEVC chargée ({loaded_path:?}) doit résider dans le dossier d'installation du paquet Store ({:?})",
+            store_pkg.install_dir
+        );
+        assert!(
+            loaded_path.to_string_lossy().to_ascii_lowercase().contains("windowsapps"),
+            "la DLL HEVC chargée doit provenir de WindowsApps : {loaded_path:?}"
+        );
+        // Vérifie que la recréation au seek réutilise bien le même chargement direct de l'extension Store.
+        hevc.reset_for_seek(&gpu).expect("reset_for_seek HEVC Store");
+        assert_eq!(
+            hevc.loaded_appx_module_path(),
+            Some(loaded_path.as_path()),
+            "après seek, MftDecoder doit toujours utiliser la DLL directe de l'extension Store"
+        );
+    }
     let open_sockets = sockets_of_pid(pid);
     assert!(
         open_sockets.is_empty(),
@@ -1772,12 +1823,24 @@ fn parse_stss(stss: &[u8]) -> Vec<u32> {
 }
 
 #[test]
-fn cf2a_4_verify_pe_signature_rejects_unsigned_file() {
-    let tmp = std::env::temp_dir().join(format!("utsushi-unsigned-{}.dll", std::process::id()));
-    std::fs::write(&tmp, b"MZ\x90\x00not-a-signed-pe").expect("ecriture fichier temporaire");
-    let ok = verify_pe_signature_file(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    assert!(!ok, "une DLL non signee doit etre refusee par verify_pe_signature_file");
+fn cf2a_4_given_writable_package_dir_or_fake_package_when_checked_then_rejected() {
+    let tmp = TempDirGuard::new("dacl-writable");
+    assert!(
+        !is_package_dir_protected_dacl(&tmp.0),
+        "un dossier temporaire inscriptible par l'utilisateur courant doit être refusé"
+    );
+    assert!(
+        !is_package_dir_protected_dacl(&tmp.0.join("inexistant")),
+        "un dossier inexistant doit être refusé par is_package_dir_protected_dacl"
+    );
+    assert!(
+        query_verified_appx_package("FakePublisher.HEVCVideoExtension_0000000000000").is_none(),
+        "un faux paquet hors liste blanche doit être refusé par query_verified_appx_package"
+    );
+    assert!(
+        is_package_dir_protected_dacl(std::path::Path::new(r"C:\Windows\System32")),
+        "un dossier protégé par Windows (TrustedInstaller/SYSTEM/Administrateurs) doit être accepté"
+    );
 }
 
 #[allow(dead_code)]

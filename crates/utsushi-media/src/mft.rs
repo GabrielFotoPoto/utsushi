@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use utsushi_ipc::{Codec, ErrorCode};
 use windows::ApplicationModel::PackageSignatureKind;
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, GENERIC_ALL, GENERIC_WRITE, HLOCAL, HMODULE, LocalFree};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -31,12 +31,15 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
-use windows::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-    WTD_UI_NONE, WinVerifyTrust,
+use windows::Win32::Security::Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID,
 };
-use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, WRITE_DAC,
+    WRITE_OWNER,
+};
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
@@ -109,12 +112,135 @@ pub struct MftIdentity {
     pub module_path: Option<PathBuf>,
 }
 
-/// Vérifie qu'un paquet AppX installé provient bien de Microsoft avec une signature `Store` ou `System`.
+/// Constantes ABI Win32 pour les types et drapeaux d'ACE (évite d'ajouter `Win32_System_SystemServices`).
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const INHERIT_ONLY_ACE: u8 = 0x08;
+
+/// Droits d'écriture, de suppression ou de modification d'ACL/propriétaire sur un dossier.
+const DIR_WRITE_MASK: u32 = FILE_ADD_FILE.0
+    | FILE_ADD_SUBDIRECTORY.0
+    | FILE_WRITE_EA.0
+    | FILE_DELETE_CHILD.0
+    | FILE_WRITE_ATTRIBUTES.0
+    | DELETE.0
+    | WRITE_DAC.0
+    | WRITE_OWNER.0
+    | GENERIC_WRITE.0
+    | GENERIC_ALL.0;
+
+/// SID système/administrateurs Windows seuls autorisés à posséder ou écrire dans le dossier
+/// d'installation d'un paquet AppX (`WindowsApps`, décision de l'utilisateur du 14/12) :
+/// - `NT AUTHORITY\SYSTEM` (`S-1-5-18`)
+/// - `BUILTIN\Administrators` (`S-1-5-32-544`)
+/// - `NT SERVICE\TrustedInstaller` (`S-1-5-80-956008885-...`)
+/// - `PROCESS_TRUST_LABEL` WinTcb-Windows (`S-1-19-512-4096`)
+const PRIVILEGED_WINDOWS_SIDS: &[&str] =
+    &["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "S-1-19-512-4096"];
+
+struct LocalMemGuard(HLOCAL);
+
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY : mémoire allouée par `GetNamedSecurityInfoW` ou `ConvertStringSidToSidW`.
+            unsafe {
+                let _ = LocalFree(Some(self.0));
+            }
+        }
+    }
+}
+
+unsafe fn is_privileged_windows_sid(sid: PSID) -> bool {
+    if sid.is_invalid() {
+        return false;
+    }
+    for sid_str in PRIVILEGED_WINDOWS_SIDS {
+        let wide: Vec<u16> = sid_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut allowed_sid = PSID::default();
+        if unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut allowed_sid) }.is_ok() {
+            let _guard = LocalMemGuard(HLOCAL(allowed_sid.0));
+            if unsafe { EqualSid(sid, allowed_sid) }.is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Vérifie que le dossier d'installation `install_dir` existe, se canonicalise et que sa DACL
+/// ainsi que son propriétaire n'autorisent aucune écriture à l'utilisateur courant ni à aucun groupe
+/// non administrateur (refus par défaut si la DACL est absente/nulle, illisible ou contient un ACE
+/// d'écriture accordé hors SID privilégiés Windows/administrateurs).
+pub fn is_package_dir_protected_dacl(install_dir: &Path) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(install_dir) else {
+        return false;
+    };
+    if !canonical.is_dir() {
+        return false;
+    }
+    let wide = wide_null_terminated(&canonical);
+    let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY : lecture seule du descripteur de sécurité ; `sd` est libéré par `LocalMemGuard`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        )
+    };
+    let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+    if status != ERROR_SUCCESS || dacl.is_null() || owner.is_invalid() {
+        return false;
+    }
+    // Le propriétaire dispose implicitement de WRITE_DAC : il doit appartenir aux SID privilégiés.
+    if !unsafe { is_privileged_windows_sid(owner) } {
+        return false;
+    }
+    let ace_count = unsafe { (*dacl).AceCount };
+    for idx in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+            return false;
+        }
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        match header.AceType {
+            ACCESS_DENIED_ACE_TYPE => continue,
+            ACCESS_ALLOWED_ACE_TYPE => {
+                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                if (ace.Mask & DIR_WRITE_MASK) == 0 {
+                    continue;
+                }
+                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                if !unsafe { is_privileged_windows_sid(sid) } {
+                    return false;
+                }
+            }
+            // Refus par défaut pour tout autre type d'ACE potentiellement permissif.
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Vérifie qu'un paquet AppX installé provient bien de Microsoft avec une signature `Store` ou
+/// `System` et que son dossier d'installation est protégé par DACL contre l'écriture non administrateur.
 pub fn is_trusted_microsoft_appx(pkg: &VerifiedAppxPackage) -> bool {
     ALLOWED_HEVC_APPX_FAMILIES.contains(&pkg.package_family_name.as_str())
         && matches!(pkg.signature_kind, AppxSignatureKind::Store | AppxSignatureKind::System)
         && pkg.publisher == ALLOWED_MICROSOFT_PUBLISHER
         && !pkg.install_dir.as_os_str().is_empty()
+        && is_package_dir_protected_dacl(&pkg.install_dir)
 }
 
 /// Vérifie que `module_path` réside strictement à l'intérieur du dossier d'installation `install_dir`
@@ -456,8 +582,8 @@ impl Drop for LoadedAppxModule {
 
 /// Source d'activation d'une MFT autorisée, réutilisée à l'identique au seek :
 /// - `ComActivate` : MFT COM système identifiée par CLSID (`H264` ou `HEVC` COM) ;
-/// - `DirectAppxDll` : MFT Store HEVC chargée directement depuis la DLL canonique vérifiée et signée,
-///   sans jamais passer par `IMFActivate::ActivateObject`.
+/// - `DirectAppxDll` : MFT Store HEVC chargée directement depuis la DLL canonique du paquet
+///   vérifié par `PackageManager` et protégé par DACL, sans jamais passer par `IMFActivate::ActivateObject`.
 enum MftActivationSource {
     ComActivate(IMFActivate),
     DirectAppxDll { module: LoadedAppxModule, module_path: PathBuf, install_dir: PathBuf, activatable_class_id: String },
@@ -548,6 +674,14 @@ impl MftDecoder {
 
     pub fn friendly_name(&self) -> &str {
         &self.friendly_name
+    }
+
+    /// Chemin canonique de la DLL AppX chargée directement (extension Store HEVC), ou `None` pour une MFT COM système.
+    pub fn loaded_appx_module_path(&self) -> Option<&Path> {
+        match self.instance.as_ref().map(|i| &i.source) {
+            Some(MftActivationSource::DirectAppxDll { module_path, .. }) => Some(module_path.as_path()),
+            _ => None,
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -818,100 +952,22 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
     Path::new(clean).as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Vérifie la signature Authenticode d'un binaire PE déjà ouvert sur `file_handle`, sans aucun
-/// trafic réseau (C18 : `WTD_REVOKE_NONE` + `WTD_CACHE_ONLY_URL_RETRIEVAL`).
-pub fn verify_pe_signature_file(path: &Path) -> bool {
-    let wide = wide_null_terminated(path);
-    // SAFETY : ouverture lecture seule avec partage lecture seule pour fermer la fenêtre TOCTOU.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    };
-    let Ok(file_handle) = handle else {
-        return false;
-    };
-    let ok = unsafe { verify_pe_signature_handle(file_handle, &wide) };
-    unsafe {
-        let _ = CloseHandle(file_handle);
+/// Charge directement la DLL AppX depuis son chemin canonique vérifié après contrôle de la DACL du
+/// dossier d'installation (non inscriptible hors Windows/administrateurs), avec drapeaux de recherche
+/// restreints (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`).
+/// La confiance repose sur la signature du paquet vérifiée par `PackageManager` (décision du 14/12).
+unsafe fn load_appx_dll(canonical_path: &Path, install_dir: &Path) -> Result<LoadedAppxModule, Fail> {
+    if !is_package_dir_protected_dacl(install_dir) {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "appx install dir writable"));
     }
-    ok
-}
-
-unsafe fn verify_pe_signature_handle(file_handle: HANDLE, wide_path: &[u16]) -> bool {
-    let mut file_info = WINTRUST_FILE_INFO {
-        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: PCWSTR(wide_path.as_ptr()),
-        hFile: file_handle,
-        pgKnownSubject: std::ptr::null_mut(),
-    };
-    let mut trust_data = WINTRUST_DATA {
-        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-        ..Default::default()
-    };
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY : `file_info`, `trust_data` et `action` sont valides pour la durée des deux appels
-    // (`WTD_STATEACTION_VERIFY` puis `WTD_STATEACTION_CLOSE` pour ne laisser aucune ressource ouverte).
-    let status = unsafe {
-        WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), &mut action, (&mut trust_data as *mut WINTRUST_DATA).cast())
-    };
-    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
-    let _ = unsafe {
-        WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), &mut action, (&mut trust_data as *mut WINTRUST_DATA).cast())
-    };
-    status == 0
-}
-
-/// Vérifie la signature Authenticode puis charge la DLL AppX depuis son chemin canonique vérifié
-/// avec drapeaux de recherche restreints (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`),
-/// pendant que le fichier est verrouillé en lecture seule contre toute substitution concurrente.
-unsafe fn load_and_verify_appx_dll(canonical_path: &Path, install_dir: &Path) -> Result<LoadedAppxModule, Fail> {
     if !is_module_in_package_dir(canonical_path, install_dir) {
         return Err(Fail::new(ErrorCode::DecoderFailed, "appx dll outside package dir"));
     }
     let wide = wide_null_terminated(canonical_path);
-    // SAFETY : verrouille le fichier contre toute écriture/renommage/suppression concurrents entre
-    // `WinVerifyTrust` et `LoadLibraryExW`.
-    let file_handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    }
-    .map_err(|e| Fail { code: ErrorCode::DecoderFailed, at: "CreateFileW appx dll", hresult: Some(e.code().0) })?;
-
-    let sig_ok = unsafe { verify_pe_signature_handle(file_handle, &wide) };
-    if !sig_ok {
-        unsafe {
-            let _ = CloseHandle(file_handle);
-        }
-        return Err(Fail::new(ErrorCode::DecoderFailed, "appx dll signature invalid"));
-    }
-
-    let load_res = unsafe {
+    let module = unsafe {
         LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-    };
-    unsafe {
-        let _ = CloseHandle(file_handle);
     }
-    let module = load_res.map_err(|e| Fail {
+    .map_err(|e| Fail {
         code: ErrorCode::DecoderFailed,
         at: "LoadLibraryExW appx dll",
         hresult: Some(e.code().0),
@@ -1008,18 +1064,32 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
         }
 
         let slice = std::slice::from_raw_parts_mut(activates, count as usize);
-        let mut candidates = Vec::with_capacity(slice.len());
-        let mut activated_instances: Vec<Option<MftInstance>> = Vec::with_capacity(slice.len());
-
+        let mut enumerated = Vec::with_capacity(slice.len());
         for slot in slice.iter_mut() {
-            let Some(act) = slot.take() else {
-                continue;
-            };
-            let friendly_name = read_friendly_name(&act);
-            let identity = read_mft_identity(&act, &friendly_name);
+            if let Some(act) = slot.take() {
+                let friendly_name = read_friendly_name(&act);
+                let identity = read_mft_identity(&act, &friendly_name);
+                enumerated.push((act, friendly_name, identity));
+            }
+        }
+        CoTaskMemFree(Some(activates.cast()));
+
+        // En HEVC, si l'extension Store vérifiée est présente, on la privilégie avant toute MFT COM système.
+        if codec == Codec::Hevc {
+            enumerated.sort_by_key(|(_, name, id)| {
+                let is_verified_store =
+                    id.clsid.is_none() && id.verified_appx.is_some() && is_allowed_mft(codec, id, name);
+                !is_verified_store
+            });
+        }
+
+        let mut candidates = Vec::with_capacity(enumerated.len());
+        let mut activated_instances: Vec<Option<MftInstance>> = Vec::with_capacity(enumerated.len());
+
+        for (act, friendly_name, identity) in enumerated {
             if !is_allowed_mft(codec, &identity, &friendly_name) {
-                // MFT tierce hors liste blanche, paquet AppX non vérifié ou DLL non résolue/hors dossier :
-                // jamais activée (menace 6, contrôle avant chargement sans fenêtre TOCTOU).
+                // MFT tierce hors liste blanche, paquet AppX non vérifié, DACL inscriptible ou DLL non résolue :
+                // jamais activée (menace 6, contrôle avant chargement).
                 candidates.push(MftCandidate {
                     identity,
                     friendly_name,
@@ -1032,8 +1102,8 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             }
 
             // Pour l'extension Store HEVC (AppX sans CLSID), on ne passe jamais par `IMFActivate::ActivateObject` :
-            // on vérifie la signature de la DLL canonique verrouillée, on la charge par `LoadLibraryExW` avec
-            // drapeaux restreints, et on instancie directement depuis ce module.
+            // la confiance repose sur `PackageManager` + DACL non inscriptible, et on charge la DLL canonique
+            // directement par `LoadLibraryExW` avec drapeaux restreints.
             let (mft, source) = if codec == Codec::Hevc && identity.clsid.is_none() {
                 let (Some(expected_path), Some(pkg), Some(class_id)) = (
                     identity.module_path.clone(),
@@ -1050,7 +1120,7 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                     activated_instances.push(None);
                     continue;
                 };
-                let Ok(module) = load_and_verify_appx_dll(&expected_path, &pkg.install_dir) else {
+                let Ok(module) = load_appx_dll(&expected_path, &pkg.install_dir) else {
                     candidates.push(MftCandidate {
                         identity,
                         friendly_name,
@@ -1119,11 +1189,6 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 activated_instances.push(None);
             }
         }
-        // Libère les IMFActivate non consommés si on s'est arrêté tôt.
-        for slot in slice.iter_mut() {
-            let _ = slot.take();
-        }
-        CoTaskMemFree(Some(activates.cast()));
 
         let chosen_idx = select_mft_candidate(codec, &candidates)?;
         let instance = activated_instances
