@@ -15,15 +15,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, WM_NCDESTROY, WM_SIZING};
 
+use utsushi_ui::actions::SHIFT_CODE;
+
 use crate::placement::MIN_SIZE;
 use crate::ratio::{Constraint, Edge, constrain, physical_min};
 
 /// Identifiant de notre sous-classe, propre à ce module.
 const SUBCLASS_ID: usize = 0x0128;
-
-/// Code Windows de la touche Maj, lue pour libérer la forme : un modificateur, pas un raccourci (la table des actions
-/// reste le seul endroit qui nomme des touches).
-const SHIFT_KEY: i32 = 0x10;
 
 #[derive(Debug, Clone, Copy)]
 struct State {
@@ -90,7 +88,7 @@ unsafe fn adjust(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     let state = STATE.with(Cell::get);
     let Some(aspect) = state.aspect.filter(|_| !state.suspended) else { return false };
     // SAFETY : lecture de l'état de Maj, sans effet de bord (rien n'est envoyé à une autre fenêtre).
-    if unsafe { GetKeyState(SHIFT_KEY) } < 0 {
+    if unsafe { GetKeyState(SHIFT_CODE) } < 0 {
         return false;
     }
     let Some(edge) = Edge::from_wmsz(wparam.0) else { return false };
@@ -140,5 +138,6 @@ fn constraint_for(hwnd: HWND, state: &State, aspect: (u32, u32), proposed: RECT)
         return None;
     }
     let work = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom);
-    Some(Constraint { aspect, chrome, min, work })
+    let previous = (window.left, window.top, window.right, window.bottom);
+    Some(Constraint { aspect, chrome, min, work, previous })
 }

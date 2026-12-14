@@ -200,6 +200,10 @@ pub enum KeyCode {
     Char(char),
 }
 
+/// Code Windows de la touche Maj, pour lire son état pendant un glissement (un modificateur, pas un raccourci) :
+/// la table reste le seul endroit qui nomme des touches.
+pub const SHIFT_CODE: i32 = 0x10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
     pub ctrl: bool,

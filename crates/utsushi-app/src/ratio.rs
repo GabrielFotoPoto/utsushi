@@ -65,10 +65,12 @@ pub struct Constraint {
     pub min: (u32, u32),
     /// Zone de travail de l'écran (gauche, haut, droite, bas) : la fenêtre n'en dépasse pas la taille.
     pub work: Edges,
+    /// Rectangle actuel de la fenêtre : rendu tel quel quand le minimum ne tient pas dans la zone de travail.
+    pub previous: Edges,
 }
 
 /// Le rectangle à imposer pour `proposed` quand on tire `edge`, en gardant le ratio de la zone vidéo.
-/// Le bord opposé (ou le coin opposé) ne bouge pas. Un ratio nul laisse `proposed` tel quel.
+/// Le bord opposé (ou le coin opposé) ne bouge pas ; si le minimum ne tient pas dans la zone de travail, on garde `previous`. Un ratio nul laisse `proposed` tel quel.
 pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
     let (aw, ah) = (i64::from(c.aspect.0), i64::from(c.aspect.1));
     if aw == 0 || ah == 0 {
@@ -103,7 +105,11 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
         i64::from(c.work.3) - i64::from(proposed.1)
     };
     let max_video = (room_width - cw).min((room_height - ch) * aw / ah);
-    let video_width = wanted.clamp(min_video, max_video.max(min_video));
+    // La zone de travail prime sur le minimum : s'il n'y tient pas depuis le bord fixe, le glissement est sans effet.
+    if min_video > max_video {
+        return c.previous;
+    }
+    let video_width = wanted.clamp(min_video, max_video);
     let video_height = ceil_div(video_width * ah, aw);
 
     let (new_width, new_height) = (video_width + cw, video_height + ch);
@@ -136,7 +142,13 @@ mod tests {
 
     /// Zone vidéo 16:9, cadre et barres : 16 pixels de large, 100 de haut ; minimum 656 x 420 ; écran 1920 x 1040.
     fn sixteen_nine() -> Constraint {
-        Constraint { aspect: (16, 9), chrome: (16, 100), min: (656, 420), work: (0, 0, 1920, 1040) }
+        Constraint {
+            aspect: (16, 9),
+            chrome: (16, 100),
+            min: (656, 420),
+            work: (0, 0, 1920, 1040),
+            previous: (0, 0, 800, 550),
+        }
     }
 
     fn video_of(rect: Edges, c: Constraint) -> (i64, i64) {
@@ -191,7 +203,7 @@ mod tests {
     fn given_the_minimum_reached_when_the_user_shrinks_more_then_the_window_stays_at_the_minimum_with_the_ratio() {
         let c = sixteen_nine();
         for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom, Edge::TopLeft, Edge::BottomRight] {
-            let result = constrain((0, 0, 100, 80), edge, c);
+            let result = constrain((700, 500, 800, 580), edge, c);
             assert!(result.2 - result.0 >= 656 && result.3 - result.1 >= 420, "{edge:?} : {result:?}");
             assert!(keeps_ratio(result, c), "{edge:?} : {:?}", video_of(result, c));
         }
@@ -251,9 +263,26 @@ mod tests {
     }
 
     #[test]
-    fn given_a_work_area_smaller_than_the_minimum_when_constrained_then_it_does_not_panic() {
-        let c = Constraint { work: (0, 0, 300, 200), ..sixteen_nine() };
-        let result = constrain((0, 0, 400, 300), Edge::BottomRight, c);
-        assert!(result.2 - result.0 >= 656);
+    fn given_a_work_area_smaller_than_the_minimum_when_constrained_then_the_previous_rectangle_is_kept() {
+        let c = Constraint { work: (0, 0, 300, 200), previous: (0, 0, 250, 150), ..sixteen_nine() };
+        assert_eq!(constrain((0, 0, 400, 300), Edge::BottomRight, c), (0, 0, 250, 150));
+    }
+
+    #[test]
+    fn given_a_fixed_corner_too_low_for_the_minimum_when_dragged_then_the_work_area_wins_and_the_previous_rectangle_stays()
+     {
+        // Coin haut gauche fixe en (100, 600) : il reste 440 de haut, le minimum au ratio en demande 460.
+        let previous = (100, 600, 100 + 700, 600 + 420);
+        let c = Constraint { previous, ..sixteen_nine() };
+        for (edge, proposed) in [
+            (Edge::BottomRight, (100, 600, 100 + 900, 600 + 480)),
+            (Edge::Right, (100, 600, 100 + 900, 600 + 420)),
+            (Edge::Bottom, (100, 600, 100 + 700, 600 + 440)),
+            (Edge::Left, (50, 600, 100 + 700, 600 + 420)),
+        ] {
+            let result = constrain(proposed, edge, c);
+            assert_eq!(result, previous, "{edge:?}");
+            assert!(result.3 <= 1040, "{edge:?} : {result:?}");
+        }
     }
 }
