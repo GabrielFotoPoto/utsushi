@@ -139,15 +139,115 @@ fn given_queue_overflow_packets_or_bytes_when_enqueued_or_read_then_rejected_as_
     assert!(matches!(err, PacketError::QueueLimitExceeded { .. }));
     assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
 
-    // 3. Rejet avant allocation sur le fil via read_packet_message_bounded.
+    // 3. Rejet avant allocation sur le fil via read_packet_message_bounded (octets et places, tous types).
     let declared_payload = 4096usize;
     let frame_len = (1 + 25 + declared_payload) as u32;
     let mut wire = Vec::new();
     wire.extend_from_slice(&frame_len.to_le_bytes());
     wire.push(PacketKind::VideoPacket as u8);
-    let err = read_packet_message_bounded(&mut Cursor::new(wire), 1024).unwrap_err();
+    let err = read_packet_message_bounded(&mut Cursor::new(wire), 1, 1024).unwrap_err();
     assert!(matches!(err, PacketError::QueueLimitExceeded { .. }));
     assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
+
+    // 4. Rejet avant allocation quand il n'y a plus de place disponible (remaining_items == 0), meme sur StreamInit/Eos.
+    let mut eos_wire = Vec::new();
+    write_packet_message(&mut eos_wire, &PacketMessage::Eos { epoch: 1 }).expect("ecriture eos");
+    let err = read_packet_message_bounded(&mut Cursor::new(eos_wire), 0, 1024 * 1024).unwrap_err();
+    assert!(matches!(err, PacketError::QueueLimitExceeded { .. }));
+    assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
+
+    // 5. Rejet avant allocation d'un StreamInit dont CodecPrivate depasse remaining_bytes.
+    let init_frame_len = (1 + 24 + 4096) as u32;
+    let mut init_wire = Vec::new();
+    init_wire.extend_from_slice(&init_frame_len.to_le_bytes());
+    init_wire.push(PacketKind::StreamInit as u8);
+    let err = read_packet_message_bounded(&mut Cursor::new(init_wire), 1, 1024).unwrap_err();
+    assert!(matches!(err, PacketError::QueueLimitExceeded { .. }));
+    assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
+}
+
+/// CF2a-2 : la file du canal borne TOUS les types de trames (StreamInit + CodecPrivate, Eos, Credit, etc.).
+#[test]
+fn given_stream_init_flood_when_sent_on_channel_then_bounded_by_items_and_bytes() {
+    let (tx, rx) = packet_channel(1);
+    let big_init = || {
+        let mut init = sample_stream_init(1);
+        init.codec_private = vec![0x01; 1024];
+        PacketMessage::StreamInit(init)
+    };
+    for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+        tx.send(big_init()).expect("dans la limite des 64 trames");
+    }
+    assert_eq!(rx.queued_packets(), MAX_PACKET_QUEUE_ITEMS);
+    assert_eq!(rx.queued_bytes(), MAX_PACKET_QUEUE_ITEMS * 1024);
+
+    let unblocked = Arc::new(AtomicBool::new(false));
+    let unblocked_clone = Arc::clone(&unblocked);
+    let tx_blocked = tx.clone();
+    let producer = thread::spawn(move || {
+        let res = tx_blocked.send(big_init());
+        unblocked_clone.store(true, Ordering::SeqCst);
+        res
+    });
+
+    thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!unblocked.load(Ordering::SeqCst), "le 65e StreamInit doit bloquer par contre-pression");
+
+    let _ = rx.recv().expect("depile un StreamInit").expect("non ferme");
+    producer.join().expect("thread producteur").expect("debloque apres reception");
+    assert!(unblocked.load(Ordering::SeqCst));
+}
+
+/// CF2a-2 : un prefixe NALU depassant le paquet est rejete avant d'allouer ou copier le reste du paquet.
+#[test]
+fn given_invalid_nalu_length_on_wire_when_read_validated_then_rejected_before_allocating_packet() {
+    // Paquet annoncant 4 Mio sur le fil, mais le flux s'arrete juste apres le 1er prefixe NALU (4 octets)
+    // qui annonce 64 Mio (> 4 Mio) : le lecteur doit rejeter InvalidNalu avant de lire ou allouer 4 Mio.
+    let declared_data_len = 4 * 1024 * 1024usize;
+    let frame_len = (1 + 25 + declared_data_len) as u32;
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&frame_len.to_le_bytes());
+    wire.push(PacketKind::VideoPacket as u8);
+    wire.extend_from_slice(&1u32.to_le_bytes()); // epoch
+    wire.extend_from_slice(&0i64.to_le_bytes()); // pts_us
+    wire.extend_from_slice(&0i64.to_le_bytes()); // dts_us
+    wire.push(0x05); // keyframe | has_dts
+    wire.extend_from_slice(&(declared_data_len as u32).to_le_bytes());
+    wire.extend_from_slice(&(64 * 1024 * 1024u32).to_be_bytes()); // 1er NALU = 64 Mio > 4 Mio
+
+    let err = utsushi_ipc::packet::read_packet_message_validated(
+        &mut Cursor::new(wire),
+        MAX_PACKET_QUEUE_ITEMS,
+        utsushi_ipc::packet::MAX_PACKET_QUEUE_BYTES,
+        Some(4),
+    )
+    .unwrap_err();
+    assert_eq!(err, PacketError::InvalidNalu);
+    assert_eq!(err.to_error_code(), ErrorCode::CorruptMedia);
+
+    // 2e cas : 1er NALU de 4 octets valide, puis 2e prefixe NALU annoncant 64 Mio dans un paquet de 4 Mio,
+    // suivi de rien : rejete avant d'allouer les 4 Mio.
+    let mut wire2 = Vec::new();
+    wire2.extend_from_slice(&frame_len.to_le_bytes());
+    wire2.push(PacketKind::VideoPacket as u8);
+    wire2.extend_from_slice(&1u32.to_le_bytes());
+    wire2.extend_from_slice(&0i64.to_le_bytes());
+    wire2.extend_from_slice(&0i64.to_le_bytes());
+    wire2.push(0x05);
+    wire2.extend_from_slice(&(declared_data_len as u32).to_le_bytes());
+    wire2.extend_from_slice(&4u32.to_be_bytes()); // 1er NALU = 4 octets
+    wire2.extend_from_slice(&[0x65, 0x01, 0x02, 0x03]);
+    wire2.extend_from_slice(&(64 * 1024 * 1024u32).to_be_bytes()); // 2e NALU = 64 Mio > reste
+
+    let err = utsushi_ipc::packet::read_packet_message_validated(
+        &mut Cursor::new(wire2),
+        MAX_PACKET_QUEUE_ITEMS,
+        utsushi_ipc::packet::MAX_PACKET_QUEUE_BYTES,
+        Some(4),
+    )
+    .unwrap_err();
+    assert_eq!(err, PacketError::InvalidNalu);
+    assert_eq!(err.to_error_code(), ErrorCode::CorruptMedia);
 }
 
 /// Contre-pression et fermeture propre sur annulation ou changement d'epoque.

@@ -150,7 +150,8 @@ Contrat distinct du tube de contrôle ci-dessus (qui reste plafonné à `MAX_CON
 [longueur u32][étiquette u8][charge]      entiers petit-boutiens
 ```
 
-- La longueur compte l'étiquette et la charge (hors préfixe de 4 octets). Elle est contrôlée **avant toute allocation** : nulle (`EmptyFrame`), supérieure à la borne de l'étiquette (`FrameTooLarge`) ou supérieure au budget restant de la file (`QueueLimitExceeded` via `read_packet_message_bounded`).
+- La longueur compte l'étiquette et la charge (hors préfixe de 4 octets). Elle est contrôlée **avant toute allocation** : nulle (`EmptyFrame`), supérieure à la borne de l'étiquette (`FrameTooLarge`) ou supérieure au budget restant de la file en places ou en octets (`QueueLimitExceeded` via `read_packet_message_bounded` / `read_packet_message_validated`, appliqué à **tous** les types de trames).
+- Pour `VideoPacket`, `read_packet_message_validated` valide également chaque préfixe NALU (1, 2 ou 4 octets, déduit de `StreamInit` via `nal_length_size_from_codec_private`) contre les octets restants avant d'allouer ou de copier le NALU (`PacketError::InvalidNalu` -> `ErrorCode::CorruptMedia`).
 - **Marqueur** : `UTPK` (4 octets, distinct de `UTSU` du tube de contrôle).
 - **Version exacte** : `PACKET_PROTOCOL_VERSION = 1`, sans négociation (D11). Toute autre version renvoie `PacketError::UnsupportedVersion(v)` (`Incompatible`), tout autre marqueur renvoie `PacketError::BadMagic` (`Incompatible`).
 
@@ -172,7 +173,7 @@ Contrat distinct du tube de contrôle ci-dessus (qui reste plafonné à `MAX_CON
 |---|---|
 | `CodecPrivate` (`avcC` / `hvcC`) | 1 à 65 536 octets (64 Kio) |
 | Paquet vidéo (`VideoPacket.data`) | 1 à 16 777 216 octets (16 Mio) |
-| File bornée | au plus **64 paquets** (`MAX_PACKET_QUEUE_ITEMS`) ET au plus **32 Mio** (`MAX_PACKET_QUEUE_BYTES`) |
+| File bornée | au plus **64 trames** (`MAX_PACKET_QUEUE_ITEMS`, tous types confondus) ET au plus **32 Mio** (`MAX_PACKET_QUEUE_BYTES`, `VideoPacket` et `StreamInit.codec_private`) |
 | Trame de contrôle paquets (`Hello`, `Eos`, `Cancel`, `Credit`, `Error`) | 1 à 64 octets (tampon fixe, 0 allocation) |
 | Dimensions (`width`, `height`) | 1 à 16 384 |
 | `pts_us`, `dts_us` | -7 jours à +7 jours (`MAX_POSITION_US`) |

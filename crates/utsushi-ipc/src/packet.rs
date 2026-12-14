@@ -148,6 +148,19 @@ impl PacketMessage {
         }
     }
 
+    /// Volume en octets comptabilisé dans la file bornée (tous types de trames).
+    pub fn queued_bytes(&self) -> usize {
+        match self {
+            PacketMessage::VideoPacket(p) => p.data.len(),
+            PacketMessage::StreamInit(s) => s.codec_private.len(),
+            PacketMessage::Hello { .. }
+            | PacketMessage::Eos { .. }
+            | PacketMessage::Cancel { .. }
+            | PacketMessage::Credit { .. }
+            | PacketMessage::Error { .. } => 0,
+        }
+    }
+
     /// Valide tous les champs contre les bornes du contrat v1 (utilisé à l'encodage, au décodage et en session).
     pub fn validate(&self) -> Result<(), PacketError> {
         match self {
@@ -242,6 +255,7 @@ pub enum PacketError {
     EpochMismatch { expected: u32, got: u32 },
     EpochNotIncreasing { current: u32, got: u32 },
     QueueLimitExceeded { queued_packets: usize, queued_bytes: usize },
+    InvalidNalu,
     Closed,
     Cancelled,
 }
@@ -267,7 +281,8 @@ impl PacketError {
             | PacketError::OutOfSequence { .. }
             | PacketError::WrongDirection(_)
             | PacketError::EpochMismatch { .. }
-            | PacketError::EpochNotIncreasing { .. } => ErrorCode::CorruptMedia,
+            | PacketError::EpochNotIncreasing { .. }
+            | PacketError::InvalidNalu => ErrorCode::CorruptMedia,
         }
     }
 }
@@ -296,6 +311,7 @@ impl fmt::Display for PacketError {
             PacketError::QueueLimitExceeded { queued_packets, queued_bytes } => {
                 write!(f, "file de paquets dépassée ({queued_packets} paquets, {queued_bytes} octets)")
             }
+            PacketError::InvalidNalu => f.write_str("préfixe de longueur NALU invalide"),
             PacketError::Closed => f.write_str("canal de paquets fermé"),
             PacketError::Cancelled => f.write_str("canal de paquets annulé"),
         }
@@ -488,17 +504,41 @@ pub fn write_packet_message(w: &mut impl Write, msg: &PacketMessage) -> Result<(
     w.flush().map_err(io_error)
 }
 
+/// Extrait la longueur des préfixes NALU (1, 2 ou 4 octets) depuis un bloc `avcC` ou `hvcC`.
+pub fn nal_length_size_from_codec_private(codec: Codec, codec_private: &[u8]) -> Option<usize> {
+    let raw = match codec {
+        Codec::H264 => *codec_private.get(4)? & 0x03,
+        Codec::Hevc => *codec_private.get(21)? & 0x03,
+        _ => return None,
+    };
+    let n = usize::from(raw) + 1;
+    matches!(n, 1 | 2 | 4).then_some(n)
+}
+
 /// Lit un message du canal paquets v1 (`Ok(None)` sur fin de flux propre entre deux trames).
 /// Contrôle la longueur et l'étiquette avant toute allocation.
 pub fn read_packet_message(r: &mut impl Read) -> Result<Option<PacketMessage>, PacketError> {
-    read_packet_message_bounded(r, MAX_VIDEO_PACKET_LEN)
+    read_packet_message_validated(r, MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES, None)
 }
 
-/// Comme [`read_packet_message`], mais refuse avant allocation tout `VideoPacket` dont la charge dépasse
-/// `max_packet_payload_bytes` (budget restant de la file bornée de 32 Mio).
+/// Comme [`read_packet_message`], mais borne tous les types de trames contre les places restantes
+/// (`remaining_items`) et le budget mémoire restant (`remaining_bytes`) avant toute allocation.
 pub fn read_packet_message_bounded(
     r: &mut impl Read,
-    max_packet_payload_bytes: usize,
+    remaining_items: usize,
+    remaining_bytes: usize,
+) -> Result<Option<PacketMessage>, PacketError> {
+    read_packet_message_validated(r, remaining_items, remaining_bytes, None)
+}
+
+/// Comme [`read_packet_message_bounded`], et si `nal_length_size` est fourni (`Some(1 | 2 | 4)`),
+/// valide chaque préfixe NALU d'un `VideoPacket` au fil de la lecture avant d'allouer ou de copier
+/// les octets du NALU (évite toute allocation sur un paquet à préfixe NALU corrompu).
+pub fn read_packet_message_validated(
+    r: &mut impl Read,
+    remaining_items: usize,
+    remaining_bytes: usize,
+    nal_length_size: Option<usize>,
 ) -> Result<Option<PacketMessage>, PacketError> {
     let mut header = [0u8; 4];
     let mut got = 0;
@@ -518,6 +558,12 @@ pub fn read_packet_message_bounded(
     if len > MAX_VIDEO_PACKET_FRAME_LEN {
         return Err(PacketError::FrameTooLarge { len, max: MAX_VIDEO_PACKET_FRAME_LEN });
     }
+    if remaining_items == 0 {
+        return Err(PacketError::QueueLimitExceeded {
+            queued_packets: MAX_PACKET_QUEUE_ITEMS.saturating_add(1),
+            queued_bytes: MAX_PACKET_QUEUE_BYTES,
+        });
+    }
     let mut tag = [0u8; 1];
     read_exact(r, &mut tag)?;
     let kind = PacketKind::from_wire(tag[0]).ok_or(PacketError::UnknownTag(tag[0]))?;
@@ -525,29 +571,206 @@ pub fn read_packet_message_bounded(
     if len > max_len {
         return Err(PacketError::FrameTooLarge { len, max: max_len });
     }
-    if kind == PacketKind::VideoPacket {
-        let min_len = 1 + VIDEO_PACKET_HEADER_LEN + 1;
-        if len < min_len {
-            return Err(PacketError::Truncated);
-        }
-        let payload_len = len - 1 - VIDEO_PACKET_HEADER_LEN;
-        if payload_len > max_packet_payload_bytes {
-            return Err(PacketError::QueueLimitExceeded {
-                queued_packets: MAX_PACKET_QUEUE_ITEMS,
-                queued_bytes: MAX_PACKET_QUEUE_BYTES.saturating_add(payload_len),
-            });
+    match kind {
+        PacketKind::StreamInit => read_stream_init_direct(r, len, remaining_bytes).map(Some),
+        PacketKind::VideoPacket => read_video_packet_direct(r, len, remaining_bytes, nal_length_size).map(Some),
+        PacketKind::Hello | PacketKind::Eos | PacketKind::Cancel | PacketKind::Credit | PacketKind::Error => {
+            let mut buf = [0u8; MAX_PACKET_CONTROL_FRAME_LEN];
+            buf[0] = tag[0];
+            read_exact(r, &mut buf[1..len])?;
+            decode_packet_frame(&buf[..len]).map(Some)
         }
     }
-    if len <= MAX_PACKET_CONTROL_FRAME_LEN {
-        let mut buf = [0u8; MAX_PACKET_CONTROL_FRAME_LEN];
-        buf[0] = tag[0];
-        read_exact(r, &mut buf[1..len])?;
-        return decode_packet_frame(&buf[..len]).map(Some);
+}
+
+fn read_stream_init_direct(
+    r: &mut impl Read,
+    frame_len: usize,
+    remaining_bytes: usize,
+) -> Result<PacketMessage, PacketError> {
+    let min_len = 1 + STREAM_INIT_HEADER_LEN + 1;
+    if frame_len < min_len {
+        return Err(PacketError::Truncated);
     }
-    let mut frame = vec![0u8; len];
-    frame[0] = tag[0];
-    read_exact(r, &mut frame[1..])?;
-    decode_packet_frame(&frame).map(Some)
+    let expected_priv_len = frame_len - 1 - STREAM_INIT_HEADER_LEN;
+    if expected_priv_len > MAX_CODEC_PRIVATE_LEN {
+        return Err(PacketError::FrameTooLarge { len: frame_len, max: MAX_STREAM_INIT_FRAME_LEN });
+    }
+    if expected_priv_len > remaining_bytes {
+        return Err(PacketError::QueueLimitExceeded {
+            queued_packets: MAX_PACKET_QUEUE_ITEMS,
+            queued_bytes: MAX_PACKET_QUEUE_BYTES.saturating_add(expected_priv_len),
+        });
+    }
+    let mut hdr = [0u8; STREAM_INIT_HEADER_LEN];
+    read_exact(r, &mut hdr)?;
+    let mut c = Cursor(&hdr);
+    let epoch = c.u32()?;
+    let codec = Codec::from_wire(c.u8()?).ok_or(PacketError::InvalidField("codec"))?;
+    let width = c.u32()?;
+    let height = c.u32()?;
+    let matrix = ColorMatrix::from_wire(c.u8()?).ok_or(PacketError::InvalidField("matrix"))?;
+    let full_range = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(PacketError::InvalidField("full_range")),
+    };
+    let sar = match (c.u16()?, c.u16()?) {
+        (0, 0) => None,
+        (num, den) => Some(Sar::new(num, den).ok_or(PacketError::InvalidField("sar"))?),
+    };
+    let rotation = Rotation::from_wire(c.u8()?).ok_or(PacketError::InvalidField("rotation"))?;
+    let priv_len = c.u32()? as usize;
+    if priv_len != expected_priv_len {
+        return Err(if priv_len > expected_priv_len {
+            PacketError::Truncated
+        } else {
+            PacketError::TrailingBytes(PacketKind::StreamInit)
+        });
+    }
+    if !matches!(codec, Codec::H264 | Codec::Hevc) {
+        return Err(PacketError::InvalidField("codec"));
+    }
+    if width == 0 || width > MAX_DIMENSION {
+        return Err(PacketError::InvalidField("width"));
+    }
+    if height == 0 || height > MAX_DIMENSION {
+        return Err(PacketError::InvalidField("height"));
+    }
+    if let Some(s) = sar
+        && !s.is_valid()
+    {
+        return Err(PacketError::InvalidField("sar"));
+    }
+    let mut codec_private = vec![0u8; priv_len];
+    read_exact(r, &mut codec_private)?;
+    let msg = PacketMessage::StreamInit(StreamInit {
+        epoch,
+        codec,
+        width,
+        height,
+        matrix,
+        full_range,
+        sar,
+        rotation,
+        codec_private,
+    });
+    msg.validate()?;
+    Ok(msg)
+}
+
+fn read_video_packet_direct(
+    r: &mut impl Read,
+    frame_len: usize,
+    remaining_bytes: usize,
+    nal_length_size: Option<usize>,
+) -> Result<PacketMessage, PacketError> {
+    let min_len = 1 + VIDEO_PACKET_HEADER_LEN + 1;
+    if frame_len < min_len {
+        return Err(PacketError::Truncated);
+    }
+    let expected_data_len = frame_len - 1 - VIDEO_PACKET_HEADER_LEN;
+    if expected_data_len > MAX_VIDEO_PACKET_LEN {
+        return Err(PacketError::FrameTooLarge { len: frame_len, max: MAX_VIDEO_PACKET_FRAME_LEN });
+    }
+    if expected_data_len > remaining_bytes {
+        return Err(PacketError::QueueLimitExceeded {
+            queued_packets: MAX_PACKET_QUEUE_ITEMS,
+            queued_bytes: MAX_PACKET_QUEUE_BYTES.saturating_add(expected_data_len),
+        });
+    }
+    let mut hdr = [0u8; VIDEO_PACKET_HEADER_LEN];
+    read_exact(r, &mut hdr)?;
+    let mut c = Cursor(&hdr);
+    let epoch = c.u32()?;
+    let pts_us = c.i64()?;
+    let raw_dts = c.i64()?;
+    let flags = c.u8()?;
+    if flags & !VALID_FLAGS_MASK != 0 {
+        return Err(PacketError::InvalidField("flags"));
+    }
+    let has_dts = flags & FLAG_HAS_DTS != 0;
+    if !has_dts && raw_dts != 0 {
+        return Err(PacketError::InvalidField("dts_us"));
+    }
+    let data_len = c.u32()? as usize;
+    if data_len != expected_data_len {
+        return Err(if data_len > expected_data_len {
+            PacketError::Truncated
+        } else {
+            PacketError::TrailingBytes(PacketKind::VideoPacket)
+        });
+    }
+    if !(-MAX_POSITION_US..=MAX_POSITION_US).contains(&pts_us) {
+        return Err(PacketError::InvalidField("pts_us"));
+    }
+    if has_dts && !(-MAX_POSITION_US..=MAX_POSITION_US).contains(&raw_dts) {
+        return Err(PacketError::InvalidField("dts_us"));
+    }
+
+    let data = match nal_length_size {
+        Some(n) => read_validated_nalu_payload(r, data_len, n)?,
+        None => {
+            let mut buf = vec![0u8; data_len];
+            read_exact(r, &mut buf)?;
+            buf
+        }
+    };
+    let msg = PacketMessage::VideoPacket(VideoPacket {
+        epoch,
+        pts_us,
+        dts_us: has_dts.then_some(raw_dts),
+        is_keyframe: flags & FLAG_KEYFRAME != 0,
+        discontinuity: flags & FLAG_DISCONTINUITY != 0,
+        data,
+    });
+    msg.validate()?;
+    Ok(msg)
+}
+
+/// Lit un paquet length-prefixed NALU par NALU en validant chaque préfixe contre le reste du paquet
+/// avant d'allouer ou de copier les octets du NALU.
+fn read_validated_nalu_payload(
+    r: &mut impl Read,
+    data_len: usize,
+    nal_length_size: usize,
+) -> Result<Vec<u8>, PacketError> {
+    if !matches!(nal_length_size, 1 | 2 | 4) {
+        return Err(PacketError::InvalidNalu);
+    }
+    let mut out = Vec::new();
+    let mut remaining = data_len;
+    let mut non_empty_nalus = 0usize;
+    let mut prefix = [0u8; 4];
+
+    while remaining > 0 {
+        if remaining < nal_length_size {
+            return Err(PacketError::InvalidNalu);
+        }
+        read_exact(r, &mut prefix[..nal_length_size])?;
+        remaining -= nal_length_size;
+        let nal_len = match nal_length_size {
+            1 => usize::from(prefix[0]),
+            2 => usize::from(u16::from_be_bytes([prefix[0], prefix[1]])),
+            4 => u32::from_be_bytes(prefix) as usize,
+            _ => return Err(PacketError::InvalidNalu),
+        };
+        if nal_len > remaining {
+            return Err(PacketError::InvalidNalu);
+        }
+        out.extend_from_slice(&prefix[..nal_length_size]);
+        if nal_len > 0 {
+            non_empty_nalus += 1;
+            let start = out.len();
+            out.resize(start + nal_len, 0);
+            read_exact(r, &mut out[start..start + nal_len])?;
+            remaining -= nal_len;
+        }
+    }
+    if non_empty_nalus == 0 {
+        return Err(PacketError::InvalidNalu);
+    }
+    Ok(out)
 }
 
 /// File bornée côté consommateur (au plus 64 paquets et 32 Mio).
@@ -788,13 +1011,11 @@ impl Drop for PacketReceiver {
 }
 
 impl PacketSender {
-    /// Envoie un message en appliquant la contre-pression si la file atteint 64 paquets ou 32 Mio.
+    /// Envoie un message en appliquant la contre-pression sur tous les types de trames
+    /// (file bornée à 64 trames et 32 Mio).
     pub fn send(&self, msg: PacketMessage) -> Result<(), PacketError> {
         msg.validate()?;
-        let pkt_bytes = match &msg {
-            PacketMessage::VideoPacket(p) => Some(p.data.len()),
-            _ => None,
-        };
+        let bytes = msg.queued_bytes();
         let mut guard = self.shared.state.lock().map_err(|_| PacketError::Closed)?;
         loop {
             if guard.cancelled {
@@ -803,25 +1024,16 @@ impl PacketSender {
             if !guard.receiver_alive {
                 return Err(PacketError::Closed);
             }
-            match pkt_bytes {
-                Some(bytes) => {
-                    let fits_items = guard.queued_packets < MAX_PACKET_QUEUE_ITEMS;
-                    let fits_bytes = guard.queued_bytes.saturating_add(bytes) <= MAX_PACKET_QUEUE_BYTES;
-                    if fits_items && fits_bytes {
-                        guard.queued_packets += 1;
-                        guard.queued_bytes += bytes;
-                        guard.queue.push_back(msg);
-                        self.shared.not_empty.notify_one();
-                        return Ok(());
-                    }
-                    guard = self.shared.not_full.wait(guard).map_err(|_| PacketError::Closed)?;
-                }
-                None => {
-                    guard.queue.push_back(msg);
-                    self.shared.not_empty.notify_one();
-                    return Ok(());
-                }
+            let fits_items = guard.queued_packets < MAX_PACKET_QUEUE_ITEMS;
+            let fits_bytes = guard.queued_bytes.saturating_add(bytes) <= MAX_PACKET_QUEUE_BYTES;
+            if fits_items && fits_bytes {
+                guard.queued_packets += 1;
+                guard.queued_bytes += bytes;
+                guard.queue.push_back(msg);
+                self.shared.not_empty.notify_one();
+                return Ok(());
             }
+            guard = self.shared.not_full.wait(guard).map_err(|_| PacketError::Closed)?;
         }
     }
 
@@ -839,11 +1051,9 @@ impl PacketReceiver {
                 return Ok(None);
             }
             if let Some(msg) = guard.queue.pop_front() {
-                if let PacketMessage::VideoPacket(ref p) = msg {
-                    guard.queued_packets = guard.queued_packets.saturating_sub(1);
-                    guard.queued_bytes = guard.queued_bytes.saturating_sub(p.data.len());
-                    self.shared.not_full.notify_one();
-                }
+                guard.queued_packets = guard.queued_packets.saturating_sub(1);
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(msg.queued_bytes());
+                self.shared.not_full.notify_one();
                 return Ok(Some(msg));
             }
             if guard.senders == 0 {

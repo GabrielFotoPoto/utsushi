@@ -22,8 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-    MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12,
+    MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, Interface, PWSTR};
@@ -37,21 +37,105 @@ const POOL_SLOTS: usize = 5;
 /// Nom exact de la MFT système autorisée pour H.264 (menace 6).
 pub const ALLOWED_H264_MFT: &str = "Microsoft H264 Video Decoder MFT";
 
+/// CLSID exact de la MFT système autorisée pour H.264 (`CLSID_CMSH264DecoderMFT`, menace 6).
+pub const ALLOWED_H264_MFT_CLSID: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
 /// Nom exact de la MFT système autorisée pour HEVC (menace 6).
 pub const ALLOWED_HEVC_MFT: &str = "HEVCVideoExtension";
 
-/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec (menace 6).
-pub fn is_allowed_mft(codec: Codec, friendly_name: &str) -> bool {
+/// CLSID exact de la MFT système autorisée pour HEVC COM (`CLSID_MSH265DecoderMFT`, menace 6).
+pub const ALLOWED_HEVC_MFT_CLSID: GUID = GUID::from_u128(0x420a51a3_d605_430c_b4fc_45274fa6c562);
+
+/// Identifiants de paquet AppX signés Microsoft autorisés pour l'extension Store HEVC (menace 6).
+pub const ALLOWED_HEVC_APPX_FAMILIES: &[&str] =
+    &["Microsoft.HEVCVideoExtension_8wekyb3d8bbwe", "Microsoft.HEVCVideoExtensions_8wekyb3d8bbwe"];
+
+/// Classe WinRT activable de l'extension Store HEVC Microsoft (menace 6).
+pub const ALLOWED_HEVC_ACTIVATABLE_CLASS: &str = "H265Decoder.CH265DecoderTransform";
+
+/// Attribut `IMFActivate` exposant le `PackageFamilyName` d'une MFT d'extension AppX Windows.
+const MFT_APPX_PACKAGE_FAMILY_ATTR: GUID = GUID::from_u128(0x9d8b61a8_6bc8_4bff_b31f_3a31060afa3d);
+
+/// Attribut `IMFActivate` exposant l'`ActivatableClassId` WinRT d'une MFT d'extension AppX Windows.
+const MFT_APPX_ACTIVATABLE_CLASS_ATTR: GUID = GUID::from_u128(0xde106d30_42fb_4767_808d_0fcc6811b0b9);
+
+/// Identité technique d'une MFT renvoyée par `MFTEnumEx` (CLSID COM et/ou identité AppX signée).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MftIdentity {
+    pub clsid: Option<GUID>,
+    pub package_family_name: Option<String>,
+    pub activatable_class_id: Option<String>,
+}
+
+/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec par CLSID (ou identité AppX
+/// Microsoft pour l'extension Store HEVC) et nom (menace 6).
+pub fn is_allowed_mft(codec: Codec, identity: &MftIdentity, friendly_name: &str) -> bool {
     match codec {
-        Codec::H264 => friendly_name == ALLOWED_H264_MFT,
-        Codec::Hevc => friendly_name == ALLOWED_HEVC_MFT,
+        Codec::H264 => identity.clsid == Some(ALLOWED_H264_MFT_CLSID) && friendly_name == ALLOWED_H264_MFT,
+        Codec::Hevc => {
+            if friendly_name != ALLOWED_HEVC_MFT {
+                return false;
+            }
+            if identity.clsid == Some(ALLOWED_HEVC_MFT_CLSID) {
+                return true;
+            }
+            let family_ok =
+                identity.package_family_name.as_deref().is_some_and(|f| ALLOWED_HEVC_APPX_FAMILIES.contains(&f));
+            let class_ok = identity.activatable_class_id.as_deref() == Some(ALLOWED_HEVC_ACTIVATABLE_CLASS);
+            identity.clsid.is_none() && family_ok && class_ok
+        }
         _ => false,
+    }
+}
+
+/// Descripteur d'une MFT renvoyée par `MFTEnumEx` (sans activation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MftDescriptor {
+    pub identity: MftIdentity,
+    pub friendly_name: String,
+}
+
+/// Énumère les décodeurs MFT enregistrés pour `codec` via `MFTEnumEx` sans les activer.
+pub fn enumerate_mft_descriptors(codec: Codec) -> Result<Vec<MftDescriptor>, Fail> {
+    let subtype = match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        _ => return Err(Fail::new(ErrorCode::UnsupportedFormat, "mft unsupported codec")),
+    };
+    let input_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+    let flags = MFT_ENUM_FLAG_SYNCMFT
+        | MFT_ENUM_FLAG_ASYNCMFT
+        | MFT_ENUM_FLAG_HARDWARE
+        | MFT_ENUM_FLAG_LOCALMFT
+        | MFT_ENUM_FLAG_SORTANDFILTER;
+    // SAFETY : énumération Media Foundation lecture seule ; les pointeurs COM et le tableau sont libérés avant retour.
+    unsafe {
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input_info), None, &mut activates, &mut count)
+            .map_err(|e| Fail { code: ErrorCode::DecoderFailed, at: "MFTEnumEx", hresult: Some(e.code().0) })?;
+        if count == 0 || activates.is_null() {
+            if !activates.is_null() {
+                CoTaskMemFree(Some(activates.cast()));
+            }
+            return Ok(Vec::new());
+        }
+        let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+        let mut out = Vec::with_capacity(slice.len());
+        for slot in slice.iter_mut() {
+            if let Some(act) = slot.take() {
+                out.push(MftDescriptor { identity: read_mft_identity(&act), friendly_name: read_friendly_name(&act) });
+            }
+        }
+        CoTaskMemFree(Some(activates.cast()));
+        Ok(out)
     }
 }
 
 /// Résumé d'un candidat MFT énuméré, utilisé pour la sélection et les tests unitaires sans GPU (CF2a-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MftCandidate {
+    pub identity: MftIdentity,
     pub friendly_name: String,
     pub activated: bool,
     pub d3d11_aware: bool,
@@ -68,7 +152,7 @@ pub fn select_mft_candidate(codec: Codec, candidates: &[MftCandidate]) -> Result
     let mut saw_decoder_failed = false;
 
     for (idx, cand) in candidates.iter().enumerate() {
-        if !is_allowed_mft(codec, &cand.friendly_name) {
+        if !is_allowed_mft(codec, &cand.identity, &cand.friendly_name) {
             continue;
         }
         saw_allowed = true;
@@ -489,10 +573,12 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             let Some(act) = slot.take() else {
                 continue;
             };
+            let identity = read_mft_identity(&act);
             let friendly_name = read_friendly_name(&act);
-            if !is_allowed_mft(codec, &friendly_name) {
+            if !is_allowed_mft(codec, &identity, &friendly_name) {
                 // MFT tierce hors liste blanche : jamais activée (menace 6).
                 candidates.push(MftCandidate {
+                    identity,
                     friendly_name,
                     activated: false,
                     d3d11_aware: false,
@@ -503,6 +589,7 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             }
             let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
                 candidates.push(MftCandidate {
+                    identity,
                     friendly_name,
                     activated: false,
                     d3d11_aware: false,
@@ -517,6 +604,7 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             let d3d_manager_accepted = d3d11_aware && mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw).is_ok();
 
             candidates.push(MftCandidate {
+                identity,
                 friendly_name: friendly_name.clone(),
                 activated: true,
                 d3d11_aware,
@@ -663,14 +751,26 @@ unsafe fn select_nv12_output(mft: &IMFTransform, fallback_w: u32, fallback_h: u3
     }
 }
 
-unsafe fn read_friendly_name(act: &IMFActivate) -> String {
+unsafe fn read_mft_identity(act: &IMFActivate) -> MftIdentity {
+    MftIdentity {
+        clsid: unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() },
+        package_family_name: unsafe { read_string_attr(act, &MFT_APPX_PACKAGE_FAMILY_ATTR) },
+        activatable_class_id: unsafe { read_string_attr(act, &MFT_APPX_ACTIVATABLE_CLASS_ATTR) },
+    }
+}
+
+unsafe fn read_string_attr(act: &IMFActivate, key: &GUID) -> Option<String> {
     let mut ptr = PWSTR::null();
     let mut len = 0u32;
-    if unsafe { act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut ptr, &mut len) }.is_ok() && !ptr.is_null() {
+    if unsafe { act.GetAllocatedString(key, &mut ptr, &mut len) }.is_ok() && !ptr.is_null() {
         let s = unsafe { ptr.to_string().unwrap_or_default() };
         unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
-        s
+        Some(s)
     } else {
-        String::new()
+        None
     }
+}
+
+unsafe fn read_friendly_name(act: &IMFActivate) -> String {
+    unsafe { read_string_attr(act, &MFT_FRIENDLY_NAME_Attribute) }.unwrap_or_default()
 }
