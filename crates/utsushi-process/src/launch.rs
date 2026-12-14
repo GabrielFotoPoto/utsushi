@@ -176,7 +176,7 @@ pub(crate) struct Launched {
 /// du principal, en parallèle, les hérite par une autre voie.
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(any(test, feature = "test-faults"))]
+#[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfinementFault {
     None,
@@ -186,13 +186,13 @@ pub enum ConfinementFault {
     InvalidAppContainerSid,
 }
 
-#[cfg(any(test, feature = "test-faults"))]
+#[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 thread_local! {
     static INJECTED_FAULT: std::cell::Cell<ConfinementFault> = const { std::cell::Cell::new(ConfinementFault::None) };
 }
 
 /// Exécute `f` sur le fil courant avec une faute AppContainer injectée dans `launch` (tests CD8 uniquement).
-#[cfg(any(test, feature = "test-faults"))]
+#[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R) -> R {
     struct Reset(ConfinementFault);
     impl Drop for Reset {
@@ -206,12 +206,12 @@ pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R)
 }
 
 pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
-    #[cfg(any(test, feature = "test-faults"))]
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     {
         let fault = INJECTED_FAULT.with(std::cell::Cell::get);
         launch_inner(job, spec, fault)
     }
-    #[cfg(not(any(test, feature = "test-faults")))]
+    #[cfg(not(any(test, all(feature = "test-faults", debug_assertions))))]
     {
         launch_inner(job, spec)
     }
@@ -220,7 +220,7 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError
 fn launch_inner(
     job: &Job,
     spec: &ChildSpec,
-    #[cfg(any(test, feature = "test-faults"))] fault: ConfinementFault,
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))] fault: ConfinementFault,
 ) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
@@ -272,9 +272,9 @@ fn launch_inner(
     };
     let work_dir = spec.work_dir.as_ref().or(default_work_dir.as_ref()).map(|dir| wide(dir.as_os_str()));
 
-    #[cfg(any(test, feature = "test-faults"))]
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     struct InjectedSidGuard(Option<windows::Win32::Security::PSID>);
-    #[cfg(any(test, feature = "test-faults"))]
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     impl Drop for InjectedSidGuard {
         fn drop(&mut self) {
             if let Some(sid) = self.0 {
@@ -285,7 +285,7 @@ fn launch_inner(
             }
         }
     }
-    #[cfg(any(test, feature = "test-faults"))]
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     let mut _injected_sid = InjectedSidGuard(None);
     let mut sec_caps = ac_sid.as_ref().map(|sid| SECURITY_CAPABILITIES {
         AppContainerSid: sid.raw(),
@@ -293,7 +293,7 @@ fn launch_inner(
         CapabilityCount: 0,
         Reserved: 0,
     });
-    #[cfg(any(test, feature = "test-faults"))]
+    #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     if let Some(caps) = sec_caps.as_mut() {
         match fault {
             ConfinementFault::None => {}

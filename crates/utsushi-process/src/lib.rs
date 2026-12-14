@@ -18,6 +18,9 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "test-faults", not(debug_assertions)))]
+compile_error!("La feature `test-faults` est reservee aux tests (debug) et interdite en build release (CD8).");
+
 #[allow(unsafe_code)]
 mod appcontainer;
 mod child;
@@ -34,7 +37,7 @@ pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profi
 pub use child::{Child, Event, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
-#[cfg(any(test, feature = "test-faults"))]
+#[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};
 pub use watchdog::Timeouts;
 
