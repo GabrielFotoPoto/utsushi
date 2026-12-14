@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -27,10 +28,15 @@ pub struct PacketDecoder<'a> {
     mft: Option<MftDecoder>,
     need_params: bool,
     last_pts_us: Option<i64>,
+    hevc_store_dir: Option<PathBuf>,
 }
 
 impl<'a> PacketDecoder<'a> {
     pub fn new(gpu: &'a Gpu) -> PacketDecoder<'a> {
+        Self::new_with_store_dir(gpu, None)
+    }
+
+    pub fn new_with_store_dir(gpu: &'a Gpu, hevc_store_dir: Option<&Path>) -> PacketDecoder<'a> {
         PacketDecoder {
             gpu,
             session: PacketSession::new(),
@@ -38,6 +44,7 @@ impl<'a> PacketDecoder<'a> {
             mft: None,
             need_params: true,
             last_pts_us: None,
+            hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         }
     }
 
@@ -61,7 +68,13 @@ impl<'a> PacketDecoder<'a> {
                     }
                     _ => {
                         self.mft = None;
-                        self.mft = Some(MftDecoder::open(self.gpu, init.codec, init.width, init.height)?);
+                        self.mft = Some(MftDecoder::open_with_store_dir(
+                            self.gpu,
+                            init.codec,
+                            init.width,
+                            init.height,
+                            self.hevc_store_dir.as_deref(),
+                        )?);
                     }
                 }
                 self.config = Some(config);
@@ -142,13 +155,24 @@ compile_error!("la feature `test-hooks` est réservée aux tests debug et interd
 /// `output` une ligne par image décodée (`FRAME <pts_us>`), crédit libéré (`CREDIT 1 <bytes>`),
 /// fin de flux (`EOS`) ou faute typée (`ERR <code>`).
 pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: &mut impl Write) -> Result<(), Fail> {
+    run_packet_channel_with_store_dir(luid, None, input, output)
+}
+
+/// Variante de [`run_packet_channel`] acceptant le dossier d'installation de l'extension Store HEVC
+/// pré-vérifié par le principal hors AppContainer.
+pub fn run_packet_channel_with_store_dir(
+    luid: u64,
+    hevc_store_dir: Option<&Path>,
+    input: impl Read + Send + 'static,
+    output: &mut impl Write,
+) -> Result<(), Fail> {
     #[cfg(feature = "test-hooks")]
     {
-        run_packet_channel_core(luid, input, output, None, None)
+        run_packet_channel_core(luid, hevc_store_dir, input, output, None, None)
     }
     #[cfg(not(feature = "test-hooks"))]
     {
-        run_packet_channel_core(luid, input, output)
+        run_packet_channel_core(luid, hevc_store_dir, input, output)
     }
 }
 
@@ -165,7 +189,7 @@ pub fn run_packet_channel_with_hooks(
     mut on_before_decode: impl FnMut(&PacketMessage),
     on_reader_error: impl Fn(&PacketError) + Send + 'static,
 ) -> Result<(), Fail> {
-    run_packet_channel_core(luid, input, output, Some(&mut on_before_decode), Some(Box::new(on_reader_error)))
+    run_packet_channel_core(luid, None, input, output, Some(&mut on_before_decode), Some(Box::new(on_reader_error)))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -175,13 +199,14 @@ type ReaderErrorHook = Box<dyn Fn(&PacketError) + Send>;
 
 fn run_packet_channel_core(
     luid: u64,
+    hevc_store_dir: Option<&Path>,
     input: impl Read + Send + 'static,
     output: &mut impl Write,
     #[cfg(feature = "test-hooks")] mut on_before_decode: Option<BeforeDecodeHook<'_>>,
     #[cfg(feature = "test-hooks")] on_reader_error: Option<ReaderErrorHook>,
 ) -> Result<(), Fail> {
     let gpu = Gpu::new(luid)?;
-    let mut decoder = PacketDecoder::new(&gpu);
+    let mut decoder = PacketDecoder::new_with_store_dir(&gpu, hevc_store_dir);
     let shared = Arc::new((
         Mutex::new(ChannelQueueState {
             queue: VecDeque::with_capacity(MAX_PACKET_QUEUE_ITEMS),

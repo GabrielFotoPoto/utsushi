@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{
     ProcessControlFlowGuardPolicy, ProcessImageLoadPolicy,
 };
 
-use crate::appcontainer::{TokenInfo, inspect_process_token};
+use crate::appcontainer::{AppContainerProfile, TokenInfo, inspect_process_token, token_matches_appcontainer_profile};
 use crate::launch::Policies;
 
 /// Limite la recherche des DLL chargées par un nom seul au dossier système (`System32`) : ni le dossier
@@ -64,6 +64,13 @@ pub fn take_handed_file(value: u64) -> io::Result<File> {
 pub fn current_token_info() -> io::Result<TokenInfo> {
     // SAFETY : `GetCurrentProcess` renvoie une pseudo-poignée toujours valide.
     inspect_process_token(unsafe { GetCurrentProcess() })
+}
+
+/// Vérifie sur le jeton Windows du processus courant (imposé par le noyau, jamais autodéclaré)
+/// qu'il tourne dans l'AppContainer exact `profile`, sans capacité et à intégrité basse (`0x1000`).
+pub fn is_confined_in_profile(profile: &AppContainerProfile) -> io::Result<bool> {
+    // SAFETY : `GetCurrentProcess` renvoie une pseudo-poignée toujours valide.
+    token_matches_appcontainer_profile(unsafe { GetCurrentProcess() }, profile)
 }
 
 /// Les politiques d'atténuation réellement actives dans le processus courant (C36). Un fils peut s'en

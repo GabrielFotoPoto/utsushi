@@ -519,15 +519,48 @@ pub fn resolve_verified_appx_dll(
 }
 
 /// Construit et vérifie une `MftIdentity` à partir des attributs bruts d'un descripteur MFT
-/// (`PackageManager` + résolution manifeste/chemin canonicalisé de la DLL avant chargement).
+/// (`PackageManager` ou dossier d'installation pré-vérifié par le principal + contrôle DACL non inscriptible
+/// + résolution manifeste/chemin canonicalisé de la DLL avant chargement).
 pub fn verify_mft_identity(
     clsid: Option<GUID>,
     package_family_name: Option<String>,
     activatable_class_id: Option<String>,
     friendly_name: &str,
 ) -> MftIdentity {
-    let verified_appx =
-        if clsid.is_none() { package_family_name.as_deref().and_then(query_verified_appx_package) } else { None };
+    verify_mft_identity_with_store_dir(clsid, package_family_name, activatable_class_id, friendly_name, None)
+}
+
+fn verify_prechecked_store_dir(family: &str, dir: &Path) -> Option<VerifiedAppxPackage> {
+    if !ALLOWED_HEVC_APPX_FAMILIES.contains(&family) || !dir.is_absolute() || !is_package_dir_protected_dacl(dir) {
+        return None;
+    }
+    Some(VerifiedAppxPackage {
+        package_family_name: family.to_owned(),
+        publisher: ALLOWED_MICROSOFT_PUBLISHER.to_owned(),
+        signature_kind: AppxSignatureKind::Store,
+        install_dir: dir.to_path_buf(),
+    })
+}
+
+pub(crate) fn verify_mft_identity_with_store_dir(
+    clsid: Option<GUID>,
+    package_family_name: Option<String>,
+    activatable_class_id: Option<String>,
+    friendly_name: &str,
+    hevc_store_dir: Option<&Path>,
+) -> MftIdentity {
+    let verified_appx = if clsid.is_none() {
+        package_family_name.as_deref().and_then(|family| {
+            query_verified_appx_package(family).or_else(|| {
+                // Dans un AppContainer sans capacité, `PackageManager::new()` est refusé par Windows.
+                // Si le principal a pré-vérifié le paquet hors AppContainer et transmis son dossier
+                // d'installation, on re-vérifie la liste blanche de famille et la DACL non inscriptible.
+                verify_prechecked_store_dir(family, hevc_store_dir?)
+            })
+        })
+    } else {
+        None
+    };
     let module_path = match (&verified_appx, activatable_class_id.as_deref()) {
         (Some(pkg), Some(class_id)) => resolve_verified_appx_dll(pkg, friendly_name, class_id),
         _ => None,
@@ -787,12 +820,25 @@ pub struct MftDecoder {
     pool: Pool,
     fence_val: u64,
     slot: usize,
+    hevc_store_dir: Option<PathBuf>,
 }
 
 impl MftDecoder {
     /// Ouvre une MFT autorisée (liste blanche) en mode D3D11 DXVA NV12 et crée le pool de textures partagées.
     pub fn open(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result<MftDecoder, Fail> {
-        let (instance, out_w, out_h) = open_mft_instance(gpu, codec, width, height)?;
+        Self::open_with_store_dir(gpu, codec, width, height, None)
+    }
+
+    /// Variante de [`MftDecoder::open`] acceptant le dossier d'installation de l'extension Store HEVC
+    /// pré-vérifié par le principal hors AppContainer (re-vérifié par DACL et `AppxManifest.xml` côté fils).
+    pub fn open_with_store_dir(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        hevc_store_dir: Option<&Path>,
+    ) -> Result<MftDecoder, Fail> {
+        let (instance, out_w, out_h) = open_mft_instance(gpu, codec, width, height, hevc_store_dir)?;
         let friendly_name = instance.friendly_name.clone();
         let pool = gpu.create_pool(out_w, out_h, POOL_SLOTS)?;
         Ok(MftDecoder {
@@ -804,6 +850,7 @@ impl MftDecoder {
             pool,
             fence_val: 0,
             slot: 0,
+            hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         })
     }
 
@@ -853,7 +900,7 @@ impl MftDecoder {
                     reactivate_and_configure_mft(gpu, self.codec, source, friendly_name, self.width, self.height)?
                 } else {
                     gpu.flush();
-                    open_mft_instance(gpu, self.codec, self.width, self.height)?
+                    open_mft_instance(gpu, self.codec, self.width, self.height, self.hevc_store_dir.as_deref())?
                 };
                 self.friendly_name = new_instance.friendly_name.clone();
                 if out_w != self.width || out_h != self.height {
@@ -1225,7 +1272,13 @@ where
     Err(Fail::new(ErrorCode::DecoderFailed, "mft selection failed"))
 }
 
-fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result<(MftInstance, u32, u32), Fail> {
+fn open_mft_instance(
+    gpu: &Gpu,
+    codec: Codec,
+    width: u32,
+    height: u32,
+    hevc_store_dir: Option<&Path>,
+) -> Result<(MftInstance, u32, u32), Fail> {
     let subtype = match codec {
         Codec::H264 => MFVideoFormat_H264,
         Codec::Hevc => MFVideoFormat_HEVC,
@@ -1258,7 +1311,7 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
         for slot in slice.iter_mut() {
             if let Some(act) = slot.take() {
                 let friendly_name = read_friendly_name(&act);
-                let identity = read_mft_identity(&act, &friendly_name);
+                let identity = read_mft_identity_with_store_dir(&act, &friendly_name, hevc_store_dir);
                 enumerated.push((identity, friendly_name, act));
             }
         }
@@ -1443,10 +1496,18 @@ unsafe fn select_nv12_output(mft: &IMFTransform, fallback_w: u32, fallback_h: u3
 }
 
 unsafe fn read_mft_identity(act: &IMFActivate, friendly_name: &str) -> MftIdentity {
+    unsafe { read_mft_identity_with_store_dir(act, friendly_name, None) }
+}
+
+unsafe fn read_mft_identity_with_store_dir(
+    act: &IMFActivate,
+    friendly_name: &str,
+    hevc_store_dir: Option<&Path>,
+) -> MftIdentity {
     let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() };
     let package_family_name = unsafe { read_string_attr(act, &MFT_APPX_PACKAGE_FAMILY_ATTR) };
     let activatable_class_id = unsafe { read_string_attr(act, &MFT_APPX_ACTIVATABLE_CLASS_ATTR) };
-    verify_mft_identity(clsid, package_family_name, activatable_class_id, friendly_name)
+    verify_mft_identity_with_store_dir(clsid, package_family_name, activatable_class_id, friendly_name, hevc_store_dir)
 }
 
 /// Résout le chemin de la DLL qui implémente l'objet COM `mft` à partir du pointeur de fonction
@@ -1622,5 +1683,22 @@ mod tests {
                 "une ACE objet de lecture avec SID tronqué doit être refusée"
             );
         });
+    }
+
+    #[test]
+    fn verify_prechecked_store_dir_rejects_writable_relative_or_unknown_family() {
+        let family = ALLOWED_HEVC_APPX_FAMILIES[0];
+        let temp_dir = std::env::temp_dir().join(format!("ZZ-TEST-hevc-store-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("temp dir");
+
+        assert!(verify_prechecked_store_dir(family, &temp_dir).is_none(), "dossier inscriptible refusé");
+        assert!(verify_prechecked_store_dir(family, Path::new("relative\\dir")).is_none(), "chemin relatif refusé");
+        assert!(
+            verify_prechecked_store_dir("Fake.Family_1234567890abc", &temp_dir).is_none(),
+            "famille hors liste blanche refusée"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -34,7 +34,7 @@ mod launch;
 mod watchdog;
 
 pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
-pub use child::{Child, Event, SendError, Supervisor};
+pub use child::{Child, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]

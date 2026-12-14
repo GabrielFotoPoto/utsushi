@@ -37,9 +37,12 @@ struct StagedDecode(PathBuf);
 
 impl StagedDecode {
     fn stage(tag: &str) -> Self {
-        let profile = AppContainerProfile::DECODE;
-        ensure_appcontainer_profile(&profile).expect("profil decode");
-        let dir = profile_ac_dir(&profile).expect("AC").join(format!("ZZ-TEST-{tag}-{}", std::process::id()));
+        Self::stage_for(tag, &AppContainerProfile::DECODE)
+    }
+
+    fn stage_for(tag: &str, profile: &AppContainerProfile) -> Self {
+        ensure_appcontainer_profile(profile).expect("profil");
+        let dir = profile_ac_dir(profile).expect("AC").join(format!("ZZ-TEST-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dossier stage");
         let dst = dir.join("utsushi-decode.exe");
@@ -226,6 +229,100 @@ fn decode_binary_rejects_diag_argument_in_shipped_build() {
 
     assert!(!status.success(), "CD12 : --diag doit etre rejete hors feature dev-diag");
     assert!(!diag.exists(), "CD12 : aucun fichier --diag ne doit etre cree sur le disque");
+}
+
+#[test]
+fn packet_channel_refuses_unconfined_launch() {
+    let out = Command::new(env!("CARGO_BIN_EXE_utsushi-decode"))
+        .args(["--luid", "1", "--packet-channel"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .expect("lancement utsushi-decode --packet-channel hors AppContainer");
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "bloquant 1 : --packet-channel doit refuser un lancement hors AppContainer avec le code 3"
+    );
+    assert!(out.stdout.is_empty(), "bloquant 1 : aucune sortie attendue avant refus de confinement");
+}
+
+#[test]
+fn packet_channel_refuses_wrong_appcontainer_profile() {
+    // Lance le vrai binaire utsushi-decode --packet-channel dans le MAUVAIS profil AppContainer (`utsushi.analyze`) :
+    // le role du processus est verifie par le SID AppContainer noyau (`TokenAppContainerSid`), jamais autodeclare.
+    let staged = StagedDecode::stage_for("packet-wrong-profile", &AppContainerProfile::ANALYZE);
+    let spec = ChildSpec {
+        exe: staged.exe(),
+        args: vec!["--luid".into(), "1".into(), "--packet-channel".into()],
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+    };
+    let mut child =
+        supervisor().spawn(&spec, Peer::Decode, Timeouts::default()).expect("spawn sous mauvais profil AppContainer");
+    let tok = child.inspect_token().expect("inspect_token");
+    assert!(tok.is_app_container, "le processus de test tourne bien en AppContainer");
+    assert!(child.matches_profile(&AppContainerProfile::ANALYZE).expect("matches analyze"));
+    assert!(!child.matches_profile(&AppContainerProfile::DECODE).expect("does not match decode"));
+
+    match child.next_event(WAIT) {
+        Some(Event::Failed(utsushi_process::Failure::IncompatibleHandshake(Some(3))))
+        | Some(Event::Failed(utsushi_process::Failure::Exited(3))) => {}
+        other => panic!("bloquant 1 : refus code 3 attendu sous profil utsushi.analyze, recu {other:?}"),
+    }
+    child.stop();
+}
+
+#[test]
+fn packet_channel_in_unreadable_portable_folder_is_refused_fail_closed() {
+    let blocked_dir = std::env::temp_dir().join(format!("ZZ-TEST-packet-portable-bloque-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&blocked_dir);
+    fs::create_dir_all(&blocked_dir).expect("blocked dir");
+    let blocked_exe = blocked_dir.join("utsushi-decode.exe");
+    fs::copy(env!("CARGO_BIN_EXE_utsushi-decode"), &blocked_exe).expect("copy");
+
+    let dir_dacl_before = read_dacl_sddl(&blocked_dir);
+    let exe_dacl_before = read_dacl_sddl(&blocked_exe);
+
+    let err = supervisor()
+        .spawn_packet_decode(blocked_exe.clone(), 1, None)
+        .expect_err("bloquant 1 / CD11 : refus attendu pour dossier portable illisible");
+    assert_eq!(err, SpawnError::ExecutableUnreadableByAppContainer);
+    assert_eq!(dir_dacl_before, read_dacl_sddl(&blocked_dir), "DACL dossier inchangee");
+    assert_eq!(exe_dacl_before, read_dacl_sddl(&blocked_exe), "DACL executable inchangee");
+
+    let _ = fs::remove_dir_all(&blocked_dir);
+}
+
+#[test]
+fn packet_channel_runs_confined_in_decode_appcontainer_profile() {
+    let staged = StagedDecode::stage("packet-decode-profile");
+    let mut child = supervisor()
+        .spawn_packet_decode(staged.exe(), 1, None)
+        .expect("spawn_packet_decode en AppContainer utsushi.decode");
+
+    let tok = child.inspect_token().expect("inspect_token");
+    assert!(tok.is_app_container, "CD1 : --packet-channel doit tourner en AppContainer");
+    assert_eq!(tok.capability_count, 0, "CD1 : zero capacite");
+    assert_eq!(tok.integrity_rid, 0x1000, "CD1 : Low IL");
+    assert!(
+        child.matches_profile(&AppContainerProfile::DECODE).expect("matches decode"),
+        "bloquant 1 : le jeton noyau doit correspondre a utsushi.decode"
+    );
+    assert!(
+        !child.matches_profile(&AppContainerProfile::ANALYZE).expect("not analyze"),
+        "bloquant 1 : le jeton noyau ne doit pas correspondre a utsushi.analyze"
+    );
+
+    // Ferme stdin et attend la fin : avec --luid 1 (adaptateur inexistant), le fils passe le controle
+    // AppContainer (ne renvoie PAS le code 3) et echoue ensuite sur Gpu::new(1) avec le code 1.
+    drop(child.take_io());
+    let exit_code = child.wait_exit(15_000).expect("fin du fils --packet-channel");
+    assert_ne!(exit_code, 3, "bloquant 1 : le fils confine sous utsushi.decode doit passer le controle AppContainer");
+    assert_eq!(exit_code, 1, "avec --luid 1, echec attendu dans run_packet_channel (code 1)");
 }
 
 #[test]

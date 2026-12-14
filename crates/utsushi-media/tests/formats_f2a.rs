@@ -11,11 +11,10 @@
 mod commun;
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -50,7 +49,10 @@ use utsushi_media::mft::{
 };
 use utsushi_media::packet_decoder::{PacketDecoder, run_packet_channel_with_hooks};
 use utsushi_media::synth::{Spec, VideoCodec};
-use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
+use utsushi_process::{
+    AppContainerProfile, DECODE_HANDLE_RECYCLE_THRESHOLD, PacketChild, Supervisor, ensure_appcontainer_profile,
+    profile_ac_dir,
+};
 use windows::core::GUID;
 
 // --- CF2a-2 : bornes du canal v1 et longueurs NALU (sans GPU, actif en CI) -----------------------
@@ -509,33 +511,68 @@ fn run_cf2a_1(synth_codec: VideoCodec, ipc_codec: Codec, frames: u32) {
     run_cf2a_1_on_track(ipc_codec, extracted);
 }
 
-fn spawn_packet_child(luid: u64) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_utsushi-decode"))
-        .args(["--luid", &format!("{luid:x}"), "--packet-channel"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("lancement du processus fils utsushi-decode --packet-channel")
+fn packet_supervisor() -> &'static Supervisor {
+    static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
+    SUPERVISOR.get_or_init(|| Supervisor::new().expect("job object"))
 }
 
-fn process_handle_count_of(child: &Child) -> u32 {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::GetProcessHandleCount;
-    let mut count = 0u32;
-    // SAFETY : `child.as_raw_handle()` est la poignée valide du processus fils vivant.
-    unsafe {
-        GetProcessHandleCount(HANDLE(child.as_raw_handle()), &mut count).expect("GetProcessHandleCount fils");
+struct StagedPacketDecode(PathBuf);
+
+impl StagedPacketDecode {
+    fn exe(&self) -> PathBuf {
+        self.0.join("utsushi-decode.exe")
     }
-    count
+}
+
+impl Drop for StagedPacketDecode {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn staged_packet_decode() -> StagedPacketDecode {
+    let profile = AppContainerProfile::DECODE;
+    ensure_appcontainer_profile(&profile).expect("profil AppContainer decode");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = profile_ac_dir(&profile).expect("AC").join(format!("ZZ-TEST-f2a-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("dossier stage f2a");
+    let dst = dir.join("utsushi-decode.exe");
+    fs::copy(env!("CARGO_BIN_EXE_utsushi-decode"), &dst).expect("copie binaire utsushi-decode");
+    StagedPacketDecode(dir)
+}
+
+fn spawn_packet_child(staged: &StagedPacketDecode, luid: u64) -> PacketChild {
+    let hevc_store_dir = ALLOWED_HEVC_APPX_FAMILIES
+        .iter()
+        .find_map(|family| query_verified_appx_package(family))
+        .map(|pkg| pkg.install_dir);
+    let child = packet_supervisor()
+        .spawn_packet_decode(staged.exe(), luid, hevc_store_dir.as_deref())
+        .expect("lancement du processus fils utsushi-decode --packet-channel en AppContainer");
+    let tok = child.inspect_token().expect("inspect_token fils --packet-channel");
+    assert!(
+        tok.is_app_container && tok.capability_count == 0 && tok.integrity_rid == 0x1000,
+        "CD1 : utsushi-decode --packet-channel doit tourner en AppContainer sans capacite (Low IL)"
+    );
+    assert!(
+        child.matches_profile(&AppContainerProfile::DECODE).expect("matches_profile decode"),
+        "bloquant 1 : le jeton noyau du fils --packet-channel doit correspondre a utsushi.decode"
+    );
+    child
+}
+
+fn process_handle_count_of(child: &PacketChild) -> u32 {
+    child.handle_count().expect("GetProcessHandleCount fils")
 }
 
 /// Duplique des poignées NT réelles (événement anonyme) dans le processus fils jusqu'à atteindre
 /// `target_handles` dans sa table de poignées OS, puis ferme immédiatement la poignée source côté principal
 /// (0 fuite côté principal ; les poignées dupliquées dans le fils sont libérées par le noyau à sa sortie).
-fn raise_child_handle_count_above(child: &Child, target_handles: u32) {
+fn raise_child_handle_count_above(child: &PacketChild, target_handles: u32) {
     use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+    use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
     struct LocalHandle(HANDLE);
     impl Drop for LocalHandle {
@@ -545,18 +582,19 @@ fn raise_child_handle_count_above(child: &Child, target_handles: u32) {
         }
     }
 
-    // SAFETY : création d'un événement anonyme local, fermé par `LocalHandle::drop`.
+    // SAFETY : création d'un événement anonyme local et ouverture du processus fils par PID pour le test ;
+    // les deux poignées sont fermées par `LocalHandle::drop`.
     let src = LocalHandle(unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW source"));
+    let target_proc = LocalHandle(unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, child.pid()) }.expect("OpenProcess"));
     let current = unsafe { GetCurrentProcess() };
-    let target_proc = HANDLE(child.as_raw_handle());
 
     let current_count = process_handle_count_of(child);
     let needed = target_handles.saturating_sub(current_count);
     for _ in 0..needed {
         let mut dup = HANDLE::default();
-        // SAFETY : `current` et `target_proc` sont valides ; `dup` appartient au processus fils.
+        // SAFETY : `current` et `target_proc.0` sont valides ; `dup` appartient au processus fils.
         unsafe {
-            DuplicateHandle(current, src.0, target_proc, &mut dup, 0, false, DUPLICATE_SAME_ACCESS)
+            DuplicateHandle(current, src.0, target_proc.0, &mut dup, 0, false, DUPLICATE_SAME_ACCESS)
                 .expect("DuplicateHandle vers le fils");
         }
     }
@@ -565,9 +603,9 @@ fn raise_child_handle_count_above(child: &Child, target_handles: u32) {
 fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
     let expected_frames = extracted.packets.len();
     let luid = default_luid();
-    let mut child = spawn_packet_child(luid);
-    let mut child_stdin = child.stdin.take().expect("stdin fils");
-    let child_stdout = child.stdout.take().expect("stdout fils");
+    let staged = staged_packet_decode();
+    let mut child = spawn_packet_child(&staged, luid);
+    let (mut child_stdin, child_stdout) = child.take_io().expect("tubes fils");
 
     let credits = Arc::new((Mutex::new((MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES, false)), Condvar::new()));
     let prod_credits = Arc::clone(&credits);
@@ -644,8 +682,8 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
         credits.1.notify_all();
     }
     producer.join().expect("thread producteur");
-    let status = child.wait().expect("attente fin fils");
-    assert!(status.success(), "utsushi-decode doit se terminer proprement (code={status:?})");
+    let exit_code = child.wait_exit(15_000).expect("attente fin fils");
+    assert_eq!(exit_code, 0, "utsushi-decode doit se terminer proprement (code={exit_code})");
     assert!(saw_eos, "le fils utsushi-decode doit annoncer EOS");
     assert_eq!(pts_list.len(), expected_frames, "toutes les images décodées jusqu'à Eos");
     assert!(pts_list.windows(2).all(|w| w[0] < w[1]), "0 inversion PTS attendue sur tout le flux");
@@ -663,11 +701,11 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
     // Génère la piste synthétique et chauffe le lancement de fils AVANT la mesure de poignées du principal.
     let mp4 = video(Spec::new(VideoCodec::H264, 320, 180, 30, 15));
     let extracted = extract_mp4_video_packets(&mp4);
+    let staged = staged_packet_decode();
     {
-        let mut warm = spawn_packet_child(luid);
-        drop(warm.stdin.take());
-        drop(warm.stdout.take());
-        let _ = warm.wait();
+        let mut warm = spawn_packet_child(&staged, luid);
+        drop(warm.take_io());
+        let _ = warm.wait_exit(15_000);
     }
     let parent_handles_before = current_process_handle_count();
 
@@ -694,24 +732,24 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
         ("CodecPrivate>64Kio", huge_cp, "ERR LimitExceeded"),
         ("VideoPacket>16Mio", huge_pkt, "ERR LimitExceeded"),
     ] {
-        let mut child = spawn_packet_child(luid);
+        let mut child = spawn_packet_child(&staged, luid);
+        let (mut stdin, stdout) = child.take_io().expect("tubes");
         {
-            let mut stdin = child.stdin.take().expect("stdin");
             let _ = stdin.write_all(&raw_frame);
             let _ = stdin.flush();
+            drop(stdin);
         }
-        let stdout = child.stdout.take().expect("stdout");
         let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
-        let status = child.wait().expect("wait fils fautif");
-        assert!(!status.success(), "CF2a-2 ({label}) : le fils fautif doit s'arrêter en erreur");
+        let exit_code = child.wait_exit(15_000).expect("wait fils fautif");
+        assert_ne!(exit_code, 0, "CF2a-2 ({label}) : le fils fautif doit s'arrêter en erreur");
         assert!(lines.iter().any(|l| l == expected_err), "CF2a-2 ({label}) : attendu `{expected_err}`, reçu {lines:?}");
     }
 
     // 4. NALU invalide en dernière position après Hello + StreamInit -> CorruptMedia.
     {
-        let mut child = spawn_packet_child(luid);
+        let mut child = spawn_packet_child(&staged, luid);
+        let (mut stdin, stdout) = child.take_io().expect("tubes");
         {
-            let mut stdin = child.stdin.take().expect("stdin");
             write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
             write_packet_message(&mut stdin, &make_stream_init(1, Codec::H264, &extracted)).expect("init");
             let mut bad_payload = Vec::new();
@@ -731,11 +769,11 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
             wire.extend_from_slice(&bad_payload);
             let _ = stdin.write_all(&wire);
             let _ = stdin.flush();
+            drop(stdin);
         }
-        let stdout = child.stdout.take().expect("stdout");
         let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
-        let status = child.wait().expect("wait fils NALU invalide");
-        assert!(!status.success(), "CF2a-2 (NALU invalide) : le fils fautif doit s'arrêter");
+        let exit_code = child.wait_exit(15_000).expect("wait fils NALU invalide");
+        assert_ne!(exit_code, 0, "CF2a-2 (NALU invalide) : le fils fautif doit s'arrêter");
         assert!(
             lines.iter().any(|l| l == "ERR CorruptMedia"),
             "CF2a-2 (NALU invalide) : attendu `ERR CorruptMedia`, reçu {lines:?}"
@@ -745,9 +783,9 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
     // 4b. Gros VideoPacket avant StreamInit (taille de préfixe NALU inconnue) -> rejet CorruptMedia
     // avant toute allocation de la charge vidéo.
     {
-        let mut child = spawn_packet_child(luid);
+        let mut child = spawn_packet_child(&staged, luid);
+        let (mut stdin, stdout) = child.take_io().expect("tubes");
         {
-            let mut stdin = child.stdin.take().expect("stdin");
             write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
             let payload_len = 256 * 1024;
             let frame_len = (1 + 25 + payload_len) as u32;
@@ -762,11 +800,11 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
             wire.resize(wire.len() + payload_len, 0xAA);
             let _ = stdin.write_all(&wire);
             let _ = stdin.flush();
+            drop(stdin);
         }
-        let stdout = child.stdout.take().expect("stdout");
         let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
-        let status = child.wait().expect("wait fils VideoPacket avant StreamInit");
-        assert!(!status.success(), "CF2a-2 (VideoPacket avant StreamInit) : le fils fautif doit s'arrêter");
+        let exit_code = child.wait_exit(15_000).expect("wait fils VideoPacket avant StreamInit");
+        assert_ne!(exit_code, 0, "CF2a-2 (VideoPacket avant StreamInit) : le fils fautif doit s'arrêter");
         assert!(
             lines.iter().any(|l| l == "ERR CorruptMedia"),
             "CF2a-2 (VideoPacket avant StreamInit) : attendu `ERR CorruptMedia`, reçu {lines:?}"
@@ -941,11 +979,7 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
     let extracted = extract_mp4_video_packets(&mp4);
     let targets = build_distinct_seek_targets(&extracted.packets, 4);
 
-    let send_seek_to_child = |stdin: &mut std::process::ChildStdin,
-                              stdout: &mut BufReader<std::process::ChildStdout>,
-                              epoch: u32,
-                              target: &SeekTarget|
-     -> i64 {
+    let send_seek_to_child = |stdin: &mut File, stdout: &mut BufReader<File>, epoch: u32, target: &SeekTarget| -> i64 {
         write_packet_message(stdin, &make_stream_init(epoch, Codec::Hevc, &extracted)).expect("init seek");
         let mut got_pts = None;
         let mut pkt_idx = target.keyframe_idx;
@@ -984,20 +1018,20 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
     };
 
     // Chauffe le lancement de fils avant la mesure de poignées du principal.
+    let staged = staged_packet_decode();
     {
-        let mut warm = spawn_packet_child(luid);
-        drop(warm.stdin.take());
-        drop(warm.stdout.take());
-        let _ = warm.wait();
+        let mut warm = spawn_packet_child(&staged, luid);
+        drop(warm.take_io());
+        let _ = warm.wait_exit(15_000);
     }
     let parent_handles_before = current_process_handle_count();
 
     // 1. Premier fils : premier seek HEVC réel sous le seuil partagé (5 000), puis dépassement effectif
     //    de `DECODE_HANDLE_RECYCLE_THRESHOLD` vérifié par `GetProcessHandleCount`.
     let baseline_handles = {
-        let mut child1 = spawn_packet_child(luid);
-        let mut stdin1 = child1.stdin.take().expect("stdin1");
-        let mut stdout1 = BufReader::new(child1.stdout.take().expect("stdout1"));
+        let mut child1 = spawn_packet_child(&staged, luid);
+        let (mut stdin1, stdout1_raw) = child1.take_io().expect("tubes1");
+        let mut stdout1 = BufReader::new(stdout1_raw);
         write_packet_message(&mut stdin1, &PacketMessage::Hello { role: Role::Analyze }).expect("hello1");
         let pts0 = send_seek_to_child(&mut stdin1, &mut stdout1, 1, &targets[0]);
         assert_eq!(pts0, targets[0].target_pts_us, "CF2a-3 fils 1 seek initial : PTS cible exact");
@@ -1020,19 +1054,19 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
              (mesuré={over_threshold_handles})"
         );
 
-        // 2. Arrêt propre du premier fils et fermeture de sa poignée `Child`.
+        // 2. Arrêt propre du premier fils et fermeture de sa poignée `PacketChild`.
         drop(stdin1);
         drop(stdout1);
-        let status1 = child1.wait().expect("wait fils 1");
-        assert!(status1.success(), "le fils recyclé doit s'arrêter proprement");
+        let exit1 = child1.wait_exit(15_000).expect("wait fils 1");
+        assert_eq!(exit1, 0, "le fils recyclé doit s'arrêter proprement");
         baseline_handles
     };
 
     // 3. Relance d'un fils neuf : poignées revenues à la ligne de base (sous 5 000) et seek suivant exact.
     {
-        let mut child2 = spawn_packet_child(luid);
-        let mut stdin2 = child2.stdin.take().expect("stdin2");
-        let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+        let mut child2 = spawn_packet_child(&staged, luid);
+        let (mut stdin2, stdout2_raw) = child2.take_io().expect("tubes2");
+        let mut stdout2 = BufReader::new(stdout2_raw);
         write_packet_message(&mut stdin2, &PacketMessage::Hello { role: Role::Analyze }).expect("hello2");
         let pts2 = send_seek_to_child(&mut stdin2, &mut stdout2, 1, &targets[2]);
         assert_eq!(pts2, targets[2].target_pts_us, "CF2a-3 fils recyclé : PTS cible exact");
@@ -1049,8 +1083,8 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
 
         drop(stdin2);
         drop(stdout2);
-        let status2 = child2.wait().expect("wait fils 2");
-        assert!(status2.success(), "le fils recyclé doit se terminer proprement");
+        let exit2 = child2.wait_exit(15_000).expect("wait fils 2");
+        assert_eq!(exit2, 0, "le fils recyclé doit se terminer proprement");
     }
 
     let parent_handles_after = current_process_handle_count();
