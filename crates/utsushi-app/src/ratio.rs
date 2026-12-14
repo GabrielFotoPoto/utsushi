@@ -89,11 +89,20 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
         from_height
     };
 
-    // Bornes de la largeur vidéo : le minimum de la fenêtre dans les deux sens, la zone de travail dans les deux sens.
+    // Bornes de la largeur vidéo : le minimum de la fenêtre dans les deux sens, et la place restante dans la zone de
+    // travail depuis le bord qui ne bouge pas (le coin fixe peut être loin de l'origine).
     let min_video = (i64::from(c.min.0) - cw).max(ceil_div((i64::from(c.min.1) - ch) * aw, ah)).max(1);
-    let work_width = i64::from(c.work.2) - i64::from(c.work.0);
-    let work_height = i64::from(c.work.3) - i64::from(c.work.1);
-    let max_video = (work_width - cw).min((work_height - ch) * aw / ah);
+    let room_width = if edge.moves_left() {
+        i64::from(proposed.2) - i64::from(c.work.0)
+    } else {
+        i64::from(c.work.2) - i64::from(proposed.0)
+    };
+    let room_height = if edge.moves_top() {
+        i64::from(proposed.3) - i64::from(c.work.1)
+    } else {
+        i64::from(c.work.3) - i64::from(proposed.1)
+    };
+    let max_video = (room_width - cw).min((room_height - ch) * aw / ah);
     let video_width = wanted.clamp(min_video, max_video.max(min_video));
     let video_height = ceil_div(video_width * ah, aw);
 
@@ -101,6 +110,15 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
     let left = if edge.moves_left() { i64::from(proposed.2) - new_width } else { i64::from(proposed.0) };
     let top = if edge.moves_top() { i64::from(proposed.3) - new_height } else { i64::from(proposed.1) };
     (clamp_i32(left), clamp_i32(top), clamp_i32(left + new_width), clamp_i32(top + new_height))
+}
+
+/// Taille minimale de la fenêtre entière en pixels physiques : le minimum, exprimé en pixels logiques, est converti
+/// avec le DPI de la fenêtre (96 = 100 %), puis on y ajoute le cadre (déjà physique).
+pub fn physical_min(logical: (u32, u32), dpi: u32, frame: (u32, u32)) -> (u32, u32) {
+    let scale = |value: u32| {
+        u32::try_from((u64::from(value) * u64::from(if dpi == 0 { 96 } else { dpi })).div_ceil(96)).unwrap_or(u32::MAX)
+    };
+    (scale(logical.0).saturating_add(frame.0), scale(logical.1).saturating_add(frame.1))
 }
 
 /// Division entière arrondie vers le haut : la hauteur ne rogne jamais l'image.
@@ -133,9 +151,9 @@ mod tests {
     #[test]
     fn given_a_16_9_video_when_the_right_edge_is_dragged_then_the_height_follows_to_keep_16_9() {
         let c = sixteen_nine();
-        let result = constrain((100, 50, 100 + 1616, 50 + 676), Edge::Right, c);
+        let result = constrain((100, 20, 100 + 1616, 20 + 676), Edge::Right, c);
         assert_eq!(video_of(result, c), (1600, 900));
-        assert_eq!((result.0, result.1), (100, 50), "le coin haut gauche ne bouge pas");
+        assert_eq!((result.0, result.1), (100, 20), "le coin haut gauche ne bouge pas");
     }
 
     #[test]
@@ -177,6 +195,38 @@ mod tests {
             assert!(result.2 - result.0 >= 656 && result.3 - result.1 >= 420, "{edge:?} : {result:?}");
             assert!(keeps_ratio(result, c), "{edge:?} : {:?}", video_of(result, c));
         }
+    }
+
+    #[test]
+    fn given_a_fixed_corner_off_the_origin_when_dragged_far_then_the_window_stays_inside_the_work_area() {
+        let c = sixteen_nine();
+        let inside = |r: Edges| r.0 >= 0 && r.1 >= 0 && r.2 <= 1920 && r.3 <= 1040;
+        // Coin haut gauche fixe en (100, 100) : le bas ne doit pas passer 1040.
+        let result = constrain((100, 100, 5000, 4000), Edge::BottomRight, c);
+        assert!(inside(result), "{result:?}");
+        assert_eq!((result.0, result.1), (100, 100));
+        assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
+        // Coin bas droit fixe en (1800, 1000) : le haut et la gauche ne doivent pas passer sous 0.
+        let result = constrain((-3000, -3000, 1800, 1000), Edge::TopLeft, c);
+        assert!(inside(result), "{result:?}");
+        assert_eq!((result.2, result.3), (1800, 1000));
+        assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
+        // Bord droit tiré loin, coin haut gauche en (100, 100).
+        let result = constrain((100, 100, 5000, 600), Edge::Right, c);
+        assert!(inside(result), "{result:?}");
+        // Bord bas tiré loin : la largeur suit, sans sortir par la droite.
+        let result = constrain((1000, 100, 1500, 4000), Edge::Bottom, c);
+        assert!(inside(result), "{result:?}");
+        // Bord gauche tiré loin : la hauteur suit, sans sortir par le bas.
+        let result = constrain((-3000, 100, 1900, 1000), Edge::Left, c);
+        assert!(inside(result), "{result:?}");
+    }
+
+    #[test]
+    fn given_a_150_percent_scale_when_the_minimum_is_converted_then_it_is_physical_plus_the_frame() {
+        assert_eq!(physical_min((640, 420), 144, (16, 39)), (976, 669));
+        assert_eq!(physical_min((640, 420), 96, (16, 39)), (656, 459));
+        assert_eq!(physical_min((640, 420), 0, (0, 0)), (640, 420), "DPI inconnu : 96, sans division par zéro");
     }
 
     #[test]

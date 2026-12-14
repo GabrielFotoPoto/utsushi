@@ -10,15 +10,20 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, WM_SIZING};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, WM_NCDESTROY, WM_SIZING};
 
 use crate::placement::MIN_SIZE;
-use crate::ratio::{Constraint, Edge, constrain};
+use crate::ratio::{Constraint, Edge, constrain, physical_min};
 
 /// Identifiant de notre sous-classe, propre à ce module.
 const SUBCLASS_ID: usize = 0x0128;
+
+/// Code Windows de la touche Maj, lue pour libérer la forme : un modificateur, pas un raccourci (la table des actions
+/// reste le seul endroit qui nomme des touches).
+const SHIFT_KEY: i32 = 0x10;
 
 #[derive(Debug, Clone, Copy)]
 struct State {
@@ -64,33 +69,44 @@ unsafe extern "system" fn subclass_proc(
 ) -> LRESULT {
     if message == WM_SIZING {
         // SAFETY : pour `WM_SIZING`, `lparam` pointe sur le `RECT` de la fenêtre, valide pendant ce message.
-        unsafe { adjust(hwnd, wparam, lparam) };
+        if unsafe { adjust(hwnd, wparam, lparam) } {
+            // Rectangle modifié : le message est traité (TRUE), sans le déléguer.
+            return LRESULT(1);
+        }
+    } else if message == WM_NCDESTROY {
+        // SAFETY : la sous-classe est retirée avant la destruction de la fenêtre, avec les mêmes identifiants.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID) };
     }
     // SAFETY : on passe le message inchangé à la procédure suivante de la chaîne.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-/// Ajuste le rectangle proposé. Toute lecture qui échoue laisse le rectangle tel que Windows l'a proposé.
+/// Ajuste le rectangle proposé ; vrai s'il a été modifié. Toute lecture qui échoue laisse le rectangle tel que
+/// Windows l'a proposé.
 ///
 /// # Safety
 /// `lparam` doit pointer sur le `RECT` d'un `WM_SIZING` en cours.
-unsafe fn adjust(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+unsafe fn adjust(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     let state = STATE.with(Cell::get);
-    let Some(aspect) = state.aspect.filter(|_| !state.suspended) else { return };
+    let Some(aspect) = state.aspect.filter(|_| !state.suspended) else { return false };
     // SAFETY : lecture de l'état de Maj, sans effet de bord (rien n'est envoyé à une autre fenêtre).
-    if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
-        return;
+    if unsafe { GetKeyState(SHIFT_KEY) } < 0 {
+        return false;
     }
-    let Some(edge) = Edge::from_wmsz(wparam.0) else { return };
+    let Some(edge) = Edge::from_wmsz(wparam.0) else { return false };
     let proposed = lparam.0 as *mut RECT;
     if proposed.is_null() {
-        return;
+        return false;
     }
     // SAFETY : voir la section Safety de la fonction.
     let rect = unsafe { &mut *proposed };
-    let Some(constraint) = constraint_for(hwnd, &state, aspect, *rect) else { return };
+    let Some(constraint) = constraint_for(hwnd, &state, aspect, *rect) else { return false };
     let (left, top, right, bottom) = constrain((rect.left, rect.top, rect.right, rect.bottom), edge, constraint);
-    *rect = RECT { left, top, right, bottom };
+    let adjusted = RECT { left, top, right, bottom };
+    let changed = (adjusted.left, adjusted.top, adjusted.right, adjusted.bottom)
+        != (rect.left, rect.top, rect.right, rect.bottom);
+    *rect = adjusted;
+    changed
 }
 
 /// Ce que la fenêtre ajoute autour de la zone vidéo, le minimum et la zone de travail de l'écran voisin.
@@ -110,9 +126,13 @@ fn constraint_for(hwnd: HWND, state: &State, aspect: (u32, u32), proposed: RECT)
         return None;
     }
     let chrome = (u32::try_from(window_size.0 - zone_size.0).ok()?, u32::try_from(window_size.1 - zone_size.1).ok()?);
-    // La taille minimale de `placement` est celle de la zone intérieure : on y ajoute le cadre.
-    let frame = (window_size.0 - client_size.0, window_size.1 - client_size.1);
-    let min = (MIN_SIZE.0 + u32::try_from(frame.0).ok()?, MIN_SIZE.1 + u32::try_from(frame.1).ok()?);
+    // La taille minimale de `placement` est en pixels logiques, celle de la zone intérieure : on la convertit avec
+    // l'échelle de la fenêtre, puis on y ajoute le cadre (physique).
+    let frame =
+        (u32::try_from(window_size.0 - client_size.0).ok()?, u32::try_from(window_size.1 - client_size.1).ok()?);
+    // SAFETY : fenêtre vivante de ce processus ; 0 (échec) est traité comme 96 DPI par `physical_min`.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let min = physical_min(MIN_SIZE, dpi, frame);
     let mut info = MONITORINFO { cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?, ..Default::default() };
     // SAFETY : rectangle local, écran donné par le système, `info` locale et sa taille annoncée.
     let found = unsafe { GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &mut info) };

@@ -850,7 +850,7 @@ impl App {
         match event {
             Event::Started(started) => {
                 self.model.borrow_mut().started(started.duration_us);
-                sizing::set_aspect(Some((started.width, started.height)));
+                sizing::set_aspect(Some(started.aspect));
                 let resume = self.on_file_started(started.duration_us);
                 if let Some(target_us) = resume {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
@@ -1722,7 +1722,7 @@ mod tests {
     use utsushi_render::Matrix;
 
     fn started(guessed: bool, matrix: Matrix) -> Started {
-        Started { duration_us: 1, width: 1920, height: 1080, matrix, matrix_guessed: guessed }
+        Started { duration_us: 1, width: 1920, height: 1080, aspect: (16, 9), matrix, matrix_guessed: guessed }
     }
 
     #[test]

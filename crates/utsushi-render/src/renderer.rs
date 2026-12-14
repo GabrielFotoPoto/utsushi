@@ -133,6 +133,8 @@ pub struct Renderer {
     // Ordre des champs = ordre de destruction : la surface avant le périphérique.
     surface: Option<Surface>,
     pool: Option<Pool>,
+    /// Ratio d'affichage de la vidéo (SAR compris) ; à défaut, celui des dimensions décodées.
+    display_aspect: Option<(u32, u32)>,
     current: Option<Held>,
     retired: Vec<Held>,
     pipeline: wgpu::RenderPipeline,
@@ -209,6 +211,7 @@ impl Renderer {
         let mut renderer = Renderer {
             surface,
             pool: None,
+            display_aspect: None,
             current: None,
             retired: Vec::new(),
             pipeline,
@@ -504,6 +507,11 @@ impl Renderer {
         }
     }
 
+    /// Fixe le ratio d'affichage de la vidéo (calculé par `display_aspect`) ; la capture garde la taille décodée.
+    pub fn set_display_aspect(&mut self, aspect: (u32, u32)) {
+        self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
+    }
+
     /// Dessine `slot` (ou du noir) sur la surface. Sans surface : rien à dessiner, la lecture est immédiate.
     fn draw(&mut self, slot: Option<usize>) -> Result<(Presented, Arc<AtomicBool>), RenderError> {
         let finished = || Arc::new(AtomicBool::new(true));
@@ -528,10 +536,13 @@ impl Renderer {
             }
         };
         let (bind_group, viewport) = match (&self.pool, slot) {
-            (Some(pool), Some(i)) => (
-                Some(&pool.slots[i].bind_group),
-                fit_rect(pool.width, pool.height, surface.config.width, surface.config.height),
-            ),
+            (Some(pool), Some(i)) => {
+                let aspect = self.display_aspect.unwrap_or((pool.width, pool.height));
+                (
+                    Some(&pool.slots[i].bind_group),
+                    fit_rect(aspect.0, aspect.1, surface.config.width, surface.config.height),
+                )
+            }
             _ => (None, None),
         };
         let view = frame.texture.create_view(&Default::default());

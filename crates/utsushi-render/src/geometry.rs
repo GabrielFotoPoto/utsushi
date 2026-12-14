@@ -10,6 +10,23 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// Ratio d'affichage (largeur, hauteur) réduit : dimensions décodées corrigées du SAR (pixels non carrés).
+/// Calculé une seule fois par l'application ; le rendu et le ratio de la fenêtre le partagent. `(0, 0)` si une
+/// dimension est nulle.
+pub fn display_aspect(width: u32, height: u32, sar: Option<(u32, u32)>) -> (u32, u32) {
+    let (sar_num, sar_den) = sar.filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
+    let (w, h) = (u64::from(width) * u64::from(sar_num), u64::from(height) * u64::from(sar_den));
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let (mut a, mut b) = (w, h);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    // Entiers 32 bits bornés par les contrats (16 384 x 65 535) : la conversion ne déborde pas.
+    (u32::try_from(w / a).unwrap_or(u32::MAX), u32::try_from(h / a).unwrap_or(u32::MAX))
+}
+
 /// Plus grand rectangle de rapport `video_width : video_height` contenu dans la surface, centré
 /// (bandes noires de part et d'autre). `None` si l'une des dimensions est nulle : rien à dessiner.
 pub fn fit_rect(video_width: u32, video_height: u32, surface_width: u32, surface_height: u32) -> Option<Rect> {
@@ -61,6 +78,14 @@ pub fn to_physical(rect: LogicalRect, scale_factor: f32) -> PhysicalRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_720_576_sar_64_45_s_affiche_en_16_9() {
+        assert_eq!(display_aspect(720, 576, Some((64, 45))), (16, 9));
+        assert_eq!(display_aspect(1920, 1080, None), (16, 9));
+        assert_eq!(display_aspect(1440, 1080, Some((4, 3))), (16, 9));
+        assert_eq!(display_aspect(0, 576, Some((64, 45))), (0, 0), "dimension inconnue : pas de ratio");
+    }
 
     #[test]
     fn surface_plus_large_que_la_video_bandes_laterales() {
