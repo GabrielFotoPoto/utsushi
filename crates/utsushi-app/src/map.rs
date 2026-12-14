@@ -272,7 +272,20 @@ mod tests {
             ErrorKind::DecoderStopped
         );
         assert_eq!(kind_of_spawn(&SpawnError::AppContainerProfileFailed { code: Some(5) }), ErrorKind::DecoderStopped);
-        assert_eq!(kind_of_spawn(&SpawnError::LaunchFailed { code: Some(2) }), ErrorKind::DecoderStopped);
+        use utsushi_process::LaunchStage;
+        assert_eq!(
+            kind_of_spawn(&SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(2) }),
+            ErrorKind::DecoderStopped
+        );
+        // CD11/CD15 : ERROR_ACCESS_DENIED (5) de CreateProcessW apres DACL Allowed ne doit pas devenir SandboxFolderUnreadable.
+        assert_eq!(
+            kind_of_spawn(&SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(5) }),
+            ErrorKind::DecoderStopped
+        );
+        assert_eq!(
+            kind_of_spawn(&SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: Some(87) }),
+            ErrorKind::DecoderStopped
+        );
         let (title, detail) = ErrorKind::SandboxFolderUnreadable.texts();
         let combined = format!("{title} {detail}").to_ascii_lowercase();
         assert!(!combined.contains('\\') && !combined.contains(":/"));

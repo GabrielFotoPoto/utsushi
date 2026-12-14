@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use utsushi_ipc::{Message, Peer, Role};
 use utsushi_process::{
-    AppContainerProfile, Child, ChildSpec, Confinement, Event, Failure, Policies, SpawnError, Timeouts, profile_ac_dir,
+    AppContainerProfile, Child, ChildSpec, Confinement, ConfinementFault, Event, Failure, LaunchStage, Policies,
+    SpawnError, Supervisor, Timeouts, profile_ac_dir, with_confinement_fault,
 };
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
-use windows::Win32::Networking::WinSock::{WSAEACCES, WSAENETUNREACH};
+use windows::Win32::Networking::WinSock::{WSAEACCES, WSAEHOSTUNREACH, WSAENETUNREACH};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetEffectiveRightsFromAclW, GetNamedSecurityInfoW,
     SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
@@ -425,10 +426,16 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     // Fils confines (les deux profils) sur les memes sockets/ports : refus reseau AppContainer et 0 octet recu.
     // - Hors boucle locale IPv4 (`192.0.2.1:80`) : Windows renvoie `WSAEACCES` (10013).
     // - Boucle locale IPv4/IPv6 (`127.0.0.1` / `::1`) sans exemption loopback : Windows renvoie `WSAEACCES` (10013)
-    //   ou filtre silencieusement le SYN par WFP (`TimedOut`, spike D10.0 RAPPORT.md:121), et le serveur ne recoit rien.
-    // - Hors boucle locale IPv6 (`[2001:db8::1]:80`) : `WSAEACCES` (10013) ou `WSAENETUNREACH` (10051) sans route IPv6.
+    //   ou filtre silencieusement le SYN par WFP (`TimedOut`, spike D10.0 RAPPORT.md:121), accepte grace au temoin
+    //   qui atteint ces memes ports, a l'absence d'exemption loopback verifiee et aux compteurs serveur inchanges.
+    // - Hors boucle locale IPv6 (`[2001:db8::1]:80`) : seul `WSAEACCES` (10013) prouve le confinement ;
+    //   `WSAENETUNREACH` (10051) indique l'absence de route IPv6 externe sur le runner et n'est pas compte comme preuve.
     let wsa_acces = format!("ERR({})", WSAEACCES.0);
     let wsa_netunreach = format!("ERR({})", WSAENETUNREACH.0);
+    let wsa_hostunreach = format!("ERR({})", WSAEHOSTUNREACH.0);
+    let ref_tcp6_ext = ref_map.get("tcp6_ext").map(String::as_str);
+    let runner_has_external_ipv6 =
+        ref_tcp6_ext != Some(wsa_netunreach.as_str()) && ref_tcp6_ext != Some(wsa_hostunreach.as_str());
     for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
         let before = (
             tcp4_hits.load(Ordering::Relaxed),
@@ -478,11 +485,21 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
             );
         }
         let tcp6_ext = map.get("tcp6_ext").map(String::as_str);
-        assert!(
-            tcp6_ext == Some(wsa_acces.as_str()) || tcp6_ext == Some(wsa_netunreach.as_str()),
-            "CD4 ({}) : tcp6_ext doit echouer par WSAEACCES ou WSAENETUNREACH, recu {tcp6_ext:?}",
-            profile.name()
-        );
+        assert_ne!(tcp6_ext, Some("CONNECTED"), "CD4 ({}) : tcp6_ext ne doit jamais se connecter", profile.name());
+        if runner_has_external_ipv6 {
+            assert_eq!(
+                tcp6_ext,
+                Some(wsa_acces.as_str()),
+                "CD4 ({}) : tcp6_ext doit echouer par WSAEACCES (WSAENETUNREACH non accepte comme preuve)",
+                profile.name()
+            );
+        } else if tcp6_ext != Some(wsa_acces.as_str()) {
+            // Pas de route IPv6 externe sur ce runner : ne pas compter ce cas comme une preuve reussie de confinement.
+            eprintln!(
+                "CD4 [NON VERIFIE] ({}) : pas de route IPv6 externe sur le runner (temoin={ref_tcp6_ext:?}, fils={tcp6_ext:?}) ; cas IPv6 externe non compte comme preuve.",
+                profile.name()
+            );
+        }
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -624,12 +641,12 @@ fn cd8_fail_closed_never_falls_back_unconfined() {
     assert!(marker.exists(), "CD8 temoin : le marqueur doit exister apres lancement non confine");
     fs::remove_file(&marker).expect("nettoyage marqueur");
 
-    // Echec du confinement sur cet executable valide : refus ferme, aucun processus non confine lance.
+    // Echec du confinement sur cet executable valide (DACL refusee) : refus ferme, aucun processus non confine lance.
     let err = commun::supervisor()
         .spawn(
             &ChildSpec {
                 exe: valid_exe,
-                args: touch_args,
+                args: touch_args.clone(),
                 work_dir: None,
                 policies: Policies::STRICT,
                 confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
@@ -639,7 +656,33 @@ fn cd8_fail_closed_never_falls_back_unconfined() {
         )
         .expect_err("CD8 : doit echouer en mode confine");
     assert_eq!(err, SpawnError::ExecutableUnreadableByAppContainer);
-    assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance");
+    assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance (DACL)");
+
+    // Echec apres DACL autorisee via Supervisor::spawn : distinction Attributes vs CreateProcess, aucun processus lance.
+    let staged = StagedExe::stage_for(&AppContainerProfile::ANALYZE, &exe_src, "cd8-dacl-ok");
+    let sup = Supervisor::new().expect("superviseur dedie CD8");
+    let staged_spec = ChildSpec {
+        exe: staged.path().to_path_buf(),
+        args: touch_args,
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+    };
+    let err_attr = with_confinement_fault(ConfinementFault::InvalidSecurityCapabilities, || {
+        sup.spawn(&staged_spec, Peer::Analyze, Timeouts::default())
+    })
+    .expect_err("CD8 : echec attendu a la preparation des attributs");
+    assert!(matches!(err_attr, SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: Some(_) }));
+    assert_eq!(sup.total_processes().expect("job count"), 0);
+    assert!(!marker.exists(), "CD8 : aucun processus non confine lance (Attributes)");
+
+    let err_cp = with_confinement_fault(ConfinementFault::InvalidAppContainerSid, || {
+        sup.spawn(&staged_spec, Peer::Analyze, Timeouts::default())
+    })
+    .expect_err("CD8 : echec attendu dans CreateProcessW");
+    assert!(matches!(err_cp, SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(_) }));
+    assert_eq!(sup.total_processes().expect("job count"), 0);
+    assert!(!marker.exists(), "CD8 : aucun processus non confine lance (CreateProcess)");
 
     // Un nom de profil invalide doit etre refuse des la construction.
     assert!(AppContainerProfile::new("").is_err());

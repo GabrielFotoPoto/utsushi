@@ -42,6 +42,11 @@ impl Supervisor {
         Ok(Supervisor { job: Job::new()? })
     }
 
+    /// Nombre total de processus ayant jamais été lancés dans le job de ce superviseur.
+    pub fn total_processes(&self) -> io::Result<u32> {
+        self.job.total_processes()
+    }
+
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {

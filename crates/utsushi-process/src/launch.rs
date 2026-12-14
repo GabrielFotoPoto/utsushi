@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{
-    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
-    SetHandleInformation, WAIT_OBJECT_0,
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::System::Pipes::CreatePipe;
@@ -87,6 +87,17 @@ pub enum Confinement {
     AppContainer(AppContainerProfile),
 }
 
+/// Étape système ayant échoué lors de la création d'un processus fils (CD8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStage {
+    /// Création ou configuration des tubes anonymes.
+    Pipes,
+    /// Préparation de la liste d'attributs de création (`PROC_THREAD_ATTRIBUTE_*`).
+    Attributes,
+    /// Appel à `CreateProcessW` lui-même.
+    CreateProcess,
+}
+
 /// Erreur typée de lancement d'un fils (CD8, CD11, CD6).
 ///
 /// Ne contient jamais de chemin, de nom de compte Windows ni de valeur d'environnement (CD6) :
@@ -105,8 +116,10 @@ pub enum SpawnError {
     /// Impossible de calculer les droits effectifs sur l'exécutable (erreur Win32 de lecture/évaluation DACL) ;
     /// distinct d'un refus prouvé (`ExecutableUnreadableByAppContainer`).
     ExecutableAccessCheckFailed { code: Option<i32> },
-    /// Autre échec système lors de la création des tubes, attributs ou du processus.
-    LaunchFailed { code: Option<i32> },
+    /// Autre échec système lors de la création des tubes, de la préparation des attributs ou de `CreateProcessW`.
+    /// Distingue l'étape ayant échoué (`stage`) et ne classe jamais un `ERROR_ACCESS_DENIED` post-DACL comme un
+    /// refus du dossier (`ExecutableUnreadableByAppContainer`).
+    LaunchFailed { stage: LaunchStage, code: Option<i32> },
     /// Échec d'envoi de la poignée de main initiale après création.
     HandshakeFailed,
 }
@@ -163,42 +176,67 @@ pub(crate) struct Launched {
 /// du principal, en parallèle, les hérite par une autre voie.
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-enum ConfinementFault {
+#[cfg(any(test, feature = "test-faults"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementFault {
     None,
-    /// Injecte un champ `Reserved` non nul dans `SECURITY_CAPABILITIES` pour provoquer un échec réel de `CreateProcessW`.
+    /// Injecte un champ `Reserved` non nul dans `SECURITY_CAPABILITIES` (échoue à `LaunchStage::Attributes`).
     InvalidSecurityCapabilities,
-    /// Injecte un SID non-AppContainer (`S-1-1-0`) dans `SECURITY_CAPABILITIES`.
+    /// Injecte un SID non-AppContainer (`S-1-1-0`) dans `SECURITY_CAPABILITIES` (échoue dans `CreateProcessW` : `LaunchStage::CreateProcess`).
     InvalidAppContainerSid,
 }
 
-pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
-    #[cfg(test)]
-    {
-        launch_with_fault(job, spec, ConfinementFault::None)
+#[cfg(any(test, feature = "test-faults"))]
+thread_local! {
+    static INJECTED_FAULT: std::cell::Cell<ConfinementFault> = const { std::cell::Cell::new(ConfinementFault::None) };
+}
+
+/// Exécute `f` sur le fil courant avec une faute AppContainer injectée dans `launch` (tests CD8 uniquement).
+#[cfg(any(test, feature = "test-faults"))]
+pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R) -> R {
+    struct Reset(ConfinementFault);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECTED_FAULT.with(|cell| cell.set(self.0));
+        }
     }
-    #[cfg(not(test))]
+    let prev = INJECTED_FAULT.with(|cell| cell.replace(fault));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
+    #[cfg(any(test, feature = "test-faults"))]
+    {
+        let fault = INJECTED_FAULT.with(std::cell::Cell::get);
+        launch_inner(job, spec, fault)
+    }
+    #[cfg(not(any(test, feature = "test-faults")))]
     {
         launch_inner(job, spec)
     }
 }
 
-#[cfg(test)]
-fn launch_with_fault(job: &Job, spec: &ChildSpec, fault: ConfinementFault) -> Result<Launched, SpawnError> {
-    launch_inner(job, spec, fault)
-}
-
-fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFault) -> Result<Launched, SpawnError> {
+fn launch_inner(
+    job: &Job,
+    spec: &ChildSpec,
+    #[cfg(any(test, feature = "test-faults"))] fault: ConfinementFault,
+) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
     }
     let _guard = LAUNCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let to_child = Pipe::new().map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
-    let from_child = Pipe::new().map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
-    to_child.keep_private(Side::Write).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
-    from_child.keep_private(Side::Read).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    let to_child =
+        Pipe::new().map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
+    let from_child =
+        Pipe::new().map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
+    to_child
+        .keep_private(Side::Write)
+        .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
+    from_child
+        .keep_private(Side::Read)
+        .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
 
     let app = wide(spec.exe.as_os_str());
     let mut command_line = wide_string(&command_line(&spec.exe, &spec.args));
@@ -209,34 +247,53 @@ fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFaul
     let child_policy = if spec.policies.no_child_process { CHILD_PROCESS_RESTRICTED } else { 0 };
 
     // Confinement AppContainer (CD1, CD6, CD8) : aucun repli non confiné en cas d'échec.
-    let (ac_sid, env_block, default_work_dir) = match &spec.confinement {
-        Confinement::Unconfined => (None, None, None),
+    let (ac_sid, env_block, default_work_dir, dacl_verdict) = match &spec.confinement {
+        Confinement::Unconfined => (None, None, None, None),
         Confinement::AppContainer(profile) => {
             let sid = AppContainerSid::ensure(profile)?;
             // CD11/CD15 : verifier en lecture seule que l'executable est lisible/executable par le profil
             // AppContainer (ou ALL APPLICATION PACKAGES), sans jamais modifier aucune ACL.
-            if spec.exe.exists() && matches!(exe_readable_by_appcontainer(&spec.exe, sid.raw())?, DaclVerdict::Denied) {
-                return Err(SpawnError::ExecutableUnreadableByAppContainer);
-            }
+            let verdict = if spec.exe.exists() {
+                let v = exe_readable_by_appcontainer(&spec.exe, sid.raw())?;
+                if matches!(v, DaclVerdict::Denied) {
+                    return Err(SpawnError::ExecutableUnreadableByAppContainer);
+                }
+                Some(v)
+            } else {
+                None
+            };
             let local_app = std::env::var_os("LOCALAPPDATA")
                 .map(std::path::PathBuf::from)
                 .ok_or(SpawnError::AppContainerProfileFailed { code: None })?;
             let env = build_minimal_env_block(&local_app);
             let neutral_dir = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
-            (Some(sid), Some(env), neutral_dir)
+            (Some(sid), Some(env), neutral_dir, verdict)
         }
     };
     let work_dir = spec.work_dir.as_ref().or(default_work_dir.as_ref()).map(|dir| wide(dir.as_os_str()));
 
-    #[cfg(test)]
-    let mut injected_sid: Option<windows::Win32::Security::PSID> = None;
+    #[cfg(any(test, feature = "test-faults"))]
+    struct InjectedSidGuard(Option<windows::Win32::Security::PSID>);
+    #[cfg(any(test, feature = "test-faults"))]
+    impl Drop for InjectedSidGuard {
+        fn drop(&mut self) {
+            if let Some(sid) = self.0 {
+                // SAFETY : libère le SID de test alloué par `ConvertStringSidToSidW`.
+                unsafe {
+                    let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0)));
+                }
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-faults"))]
+    let mut _injected_sid = InjectedSidGuard(None);
     let mut sec_caps = ac_sid.as_ref().map(|sid| SECURITY_CAPABILITIES {
         AppContainerSid: sid.raw(),
         Capabilities: std::ptr::null_mut(),
         CapabilityCount: 0,
         Reserved: 0,
     });
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-faults"))]
     if let Some(caps) = sec_caps.as_mut() {
         match fault {
             ConfinementFault::None => {}
@@ -252,29 +309,29 @@ fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFaul
                     .expect("S-1-1-0");
                 }
                 caps.AppContainerSid = world;
-                injected_sid = Some(world);
+                _injected_sid.0 = Some(world);
             }
         }
     }
 
     let attr_count = if sec_caps.is_some() { 5 } else { 4 };
-    let mut attributes =
-        AttributeList::new(attr_count).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    let mut attributes = AttributeList::new(attr_count)
+        .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
     // SAFETY (les quatre ou cinq appels) : chaque valeur pointée (`inherited`, `job_handle`, `child_policy`,
     // `policy`, `sec_caps`) vit au-delà de `CreateProcessW` ; la taille passée est celle de la valeur.
     unsafe {
         attributes
             .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(&inherited))
-            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+            .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         attributes
             .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const job_handle).cast(), size_of::<HANDLE>())
-            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+            .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         attributes
             .set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const child_policy).cast(), 4)
-            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+            .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         attributes
             .set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const policy).cast(), 8)
-            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+            .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         if let Some(caps) = sec_caps.as_mut() {
             attributes
                 .set(
@@ -282,7 +339,7 @@ fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFaul
                     (caps as *mut SECURITY_CAPABILITIES).cast(),
                     size_of::<SECURITY_CAPABILITIES>(),
                 )
-                .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+                .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         }
     }
 
@@ -320,23 +377,10 @@ fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFaul
             &mut info,
         )
     };
-    #[cfg(test)]
-    if let Some(sid) = injected_sid {
-        // SAFETY : libère le SID de test alloué par `ConvertStringSidToSidW`.
-        unsafe {
-            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0)));
-        }
-    }
     if let Err(err) = created {
         let io_err = io::Error::from(err);
         let code = io_err.raw_os_error();
-        if matches!(spec.confinement, Confinement::AppContainer(_))
-            && code == Some(ERROR_ACCESS_DENIED.0 as i32)
-            && spec.exe.exists()
-        {
-            return Err(SpawnError::ExecutableUnreadableByAppContainer);
-        }
-        return Err(SpawnError::LaunchFailed { code });
+        return Err(classify_create_process_error(dacl_verdict, code));
     }
 
     // SAFETY : `CreateProcessW` a réussi : ces deux poignées sont à nous, et chacune est confiée une fois.
@@ -350,6 +394,15 @@ fn launch_inner(job: &Job, spec: &ChildSpec, #[cfg(test)] fault: ConfinementFaul
         to_child: File::from(to_child.write.into_owned()),
         from_child: File::from(from_child.read.into_owned()),
     })
+}
+
+/// Classe un échec de `CreateProcessW` après passage du pré-contrôle DACL (CD8, CD11, CD15).
+///
+/// Un `ERROR_ACCESS_DENIED` de `CreateProcessW` survenant après un verdict DACL `Allowed` (ou sans
+/// pré-contrôle) ne doit jamais être attribué au dossier (`ExecutableUnreadableByAppContainer`) : il est
+/// classé en cause indéterminée à l'étape `LaunchStage::CreateProcess`.
+fn classify_create_process_error(_dacl_verdict: Option<DaclVerdict>, code: Option<i32>) -> SpawnError {
+    SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code }
 }
 
 /// Inspecte le jeton d'un processus fils lancé (CD1).
@@ -639,8 +692,8 @@ mod tests {
     }
 
     #[test]
-    fn cd8_invalid_security_capabilities_fails_closed_without_launching_unconfined() {
-        let job = Job::new().expect("job");
+    fn cd8_distinguishes_attributes_vs_create_process_failure_and_never_launches_unconfined() {
+        let job_control = Job::new().expect("job temoin");
         let comspec = std::path::PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec"));
         let marker = std::env::temp_dir().join(format!("ZZ-TEST-cd8-unit-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -654,12 +707,13 @@ mod tests {
             policies: Policies::STRICT,
             confinement: Confinement::Unconfined,
         };
-        let launched = launch(&job, &unconfined_spec).expect("temoin non confine");
+        let launched = launch(&job_control, &unconfined_spec).expect("temoin non confine");
         assert_eq!(exit_code(&launched.process, 5_000), Some(0));
         assert!(marker.exists(), "CD8 temoin : le marqueur doit exister en non confine");
         std::fs::remove_file(&marker).expect("nettoyage marqueur");
 
-        // Echec reel de CreateProcessW avec SECURITY_CAPABILITIES invalide (Reserved != 0) sur cet executable valide.
+        // Job dedie pour prouver qu'aucun processus n'est cree en cas d'echec.
+        let job = Job::new().expect("job confine");
         let confined_spec = ChildSpec {
             exe: comspec,
             args: cmd_args,
@@ -667,18 +721,35 @@ mod tests {
             policies: Policies::STRICT,
             confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
         };
-        let err = launch_with_fault(&job, &confined_spec, ConfinementFault::InvalidSecurityCapabilities)
-            .expect_err("CD8 : doit echouer avec SECURITY_CAPABILITIES invalide");
-        assert!(matches!(err, SpawnError::LaunchFailed { code: Some(_) }), "CD8 : LaunchFailed attendu, recu {err:?}");
+
+        // 1) Echec a la preparation des attributs (Reserved != 0 rejete par UpdateProcThreadAttribute).
+        let err =
+            with_confinement_fault(ConfinementFault::InvalidSecurityCapabilities, || launch(&job, &confined_spec))
+                .expect_err("CD8 : doit echouer a la preparation des attributs");
+        assert!(
+            matches!(err, SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: Some(_) }),
+            "CD8 : LaunchStage::Attributes attendu, recu {err:?}"
+        );
+        assert_eq!(job.total_processes().expect("job count"), 0, "CD8 : aucun processus cree (Attributes)");
         assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance");
 
-        // Echec reel avec un SID non-AppContainer injecte dans SECURITY_CAPABILITIES.
-        let err_sid = launch_with_fault(&job, &confined_spec, ConfinementFault::InvalidAppContainerSid)
-            .expect_err("CD8 : doit echouer avec un SID invalide");
+        // 2) Echec dans CreateProcessW lui-meme (SID non-AppContainer accepte par UpdateProcThreadAttribute mais rejete par CreateProcessW).
+        let err_sid = with_confinement_fault(ConfinementFault::InvalidAppContainerSid, || launch(&job, &confined_spec))
+            .expect_err("CD8 : doit echouer dans CreateProcessW");
         assert!(
-            matches!(err_sid, SpawnError::LaunchFailed { code: Some(_) }),
-            "CD8 : LaunchFailed attendu pour SID invalide, recu {err_sid:?}"
+            matches!(err_sid, SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(_) }),
+            "CD8 : LaunchStage::CreateProcess attendu, recu {err_sid:?}"
         );
+        assert_eq!(job.total_processes().expect("job count"), 0, "CD8 : aucun processus cree (CreateProcess)");
         assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance (SID invalide)");
+    }
+
+    #[test]
+    fn cd11_create_process_access_denied_after_dacl_allowed_is_not_folder_unreadable() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let denied = ERROR_ACCESS_DENIED.0 as i32;
+        let err = classify_create_process_error(Some(DaclVerdict::Allowed), Some(denied));
+        assert_eq!(err, SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(denied) });
+        assert_ne!(err, SpawnError::ExecutableUnreadableByAppContainer);
     }
 }
