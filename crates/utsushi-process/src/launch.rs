@@ -34,7 +34,7 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::appcontainer::{
     AppContainerProfile, AppContainerSid, DaclVerdict, TokenInfo, build_minimal_env_block,
-    exe_readable_by_appcontainer, inspect_process_token,
+    exe_readable_by_appcontainer, inspect_process_token, token_matches_appcontainer_profile,
 };
 use crate::job::Job;
 
@@ -408,6 +408,11 @@ fn classify_create_process_error(_dacl_verdict: Option<DaclVerdict>, code: Optio
 /// Inspecte le jeton d'un processus fils lancé (CD1).
 pub(crate) fn inspect_token(process: &OwnedHandle) -> io::Result<TokenInfo> {
     inspect_process_token(HANDLE(process.as_raw_handle()))
+}
+
+/// Vérifie sur le jeton noyau d'un processus fils lancé qu'il tourne dans l'AppContainer exact `profile`.
+pub(crate) fn matches_profile(process: &OwnedHandle, profile: &AppContainerProfile) -> io::Result<bool> {
+    token_matches_appcontainer_profile(HANDLE(process.as_raw_handle()), profile)
 }
 
 fn mitigation_flags(policies: Policies) -> u64 {

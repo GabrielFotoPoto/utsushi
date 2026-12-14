@@ -34,12 +34,15 @@ mod launch;
 mod watchdog;
 
 pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
-pub use child::{Child, Event, SendError, Supervisor};
+pub use child::{Child, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};
 pub use watchdog::Timeouts;
+
+/// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
+pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
 
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne
 /// demande que ce qu'il utilise, jamais l'accès de la source.

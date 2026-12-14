@@ -33,7 +33,8 @@ const POLL: Duration = Duration::from_millis(5);
 /// Une nouvelle position est annoncée à l'interface au plus tous les quarts de seconde de vidéo.
 const POSITION_STEP_US: i64 = 250_000;
 /// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
-pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
+/// Source unique dans `utsushi-process` pour être partagée sans copie avec les tests `utsushi-media`.
+pub use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 
 /// Moment du cycle de lecture où l'on évalue le recyclage du fils de décodage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

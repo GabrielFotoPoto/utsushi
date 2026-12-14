@@ -17,9 +17,10 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    PSECURITY_DESCRIPTOR, PSID, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenCapabilities, TokenIntegrityLevel, TokenIsAppContainer,
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities,
+    TokenIntegrityLevel, TokenIsAppContainer,
 };
 use windows::Win32::System::Threading::OpenProcessToken;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -307,6 +308,40 @@ fn inspect_token_handle(token: HANDLE) -> io::Result<TokenInfo> {
     Ok(TokenInfo { is_app_container: is_ac != 0, capability_count, integrity_rid })
 }
 
+/// Verifie sur le jeton Windows de `process` (impose par le noyau, jamais autodeclare) que le processus
+/// tourne dans l'AppContainer exact `profile`, sans capacite (`CapabilityCount == 0`) et a integrite basse (`0x1000`).
+pub(crate) fn token_matches_appcontainer_profile(process: HANDLE, profile: &AppContainerProfile) -> io::Result<bool> {
+    let mut token = HANDLE::default();
+    // SAFETY : `process` est une poignee de processus valide ; `token` est ferme avant retour.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(io::Error::from)?;
+    let res = token_handle_matches_profile(token, profile);
+    // SAFETY : `token` vient d'etre ouvert avec succes ci-dessus.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    res
+}
+
+fn token_handle_matches_profile(token: HANDLE, profile: &AppContainerProfile) -> io::Result<bool> {
+    let info = inspect_token_handle(token)?;
+    if !info.is_app_container || info.capability_count != 0 || info.integrity_rid != 0x1000 {
+        return Ok(false);
+    }
+    let ac_buf = query_token_var(token, TokenAppContainerSid)?;
+    // SAFETY : `ac_buf` est dimensionne par Windows pour `TOKEN_APPCONTAINER_INFORMATION` et aligne sur 8 octets.
+    let actual_sid = unsafe { (*ac_buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
+    if actual_sid.is_invalid() {
+        return Ok(false);
+    }
+    let name = HSTRING::from(profile.name());
+    // SAFETY : derivation en lecture seule du SID du profil (calcul pur, sans modification d'ACL ni de registre) ;
+    // `expected_sid` est libere par `AppContainerSid::drop`.
+    let expected_sid =
+        AppContainerSid(unsafe { DeriveAppContainerSidFromAppContainerName(&name) }.map_err(io::Error::from)?);
+    // SAFETY : `actual_sid` et `expected_sid.raw()` sont deux SID valides tant que `ac_buf` et `expected_sid` vivent.
+    Ok(unsafe { EqualSid(actual_sid, expected_sid.raw()) }.is_ok())
+}
+
 fn query_token_var(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut needed = 0u32;
     // SAFETY : premier appel de dimensionnement ; renvoie la taille requise dans `needed`.
@@ -404,5 +439,13 @@ mod tests {
             combine_dacl_checks(Err(1332), || Err(1336)),
             Err(SpawnError::ExecutableAccessCheckFailed { code: Some(1332) })
         );
+    }
+
+    #[test]
+    fn current_unconfined_process_does_not_match_any_appcontainer_profile() {
+        // SAFETY : `GetCurrentProcess` renvoie une pseudo-poignee toujours valide.
+        let current = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        assert!(!token_matches_appcontainer_profile(current, &AppContainerProfile::DECODE).unwrap());
+        assert!(!token_matches_appcontainer_profile(current, &AppContainerProfile::ANALYZE).unwrap());
     }
 }

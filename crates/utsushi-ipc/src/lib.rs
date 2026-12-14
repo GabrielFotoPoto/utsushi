@@ -14,6 +14,7 @@ mod codec;
 mod error;
 pub mod limits;
 mod message;
+pub mod packet;
 mod session;
 
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
