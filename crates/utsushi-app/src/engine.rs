@@ -121,7 +121,7 @@ impl std::fmt::Debug for Command {
 /// Ce que le moteur annonce à l'interface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// La première image est affichée.
+    /// La première image est prête (la lecture démarre).
     Started(Started),
     /// Le décodeur ne tient pas la vitesse demandée (C72) : le moteur lit désormais à `percent`. `requested` est la
     /// demande qu'il a ramenée, pour que l'interface ignore un avis que l'utilisateur a dépassé en la changeant.
@@ -737,7 +737,7 @@ impl<C: DecodeChild> Play<C> {
             }
             Message::PoolInit(pool) => self.on_pool(&pool, renderer),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
-                self.on_frame(Frame { slot, fence_val, pts_us }, renderer)
+                self.on_frame(Frame { slot, fence_val, pts_us }, renderer, sink)
             }
             Message::Eos { .. } => self.on_eos(renderer),
             // 2.16 : réponse à `Command::Stats`. `0` est « inconnu » sur le fil (C75), `None` à l'interface.
@@ -760,7 +760,7 @@ impl<C: DecodeChild> Play<C> {
         Ok(())
     }
 
-    fn on_frame(&mut self, frame: Frame, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+    fn on_frame(&mut self, frame: Frame, renderer: &mut impl VideoRenderer, sink: &Sink) -> Result<(), Stop> {
         if self.seeking {
             self.seeking = false;
             if let Some(next) = self.seek.on_seek_landed() {
@@ -770,6 +770,7 @@ impl<C: DecodeChild> Play<C> {
             }
             self.show_one = self.paused;
         }
+        self.emit_started(sink);
         self.queue.push_back(frame);
         Ok(())
     }
@@ -928,12 +929,16 @@ impl<C: DecodeChild> Play<C> {
         Ok(())
     }
 
-    fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32, force_position: bool) {
+    fn emit_started(&mut self, sink: &Sink) {
         if !self.started {
             self.started = true;
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
             sink(Event::Started(Started { duration_us: self.duration_us, width, height, matrix, matrix_guessed }));
         }
+    }
+
+    fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32, force_position: bool) {
+        self.emit_started(sink);
         let moved = self.last_position_sent.is_none_or(|last| (frame.pts_us - last).abs() >= POSITION_STEP_US);
         if moved || self.announce_position || force_position {
             self.announce_position = false;
@@ -1441,5 +1446,52 @@ mod recyclage_fils_tests {
         play.present(&mut renderer, &sink, 9, Instant::now()).expect("present");
         assert!(!renderer.preserved);
         assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 25_000_000, serial: 9 }]);
+    }
+
+    #[test]
+    fn given_hidden_surface_at_open_when_show_is_skipped_then_started_is_emitted_and_late_frames_do_not_block() {
+        let mut play = test_play(FakeChild::default(), false);
+        play.started = false;
+        play.matrix = None;
+
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        let mut renderer = FakeRenderer::new([Presented::Skipped, Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink).expect("PoolInit");
+        play.on_message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 }, &mut renderer, &sink)
+            .expect("FrameReady 0");
+
+        let origin = Instant::now();
+        play.present(&mut renderer, &sink, 1, origin).expect("present 1 (Skipped)");
+
+        let expected_started = Event::Started(Started {
+            duration_us: 60_000_000,
+            width: 640,
+            height: 360,
+            matrix: Matrix::Bt709,
+            matrix_guessed: false,
+        });
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec![expected_started.clone()],
+            "Started doit partir sans attendre une présentation réussie (sinon interblocage avec la fenêtre masquée)"
+        );
+        assert_eq!(play.queue.len(), 1, "la trame sautée reste en file");
+
+        // La trame 0 devient trop en retard (> 50 ms) : le cadencement la jette et rend son slot au décodeur.
+        let late_origin = origin.checked_sub(Duration::from_millis(200)).unwrap_or(origin);
+        play.present(&mut renderer, &sink, 1, late_origin).expect("present 2 (Drop)");
+        assert!(play.queue.is_empty());
+        assert_eq!(play.child.sent, vec![Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }]);
+
+        // La fenêtre est désormais visible : la trame suivante est présentée sans ré-émettre Started.
+        play.on_message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 200_000 }, &mut renderer, &sink)
+            .expect("FrameReady 1");
+        play.present(&mut renderer, &sink, 1, late_origin).expect("present 3 (Yes)");
+        assert_eq!(*events.lock().expect("events"), vec![expected_started, Event::Position { us: 200_000, serial: 1 }]);
     }
 }
