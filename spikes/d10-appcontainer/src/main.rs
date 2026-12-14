@@ -31,17 +31,17 @@ use crate::launch::{
 };
 use crate::sec_probe::inspect_process_token;
 use crate::stats::{
-    MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
+    LeakStatus, MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
     MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS, MIN_PAIRED_SEEK_RUNS, PairedSeekRun,
-    PlaybackStats, SeekLeakAssessment, SeekSamplePoint, Summary, cpu_within_threshold, evaluate_paired_seek_leaks,
-    playback_within_threshold,
+    PlaybackStats, SEEK_30_TARGET, SeekLeakAssessment, SeekSamplePoint, Summary, cpu_within_threshold,
+    evaluate_paired_seek_30_leaks, evaluate_paired_seek_leaks, playback_within_threshold,
 };
 
 const HOT_PROFILE: &str = "utsushi.spike.d10.hot";
 const COLD_PROFILE: &str = "utsushi.spike.d10.cold";
 const WARM_ITERS: usize = 30;
 const SEEK_WARMUP: usize = 10;
-const SEEK_LATENCY_WINDOW: usize = 30;
+const SEEK_LATENCY_WINDOW: usize = SEEK_30_TARGET;
 const SEEK_SAMPLE_STEP: usize = 25;
 const SEEK_TOTAL: usize = 300;
 const SEEK_LEAK_RUNS: usize = MIN_PAIRED_SEEK_RUNS;
@@ -269,7 +269,8 @@ struct VideoBenchResult {
     ref_ws_mb: f64,
     ac_ws_mb: f64,
     paired_seek_runs: Vec<PairedSeekRun>,
-    seek_leak: SeekLeakAssessment,
+    seek_leak_30: SeekLeakAssessment,
+    seek_leak_300: SeekLeakAssessment,
 }
 
 fn run_parent(args: &[String]) -> Result<(), String> {
@@ -380,12 +381,15 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     // 5. Banc GPU sur les videos synthetiques.
     let required_videos = ["h264_1080p.mp4", "hevc_1080p.mp4", "hevc_4k.mp4"];
     let optional_videos = ["vp9_1080p.mp4", "av1_1080p.mp4"];
-    let mut all_ok = sec_ok
+    let base_ok = sec_ok
         && spawn_med_delta <= MAX_HOT_SPAWN_MEDIAN_DELTA_MS
         && spawn_p95_delta <= MAX_HOT_SPAWN_P95_DELTA_MS
         && cold_delta <= MAX_COLD_SPAWN_DELTA_MS;
 
     let mut results = Vec::new();
+    let mut ok_videos = Vec::new();
+    let mut inconclusive_videos = Vec::new();
+    let mut failed_videos = Vec::new();
     for (idx, &fname) in required_videos.iter().enumerate() {
         let p = videos_dir.join(fname);
         if !p.exists() {
@@ -405,8 +409,10 @@ fn run_parent(args: &[String]) -> Result<(), String> {
             idx % 2 == 1,
         )?;
         print_video_result(&r);
-        if !check_video_thresholds(&r) {
-            all_ok = false;
+        match check_video_thresholds(&r) {
+            LeakStatus::Ok => ok_videos.push(r.name.clone()),
+            LeakStatus::Inconclusive => inconclusive_videos.push(r.name.clone()),
+            LeakStatus::Fail => failed_videos.push(r.name.clone()),
         }
         results.push(r);
     }
@@ -440,7 +446,14 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     // Nettoyage du binaire temporaire dans le profil chaud.
     let _ = std::fs::remove_file(&hot_exe);
 
-    println!("\n=== VERDICT D10.0 : {} ===", if all_ok { "GO" } else { "NO-GO" });
+    let verdict_line = if !base_ok || !failed_videos.is_empty() {
+        format!("NO-GO (echec: base_ok={base_ok}, videos={failed_videos:?})")
+    } else if !inconclusive_videos.is_empty() {
+        format!("GO LIMITE (OK: {} ; NON CONCLUANT: {})", ok_videos.join(", "), inconclusive_videos.join(", "))
+    } else {
+        "GO".to_string()
+    };
+    println!("\n=== VERDICT D10.0 : {verdict_line} ===");
     Ok(())
 }
 
@@ -642,11 +655,14 @@ fn bench_video(
         ac_seek_300_all.extend_from_slice(&a_run.seek_samples);
         paired_seek_runs.push(PairedSeekRun {
             ac_first: run_ac_first,
+            ref_at_30: r_run.at_30,
+            ac_at_30: a_run.at_30,
             ref_points: r_run.points,
             ac_points: a_run.points,
         });
     }
-    let seek_leak = evaluate_paired_seek_leaks(&paired_seek_runs);
+    let seek_leak_30 = evaluate_paired_seek_30_leaks(&paired_seek_runs);
+    let seek_leak_300 = evaluate_paired_seek_leaks(&paired_seek_runs);
 
     Ok(VideoBenchResult {
         name,
@@ -674,7 +690,8 @@ fn bench_video(
         ref_ws_mb: ref_play_sess.ws_mb,
         ac_ws_mb: ac_play_sess.ws_mb,
         paired_seek_runs,
-        seek_leak,
+        seek_leak_30,
+        seek_leak_300,
     })
 }
 
@@ -687,6 +704,7 @@ struct PlaybackRun {
 
 struct SeekRun {
     seek_samples: Vec<f64>,
+    at_30: SeekSamplePoint,
     points: Vec<SeekSamplePoint>,
 }
 
@@ -810,6 +828,7 @@ fn bench_seek_session(
     });
 
     let mut seek_samples = Vec::with_capacity(SEEK_TOTAL);
+    let mut at_30: Option<SeekSamplePoint> = None;
     for k in 0..SEEK_TOTAL {
         let pos = positions[k % positions.len()];
         let t0 = Instant::now();
@@ -818,18 +837,25 @@ fn bench_seek_session(
         d3d12.wait_fence(&pool.fence, sfv, 5_000)?;
         seek_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
         let done = k + 1;
-        if done % SEEK_SAMPLE_STEP == 0 {
+        if done == SEEK_LATENCY_WINDOW || done % SEEK_SAMPLE_STEP == 0 {
             let m = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
-            points.push(SeekSamplePoint {
+            let pt = SeekSamplePoint {
                 seek: done,
                 private_mb: m.private_bytes as f64 / (1024.0 * 1024.0),
                 handles: i64::from(m.handles),
-            });
+            };
+            if done == SEEK_LATENCY_WINDOW {
+                at_30 = Some(pt);
+            }
+            if done % SEEK_SAMPLE_STEP == 0 {
+                points.push(pt);
+            }
         }
     }
 
     sess.close();
-    Ok(SeekRun { seek_samples, points })
+    let at_30 = at_30.ok_or("releve a 30 seeks manquant")?;
+    Ok(SeekRun { seek_samples, at_30, points })
 }
 
 struct OpenOk {
@@ -925,19 +951,38 @@ fn print_video_result(r: &VideoBenchResult) {
         r.ref_priv_mb, r.ref_ws_mb, r.ac_priv_mb, r.ac_ws_mb, mem_delta
     );
     println!(
-        "  Fuites seeks (0..={SEEK_TOTAL}, pas {SEEK_SAMPLE_STEP}, {} tirs alt.) : OK={} (RAM OK={}, bruit_ref={:.4} seuil={:.4} Mo/s, pos={}/{} | poignees OK={}, bruit_ref={:.4} seuil={:.4} h/s, pos={}/{})",
+        "  Fuites 30 seeks (0->{SEEK_LATENCY_WINDOW}, {} tirs alt.) : {} (RAM={}, bruit_ref={:.2}/{:.2} Mo seuil={:.2} Mo pos={}/{} | poignees={}, bruit_ref={:.1}/{:.1} h seuil={:.1} h pos={}/{})",
         r.paired_seek_runs.len(),
-        r.seek_leak.ok,
-        r.seek_leak.mem.ok,
-        r.seek_leak.mem.ref_noise_slope,
-        r.seek_leak.mem.threshold_slope,
-        r.seek_leak.mem.positive_runs,
-        r.seek_leak.mem.total_runs,
-        r.seek_leak.handles.ok,
-        r.seek_leak.handles.ref_noise_slope,
-        r.seek_leak.handles.threshold_slope,
-        r.seek_leak.handles.positive_runs,
-        r.seek_leak.handles.total_runs,
+        r.seek_leak_30.status.label(),
+        r.seek_leak_30.mem.status.label(),
+        r.seek_leak_30.mem.ref_noise,
+        r.seek_leak_30.mem.max_ref_noise,
+        r.seek_leak_30.mem.threshold,
+        r.seek_leak_30.mem.positive_runs,
+        r.seek_leak_30.mem.total_runs,
+        r.seek_leak_30.handles.status.label(),
+        r.seek_leak_30.handles.ref_noise,
+        r.seek_leak_30.handles.max_ref_noise,
+        r.seek_leak_30.handles.threshold,
+        r.seek_leak_30.handles.positive_runs,
+        r.seek_leak_30.handles.total_runs,
+    );
+    println!(
+        "  Fuites 300 seeks (0..={SEEK_TOTAL}, pas {SEEK_SAMPLE_STEP}, {} tirs alt.) : {} (RAM={}, bruit_ref={:.4}/{:.4} Mo/s seuil={:.4} Mo/s pos={}/{} | poignees={}, bruit_ref={:.4}/{:.4} h/s seuil={:.4} h/s pos={}/{})",
+        r.paired_seek_runs.len(),
+        r.seek_leak_300.status.label(),
+        r.seek_leak_300.mem.status.label(),
+        r.seek_leak_300.mem.ref_noise,
+        r.seek_leak_300.mem.max_ref_noise,
+        r.seek_leak_300.mem.threshold,
+        r.seek_leak_300.mem.positive_runs,
+        r.seek_leak_300.mem.total_runs,
+        r.seek_leak_300.handles.status.label(),
+        r.seek_leak_300.handles.ref_noise,
+        r.seek_leak_300.handles.max_ref_noise,
+        r.seek_leak_300.handles.threshold,
+        r.seek_leak_300.handles.positive_runs,
+        r.seek_leak_300.handles.total_runs,
     );
     for (idx, run) in r.paired_seek_runs.iter().enumerate() {
         let order = if run.ac_first { "ac->ref" } else { "ref->ac" };
@@ -946,15 +991,25 @@ fn print_video_result(r: &VideoBenchResult) {
         else {
             continue;
         };
+        let r_mem_30 = run.ref_at_30.private_mb - r0.private_mb;
+        let a_mem_30 = run.ac_at_30.private_mb - a0.private_mb;
+        let r_h_30 = run.ref_at_30.handles - r0.handles;
+        let a_h_30 = run.ac_at_30.handles - a0.handles;
         let r_mem = rn.private_mb - r0.private_mb;
         let a_mem = an.private_mb - a0.private_mb;
         let r_h = rn.handles - r0.handles;
         let a_h = an.handles - a0.handles;
-        let mem_slope = r.seek_leak.mem.run_slopes.get(idx).copied().unwrap_or(0.0);
-        let h_slope = r.seek_leak.handles.run_slopes.get(idx).copied().unwrap_or(0.0);
+        let mem_slope = r.seek_leak_300.mem.run_values.get(idx).copied().unwrap_or(0.0);
+        let h_slope = r.seek_leak_300.handles.run_values.get(idx).copied().unwrap_or(0.0);
         println!(
-            "    Tir {} ({order}) : RAM 0->300 ref={:+.2} ac={:+.2} (ac-ref={:+.2} Mo), pente 2e moitie={:+.4} Mo/s | handles 0->300 ref={:+} ac={:+} (ac-ref={:+}), pente 2e moitie={:+.4} h/s",
+            "    Tir {} ({order}) : 0->30 RAM ref={:+.2} ac={:+.2} (ac-ref={:+.2} Mo) h ref={:+} ac={:+} (ac-ref={:+}) | 0->300 RAM ref={:+.2} ac={:+.2} (ac-ref={:+.2} Mo, pente={:+.4} Mo/s) h ref={:+} ac={:+} (ac-ref={:+}, pente={:+.4} h/s)",
             idx + 1,
+            r_mem_30,
+            a_mem_30,
+            a_mem_30 - r_mem_30,
+            r_h_30,
+            a_h_30,
+            a_h_30 - r_h_30,
             r_mem,
             a_mem,
             a_mem - r_mem,
@@ -967,7 +1022,7 @@ fn print_video_result(r: &VideoBenchResult) {
     }
 }
 
-fn check_video_thresholds(r: &VideoBenchResult) -> bool {
+fn check_video_thresholds(r: &VideoBenchResult) -> LeakStatus {
     let hash_ok = r.ref_hash == r.ac_hash;
     let gpu_ok = r.ref_d3d11_aware == 1 && r.ac_d3d11_aware == 1;
     let open_ok = (r.ac_open.median_ms - r.ref_open.median_ms) <= MAX_FIRST_FRAME_MEDIAN_DELTA_MS;
@@ -976,6 +1031,8 @@ fn check_video_thresholds(r: &VideoBenchResult) -> bool {
     let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
     let cpu_ok = cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct);
     let mem_ok = (r.ac_priv_mb - r.ref_priv_mb) <= MAX_MEM_DELTA_MB;
-    let leak_ok = r.seek_leak.ok;
-    hash_ok && gpu_ok && open_ok && seek_30_ok && seek_300_ok && play_ok && cpu_ok && mem_ok && leak_ok
+    if !(hash_ok && gpu_ok && open_ok && seek_30_ok && seek_300_ok && play_ok && cpu_ok && mem_ok) {
+        return LeakStatus::Fail;
+    }
+    r.seek_leak_30.status.combine(r.seek_leak_300.status)
 }
