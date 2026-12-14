@@ -120,7 +120,13 @@ pub fn spawn_decoder(luid: u64, timeouts: Timeouts, diag: Option<&Path>) -> Chil
     if let Some(diag) = &diag {
         args.extend(["--diag".to_string(), diag.display().to_string()]);
     }
-    let spec = ChildSpec { exe: decoder_exe(), args, work_dir: None, policies: Policies::STRICT };
+    let spec = ChildSpec {
+        exe: decoder_exe(),
+        args,
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Default::default(),
+    };
     supervisor().spawn(&spec, Peer::Decode, timeouts).expect("lancement du décodeur")
 }
 

@@ -593,6 +593,7 @@ fn given_the_analysis_process_held_after_its_handshake_when_its_sockets_are_list
         args: Vec::new(),
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     let mut child = supervisor.spawn(&spec, Peer::Analyze, Timeouts::default()).expect("processus d'analyse");
     let waiting = Instant::now();

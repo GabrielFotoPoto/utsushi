@@ -18,6 +18,11 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "test-faults", not(debug_assertions)))]
+compile_error!("La feature `test-faults` est reservee aux tests (debug) et interdite en build release (CD8).");
+
+#[allow(unsafe_code)]
+mod appcontainer;
 mod child;
 #[allow(unsafe_code)]
 pub mod child_side;
@@ -28,9 +33,12 @@ mod job;
 mod launch;
 mod watchdog;
 
+pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
 pub use child::{Child, Event, SendError, Supervisor};
 pub use failure::Failure;
-pub use launch::{ChildSpec, Policies};
+pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
+#[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
+pub use launch::{ConfinementFault, with_confinement_fault};
 pub use watchdog::Timeouts;
 
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne

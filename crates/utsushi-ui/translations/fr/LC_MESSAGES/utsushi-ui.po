@@ -549,3 +549,10 @@ msgstr "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre
 
 msgid "Lecture vidéo"
 msgstr "Lecture vidéo"
+
+
+msgid "Confinement impossible depuis ce dossier"
+msgstr "Confinement impossible depuis ce dossier"
+
+msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
+msgstr "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."

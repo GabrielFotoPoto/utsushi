@@ -16,7 +16,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
-use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
+use utsushi_process::{
+    AppContainerProfile, Child, ChildSpec, Confinement, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts,
+};
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, PoolReport, Presented, Release, RenderError, Renderer, RendererConfig,
     SourceProcess, WindowTarget, display_aspect,
@@ -485,9 +487,12 @@ impl Worker {
             args: Vec::new(),
             work_dir: None,
             policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
         };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Analyze, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Analyze, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None }));
         Ok(())
     }
@@ -531,9 +536,13 @@ impl Worker {
             args: vec!["--luid".into(), format!("{luid:x}")],
             work_dir: None,
             policies: Policies::STRICT,
+            // Confinement AppContainer de `utsushi-decode` active en D10.2.
+            confinement: Confinement::Unconfined,
         };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Decode, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         self.phase = Phase::Playing(Box::new(Play {
             child,
@@ -640,9 +649,13 @@ impl Worker {
             args: vec!["--luid".into(), format!("{luid:x}")],
             work_dir: None,
             policies: Policies::STRICT,
+            // Confinement AppContainer de `utsushi-decode` active en D10.2.
+            confinement: Confinement::Unconfined,
         };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Decode, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
         play.recycle_with(child);
         Ok(())

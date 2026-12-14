@@ -55,6 +55,7 @@ fn spawn_with_args(args: &[&str]) -> Child {
         args: args.iter().map(|a| a.to_string()).collect(),
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     supervisor().spawn(&spec, Peer::Analyze, Timeouts::default()).expect("lancement du processus d'analyse")
 }

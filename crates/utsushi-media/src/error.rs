@@ -119,6 +119,33 @@ mod tests {
     }
 
     #[test]
+    fn cd6_diag_line_never_contains_username_or_env_paths() {
+        let username = std::env::var("USERNAME").unwrap_or_default().to_ascii_lowercase();
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default().to_ascii_lowercase();
+        let samples = [
+            Fail::new(ErrorCode::OpenFailed, "open"),
+            Fail {
+                code: ErrorCode::DecoderFailed,
+                at: "read_sample",
+                hresult: Some(ERROR_ACCESS_DENIED.to_hresult().0),
+            },
+            Fail { code: ErrorCode::GpuSharingUnsupported, at: "shared_handle", hresult: Some(-2147024891) },
+        ];
+        for fail in samples {
+            let line = fail.to_string();
+            let lower = line.to_ascii_lowercase();
+            assert!(!line.contains('\\'), "CD6 : separateur de chemin dans --diag");
+            assert!(!line.contains(":/"), "CD6 : chemin dans --diag");
+            if !username.is_empty() {
+                assert!(!lower.contains(&username), "CD6 : fuite de variable utilisateur dans --diag");
+            }
+            if !local_app.is_empty() {
+                assert!(!lower.contains(&local_app), "CD6 : fuite de chemin local dans --diag");
+            }
+        }
+    }
+
+    #[test]
     fn given_a_missing_decoder_when_classified_then_unsupported_format() {
         assert_eq!(classify(Stage::SelectDecoder, windows::Win32::Foundation::E_FAIL.0), ErrorCode::UnsupportedFormat);
     }

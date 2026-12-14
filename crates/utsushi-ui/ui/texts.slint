@@ -156,6 +156,7 @@ export global Texts {
         if (kind == "system-extension-missing") { return @tr("" => "Extension système requise"); }
         if (kind == "unsupported-profile") { return @tr("" => "Profil ou matériel incompatible"); }
         if (kind == "decoder-failed") { return @tr("" => "Échec du décodeur système"); }
+        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Confinement impossible depuis ce dossier"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -177,6 +178,7 @@ export global Texts {
         if (kind == "system-extension-missing") { return @tr("" => "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."); }
         if (kind == "unsupported-profile") { return @tr("" => "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."); }
         if (kind == "decoder-failed") { return @tr("" => "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
+        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 

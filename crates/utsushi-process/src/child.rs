@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, SeekMode, Session, State, Verdict, encode_frame, read_message};
 
+use crate::appcontainer::TokenInfo;
 use crate::failure::Failure;
 use crate::job::Job;
-use crate::launch::{self, ChildSpec};
+use crate::launch::{self, ChildSpec, SpawnError};
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
 /// Messages en attente d'écriture vers un fils. Les commandes sont rares (un `FrameRelease` par image) :
@@ -41,9 +42,14 @@ impl Supervisor {
         Ok(Supervisor { job: Job::new()? })
     }
 
+    /// Nombre total de processus ayant jamais été lancés dans le job de ce superviseur.
+    pub fn total_processes(&self) -> io::Result<u32> {
+        self.job.total_processes()
+    }
+
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
-    pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> io::Result<Child> {
+    pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
         let launched = launch::launch(&self.job, spec)?;
         let (events_tx, events) = mpsc::channel();
         let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
@@ -61,9 +67,9 @@ impl Supervisor {
             failure: None,
             stopped: false,
         };
-        if let Err(error) = child.send(Message::Hello { role: Role::Main }) {
+        if child.send(Message::Hello { role: Role::Main }).is_err() {
             child.stop();
-            return Err(io::Error::other(format!("poignée de main impossible : {error}")));
+            return Err(SpawnError::HandshakeFailed);
         }
         Ok(child)
     }
@@ -126,6 +132,11 @@ pub struct Child {
 impl Child {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Inspecte le jeton Windows du fils (CD1 : AppContainer, nombre de capacités, niveau d'intégrité).
+    pub fn inspect_token(&self) -> io::Result<TokenInfo> {
+        launch::inspect_token(&self.process)
     }
 
     /// Importe dans le principal une poignée du fils (texture ou fence annoncées par `PoolInit`, 1.6), avec
