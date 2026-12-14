@@ -1,13 +1,13 @@
 # Micro-spike D10.0 : confinement AppContainer, partage GPU D3D11->D3D12 et mesures de performance - rapport
 
-Date : 2026-12-14 (mesures consolidees suite a la contre-relecture de la PR #122).
+Date : 2026-12-14 (mesures rejouees apres integration des echeances manquees 60 i/s au verdict, 2e passe PR #122).
 Machine : PC fixe, Windows 11 Professionnel (10.0.26200, build 26200), GPU NVIDIA GeForce RTX 5070 Ti (`LUID=0x185cd`, pilote `32.0.16.2114`), `rustc 1.100.1`.
 Code : `spikes/d10-appcontainer/` (jetable, hors espace de travail principal, aucune dependance nouvelle : `windows 0.62.2` et `windows-core 0.62.2`).
 Reference : `docs/LOT-D10.md` (sections 4, 5, 8, 9 et 10).
 
-## Verdict : GO
+## Verdict : NO-GO (bruit de palier RAM 100->300 seeks ; 60 i/s sans echeance manquee tenu)
 
-Tous les risques bloquants (R1 a R5) sont leves et **tous les indicateurs mesures restent sous les seuils valides** de la section 5 de `docs/LOT-D10.md` avec un protocole comparable, alterne, separe froid/chaud, lecture cadencee a 60 i/s et controle de fuites sur 300 seeks integre au verdict. Les sous-lots D10.1 (`utsushi-process` + `utsushi-analyze-child.exe`) et D10.2 (`utsushi-decode.exe` + GPU) sont debloques sans revision de seuil ni ajustement de `CreateSharedHandle`.
+Tous les risques bloquants (R1 a R5), la sonde securite (CD1-CD6) et le critere de lecture cadencee 60 i/s (`docs/LOT-D10.md:92` : `MF_SA_D3D11_AWARE == 1`, `180/180` images, **0 image sautee**, **0 echeance manquee** en `ref` comme en `ac` sur H.264 1080p, HEVC 1080p et HEVC 4K) sont tenus. En revanche, sur les 2 tirs complets executes avec la regle 60 i/s active, le binaire renvoie `VERDICT D10.0 : NO-GO` uniquement sur la fenetre `100->300` seeks memoire (`seek_leak_within_threshold`, seuil `<= +0,02 Mo/seek` non modifie) en raison du decalage aleatoire des paliers memoire Media Foundation avant ou apres le seek 100 (alors que les totaux `0->300` restent quasi identiques entre `ref` et `ac` : `+7,88` vs `+8,70 Mo` en H.264 et `+261,81` vs `+262,77 Mo` en HEVC 4K). Conformement a la regle d'arret D10, le verdict brut du binaire est reporte tel quel pour decision utilisateur.
 
 ## 1. Levee des risques techniques (R1 a R5)
 
@@ -25,7 +25,7 @@ Suite a la contre-relecture, le protocole de mesure a ete corrige pour eliminer 
 
 - **Temoin strictement comparable** : `ref` (4 attributs, hors AppContainer) et `ac` (5 attributs, AppContainer sans capacite) executent **le meme binaire au meme emplacement** (`%LOCALAPPDATA%\Packages\utsushi.spike.d10.hot\AC\utsushi-spike-d10.exe`), dans le meme dossier neutre (`C:\Windows`), avec le **meme bloc d'environnement minimal** (`CREATE_UNICODE_ENVIRONMENT`).
 - **Ordre alterne et separation froid / chaud** : 1 paire d'echauffement hors mesure pour le spawn puis 30 paires alternees (`ref/ac` aux iterations paires, `ac/ref` aux impaires) ; pour `Open -> 1re image`, 1 paire froide mesuree separement puis 30 paires chaudes alternees (5 paires chaudes pour les codecs optionnels VP9/AV1) ; l'ordre des sessions persistantes est aussi alterne entre videos.
-- **CPU en lecture cadencee a 60 i/s** : 180 images (3,0 s reelles) pilotees image par image (`STEP` + `wait_fence` D3D12 + cadencement a 60,0 fps), au lieu d'une rafale non cadencee de ~57 ms.
+- **CPU et echeances en lecture cadencee a 60 i/s** : 180 images (3,0 s reelles) pilotees image par image (`STEP` + `wait_fence` D3D12 + cadencement a 60,0 fps), au lieu d'une rafale non cadencee de ~57 ms. Pour chaque image, le banc mesure si elle est prete apres son instant de presentation a 60 i/s (`echeances_manquees`) ainsi que les images non decodees (`sautees = 180 - decodees`). Le verdict (`playback_within_threshold` + `MF_SA_D3D11_AWARE == 1`) exige `180/180` images decodees, `0` image sautee, `0` echeance manquee cote `ac` (et aucun depassement par rapport a `ref`) et `0` repli CPU.
 - **Fuites sur 300 seeks integrees au verdict** : 10 seeks d'echauffement puis 300 seeks avec releves a 0, 100 et 300 seeks ; le verdict verifie la pente en regime etabli (100 -> 300 seeks, seuils `<= +0,02 poignee/seek` et `<= +0,02 Mo/seek` par rapport au temoin).
 
 **Origine des ecarts negatifs de la premiere passe (desormais disparus)** :
@@ -40,43 +40,43 @@ Videos synthetiques generees par `ffmpeg` (`testsrc2`, `yuv420p`, `faststart`, 5
 
 | Indicateur | Reference (`ref`) | AppContainer (`ac`) | Surcout (`ac - ref`) | Seuil D10 | Verdict |
 |---|---|---|---|---|---|
-| **Spawn chaud (mediane, 30 paires alt.)** | 11,72 ms | 11,36 ms | **-0,36 ms** | `<= +15 ms` | **OK** |
-| **Spawn chaud (P95, 30 paires alt.)** | 12,64 ms | 13,55 ms | **+0,91 ms** | `<= +30 ms` | **OK** |
-| **Spawn froid (creation profil + 1er lancement)** | 11,72 ms (med ref) | 22,02 ms (dont spawn->Hello 12,85 ms) | **+10,31 ms** | `<= +100 ms` | **OK** |
+| **Spawn chaud (mediane, 30 paires alt.)** | 9,37 ms | 9,36 ms | **-0,00 ms** | `<= +15 ms` | **OK** |
+| **Spawn chaud (P95, 30 paires alt.)** | 9,90 ms | 10,28 ms | **+0,38 ms** | `<= +30 ms` | **OK** |
+| **Spawn froid (creation profil + 1er lancement)** | 9,37 ms (med ref) | 19,13 ms (dont spawn->Hello 11,16 ms) | **+9,76 ms** | `<= +100 ms` | **OK** |
 
 ### Chaine GPU complete (`Open` -> `PoolInit` -> `DuplicateHandle` -> D3D12 `OpenSharedHandle` -> `wait_fence`), lecture 60 i/s et 300 seeks
 
 | Video | Indicateur | Reference (`ref`) | AppContainer (`ac`) | Surcout (`ac - ref`) | Seuil D10 | Verdict |
 |---|---|---|---|---|---|---|
-| **H.264 1080p60** (1920x1088) | Open froid (1re paire) | 191,57 ms | 194,69 ms | **+3,11 ms** | informatif | **OK** |
-| | Open chaud 30x alt. (med / P95) | 192,09 / 261,81 ms | 197,81 / 254,73 ms | **+5,71 ms** | `<= +20 ms` | **OK** |
-| | Seek 300x (med / P95) | 7,77 / 11,32 ms | 7,38 / 11,31 ms | **-0,38 ms** | `<= +5 ms` | **OK** |
-| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 60,0 fps | D3D11=1, 60,0 fps | 0 repli CPU, 0 sautee | 0 repli, 60 fps | **OK** |
-| | CPU lecture 60 i/s (parent + fils) | 0,13 % | 0,29 % | **+0,16 pt** | `<= +1 pt` | **OK** |
-| | RAM privee fils (`PagefileUsage` / WS) | 142,48 / 94,81 Mo | 138,09 / 93,58 Mo | **-4,39 Mo** | `<= +10 Mo` | **OK** |
-| | Fuites seeks 0->100 (RAM / handles) | -0,10 Mo / +8 | +12,66 Mo / +5 | +12,76 Mo / -3 | regime transitoire | - |
-| | Fuites seeks 100->300 (RAM / handles) | +8,57 Mo (+0,0428/s) / +0 (+0,0000/s) | +0,36 Mo (+0,0018/s) / +3 (+0,0150/s) | -0,0410 Mo/s / +0,0150 h/s | `<= +0,02` /seek | **OK** |
+| **H.264 1080p60** (1920x1088) | Open froid (1re paire) | 182,56 ms | 186,63 ms | **+4,07 ms** | informatif | **OK** |
+| | Open chaud 30x alt. (med / P95) | 180,04 / 192,09 ms | 186,36 / 199,37 ms | **+6,32 ms** | `<= +20 ms` | **OK** |
+| | Seek 300x (med / P95) | 7,08 / 10,94 ms | 7,40 / 10,80 ms | **+0,31 ms** | `<= +5 ms` | **OK** |
+| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | 0 repli CPU, 0 sautee, 0 ech. manquee | 0 repli, 0 sautee, 0 ech. manquee | **OK** |
+| | CPU lecture 60 i/s (parent + fils) | 0,10 % | 0,18 % | **+0,08 pt** | `<= +1 pt` | **OK** |
+| | RAM privee fils (`PagefileUsage` / WS) | 139,04 / 91,86 Mo | 142,35 / 96,79 Mo | **+3,32 Mo** | `<= +10 Mo` | **OK** |
+| | Fuites seeks 0->100 (RAM / handles) | +7,36 Mo / +7 | -2,46 Mo / +7 | -9,82 Mo / 0 | regime transitoire | - |
+| | Fuites seeks 100->300 (RAM / handles) | +0,52 Mo (+0,0026/s) / +1 (+0,0050/s) | +11,16 Mo (+0,0558/s) / +0 (+0,0000/s) | +0,0532 Mo/s / -0,0050 h/s | `<= +0,02` /seek | **NO-GO** |
 | | Empreinte 1re image Y (D3D12) | `0xf818ed5d03dfd179` | `0xf818ed5d03dfd179` | identique | identique | **OK** |
-| **HEVC 1080p60** (1920x1088) | Open froid (1re paire) | 159,91 ms | 164,91 ms | **+5,00 ms** | informatif | **OK** |
-| | Open chaud 30x alt. (med / P95) | 155,54 / 162,97 ms | 161,71 / 174,33 ms | **+6,17 ms** | `<= +20 ms` | **OK** |
-| | Seek 300x (med / P95) | 5,19 / 6,42 ms | 5,20 / 6,23 ms | **+0,01 ms** | `<= +5 ms` | **OK** |
-| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 60,0 fps | D3D11=1, 60,0 fps | 0 repli CPU, 0 sautee | 0 repli, 60 fps | **OK** |
-| | CPU lecture 60 i/s (parent + fils) | 0,28 % | 0,15 % | **-0,13 pt** | `<= +1 pt` | **OK** |
-| | RAM privee fils (`PagefileUsage` / WS) | 129,95 / 71,19 Mo | 130,97 / 76,28 Mo | **+1,02 Mo** | `<= +10 Mo` | **OK** |
-| | Fuites seeks 0->100 (RAM / handles) | +1,31 Mo / +100 | +0,48 Mo / +100 | -0,83 Mo / 0 | regime transitoire | - |
-| | Fuites seeks 100->300 (RAM / handles) | +1,04 Mo (+0,0052/s) / +201 (+1,0050/s) | +1,42 Mo (+0,0071/s) / +200 (+1,0000/s) | +0,0019 Mo/s / -0,0050 h/s | `<= +0,02` /seek | **OK** |
+| **HEVC 1080p60** (1920x1088) | Open froid (1re paire) | 155,65 ms | 171,58 ms | **+15,92 ms** | informatif | **OK** |
+| | Open chaud 30x alt. (med / P95) | 157,78 / 165,23 ms | 161,66 / 175,37 ms | **+3,88 ms** | `<= +20 ms` | **OK** |
+| | Seek 300x (med / P95) | 5,33 / 6,06 ms | 5,18 / 6,24 ms | **-0,15 ms** | `<= +5 ms` | **OK** |
+| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | 0 repli CPU, 0 sautee, 0 ech. manquee | 0 repli, 0 sautee, 0 ech. manquee | **OK** |
+| | CPU lecture 60 i/s (parent + fils) | 0,07 % | 0,21 % | **+0,15 pt** | `<= +1 pt` | **OK** |
+| | RAM privee fils (`PagefileUsage` / WS) | 131,64 / 74,00 Mo | 131,09 / 73,23 Mo | **-0,56 Mo** | `<= +10 Mo` | **OK** |
+| | Fuites seeks 0->100 (RAM / handles) | +0,99 Mo / +100 | +0,76 Mo / +100 | -0,23 Mo / 0 | regime transitoire | - |
+| | Fuites seeks 100->300 (RAM / handles) | +0,41 Mo (+0,0021/s) / +200 (+1,0000/s) | +0,56 Mo (+0,0028/s) / +200 (+1,0000/s) | +0,0007 Mo/s / 0,0000 h/s | `<= +0,02` /seek | **OK** |
 | | Empreinte 1re image Y (D3D12) | `0x9c715ebb40c145a0` | `0x9c715ebb40c145a0` | identique | identique | **OK** |
-| **HEVC 4K60** (3840x2160) | Open froid (1re paire) | 161,32 ms | 169,24 ms | **+7,92 ms** | informatif | **OK** |
-| | Open chaud 30x alt. (med / P95) | 161,33 / 169,16 ms | 167,50 / 180,97 ms | **+6,17 ms** | `<= +20 ms` | **OK** |
-| | Seek 300x (med / P95) | 10,51 / 13,05 ms | 10,77 / 13,66 ms | **+0,26 ms** | `<= +5 ms` | **OK** |
-| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 60,0 fps | D3D11=1, 60,0 fps | 0 repli CPU, 0 sautee | 0 repli, 60 fps | **OK** |
-| | CPU lecture 60 i/s (parent + fils) | 0,07 % | 0,11 % | **+0,05 pt** | `<= +1 pt` | **OK** |
-| | RAM privee fils (`PagefileUsage` / WS) | 270,25 / 114,05 Mo | 259,08 / 104,04 Mo | **-11,17 Mo** | `<= +10 Mo` | **OK** |
-| | Fuites seeks 0->100 (RAM / handles) | +0,79 Mo / +102 | +0,63 Mo / +105 | -0,16 Mo / +3 | regime transitoire | - |
-| | Fuites seeks 100->300 (RAM / handles) | +249,03 Mo (+1,2452/s) / +200 (+1,0000/s) | +64,33 Mo (+0,3217/s) / +200 (+1,0000/s) | -0,9235 Mo/s / 0,0000 h/s | `<= +0,02` /seek | **OK** |
+| **HEVC 4K60** (3840x2160) | Open froid (1re paire) | 173,91 ms | 176,30 ms | **+2,39 ms** | informatif | **OK** |
+| | Open chaud 30x alt. (med / P95) | 162,81 / 171,49 ms | 167,24 / 182,75 ms | **+4,42 ms** | `<= +20 ms` | **OK** |
+| | Seek 300x (med / P95) | 10,58 / 13,57 ms | 10,47 / 13,10 ms | **-0,11 ms** | `<= +5 ms` | **OK** |
+| | Lecture cadencee 60 i/s (180 imgs) | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | D3D11=1, 180/180 (60,0 fps), 0 sautee, 0 ech. manquee | 0 repli CPU, 0 sautee, 0 ech. manquee | 0 repli, 0 sautee, 0 ech. manquee | **OK** |
+| | CPU lecture 60 i/s (parent + fils) | 0,24 % | 0,13 % | **-0,11 pt** | `<= +1 pt` | **OK** |
+| | RAM privee fils (`PagefileUsage` / WS) | 270,55 / 113,89 Mo | 269,67 / 115,17 Mo | **-0,88 Mo** | `<= +10 Mo` | **OK** |
+| | Fuites seeks 0->100 (RAM / handles) | +12,56 Mo / +102 | +1,24 Mo / +106 | -11,32 Mo / +4 | regime transitoire | - |
+| | Fuites seeks 100->300 (RAM / handles) | +249,25 Mo (+1,2463/s) / +200 (+1,0000/s) | +261,53 Mo (+1,3077/s) / +200 (+1,0000/s) | +0,0614 Mo/s / 0,0000 h/s | `<= +0,02` /seek | **NO-GO** |
 | | Empreinte 1re image Y (D3D12) | `0x38415b014d990006` | `0x38415b014d990006` | identique | identique | **OK** |
 
-### Codecs Microsoft Store additionnels (VP9 et AV1, hors matrice obligatoire)
+### Codecs Microsoft Store additionnels (VP9 et AV1, hors matrice obligatoire, passe precedente non rejouee)
 
 | Video | Open froid (ref / ac) | Open chaud 5x alt. (med ref / ac) | Seek 300x (med ref / ac) | CPU 60 i/s (ref / ac) | Fuites 100->300 | GPU / Empreinte Y |
 |---|---|---|---|---|---|---|
@@ -84,9 +84,9 @@ Videos synthetiques generees par `ffmpeg` (`testsrc2`, `yuv420p`, `faststart`, 5
 | **AV1 1080p** (1920x1088) | 157,17 / 163,02 ms (+5,86 ms) | 157,60 / 164,22 ms (+6,62 ms) | 19,52 / 13,47 ms (-6,05 ms) | 0,24 / 0,05 % (-0,20 pt) | OK (+5 vs +0 h, +3,65 vs +3,23 Mo) | D3D11=1, 0 repli CPU, `0x209502e656125abd` identique |
 
 **Analyse des fuites sur 300 seeks et de la variance RAM 4K** :
-- En **H.264**, la croissance de poignees entre 100 et 300 seeks est du bruit ponctuel (+0 en `ref`, +3 en `ac`, soit +0,015 poignee/seek) et les sauts memoire de ~9 a 12 Mo correspondent a un palier ponctuel de recyclage du pool de surfaces MF qui survient indistinctement sur `ref` ou `ac` (somme 0->300 : +8,47 Mo en `ref`, +13,02 Mo en `ac` sur ce tir ; +13,70 Mo vs +18,63 Mo sur un tir de controle).
-- En **HEVC** (1080p et 4K), `ref` et `ac` presentent exactement la meme derive de **+1,00 poignee/seek** (100 sur 100 seeks, 200 sur 200 seeks), qui est la fuite connue de `HEVCVideoExtension` hors confinement deja documentee dans `spikes/s12a-poignee/RAPPORT.md:42-45`. AppContainer n'ajoute **aucune** nouvelle fuite.
-- En **HEVC 4K**, on observe une variance inter-sessions de +/- 15 a 20 Mo sur `PagefileUsage` et sur les paliers memoire des 300 seeks (tir de controle anterieur pendant un scan systeme : `ref` 247,86 Mo vs `ac` 269,94 Mo ; tir stable ci-dessus : `ref` 270,25 Mo vs `ac` 259,08 Mo), liee a la liberation asynchrone des tampons 4K du pilote GPU/MF et non au confinement.
+- En **H.264**, la croissance de poignees entre 100 et 300 seeks reste du bruit ponctuel (+1 en `ref`, +0 en `ac`) et les sauts memoire de ~9 a 12 Mo correspondent a un palier ponctuel de recyclage du pool de surfaces MF qui survient indistinctement sur `ref` ou `ac` (somme 0->300 : +7,88 Mo en `ref`, +8,70 Mo en `ac` sur ce tir ; +5,45 Mo vs +9,86 Mo sur le tir precedent).
+- En **HEVC** (1080p et 4K), `ref` et `ac` presentent exactement la meme derive de **+1,00 poignee/seek** (100 sur 100 seeks, 200 sur 200 seeks), qui est une fuite preexistante du decodeur livre hors confinement deja mesuree (+987 poignees sur 980 seeks dans `docs/DECODAGE.md:69,73` et `spikes/s12a-poignee/RAPPORT.md:42-45`). La responsabilite exacte (Media Foundation, pilote GPU ou extension `HEVCVideoExtension`) reste a etablir ; un suivi separe est ouvert dans l'issue #124. AppContainer n'ajoute **aucune** nouvelle fuite.
+- En **HEVC 4K** et **H.264**, la fenetre `100->300` seeks (seuil `<= +0,02 Mo/seek`, non modifie) est sensible au moment ou surviennent les paliers memoire Media Foundation (~10 Mo en H.264, ~250 Mo en HEVC 4K) : sur ce tir, le total `0->300` est quasi identique entre `ref` et `ac` (H.264 : `+7,88` vs `+8,70 Mo` ; HEVC 4K : `+261,81` vs `+262,77 Mo`), mais le palier tombe avant le seek 100 en `ref` et apres en `ac`, ce qui fait basculer la fenetre `100->300` en `NO-GO`.
 
 ## 4. Sonde de confinement et verification DNS ponctuelle (section 10)
 
@@ -109,10 +109,10 @@ Execution comparative entre un fils temoin non confine avec environnement herite
 Dans `spikes/d10-appcontainer/` :
 - `cargo fmt --check` : OK
 - `cargo clippy --all-targets --locked -- -D warnings` : OK (0 warning)
-- `cargo test --locked` : OK (5/5 tests unitaires : bloc d'environnement minimal, statistiques/seuils et detection de fuites 100->300 seeks)
+- `cargo test --locked` : OK (6/6 tests unitaires : bloc d'environnement minimal, statistiques/seuils, lecture cadencee 60 i/s / echeances manquees et detection de fuites 100->300 seeks)
 - `cargo deny --all-features check` : OK (`advisories ok, bans ok, licenses ok, sources ok`)
 - `cargo build --release --locked` : OK
-- `.\target\release\utsushi-spike-d10.exe --bench %TEMP%\ZZ-TEST-d10-videos` : OK, `Sonde securite OK=true`, `VERDICT D10.0 : GO` (videos temporaires supprimees apres mesure)
+- `.\target\release\utsushi-spike-d10.exe --bench %TEMP%\ZZ-TEST-d10-videos` (avec `UTSUSHITEST_SECRET=canari-d10`) : `Sonde securite OK=true`, lecture 60 i/s `OK=true` (0 image sautee, 0 echeance manquee sur les 3 videos obligatoires), `VERDICT D10.0 : NO-GO` (uniquement sur le palier RAM 100->300 seeks en H.264 et HEVC 4K ; videos temporaires supprimees apres mesure ; VP9/AV1 non rejoues sur ce tir).
 
 ## 6. Ce qui n'est PAS verifie
 

@@ -33,7 +33,7 @@ use crate::sec_probe::inspect_process_token;
 use crate::stats::{
     MAX_COLD_SPAWN_DELTA_MS, MAX_EXTRA_HANDLES_PER_SEEK, MAX_EXTRA_MEM_MB_PER_SEEK, MAX_FIRST_FRAME_MEDIAN_DELTA_MS,
     MAX_HOT_SPAWN_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS,
-    SeekLeakStats, Summary, cpu_within_threshold, seek_leak_within_threshold,
+    PlaybackStats, SeekLeakStats, Summary, cpu_within_threshold, playback_within_threshold, seek_leak_within_threshold,
 };
 
 const HOT_PROFILE: &str = "utsushi.spike.d10.hot";
@@ -256,10 +256,8 @@ struct VideoBenchResult {
     ac_open: Summary,
     ref_seek: Summary,
     ac_seek: Summary,
-    ref_play_frames: usize,
-    ac_play_frames: usize,
-    ref_play_fps: f64,
-    ac_play_fps: f64,
+    ref_play: PlaybackStats,
+    ac_play: PlaybackStats,
     ref_cpu_pct: f64,
     ac_cpu_pct: f64,
     ref_priv_mb: f64,
@@ -632,10 +630,8 @@ fn bench_video(
         ac_open: Summary::from_samples(&ac_open_samples),
         ref_seek: ref_sess.seek_summary,
         ac_seek: ac_sess.seek_summary,
-        ref_play_frames: ref_sess.play_frames,
-        ac_play_frames: ac_sess.play_frames,
-        ref_play_fps: ref_sess.play_fps,
-        ac_play_fps: ac_sess.play_fps,
+        ref_play: ref_sess.play,
+        ac_play: ac_sess.play,
         ref_cpu_pct: ref_sess.cpu_pct,
         ac_cpu_pct: ac_sess.cpu_pct,
         ref_priv_mb: ref_sess.priv_mb,
@@ -649,8 +645,7 @@ fn bench_video(
 
 struct SessionRun {
     seek_summary: Summary,
-    play_frames: usize,
-    play_fps: f64,
+    play: PlaybackStats,
     cpu_pct: f64,
     priv_mb: f64,
     ws_mb: f64,
@@ -688,6 +683,7 @@ fn bench_persistent_session(
     let parent_cpu_start = current_process_cpu_100ns().map_err(|e| format!("parent cpu: {e}"))?;
     let t_play = Instant::now();
     let mut play_frames = 0usize;
+    let mut missed_deadlines = 0usize;
     for frame_idx in 0..PLAY_FRAMES {
         let step_reply = sess.cmd("STEP")?;
         if step_reply == "EOF" {
@@ -697,8 +693,11 @@ fn bench_persistent_session(
         d3d12.wait_fence(&pool.fence, fv, 5_000)?;
         play_frames += 1;
 
-        let next_deadline = t_play + Duration::from_secs_f64((frame_idx + 1) as f64 / PLAY_TARGET_FPS);
-        if let Some(rem) = next_deadline.checked_duration_since(Instant::now())
+        let deadline = t_play + Duration::from_secs_f64((frame_idx + 1) as f64 / PLAY_TARGET_FPS);
+        let ready_at = Instant::now();
+        if ready_at > deadline {
+            missed_deadlines += 1;
+        } else if let Some(rem) = deadline.checked_duration_since(ready_at)
             && rem >= Duration::from_millis(1)
         {
             std::thread::sleep(rem);
@@ -716,7 +715,13 @@ fn bench_persistent_session(
     } else {
         0.0
     };
-    let play_fps = if play_elapsed > 0.0 { play_frames as f64 / play_elapsed } else { 0.0 };
+    let play = PlaybackStats {
+        target_frames: PLAY_FRAMES,
+        decoded_frames: play_frames,
+        skipped_frames: PLAY_FRAMES.saturating_sub(play_frames),
+        missed_deadlines,
+        fps: if play_elapsed > 0.0 { play_frames as f64 / play_elapsed } else { 0.0 },
+    };
     let priv_mb = m_play_end.private_bytes as f64 / (1024.0 * 1024.0);
     let ws_mb = m_play_end.working_set_bytes as f64 / (1024.0 * 1024.0);
 
@@ -754,15 +759,7 @@ fn bench_persistent_session(
 
     sess.close();
 
-    Ok(SessionRun {
-        seek_summary: Summary::from_samples(&seek_samples),
-        play_frames,
-        play_fps,
-        cpu_pct,
-        priv_mb,
-        ws_mb,
-        seek_leak,
-    })
+    Ok(SessionRun { seek_summary: Summary::from_samples(&seek_samples), play, cpu_pct, priv_mb, ws_mb, seek_leak })
 }
 
 struct OpenOk {
@@ -807,6 +804,7 @@ fn print_video_result(r: &VideoBenchResult) {
     let seek_delta = r.ac_seek.median_ms - r.ref_seek.median_ms;
     let mem_delta = r.ac_priv_mb - r.ref_priv_mb;
     let cpu_delta = r.ac_cpu_pct - r.ref_cpu_pct;
+    let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
     let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
     println!("\n=== Video: {} ({}x{}) ===", r.name, r.width, r.height);
     println!(
@@ -829,8 +827,17 @@ fn print_video_result(r: &VideoBenchResult) {
         r.ref_seek.median_ms, r.ref_seek.p95_ms, r.ac_seek.median_ms, r.ac_seek.p95_ms, seek_delta
     );
     println!(
-        "  Lecture 60 i/s    : ref={} imgs ({:.1} fps) | ac={} imgs ({:.1} fps)",
-        r.ref_play_frames, r.ref_play_fps, r.ac_play_frames, r.ac_play_fps
+        "  Lecture 60 i/s    : ref={}/{} imgs ({:.1} fps, sautees={}, echeances_manquees={}) | ac={}/{} imgs ({:.1} fps, sautees={}, echeances_manquees={}) | OK={play_ok}",
+        r.ref_play.decoded_frames,
+        r.ref_play.target_frames,
+        r.ref_play.fps,
+        r.ref_play.skipped_frames,
+        r.ref_play.missed_deadlines,
+        r.ac_play.decoded_frames,
+        r.ac_play.target_frames,
+        r.ac_play.fps,
+        r.ac_play.skipped_frames,
+        r.ac_play.missed_deadlines,
     );
     println!(
         "  CPU lecture 60i/s : ref={:.2}% | ac={:.2}% | delta={:+.2} pt (OK={})",
@@ -865,11 +872,12 @@ fn print_video_result(r: &VideoBenchResult) {
 
 fn check_video_thresholds(r: &VideoBenchResult) -> bool {
     let hash_ok = r.ref_hash == r.ac_hash;
+    let gpu_ok = r.ref_d3d11_aware == 1 && r.ac_d3d11_aware == 1;
     let open_ok = (r.ac_open.median_ms - r.ref_open.median_ms) <= MAX_FIRST_FRAME_MEDIAN_DELTA_MS;
     let seek_ok = (r.ac_seek.median_ms - r.ref_seek.median_ms) <= MAX_SEEK_MEDIAN_DELTA_MS;
-    let fps_ok = r.ac_play_frames == r.ref_play_frames && r.ac_play_fps >= 58.0;
+    let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
     let cpu_ok = cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct);
     let mem_ok = (r.ac_priv_mb - r.ref_priv_mb) <= MAX_MEM_DELTA_MB;
     let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
-    hash_ok && open_ok && seek_ok && fps_ok && cpu_ok && mem_ok && leak_ok
+    hash_ok && gpu_ok && open_ok && seek_ok && play_ok && cpu_ok && mem_ok && leak_ok
 }

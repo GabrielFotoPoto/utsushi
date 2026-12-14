@@ -35,6 +35,15 @@ pub const MAX_MEM_DELTA_MB: f64 = 10.0;
 pub const MAX_EXTRA_HANDLES_PER_SEEK: f64 = 0.02;
 pub const MAX_EXTRA_MEM_MB_PER_SEEK: f64 = 0.02;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaybackStats {
+    pub target_frames: usize,
+    pub decoded_frames: usize,
+    pub skipped_frames: usize,
+    pub missed_deadlines: usize,
+    pub fps: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SeekLeakStats {
     pub established_seeks: usize,
@@ -61,6 +70,20 @@ impl SeekLeakStats {
 pub fn cpu_within_threshold(ref_pct: f64, ac_pct: f64) -> bool {
     let delta = ac_pct - ref_pct;
     delta <= MAX_CPU_ABS_DELTA_PT || (ref_pct > 0.0 && delta / ref_pct <= MAX_CPU_REL_DELTA_RATIO)
+}
+
+/// Verifie le critere D2 / `docs/LOT-D10.md:92` en lecture cadencee a 60 i/s :
+/// toutes les images attendues sont decodees (0 image sautee) et aucune echeance de presentation
+/// a 60 i/s n'est manquee cote AppContainer (ni aucune image sautee ou echeance manquee
+/// supplementaire par rapport au temoin).
+pub fn playback_within_threshold(ref_play: &PlaybackStats, ac_play: &PlaybackStats) -> bool {
+    ref_play.target_frames > 0
+        && ac_play.target_frames == ref_play.target_frames
+        && ac_play.decoded_frames == ac_play.target_frames
+        && ac_play.skipped_frames == 0
+        && ac_play.skipped_frames <= ref_play.skipped_frames
+        && ac_play.missed_deadlines == 0
+        && ac_play.missed_deadlines <= ref_play.missed_deadlines
 }
 
 /// Verifie qu'AppContainer n'introduit pas de fuite lineaire de poignees ou de memoire
@@ -114,5 +137,28 @@ mod tests {
 
         let mem_leak_ac = SeekLeakStats { mem_delta_established_mb: 10.0, ..base };
         assert!(!seek_leak_within_threshold(&base, &mem_leak_ac));
+    }
+
+    #[test]
+    fn playback_threshold_rejects_missed_deadlines_and_skipped_frames() {
+        let ok = PlaybackStats {
+            target_frames: 180,
+            decoded_frames: 180,
+            skipped_frames: 0,
+            missed_deadlines: 0,
+            fps: 60.0,
+        };
+        assert!(playback_within_threshold(&ok, &ok));
+
+        // 58 i/s avec echeances manquees doit etre refuse meme si toutes les images sont decodees.
+        let late_ac = PlaybackStats { missed_deadlines: 1, fps: 58.5, ..ok };
+        assert!(!playback_within_threshold(&ok, &late_ac));
+        // Meme si ref manque aussi une echeance, ac qui manque une echeance ne tient pas 60 i/s.
+        assert!(!playback_within_threshold(&late_ac, &late_ac));
+
+        // Image sautee cote ac (EOF premature) doit etre refusee.
+        let skipped_ac = PlaybackStats { decoded_frames: 179, skipped_frames: 1, ..ok };
+        assert!(!playback_within_threshold(&ok, &skipped_ac));
+        assert!(!playback_within_threshold(&skipped_ac, &skipped_ac));
     }
 }
