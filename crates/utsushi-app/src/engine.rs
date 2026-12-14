@@ -131,7 +131,7 @@ pub enum Event {
     /// Fin du flux : la dernière image a été montrée.
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
-    Failed(UserError),
+    Failed { error: UserError, serial: u32 },
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
     Bitrate(Option<u32>),
@@ -139,6 +139,7 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Started {
+    pub serial: u32,
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
@@ -324,6 +325,8 @@ struct Play<C = Child> {
     seek: SeekState,
     /// Un seek est parti : on attend la première image (ou la fin) de la nouvelle époque.
     seeking: bool,
+    /// Un seek (ou recyclage) attend encore la première présentation réussie d'une image postérieure.
+    seek_pending_present: bool,
     /// Après un seek en pause : la première image est montrée quand même (on voit où l'on est).
     show_one: bool,
     /// Nombre d'images demandées en mode image par image (`StepFrame`, 2.9) encore à montrer.
@@ -534,6 +537,7 @@ impl Worker {
             started: false,
             seek: SeekState::new(),
             seeking: false,
+            seek_pending_present: false,
             show_one: false,
             pending_steps: 0,
             child_stepping: false,
@@ -579,7 +583,7 @@ impl Worker {
         let result = match play.child.next_event(wait) {
             None => Ok(()),
             Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
-            Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink),
+            Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink, *serial),
         }
         .map(|()| play.confirm_fences(renderer))
         .and_then(|()| play.present(renderer, sink, *serial, *origin))
@@ -593,7 +597,7 @@ impl Worker {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
             play.paused = true;
-            let seek_in_progress = play.seeking || play.seek.is_in_flight() || !play.seek.is_pool_ready();
+            let seek_in_progress = play.seek_in_progress();
             play.child
                 .handle_count()
                 .is_ok_and(|handles| should_recycle_decode_child(handles, RecyclePoint::Pause, seek_in_progress))
@@ -634,6 +638,7 @@ impl Worker {
         play.seek.on_recycle();
         play.eos = false;
         play.seeking = true;
+        play.seek_pending_present = true;
         play.show_one = false;
         play.pending_steps = 0;
         play.child_stepping = false;
@@ -677,7 +682,7 @@ impl Worker {
 
     fn fail(&mut self, kind: ErrorKind) {
         self.close_session();
-        (self.sink)(Event::Failed(UserError::new(kind)));
+        (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
     }
 
     fn fail_render(&mut self, error: &RenderError) {
@@ -686,7 +691,7 @@ impl Worker {
             // Le périphérique est perdu : le prochain fichier recrée le rendu.
             self.phase = Phase::Idle;
             self.renderer = None;
-            (self.sink)(Event::Failed(UserError::new(kind)));
+            (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
         } else {
             self.fail(kind);
         }
@@ -729,7 +734,17 @@ impl From<utsushi_process::SendError> for Stop {
 }
 
 impl<C: DecodeChild> Play<C> {
-    fn on_message(&mut self, message: Message, renderer: &mut impl VideoRenderer, sink: &Sink) -> Result<(), Stop> {
+    fn seek_in_progress(&self) -> bool {
+        self.seeking || self.seek_pending_present || self.seek.is_in_flight() || !self.seek.is_pool_ready()
+    }
+
+    fn on_message(
+        &mut self,
+        message: Message,
+        renderer: &mut impl VideoRenderer,
+        sink: &Sink,
+        serial: u32,
+    ) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
                 self.child.open(&self._file, 1, self.open_start_us)?;
@@ -737,7 +752,7 @@ impl<C: DecodeChild> Play<C> {
             }
             Message::PoolInit(pool) => self.on_pool(&pool, renderer),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
-                self.on_frame(Frame { slot, fence_val, pts_us }, renderer, sink)
+                self.on_frame(Frame { slot, fence_val, pts_us }, renderer, sink, serial)
             }
             Message::Eos { .. } => self.on_eos(renderer),
             // 2.16 : réponse à `Command::Stats`. `0` est « inconnu » sur le fil (C75), `None` à l'interface.
@@ -760,7 +775,13 @@ impl<C: DecodeChild> Play<C> {
         Ok(())
     }
 
-    fn on_frame(&mut self, frame: Frame, renderer: &mut impl VideoRenderer, sink: &Sink) -> Result<(), Stop> {
+    fn on_frame(
+        &mut self,
+        frame: Frame,
+        renderer: &mut impl VideoRenderer,
+        sink: &Sink,
+        serial: u32,
+    ) -> Result<(), Stop> {
         if self.seeking {
             self.seeking = false;
             if let Some(next) = self.seek.on_seek_landed() {
@@ -770,7 +791,7 @@ impl<C: DecodeChild> Play<C> {
             }
             self.show_one = self.paused;
         }
-        self.emit_started(sink);
+        self.emit_started(sink, serial);
         self.queue.push_back(frame);
         Ok(())
     }
@@ -782,6 +803,7 @@ impl<C: DecodeChild> Play<C> {
             if let Some(next) = self.seek.on_seek_landed() {
                 return self.begin_seek(next, renderer);
             }
+            self.seek_pending_present = false;
         }
         Ok(())
     }
@@ -842,6 +864,7 @@ impl<C: DecodeChild> Play<C> {
         self.ended_sent = false;
         self.pacer.reset();
         self.seeking = true;
+        self.seek_pending_present = true;
         self.show_one = false;
         self.pending_steps = 0;
         self.child_stepping = false;
@@ -907,6 +930,7 @@ impl<C: DecodeChild> Play<C> {
                         break;
                     }
                     self.queue.pop_front();
+                    self.seek_pending_present = false;
                     let announce_step = if self.show_one {
                         self.show_one = false;
                         false
@@ -921,24 +945,34 @@ impl<C: DecodeChild> Play<C> {
                 }
             }
         }
-        if self.eos && self.queue.is_empty() && !self.ended_sent && !self.seeking {
-            self.pending_steps = 0;
-            self.ended_sent = true;
-            sink(Event::Ended);
+        if self.eos && self.queue.is_empty() && !self.seeking {
+            self.seek_pending_present = false;
+            if !self.ended_sent {
+                self.pending_steps = 0;
+                self.ended_sent = true;
+                sink(Event::Ended);
+            }
         }
         Ok(())
     }
 
-    fn emit_started(&mut self, sink: &Sink) {
+    fn emit_started(&mut self, sink: &Sink, serial: u32) {
         if !self.started {
             self.started = true;
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
-            sink(Event::Started(Started { duration_us: self.duration_us, width, height, matrix, matrix_guessed }));
+            sink(Event::Started(Started {
+                serial,
+                duration_us: self.duration_us,
+                width,
+                height,
+                matrix,
+                matrix_guessed,
+            }));
         }
     }
 
     fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32, force_position: bool) {
-        self.emit_started(sink);
+        self.emit_started(sink, serial);
         let moved = self.last_position_sent.is_none_or(|last| (frame.pts_us - last).abs() >= POSITION_STEP_US);
         if moved || self.announce_position || force_position {
             self.announce_position = false;
@@ -1352,6 +1386,7 @@ mod recyclage_fils_tests {
             started: true,
             seek: SeekState::new(),
             seeking: false,
+            seek_pending_present: false,
             show_one: false,
             pending_steps: 0,
             child_stepping: false,
@@ -1431,7 +1466,7 @@ mod recyclage_fils_tests {
         assert!(renderer.preserved);
 
         // Arrivée de `PoolInit` du nouveau fils : envoi du message IPC `Seek` avec la cible, sans noir.
-        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink).expect("PoolInit");
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 9).expect("PoolInit");
         assert_eq!(play.child.sent, vec![Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 25_000_000 }]);
         assert_eq!(renderer.black_draws, 0, "aucun écran noir pendant le recyclage");
         assert!(renderer.preserved, "l'image préservée reste jusqu'à la première image réelle");
@@ -1441,6 +1476,7 @@ mod recyclage_fils_tests {
             Message::FrameReady { epoch: 2, slot: 0, fence_val: 1, pts_us: 25_000_000 },
             &mut renderer,
             &sink,
+            9,
         )
         .expect("FrameReady");
         play.present(&mut renderer, &sink, 9, Instant::now()).expect("present");
@@ -1461,14 +1497,15 @@ mod recyclage_fils_tests {
         };
         let mut renderer = FakeRenderer::new([Presented::Skipped, Presented::Yes], false);
 
-        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink).expect("PoolInit");
-        play.on_message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 }, &mut renderer, &sink)
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.on_message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 }, &mut renderer, &sink, 1)
             .expect("FrameReady 0");
 
         let origin = Instant::now();
         play.present(&mut renderer, &sink, 1, origin).expect("present 1 (Skipped)");
 
         let expected_started = Event::Started(Started {
+            serial: 1,
             duration_us: 60_000_000,
             width: 640,
             height: 360,
@@ -1489,9 +1526,59 @@ mod recyclage_fils_tests {
         assert_eq!(play.child.sent, vec![Message::FrameRelease { epoch: 1, slot: 0, fence_val: 1 }]);
 
         // La fenêtre est désormais visible : la trame suivante est présentée sans ré-émettre Started.
-        play.on_message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 200_000 }, &mut renderer, &sink)
-            .expect("FrameReady 1");
+        play.on_message(
+            Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 200_000 },
+            &mut renderer,
+            &sink,
+            1,
+        )
+        .expect("FrameReady 1");
         play.present(&mut renderer, &sink, 1, late_origin).expect("present 3 (Yes)");
         assert_eq!(*events.lock().expect("events"), vec![expected_started, Event::Position { us: 200_000, serial: 1 }]);
+    }
+
+    #[test]
+    fn given_seek_when_first_frame_is_skipped_and_paused_then_recycle_is_refused_until_presented() {
+        let mut play = test_play(FakeChild::default(), false);
+        play.last_position_sent = Some(5_000_000);
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        let mut renderer = FakeRenderer::new([Presented::Skipped, Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 3).expect("PoolInit");
+        play.request_seek(25_000_000, &mut renderer).expect("seek");
+        play.on_message(
+            Message::FrameReady { epoch: 2, slot: 0, fence_val: 1, pts_us: 25_000_000 },
+            &mut renderer,
+            &sink,
+            3,
+        )
+        .expect("FrameReady");
+
+        // Première présentation sautée (`Skipped`) puis pause : le seek n'est pas encore présenté.
+        let origin = Instant::now();
+        play.present(&mut renderer, &sink, 3, origin).expect("present Skipped");
+        play.paused = true;
+        assert!(
+            !should_recycle_decode_child(
+                DECODE_HANDLE_RECYCLE_THRESHOLD + 1,
+                RecyclePoint::Pause,
+                play.seek_in_progress(),
+            ),
+            "le recyclage doit être refusé tant que l'image post-seek n'a pas été présentée"
+        );
+
+        // Dès qu'une image post-seek est présentée, le recyclage redevient autorisé.
+        play.paused = false;
+        play.present(&mut renderer, &sink, 3, origin).expect("present Yes");
+        assert_eq!(play.last_shown_pts, Some(25_000_000));
+        assert!(should_recycle_decode_child(
+            DECODE_HANDLE_RECYCLE_THRESHOLD + 1,
+            RecyclePoint::Pause,
+            play.seek_in_progress(),
+        ));
     }
 }

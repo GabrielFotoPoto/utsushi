@@ -756,7 +756,7 @@ impl App {
             let effects = model.opening();
             (effects, model.seek_serial())
         };
-        self.opening.borrow_mut().begin(path.clone());
+        self.opening.borrow_mut().begin(path.clone(), serial);
         self.send(EngineCommand::Open { path, serial });
         self.apply(effects);
     }
@@ -825,10 +825,14 @@ impl App {
         self.leave_current();
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
-        self.opening.borrow_mut().clear();
         self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
-        let effects = self.model.borrow_mut().closed();
+        let (effects, serial) = {
+            let mut model = self.model.borrow_mut();
+            let effects = model.closed();
+            (effects, model.seek_serial())
+        };
+        self.opening.borrow_mut().close(serial);
         self.set_notice(None, None);
         self.sync_data();
         self.apply(effects);
@@ -846,8 +850,13 @@ impl App {
         let mut effects = Vec::new();
         match event {
             Event::Started(started) => {
+                let Some((path, resume)) =
+                    self.opening.borrow_mut().started(started.serial, &self.data.borrow(), started.duration_us)
+                else {
+                    return;
+                };
                 self.model.borrow_mut().started(started.duration_us);
-                let resume = self.on_file_started(started.duration_us);
+                self.on_file_started(path);
                 if let Some(target_us) = resume {
                     effects.extend(self.model.borrow_mut().seek_absolute(target_us));
                 }
@@ -865,7 +874,7 @@ impl App {
                 }
             }
             Event::Position { us, serial } => {
-                if self.opening.borrow_mut().presented(&mut self.data.borrow_mut(), unix_now()) {
+                if self.opening.borrow_mut().presented(serial, &mut self.data.borrow_mut(), unix_now()) {
                     self.sync_data();
                 }
                 effects.extend(self.model.borrow_mut().position(us, serial));
@@ -879,7 +888,10 @@ impl App {
                 }
                 effects.extend(ended);
             }
-            Event::Failed(error) => {
+            Event::Failed { error, serial } => {
+                if !self.opening.borrow().accepts_failure(serial) {
+                    return;
+                }
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
@@ -907,13 +919,11 @@ impl App {
     /// est rendue (C25). L'inscription aux récents attend la première image réellement présentée (`Event::Position`).
     /// Rien n'est écrit si la reprise ou les récents sont coupés, en mode privé ou tant que les préférences illisibles
     /// attendent la décision (C26, C32).
-    fn on_file_started(&self, duration_us: i64) -> Option<i64> {
-        let (path, target) = self.opening.borrow_mut().started(&self.data.borrow(), duration_us)?;
+    fn on_file_started(&self, path: PathBuf) {
         self.file.borrow_mut().started(path.clone());
         self.refresh_file_excluded();
         *self.current.borrow_mut() = Some(path);
         self.sync_data();
-        target
     }
 
     fn refresh_file_excluded(&self) {
@@ -1694,32 +1704,53 @@ impl App {
 }
 
 /// Suivi du fichier en cours d'ouverture avant son inscription aux récents :
-/// - `Started` débloque la fenêtre vidéo et lit la reprise ;
-/// - la première image présentée (`Position`) inscrit le fichier aux récents une seule fois ;
-/// - un échec (`Failed`), une fermeture ou une autre ouverture avant présentation annule l'inscription.
+/// - `Started` débloque la fenêtre vidéo et lit la reprise si son `serial` correspond à l'ouverture en cours ;
+/// - la première image présentée (`Position`) inscrit le fichier aux récents une seule fois si son `serial` appartient
+///   à cette ouverture ;
+/// - un échec (`Failed` de la session courante), une fermeture ou une autre ouverture avant présentation annule
+///   l'inscription.
 #[derive(Default)]
 struct Opening {
-    pending: Option<PathBuf>,
-    pending_recent: Option<PathBuf>,
+    session_serial: u32,
+    pending: Option<(PathBuf, u32)>,
+    pending_recent: Option<(PathBuf, u32)>,
 }
 
 impl Opening {
-    fn begin(&mut self, path: PathBuf) {
-        self.pending = Some(path);
+    fn begin(&mut self, path: PathBuf, serial: u32) {
+        self.session_serial = serial;
+        self.pending = Some((path, serial));
         self.pending_recent = None;
     }
 
-    fn started(&mut self, data: &Data, duration_us: i64) -> Option<(PathBuf, Option<i64>)> {
-        let path = self.pending.take()?;
+    fn started(&mut self, serial: u32, data: &Data, duration_us: i64) -> Option<(PathBuf, Option<i64>)> {
+        let (_, expected) = self.pending.as_ref()?;
+        if *expected != serial {
+            return None;
+        }
+        let (path, expected) = self.pending.take()?;
         let target = data.resume_target(&path, duration_us);
-        self.pending_recent = Some(path.clone());
+        self.pending_recent = Some((path.clone(), expected));
         Some((path, target))
     }
 
-    fn presented(&mut self, data: &mut Data, now: u64) -> bool {
-        let Some(path) = self.pending_recent.take() else { return false };
+    fn presented(&mut self, serial: u32, data: &mut Data, now: u64) -> bool {
+        let Some((_, expected)) = self.pending_recent.as_ref() else { return false };
+        if serial < *expected {
+            return false;
+        }
+        let Some((path, _)) = self.pending_recent.take() else { return false };
         data.note_presented(&path, now);
         true
+    }
+
+    fn accepts_failure(&self, serial: u32) -> bool {
+        serial >= self.session_serial
+    }
+
+    fn close(&mut self, serial: u32) {
+        self.session_serial = serial;
+        self.clear();
     }
 
     fn clear(&mut self) {
@@ -1757,7 +1788,7 @@ mod tests {
     use utsushi_render::Matrix;
 
     fn started(guessed: bool, matrix: Matrix) -> Started {
-        Started { duration_us: 1, width: 1920, height: 1080, matrix, matrix_guessed: guessed }
+        Started { serial: 1, duration_us: 1, width: 1920, height: 1080, matrix, matrix_guessed: guessed }
     }
 
     #[test]
@@ -1818,8 +1849,8 @@ mod tests {
         let path = PathBuf::from(r"C:\Videos\ZZ-TEST-echec-rendu.mp4");
 
         let mut opening = Opening::default();
-        opening.begin(path);
-        assert!(opening.started(&data, 60_000_000).is_some());
+        opening.begin(path, 1);
+        assert!(opening.started(1, &data, 60_000_000).is_some());
         // Échec du premier rendu (`Event::Failed`) avant toute image présentée.
         opening.clear();
 
@@ -1835,15 +1866,75 @@ mod tests {
         let path = PathBuf::from(r"C:\Videos\ZZ-TEST-rendu-ok.mp4");
 
         let mut opening = Opening::default();
-        opening.begin(path.clone());
-        assert!(opening.started(&data, 60_000_000).is_some());
+        opening.begin(path.clone(), 1);
+        assert!(opening.started(1, &data, 60_000_000).is_some());
         assert!(data.recents().is_empty(), "pas encore dans les récents avant la première image présentée");
-        assert!(opening.presented(&mut data, 1_700_000_002));
-        assert!(!opening.presented(&mut data, 1_700_000_003), "inscription aux récents une seule fois par ouverture");
+        assert!(opening.presented(1, &mut data, 1_700_000_002));
+        assert!(
+            !opening.presented(1, &mut data, 1_700_000_003),
+            "inscription aux récents une seule fois par ouverture"
+        );
 
         let recents = data.recents();
         assert_eq!(recents.len(), 1);
         assert_eq!(recents[0].path, path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_late_started_and_position_of_file_a_after_opening_b_then_only_b_is_in_recents() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-recents-serial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        let path_a = PathBuf::from(r"C:\Videos\ZZ-TEST-fichier-a.mp4");
+        let path_b = PathBuf::from(r"C:\Videos\ZZ-TEST-fichier-b.mp4");
+
+        let mut opening = Opening::default();
+        opening.begin(path_a, 1);
+        opening.begin(path_b.clone(), 2);
+
+        // `Started` et `Position` tardifs de A (serial 1) : ignorés, B reste en attente.
+        assert_eq!(opening.started(1, &data, 60_000_000), None);
+        assert!(!opening.presented(1, &mut data, 1_700_000_001));
+        assert!(data.recents().is_empty());
+
+        // `Started` de B (serial 2) : consomme B, puis une `Position` tardive de A (serial 1) est encore ignorée.
+        assert_eq!(opening.started(2, &data, 90_000_000), Some((path_b.clone(), None)));
+        assert!(!opening.presented(1, &mut data, 1_700_000_002));
+        assert!(data.recents().is_empty());
+
+        // `Position` de B (serial 2) : inscrit B seul, avec le bon chemin.
+        assert!(opening.presented(2, &mut data, 1_700_000_003));
+        assert!(!opening.presented(2, &mut data, 1_700_000_004));
+        let recents = data.recents();
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].path, path_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_stale_failed_or_resume_seek_then_session_serial_filters_stale_only() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-recents-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        let path_a = PathBuf::from(r"C:\Videos\ZZ-TEST-stale-a.mp4");
+        let path_b = PathBuf::from(r"C:\Videos\ZZ-TEST-resume-b.mp4");
+
+        let mut opening = Opening::default();
+        opening.begin(path_a, 1);
+        opening.begin(path_b.clone(), 2);
+        assert!(!opening.accepts_failure(1), "un Failed tardif de A ne doit pas annuler B");
+        assert!(opening.accepts_failure(2), "un Failed de B est accepté");
+
+        assert_eq!(opening.started(2, &data, 90_000_000), Some((path_b.clone(), None)));
+        // Reprise automatique émet un seek (serial 3) avant la première présentation de B.
+        assert!(opening.presented(3, &mut data, 1_700_000_005));
+        assert_eq!(data.recents().len(), 1);
+        assert_eq!(data.recents()[0].path, path_b);
+
+        // Après fermeture (serial 4), un Failed tardif de B (serial 3) est ignoré.
+        opening.close(4);
+        assert!(!opening.accepts_failure(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

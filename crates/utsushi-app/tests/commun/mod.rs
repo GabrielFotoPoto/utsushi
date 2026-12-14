@@ -195,11 +195,11 @@ pub fn is_started(event: &Event) -> bool {
 }
 
 pub fn is_failed(event: &Event) -> bool {
-    matches!(event, Event::Failed(_))
+    matches!(event, Event::Failed { .. })
 }
 
 pub fn failure_kind(events: &[Event]) -> Option<utsushi_ui::ErrorKind> {
-    events.iter().rev().find_map(|e| if let Event::Failed(error) = e { Some(error.kind) } else { None })
+    events.iter().rev().find_map(|e| if let Event::Failed { error, .. } = e { Some(error.kind) } else { None })
 }
 
 /// Un nom d'exécutable de décodage unique pour ce test.
