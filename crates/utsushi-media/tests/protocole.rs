@@ -128,16 +128,15 @@ fn after_handshake() -> (Child, std::process::ChildStdin, std::process::ChildStd
 /// (code 1) : « non pris en charge » jusqu'à 2.14.
 #[test]
 fn given_a_reserved_message_when_read_then_error_not_supported_and_exit() {
-    for reserved in [Message::Rate { epoch: 1, rate_permille: 1000 }] {
-        let (child, mut input, mut output) = after_handshake();
-        write_message(&mut input, &reserved).unwrap();
-        assert_eq!(
-            read_message(&mut output).unwrap(),
-            Some(Message::Error { code: ErrorCode::NotSupported }),
-            "{reserved:?}"
-        );
-        assert_eq!(exit_code(child), 1);
-    }
+    let reserved = Message::Rate { epoch: 1, rate_permille: 1000 };
+    let (child, mut input, mut output) = after_handshake();
+    write_message(&mut input, &reserved).unwrap();
+    assert_eq!(
+        read_message(&mut output).unwrap(),
+        Some(Message::Error { code: ErrorCode::NotSupported }),
+        "{reserved:?}"
+    );
+    assert_eq!(exit_code(child), 1);
 }
 
 /// C69 (côté décodeur). GIVEN un `Step` avant l'`Open` WHEN le décodeur le lit THEN il répond `Error(Internal)` et
