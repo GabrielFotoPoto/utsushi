@@ -802,6 +802,7 @@ impl<R: Read + Seek> Prober<R> {
         let mut title = Title::default();
         let mut sample = None;
         let mut seen_minf = false;
+        let mut minf = None;
         let mut pos = mdia.payload_start;
         while let Some(child) = self.next_box(&mut pos, mdia.end)? {
             match &child.kind {
@@ -821,10 +822,15 @@ impl<R: Read + Seek> Prober<R> {
                 }
                 b"minf" => {
                     only_once(&mut seen_minf)?;
-                    sample = self.parse_minf(&child)?;
+                    minf = Some(child);
                 }
                 _ => {}
             }
+        }
+        // La description d'image n'a de sens que pour une piste vidéo : lue sur une piste audio, l'entrée `mp4a`
+        // (36 octets de champs, pas 86) ferait chercher `pasp` au milieu de `esds`.
+        if let (TrackKind::Video, Some(minf)) = (track_kind(handler), minf) {
+            sample = self.parse_minf(&minf)?;
         }
         Ok(Media { kind: track_kind(handler), language, title, sample })
     }
