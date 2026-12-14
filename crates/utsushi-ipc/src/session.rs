@@ -121,7 +121,7 @@ impl Session {
             Message::Open { epoch, .. } => self.send_open(*epoch),
             Message::Seek { epoch, .. } => self.send_seek(*epoch),
             Message::Step { epoch } | Message::Stats { epoch } | Message::Rate { epoch, .. } => {
-                self.send_reserved(msg, *epoch)
+                self.send_in_epoch(msg, *epoch)
             }
             Message::FrameRelease { epoch, slot, fence_val } => self.send_release(*epoch, *slot, *fence_val),
             Message::Hello { role: Role::Main } => Err(self.out_of_sequence(msg)),
@@ -277,9 +277,9 @@ impl Session {
         Ok(())
     }
 
-    /// `Step`, `Rate` (réservés, le fils les refuse tant qu'il ne les exécute pas) et `Stats` (débit, 2.16,
-    /// répondu par `StatsReply`) : en cours de lecture, sous l'époque courante.
-    fn send_reserved(&self, msg: &Message, epoch: u32) -> Result<(), IpcError> {
+    /// `Step` (image par image, 2.9), `Rate` (réservé, le fils le refuse tant qu'il ne l'exécute pas) et `Stats`
+    /// (débit, 2.16, répondu par `StatsReply`) : en cours de lecture, sous l'époque courante.
+    fn send_in_epoch(&self, msg: &Message, epoch: u32) -> Result<(), IpcError> {
         if !self.is_streaming() {
             return Err(self.out_of_sequence(msg));
         }

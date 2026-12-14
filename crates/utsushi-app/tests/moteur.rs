@@ -337,6 +337,119 @@ fn given_a_color_matrix_chosen_in_the_preferences_when_files_are_played_then_it_
     assert!(!third.matrix_guessed, "la matrice est déclarée par le flux");
 }
 
+// --- 2.9 : image par image vers l'avant (C66, C67, C68) -------------------------------------------------------------
+
+/// Attend la position de l'unique image montrée par un `StepFrame`, puis vérifie que le moteur reste immobile.
+fn step_once(harness: &mut Harness) -> i64 {
+    harness.engine.send(Command::StepFrame);
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. } | Event::Ended | Event::Failed(_)));
+    match events.last() {
+        Some(Event::Position { us, .. }) => *us,
+        other => panic!("une position d'image était attendue, reçu {other:?}"),
+    }
+}
+
+/// C66. GIVEN une vidéo en pause WHEN `StepFrame` est répété 10 fois THEN exactement 10 images consécutives sont
+/// affichées (`pts` strictement croissants), sans saut ni doublon, et le lecteur reste en pause après chacune.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_paused_video_when_step_frame_is_repeated_ten_times_then_ten_consecutive_frames_are_shown() {
+    let mut harness = Harness::new();
+    play(&mut harness, SHORT);
+    harness.engine.send(Command::Pause);
+    // Vider les annonces déjà en route avant la pause, puis se caler au début pour connaître le numéro de chaque image.
+    harness.collect(Duration::from_millis(300));
+    harness.seek(0);
+    let first = positions(&harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. })))[0];
+    assert_eq!(first, 0);
+    assert!(positions(&harness.collect(Duration::from_millis(300))).is_empty(), "immobile en pause");
+
+    let mut seen = Vec::with_capacity(10);
+    for i in 1..=10u32 {
+        let pts = step_once(&mut harness);
+        let expected = SHORT.frame_time_us(i);
+        assert!(pts.abs_diff(expected) < 500, "pas {i} : pts {pts}, attendu {expected} (liste : {seen:?})");
+        seen.push(pts);
+    }
+    assert_eq!(seen.len(), 10);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "pts non strictement croissants : {seen:?}");
+    // Le lecteur reste en pause après les 10 pas ; `Resume` repart normalement en lecture libre.
+    assert!(positions(&harness.collect(Duration::from_millis(500))).is_empty(), "toujours en pause après 10 pas");
+    harness.engine.send(Command::Resume);
+    let resumed = positions(&harness.collect(Duration::from_millis(1200)));
+    assert!(!resumed.is_empty() && resumed[0] > *seen.last().unwrap(), "reprise après image par image : {resumed:?}");
+}
+
+/// C67. GIVEN la dernière image WHEN `StepFrame` est répété THEN rien ne change et aucune erreur n'est affichée.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_the_last_frame_when_step_frame_is_repeated_then_nothing_changes_and_no_error_is_raised() {
+    let mut harness = Harness::new();
+    play(&mut harness, SHORT);
+    harness.engine.send(Command::Pause);
+    harness.collect(Duration::from_millis(300));
+    // Se placer à 3 images de la fin (image 297 sur 0..299), puis avancer pas à pas jusqu'à la dernière image (299).
+    harness.seek(SHORT.frame_time_us(297));
+    let start = positions(&harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. })))[0];
+    assert!(start.abs_diff(SHORT.frame_time_us(297)) < 500, "départ {start}");
+    let f298 = step_once(&mut harness);
+    let f299 = step_once(&mut harness);
+    assert!(f298.abs_diff(SHORT.frame_time_us(298)) < 500 && f299.abs_diff(SHORT.frame_time_us(299)) < 500);
+
+    // Le pas suivant découvre la fin du flux (`Ended`) sans changer d'image ; les répétitions suivantes ne produisent
+    // ni position, ni erreur.
+    for _ in 0..4 {
+        harness.engine.send(Command::StepFrame);
+    }
+    let after = harness.collect(Duration::from_millis(800));
+    assert!(positions(&after).is_empty(), "aucune nouvelle image après la dernière : {after:?}");
+    assert!(failure_kind(&after).is_none(), "aucune erreur sur la dernière image : {after:?}");
+}
+
+/// C68. GIVEN une lecture en cours WHEN `StepFrame` est déclenché THEN la lecture se met en pause puis avance d'une
+/// seule image.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_playing_video_when_step_frame_is_triggered_then_playback_pauses_and_advances_by_one_frame() {
+    let mut harness = Harness::new();
+    play(&mut harness, LONG);
+    let before = positions(&harness.collect(Duration::from_millis(700)));
+    let stepped = step_once(&mut harness);
+    if let Some(&last_before) = before.last() {
+        assert!(stepped > last_before, "l'image du pas ({stepped}) doit suivre la dernière annoncée ({last_before})");
+    }
+    // Reste en pause ensuite : aucune position de plus pendant une seconde.
+    let quiet = harness.collect(Duration::from_secs(1));
+    assert!(positions(&quiet).is_empty(), "la lecture ne s'est pas arrêtée après le pas : {quiet:?}");
+    assert!(failure_kind(&quiet).is_none());
+}
+
+/// C68, C69. GIVEN une lecture en cours et un seek en vol WHEN `StepFrame` arrive pendant le seek THEN la lecture
+/// passe en pause sans émettre de `Step` pendant le seek : seule l'image cible est montrée et la vidéo reste en pause.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_seek_in_flight_while_playing_when_step_frame_arrives_then_playback_pauses_at_the_target() {
+    let mut harness = Harness::new();
+    play(&mut harness, LONG);
+    harness.collect(Duration::from_millis(500));
+    let target = seconds(8);
+    harness.seek(target);
+    let seek_serial = harness.serial();
+    harness.engine.send(Command::StepFrame);
+
+    let events = harness.collect(Duration::from_millis(1500));
+    assert!(failure_kind(&events).is_none(), "aucune erreur pendant le seek : {events:?}");
+    let after_seek: Vec<i64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Position { us, serial } if *serial == seek_serial => Some(*us),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after_seek.len(), 1, "la lecture devait rester en pause à la cible du seek : {after_seek:?}");
+    assert!((target..=target + 100_000).contains(&after_seek[0]), "{after_seek:?}");
+}
+
 // --- 2.16 : indicateur de débit (C74, C75) ---------------------------------------------------------------------
 
 #[test]

@@ -101,6 +101,8 @@ pub enum Effect {
     /// Inverse « toujours au-dessus » : le réglage est dans les préférences, que le modèle ne connaît pas
     /// (sous-lot 2.6, C88). Le programme lit la valeur, l'inverse, l'enregistre et applique le niveau de fenêtre.
     ToggleAlwaysOnTop,
+    /// Avancer d'une image puis rester en pause (sous-lot 2.9, C66 à C68).
+    StepFrame,
     /// Quitter le lecteur à la fin de la lecture (2.5, C60) : fermeture normale, ressources libérées.
     Quit,
     /// Démarre ou arrête le sondage du débit vidéo, une fois par seconde (2.16, C74) ; `bool` est le nouvel état
@@ -514,6 +516,7 @@ impl Model {
                 self.remaining = !self.remaining;
                 Vec::new()
             }
+            ActionId::StepFrame => self.step_frame(),
             ActionId::Start => self.seek_to(0),
             ActionId::End => self.seek_to(self.last_target()),
             ActionId::ToggleFullscreen => {
@@ -886,6 +889,16 @@ impl Model {
         }
         self.wants_playing = !self.wants_playing;
         vec![if self.wants_playing { Effect::Resume } else { Effect::Pause }]
+    }
+
+    /// Image suivante (sous-lot 2.9, C66 à C68) : met en pause si la lecture avançait, puis demande une image. Sur la
+    /// dernière image (`ended`), rien ne change et aucune erreur n'est affichée (C67).
+    fn step_frame(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() || self.ended {
+            return Vec::new();
+        }
+        self.wants_playing = false;
+        vec![Effect::StepFrame]
     }
 
     fn seek_by(&mut self, delta_us: i64) -> Vec<Effect> {
@@ -1851,5 +1864,52 @@ mod tests {
         assert!(osds(&m.perform(ActionId::Start)).is_empty());
         assert!(osds(&m.perform(ActionId::End)).is_empty());
         assert!(osds(&m.seek_absolute(10_000_000)).is_empty(), "le curseur de position n'a pas de retour");
+    }
+
+    // --- 2.9 : image par image vers l'avant (C66, C67, C68) ---
+
+    #[test]
+    fn given_a_playing_video_when_step_frame_is_triggered_then_it_pauses_and_steps_by_one_frame() {
+        // C68 : en cours de lecture, l'action met en pause puis avance d'une image.
+        let mut m = playing_model();
+        assert!(m.is_playing());
+        let effects = m.handle(Input::Key(KeyCode::Right, Modifiers::CTRL), t(0));
+        assert_eq!(effects, [Effect::StepFrame]);
+        assert!(!m.is_playing(), "la lecture passe en pause");
+        assert_eq!(m.status(), Status::Paused);
+    }
+
+    #[test]
+    fn given_a_paused_video_when_step_frame_is_repeated_then_it_stays_paused_and_emits_step_each_time() {
+        // C66 : en pause, chaque appel émet un pas et garde la pause.
+        let mut m = playing_model();
+        m.perform(ActionId::PlayPause);
+        assert!(!m.is_playing());
+        for _ in 0..10 {
+            assert_eq!(m.perform(ActionId::StepFrame), [Effect::StepFrame]);
+            assert!(!m.is_playing());
+        }
+    }
+
+    #[test]
+    fn given_an_ended_video_when_step_frame_is_repeated_then_nothing_changes_and_no_error_is_shown() {
+        // C67 : sur la dernière image (`ended`), rien ne change et aucune erreur n'est affichée.
+        let mut m = playing_model();
+        m.ended();
+        assert!(m.is_ended());
+        for _ in 0..3 {
+            assert_eq!(m.perform(ActionId::StepFrame), []);
+            assert!(m.is_ended());
+            assert!(m.error().is_none());
+            assert_eq!(m.position_us(), DURATION);
+        }
+    }
+
+    #[test]
+    fn given_no_interactive_video_when_step_frame_is_triggered_then_nothing_happens() {
+        assert_eq!(model().perform(ActionId::StepFrame), []);
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert_eq!(m.perform(ActionId::StepFrame), []);
     }
 }

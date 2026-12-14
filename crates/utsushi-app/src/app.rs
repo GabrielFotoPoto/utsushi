@@ -690,6 +690,7 @@ impl App {
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
+                Effect::StepFrame => self.send(EngineCommand::StepFrame),
                 Effect::Seek { target_us, serial } => self.send(EngineCommand::Seek { target_us, serial }),
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::OpenPreferences => {

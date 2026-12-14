@@ -12,6 +12,7 @@ Sous-lot 1.4 du [lot 1](LOT-1.md) (issue #43). Code : `crates/utsushi-media`, bi
 | Image | copie **sur le GPU** la zone affichée vers un emplacement libre (aucun `Map`, le processeur ne voit jamais un pixel), signale la fence, annonce `FrameReady` (fence strictement croissante, toutes époques confondues) | `gpu.rs`, `decoder.rs` |
 | Pool plein | plus d'emplacement libre : le décodeur attend un `FrameRelease` ou un `Seek` (le délai d'image du principal est alors suspendu, C13) | `decoder.rs` |
 | Seek | message `Seek` (époque supérieure, mode, cible) : **le lecteur est recréé**, tous les emplacements sont rendus. Mode précis : les images antérieures à la cible que le lecteur décode depuis l'image clé précédente sont **jetées** (C3). Mode image clé : rien n'est jeté, la première image est l'image clé qui précède la cible (2.1, C45) | `decoder.rs`, `source.rs` |
+| Image par image | message `Step` (époque courante, 2.9) : le décodeur livre **une** image puis attend un autre `Step` ou un `Seek` ; à la fin du flux, sans effet ni erreur (C67) ; avant `Open` ou d'une autre époque, `Error(Internal)` puis arrêt (C69) | `decoder.rs` |
 | Fin | `Eos` ; le lecteur est libéré aussitôt ; un seek ultérieur rejoue. Un seek après la fin de la vidéo donne `Eos` sans image, pas une erreur | `decoder.rs`, `source.rs` |
 | Faute | un seul `Error { code }` typé, puis arrêt (code de sortie 1). Aucun texte, chemin ni code brut ne sort du processus | `error.rs`, `decoder.rs` |
 | Principal parti | tube fermé ou trame illisible : arrêt silencieux (code 0) | `decoder.rs` |

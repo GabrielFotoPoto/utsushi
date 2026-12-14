@@ -55,6 +55,8 @@ pub enum ActionId {
     CloseGoto,
     /// Bascule du temps de droite : durée ou temps restant (2.3, affichage seulement).
     ToggleRemaining,
+    /// Image suivante : avance d'une image puis reste en pause (sous-lot 2.9, C66 à C68).
+    StepFrame,
     /// Repère A de la boucle A-B, à la position courante (2.5, C57).
     SetMarkerA,
     /// Repère B de la boucle A-B, à la position courante (2.5, C57, C58).
@@ -79,7 +81,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 40] = [
+    pub const ALL: [ActionId; 41] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -109,6 +111,7 @@ impl ActionId {
         ActionId::GotoTime,
         ActionId::CloseGoto,
         ActionId::ToggleRemaining,
+        ActionId::StepFrame,
         ActionId::SetMarkerA,
         ActionId::SetMarkerB,
         ActionId::ClearMarkers,
@@ -154,6 +157,7 @@ impl ActionId {
             ActionId::GotoTime => "goto-time",
             ActionId::CloseGoto => "close-goto",
             ActionId::ToggleRemaining => "toggle-remaining",
+            ActionId::StepFrame => "step-frame",
             ActionId::SetMarkerA => "set-marker-a",
             ActionId::SetMarkerB => "set-marker-b",
             ActionId::ClearMarkers => "clear-markers",
@@ -420,7 +424,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 44] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 45] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -447,6 +451,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 44] = [
     ("Ctrl+Shift+Left", Context::Always, "back-long"),
     ("Ctrl+T", Context::Always, "goto-time"),
     ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
+    ("Ctrl+Right", Context::Always, "step-frame"),
     ("Escape", Context::GotoShown, "close-goto"),
     ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
@@ -1060,5 +1065,16 @@ mod tests {
                 && name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
             assert!(well_formed, "{name:?}");
         }
+    }
+
+    // --- Sous-lot 2.9 : image par image vers l'avant (C76) -------------------------------------------------------------
+
+    #[test]
+    fn given_the_step_frame_action_when_the_table_is_read_then_ctrl_right_is_bound_with_a_stable_name() {
+        let table = table();
+        let none = state(false, false);
+        assert_eq!(table.resolve(Input::Key(KeyCode::Right, Modifiers::CTRL), none), Some(ActionId::StepFrame));
+        assert_eq!(ActionId::StepFrame.name(), "step-frame");
+        assert_eq!(ActionId::from_name("step-frame"), Some(ActionId::StepFrame));
     }
 }

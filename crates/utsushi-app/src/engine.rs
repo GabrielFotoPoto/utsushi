@@ -56,6 +56,8 @@ pub enum Command {
     },
     Pause,
     Resume,
+    /// Avancer d'une image puis rester en pause (sous-lot 2.9, C66 à C68).
+    StepFrame,
     Seek {
         target_us: i64,
         serial: u32,
@@ -84,6 +86,7 @@ impl std::fmt::Debug for Command {
             Self::Open { serial, .. } => f.debug_struct("Open").field("serial", serial).finish_non_exhaustive(),
             Self::Pause => f.write_str("Pause"),
             Self::Resume => f.write_str("Resume"),
+            Self::StepFrame => f.write_str("StepFrame"),
             Self::Seek { target_us, serial } => {
                 f.debug_struct("Seek").field("target_us", target_us).field("serial", serial).finish()
             }
@@ -202,6 +205,12 @@ struct Play {
     seeking: bool,
     /// Après un seek en pause : la première image est montrée quand même (on voit où l'on est).
     show_one: bool,
+    /// Nombre d'images demandées en mode image par image (`StepFrame`, 2.9) encore à montrer.
+    pending_steps: u32,
+    /// Le fils de décodage a reçu au moins un `Step` sous l'époque courante : il est arrêté après sa dernière image.
+    child_stepping: bool,
+    /// Horodatage de la dernière image montrée sous l'époque courante (sert à relancer la lecture après le pas à pas).
+    last_shown_pts: Option<i64>,
     last_position_sent: Option<i64>,
     announce_position: bool,
     /// Plus haute fence que le GPU a atteinte et que le superviseur connaît (C13).
@@ -276,9 +285,13 @@ impl Worker {
                 }
             }
             Command::Resume => {
-                if let Phase::Playing(play) = &mut self.phase {
-                    play.paused = false;
-                    play.pacer.reset();
+                if let Err(kind) = self.request_resume() {
+                    self.fail(kind);
+                }
+            }
+            Command::StepFrame => {
+                if let Err(kind) = self.request_step() {
+                    self.fail(kind);
                 }
             }
             Command::Rate(percent) => {
@@ -395,6 +408,9 @@ impl Worker {
             gate: SeekGate::new(),
             seeking: false,
             show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
             last_position_sent: None,
             announce_position: false,
             confirmed_fence: 0,
@@ -449,6 +465,16 @@ impl Worker {
     fn request_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
         let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
         play.request_seek(target_us, renderer).map_err(Stop::kind)
+    }
+
+    fn request_step(&mut self) -> Result<(), ErrorKind> {
+        let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
+        play.request_step().map_err(Stop::kind)
+    }
+
+    fn request_resume(&mut self) -> Result<(), ErrorKind> {
+        let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
+        play.request_resume(renderer).map_err(Stop::kind)
     }
 
     /// Demande le débit vidéo courant (2.16) ; sans effet tant que le pool n'est pas annoncé.
@@ -587,6 +613,43 @@ impl Play {
         }
     }
 
+    /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
+    /// déjà l'image suivante, elle est consommée tout de suite (et un premier `Step` fige le décodeur pour qu'il ne
+    /// remplisse plus le pool en pause) ; sinon un `Step` demande au décodeur de livrer l'image suivante. Jamais de
+    /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
+    fn request_step(&mut self) -> Result<(), Stop> {
+        self.paused = true;
+        if !self.pool_ready || self.seeking {
+            return Ok(());
+        }
+        if self.eos && self.queue.is_empty() {
+            return Ok(());
+        }
+        let queued = u32::try_from(self.queue.len()).unwrap_or(u32::MAX);
+        let covered = self.pending_steps.saturating_add(u32::from(self.show_one));
+        let need_decode = queued <= covered;
+        self.pending_steps = self.pending_steps.saturating_add(1);
+        if !self.eos && (need_decode || !self.child_stepping) {
+            self.child.send(Message::Step { epoch: self.epoch })?;
+            self.child_stepping = true;
+        }
+        Ok(())
+    }
+
+    /// Reprend la lecture libre. Si le décodeur a été figé en mode image par image (`Step`), un `Seek` précis à
+    /// `last_shown_pts + 1` microseconde rouvre la lecture libre juste après l'image affichée.
+    fn request_resume(&mut self, renderer: &mut Renderer) -> Result<(), Stop> {
+        self.paused = false;
+        self.pending_steps = 0;
+        self.show_one = false;
+        self.pacer.reset();
+        if self.child_stepping && self.pool_ready && !self.eos {
+            let resume_at = self.last_shown_pts.map_or(0, |pts| pts.saturating_add(1).max(0));
+            return self.request_seek(resume_at, renderer);
+        }
+        Ok(())
+    }
+
     /// Abandonne les textures tenues puis demande la nouvelle position au décodeur (C3 : il jette ses images
     /// antérieures à la cible, et le principal jette celles de l'époque précédente).
     fn begin_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
@@ -600,6 +663,9 @@ impl Play {
         self.pacer.reset();
         self.seeking = true;
         self.show_one = false;
+        self.pending_steps = 0;
+        self.child_stepping = false;
+        self.last_shown_pts = None;
         self.announce_position = true;
         Ok(())
     }
@@ -634,7 +700,8 @@ impl Play {
 
     fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
         while let Some(frame) = self.queue.front().copied() {
-            if self.paused && !self.show_one {
+            let stepping = self.paused && (self.show_one || self.pending_steps > 0);
+            if self.paused && !stepping {
                 break;
             }
             let decision = if self.paused {
@@ -652,26 +719,36 @@ impl Play {
                 Decision::Show => {
                     self.queue.pop_front();
                     renderer.show(frame.slot, frame.fence_val)?;
-                    self.show_one = false;
-                    self.after_show(frame, sink, serial);
+                    let announce_step = if self.show_one {
+                        self.show_one = false;
+                        false
+                    } else if self.pending_steps > 0 {
+                        self.pending_steps -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    self.last_shown_pts = Some(frame.pts_us);
+                    self.after_show(frame, sink, serial, announce_step);
                 }
             }
         }
         if self.eos && self.queue.is_empty() && !self.ended_sent && !self.seeking {
+            self.pending_steps = 0;
             self.ended_sent = true;
             sink(Event::Ended);
         }
         Ok(())
     }
 
-    fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32) {
+    fn after_show(&mut self, frame: Frame, sink: &Sink, serial: u32, force_position: bool) {
         if !self.started {
             self.started = true;
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
             sink(Event::Started(Started { duration_us: self.duration_us, width, height, matrix, matrix_guessed }));
         }
         let moved = self.last_position_sent.is_none_or(|last| (frame.pts_us - last).abs() >= POSITION_STEP_US);
-        if moved || self.announce_position {
+        if moved || self.announce_position || force_position {
             self.announce_position = false;
             self.last_position_sent = Some(frame.pts_us);
             sink(Event::Position { us: frame.pts_us, serial });

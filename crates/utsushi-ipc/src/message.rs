@@ -107,7 +107,7 @@ wire_enum! {
         GpuSharingUnsupported = 5,
         LimitExceeded = 6,
         Internal = 7,
-        /// Commande que le fils ne sait pas encore exécuter (`Step`, `Rate` réservés).
+        /// Commande que le fils ne sait pas encore exécuter (`Rate` réservé).
         NotSupported = 8,
         /// Extension système codec absente confirmée (ex. HEVC, AV1, VP9, MPEG-2 ; sans téléchargement auto, D-F6).
         SystemExtensionMissing = 9,
@@ -334,7 +334,8 @@ pub enum Message {
         mode: SeekMode,
         target_us: i64,
     },
-    /// Réservé (2.9, image par image) : le décodage répond `Error(NotSupported)` tant qu'il n'est pas pris en charge.
+    /// Principal vers décodage (2.9, image par image) : décoder au plus une image puis s'arrêter en attendant un
+    /// autre `Step` ou un `Seek`. À la fin du flux, reste sans effet ni erreur (C67).
     Step {
         epoch: u32,
     },

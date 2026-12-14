@@ -18,7 +18,7 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::CorruptMedia => ErrorKind::Corrupt,
         ErrorCode::GpuMismatch | ErrorCode::GpuSharingUnsupported => ErrorKind::GpuUnsuitable,
         ErrorCode::LimitExceeded => ErrorKind::LimitExceeded,
-        // Une commande réservée (`Step`, `Rate`) que le principal ne devrait pas envoyer avant 2.9 et 2.14.
+        // Une commande réservée (`Rate`) que le principal ne devrait pas envoyer avant 2.14.
         ErrorCode::Internal | ErrorCode::NotSupported => ErrorKind::Internal,
         ErrorCode::SystemExtensionMissing => ErrorKind::SystemExtensionMissing,
         ErrorCode::UnsupportedProfile => ErrorKind::UnsupportedProfile,
