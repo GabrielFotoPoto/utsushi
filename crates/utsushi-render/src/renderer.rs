@@ -129,26 +129,54 @@ struct Surface {
     config: wgpu::SurfaceConfiguration,
 }
 
+struct Preserved<P, H> {
+    pool: P,
+    held: H,
+    aspect: Option<(u32, u32)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DrawTarget<'a, P> {
+    pool: &'a P,
+    slot: usize,
+    aspect: Option<(u32, u32)>,
+}
+
 /// État des pools et de l'image tenue : garde l'ancien pool et sa dernière image affichée pendant un
 /// recyclage (`prepare_recycle` -> `import_pool`), jusqu'à ce que la première image du nouveau fils soit montrée.
 struct PoolHold<P, H> {
     active: Option<P>,
     current: Option<H>,
-    preserved: Option<(P, H)>,
+    /// Ratio d'affichage de la vidéo (SAR compris) ; à défaut, celui des dimensions décodées.
+    display_aspect: Option<(u32, u32)>,
+    preserved: Option<Preserved<P, H>>,
 }
 
 impl<P, H> Default for PoolHold<P, H> {
     fn default() -> Self {
-        Self { active: None, current: None, preserved: None }
+        Self { active: None, current: None, display_aspect: None, preserved: None }
     }
 }
 
 impl<P, H> PoolHold<P, H> {
+    fn set_display_aspect(&mut self, aspect: (u32, u32)) {
+        self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
+    }
+
+    fn resolve_draw(&self, source: DrawSource) -> Option<DrawTarget<'_, P>> {
+        match (source, &self.active, &self.preserved) {
+            (DrawSource::Active(slot), Some(pool), _) => Some(DrawTarget { pool, slot, aspect: self.display_aspect }),
+            (DrawSource::Preserved(slot), _, Some(p)) => Some(DrawTarget { pool: &p.pool, slot, aspect: p.aspect }),
+            _ => None,
+        }
+    }
+
     fn prepare_recycle(&mut self) -> Option<P> {
         let old_pool = self.active.take();
         let old_held = self.current.take();
+        let aspect = self.display_aspect;
         match (old_pool, old_held) {
-            (Some(pool), Some(held)) => self.preserved.replace((pool, held)).map(|(p, _)| p),
+            (Some(pool), Some(held)) => self.preserved.replace(Preserved { pool, held, aspect }).map(|p| p.pool),
             (Some(pool), None) => Some(pool),
             _ => None,
         }
@@ -163,22 +191,22 @@ impl<P, H> PoolHold<P, H> {
             return (None, None);
         }
         let old_held = self.current.replace(held);
-        let old_pool = self.preserved.take().map(|(p, _)| p);
+        let old_pool = self.preserved.take().map(|p| p.pool);
         (old_held, old_pool)
     }
 
     fn redraw_source(&self) -> Option<(&P, &H, bool)> {
         if let Some((pool, current)) = self.active.as_ref().zip(self.current.as_ref()) {
             Some((pool, current, true))
-        } else if let Some((pool, preserved)) = self.preserved.as_ref() {
-            Some((pool, preserved, false))
+        } else if let Some(p) = self.preserved.as_ref() {
+            Some((&p.pool, &p.held, false))
         } else {
             None
         }
     }
 
     fn current_or_preserved_mut(&mut self) -> Option<&mut H> {
-        if self.current.is_some() { self.current.as_mut() } else { self.preserved.as_mut().map(|(_, h)| h) }
+        if self.current.is_some() { self.current.as_mut() } else { self.preserved.as_mut().map(|p| &mut p.held) }
     }
 
     fn clear_current(&mut self) {
@@ -187,7 +215,7 @@ impl<P, H> PoolHold<P, H> {
 
     fn release_pool(&mut self) -> (Option<P>, Option<P>) {
         self.current = None;
-        (self.active.take(), self.preserved.take().map(|(p, _)| p))
+        (self.active.take(), self.preserved.take().map(|p| p.pool))
     }
 }
 
@@ -201,8 +229,6 @@ pub struct Renderer {
     // Ordre des champs = ordre de destruction : la surface avant le périphérique.
     surface: Option<Surface>,
     hold: PoolHold<Pool, Held>,
-    /// Ratio d'affichage de la vidéo (SAR compris) ; à défaut, celui des dimensions décodées.
-    display_aspect: Option<(u32, u32)>,
     retired: Vec<Held>,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -278,7 +304,6 @@ impl Renderer {
         let mut renderer = Renderer {
             surface,
             hold: PoolHold::default(),
-            display_aspect: None,
             retired: Vec::new(),
             pipeline,
             layout,
@@ -407,7 +432,7 @@ impl Renderer {
 
     fn apply_color(&mut self) -> ResolvedMatrix {
         let pool =
-            self.hold.active.as_ref().or_else(|| self.hold.preserved.as_ref().map(|(p, _)| p)).expect("pool importé");
+            self.hold.active.as_ref().or_else(|| self.hold.preserved.as_ref().map(|p| &p.pool)).expect("pool importé");
         let resolved = resolve(pool.announced, self.color, pool.width, pool.height);
         let bytes = shader_params(resolved.matrix, pool.full_range);
         self.gpu.queue.write_buffer(&self.params, 0, &bytes);
@@ -599,7 +624,7 @@ impl Renderer {
 
     /// Fixe le ratio d'affichage de la vidéo (calculé par `display_aspect`) ; la capture garde la taille décodée.
     pub fn set_display_aspect(&mut self, aspect: (u32, u32)) {
-        self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
+        self.hold.set_display_aspect(aspect);
     }
 
     /// Dessine `source` (ou du noir) sur la surface. Sans surface : rien à dessiner, la lecture est immédiate.
@@ -625,22 +650,15 @@ impl Renderer {
                 return Err(RenderError::Gpu("surface invalide".into()));
             }
         };
-        let (bind_group, viewport) = match (source, &self.hold.active, &self.hold.preserved) {
-            (DrawSource::Active(i), Some(pool), _) => {
-                let aspect = self.display_aspect.unwrap_or((pool.width, pool.height));
+        let (bind_group, viewport) = match self.hold.resolve_draw(source) {
+            Some(target) => {
+                let aspect = target.aspect.unwrap_or((target.pool.width, target.pool.height));
                 (
-                    Some(&pool.slots[i].bind_group),
+                    Some(&target.pool.slots[target.slot].bind_group),
                     fit_rect(aspect.0, aspect.1, surface.config.width, surface.config.height),
                 )
             }
-            (DrawSource::Preserved(i), _, Some((pool, _))) => {
-                let aspect = self.display_aspect.unwrap_or((pool.width, pool.height));
-                (
-                    Some(&pool.slots[i].bind_group),
-                    fit_rect(aspect.0, aspect.1, surface.config.width, surface.config.height),
-                )
-            }
-            _ => (None, None),
+            None => (None, None),
         };
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -764,5 +782,32 @@ mod tests {
         let (active, preserved) = hold.release_pool();
         assert_eq!((active, preserved), (Some("pool2"), Some("pool1")));
         assert_eq!(hold.redraw_source(), None);
+    }
+
+    #[test]
+    fn given_preserved_pool_with_aspect_a_when_new_pool_sets_aspect_b_then_preserved_redraw_keeps_aspect_a() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        hold.set_display_aspect((16, 9));
+        hold.on_show(Presented::Yes, 7);
+
+        hold.prepare_recycle();
+        hold.import_pool("pool2");
+        hold.set_display_aspect((4, 3));
+
+        // Redessin avant la première image du nouveau fils : l'image préservée garde son propre ratio A.
+        let source = match hold.redraw_source() {
+            Some((_, &slot, false)) => DrawSource::Preserved(slot as usize),
+            other => panic!("attendait la source préservée, reçu {other:?}"),
+        };
+        assert_eq!(hold.resolve_draw(source), Some(DrawTarget { pool: &"pool1", slot: 7, aspect: Some((16, 9)) }));
+
+        // Dès que la première image du nouveau fils est présentée, Active utilise le ratio B.
+        hold.on_show(Presented::Yes, 2);
+        let source = match hold.redraw_source() {
+            Some((_, &slot, true)) => DrawSource::Active(slot as usize),
+            other => panic!("attendait la source active, reçu {other:?}"),
+        };
+        assert_eq!(hold.resolve_draw(source), Some(DrawTarget { pool: &"pool2", slot: 2, aspect: Some((4, 3)) }));
     }
 }
