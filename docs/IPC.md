@@ -140,6 +140,48 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 - **2** (sous-lot 2.1) : `Seek` distinct d'`Open` (mode précis ou image clé), un seul `Open`, format de pixel, SAR et rotation dans la sonde et le pool, sonde sans vidéo (audio seul), pistes et chapitres titrés, `MAX_FRAME_LEN` relevé à 16 Kio pour la sonde seule, messages `Step`, `Rate` et `Stats` réservés, code d'erreur `NotSupported`.
 - **1** (sous-lot 1.2) : première version.
 
+## Canal de paquets (`utsushi-analyze` -> `utsushi-decode`, version 1)
+
+Contrat distinct du tube de contrôle ci-dessus (qui reste plafonné à `MAX_CONTROL_FRAME_LEN` = 256 octets hors `Probe`), introduit par le sous-lot F.2a ([LOT-FORMATS.md](LOT-FORMATS.md)). Il transporte les paquets vidéo compressés du démultiplexeur (`utsushi-analyze`, producteur) vers le décodeur (`utsushi-decode`, consommateur) sans transiter par le processus principal (#16). Code : `crates/utsushi-ipc/src/packet.rs`.
+
+### Trame et version
+
+```
+[longueur u32][étiquette u8][charge]      entiers petit-boutiens
+```
+
+- La longueur compte l'étiquette et la charge (hors préfixe de 4 octets). Elle est contrôlée **avant toute allocation** : nulle (`EmptyFrame`), supérieure à la borne de l'étiquette (`FrameTooLarge`) ou supérieure au budget restant de la file (`QueueLimitExceeded` via `read_packet_message_bounded`).
+- **Marqueur** : `UTPK` (4 octets, distinct de `UTSU` du tube de contrôle).
+- **Version exacte** : `PACKET_PROTOCOL_VERSION = 1`, sans négociation (D11). Toute autre version renvoie `PacketError::UnsupportedVersion(v)` (`Incompatible`), tout autre marqueur renvoie `PacketError::BadMagic` (`Incompatible`).
+
+### Messages du canal de paquets v1
+
+| Étiquette | Message | Sens | Charge (après l'étiquette) | Borne de trame |
+|---|---|---|---|---|
+| 1 | `Hello { role }` | les deux | marqueur `UTPK` (4), version u16 (`1`), rôle u8 (`Analyze = 2` ou `Decode = 3` ; `Main` refusé) | 8 (max 64) |
+| 2 | `StreamInit(StreamInit)` | analyse vers décodage | `epoch` u32, `codec` u8 (`H264 = 1` ou `Hevc = 2`), `width` u32, `height` u32, `matrix` u8, `full_range` u8 (0/1), `sar` (u16, u16), `rotation` u8, `codec_private_len` u32 (1..=64 Kio), `codec_private` (`avcC`/`hvcC`) | 26 à 65 561 |
+| 3 | `VideoPacket(VideoPacket)` | analyse vers décodage | `epoch` u32, `pts_us` i64, `dts_us` i64 (0 si absent), `flags` u8 (bit 0 = `KEYFRAME`, bit 1 = `DISCONTINUITY`, bit 2 = `HAS_DTS`, bits 3..7 = 0), `data_len` u32 (1..=16 Mio), `data` | 27 à 16 777 242 |
+| 4 | `Eos { epoch }` | analyse vers décodage | `epoch` u32 | 5 (max 64) |
+| 5 | `Cancel { epoch }` | les deux | `epoch` u32 (fermeture propre sur annulation ou changement d'époque) | 5 (max 64) |
+| 6 | `Credit { epoch, packets, bytes }` | décodage vers analyse | `epoch` u32, `packets` u32 (1..=64), `bytes` u32 (1..=32 Mio) | 13 (max 64) |
+| 7 | `Error { code }` | les deux | `code` u8 (`ErrorCode`) | 2 (max 64) |
+
+### Bornes et contre-pression (`utsushi_ipc::packet`)
+
+| Champ / ressource | Borne |
+|---|---|
+| `CodecPrivate` (`avcC` / `hvcC`) | 1 à 65 536 octets (64 Kio) |
+| Paquet vidéo (`VideoPacket.data`) | 1 à 16 777 216 octets (16 Mio) |
+| File bornée | au plus **64 paquets** (`MAX_PACKET_QUEUE_ITEMS`) ET au plus **32 Mio** (`MAX_PACKET_QUEUE_BYTES`) |
+| Trame de contrôle paquets (`Hello`, `Eos`, `Cancel`, `Credit`, `Error`) | 1 à 64 octets (tampon fixe, 0 allocation) |
+| Dimensions (`width`, `height`) | 1 à 16 384 |
+| `pts_us`, `dts_us` | -7 jours à +7 jours (`MAX_POSITION_US`) |
+| `codec` (v1) | `Codec::H264` ou `Codec::Hevc` uniquement |
+
+- **Revalidation côté `utsushi-decode`** : chaque message reçu est validé (`PacketMessage::validate`), l'automate `PacketSession` impose l'ordre (`AwaitHello` -> `AwaitStreamInit` -> `Streaming` -> `EndOfStream` / `Closed`), les époques croissantes et la direction des messages.
+- **Contre-pression et dépassement** : un producteur coopératif attend les crédits ou la place dans `BoundedPacketChannel` (contre-pression bloquante, réveillée proprement par `recv`, `advance_epoch` ou `cancel`). Un producteur fautif qui dépasse 64 paquets ou 32 Mio en file provoque `PacketError::QueueLimitExceeded` (`ErrorCode::LimitExceeded`), rejeté avant allocation de la charge.
+- **Fermeture propre** : sur `Cancel` ou changement d'époque (`advance_epoch`), les paquets de l'époque précédente sont purgés et les threads bloqués en envoi/réception sont réveillés proprement sans fuite.
+
 ## Tests
 
 `cargo test -p utsushi-ipc` : allers-retours, trames tronquées à chaque octet, surdimensionnées, version et marqueur inconnus, bornes champ par champ, table des transitions de l'automate (chaque message, chaque sens, chaque état), scénarios de C15 et C16, et des tests à l'aléatoire déterministes (générateur SplitMix64 maison, graine fixe, 10 000 cas par famille, automate comparé à un modèle). Un échec se rejoue à l'identique. `tests/v2.rs` couvre C44 à C49 au niveau du contrat. Les autres crates ont leurs tests de la version 2 : `utsushi-process` (fils d'une autre version, `Seek` hors séquence), `utsushi-analyze` (`tests/pistes.rs` : SAR, rotation, pistes, chapitres), `utsushi-media` (`tests/protocole.rs` sans GPU ; `tests/decodage.rs` avec GPU, marqués `#[ignore]`), `utsushi-app` (`map.rs`).
