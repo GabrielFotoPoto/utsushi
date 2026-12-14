@@ -29,6 +29,20 @@ use crate::map;
 const POLL: Duration = Duration::from_millis(5);
 /// Une nouvelle position est annoncée à l'interface au plus tous les quarts de seconde de vidéo.
 const POSITION_STEP_US: i64 = 250_000;
+/// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
+pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
+
+/// Moment du cycle de lecture où l'on évalue le recyclage du fils de décodage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecyclePoint {
+    Pause,
+    Playback,
+}
+
+/// Décision pure de recycler le fils `utsushi-decode` : seulement au-delà du seuil et seulement à une pause.
+pub fn should_recycle_decode_child(handles: u32, point: RecyclePoint) -> bool {
+    matches!(point, RecyclePoint::Pause) && handles > DECODE_HANDLE_RECYCLE_THRESHOLD
+}
 
 /// Fenêtre sur laquelle présenter (pixels physiques). `None` dans les tests : rendu hors écran.
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +203,8 @@ struct Analysis {
 struct Play {
     child: Child,
     _file: File,
+    /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
+    open_start_us: i64,
     epoch: u32,
     duration_us: i64,
     queue: VecDeque<Frame>,
@@ -286,8 +302,8 @@ impl Worker {
                 }
             }
             Command::Pause => {
-                if let Phase::Playing(play) = &mut self.phase {
-                    play.paused = true;
+                if let Err(kind) = self.request_pause() {
+                    self.fail(kind);
                 }
             }
             Command::Resume => {
@@ -401,6 +417,7 @@ impl Worker {
         self.phase = Phase::Playing(Box::new(Play {
             child,
             _file: analysis.file,
+            open_start_us: 0,
             epoch: 1,
             duration_us,
             queue: VecDeque::new(),
@@ -466,6 +483,54 @@ impl Worker {
         if let Err(stop) = result {
             self.fail_play(stop);
         }
+    }
+
+    fn request_pause(&mut self) -> Result<(), ErrorKind> {
+        let should_recycle = {
+            let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
+            play.paused = true;
+            play.child.handle_count().is_ok_and(|handles| should_recycle_decode_child(handles, RecyclePoint::Pause))
+        };
+        if should_recycle {
+            self.recycle_decode_child()?;
+        }
+        Ok(())
+    }
+
+    /// Relance `utsushi-decode` à la pause quand son nombre de poignées dépasse le seuil (issue #124), en
+    /// conservant le fichier, la position courante et l'état pause.
+    fn recycle_decode_child(&mut self) -> Result<(), ErrorKind> {
+        let luid = self.ensure_renderer()?.luid();
+        if let Phase::Playing(play) = &mut self.phase {
+            play.child.stop();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_pool().map_err(|e| map::kind_of_render(&e))?;
+        }
+        let spec = ChildSpec {
+            exe: self.config.decode_exe.clone(),
+            args: vec!["--luid".into(), format!("{luid:x}")],
+            work_dir: None,
+            policies: Policies::STRICT,
+        };
+        let child =
+            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
+        let resume_at = play.last_shown_pts.or(play.last_position_sent).unwrap_or(0).max(0);
+        play.child = child;
+        play.open_start_us = resume_at;
+        play.epoch = 1;
+        play.queue.clear();
+        play.pacer.reset();
+        play.paused = true;
+        play.pool_ready = false;
+        play.eos = false;
+        play.seeking = true;
+        play.show_one = false;
+        play.pending_steps = 0;
+        play.child_stepping = false;
+        play.confirmed_fence = 0;
+        Ok(())
     }
 
     fn request_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
@@ -558,7 +623,7 @@ impl Play {
     fn on_message(&mut self, message: Message, renderer: &mut Renderer, sink: &Sink) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
-                self.child.open(&self._file, 1, 0)?;
+                self.child.open(&self._file, 1, self.open_start_us)?;
                 Ok(())
             }
             Message::PoolInit(pool) => self.on_pool(&pool, renderer),
@@ -995,5 +1060,28 @@ mod repli_de_vitesse_tests {
         engine_receives(&model.perform(ActionId::NormalRate), &mut engine_pacer);
         assert!(model.limited(percent, asked).is_empty());
         assert_eq!((i64::from(model.rate), i64::from(engine_pacer.rate_percent())), (100, 100));
+    }
+}
+
+#[cfg(test)]
+mod recyclage_fils_tests {
+    use super::*;
+
+    #[test]
+    fn given_handles_above_threshold_when_paused_then_recycles() {
+        assert!(should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Pause));
+        assert!(should_recycle_decode_child(10_000, RecyclePoint::Pause));
+    }
+
+    #[test]
+    fn given_handles_at_or_below_threshold_when_paused_then_does_not_recycle() {
+        assert!(!should_recycle_decode_child(0, RecyclePoint::Pause));
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Pause));
+    }
+
+    #[test]
+    fn given_handles_above_threshold_when_playing_then_never_recycles() {
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD + 1, RecyclePoint::Playback));
+        assert!(!should_recycle_decode_child(DECODE_HANDLE_RECYCLE_THRESHOLD, RecyclePoint::Playback));
     }
 }
