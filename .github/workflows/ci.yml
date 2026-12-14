@@ -53,6 +53,7 @@ jobs:
             Write-Host $out
             throw "CD8 : echec inattendu (le message attendu de compile_error! est absent)"
           }
+          exit 0
   deny:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
