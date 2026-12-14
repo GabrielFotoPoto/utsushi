@@ -114,12 +114,18 @@ pub fn decoder_exe() -> PathBuf {
 }
 
 pub fn spawn_decoder(luid: u64, timeouts: Timeouts, diag: Option<&Path>) -> Child {
+    #[cfg_attr(not(feature = "dev-diag"), allow(unused_mut))]
     let mut args = vec!["--luid".to_string(), format!("{luid:x}")];
-    // UTSUSHI_TEST_DIAG=<fichier> : le décodeur y écrit la cause de ses échecs (diagnostic local).
-    let diag = diag.map(Path::to_path_buf).or_else(|| std::env::var_os("UTSUSHI_TEST_DIAG").map(PathBuf::from));
-    if let Some(diag) = &diag {
-        args.extend(["--diag".to_string(), diag.display().to_string()]);
+    // UTSUSHI_TEST_DIAG=<fichier> : le décodeur y écrit la cause de ses échecs (uniquement sous `dev-diag`, CD12).
+    #[cfg(feature = "dev-diag")]
+    {
+        let diag = diag.map(Path::to_path_buf).or_else(|| std::env::var_os("UTSUSHI_TEST_DIAG").map(PathBuf::from));
+        if let Some(diag) = &diag {
+            args.extend(["--diag".to_string(), diag.display().to_string()]);
+        }
     }
+    #[cfg(not(feature = "dev-diag"))]
+    let _ = diag;
     let spec = ChildSpec {
         exe: decoder_exe(),
         args,

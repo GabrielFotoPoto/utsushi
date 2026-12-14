@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Générateur de vidéos de synthèse et motif de contrôle (tests uniquement, absent du binaire livré).
 synth = []
+# Argument de développement `--diag <fichier>` : absent du binaire livré (lot D10.2, CD12).
+dev-diag = []
 
 [[bin]]
 name = "utsushi-decode"
