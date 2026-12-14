@@ -76,6 +76,71 @@ impl LeakStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoVerdict {
+    Ok,
+    /// Controle obligatoire (30 seeks) OK, mais controle supplementaire (300 seeks) non concluant.
+    Extra300Inconclusive,
+    /// Controle obligatoire (30 seeks) non concluant : interdit tout verdict GO / GO LIMITE.
+    Required30Inconclusive,
+    /// Echec d'un seuil ou d'un controle de fuites (30 ou 300 seeks).
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchVerdictKind {
+    Go,
+    GoLimited,
+    Inconclusive,
+    NoGo,
+}
+
+pub fn classify_video_verdict(thresholds_ok: bool, leak_30: LeakStatus, leak_300: LeakStatus) -> VideoVerdict {
+    if !thresholds_ok || leak_30 == LeakStatus::Fail || leak_300 == LeakStatus::Fail {
+        VideoVerdict::Fail
+    } else if leak_30 == LeakStatus::Inconclusive {
+        VideoVerdict::Required30Inconclusive
+    } else if leak_300 == LeakStatus::Inconclusive {
+        VideoVerdict::Extra300Inconclusive
+    } else {
+        VideoVerdict::Ok
+    }
+}
+
+pub fn compute_bench_verdict(base_ok: bool, videos: &[(&str, VideoVerdict)]) -> (BenchVerdictKind, String) {
+    let mut ok = Vec::new();
+    let mut extra_300_inc = Vec::new();
+    let mut req_30_inc = Vec::new();
+    let mut failed = Vec::new();
+    for &(name, verdict) in videos {
+        match verdict {
+            VideoVerdict::Ok => ok.push(name),
+            VideoVerdict::Extra300Inconclusive => extra_300_inc.push(name),
+            VideoVerdict::Required30Inconclusive => req_30_inc.push(name),
+            VideoVerdict::Fail => failed.push(name),
+        }
+    }
+    if !base_ok || videos.is_empty() || !failed.is_empty() {
+        (BenchVerdictKind::NoGo, format!("NO-GO (echec: base_ok={base_ok}, videos={failed:?})"))
+    } else if !req_30_inc.is_empty() {
+        (
+            BenchVerdictKind::Inconclusive,
+            format!("NON CONCLUANT (30 seeks obligatoire non concluant: {})", req_30_inc.join(", ")),
+        )
+    } else if !extra_300_inc.is_empty() {
+        (
+            BenchVerdictKind::GoLimited,
+            format!(
+                "GO LIMITE (OK: {} ; 300 seeks supplementaire NON CONCLUANT: {})",
+                ok.join(", "),
+                extra_300_inc.join(", ")
+            ),
+        )
+    } else {
+        (BenchVerdictKind::Go, "GO".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaybackStats {
     pub target_frames: usize,
@@ -520,5 +585,81 @@ mod tests {
         let skipped_ac = PlaybackStats { decoded_frames: 179, skipped_frames: 1, ..ok };
         assert!(!playback_within_threshold(&ok, &skipped_ac));
         assert!(!playback_within_threshold(&skipped_ac, &skipped_ac));
+    }
+
+    #[test]
+    fn video_verdict_separates_required_30_from_extra_300() {
+        assert_eq!(classify_video_verdict(true, LeakStatus::Ok, LeakStatus::Ok), VideoVerdict::Ok);
+        assert_eq!(
+            classify_video_verdict(true, LeakStatus::Ok, LeakStatus::Inconclusive),
+            VideoVerdict::Extra300Inconclusive
+        );
+        assert_eq!(
+            classify_video_verdict(true, LeakStatus::Inconclusive, LeakStatus::Ok),
+            VideoVerdict::Required30Inconclusive
+        );
+        assert_eq!(
+            classify_video_verdict(true, LeakStatus::Inconclusive, LeakStatus::Inconclusive),
+            VideoVerdict::Required30Inconclusive
+        );
+        assert_eq!(classify_video_verdict(true, LeakStatus::Fail, LeakStatus::Ok), VideoVerdict::Fail);
+        assert_eq!(classify_video_verdict(true, LeakStatus::Ok, LeakStatus::Fail), VideoVerdict::Fail);
+        assert_eq!(classify_video_verdict(true, LeakStatus::Inconclusive, LeakStatus::Fail), VideoVerdict::Fail);
+        assert_eq!(classify_video_verdict(false, LeakStatus::Ok, LeakStatus::Ok), VideoVerdict::Fail);
+    }
+
+    #[test]
+    fn bench_verdict_only_allows_go_limited_for_extra_300_inconclusive() {
+        // Tous OK -> GO.
+        let (kind, line) = compute_bench_verdict(
+            true,
+            &[
+                ("h264_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_4k.mp4", VideoVerdict::Ok),
+            ],
+        );
+        assert_eq!(kind, BenchVerdictKind::Go);
+        assert_eq!(line, "GO");
+
+        // Seul 300 seeks supplementaire non concluant -> GO LIMITE.
+        let (kind, line) = compute_bench_verdict(
+            true,
+            &[
+                ("h264_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_4k.mp4", VideoVerdict::Extra300Inconclusive),
+            ],
+        );
+        assert_eq!(kind, BenchVerdictKind::GoLimited);
+        assert!(line.starts_with("GO LIMITE"), "{line}");
+        assert!(line.contains("hevc_4k.mp4"), "{line}");
+
+        // Controle obligatoire 30 seeks non concluant -> NON CONCLUANT (pas de GO).
+        let (kind, line) = compute_bench_verdict(
+            true,
+            &[
+                ("h264_1080p.mp4", VideoVerdict::Ok),
+                ("hevc_1080p.mp4", VideoVerdict::Required30Inconclusive),
+                ("hevc_4k.mp4", VideoVerdict::Extra300Inconclusive),
+            ],
+        );
+        assert_eq!(kind, BenchVerdictKind::Inconclusive);
+        assert!(line.starts_with("NON CONCLUANT"), "{line}");
+        assert!(!line.contains("GO"), "{line}");
+
+        // Echec sur un profil obligatoire -> NO-GO (prime sur non concluant).
+        let (kind, line) = compute_bench_verdict(
+            true,
+            &[("h264_1080p.mp4", VideoVerdict::Required30Inconclusive), ("hevc_1080p.mp4", VideoVerdict::Fail)],
+        );
+        assert_eq!(kind, BenchVerdictKind::NoGo);
+        assert!(line.starts_with("NO-GO"), "{line}");
+
+        // Echec socle (sonde securite ou spawn) ou aucun profil -> NO-GO.
+        let (kind, _) = compute_bench_verdict(false, &[("h264_1080p.mp4", VideoVerdict::Ok)]);
+        assert_eq!(kind, BenchVerdictKind::NoGo);
+        let (kind, _) = compute_bench_verdict(true, &[]);
+        assert_eq!(kind, BenchVerdictKind::NoGo);
     }
 }

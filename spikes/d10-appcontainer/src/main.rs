@@ -31,10 +31,11 @@ use crate::launch::{
 };
 use crate::sec_probe::inspect_process_token;
 use crate::stats::{
-    LeakStatus, MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
+    MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
     MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS, MIN_PAIRED_SEEK_RUNS, PairedSeekRun,
-    PlaybackStats, SEEK_30_TARGET, SeekLeakAssessment, SeekSamplePoint, Summary, cpu_within_threshold,
-    evaluate_paired_seek_30_leaks, evaluate_paired_seek_leaks, playback_within_threshold,
+    PlaybackStats, SEEK_30_TARGET, SeekLeakAssessment, SeekSamplePoint, Summary, VideoVerdict, classify_video_verdict,
+    compute_bench_verdict, cpu_within_threshold, evaluate_paired_seek_30_leaks, evaluate_paired_seek_leaks,
+    playback_within_threshold,
 };
 
 const HOT_PROFILE: &str = "utsushi.spike.d10.hot";
@@ -387,9 +388,7 @@ fn run_parent(args: &[String]) -> Result<(), String> {
         && cold_delta <= MAX_COLD_SPAWN_DELTA_MS;
 
     let mut results = Vec::new();
-    let mut ok_videos = Vec::new();
-    let mut inconclusive_videos = Vec::new();
-    let mut failed_videos = Vec::new();
+    let mut video_verdicts: Vec<(String, VideoVerdict)> = Vec::new();
     for (idx, &fname) in required_videos.iter().enumerate() {
         let p = videos_dir.join(fname);
         if !p.exists() {
@@ -409,11 +408,7 @@ fn run_parent(args: &[String]) -> Result<(), String> {
             idx % 2 == 1,
         )?;
         print_video_result(&r);
-        match check_video_thresholds(&r) {
-            LeakStatus::Ok => ok_videos.push(r.name.clone()),
-            LeakStatus::Inconclusive => inconclusive_videos.push(r.name.clone()),
-            LeakStatus::Fail => failed_videos.push(r.name.clone()),
-        }
+        video_verdicts.push((r.name.clone(), check_video_thresholds(&r)));
         results.push(r);
     }
 
@@ -446,13 +441,8 @@ fn run_parent(args: &[String]) -> Result<(), String> {
     // Nettoyage du binaire temporaire dans le profil chaud.
     let _ = std::fs::remove_file(&hot_exe);
 
-    let verdict_line = if !base_ok || !failed_videos.is_empty() {
-        format!("NO-GO (echec: base_ok={base_ok}, videos={failed_videos:?})")
-    } else if !inconclusive_videos.is_empty() {
-        format!("GO LIMITE (OK: {} ; NON CONCLUANT: {})", ok_videos.join(", "), inconclusive_videos.join(", "))
-    } else {
-        "GO".to_string()
-    };
+    let verdict_refs: Vec<(&str, VideoVerdict)> = video_verdicts.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let (_, verdict_line) = compute_bench_verdict(base_ok, &verdict_refs);
     println!("\n=== VERDICT D10.0 : {verdict_line} ===");
     Ok(())
 }
@@ -1022,7 +1012,7 @@ fn print_video_result(r: &VideoBenchResult) {
     }
 }
 
-fn check_video_thresholds(r: &VideoBenchResult) -> LeakStatus {
+fn check_video_thresholds(r: &VideoBenchResult) -> VideoVerdict {
     let hash_ok = r.ref_hash == r.ac_hash;
     let gpu_ok = r.ref_d3d11_aware == 1 && r.ac_d3d11_aware == 1;
     let open_ok = (r.ac_open.median_ms - r.ref_open.median_ms) <= MAX_FIRST_FRAME_MEDIAN_DELTA_MS;
@@ -1031,8 +1021,6 @@ fn check_video_thresholds(r: &VideoBenchResult) -> LeakStatus {
     let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
     let cpu_ok = cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct);
     let mem_ok = (r.ac_priv_mb - r.ref_priv_mb) <= MAX_MEM_DELTA_MB;
-    if !(hash_ok && gpu_ok && open_ok && seek_30_ok && seek_300_ok && play_ok && cpu_ok && mem_ok) {
-        return LeakStatus::Fail;
-    }
-    r.seek_leak_30.status.combine(r.seek_leak_300.status)
+    let thresholds_ok = hash_ok && gpu_ok && open_ok && seek_30_ok && seek_300_ok && play_ok && cpu_ok && mem_ok;
+    classify_video_verdict(thresholds_ok, r.seek_leak_30.status, r.seek_leak_300.status)
 }
