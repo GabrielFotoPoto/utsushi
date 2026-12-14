@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Générateur de vidéos de synthèse et motif de contrôle (tests uniquement, absent du binaire livré).
 synth = []
+# Crochets de synchronisation déterministe du canal de paquets (tests debug uniquement, interdit en release).
+test-hooks = []
 
 [[bin]]
 name = "utsushi-decode"
@@ -47,8 +49,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Active le générateur de vidéos de synthèse pour les tests d'intégration sans l'exposer par défaut.
-utsushi-media = { path = ".", version = "0.0.0", features = ["synth"] }
+# Active le générateur de vidéos de synthèse et les crochets de test pour les tests d'intégration sans les exposer par défaut.
+utsushi-media = { path = ".", version = "0.0.0", features = ["synth", "test-hooks"] }
 # Corpus de fichiers MP4 corrompus généré par du code (1.5), rejoué contre le décodeur (C10).
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
 windows = { version = "0.62", features = [

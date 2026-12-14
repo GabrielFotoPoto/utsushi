@@ -130,29 +130,55 @@ struct ChannelQueueState {
     stopped: bool,
 }
 
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("la feature `test-hooks` est réservée aux tests debug et interdite dans un binaire release");
+
 /// Boucle processus fils du canal de paquets v1 (`utsushi-decode --luid <hex> --packet-channel`).
 ///
 /// Un thread lecteur alimente une file bornée (`MAX_PACKET_QUEUE_ITEMS` = 64 trames,
-/// `MAX_PACKET_QUEUE_BYTES` = 32 Mio) via `read_packet_message_with_scratch` (tampon fixe pré-alloué
-/// à `MAX_VIDEO_PACKET_LEN`, budgets persistants entre lectures, revalidation complète avant
-/// allocation). Le thread principal décode sur GPU D3D11 sans retour CPU (D2) et écrit sur `output`
-/// une ligne par image décodée (`FRAME <pts_us>`), crédit libéré (`CREDIT 1 <bytes>`), fin de flux
-/// (`EOS`) ou faute typée (`ERR <code>`).
+/// `MAX_PACKET_QUEUE_BYTES` = 32 Mio) via `read_packet_message_with_scratch_budget` (tampon fixe
+/// pré-alloué à `MAX_VIDEO_PACKET_LEN`, budgets persistants entre lectures, revalidation complète
+/// avant allocation). Le thread principal décode sur GPU D3D11 sans retour CPU (D2) et écrit sur
+/// `output` une ligne par image décodée (`FRAME <pts_us>`), crédit libéré (`CREDIT 1 <bytes>`),
+/// fin de flux (`EOS`) ou faute typée (`ERR <code>`).
 pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: &mut impl Write) -> Result<(), Fail> {
-    run_packet_channel_with_hooks(luid, input, output, |_| {}, |_| {})
+    #[cfg(feature = "test-hooks")]
+    {
+        run_packet_channel_core(luid, input, output, None, None)
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        run_packet_channel_core(luid, input, output)
+    }
 }
 
-/// Variante de [`run_packet_channel`] exposant deux crochets de synchronisation :
+/// Variante de test de [`run_packet_channel`] exposant deux crochets de synchronisation :
 /// - `on_before_decode` juste avant chaque appel à `PacketDecoder::handle_message` ;
-/// - `on_reader_error` juste après qu'une erreur de lecture/budget a été constatée par le lecteur.
+/// - `on_reader_error` juste après publication de `read_err` par le lecteur (verrou relâché).
 ///
-/// Permet des tests de saturation de file 100 % déterministes sans dépendre de la vitesse du GPU.
+/// Réservée aux tests debug via la feature `test-hooks` (interdite en release par `compile_error!`).
+#[cfg(feature = "test-hooks")]
 pub fn run_packet_channel_with_hooks(
     luid: u64,
     input: impl Read + Send + 'static,
     output: &mut impl Write,
     mut on_before_decode: impl FnMut(&PacketMessage),
     on_reader_error: impl Fn(&PacketError) + Send + 'static,
+) -> Result<(), Fail> {
+    run_packet_channel_core(luid, input, output, Some(&mut on_before_decode), Some(Box::new(on_reader_error)))
+}
+
+#[cfg(feature = "test-hooks")]
+type BeforeDecodeHook<'a> = &'a mut dyn FnMut(&PacketMessage);
+#[cfg(feature = "test-hooks")]
+type ReaderErrorHook = Box<dyn Fn(&PacketError) + Send>;
+
+fn run_packet_channel_core(
+    luid: u64,
+    input: impl Read + Send + 'static,
+    output: &mut impl Write,
+    #[cfg(feature = "test-hooks")] mut on_before_decode: Option<BeforeDecodeHook<'_>>,
+    #[cfg(feature = "test-hooks")] on_reader_error: Option<ReaderErrorHook>,
 ) -> Result<(), Fail> {
     let gpu = Gpu::new(luid)?;
     let mut decoder = PacketDecoder::new(&gpu);
@@ -208,10 +234,17 @@ pub fn run_packet_channel_with_hooks(
                     return;
                 }
                 Err(err) => {
-                    on_reader_error(&err);
-                    let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.read_err = Some(err);
-                    reader_shared.1.notify_one();
+                    #[cfg(feature = "test-hooks")]
+                    let err_for_hook = err.clone();
+                    {
+                        let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.read_err = Some(err);
+                        reader_shared.1.notify_one();
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(ref hook) = on_reader_error {
+                        hook(&err_for_hook);
+                    }
                     return;
                 }
             }
@@ -258,7 +291,10 @@ pub fn run_packet_channel_with_hooks(
 
         let msg_bytes = message_queue_bytes(&msg);
         let is_eos = matches!(msg, PacketMessage::Eos { .. });
-        on_before_decode(&msg);
+        #[cfg(feature = "test-hooks")]
+        if let Some(ref mut hook) = on_before_decode {
+            hook(&msg);
+        }
         let handle_res = decoder.handle_message(&msg);
 
         {
