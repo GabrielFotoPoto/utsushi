@@ -137,17 +137,18 @@ fn parse_owner_table(
 
 fn read_table(mut call: impl FnMut(Option<*mut core::ffi::c_void>, &mut u32) -> u32) -> Vec<u8> {
     let mut size = 0u32;
-    for _ in 0..8 {
+    // La table des sockets bouge pendant la mesure : on laisse une marge, bornée, avec une courte attente.
+    for _ in 0..50 {
         let mut buffer = vec![0u8; size as usize];
         let pointer = (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast());
         match call(pointer, &mut size) {
             0 => return buffer,
             // ERROR_INSUFFICIENT_BUFFER : la table a grandi entre les deux appels.
-            122 => {}
+            122 => std::thread::sleep(Duration::from_millis(2)),
             other => panic!("table de sockets illisible (code {other})"),
         }
     }
-    panic!("table de sockets instable");
+    panic!("table de sockets instable après 50 essais");
 }
 
 /// Tous les sockets TCP (IPv4 et IPv6, tous états) et UDP du poste, avec leur processus propriétaire.
@@ -367,7 +368,8 @@ impl Drop for Player {
 struct Census {
     names: BTreeSet<String>,
     pids: BTreeSet<u32>,
-    sockets: Vec<String>,
+    /// (pid du propriétaire, description) de tous les sockets vus dans l'arbre.
+    sockets: Vec<(u32, String)>,
     samples: u32,
 }
 
@@ -377,8 +379,16 @@ impl Census {
         let pids: Vec<u32> = family.iter().map(|p| p.pid).collect();
         self.names.extend(family.iter().map(|p| p.exe.clone()));
         self.pids.extend(pids.iter().copied());
-        self.sockets.extend(sockets_of(&pids).into_iter().map(|row| format!("pid {} : {}", row.pid, row.what)));
+        for row in sockets_of(&pids) {
+            self.sockets.push((row.pid, format!("pid {} : {}", row.pid, row.what)));
+        }
         self.samples += 1;
+    }
+
+    /// Les sockets de tout l'arbre sauf ceux de `ignored` : le processus de test lui-même, que les autres tests du
+    /// binaire (contrôle négatif) ouvrent légitimement. Tout autre descendant avec un socket compte.
+    fn sockets_outside(&self, ignored: u32) -> Vec<&String> {
+        self.sockets.iter().filter(|(pid, _)| *pid != ignored).map(|(_, what)| what).collect()
     }
 
     /// `expected` : les noms d'exécutables qu'il a fallu voir ; aucun socket TCP ni UDP chez aucun d'eux.
@@ -386,7 +396,8 @@ impl Census {
         for exe in expected {
             assert!(self.names.contains(*exe), "{context} : {exe} jamais vu parmi {:?}", self.names);
         }
-        assert!(self.sockets.is_empty(), "{context} : sockets ouverts : {:?}", self.sockets);
+        let open = self.sockets_outside(std::process::id());
+        assert!(open.is_empty(), "{context} : sockets ouverts : {open:?}");
         println!(
             "C18 {context} : {} échantillons, processus vus {:?} ({} pid), aucun socket TCP ni UDP",
             self.samples,
@@ -452,6 +463,8 @@ fn given_a_synthetic_tcp_table_when_parsed_then_pid_and_port_are_read_from_the_r
 /// pourrait venir d'un listeur aveugle.
 #[test]
 fn given_open_tcp_and_udp_sockets_when_listed_then_they_are_found_and_then_gone_once_closed() {
+    // Ses sockets sont ceux de ce processus : pas pendant qu'un test C18 compte les sockets du même processus.
+    let _serial = one_at_a_time();
     let pid = std::process::id();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("socket TCP");
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket UDP");
@@ -482,6 +495,18 @@ fn given_a_process_with_children_when_its_tree_is_read_then_children_are_found_a
     assert!(found, "le fils de cmd.exe n'est pas dans l'arbre : {family:?}");
     assert!(family.iter().all(|p| p.pid == family[0].pid || p.parent != 0), "{family:?}");
     assert!(!family.iter().any(|p| p.pid == std::process::id()), "le test lui-même n'est pas un descendant");
+}
+
+#[test]
+fn given_a_synthetic_census_when_sockets_are_checked_then_only_the_test_process_is_ignored() {
+    let own = std::process::id();
+    let mut census = Census::default();
+    census.sockets.push((own, format!("pid {own} : TCP 1")));
+    assert!(census.sockets_outside(own).is_empty(), "le socket du processus de test est ignoré");
+    census.sockets.push((own + 1, format!("pid {} : UDP 2", own + 1)));
+    let open = census.sockets_outside(own);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].contains(&format!("pid {}", own + 1)));
 }
 
 #[test]
