@@ -36,9 +36,8 @@ use windows::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsValidSid, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID,
+    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetLengthSid, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
@@ -126,6 +125,10 @@ const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
 const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xB;
 const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
 const INHERIT_ONLY_ACE: u8 = 0x08;
+const ACE_OBJECT_TYPE_PRESENT: u32 = 0x1;
+const ACE_INHERITED_OBJECT_TYPE_PRESENT: u32 = 0x2;
+/// En-tête fixe d'un SID Win32 : `Revision` (1) + `SubAuthorityCount` (1) + `IdentifierAuthority` (6).
+const MIN_SID_HEADER_LEN: usize = 8;
 
 /// Droits d'écriture, de suppression ou de modification d'ACL/propriétaire sur un dossier
 /// (`FILE_WRITE_DATA` == `FILE_ADD_FILE`, `FILE_APPEND_DATA` == `FILE_ADD_SUBDIRECTORY`).
@@ -183,10 +186,94 @@ unsafe fn is_privileged_windows_sid(sid: PSID) -> bool {
     false
 }
 
-/// Vérifie un couple `(owner, dacl)` Win32 : le propriétaire doit appartenir aux SID privilégiés
-/// et aucune ACE de la DACL ne doit accorder de droit d'écriture/modification à un SID non
-/// privilégié. Les ACE de lecture/exécution (y compris conditionnelles, courantes sous WindowsApps)
-/// sont acceptées ; toute ACE d'écriture inconnue ou illisible est refusée par défaut.
+struct ParsedAce {
+    is_allow: bool,
+    ace_flags: u8,
+    mask: u32,
+    sid: PSID,
+}
+
+/// Valide la structure et le SID d'une ACE (tous types confondus : autorisation, refus, objet,
+/// conditionnelle) dans la limite des `remaining` octets restants de l'ACL.
+/// Retourne `(ParsedAce, ace_size)` ou `None` si l'ACE est inconnue, tronquée ou a un SID invalide.
+unsafe fn parse_and_validate_ace(ace_ptr: *const u8, remaining: usize) -> Option<(ParsedAce, usize)> {
+    let header_len = std::mem::size_of::<ACE_HEADER>();
+    if remaining < header_len {
+        return None;
+    }
+    let header = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>()) };
+    let ace_size = usize::from(header.AceSize);
+    if ace_size < header_len || ace_size > remaining || !ace_size.is_multiple_of(4) {
+        return None;
+    }
+    let mask_offset = header_len;
+    let u32_len = std::mem::size_of::<u32>();
+    let (is_allow, mask, sid_offset) = match header.AceType {
+        ACCESS_ALLOWED_ACE_TYPE
+        | ACCESS_DENIED_ACE_TYPE
+        | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+        | ACCESS_DENIED_CALLBACK_ACE_TYPE => {
+            let sid_offset = mask_offset + u32_len;
+            if ace_size < sid_offset {
+                return None;
+            }
+            let mask = unsafe { std::ptr::read_unaligned(ace_ptr.add(mask_offset).cast::<u32>()) };
+            let is_allow = matches!(header.AceType, ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
+            (is_allow, mask, sid_offset)
+        }
+        ACCESS_ALLOWED_OBJECT_ACE_TYPE
+        | ACCESS_DENIED_OBJECT_ACE_TYPE
+        | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+        | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {
+            let flags_offset = mask_offset + u32_len;
+            let base_len = flags_offset + u32_len;
+            if ace_size < base_len {
+                return None;
+            }
+            let mask = unsafe { std::ptr::read_unaligned(ace_ptr.add(mask_offset).cast::<u32>()) };
+            let flags = unsafe { std::ptr::read_unaligned(ace_ptr.add(flags_offset).cast::<u32>()) };
+            if (flags & !(ACE_OBJECT_TYPE_PRESENT | ACE_INHERITED_OBJECT_TYPE_PRESENT)) != 0 {
+                return None;
+            }
+            let mut sid_offset = base_len;
+            if (flags & ACE_OBJECT_TYPE_PRESENT) != 0 {
+                sid_offset += std::mem::size_of::<GUID>();
+            }
+            if (flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0 {
+                sid_offset += std::mem::size_of::<GUID>();
+            }
+            let is_allow =
+                matches!(header.AceType, ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE);
+            (is_allow, mask, sid_offset)
+        }
+        _ => return None,
+    };
+
+    let sid_avail = ace_size.checked_sub(sid_offset)?;
+    if sid_avail < MIN_SID_HEADER_LEN {
+        return None;
+    }
+    let sid_ptr = unsafe { ace_ptr.add(sid_offset) };
+    let sub_auth_count = unsafe { *sid_ptr.add(1) };
+    let expected_sid_len = MIN_SID_HEADER_LEN.checked_add(4usize.checked_mul(usize::from(sub_auth_count))?)?;
+    if expected_sid_len > sid_avail {
+        return None;
+    }
+    let sid = PSID(sid_ptr.cast_mut().cast());
+    if !unsafe { IsValidSid(sid) }.as_bool() {
+        return None;
+    }
+    let sid_len = unsafe { GetLengthSid(sid) } as usize;
+    if sid_len == 0 || sid_offset.saturating_add(sid_len) > ace_size {
+        return None;
+    }
+    Some((ParsedAce { is_allow, ace_flags: header.AceFlags, mask, sid }, ace_size))
+}
+
+/// Vérifie un couple `(owner, dacl)` Win32 : le propriétaire doit appartenir aux SID privilégiés,
+/// chaque ACE de la DACL doit être structurellement valide avec un SID entier, et aucune ACE
+/// d'autorisation (standard, objet ou conditionnelle) ne doit accorder de droit d'écriture ou de
+/// modification à un SID non privilégié.
 unsafe fn is_dacl_protected(owner: PSID, dacl: *const ACL) -> bool {
     if dacl.is_null() || owner.is_invalid() || !unsafe { IsValidSid(owner) }.as_bool() {
         return false;
@@ -195,66 +282,24 @@ unsafe fn is_dacl_protected(owner: PSID, dacl: *const ACL) -> bool {
     if !unsafe { is_privileged_windows_sid(owner) } {
         return false;
     }
-    let ace_count = unsafe { (*dacl).AceCount };
-    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-    for idx in 0..u32::from(ace_count) {
-        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+    let acl = unsafe { *dacl };
+    let acl_size = usize::from(acl.AclSize);
+    let mut offset = std::mem::size_of::<ACL>();
+    if acl_size < offset {
+        return false;
+    }
+    let base = dacl.cast::<u8>();
+    for _ in 0..u32::from(acl.AceCount) {
+        let remaining = acl_size - offset;
+        let Some((ace, ace_size)) = (unsafe { parse_and_validate_ace(base.add(offset), remaining) }) else {
             return false;
+        };
+        offset += ace_size;
+        if !ace.is_allow || (ace.ace_flags & INHERIT_ONLY_ACE) != 0 || (ace.mask & DIR_WRITE_MASK) == 0 {
+            continue;
         }
-        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-        let ace_size = usize::from(header.AceSize);
-        if ace_size < std::mem::size_of::<ACE_HEADER>() {
+        if !unsafe { is_privileged_windows_sid(ace.sid) } {
             return false;
-        }
-        match header.AceType {
-            // Les ACE de refus n'accordent jamais de droit d'écriture.
-            ACCESS_DENIED_ACE_TYPE
-            | ACCESS_DENIED_OBJECT_ACE_TYPE
-            | ACCESS_DENIED_CALLBACK_ACE_TYPE
-            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
-            // ACE d'autorisation standard ou conditionnelle (`ACCESS_ALLOWED_CALLBACK_ACE` partage
-            // le même préfixe mémoire `Header + Mask + SidStart` que `ACCESS_ALLOWED_ACE`).
-            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
-                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
-                    continue;
-                }
-                if ace_size < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
-                    return false;
-                }
-                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-                if (ace.Mask & DIR_WRITE_MASK) == 0 {
-                    continue;
-                }
-                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-                if !unsafe { IsValidSid(sid) }.as_bool() {
-                    return false;
-                }
-                let sid_len = unsafe { GetLengthSid(sid) } as usize;
-                if sid_offset.saturating_add(sid_len) > ace_size {
-                    return false;
-                }
-                if !unsafe { is_privileged_windows_sid(sid) } {
-                    return false;
-                }
-            }
-            // ACE d'autorisation sur objet (standard ou conditionnelle) : commence aussi par
-            // `ACE_HEADER` suivi de `Mask: u32`. Lecture/exécution acceptée, écriture refusée.
-            ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
-                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
-                    continue;
-                }
-                if ace_size < std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>() {
-                    return false;
-                }
-                let mask = unsafe { *(ace_ptr.cast::<u8>().add(std::mem::size_of::<ACE_HEADER>()) as *const u32) };
-                if (mask & DIR_WRITE_MASK) == 0 {
-                    continue;
-                }
-                return false;
-            }
-            // Refus par défaut pour tout autre type d'ACE inconnu ou illisible.
-            _ => return false,
         }
     }
     true
@@ -1446,4 +1491,136 @@ unsafe fn read_string_attr(act: &IMFActivate, key: &GUID) -> Option<String> {
 
 unsafe fn read_friendly_name(act: &IMFActivate) -> String {
     unsafe { read_string_attr(act, &MFT_FRIENDLY_NAME_Attribute) }.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Construit un tampon ACL aligné sur 4 octets (`AclRevision = 4` pour supporter les ACE objet).
+    fn build_raw_acl(acl_size_override: Option<u16>, aces: &[&[u8]]) -> Vec<u32> {
+        let mut bytes = Vec::new();
+        let computed_size: usize = 8 + aces.iter().map(|a| a.len()).sum::<usize>();
+        let acl_size = acl_size_override.unwrap_or(computed_size as u16);
+        let ace_count = aces.len() as u16;
+        // ACL header: AclRevision (4 = ACL_REVISION_DS), Sbz1 (0), AclSize, AceCount, Sbz2 (0).
+        bytes.push(4u8);
+        bytes.push(0u8);
+        bytes.extend_from_slice(&acl_size.to_le_bytes());
+        bytes.extend_from_slice(&ace_count.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        for ace in aces {
+            bytes.extend_from_slice(ace);
+        }
+        // Padding fin de tampon pour alignement Vec<u32>.
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    }
+
+    fn system_sid_bytes() -> Vec<u8> {
+        // S-1-5-18 : Revision=1, SubAuthorityCount=1, IdentifierAuthority=5, SubAuthority[0]=18 (12 octets).
+        let mut sid = vec![1u8, 1u8, 0, 0, 0, 0, 0, 5];
+        sid.extend_from_slice(&18u32.to_le_bytes());
+        sid
+    }
+
+    fn with_system_owner<F: FnOnce(PSID)>(f: F) {
+        let wide: Vec<u16> = "S-1-5-18".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut owner = PSID::default();
+        unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut owner) }.expect("SYSTEM SID");
+        let _guard = LocalMemGuard(HLOCAL(owner.0));
+        f(owner);
+    }
+
+    #[test]
+    fn truncated_deny_ace_is_rejected() {
+        with_system_owner(|owner| {
+            // 1) ACE de refus avec en-tête + masque mais sans SID (AceSize = 8).
+            let mut no_sid_deny = Vec::new();
+            no_sid_deny.push(ACCESS_DENIED_ACE_TYPE);
+            no_sid_deny.push(0u8);
+            no_sid_deny.extend_from_slice(&8u16.to_le_bytes());
+            no_sid_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+            let acl_buf = build_raw_acl(None, &[&no_sid_deny]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE de refus sans SID doit être refusée");
+
+            // 2) ACE de refus avec SID tronqué (SubAuthorityCount=2 => 16 octets requis, seulement 12 présents).
+            let mut trunc_sid_deny = Vec::new();
+            trunc_sid_deny.push(ACCESS_DENIED_ACE_TYPE);
+            trunc_sid_deny.push(0u8);
+            trunc_sid_deny.extend_from_slice(&20u16.to_le_bytes());
+            trunc_sid_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+            trunc_sid_deny.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 5]);
+            trunc_sid_deny.extend_from_slice(&32u32.to_le_bytes());
+            let acl_buf = build_raw_acl(None, &[&trunc_sid_deny]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE de refus avec SID tronqué doit être refusée");
+
+            // 3) ACE de refus dont AceSize dépasse la taille restante de l'ACL.
+            let mut overflow_deny = Vec::new();
+            overflow_deny.push(ACCESS_DENIED_ACE_TYPE);
+            overflow_deny.push(0u8);
+            overflow_deny.extend_from_slice(&64u16.to_le_bytes());
+            overflow_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+            overflow_deny.extend_from_slice(&system_sid_bytes());
+            // AclSize vaut 8 + 20 = 28, mais AceSize prétend 64.
+            let acl_buf = build_raw_acl(Some(28), &[&overflow_deny]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(
+                !unsafe { is_dacl_protected(owner, dacl) },
+                "une ACE de refus dont AceSize dépasse la taille restante de l'ACL doit être refusée"
+            );
+        });
+    }
+
+    #[test]
+    fn truncated_or_sidless_object_read_ace_is_rejected() {
+        with_system_owner(|owner| {
+            // 1) ACE objet de lecture sans SID (Flags = 0, AceSize = 12).
+            let mut sidless_obj = Vec::new();
+            sidless_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
+            sidless_obj.push(0u8);
+            sidless_obj.extend_from_slice(&12u16.to_le_bytes());
+            sidless_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes()); // RX uniquement
+            sidless_obj.extend_from_slice(&0u32.to_le_bytes()); // Flags = 0
+            let acl_buf = build_raw_acl(None, &[&sidless_obj]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE objet de lecture sans SID doit être refusée");
+
+            // 2) ACE objet de lecture avec ACE_OBJECT_TYPE_PRESENT (0x1) mais sans SID après le GUID (AceSize = 28).
+            let mut guid_only_obj = Vec::new();
+            guid_only_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
+            guid_only_obj.push(0u8);
+            guid_only_obj.extend_from_slice(&28u16.to_le_bytes());
+            guid_only_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+            guid_only_obj.extend_from_slice(&0x1u32.to_le_bytes()); // ACE_OBJECT_TYPE_PRESENT
+            guid_only_obj.extend_from_slice(&[0u8; 16]); // ObjectType GUID
+            let acl_buf = build_raw_acl(None, &[&guid_only_obj]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(
+                !unsafe { is_dacl_protected(owner, dacl) },
+                "une ACE objet de lecture avec ObjectType mais sans SID doit être refusée"
+            );
+
+            // 3) ACE objet de lecture avec ObjectType + InheritedObjectType (0x3) et SID tronqué.
+            let mut trunc_obj = Vec::new();
+            trunc_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
+            trunc_obj.push(0u8);
+            // 12 (en-tête+mask+flags) + 32 (2 GUIDs) + 8 (SID tronqué, SubAuth=1 attend 12 octets) = 52
+            trunc_obj.extend_from_slice(&52u16.to_le_bytes());
+            trunc_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+            trunc_obj.extend_from_slice(&0x3u32.to_le_bytes());
+            trunc_obj.extend_from_slice(&[0u8; 32]);
+            trunc_obj.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]); // manque les 4 octets de SubAuthority[0]
+            let acl_buf = build_raw_acl(None, &[&trunc_obj]);
+            let dacl = acl_buf.as_ptr().cast::<ACL>();
+            assert!(
+                !unsafe { is_dacl_protected(owner, dacl) },
+                "une ACE objet de lecture avec SID tronqué doit être refusée"
+            );
+        });
+    }
 }

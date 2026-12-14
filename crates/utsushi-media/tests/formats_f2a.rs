@@ -1883,6 +1883,46 @@ fn cf2a_4_given_conditional_read_ace_in_dacl_when_checked_then_accepted_and_writ
     // Propriétaire non privilégié (BUILTIN\Users) : refusé même si la DACL est en lecture seule.
     let unprivileged_owner = "O:BUG:SYD:AI(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)";
     assert!(!is_sddl_protected_dacl(unprivileged_owner), "un propriétaire non privilégié doit être refusé");
+
+    // ACE objet d'écriture valide pour SYSTEM (avec ObjectType, avec les deux GUID, ou sans GUID) : acceptée.
+    let object_write_system_one_guid =
+        "O:SYG:SYD:AI(OA;OICI;GW;bf967a86-0de6-11d0-a285-00aa003049e2;;SY)(A;OICI;0x1200a9;;;BU)";
+    assert!(
+        is_sddl_protected_dacl(object_write_system_one_guid),
+        "une ACE objet d'écriture valide pour SYSTEM (ObjectType) doit être acceptée"
+    );
+    let object_write_system_two_guids = concat!(
+        "O:SYG:SYD:AI",
+        "(OA;OICI;GW;bf967a86-0de6-11d0-a285-00aa003049e2;4828cc14-1437-45bc-9b07-ad6f015e5f28;SY)",
+        "(A;OICI;0x1200a9;;;BU)",
+    );
+    assert!(
+        is_sddl_protected_dacl(object_write_system_two_guids),
+        "une ACE objet d'écriture valide pour SYSTEM (ObjectType + InheritedObjectType) doit être acceptée"
+    );
+
+    // ACE objet d'écriture valide pour BUILTIN\Users (BU) : refusée.
+    let object_write_bu = "O:SYG:SYD:AI(A;OICI;FA;;;SY)(OA;OICI;GW;bf967a86-0de6-11d0-a285-00aa003049e2;;BU)";
+    assert!(!is_sddl_protected_dacl(object_write_bu), "une ACE objet d'écriture pour BUILTIN\\Users doit être refusée");
+
+    // DACL réelle relevée sur le PC fixe pour WindowsApps\Microsoft.HEVCVideoExtension_* : acceptée.
+    let real_pc_fixe_dacl = concat!(
+        "O:SYG:SYD:AI",
+        "(A;OICI;0x1200a9;;;BU)",
+        "(A;OICI;0x1200a9;;;AC)",
+        "(A;OICI;0x1200a9;;;S-1-15-2-2)",
+        "(A;OICIID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+        "(A;OICIID;0x1200a9;;;S-1-15-3-1024-3635283841-2530182609-996808640-1887759898-3848208603-3313616867-983405619-2501854204)",
+        "(A;OICIID;FA;;;SY)",
+        "(A;CIID;0x1200a9;;;BA)",
+        "(A;OICIID;0x1200a9;;;LS)",
+        "(A;OICIID;0x1200a9;;;NS)",
+        "(A;OICIID;0x1200a9;;;RC)",
+    );
+    assert!(
+        is_sddl_protected_dacl(real_pc_fixe_dacl),
+        "la DACL réelle relevée sur le PC fixe pour HEVCVideoExtension doit être acceptée"
+    );
 }
 
 #[test]
