@@ -9,15 +9,17 @@
 //! - Recréation de l'instance MFT HEVC au seek (contournement de la fuite ~7,8 poignées/seek de
 //!   `MFT_MESSAGE_COMMAND_FLUSH` sur `HEVCVideoExtension`, tolérance zéro CF2a-3).
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::ManuallyDrop;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use utsushi_ipc::{Codec, ErrorCode};
 use windows::ApplicationModel::PackageSignatureKind;
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, GENERIC_ALL, GENERIC_WRITE, HLOCAL, HMODULE, LocalFree};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FreeLibrary, GENERIC_ALL, GENERIC_WRITE, HLOCAL, HMODULE, LocalFree,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -43,12 +45,14 @@ use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
     FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
+use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::WinRT::IActivationFactory;
+use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
 use crate::error::Fail;
@@ -573,13 +577,38 @@ fn appx_dir_name_matches_family(dir_name: &str, family: &str) -> bool {
         && pub_id.eq_ignore_ascii_case(expected_pub_id)
 }
 
+/// Interroge le dépôt de paquets système Windows (`GetPackagePathByFullName`) pour obtenir
+/// le chemin d'installation officiel d'un `PackageFullName`, sans aucune variable d'environnement.
+fn query_system_package_path(package_full_name: &str) -> Option<PathBuf> {
+    let wide_name: Vec<u16> = package_full_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut len: u32 = 0;
+    let first = unsafe { GetPackagePathByFullName(PCWSTR(wide_name.as_ptr()), &mut len, None) };
+    if first != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let second =
+        unsafe { GetPackagePathByFullName(PCWSTR(wide_name.as_ptr()), &mut len, Some(PWSTR(buf.as_mut_ptr()))) };
+    if second != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    let actual_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if actual_len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..actual_len])))
+}
+
+/// Retourne les composants normalisés de la vraie racine système `WindowsApps` via
+/// `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` (sans lire aucune variable d'environnement).
 fn system_windows_apps_components() -> Option<Vec<String>> {
-    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).or_else(|| {
-        let drive = std::env::var_os("SystemDrive")?;
-        let mut p = PathBuf::from(drive);
-        p.push(r"\Program Files");
-        Some(p)
-    })?;
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    let program_files = {
+        let slice = unsafe { raw.as_wide() };
+        let path = PathBuf::from(OsString::from_wide(slice));
+        unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+        path
+    };
     let win_apps = program_files.join("WindowsApps");
     normalize_windows_components(&win_apps).or_else(|| {
         let mut comps = normalize_windows_components(&program_files)?;
@@ -654,8 +683,21 @@ pub fn verify_mft_identity(
 }
 
 fn verify_prechecked_store_dir(family: &str, dir: &Path) -> Option<VerifiedAppxPackage> {
+    verify_prechecked_store_dir_inner(family, dir, true)
+}
+
+fn verify_prechecked_store_dir_inner(family: &str, dir: &Path, check_dacl: bool) -> Option<VerifiedAppxPackage> {
     let root = system_windows_apps_components()?;
-    verify_prechecked_store_dir_with_root(family, dir, &root, true)
+    let pkg = verify_prechecked_store_dir_with_root(family, dir, &root, check_dacl)?;
+    let package_full_name = pkg.install_dir.file_name()?.to_str()?;
+    let official_path = query_system_package_path(package_full_name)?;
+    let official_canonical = std::fs::canonicalize(&official_path).ok()?;
+    let pkg_norm = normalize_windows_components(&pkg.install_dir)?;
+    let official_norm = normalize_windows_components(&official_canonical)?;
+    if pkg_norm != official_norm {
+        return None;
+    }
+    Some(pkg)
 }
 
 fn verify_prechecked_store_dir_with_root(
@@ -1291,10 +1333,11 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
 }
 
 /// Charge directement la DLL AppX depuis son chemin canonique vérifié après contrôle complet du
-/// dossier d'installation (racine `WindowsApps`, nom de paquet autorisé avec éditeur Microsoft,
+/// dossier d'installation (dépôt système via `GetPackagePathByFullName`, racine `WindowsApps` via
+/// `SHGetKnownFolderPath(FOLDERID_ProgramFiles)`, nom de paquet autorisé avec éditeur Microsoft,
 /// DACL non inscriptible et `<Identity>` de `AppxManifest.xml`), avec drapeaux de recherche
 /// restreints (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`).
-/// La confiance repose sur `WindowsApps` protégé par Windows et le paquet Microsoft vérifié (décision du 14/12).
+/// La confiance repose sur le dépôt système Windows et `WindowsApps` protégé (décision du 14/12).
 unsafe fn load_appx_dll(
     canonical_path: &Path,
     install_dir: &Path,
@@ -1869,6 +1912,66 @@ mod tests {
             verify_prechecked_store_dir(family, system32).is_none(),
             "un dossier protégé par DACL hors WindowsApps doit être refusé"
         );
+    }
+
+    #[test]
+    fn verify_prechecked_store_dir_rejects_spoofed_env_outside_real_windows_apps() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &Path) -> Self {
+                let prev = std::env::var_os(key);
+                // SAFETY: test unitaire isolé, restauré dans Drop.
+                unsafe { std::env::set_var(key, val) };
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: restauration de la variable d'environnement du processus de test.
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let family = ALLOWED_HEVC_APPX_FAMILIES[0];
+        let fake_pf = std::env::temp_dir().join(format!("ZZ-TEST-spoof-pf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_pf);
+        let fake_pkg_dir = fake_pf.join("WindowsApps").join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
+        std::fs::create_dir_all(&fake_pkg_dir).expect("fake_pkg_dir");
+        let valid_manifest = format!(
+            r#"<Package><Identity Name="Microsoft.HEVCVideoExtension" Publisher="{ALLOWED_MICROSOFT_PUBLISHER}" Version="2.5.25.0" ProcessorArchitecture="x64" /></Package>"#
+        );
+        std::fs::write(fake_pkg_dir.join("AppxManifest.xml"), valid_manifest).expect("manifest");
+
+        let _pf_guard = EnvGuard::set("ProgramFiles", &fake_pf);
+        let _sd_guard = EnvGuard::set("SystemDrive", &fake_pf);
+
+        assert!(
+            verify_prechecked_store_dir_inner(family, &fake_pkg_dir, false).is_none(),
+            "un dossier hors vraie racine système avec nom et manifeste concordants doit être refusé même si ProgramFiles et SystemDrive pointent dessus"
+        );
+        assert!(
+            verify_prechecked_store_dir(family, &fake_pkg_dir).is_none(),
+            "verify_prechecked_store_dir doit refuser le dossier usurpé"
+        );
+
+        // Témoin positif si l'extension HEVC est installée : le vrai dossier reste accepté malgré
+        // l'usurpation de ProgramFiles et SystemDrive (ancrage GetPackagePathByFullName + KnownFolder).
+        if let Some(real_pkg) = ALLOWED_HEVC_APPX_FAMILIES.iter().find_map(|fam| query_verified_appx_package(fam)) {
+            assert!(
+                verify_prechecked_store_dir(&real_pkg.package_family_name, &real_pkg.install_dir).is_some(),
+                "le vrai paquet HEVC installé doit rester accepté malgré ProgramFiles/SystemDrive usurpés"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_pf);
     }
 
     #[test]
