@@ -139,6 +139,21 @@ struct ChannelQueueState {
 /// une ligne par image décodée (`FRAME <pts_us>`), crédit libéré (`CREDIT 1 <bytes>`), fin de flux
 /// (`EOS`) ou faute typée (`ERR <code>`).
 pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: &mut impl Write) -> Result<(), Fail> {
+    run_packet_channel_with_hooks(luid, input, output, |_| {}, |_| {})
+}
+
+/// Variante de [`run_packet_channel`] exposant deux crochets de synchronisation :
+/// - `on_before_decode` juste avant chaque appel à `PacketDecoder::handle_message` ;
+/// - `on_reader_error` juste après qu'une erreur de lecture/budget a été constatée par le lecteur.
+///
+/// Permet des tests de saturation de file 100 % déterministes sans dépendre de la vitesse du GPU.
+pub fn run_packet_channel_with_hooks(
+    luid: u64,
+    input: impl Read + Send + 'static,
+    output: &mut impl Write,
+    mut on_before_decode: impl FnMut(&PacketMessage),
+    on_reader_error: impl Fn(&PacketError) + Send + 'static,
+) -> Result<(), Fail> {
     let gpu = Gpu::new(luid)?;
     let mut decoder = PacketDecoder::new(&gpu);
     let shared = Arc::new((
@@ -173,6 +188,8 @@ pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: 
                 Ok(Some(msg)) => {
                     if let PacketMessage::StreamInit(ref init) = msg {
                         nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
+                    } else if matches!(msg, PacketMessage::Cancel { .. }) {
+                        nal_length_size = None;
                     }
                     let bytes = message_queue_bytes(&msg);
                     let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,6 +208,7 @@ pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: 
                     return;
                 }
                 Err(err) => {
+                    on_reader_error(&err);
                     let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.read_err = Some(err);
                     reader_shared.1.notify_one();
@@ -240,6 +258,7 @@ pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: 
 
         let msg_bytes = message_queue_bytes(&msg);
         let is_eos = matches!(msg, PacketMessage::Eos { .. });
+        on_before_decode(&msg);
         let handle_res = decoder.handle_message(&msg);
 
         {

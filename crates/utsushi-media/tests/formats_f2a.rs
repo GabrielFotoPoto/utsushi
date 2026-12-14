@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 /// Sérialise les tests GPU de ce binaire : ils mesurent le nombre de poignées et les sockets du processus courant.
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -43,9 +44,9 @@ use utsushi_media::mft::{
     ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_ACTIVATABLE_CLASS, ALLOWED_HEVC_APPX_FAMILIES,
     ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, ALLOWED_MICROSOFT_PUBLISHER, AppxSignatureKind, MftCandidate, MftDecoder,
     MftIdentity, VerifiedAppxPackage, enumerate_mft_descriptors, is_allowed_mft, is_module_in_package_dir,
-    resolve_verified_appx_dll, select_mft_candidate, verify_mft_identity,
+    resolve_verified_appx_dll, select_mft_candidate, verify_mft_identity, verify_pe_signature_file,
 };
-use utsushi_media::packet_decoder::PacketDecoder;
+use utsushi_media::packet_decoder::{PacketDecoder, run_packet_channel_with_hooks};
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 use windows::core::GUID;
@@ -689,74 +690,34 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
         );
     }
 
-    // 5. Dépassement inter-processus > 64 trames en file (sans attendre les crédits) -> LimitExceeded.
+    // 4b. Gros VideoPacket avant StreamInit (taille de préfixe NALU inconnue) -> rejet CorruptMedia
+    // avant toute allocation de la charge vidéo.
     {
         let mut child = spawn_packet_child(luid);
-        let mut stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        let init_msg = make_stream_init(1, Codec::H264, &extracted);
-        let sample_pkt = extracted.packets[0].clone();
-        let writer = thread::spawn(move || {
-            let _ = write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze });
-            let _ = write_packet_message(&mut stdin, &init_msg);
-            for i in 0..(MAX_PACKET_QUEUE_ITEMS + 64) {
-                let mut pkt = sample_pkt.clone();
-                pkt.pts_us = (i as i64) * 33_333;
-                pkt.dts_us = Some(pkt.pts_us);
-                pkt.discontinuity = i == 0;
-                if write_packet_message(&mut stdin, &PacketMessage::VideoPacket(pkt)).is_err() {
-                    break;
-                }
-            }
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
+            let payload_len = 256 * 1024;
+            let frame_len = (1 + 25 + payload_len) as u32;
+            let mut wire = Vec::with_capacity(4 + frame_len as usize);
+            wire.extend_from_slice(&frame_len.to_le_bytes());
+            wire.push(PacketKind::VideoPacket as u8);
+            wire.extend_from_slice(&1u32.to_le_bytes());
+            wire.extend_from_slice(&0i64.to_le_bytes());
+            wire.extend_from_slice(&0i64.to_le_bytes());
+            wire.push(0x05);
+            wire.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            wire.resize(wire.len() + payload_len, 0xAA);
+            let _ = stdin.write_all(&wire);
             let _ = stdin.flush();
-        });
-        let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
-        let _ = writer.join();
-        let status = child.wait().expect("wait fils > 64 trames");
-        assert!(!status.success(), "CF2a-2 (> 64 trames) : le fils fautif doit s'arrêter en erreur");
-        assert!(
-            lines.iter().any(|l| l == "ERR LimitExceeded"),
-            "CF2a-2 (> 64 trames) : attendu `ERR LimitExceeded`, reçu {lines:?}"
-        );
-    }
-
-    // 6. Dépassement inter-processus > 32 Mio en file (sans attendre les crédits) -> LimitExceeded.
-    {
-        let mut child = spawn_packet_child(luid);
-        let mut stdin = child.stdin.take().expect("stdin");
+        }
         let stdout = child.stdout.take().expect("stdout");
-        let init_msg = make_stream_init(1, Codec::H264, &extracted);
-        let writer = thread::spawn(move || {
-            let _ = write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze });
-            let _ = write_packet_message(&mut stdin, &init_msg);
-            // 4 paquets de 12 Mio (= 48 Mio > 32 Mio) contenant un NALU filler H.264 (type 0x0C) valide.
-            let nalu_body_len = 12 * 1024 * 1024 - 4;
-            let mut big_data = Vec::with_capacity(4 + nalu_body_len);
-            big_data.extend_from_slice(&(nalu_body_len as u32).to_be_bytes());
-            big_data.push(0x0C);
-            big_data.resize(4 + nalu_body_len, 0xFF);
-            for i in 0..4 {
-                let pkt = VideoPacket {
-                    epoch: 1,
-                    pts_us: (i as i64) * 33_333,
-                    dts_us: Some((i as i64) * 33_333),
-                    is_keyframe: i == 0,
-                    discontinuity: i == 0,
-                    data: big_data.clone(),
-                };
-                if write_packet_message(&mut stdin, &PacketMessage::VideoPacket(pkt)).is_err() {
-                    break;
-                }
-            }
-            let _ = stdin.flush();
-        });
         let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
-        let _ = writer.join();
-        let status = child.wait().expect("wait fils > 32 Mio");
-        assert!(!status.success(), "CF2a-2 (> 32 Mio) : le fils fautif doit s'arrêter en erreur");
+        let status = child.wait().expect("wait fils VideoPacket avant StreamInit");
+        assert!(!status.success(), "CF2a-2 (VideoPacket avant StreamInit) : le fils fautif doit s'arrêter");
         assert!(
-            lines.iter().any(|l| l == "ERR LimitExceeded"),
-            "CF2a-2 (> 32 Mio) : attendu `ERR LimitExceeded`, reçu {lines:?}"
+            lines.iter().any(|l| l == "ERR CorruptMedia"),
+            "CF2a-2 (VideoPacket avant StreamInit) : attendu `ERR CorruptMedia`, reçu {lines:?}"
         );
     }
 
@@ -769,6 +730,148 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
 
     // Preuve de survie du principal : relance d'un fils neuf sur un flux H.264 valide jusqu'à Eos.
     run_cf2a_1_on_track(Codec::H264, extracted);
+}
+
+/// CF2a-2 (saturation déterministe de la file bornée) : le décodeur est volontairement bloqué sur
+/// le premier `VideoPacket` jusqu'à ce que le lecteur constate `QueueLimitExceeded` (> 64 trames,
+/// puis > 32 Mio), rendant la vérification indépendante de la vitesse relative du lecteur et du GPU.
+#[test]
+#[ignore = "GPU et Media Foundation requis"]
+fn cf2a_2_given_blocked_decoder_when_queue_overflows_then_deterministic_limit_exceeded() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+    let mp4 = video(Spec::new(VideoCodec::H264, 320, 180, 30, 4));
+    let extracted = extract_mp4_video_packets(&mp4);
+
+    // 1. Dépassement déterministe > 64 trames en file -> LimitExceeded.
+    {
+        let (reader_pipe, mut writer_pipe) = std::io::pipe().expect("pipe saturation trames");
+        let overflow_seen = Arc::new((Mutex::new(false), Condvar::new()));
+        let overflow_for_reader = Arc::clone(&overflow_seen);
+        let overflow_for_decoder = Arc::clone(&overflow_seen);
+        let init_msg = make_stream_init(1, Codec::H264, &extracted);
+        let sample_pkt = extracted.packets[0].clone();
+        let writer = thread::spawn(move || {
+            let _ = write_packet_message(&mut writer_pipe, &PacketMessage::Hello { role: Role::Analyze });
+            let _ = write_packet_message(&mut writer_pipe, &init_msg);
+            for i in 0..(MAX_PACKET_QUEUE_ITEMS + 2) {
+                let mut pkt = sample_pkt.clone();
+                pkt.pts_us = (i as i64) * 33_333;
+                pkt.dts_us = Some(pkt.pts_us);
+                pkt.discontinuity = i == 0;
+                if write_packet_message(&mut writer_pipe, &PacketMessage::VideoPacket(pkt)).is_err() {
+                    break;
+                }
+            }
+            let _ = writer_pipe.flush();
+        });
+
+        let mut blocked_once = false;
+        let mut out_buf = Vec::new();
+        let res = run_packet_channel_with_hooks(
+            luid,
+            reader_pipe,
+            &mut out_buf,
+            move |msg| {
+                if !blocked_once && matches!(msg, PacketMessage::VideoPacket(_)) {
+                    blocked_once = true;
+                    let (lock, cv) = &*overflow_for_decoder;
+                    let mut seen = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*seen {
+                        let (guard, timeout) =
+                            cv.wait_timeout(seen, Duration::from_secs(10)).unwrap_or_else(|e| e.into_inner());
+                        seen = guard;
+                        assert!(!timeout.timed_out(), "CF2a-2 (> 64 trames) : dépassement non constaté dans le délai");
+                    }
+                }
+            },
+            move |err| {
+                if matches!(err, PacketError::QueueLimitExceeded { .. }) {
+                    let (lock, cv) = &*overflow_for_reader;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
+            },
+        );
+        let _ = writer.join();
+        let fail = res.expect_err("CF2a-2 (> 64 trames) : doit échouer en LimitExceeded");
+        assert_eq!(fail.code, ErrorCode::LimitExceeded, "CF2a-2 (> 64 trames) : code attendu LimitExceeded");
+        let out_str = String::from_utf8_lossy(&out_buf);
+        assert!(
+            out_str.lines().any(|l| l == "ERR LimitExceeded"),
+            "CF2a-2 (> 64 trames) : attendu `ERR LimitExceeded`, reçu {out_str:?}"
+        );
+    }
+
+    // 2. Dépassement déterministe > 32 Mio en file -> LimitExceeded.
+    {
+        let (reader_pipe, mut writer_pipe) = std::io::pipe().expect("pipe saturation octets");
+        let overflow_seen = Arc::new((Mutex::new(false), Condvar::new()));
+        let overflow_for_reader = Arc::clone(&overflow_seen);
+        let overflow_for_decoder = Arc::clone(&overflow_seen);
+        let init_msg = make_stream_init(1, Codec::H264, &extracted);
+        let writer = thread::spawn(move || {
+            let _ = write_packet_message(&mut writer_pipe, &PacketMessage::Hello { role: Role::Analyze });
+            let _ = write_packet_message(&mut writer_pipe, &init_msg);
+            // 3 paquets de 12 Mio (= 36 Mio > 32 Mio) contenant un NALU filler H.264 (type 0x0C) valide.
+            let nalu_body_len = 12 * 1024 * 1024 - 4;
+            let mut big_data = Vec::with_capacity(4 + nalu_body_len);
+            big_data.extend_from_slice(&(nalu_body_len as u32).to_be_bytes());
+            big_data.push(0x0C);
+            big_data.resize(4 + nalu_body_len, 0xFF);
+            for i in 0..3 {
+                let pkt = VideoPacket {
+                    epoch: 1,
+                    pts_us: (i as i64) * 33_333,
+                    dts_us: Some((i as i64) * 33_333),
+                    is_keyframe: i == 0,
+                    discontinuity: i == 0,
+                    data: big_data.clone(),
+                };
+                if write_packet_message(&mut writer_pipe, &PacketMessage::VideoPacket(pkt)).is_err() {
+                    break;
+                }
+            }
+            let _ = writer_pipe.flush();
+        });
+
+        let mut blocked_once = false;
+        let mut out_buf = Vec::new();
+        let res = run_packet_channel_with_hooks(
+            luid,
+            reader_pipe,
+            &mut out_buf,
+            move |msg| {
+                if !blocked_once && matches!(msg, PacketMessage::VideoPacket(_)) {
+                    blocked_once = true;
+                    let (lock, cv) = &*overflow_for_decoder;
+                    let mut seen = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*seen {
+                        let (guard, timeout) =
+                            cv.wait_timeout(seen, Duration::from_secs(10)).unwrap_or_else(|e| e.into_inner());
+                        seen = guard;
+                        assert!(!timeout.timed_out(), "CF2a-2 (> 32 Mio) : dépassement non constaté dans le délai");
+                    }
+                }
+            },
+            move |err| {
+                if matches!(err, PacketError::QueueLimitExceeded { .. }) {
+                    let (lock, cv) = &*overflow_for_reader;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
+            },
+        );
+        let _ = writer.join();
+        let fail = res.expect_err("CF2a-2 (> 32 Mio) : doit échouer en LimitExceeded");
+        assert_eq!(fail.code, ErrorCode::LimitExceeded, "CF2a-2 (> 32 Mio) : code attendu LimitExceeded");
+        let out_str = String::from_utf8_lossy(&out_buf);
+        assert!(
+            out_str.lines().any(|l| l == "ERR LimitExceeded"),
+            "CF2a-2 (> 32 Mio) : attendu `ERR LimitExceeded`, reçu {out_str:?}"
+        );
+    }
 }
 
 /// CF2a-3 (dépassement du seuil réel #131 sur `--packet-channel`) : un vrai fils
@@ -1666,6 +1769,15 @@ fn parse_ctts(ctts: &[u8]) -> Vec<(u32, i64)> {
 fn parse_stss(stss: &[u8]) -> Vec<u32> {
     let count = u32::from_be_bytes(stss[4..8].try_into().unwrap()) as usize;
     (0..count).map(|i| u32::from_be_bytes(stss[8 + i * 4..12 + i * 4].try_into().unwrap())).collect()
+}
+
+#[test]
+fn cf2a_4_verify_pe_signature_rejects_unsigned_file() {
+    let tmp = std::env::temp_dir().join(format!("utsushi-unsigned-{}.dll", std::process::id()));
+    std::fs::write(&tmp, b"MZ\x90\x00not-a-signed-pe").expect("ecriture fichier temporaire");
+    let ok = verify_pe_signature_file(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    assert!(!ok, "une DLL non signee doit etre refusee par verify_pe_signature_file");
 }
 
 #[allow(dead_code)]

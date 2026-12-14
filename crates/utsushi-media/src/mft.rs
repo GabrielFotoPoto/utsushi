@@ -11,12 +11,13 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use utsushi_ipc::{Codec, ErrorCode};
 use windows::ApplicationModel::PackageSignatureKind;
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -30,12 +31,19 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+    WTD_UI_NONE, WinVerifyTrust,
+};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING};
+use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-    GetModuleHandleExW,
+    GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
+use windows::Win32::System::WinRT::IActivationFactory;
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
 use crate::error::Fail;
 use crate::gpu::{Gpu, Pool, Region};
@@ -431,11 +439,35 @@ pub struct DecodedFrame {
     pub pts_us: i64,
 }
 
+/// Module DLL d'un paquet AppX Microsoft vérifié et chargé directement via `LoadLibraryExW`.
+/// Libéré proprement via `FreeLibrary` uniquement après destruction de l'instance `IMFTransform`.
+struct LoadedAppxModule(HMODULE);
+
+impl Drop for LoadedAppxModule {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY : poignée issue de `LoadLibraryExW`, libérée après destruction de `mft`.
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+/// Source d'activation d'une MFT autorisée, réutilisée à l'identique au seek :
+/// - `ComActivate` : MFT COM système identifiée par CLSID (`H264` ou `HEVC` COM) ;
+/// - `DirectAppxDll` : MFT Store HEVC chargée directement depuis la DLL canonique vérifiée et signée,
+///   sans jamais passer par `IMFActivate::ActivateObject`.
+enum MftActivationSource {
+    ComActivate(IMFActivate),
+    DirectAppxDll { module: LoadedAppxModule, module_path: PathBuf, install_dir: PathBuf, activatable_class_id: String },
+}
+
 /// Instance COM d'une MFT active, avec libération explicite (D3D manager détaché + `IMFShutdown` + `ShutdownObject`)
 /// pour ramener la fuite externe `HEVCVideoExtension` à au plus +1 sémaphore NT par seek (CF2a-3, #124).
 struct MftInstance {
     mft: Option<IMFTransform>,
-    activate: IMFActivate,
+    source: MftActivationSource,
     friendly_name: String,
 }
 
@@ -444,27 +476,7 @@ impl MftInstance {
         self.mft.as_ref().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft dropped"))
     }
 
-    /// Libère proprement l'instance `IMFTransform` tout en conservant `IMFActivate` pour réactivation au seek.
-    fn shutdown_and_take_activate(mut self) -> (IMFActivate, String) {
-        // SAFETY : libération COM/MF ordonnée avant réactivation.
-        unsafe {
-            if let Some(mft) = self.mft.take() {
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-                if let Ok(shutdown) = mft.cast::<IMFShutdown>() {
-                    let _ = shutdown.Shutdown();
-                }
-                drop(mft);
-            }
-            let _ = self.activate.ShutdownObject();
-        }
-        (self.activate.clone(), std::mem::take(&mut self.friendly_name))
-    }
-}
-
-impl Drop for MftInstance {
-    fn drop(&mut self) {
+    fn shutdown_mft(&mut self) {
         // SAFETY : libération COM/MF ordonnée ; chaque méthode est ignorée si déjà arrêtée.
         unsafe {
             if let Some(mft) = self.mft.take() {
@@ -476,8 +488,27 @@ impl Drop for MftInstance {
                 }
                 drop(mft);
             }
-            let _ = self.activate.ShutdownObject();
+            if let MftActivationSource::ComActivate(ref act) = self.source {
+                let _ = act.ShutdownObject();
+            }
         }
+    }
+
+    /// Libère proprement l'instance `IMFTransform` tout en conservant sa source d'activation
+    /// vérifiée pour réactivation au seek par le même chemin.
+    fn shutdown_and_take_source(mut self) -> (MftActivationSource, String) {
+        self.shutdown_mft();
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY : `self.mft` est déjà `None` et `ManuallyDrop` empêche l'exécution de `Drop` après lecture.
+        let source = unsafe { std::ptr::read(&this.source) };
+        let friendly_name = std::mem::take(&mut this.friendly_name);
+        (source, friendly_name)
+    }
+}
+
+impl Drop for MftInstance {
+    fn drop(&mut self) {
+        self.shutdown_mft();
     }
 }
 
@@ -544,9 +575,9 @@ impl MftDecoder {
                 // Détruit l'ancienne instance et vide les destructions différées D3D11 avant réactivation.
                 let old = self.instance.take();
                 let (new_instance, out_w, out_h) = if let Some(prev) = old {
-                    let (activate, friendly_name) = prev.shutdown_and_take_activate();
+                    let (source, friendly_name) = prev.shutdown_and_take_source();
                     gpu.flush();
-                    activate_and_configure_mft(gpu, self.codec, activate, friendly_name, self.width, self.height)?
+                    reactivate_and_configure_mft(gpu, self.codec, source, friendly_name, self.width, self.height)?
                 } else {
                     gpu.flush();
                     open_mft_instance(gpu, self.codec, self.width, self.height)?
@@ -781,6 +812,173 @@ impl MftDecoder {
     }
 }
 
+fn wide_null_terminated(path: &Path) -> Vec<u16> {
+    let raw = path.as_os_str().to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Path::new(clean).as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Vérifie la signature Authenticode d'un binaire PE déjà ouvert sur `file_handle`, sans aucun
+/// trafic réseau (C18 : `WTD_REVOKE_NONE` + `WTD_CACHE_ONLY_URL_RETRIEVAL`).
+pub fn verify_pe_signature_file(path: &Path) -> bool {
+    let wide = wide_null_terminated(path);
+    // SAFETY : ouverture lecture seule avec partage lecture seule pour fermer la fenêtre TOCTOU.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    let Ok(file_handle) = handle else {
+        return false;
+    };
+    let ok = unsafe { verify_pe_signature_handle(file_handle, &wide) };
+    unsafe {
+        let _ = CloseHandle(file_handle);
+    }
+    ok
+}
+
+unsafe fn verify_pe_signature_handle(file_handle: HANDLE, wide_path: &[u16]) -> bool {
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide_path.as_ptr()),
+        hFile: file_handle,
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY : `file_info`, `trust_data` et `action` sont valides pour la durée des deux appels
+    // (`WTD_STATEACTION_VERIFY` puis `WTD_STATEACTION_CLOSE` pour ne laisser aucune ressource ouverte).
+    let status = unsafe {
+        WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), &mut action, (&mut trust_data as *mut WINTRUST_DATA).cast())
+    };
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    let _ = unsafe {
+        WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), &mut action, (&mut trust_data as *mut WINTRUST_DATA).cast())
+    };
+    status == 0
+}
+
+/// Vérifie la signature Authenticode puis charge la DLL AppX depuis son chemin canonique vérifié
+/// avec drapeaux de recherche restreints (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`),
+/// pendant que le fichier est verrouillé en lecture seule contre toute substitution concurrente.
+unsafe fn load_and_verify_appx_dll(canonical_path: &Path, install_dir: &Path) -> Result<LoadedAppxModule, Fail> {
+    if !is_module_in_package_dir(canonical_path, install_dir) {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "appx dll outside package dir"));
+    }
+    let wide = wide_null_terminated(canonical_path);
+    // SAFETY : verrouille le fichier contre toute écriture/renommage/suppression concurrents entre
+    // `WinVerifyTrust` et `LoadLibraryExW`.
+    let file_handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| Fail { code: ErrorCode::DecoderFailed, at: "CreateFileW appx dll", hresult: Some(e.code().0) })?;
+
+    let sig_ok = unsafe { verify_pe_signature_handle(file_handle, &wide) };
+    if !sig_ok {
+        unsafe {
+            let _ = CloseHandle(file_handle);
+        }
+        return Err(Fail::new(ErrorCode::DecoderFailed, "appx dll signature invalid"));
+    }
+
+    let load_res = unsafe {
+        LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    };
+    unsafe {
+        let _ = CloseHandle(file_handle);
+    }
+    let module = load_res.map_err(|e| Fail {
+        code: ErrorCode::DecoderFailed,
+        at: "LoadLibraryExW appx dll",
+        hresult: Some(e.code().0),
+    })?;
+    Ok(LoadedAppxModule(module))
+}
+
+/// Instancie `IMFTransform` directement depuis la DLL AppX déjà vérifiée et chargée, sans jamais
+/// passer par `IMFActivate::ActivateObject` : tente `DllGetClassObject` (`ALLOWED_HEVC_MFT_CLSID`),
+/// puis `DllGetActivationFactory` (`activatable_class_id`).
+unsafe fn instantiate_mft_from_appx_module(
+    module: HMODULE,
+    expected_path: &Path,
+    install_dir: &Path,
+    activatable_class_id: &str,
+) -> Result<IMFTransform, Fail> {
+    type DllGetClassObjectFn = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    type DllGetActivationFactoryFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+
+    let mut mft_opt: Option<IMFTransform> = None;
+
+    // 1. Chemin COM direct : `DllGetClassObject(CLSID_MSH265DecoderMFT, IID_IClassFactory)`.
+    if let Some(proc) = unsafe { GetProcAddress(module, PCSTR(c"DllGetClassObject".as_ptr().cast())) } {
+        let get_class_object: DllGetClassObjectFn = unsafe { std::mem::transmute(proc) };
+        let mut raw_factory: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { get_class_object(&ALLOWED_HEVC_MFT_CLSID, &IClassFactory::IID, &mut raw_factory) };
+        if hr.is_ok() && !raw_factory.is_null() {
+            let factory = unsafe { IClassFactory::from_raw(raw_factory) };
+            if let Ok(mft) = unsafe { factory.CreateInstance::<_, IMFTransform>(None) } {
+                mft_opt = Some(mft);
+            }
+        }
+    }
+
+    // 2. Chemin WinRT direct : `DllGetActivationFactory(activatable_class_id)` -> `ActivateInstance`.
+    if mft_opt.is_none()
+        && let Some(proc) = unsafe { GetProcAddress(module, PCSTR(c"DllGetActivationFactory".as_ptr().cast())) }
+    {
+        let get_activation_factory: DllGetActivationFactoryFn = unsafe { std::mem::transmute(proc) };
+        let hstr = HSTRING::from(activatable_class_id);
+        let hstr_raw: *mut c_void = unsafe { std::mem::transmute_copy(&hstr) };
+        let mut raw_factory: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { get_activation_factory(hstr_raw, &mut raw_factory) };
+        drop(hstr);
+        if hr.is_ok() && !raw_factory.is_null() {
+            let factory = unsafe { IActivationFactory::from_raw(raw_factory) };
+            if let Ok(inspectable) = unsafe { factory.ActivateInstance() }
+                && let Ok(mft) = inspectable.cast::<IMFTransform>()
+            {
+                mft_opt = Some(mft);
+            }
+        }
+    }
+
+    let mft = mft_opt.ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "appx direct instantiate failed"))?;
+    // Défense en profondeur : confirme que la vtable COM réside bien dans la DLL vérifiée.
+    let actual_mod = unsafe { com_object_module_path(&mft) };
+    let matches_expected = actual_mod.as_deref().is_some_and(|actual| {
+        is_module_in_package_dir(actual, install_dir)
+            && normalize_windows_components(actual) == normalize_windows_components(expected_path)
+    });
+    if !matches_expected {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "appx com module mismatch"));
+    }
+    Ok(mft)
+}
+
 fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result<(MftInstance, u32, u32), Fail> {
     let subtype = match codec {
         Codec::H264 => MFVideoFormat_H264,
@@ -818,7 +1016,7 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 continue;
             };
             let friendly_name = read_friendly_name(&act);
-            let mut identity = read_mft_identity(&act, &friendly_name);
+            let identity = read_mft_identity(&act, &friendly_name);
             if !is_allowed_mft(codec, &identity, &friendly_name) {
                 // MFT tierce hors liste blanche, paquet AppX non vérifié ou DLL non résolue/hors dossier :
                 // jamais activée (menace 6, contrôle avant chargement sans fenêtre TOCTOU).
@@ -832,32 +1030,16 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 activated_instances.push(None);
                 continue;
             }
-            let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
-                candidates.push(MftCandidate {
-                    identity,
-                    friendly_name,
-                    activated: false,
-                    d3d11_aware: false,
-                    d3d_manager_accepted: false,
-                });
-                activated_instances.push(None);
-                continue;
-            };
-            // Défense en profondeur post-activation : confirme que la DLL effectivement chargée par
-            // l'objet COM correspond au chemin canonicalisé vérifié avant `ActivateObject`.
-            if codec == Codec::Hevc && identity.clsid.is_none() {
-                let actual_mod = com_object_module_path(&mft);
-                let matches_expected =
-                    match (&actual_mod, identity.module_path.as_deref(), identity.verified_appx.as_ref()) {
-                        (Some(actual), Some(expected), Some(pkg)) => {
-                            is_module_in_package_dir(actual, &pkg.install_dir)
-                                && normalize_windows_components(actual) == normalize_windows_components(expected)
-                        }
-                        _ => false,
-                    };
-                identity.module_path = actual_mod;
-                if !matches_expected {
-                    let _discard = MftInstance { mft: Some(mft), activate: act, friendly_name: friendly_name.clone() };
+
+            // Pour l'extension Store HEVC (AppX sans CLSID), on ne passe jamais par `IMFActivate::ActivateObject` :
+            // on vérifie la signature de la DLL canonique verrouillée, on la charge par `LoadLibraryExW` avec
+            // drapeaux restreints, et on instancie directement depuis ce module.
+            let (mft, source) = if codec == Codec::Hevc && identity.clsid.is_none() {
+                let (Some(expected_path), Some(pkg), Some(class_id)) = (
+                    identity.module_path.clone(),
+                    identity.verified_appx.as_ref(),
+                    identity.activatable_class_id.clone(),
+                ) else {
                     candidates.push(MftCandidate {
                         identity,
                         friendly_name,
@@ -867,8 +1049,56 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                     });
                     activated_instances.push(None);
                     continue;
-                }
-            }
+                };
+                let Ok(module) = load_and_verify_appx_dll(&expected_path, &pkg.install_dir) else {
+                    candidates.push(MftCandidate {
+                        identity,
+                        friendly_name,
+                        activated: false,
+                        d3d11_aware: false,
+                        d3d_manager_accepted: false,
+                    });
+                    activated_instances.push(None);
+                    continue;
+                };
+                let Ok(mft) = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)
+                else {
+                    candidates.push(MftCandidate {
+                        identity,
+                        friendly_name,
+                        activated: false,
+                        d3d11_aware: false,
+                        d3d_manager_accepted: false,
+                    });
+                    activated_instances.push(None);
+                    continue;
+                };
+                // `act` est libéré ici sans jamais avoir été activé.
+                drop(act);
+                (
+                    mft,
+                    MftActivationSource::DirectAppxDll {
+                        module,
+                        module_path: expected_path,
+                        install_dir: pkg.install_dir.clone(),
+                        activatable_class_id: class_id,
+                    },
+                )
+            } else {
+                let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
+                    candidates.push(MftCandidate {
+                        identity,
+                        friendly_name,
+                        activated: false,
+                        d3d11_aware: false,
+                        d3d_manager_accepted: false,
+                    });
+                    activated_instances.push(None);
+                    continue;
+                };
+                (mft, MftActivationSource::ComActivate(act))
+            };
+
             let d3d11_aware =
                 mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).map(|v| v != 0).unwrap_or(false);
             let mgr_raw = gpu.device_manager().as_raw() as usize;
@@ -882,10 +1112,10 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 d3d_manager_accepted,
             });
             if d3d_manager_accepted {
-                activated_instances.push(Some(MftInstance { mft: Some(mft), activate: act, friendly_name }));
+                activated_instances.push(Some(MftInstance { mft: Some(mft), source, friendly_name }));
                 break;
             } else {
-                let _discard = MftInstance { mft: Some(mft), activate: act, friendly_name };
+                let _discard = MftInstance { mft: Some(mft), source, friendly_name };
                 activated_instances.push(None);
             }
         }
@@ -905,10 +1135,10 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
     }
 }
 
-fn activate_and_configure_mft(
+fn reactivate_and_configure_mft(
     gpu: &Gpu,
     codec: Codec,
-    activate: IMFActivate,
+    source: MftActivationSource,
     friendly_name: String,
     width: u32,
     height: u32,
@@ -918,29 +1148,35 @@ fn activate_and_configure_mft(
         Codec::Hevc => MFVideoFormat_HEVC,
         _ => return Err(Fail::new(ErrorCode::UnsupportedFormat, "mft unsupported codec")),
     };
-    // SAFETY : réactivation COM/MF sur l'IMFActivate déjà validé par liste blanche.
+    // SAFETY : réactivation par le même chemin vérifié qu'à l'ouverture initiale (DLL AppX directe
+    // déjà chargée et signée pour HEVC Store, ou `IMFActivate` COM pour les CLSID système).
     unsafe {
-        let mft: IMFTransform = activate.ActivateObject().map_err(|e| Fail {
-            code: ErrorCode::DecoderFailed,
-            at: "ActivateObject seek",
-            hresult: Some(e.code().0),
-        })?;
+        let mft: IMFTransform = match &source {
+            MftActivationSource::ComActivate(activate) => activate.ActivateObject().map_err(|e| Fail {
+                code: ErrorCode::DecoderFailed,
+                at: "ActivateObject seek",
+                hresult: Some(e.code().0),
+            })?,
+            MftActivationSource::DirectAppxDll { module, module_path, install_dir, activatable_class_id } => {
+                instantiate_mft_from_appx_module(module.0, module_path, install_dir, activatable_class_id)?
+            }
+        };
         let d3d11_aware =
             mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).map(|v| v != 0).unwrap_or(false);
         if !d3d11_aware {
-            let _discard = MftInstance { mft: Some(mft), activate, friendly_name };
+            let _discard = MftInstance { mft: Some(mft), source, friendly_name };
             return Err(Fail::new(ErrorCode::UnsupportedProfile, "mft not d3d11 aware on seek"));
         }
         let mgr_raw = gpu.device_manager().as_raw() as usize;
         if let Err(e) = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) {
-            let _discard = MftInstance { mft: Some(mft), activate, friendly_name };
+            let _discard = MftInstance { mft: Some(mft), source, friendly_name };
             return Err(Fail {
                 code: ErrorCode::UnsupportedProfile,
                 at: "SET_D3D_MANAGER seek",
                 hresult: Some(e.code().0),
             });
         }
-        configure_mft_streams(MftInstance { mft: Some(mft), activate, friendly_name }, subtype, width, height)
+        configure_mft_streams(MftInstance { mft: Some(mft), source, friendly_name }, subtype, width, height)
     }
 }
 

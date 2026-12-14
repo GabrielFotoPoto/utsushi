@@ -6,8 +6,8 @@ use std::io::Cursor;
 
 use utsushi_ipc::ErrorCode;
 use utsushi_ipc::packet::{
-    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketError, PacketKind, read_packet_message_validated,
-    read_packet_message_with_scratch,
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketError, PacketKind, PacketState,
+    read_packet_message_validated, read_packet_message_with_scratch,
 };
 
 struct CountingAlloc;
@@ -157,4 +157,32 @@ fn given_large_packet_exceeding_scratch_capacity_when_read_with_scratch_then_rej
     assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
     assert_eq!(scratch.capacity(), cap, "scratch ne doit jamais grandir avant validation complète");
     assert_eq!(allocs, 0, "un tampon scratch trop petit doit rejeter sans aucune allocation tas");
+}
+
+/// CF2a-2 : un `VideoPacket` reçu alors que la taille de préfixe NALU est inconnue (ex. avant
+/// `StreamInit`) via `read_packet_message_with_scratch` doit être rejeté avant toute allocation.
+#[test]
+fn given_video_packet_before_stream_init_when_read_with_scratch_then_rejected_with_zero_allocation() {
+    let payload = vec![0xAAu8; 200 * 1024];
+    let wire = build_video_packet_wire(&payload);
+    let mut cursor = Cursor::new(wire.as_slice());
+    let mut scratch = Vec::with_capacity(256 * 1024);
+
+    let (res, allocs) = count_allocs(|| {
+        read_packet_message_with_scratch(
+            &mut cursor,
+            &mut scratch,
+            MAX_PACKET_QUEUE_ITEMS,
+            MAX_PACKET_QUEUE_BYTES,
+            None,
+        )
+    });
+    let err = res.unwrap_err();
+
+    assert_eq!(
+        err,
+        PacketError::OutOfSequence { message: PacketKind::VideoPacket, state: PacketState::AwaitStreamInit }
+    );
+    assert_eq!(err.to_error_code(), ErrorCode::CorruptMedia);
+    assert_eq!(allocs, 0, "un VideoPacket avant StreamInit ne doit provoquer aucune allocation tas");
 }

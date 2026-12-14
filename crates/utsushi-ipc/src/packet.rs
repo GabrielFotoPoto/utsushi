@@ -747,6 +747,15 @@ fn read_video_packet_direct(
 
     let data = match nal_length_size {
         Some(n) => read_validated_nalu_payload(r, scratch, data_len, n)?,
+        None if scratch.is_some() => {
+            // Sur le canal de paquets avec tampon réutilisable, un `VideoPacket` ne peut jamais
+            // être reçu sans taille de préfixe NALU connue (ex. avant `StreamInit` ou après `Cancel`) :
+            // refus immédiat avant toute allocation de la charge vidéo.
+            return Err(PacketError::OutOfSequence {
+                message: PacketKind::VideoPacket,
+                state: PacketState::AwaitStreamInit,
+            });
+        }
         None => {
             let mut buf = vec![0u8; data_len];
             read_exact(r, &mut buf)?;
