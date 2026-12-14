@@ -70,6 +70,7 @@ pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
         SpawnError::InvalidExecutable
         | SpawnError::InvalidProfile
         | SpawnError::AppContainerProfileFailed { .. }
+        | SpawnError::ExecutableAccessCheckFailed { .. }
         | SpawnError::LaunchFailed { .. }
         | SpawnError::HandshakeFailed => ErrorKind::DecoderStopped,
     }
@@ -266,6 +267,10 @@ mod tests {
     #[test]
     fn given_spawn_errors_when_mapped_then_unreadable_folder_is_distinct_and_never_leaks_user_account() {
         assert_eq!(kind_of_spawn(&SpawnError::ExecutableUnreadableByAppContainer), ErrorKind::SandboxFolderUnreadable);
+        assert_eq!(
+            kind_of_spawn(&SpawnError::ExecutableAccessCheckFailed { code: Some(1332) }),
+            ErrorKind::DecoderStopped
+        );
         assert_eq!(kind_of_spawn(&SpawnError::AppContainerProfileFailed { code: Some(5) }), ErrorKind::DecoderStopped);
         assert_eq!(kind_of_spawn(&SpawnError::LaunchFailed { code: Some(2) }), ErrorKind::DecoderStopped);
         let (title, detail) = ErrorKind::SandboxFolderUnreadable.texts();
@@ -273,7 +278,7 @@ mod tests {
         assert!(!combined.contains('\\') && !combined.contains(":/"));
         let username = std::env::var("USERNAME").unwrap_or_default().to_ascii_lowercase();
         if !username.is_empty() {
-            assert!(!combined.contains(&username), "CD6 : USERNAME dans message UI");
+            assert!(!combined.contains(&username), "CD6 : fuite de variable utilisateur dans le message UI");
         }
     }
 }

@@ -15,7 +15,7 @@ use std::io::Read;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -24,13 +24,18 @@ use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, Event, Failure, Policies, SpawnError, Timeouts, profile_ac_dir,
 };
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HLOCAL, LocalFree};
+use windows::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
+use windows::Win32::Networking::WinSock::{WSAEACCES, WSAENETUNREACH};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetEffectiveRightsFromAclW, GetNamedSecurityInfoW,
     SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
-use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, FreeSid, PSECURITY_DESCRIPTOR, PSID};
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
+};
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX};
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapFree};
 use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows::Win32::System::SystemServices::SECURITY_MANDATORY_LOW_RID;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -82,7 +87,7 @@ fn read_dacl_sddl(path: &Path) -> String {
             None,
             &mut sd,
         );
-        assert_eq!(err.0, 0, "GetNamedSecurityInfoW sur {}", path.display());
+        assert_eq!(err.0, 0, "GetNamedSecurityInfoW a echoue");
         let mut sddl = PWSTR::null();
         let mut sddl_len = 0u32;
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -120,7 +125,7 @@ fn effective_rights_for_profile(path: &Path, profile: &AppContainerProfile) -> u
             None,
             &mut sd,
         );
-        assert_eq!(err.0, 0, "GetNamedSecurityInfoW sur {}", path.display());
+        assert_eq!(err.0, 0, "GetNamedSecurityInfoW a echoue");
         let trustee = TRUSTEE_W {
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
@@ -131,7 +136,7 @@ fn effective_rights_for_profile(path: &Path, profile: &AppContainerProfile) -> u
         let eff = GetEffectiveRightsFromAclW(dacl, &trustee, &mut access);
         let _ = LocalFree(Some(HLOCAL(sd.0)));
         FreeSid(sid);
-        assert_eq!(eff.0, 0, "GetEffectiveRightsFromAclW sur {}", path.display());
+        assert_eq!(eff.0, 0, "GetEffectiveRightsFromAclW a echoue");
         access
     }
 }
@@ -290,6 +295,39 @@ fn cd2_and_cd3_disk_read_and_write_denied_for_both_profiles() {
     }
 }
 
+/// Verifie qu'aucune exemption de boucle locale (loopback) n'est active pour `profile` (CD4).
+fn assert_no_loopback_exemption(profile: &AppContainerProfile) {
+    utsushi_process::ensure_appcontainer_profile(profile).expect("profil AppContainer");
+    let wide_profile = HSTRING::from(profile.name());
+    // SAFETY : lecture seule de la configuration d'isolation reseau Windows et comparaison de SID.
+    unsafe {
+        let profile_sid = DeriveAppContainerSidFromAppContainerName(&wide_profile).expect("DeriveAppContainerSid");
+        let mut count = 0u32;
+        let mut sids: *mut SID_AND_ATTRIBUTES = std::ptr::null_mut();
+        let res = NetworkIsolationGetAppContainerConfig(&mut count, &mut sids);
+        let mut exempt = false;
+        if res == 0 && !sids.is_null() {
+            let entries = std::slice::from_raw_parts(sids, count as usize);
+            for entry in entries {
+                if !entry.Sid.is_invalid() && EqualSid(entry.Sid, profile_sid).is_ok() {
+                    exempt = true;
+                }
+            }
+            if let Ok(heap) = GetProcessHeap() {
+                for entry in entries {
+                    if !entry.Sid.is_invalid() {
+                        let _ = HeapFree(heap, HEAP_FLAGS(0), Some(entry.Sid.0));
+                    }
+                }
+                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(sids.cast()));
+            }
+        }
+        FreeSid(profile_sid);
+        assert_eq!(res, 0, "CD4 : NetworkIsolationGetAppContainerConfig a echoue");
+        assert!(!exempt, "CD4 : une exemption loopback est active pour le profil {}", profile.name());
+    }
+}
+
 #[test]
 fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     let scratch = commun::Scratch::new("cd4");
@@ -297,91 +335,161 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     let media = File::open(&media_path).expect("media");
     let exe_src = commun::example("sonde_appcontainer");
 
-    let run_server_test = |exe: &Path, confinement: Confinement| -> (bool, bool, BTreeMap<String, String>) {
-        let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("tcp bind");
-        let tcp_addr = tcp_listener.local_addr().expect("tcp addr");
-        tcp_listener.set_nonblocking(true).expect("nonblocking");
-        let udp_sock = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-        let udp_addr = udp_sock.local_addr().expect("udp addr");
-        udp_sock.set_read_timeout(Some(Duration::from_millis(50))).expect("timeout");
+    // Precondition CD4 : aucune exemption loopback active pour les deux profils.
+    for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
+        assert_no_loopback_exemption(&profile);
+    }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let tcp_seen = Arc::new(AtomicBool::new(false));
-        let udp_seen = Arc::new(AtomicBool::new(false));
+    // Meme jeu de sockets et ports pour le temoin non confine et pour les fils confines (IPv4 + IPv6).
+    let tcp4 = TcpListener::bind("127.0.0.1:0").expect("tcp4 bind");
+    let tcp4_addr = tcp4.local_addr().expect("tcp4 addr").to_string();
+    tcp4.set_nonblocking(true).expect("tcp4 nonblocking");
+    let udp4 = UdpSocket::bind("127.0.0.1:0").expect("udp4 bind");
+    let udp4_addr = udp4.local_addr().expect("udp4 addr").to_string();
+    udp4.set_read_timeout(Some(Duration::from_millis(50))).expect("udp4 timeout");
 
-        let stop_t = Arc::clone(&stop);
-        let tcp_seen_t = Arc::clone(&tcp_seen);
-        let t_tcp = thread::spawn(move || {
-            while !stop_t.load(Ordering::Relaxed) {
-                if let Ok((mut s, _)) = tcp_listener.accept() {
+    let tcp6 = TcpListener::bind("[::1]:0").expect("tcp6 bind");
+    let tcp6_addr = tcp6.local_addr().expect("tcp6 addr").to_string();
+    tcp6.set_nonblocking(true).expect("tcp6 nonblocking");
+    let udp6 = UdpSocket::bind("[::1]:0").expect("udp6 bind");
+    let udp6_addr = udp6.local_addr().expect("udp6 addr").to_string();
+    udp6.set_read_timeout(Some(Duration::from_millis(50))).expect("udp6 timeout");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let tcp4_hits = Arc::new(AtomicUsize::new(0));
+    let udp4_hits = Arc::new(AtomicUsize::new(0));
+    let tcp6_hits = Arc::new(AtomicUsize::new(0));
+    let udp6_hits = Arc::new(AtomicUsize::new(0));
+
+    let spawn_tcp = |listener: TcpListener, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
                     let mut buf = [0u8; 8];
                     let _ = s.read(&mut buf);
-                    tcp_seen_t.store(true, Ordering::Relaxed);
+                    hits.fetch_add(1, Ordering::Relaxed);
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-        });
-        let stop_u = Arc::clone(&stop);
-        let udp_seen_u = Arc::clone(&udp_seen);
-        let t_udp = thread::spawn(move || {
+        })
+    };
+    let spawn_udp = |sock: UdpSocket, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
+        thread::spawn(move || {
             let mut buf = [0u8; 16];
-            while !stop_u.load(Ordering::Relaxed) {
-                if let Ok((n, _)) = udp_sock.recv_from(&mut buf)
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((n, _)) = sock.recv_from(&mut buf)
                     && n > 0
                 {
-                    udp_seen_u.store(true, Ordering::Relaxed);
+                    hits.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        });
-
-        let tcp_s = tcp_addr.to_string();
-        let udp_s = udp_addr.to_string();
-        let (_child, map) = run_probe(
-            exe,
-            &[
-                "--mode",
-                "network",
-                "--tcp",
-                &tcp_s,
-                "--udp",
-                &udp_s,
-                "--tcp-ext",
-                "192.0.2.1:80",
-                "--udp-ext",
-                "192.0.2.1:53",
-            ],
-            confinement,
-            &media,
-        );
-        thread::sleep(Duration::from_millis(150));
-        stop.store(true, Ordering::Relaxed);
-        let _ = t_tcp.join();
-        let _ = t_udp.join();
-        (tcp_seen.load(Ordering::Relaxed), udp_seen.load(Ordering::Relaxed), map)
+        })
     };
 
-    // Temoin non confine : le serveur local doit recevoir TCP ET UDP.
-    let (ref_tcp, ref_udp, _) = run_server_test(&exe_src, Confinement::Unconfined);
-    assert!(ref_tcp, "CD4 temoin : le serveur local doit recevoir TCP du temoin non confine");
-    assert!(ref_udp, "CD4 temoin : le serveur local doit recevoir UDP du temoin non confine");
+    let t_tcp4 = spawn_tcp(tcp4, Arc::clone(&tcp4_hits), Arc::clone(&stop));
+    let t_udp4 = spawn_udp(udp4, Arc::clone(&udp4_hits), Arc::clone(&stop));
+    let t_tcp6 = spawn_tcp(tcp6, Arc::clone(&tcp6_hits), Arc::clone(&stop));
+    let t_udp6 = spawn_udp(udp6, Arc::clone(&udp6_hits), Arc::clone(&stop));
 
-    // Fils confines (les deux profils) : le serveur local ne recoit ni TCP ni UDP (Ok(4) cote client accepte en UDP).
+    let net_args = [
+        "--mode",
+        "network",
+        "--tcp",
+        &tcp4_addr,
+        "--udp",
+        &udp4_addr,
+        "--tcp6",
+        &tcp6_addr,
+        "--udp6",
+        &udp6_addr,
+        "--tcp-ext",
+        "192.0.2.1:80",
+        "--udp-ext",
+        "192.0.2.1:53",
+        "--tcp6-ext",
+        "[2001:db8::1]:80",
+        "--udp6-ext",
+        "[2001:db8::1]:53",
+    ];
+
+    // Temoin non confine : atteint exactement ces memes sockets IPv4 et IPv6 (TCP et UDP).
+    let (_ref_child, ref_map) = run_probe(&exe_src, &net_args, Confinement::Unconfined, &media);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(ref_map.get("tcp").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP4 doit reussir");
+    assert_eq!(ref_map.get("tcp6").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP6 doit reussir");
+    assert!(tcp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP4");
+    assert!(udp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP4");
+    assert!(tcp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP6");
+    assert!(udp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP6");
+
+    // Fils confines (les deux profils) sur les memes sockets/ports : refus reseau AppContainer et 0 octet recu.
+    // - Hors boucle locale IPv4 (`192.0.2.1:80`) : Windows renvoie `WSAEACCES` (10013).
+    // - Boucle locale IPv4/IPv6 (`127.0.0.1` / `::1`) sans exemption loopback : Windows renvoie `WSAEACCES` (10013)
+    //   ou filtre silencieusement le SYN par WFP (`TimedOut`, spike D10.0 RAPPORT.md:121), et le serveur ne recoit rien.
+    // - Hors boucle locale IPv6 (`[2001:db8::1]:80`) : `WSAEACCES` (10013) ou `WSAENETUNREACH` (10051) sans route IPv6.
+    let wsa_acces = format!("ERR({})", WSAEACCES.0);
+    let wsa_netunreach = format!("ERR({})", WSAENETUNREACH.0);
     for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
+        let before = (
+            tcp4_hits.load(Ordering::Relaxed),
+            udp4_hits.load(Ordering::Relaxed),
+            tcp6_hits.load(Ordering::Relaxed),
+            udp6_hits.load(Ordering::Relaxed),
+        );
         let staged = StagedExe::stage_for(&profile, &exe_src, &format!("net-{}", profile.name()));
-        let (ac_tcp, ac_udp, map) = run_server_test(staged.path(), Confinement::AppContainer(profile.clone()));
-        assert!(!ac_tcp, "CD4 ({}) : le serveur local ne doit pas recevoir TCP", profile.name());
-        assert!(!ac_udp, "CD4 ({}) : le serveur local ne doit pas recevoir UDP", profile.name());
-        assert!(
-            map.get("tcp").is_some_and(|v| v.starts_with("ERR(")),
-            "CD4 ({}) : TCP local doit echouer : {map:?}",
+        let (_ac_child, map) = run_probe(staged.path(), &net_args, Confinement::AppContainer(profile.clone()), &media);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            tcp4_hits.load(Ordering::Relaxed),
+            before.0,
+            "CD4 ({}) : TCP4 ne doit rien recevoir",
             profile.name()
         );
+        assert_eq!(
+            udp4_hits.load(Ordering::Relaxed),
+            before.1,
+            "CD4 ({}) : UDP4 ne doit rien recevoir",
+            profile.name()
+        );
+        assert_eq!(
+            tcp6_hits.load(Ordering::Relaxed),
+            before.2,
+            "CD4 ({}) : TCP6 ne doit rien recevoir",
+            profile.name()
+        );
+        assert_eq!(
+            udp6_hits.load(Ordering::Relaxed),
+            before.3,
+            "CD4 ({}) : UDP6 ne doit rien recevoir",
+            profile.name()
+        );
+        assert_eq!(
+            map.get("tcp_ext").map(String::as_str),
+            Some(wsa_acces.as_str()),
+            "CD4 ({}) : tcp_ext doit echouer avec WSAEACCES ({wsa_acces})",
+            profile.name()
+        );
+        for key in ["tcp", "tcp6"] {
+            let val = map.get(key).map(String::as_str);
+            assert!(
+                val == Some(wsa_acces.as_str()) || val == Some("ERR_KIND(TimedOut)"),
+                "CD4 ({}) : {key} doit echouer par WSAEACCES ou filtrage WFP (TimedOut), recu {val:?}",
+                profile.name()
+            );
+        }
+        let tcp6_ext = map.get("tcp6_ext").map(String::as_str);
         assert!(
-            map.get("tcp_ext").is_some_and(|v| v.starts_with("ERR(")),
-            "CD4 ({}) : TCP externe doit echouer : {map:?}",
+            tcp6_ext == Some(wsa_acces.as_str()) || tcp6_ext == Some(wsa_netunreach.as_str()),
+            "CD4 ({}) : tcp6_ext doit echouer par WSAEACCES ou WSAENETUNREACH, recu {tcp6_ext:?}",
             profile.name()
         );
     }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = t_tcp4.join();
+    let _ = t_udp4.join();
+    let _ = t_tcp6.join();
+    let _ = t_udp6.join();
 }
 
 #[test]
@@ -479,24 +587,49 @@ fn cd6_minimal_environment_and_no_username_leak_in_errors() {
     let disp = err.to_string().to_ascii_lowercase();
     let dbg = format!("{err:?}").to_ascii_lowercase();
     if !username.is_empty() {
-        assert!(!disp.contains(&username), "CD6 : USERNAME dans Display : {disp}");
-        assert!(!dbg.contains(&username), "CD6 : USERNAME dans Debug : {dbg}");
+        assert!(!disp.contains(&username), "CD6 : fuite de variable utilisateur dans Display");
+        assert!(!dbg.contains(&username), "CD6 : fuite de variable utilisateur dans Debug");
     }
     if !local_app.is_empty() {
-        assert!(!disp.contains(&local_app), "CD6 : LOCALAPPDATA dans Display : {disp}");
-        assert!(!dbg.contains(&local_app), "CD6 : LOCALAPPDATA dans Debug : {dbg}");
+        assert!(!disp.contains(&local_app), "CD6 : fuite de chemin local dans Display");
+        assert!(!dbg.contains(&local_app), "CD6 : fuite de chemin local dans Debug");
     }
 }
 
 #[test]
 fn cd8_fail_closed_never_falls_back_unconfined() {
     let scratch = commun::Scratch::new("cd8");
-    let missing_exe = scratch.dir().join("ZZ-TEST-inexistant.exe");
+    let exe_src = commun::example("sonde_appcontainer");
+    let valid_exe = scratch.dir().join("ZZ-TEST-cd8-sonde.exe");
+    fs::copy(&exe_src, &valid_exe).expect("copie sonde valide");
+    let marker = scratch.dir().join("ZZ-TEST-cd8-marker.txt");
+    let touch_args = vec!["--touch".into(), marker.to_string_lossy().into_owned()];
+
+    // Precondition CD8 : l'executable valide tourne reellement en non confine et cree le marqueur.
+    let mut unconfined = commun::supervisor()
+        .spawn(
+            &ChildSpec {
+                exe: valid_exe.clone(),
+                args: touch_args.clone(),
+                work_dir: None,
+                policies: Policies::STRICT,
+                confinement: Confinement::Unconfined,
+            },
+            Peer::Analyze,
+            Timeouts::default(),
+        )
+        .expect("CD8 temoin : l'executable valide doit demarrer en non confine");
+    assert_eq!(unconfined.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Analyze })));
+    unconfined.stop();
+    assert!(marker.exists(), "CD8 temoin : le marqueur doit exister apres lancement non confine");
+    fs::remove_file(&marker).expect("nettoyage marqueur");
+
+    // Echec du confinement sur cet executable valide : refus ferme, aucun processus non confine lance.
     let err = commun::supervisor()
         .spawn(
             &ChildSpec {
-                exe: missing_exe,
-                args: vec![],
+                exe: valid_exe,
+                args: touch_args,
                 work_dir: None,
                 policies: Policies::STRICT,
                 confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
@@ -504,8 +637,9 @@ fn cd8_fail_closed_never_falls_back_unconfined() {
             Peer::Analyze,
             Timeouts::default(),
         )
-        .expect_err("CD8 : doit echouer");
-    assert!(!matches!(err, SpawnError::ExecutableUnreadableByAppContainer));
+        .expect_err("CD8 : doit echouer en mode confine");
+    assert_eq!(err, SpawnError::ExecutableUnreadableByAppContainer);
+    assert!(!marker.exists(), "CD8 : aucun processus non confine ne doit avoir ete lance");
 
     // Un nom de profil invalide doit etre refuse des la construction.
     assert!(AppContainerProfile::new("").is_err());
