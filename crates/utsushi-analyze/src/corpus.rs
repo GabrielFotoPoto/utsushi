@@ -198,6 +198,26 @@ pub fn audio_trak() -> Vec<u8> {
     trak(b"soun", Some(&boxed(b"stsd", &[0; 16])))
 }
 
+/// Piste audio AAC réelle : entrée `mp4a` (36 octets de champs audio) suivie d'un `esds` de 60 octets de charge, soit
+/// une entrée de plus de 86 octets dont l'`esds` tombe là où une entrée vidéo aurait `pasp`.
+pub fn audio_trak_mp4a() -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(b"mp4a");
+    entry.extend_from_slice(&[0; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&[0; 8]);
+    entry.extend_from_slice(&2u16.to_be_bytes());
+    entry.extend_from_slice(&16u16.to_be_bytes());
+    entry.extend_from_slice(&[0; 4]);
+    entry.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
+    entry.extend_from_slice(&boxed(b"esds", &[0x11; 60]));
+    let mut p = vec![0u8; 4];
+    p.extend_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(&(entry.len() as u32 + 4).to_be_bytes());
+    p.extend_from_slice(&entry);
+    trak(b"soun", Some(&boxed(b"stsd", &p)))
+}
+
 /// 1,0 en virgule fixe 16.16 (matrice d'affichage de `tkhd`).
 pub const ONE: i32 = 0x1_0000;
 /// Matrices d'affichage (a, b, u, c, d, v, x, y, w) : identité et rotations horaires d'un, deux et trois quarts de tour.
@@ -370,6 +390,19 @@ pub fn samples() -> Vec<Sample> {
         "valide-boite-inconnue-uuid",
         concat(&[&ftyp(), &boxed(b"uuid", &[7; 40]), &reference_moov()]),
         Expected::Probe(reference_info()),
+    );
+    add(
+        "valide-video-et-audio-mp4a",
+        movie(&mvhd_v0(1000, 3000), &[video_trak(b"avc1", 1280, 720), audio_trak_mp4a()]),
+        info(3000, 1280, 720, Codec::H264, 2),
+    );
+    add(
+        "video-stsd-boite-enfant-tronquee",
+        movie(
+            &mvhd_v0(1000, 1000),
+            &[trak(b"vide", Some(&stsd_video_with(b"avc1", 640, 480, &[&raw_box(500, b"pasp", &[0; 8])])))],
+        ),
+        Expected::Error(ProbeError::BoxOverflow),
     );
     add("valide-audio-seul", movie(&mvhd_v0(1000, 3000), &[audio_trak()]), info(3000, 0, 0, Codec::Unknown, 1));
     add(
