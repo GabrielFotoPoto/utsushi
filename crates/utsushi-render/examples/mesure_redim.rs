@@ -38,6 +38,8 @@ impl ApplicationHandler for App {
             renderer.resize(w, h).expect("resize");
         }
         println!("RESULT sans_fusion_ms={:.1} etapes={}", t.elapsed().as_secs_f64() * 1e3, self.steps);
+        // Retour à la taille initiale : la seconde mesure inclut la reconfiguration de la surface.
+        renderer.resize(1280, 720).expect("retour à la taille initiale");
         let t = Instant::now();
         let &(w, h) = sizes.last().expect("une taille");
         renderer.resize(w, h).expect("resize");

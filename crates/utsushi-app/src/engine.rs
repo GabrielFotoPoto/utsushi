@@ -821,22 +821,48 @@ mod debug_tests {
         assert_eq!(format!("{:?}", Command::Pause), "Pause");
     }
 
+    fn resize(width: u32, height: u32) -> Command {
+        Command::Resize { width, height }
+    }
+
     #[test]
-    fn une_rafale_de_redimensionnements_ne_garde_que_la_taille_finale() {
+    fn une_rafale_de_redimensionnements_ne_garde_que_la_taille_finale_et_laisse_la_pause_en_file() {
         let (tx, rx) = std::sync::mpsc::channel();
         for width in [800, 900, 1000] {
-            tx.send(Command::Resize { width, height: 600 }).expect("envoi");
+            tx.send(resize(width, 600)).expect("envoi");
         }
         tx.send(Command::Pause).expect("envoi");
-        tx.send(Command::Resize { width: 1200, height: 700 }).expect("envoi");
+        tx.send(resize(1200, 700)).expect("envoi");
         let first = rx.recv().expect("première");
         let (merged, next) = coalesce_resizes(first, &rx);
         assert!(matches!(merged, Command::Resize { width: 1000, height: 600 }), "{merged:?}");
-        assert!(matches!(next, Some(Command::Pause)), "l'ordre des autres commandes est gardé : {next:?}");
-        let (last, none) = coalesce_resizes(Command::Resize { width: 1200, height: 700 }, &rx);
-        assert!(matches!(last, Command::Resize { width: 1200, height: 700 }) && none.is_none());
-        let (other, none) = coalesce_resizes(Command::Close, &rx);
-        assert!(matches!(other, Command::Close) && none.is_none());
+        assert!(matches!(next, Some(Command::Pause)), "la Pause est rendue, à sa place : {next:?}");
+        let after = rx.try_recv().expect("le Resize suivant la Pause reste en file");
+        assert!(matches!(after, Command::Resize { width: 1200, height: 700 }), "{after:?}");
+        assert!(rx.try_recv().is_err(), "plus rien en file");
+    }
+
+    #[test]
+    fn une_commande_ordinaire_laisse_la_file_intacte() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(resize(640, 480)).expect("envoi");
+        tx.send(Command::Close).expect("envoi");
+        let (same, none) = coalesce_resizes(Command::Pause, &rx);
+        assert!(matches!(same, Command::Pause) && none.is_none(), "{same:?} {none:?}");
+        assert!(matches!(rx.try_recv(), Ok(Command::Resize { width: 640, height: 480 })), "Resize intact");
+        assert!(matches!(rx.try_recv(), Ok(Command::Close)), "Close intact");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn un_resize_arrive_apres_le_vidage_de_la_file_est_traite() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (first, none) = coalesce_resizes(resize(800, 600), &rx);
+        assert!(matches!(first, Command::Resize { width: 800, height: 600 }) && none.is_none(), "file vide");
+        tx.send(resize(900, 500)).expect("envoi");
+        let late = rx.recv().expect("tardif");
+        let (late, none) = coalesce_resizes(late, &rx);
+        assert!(matches!(late, Command::Resize { width: 900, height: 500 }) && none.is_none(), "{late:?}");
     }
 }
 
