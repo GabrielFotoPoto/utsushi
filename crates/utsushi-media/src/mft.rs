@@ -31,14 +31,18 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
-use windows::Win32::Security::Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetNamedSecurityInfoW,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
+};
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, OWNER_SECURITY_INFORMATION,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsValidSid, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, WRITE_DAC,
-    WRITE_OWNER,
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
@@ -113,12 +117,21 @@ pub struct MftIdentity {
 }
 
 /// Constantes ABI Win32 pour les types et drapeaux d'ACE (évite d'ajouter `Win32_System_SystemServices`).
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 0x1;
+const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x5;
+const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x6;
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 0x9;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
+const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xB;
+const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 
-/// Droits d'écriture, de suppression ou de modification d'ACL/propriétaire sur un dossier.
-const DIR_WRITE_MASK: u32 = FILE_ADD_FILE.0
+/// Droits d'écriture, de suppression ou de modification d'ACL/propriétaire sur un dossier
+/// (`FILE_WRITE_DATA` == `FILE_ADD_FILE`, `FILE_APPEND_DATA` == `FILE_ADD_SUBDIRECTORY`).
+const DIR_WRITE_MASK: u32 = FILE_WRITE_DATA.0
+    | FILE_APPEND_DATA.0
+    | FILE_ADD_FILE.0
     | FILE_ADD_SUBDIRECTORY.0
     | FILE_WRITE_EA.0
     | FILE_DELETE_CHILD.0
@@ -134,9 +147,11 @@ const DIR_WRITE_MASK: u32 = FILE_ADD_FILE.0
 /// - `NT AUTHORITY\SYSTEM` (`S-1-5-18`)
 /// - `BUILTIN\Administrators` (`S-1-5-32-544`)
 /// - `NT SERVICE\TrustedInstaller` (`S-1-5-80-956008885-...`)
-/// - `PROCESS_TRUST_LABEL` WinTcb-Windows (`S-1-19-512-4096`)
+///
+/// Note : `S-1-19-512-4096` (`PROCESS_TRUST_LABEL` Windows Light) appartient à la SACL et non à
+/// la DACL ; il n'a donc pas à figurer dans la liste blanche DACL.
 const PRIVILEGED_WINDOWS_SIDS: &[&str] =
-    &["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "S-1-19-512-4096"];
+    &["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
 
 struct LocalMemGuard(HLOCAL);
 
@@ -168,6 +183,115 @@ unsafe fn is_privileged_windows_sid(sid: PSID) -> bool {
     false
 }
 
+/// Vérifie un couple `(owner, dacl)` Win32 : le propriétaire doit appartenir aux SID privilégiés
+/// et aucune ACE de la DACL ne doit accorder de droit d'écriture/modification à un SID non
+/// privilégié. Les ACE de lecture/exécution (y compris conditionnelles, courantes sous WindowsApps)
+/// sont acceptées ; toute ACE d'écriture inconnue ou illisible est refusée par défaut.
+unsafe fn is_dacl_protected(owner: PSID, dacl: *const ACL) -> bool {
+    if dacl.is_null() || owner.is_invalid() || !unsafe { IsValidSid(owner) }.as_bool() {
+        return false;
+    }
+    // Le propriétaire dispose implicitement de WRITE_DAC : il doit appartenir aux SID privilégiés.
+    if !unsafe { is_privileged_windows_sid(owner) } {
+        return false;
+    }
+    let ace_count = unsafe { (*dacl).AceCount };
+    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    for idx in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+            return false;
+        }
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        let ace_size = usize::from(header.AceSize);
+        if ace_size < std::mem::size_of::<ACE_HEADER>() {
+            return false;
+        }
+        match header.AceType {
+            // Les ACE de refus n'accordent jamais de droit d'écriture.
+            ACCESS_DENIED_ACE_TYPE
+            | ACCESS_DENIED_OBJECT_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
+            // ACE d'autorisation standard ou conditionnelle (`ACCESS_ALLOWED_CALLBACK_ACE` partage
+            // le même préfixe mémoire `Header + Mask + SidStart` que `ACCESS_ALLOWED_ACE`).
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
+                if ace_size < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    return false;
+                }
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                if (ace.Mask & DIR_WRITE_MASK) == 0 {
+                    continue;
+                }
+                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                if !unsafe { IsValidSid(sid) }.as_bool() {
+                    return false;
+                }
+                let sid_len = unsafe { GetLengthSid(sid) } as usize;
+                if sid_offset.saturating_add(sid_len) > ace_size {
+                    return false;
+                }
+                if !unsafe { is_privileged_windows_sid(sid) } {
+                    return false;
+                }
+            }
+            // ACE d'autorisation sur objet (standard ou conditionnelle) : commence aussi par
+            // `ACE_HEADER` suivi de `Mask: u32`. Lecture/exécution acceptée, écriture refusée.
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
+                if ace_size < std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>() {
+                    return false;
+                }
+                let mask = unsafe { *(ace_ptr.cast::<u8>().add(std::mem::size_of::<ACE_HEADER>()) as *const u32) };
+                if (mask & DIR_WRITE_MASK) == 0 {
+                    continue;
+                }
+                return false;
+            }
+            // Refus par défaut pour tout autre type d'ACE inconnu ou illisible.
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Évalue la même politique DACL sur un descripteur de sécurité au format SDDL (utilisé pour
+/// vérifier les ACE conditionnelles et les cas limites en test sans modifier le système de fichiers).
+pub fn is_sddl_protected_dacl(sddl: &str) -> bool {
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY : conversion SDDL lecture seule ; `sd` est libéré par `LocalMemGuard`.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), SDDL_REVISION_1, &mut sd, None)
+    }
+    .is_err()
+        || sd.is_invalid()
+    {
+        return false;
+    }
+    let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+    let mut owner = PSID::default();
+    let mut owner_defaulted = windows::core::BOOL(0);
+    if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted) }.is_err() {
+        return false;
+    }
+    let mut dacl_present = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = windows::core::BOOL(0);
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }.is_err() {
+        return false;
+    }
+    if !dacl_present.as_bool() || dacl.is_null() {
+        return false;
+    }
+    unsafe { is_dacl_protected(owner, dacl) }
+}
+
 /// Vérifie que le dossier d'installation `install_dir` existe, se canonicalise et que sa DACL
 /// ainsi que son propriétaire n'autorisent aucune écriture à l'utilisateur courant ni à aucun groupe
 /// non administrateur (refus par défaut si la DACL est absente/nulle, illisible ou contient un ACE
@@ -197,40 +321,10 @@ pub fn is_package_dir_protected_dacl(install_dir: &Path) -> bool {
         )
     };
     let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
-    if status != ERROR_SUCCESS || dacl.is_null() || owner.is_invalid() {
+    if status != ERROR_SUCCESS {
         return false;
     }
-    // Le propriétaire dispose implicitement de WRITE_DAC : il doit appartenir aux SID privilégiés.
-    if !unsafe { is_privileged_windows_sid(owner) } {
-        return false;
-    }
-    let ace_count = unsafe { (*dacl).AceCount };
-    for idx in 0..u32::from(ace_count) {
-        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
-            return false;
-        }
-        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-        match header.AceType {
-            ACCESS_DENIED_ACE_TYPE => continue,
-            ACCESS_ALLOWED_ACE_TYPE => {
-                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
-                    continue;
-                }
-                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-                if (ace.Mask & DIR_WRITE_MASK) == 0 {
-                    continue;
-                }
-                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-                if !unsafe { is_privileged_windows_sid(sid) } {
-                    return false;
-                }
-            }
-            // Refus par défaut pour tout autre type d'ACE potentiellement permissif.
-            _ => return false,
-        }
-    }
-    true
+    unsafe { is_dacl_protected(owner, dacl) }
 }
 
 /// Vérifie qu'un paquet AppX installé provient bien de Microsoft avec une signature `Store` ou
@@ -1035,6 +1129,57 @@ unsafe fn instantiate_mft_from_appx_module(
     Ok(mft)
 }
 
+/// Ordonne les candidats (en HEVC, l'extension Store vérifiée est placée avant toute MFT COM
+/// système) puis tente de les ouvrir et configurer dans l'ordre, en passant au candidat autorisé
+/// suivant dès qu'une étape échoue (activation, D3D11 ou configuration des flux entrée/NV12).
+pub fn open_first_matching_mft<T, Out, F>(
+    codec: Codec,
+    mut items: Vec<(MftIdentity, String, T)>,
+    mut try_open_and_configure: F,
+) -> Result<Out, Fail>
+where
+    F: FnMut(&MftIdentity, &str, T) -> Result<Out, Fail>,
+{
+    if codec == Codec::Hevc {
+        items.sort_by_key(|(id, name, _)| {
+            let is_verified_store = id.clsid.is_none() && id.verified_appx.is_some() && is_allowed_mft(codec, id, name);
+            !is_verified_store
+        });
+    }
+
+    let mut saw_allowed = false;
+    let mut first_unsupported: Option<Fail> = None;
+    let mut first_failure: Option<Fail> = None;
+
+    for (identity, friendly_name, payload) in items {
+        if !is_allowed_mft(codec, &identity, &friendly_name) {
+            continue;
+        }
+        saw_allowed = true;
+        match try_open_and_configure(&identity, &friendly_name, payload) {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                if err.code == ErrorCode::UnsupportedProfile && first_unsupported.is_none() {
+                    first_unsupported = Some(err);
+                } else if first_failure.is_none() {
+                    first_failure = Some(err);
+                }
+            }
+        }
+    }
+
+    if !saw_allowed {
+        return Err(Fail::new(ErrorCode::SystemExtensionMissing, "mft missing"));
+    }
+    if let Some(err) = first_unsupported {
+        return Err(err);
+    }
+    if let Some(err) = first_failure {
+        return Err(err);
+    }
+    Err(Fail::new(ErrorCode::DecoderFailed, "mft selection failed"))
+}
+
 fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result<(MftInstance, u32, u32), Fail> {
     let subtype = match codec {
         Codec::H264 => MFVideoFormat_H264,
@@ -1069,38 +1214,12 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             if let Some(act) = slot.take() {
                 let friendly_name = read_friendly_name(&act);
                 let identity = read_mft_identity(&act, &friendly_name);
-                enumerated.push((act, friendly_name, identity));
+                enumerated.push((identity, friendly_name, act));
             }
         }
         CoTaskMemFree(Some(activates.cast()));
 
-        // En HEVC, si l'extension Store vérifiée est présente, on la privilégie avant toute MFT COM système.
-        if codec == Codec::Hevc {
-            enumerated.sort_by_key(|(_, name, id)| {
-                let is_verified_store =
-                    id.clsid.is_none() && id.verified_appx.is_some() && is_allowed_mft(codec, id, name);
-                !is_verified_store
-            });
-        }
-
-        let mut candidates = Vec::with_capacity(enumerated.len());
-        let mut activated_instances: Vec<Option<MftInstance>> = Vec::with_capacity(enumerated.len());
-
-        for (act, friendly_name, identity) in enumerated {
-            if !is_allowed_mft(codec, &identity, &friendly_name) {
-                // MFT tierce hors liste blanche, paquet AppX non vérifié, DACL inscriptible ou DLL non résolue :
-                // jamais activée (menace 6, contrôle avant chargement).
-                candidates.push(MftCandidate {
-                    identity,
-                    friendly_name,
-                    activated: false,
-                    d3d11_aware: false,
-                    d3d_manager_accepted: false,
-                });
-                activated_instances.push(None);
-                continue;
-            }
-
+        open_first_matching_mft(codec, enumerated, |identity, friendly_name, act| {
             // Pour l'extension Store HEVC (AppX sans CLSID), on ne passe jamais par `IMFActivate::ActivateObject` :
             // la confiance repose sur `PackageManager` + DACL non inscriptible, et on charge la DLL canonique
             // directement par `LoadLibraryExW` avec drapeaux restreints.
@@ -1110,39 +1229,10 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                     identity.verified_appx.as_ref(),
                     identity.activatable_class_id.clone(),
                 ) else {
-                    candidates.push(MftCandidate {
-                        identity,
-                        friendly_name,
-                        activated: false,
-                        d3d11_aware: false,
-                        d3d_manager_accepted: false,
-                    });
-                    activated_instances.push(None);
-                    continue;
+                    return Err(Fail::new(ErrorCode::DecoderFailed, "appx identity incomplete"));
                 };
-                let Ok(module) = load_appx_dll(&expected_path, &pkg.install_dir) else {
-                    candidates.push(MftCandidate {
-                        identity,
-                        friendly_name,
-                        activated: false,
-                        d3d11_aware: false,
-                        d3d_manager_accepted: false,
-                    });
-                    activated_instances.push(None);
-                    continue;
-                };
-                let Ok(mft) = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)
-                else {
-                    candidates.push(MftCandidate {
-                        identity,
-                        friendly_name,
-                        activated: false,
-                        d3d11_aware: false,
-                        d3d_manager_accepted: false,
-                    });
-                    activated_instances.push(None);
-                    continue;
-                };
+                let module = load_appx_dll(&expected_path, &pkg.install_dir)?;
+                let mft = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)?;
                 // `act` est libéré ici sans jamais avoir été activé.
                 drop(act);
                 (
@@ -1155,48 +1245,32 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                     },
                 )
             } else {
-                let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
-                    candidates.push(MftCandidate {
-                        identity,
-                        friendly_name,
-                        activated: false,
-                        d3d11_aware: false,
-                        d3d_manager_accepted: false,
-                    });
-                    activated_instances.push(None);
-                    continue;
-                };
+                let mft = act.ActivateObject::<IMFTransform>().map_err(|e| Fail {
+                    code: ErrorCode::DecoderFailed,
+                    at: "ActivateObject",
+                    hresult: Some(e.code().0),
+                })?;
                 (mft, MftActivationSource::ComActivate(act))
             };
 
+            let instance = MftInstance { mft: Some(mft), source, friendly_name: friendly_name.to_owned() };
+            let mft_ref = instance.mft()?;
             let d3d11_aware =
-                mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).map(|v| v != 0).unwrap_or(false);
-            let mgr_raw = gpu.device_manager().as_raw() as usize;
-            let d3d_manager_accepted = d3d11_aware && mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw).is_ok();
-
-            candidates.push(MftCandidate {
-                identity,
-                friendly_name: friendly_name.clone(),
-                activated: true,
-                d3d11_aware,
-                d3d_manager_accepted,
-            });
-            if d3d_manager_accepted {
-                activated_instances.push(Some(MftInstance { mft: Some(mft), source, friendly_name }));
-                break;
-            } else {
-                let _discard = MftInstance { mft: Some(mft), source, friendly_name };
-                activated_instances.push(None);
+                mft_ref.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).map(|v| v != 0).unwrap_or(false);
+            if !d3d11_aware {
+                return Err(Fail::new(ErrorCode::UnsupportedProfile, "mft not d3d11 aware"));
             }
-        }
+            let mgr_raw = gpu.device_manager().as_raw() as usize;
+            mft_ref.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw).map_err(|e| Fail {
+                code: ErrorCode::UnsupportedProfile,
+                at: "SET_D3D_MANAGER",
+                hresult: Some(e.code().0),
+            })?;
 
-        let chosen_idx = select_mft_candidate(codec, &candidates)?;
-        let instance = activated_instances
-            .get_mut(chosen_idx)
-            .and_then(Option::take)
-            .ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft chosen missing"))?;
-
-        configure_mft_streams(instance, subtype, width, height)
+            // Si la configuration des flux (format d'entrée ou sortie NV12) échoue, `instance` est
+            // libérée proprement par `Drop` et `open_first_matching_mft` passe au candidat suivant.
+            configure_mft_streams(instance, subtype, width, height)
+        })
     }
 }
 

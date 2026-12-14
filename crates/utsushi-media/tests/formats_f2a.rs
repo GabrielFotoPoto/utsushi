@@ -39,13 +39,14 @@ use utsushi_ipc::packet::{
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Role, Rotation, Sar};
 use utsushi_media::Runtime;
 use utsushi_media::annexb::{CodecConfig, packet_to_annexb};
+use utsushi_media::error::Fail;
 use utsushi_media::gpu::Gpu;
 use utsushi_media::mft::{
     ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_ACTIVATABLE_CLASS, ALLOWED_HEVC_APPX_FAMILIES,
     ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, ALLOWED_MICROSOFT_PUBLISHER, AppxSignatureKind, MftCandidate, MftDecoder,
     MftIdentity, VerifiedAppxPackage, enumerate_mft_descriptors, is_allowed_mft, is_module_in_package_dir,
-    is_package_dir_protected_dacl, query_verified_appx_package, resolve_verified_appx_dll, select_mft_candidate,
-    verify_mft_identity,
+    is_package_dir_protected_dacl, is_sddl_protected_dacl, open_first_matching_mft, query_verified_appx_package,
+    resolve_verified_appx_dll, select_mft_candidate, verify_mft_identity,
 };
 use utsushi_media::packet_decoder::{PacketDecoder, run_packet_channel_with_hooks};
 use utsushi_media::synth::{Spec, VideoCodec};
@@ -1841,6 +1842,128 @@ fn cf2a_4_given_writable_package_dir_or_fake_package_when_checked_then_rejected(
         is_package_dir_protected_dacl(std::path::Path::new(r"C:\Windows\System32")),
         "un dossier protégé par Windows (TrustedInstaller/SYSTEM/Administrateurs) doit être accepté"
     );
+}
+
+#[test]
+fn cf2a_4_given_conditional_read_ace_in_dacl_when_checked_then_accepted_and_write_rejected() {
+    // DACL typique MSIX/WindowsApps avec ACE conditionnelle de lecture/exécution (XA, 0x1200a9 = RX)
+    // et écriture réservée à SYSTEM/TrustedInstaller : doit être acceptée.
+    let conditional_read = concat!(
+        "O:SYG:SYD:AI",
+        "(A;OICI;FA;;;SY)",
+        "(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+        "(A;OICI;0x1200a9;;;BU)",
+        "(XA;OICI;0x1200a9;;;AC;(WIN://SYSAPPID Contains \"Microsoft.HEVCVideoExtension\"))",
+        "(XD;OICI;GA;;;BU;(WIN://SYSAPPID Contains \"Untrusted\"))",
+    );
+    assert!(
+        is_sddl_protected_dacl(conditional_read),
+        "une DACL avec ACE conditionnelle de lecture/exécution doit être acceptée"
+    );
+
+    // ACE conditionnelle d'écriture accordée à BUILTIN\Users (BU) : doit être refusée.
+    let conditional_write = concat!(
+        "O:SYG:SYD:AI",
+        "(A;OICI;FA;;;SY)",
+        "(XA;OICI;GW;;;BU;(WIN://SYSAPPID Contains \"Microsoft.HEVCVideoExtension\"))",
+    );
+    assert!(
+        !is_sddl_protected_dacl(conditional_write),
+        "une ACE conditionnelle d'écriture pour un non-administrateur doit être refusée"
+    );
+
+    // S-1-19-512-4096 (trust label Windows Light) appartient à la SACL, pas à la DACL :
+    // une ACE d'écriture pour ce SID dans la DACL doit être refusée.
+    let trust_label_write_in_dacl = "O:SYG:SYD:AI(A;OICI;FA;;;SY)(A;OICI;GW;;;S-1-19-512-4096)";
+    assert!(
+        !is_sddl_protected_dacl(trust_label_write_in_dacl),
+        "S-1-19-512-4096 ne doit pas être accepté en écriture dans la DACL"
+    );
+
+    // Propriétaire non privilégié (BUILTIN\Users) : refusé même si la DACL est en lecture seule.
+    let unprivileged_owner = "O:BUG:SYD:AI(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)";
+    assert!(!is_sddl_protected_dacl(unprivileged_owner), "un propriétaire non privilégié doit être refusé");
+}
+
+#[test]
+fn cf2a_4_given_store_mft_config_failure_when_opening_then_falls_back_to_system_mft() {
+    let protected_dir = std::path::PathBuf::from(r"C:\Windows\System32");
+    let protected_dll = protected_dir.join("kernel32.dll");
+    let store_id = MftIdentity {
+        clsid: None,
+        package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+        activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        verified_appx: Some(VerifiedAppxPackage {
+            package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
+            publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
+            signature_kind: AppxSignatureKind::Store,
+            install_dir: protected_dir,
+        }),
+        module_path: Some(protected_dll),
+    };
+    let system_com_id = MftIdentity { clsid: Some(ALLOWED_HEVC_MFT_CLSID), ..Default::default() };
+    let third_party_id = MftIdentity { clsid: Some(GUID::from_u128(0xdead_beef)), ..Default::default() };
+
+    // La MFT COM système est listée avant le Store dans MFTEnumEx : le Store doit être tenté en
+    // premier, puis en cas d'échec de configuration (ex. sortie non NV12), repli sur la MFT système.
+    let mut tried = Vec::new();
+    let chosen = open_first_matching_mft(
+        Codec::Hevc,
+        vec![
+            (third_party_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "third-party"),
+            (system_com_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "system-com"),
+            (store_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+        ],
+        |_id, _name, label| {
+            tried.push(label);
+            if label == "store-appx" {
+                Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type"))
+            } else {
+                Ok(label)
+            }
+        },
+    )
+    .expect("doit basculer sur la MFT système quand la configuration Store échoue");
+
+    assert_eq!(tried, vec!["store-appx", "system-com"]);
+    assert_eq!(chosen, "system-com");
+
+    // Même repli quand le Store échoue sur SetInputType (DecoderFailed).
+    let mut tried_input = Vec::new();
+    let chosen_input = open_first_matching_mft(
+        Codec::Hevc,
+        vec![
+            (system_com_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "system-com"),
+            (store_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+        ],
+        |_id, _name, label| {
+            tried_input.push(label);
+            if label == "store-appx" { Err(Fail::new(ErrorCode::DecoderFailed, "SetInputType")) } else { Ok(label) }
+        },
+    )
+    .expect("doit basculer sur la MFT système quand SetInputType Store échoue");
+
+    assert_eq!(tried_input, vec!["store-appx", "system-com"]);
+    assert_eq!(chosen_input, "system-com");
+
+    // Si les deux échouent, on renvoie UnsupportedProfile dès qu'au moins un candidat autorisé a
+    // refusé le profil/NV12.
+    let err = open_first_matching_mft(
+        Codec::Hevc,
+        vec![
+            (system_com_id, ALLOWED_HEVC_MFT.to_owned(), "system-com"),
+            (store_id, ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+        ],
+        |_id, _name, label| -> Result<&str, Fail> {
+            if label == "store-appx" {
+                Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type"))
+            } else {
+                Err(Fail::new(ErrorCode::DecoderFailed, "SetInputType"))
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedProfile);
 }
 
 #[allow(dead_code)]
