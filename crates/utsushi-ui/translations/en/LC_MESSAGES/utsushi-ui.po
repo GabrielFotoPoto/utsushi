@@ -85,6 +85,12 @@ msgstr "+{} sec"
 msgid "-{} s"
 msgstr "-{} sec"
 
+msgid "Débit : {} kb/s"
+msgstr "Bit rate: {} kb/s"
+
+msgid "Débit : -"
+msgstr "Bit rate: -"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "On-screen messages (+5 sec, speed, bit rate) are unavailable on this computer. Playback continues normally."
 
@@ -456,6 +462,90 @@ msgstr "Cannot open the location"
 
 msgid "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."
 msgstr "File Explorer could not show this file. The file stays open."
+
+msgid "Vitesse {}x"
+msgstr "Speed {}x"
+
+msgid "Vitesse réelle {}x ({}x demandée)"
+msgstr "Actual speed {}x ({}x requested)"
+
+msgid "Limite de vitesse : {}x"
+msgstr "Speed limit: {}x"
+
+msgid "Vitesse : {}x"
+msgstr "Speed: {}x"
+
+msgid "{},{}"
+msgstr "{}.{}"
+
+msgid "{}x"
+msgstr "{}x"
+
+msgid "Poser le repère A à la position courante"
+msgstr "Set marker A at the current position"
+
+msgid "Poser le repère B à la position courante"
+msgstr "Set marker B at the current position"
+
+msgid "Effacer les repères A et B"
+msgstr "Clear markers A and B"
+
+msgid "Boucle"
+msgstr "Loop"
+
+msgid "Boucle du fichier"
+msgstr "File loop"
+
+msgid "À la fin : quitter le lecteur"
+msgstr "At end: quit player"
+
+msgid "À la fin de la lecture :"
+msgstr "At end of playback:"
+
+msgid "Rien"
+msgstr "Nothing"
+
+msgid "Fichier suivant"
+msgstr "Next file"
+
+msgid "Fermer le fichier"
+msgstr "Close file"
+
+msgid "Quitter le lecteur"
+msgstr "Quit player"
+
+msgid "Non mémorisé : au prochain lancement l'action est « Rien ». « Quitter le lecteur » affiche un badge visible dans la ligne d'état."
+msgstr "Not remembered: the next launch starts with \"Nothing\". \"Quit player\" shows a badge in the status line."
+
+msgid "Fin : Fichier suivant"
+msgstr "End: Next file"
+
+msgid "Fin : Fermer"
+msgstr "End: Close"
+
+msgid "Fin : Quitter"
+msgstr "End: Quit"
+
+msgid "Fin : Rien"
+msgstr "End: Nothing"
+
+msgid "Boucle A-B : {} à {}"
+msgstr "A-B loop: {} to {}"
+
+msgid "A : {}, B pas encore posé"
+msgstr "A: {}, B not set yet"
+
+msgid "B : {}, A pas encore posé"
+msgstr "B: {}, A not set yet"
+
+msgid "B ({}) doit être après A ({}). Les repères n'ont pas changé."
+msgstr "B ({}) must be after A ({}). Markers unchanged."
+
+msgid "B ({}) dépasse la durée du fichier ({}). Les repères n'ont pas changé."
+msgstr "B ({}) is past the file duration ({}). Markers unchanged."
+
+msgid "A ({}) est trop près de la fin ({}) : la boucle ne peut pas y reprendre. Les repères n'ont pas changé."
+msgstr "A ({}) is too close to the end ({}): the loop cannot restart there. Markers unchanged."
 
 msgid "Lecture vidéo"
 msgstr "Video playback"

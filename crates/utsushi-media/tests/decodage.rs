@@ -10,10 +10,10 @@ mod commun;
 
 use std::time::{Duration, Instant};
 
-use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
-use utsushi_ipc::{ColorMatrix, SeekMode};
+use commun::{Outcome, Player, ProcessStats, Step, WAIT, default_luid, run_to_outcome, video};
+use utsushi_ipc::{ColorMatrix, Message, SeekMode};
 use utsushi_media::synth::{Matrix, Spec, VideoCodec};
-use utsushi_process::Timeouts;
+use utsushi_process::{Event, Timeouts};
 
 fn quick() -> Timeouts {
     Timeouts {
@@ -621,4 +621,63 @@ fn given_a_step_with_a_mismatched_epoch_when_read_by_the_decoder_then_it_is_reje
     }
     let status = child.wait().expect("arrêt du fils");
     assert_eq!(status.code(), Some(1));
+}
+
+// --- 2.16 : indicateur de débit (C74, C75) ---------------------------------------------------------
+
+/// Attend la réponse à un `Stats` envoyé à l'époque `epoch`, en rendant au passage les images reçues entre-temps
+/// (le décodeur continue de décoder : rien ne garantit que la réponse arrive avant la prochaine image). Renvoie
+/// le débit et le nombre d'images ainsi rendues, à ajouter au compte d'un `play_to_end` qui suit.
+fn expect_stats_reply(player: &mut Player, epoch: u32) -> (u32, usize) {
+    let end = Instant::now() + WAIT;
+    let mut skipped = 0;
+    while Instant::now() < end {
+        match player.child.next_event(Duration::from_millis(200)) {
+            Some(Event::Message(Message::StatsReply { epoch: got, video_bitrate_bps })) => {
+                assert_eq!(got, epoch, "époque de la réponse");
+                return (video_bitrate_bps, skipped);
+            }
+            Some(Event::Message(Message::FrameReady { epoch, slot, fence_val, .. })) => {
+                player.release(epoch, slot, fence_val);
+                skipped += 1;
+            }
+            other => panic!("StatsReply attendue, reçu {other:?}"),
+        }
+    }
+    panic!("aucune StatsReply en {WAIT:?}");
+}
+
+/// C74. GIVEN une lecture en cours WHEN le principal demande les statistiques THEN le décodeur répond (le débit
+/// moyen déclaré par l'encodeur de synthèse, non nul) sans s'arrêter, et la lecture continue normalement après.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_running_decode_when_stats_is_requested_then_a_reply_comes_and_decoding_continues() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+    let (bitrate, skipped) = expect_stats_reply(&mut player, 1);
+    assert!(bitrate > 0, "l'encodeur H.264 de synthèse déclare un débit moyen");
+    let seen = player.play_to_end(&spec, Matrix::Bt709).len();
+    assert_eq!(skipped + seen, spec.frames as usize, "la lecture continue sans perdre ni dédoubler d'image");
+}
+
+/// C74. GIVEN un flux avec un débit déclaré WHEN les statistiques sont demandées plusieurs fois THEN chaque
+/// réponse redit le même débit (c'est une valeur du conteneur, pas une mesure instantanée recalculée à chaque
+/// fois). Non vérifié ici : le cas « inconnu » (`0`, C75), le générateur de synthèse ne produisant que des fichiers
+/// dont le débit moyen est déclaré.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_declared_bitrate_when_stats_is_requested_repeatedly_then_always_the_same() {
+    let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+    let (first, _) = expect_stats_reply(&mut player, 1);
+    assert!(first > 0);
+    for _ in 0..2 {
+        player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+        let (bitrate, _) = expect_stats_reply(&mut player, 1);
+        assert_eq!(bitrate, first);
+    }
 }

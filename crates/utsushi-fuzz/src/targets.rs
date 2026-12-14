@@ -35,7 +35,7 @@ fn probe_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-fn probe_check(bytes: &[u8]) -> Result<(), String> {
+pub fn probe_check(bytes: &[u8]) -> Result<(), String> {
     match utsushi_analyze::probe(Cursor::new(bytes)) {
         Ok(info) => Message::Probe(info).validate().map_err(|e| format!("sonde hors contrat : {e}")),
         Err(error) => {
@@ -88,7 +88,7 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn ipc_check(bytes: &[u8]) -> Result<(), String> {
+pub fn ipc_check(bytes: &[u8]) -> Result<(), String> {
     // Le même flux lu comme un flux de trames (avec son préfixe de longueur) : seule l'absence de panique compte.
     let _ = read_message(&mut &bytes[..]);
     let Ok(message) = decode_frame(bytes) else { return Ok(()) };
@@ -114,7 +114,7 @@ fn prefs_seeds() -> Vec<Vec<u8>> {
     [Preferences::default(), custom].iter().map(|p| prefs::render(p).into_bytes()).collect()
 }
 
-fn prefs_check(bytes: &[u8]) -> Result<(), String> {
+pub fn prefs_check(bytes: &[u8]) -> Result<(), String> {
     let Ok(parsed) = prefs::parse(bytes) else { return Ok(()) };
     match prefs::parse(prefs::render(&parsed).as_bytes()) {
         Ok(back) if back == parsed => Ok(()),
@@ -133,7 +133,7 @@ fn recent_seeds() -> Vec<Vec<u8>> {
     vec![list.render().into_bytes(), RecentList::default().render().into_bytes()]
 }
 
-fn recent_check(bytes: &[u8]) -> Result<(), String> {
+pub fn recent_check(bytes: &[u8]) -> Result<(), String> {
     let Ok(parsed) = RecentList::parse(bytes) else { return Ok(()) };
     match RecentList::parse(parsed.render().as_bytes()) {
         Ok(back) if back == parsed => Ok(()),
@@ -153,6 +153,16 @@ mod tests {
             for seed in seeds {
                 assert_eq!((target.check)(&seed), Ok(()), "{}", target.name);
             }
+        }
+    }
+
+    #[test]
+    fn given_une_entree_vide_ou_invalide_when_on_appelle_les_controles_publics_then_aucun_invariant_n_est_viole() {
+        for input in [&[][..], b"\x00\xff\xfe\xfd", b"version = 999\n"] {
+            assert_eq!(probe_check(input), Ok(()));
+            assert_eq!(ipc_check(input), Ok(()));
+            assert_eq!(prefs_check(input), Ok(()));
+            assert_eq!(recent_check(input), Ok(()));
         }
     }
 }

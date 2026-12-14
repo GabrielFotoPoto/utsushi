@@ -1,0 +1,74 @@
+// Choix de l'action de fin (sous-lot 2.5, maquette 3d) : une rangee en ligne sous la barre, jamais un menu sur la
+// video. Aucune touche n'est lue ici : fleches, Entree et Echap remontent a la table d'actions (contexte
+// EndChoiceShown) ; Espace et Entree activent l'option qui a le focus (controles.slint). Le focus suit la selection.
+import { Theme } from "theme.slint";
+import { Button } from "controles.slint";
+import { Texts } from "texts.slint";
+
+export component EndChoiceRow inherits Rectangle {
+    // Option selectionnee (rang dans `EndAction::ALL`).
+    in property <int> selected: 0;
+    callback pick(int);
+
+    public function focus-option(index: int) {
+        if (index == 0) { option-0.take-focus(); }
+        if (index == 1) { option-1.take-focus(); }
+        if (index == 2) { option-2.take-focus(); }
+        if (index == 3) { option-3.take-focus(); }
+    }
+    init => { root.focus-option(root.selected); }
+    changed selected => { root.focus-option(root.selected); }
+
+    border-width: 2px;
+    border-color: Theme.accent;
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    min-height: layout.min-height;
+    preferred-height: layout.preferred-height;
+
+    layout := VerticalLayout {
+        padding: Theme.spacing / 2;
+        spacing: Theme.spacing / 2;
+        HorizontalLayout {
+            spacing: Theme.spacing;
+            Text {
+                text: Texts.end-choice-label;
+                color: Theme.text;
+                font-size: Theme.font-size;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            option-0 := Button {
+                name: "end-choice-0";
+                text: Texts.end-nothing;
+                primary: root.selected == 0;
+                clicked => { root.pick(0); }
+            }
+            option-1 := Button {
+                name: "end-choice-1";
+                text: Texts.end-next-file;
+                primary: root.selected == 1;
+                clicked => { root.pick(1); }
+            }
+            option-2 := Button {
+                name: "end-choice-2";
+                text: Texts.end-close-file;
+                primary: root.selected == 2;
+                clicked => { root.pick(2); }
+            }
+            option-3 := Button {
+                name: "end-choice-3";
+                text: Texts.end-quit;
+                primary: root.selected == 3;
+                clicked => { root.pick(3); }
+            }
+        }
+        Text {
+            text: Texts.end-choice-hint;
+            color: Theme.text-muted;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
+}

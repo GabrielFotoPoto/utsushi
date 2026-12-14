@@ -449,3 +449,30 @@ fn given_a_seek_in_flight_while_playing_when_step_frame_arrives_then_playback_pa
     assert_eq!(after_seek.len(), 1, "la lecture devait rester en pause à la cible du seek : {after_seek:?}");
     assert!((target..=target + 100_000).contains(&after_seek[0]), "{after_seek:?}");
 }
+
+// --- 2.16 : indicateur de débit (C74, C75) ---------------------------------------------------------------------
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_running_decode_when_stats_is_sent_then_a_bitrate_event_comes_and_playback_continues() {
+    let mut harness = Harness::new();
+    play(&mut harness, SHORT);
+    harness.engine.send(Command::Stats);
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Bitrate(_)));
+    match events.last() {
+        Some(Event::Bitrate(value)) => assert!(value.is_some(), "débit déclaré par l'encodeur de synthèse"),
+        other => panic!("Bitrate attendu, reçu {other:?}"),
+    }
+    // La lecture continue : une position arrive encore après.
+    let after = harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. } | Event::Ended));
+    assert!(!after.is_empty());
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_no_file_open_when_stats_is_sent_then_nothing_happens() {
+    let harness = Harness::new();
+    harness.engine.send(Command::Stats);
+    let events = harness.collect(Duration::from_millis(500));
+    assert!(events.is_empty(), "sans lecture en cours, Stats est sans effet : {events:?}");
+}

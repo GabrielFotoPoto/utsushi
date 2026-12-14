@@ -121,6 +121,7 @@ pub fn exemple(kind: Kind) -> Message {
         Kind::Step => Message::Step { epoch: 1 },
         Kind::Rate => Message::Rate { epoch: 1, rate_permille: 1000 },
         Kind::Stats => Message::Stats { epoch: 1 },
+        Kind::StatsReply => Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000 },
     }
 }
 

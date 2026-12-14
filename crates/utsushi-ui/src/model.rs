@@ -69,6 +69,7 @@ impl Status {
 /// Ce que le programme doit faire en réponse à une action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    Rate(i32),
     /// Dialogue d'ouverture natif (D6).
     OpenDialog,
     Pause,
@@ -102,6 +103,74 @@ pub enum Effect {
     ToggleAlwaysOnTop,
     /// Avancer d'une image puis rester en pause (sous-lot 2.9, C66 à C68).
     StepFrame,
+    /// Quitter le lecteur à la fin de la lecture (2.5, C60) : fermeture normale, ressources libérées.
+    Quit,
+    /// Démarre ou arrête le sondage du débit vidéo, une fois par seconde (2.16, C74) ; `bool` est le nouvel état
+    /// (montré ou non). Désactivé : aucun coût, le programme ne sonde plus.
+    ToggleBitrate(bool),
+}
+
+/// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndAction {
+    Nothing,
+    NextFile,
+    CloseFile,
+    Quit,
+}
+
+impl EndAction {
+    pub const ALL: [EndAction; 4] = [EndAction::Nothing, EndAction::NextFile, EndAction::CloseFile, EndAction::Quit];
+
+    /// Le numéro de l'action dans `Texts.end-action-label` et le choix en ligne : l'ordre de `ALL`.
+    pub fn code(self) -> i32 {
+        match self {
+            EndAction::Nothing => 0,
+            EndAction::NextFile => 1,
+            EndAction::CloseFile => 2,
+            EndAction::Quit => 3,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<EndAction> {
+        EndAction::ALL.into_iter().find(|action| action.code() == code)
+    }
+
+    /// L'action suivante du cycle (Ctrl+Maj+L) : Rien, Fichier suivant, Fermer, Quitter, puis Rien.
+    pub fn next(self) -> EndAction {
+        EndAction::from_code((self.code() + 1) % 4).expect("le cycle reste dans la liste")
+    }
+}
+
+/// Pourquoi le repère B est refusé (C58). Le genre seul est gardé ici : le message est traduit par l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerErrorKind {
+    /// B avant A (ou égal : une plage vide bouclerait sans fin).
+    BeforeA,
+    /// B après la fin du fichier.
+    AfterDuration,
+    /// A dans les derniers `END_GUARD_US` : le seek de boucle y serait rabattu sous A (refus du repère A).
+    TooCloseToEnd,
+}
+
+impl MarkerErrorKind {
+    /// Le numéro du genre dans `Texts.marker-error` : 1 avant A, 2 hors durée, 3 A trop près de la fin.
+    pub fn code(self) -> i32 {
+        match self {
+            MarkerErrorKind::BeforeA => 1,
+            MarkerErrorKind::AfterDuration => 2,
+            MarkerErrorKind::TooCloseToEnd => 3,
+        }
+    }
+}
+
+/// Le refus d'un repère, avec les temps que le message cite : le repère refusé (`b_us`, même pour A) et la
+/// référence (A, ou la durée du fichier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerError {
+    pub kind: MarkerErrorKind,
+    pub b_us: i64,
+    pub ref_us: i64,
 }
 
 /// Pourquoi la saisie de la boîte « Aller à un temps » est refusée, avec une copie bornée de ce qui a été saisi
@@ -131,16 +200,30 @@ pub struct Model {
     fullscreen: bool,
     /// Vue minimale (C90) : ni barre ni ligne d'état, la vidéo seule. Jamais retenue d'un lancement à l'autre.
     minimal: bool,
+    /// Indicateur de débit montré ou non (2.16, C74). Jamais retenu d'un fichier à l'autre.
+    bitrate_shown: bool,
     preferences_open: bool,
     bar_focused: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
     notice: Option<UserError>,
+    pub rate: i32,
+    pub requested_rate: i32,
     goto_open: bool,
     goto_error: Option<GotoError>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
     remaining: bool,
+    /// Repères A et B de la boucle A-B (2.5) : propres au fichier, jamais enregistrés.
+    marker_a_us: Option<i64>,
+    marker_b_us: Option<i64>,
+    marker_error: Option<MarkerError>,
+    /// Boucle du fichier et action de fin (2.5) : réglages de session, jamais enregistrés.
+    file_loop: bool,
+    end_action: EndAction,
+    /// Le choix de l'action de fin est ouvert en ligne sous la barre, avec sa sélection (maquette 3d).
+    end_choice_open: bool,
+    end_choice_index: usize,
 }
 
 impl Model {
@@ -154,14 +237,24 @@ impl Model {
             duration_us: 0,
             fullscreen: false,
             minimal: false,
+            bitrate_shown: false,
             preferences_open: false,
             bar_focused: false,
             seek_serial: 0,
             click: None,
             notice: None,
+            rate: 100,
+            requested_rate: 100,
             goto_open: false,
             goto_error: None,
             remaining: false,
+            marker_a_us: None,
+            marker_b_us: None,
+            marker_error: None,
+            file_loop: false,
+            end_action: EndAction::Nothing,
+            end_choice_open: false,
+            end_choice_index: 0,
         }
     }
 
@@ -199,6 +292,11 @@ impl Model {
     /// La vue minimale est active (C90).
     pub fn is_minimal(&self) -> bool {
         self.minimal
+    }
+
+    /// L'indicateur de débit est montré (2.16, C74).
+    pub fn is_bitrate_shown(&self) -> bool {
+        self.bitrate_shown
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -253,6 +351,41 @@ impl Model {
         self.remaining
     }
 
+    /// Repère A de la boucle A-B, en microsecondes (`None` : pas posé).
+    pub fn marker_a_us(&self) -> Option<i64> {
+        self.marker_a_us
+    }
+
+    /// Repère B de la boucle A-B, en microsecondes (`None` : pas posé).
+    pub fn marker_b_us(&self) -> Option<i64> {
+        self.marker_b_us
+    }
+
+    /// Le message du dernier repère B refusé (C58) ; les repères n'ont pas changé.
+    pub fn marker_error(&self) -> Option<&MarkerError> {
+        self.marker_error.as_ref()
+    }
+
+    /// La boucle du fichier est active (C59).
+    pub fn file_loop(&self) -> bool {
+        self.file_loop
+    }
+
+    /// L'action choisie pour la fin de la lecture (C60).
+    pub fn end_action(&self) -> EndAction {
+        self.end_action
+    }
+
+    /// Le choix de l'action de fin est ouvert en ligne sous la barre (maquette 3d).
+    pub fn end_choice_open(&self) -> bool {
+        self.end_choice_open
+    }
+
+    /// L'option sélectionnée dans le choix ouvert (rang dans `EndAction::ALL`).
+    pub fn end_choice_index(&self) -> usize {
+        self.end_choice_index
+    }
+
     /// Le temps de droite de la barre : la durée, ou « -mm:ss » en mode temps restant (C80).
     pub fn right_time_text(&self) -> String {
         right_time_text(self.position_us, self.duration_us, self.remaining)
@@ -273,8 +406,9 @@ impl Model {
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {
-            // La barre du plein écran n'a pas de champ de saisie (hors cadrage de 2.3).
+            // La barre du plein écran n'a pas de champ de saisie (hors cadrage de 2.3) ni de choix de fin.
             self.close_goto();
+            self.end_choice_open = false;
         }
         self.fullscreen = on;
         self.bar_focused = false;
@@ -285,6 +419,7 @@ impl Model {
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
+            end_choice_shown: self.end_choice_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
@@ -325,9 +460,45 @@ impl Model {
         self.seek_to(target_us)
     }
 
+    /// Vitesse demandée (bouton, touches), ramenée à 25 - 400 % : l'OSD dit « limite » quand elle l'a été. Sans vidéo
+    /// courante, ou sous un panneau, elle ne fait rien.
+    pub fn set_rate(&mut self, requested: i32) -> Vec<Effect> {
+        if !self.has_video() || self.preferences_open || self.notice.is_some() {
+            return Vec::new();
+        }
+        self.rate = requested.clamp(25, 400);
+        self.requested_rate = self.rate;
+        vec![
+            Effect::Rate(self.rate),
+            Effect::Osd(OsdMessage::Rate { percent: self.rate, bounded: self.rate != requested }),
+        ]
+    }
+
+    /// Le moteur a ramené la vitesse à `percent` parce que le décodeur ne tient pas `requested` (C72). La vitesse
+    /// affichée devient celle que le moteur applique, quel que soit le seek en cours. Un avis qui porte une autre
+    /// demande que l'actuelle est périmé : l'utilisateur a changé la vitesse depuis, le moteur a reçu ou va recevoir
+    /// la nouvelle demande, et l'avis ne dit plus rien de vrai.
+    pub fn limited(&mut self, percent: i32, requested: i32) -> Vec<Effect> {
+        if !self.has_video() || requested != self.requested_rate {
+            return Vec::new();
+        }
+        self.rate = percent.clamp(25, 400);
+        vec![Effect::Osd(OsdMessage::Limited { percent: self.rate, requested })]
+    }
+
     /// L'unique exécution d'une action, quelle que soit son origine (touche, geste, bouton).
     pub fn perform(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
+            ActionId::Faster | ActionId::Slower => {
+                let steps = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+                let next = if action == ActionId::Faster {
+                    steps.into_iter().find(|&v| v > self.requested_rate).unwrap_or(401)
+                } else {
+                    steps.into_iter().rev().find(|&v| v < self.requested_rate).unwrap_or(24)
+                };
+                self.set_rate(next)
+            }
+            ActionId::NormalRate => self.set_rate(100),
             ActionId::Open => vec![Effect::OpenDialog],
             ActionId::PlayPause => self.play_pause(),
             ActionId::Back => self.seek_by(-STEP_US),
@@ -396,8 +567,57 @@ impl Model {
                 }
                 Vec::new()
             }
+            ActionId::ToggleBitrate => {
+                if self.video_interactive() {
+                    self.bitrate_shown = !self.bitrate_shown;
+                    vec![Effect::ToggleBitrate(self.bitrate_shown)]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::ExitMinimal => {
                 self.minimal = false;
+                Vec::new()
+            }
+            ActionId::SetMarkerA => self.set_marker_a_at(self.position_us),
+            ActionId::SetMarkerB => self.set_marker_b_at(self.position_us),
+            ActionId::ClearMarkers => {
+                self.marker_a_us = None;
+                self.marker_b_us = None;
+                self.marker_error = None;
+                Vec::new()
+            }
+            ActionId::ToggleFileLoop => {
+                if self.video_interactive() {
+                    self.file_loop = !self.file_loop;
+                }
+                Vec::new()
+            }
+            ActionId::CycleEndAction => {
+                if self.video_interactive() {
+                    self.end_action = self.end_action.next();
+                }
+                Vec::new()
+            }
+            ActionId::OpenEndChoice => {
+                self.open_end_choice();
+                Vec::new()
+            }
+            ActionId::EndChoiceLeft => {
+                if self.end_choice_open {
+                    self.end_choice_index = (self.end_choice_index + 3) % 4;
+                }
+                Vec::new()
+            }
+            ActionId::EndChoiceRight => {
+                if self.end_choice_open {
+                    self.end_choice_index = (self.end_choice_index + 1) % 4;
+                }
+                Vec::new()
+            }
+            ActionId::EndChoiceConfirm => self.pick_end_choice(self.end_choice_index),
+            ActionId::CloseEndChoice => {
+                self.end_choice_open = false;
                 Vec::new()
             }
         }
@@ -412,6 +632,8 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.rate = 100;
+        self.requested_rate = 100;
         self.preferences_open = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Opening;
@@ -428,17 +650,51 @@ impl Model {
     }
 
     /// Position annoncée par le moteur après le seek `serial` : ignorée si elle précède le dernier seek demandé.
-    pub fn position(&mut self, position_us: i64, serial: u32) {
+    /// La boucle A-B y reprend à A dès que B est atteint (C57) : le seek émis est une nouvelle demande, les
+    /// positions de l'époque précédente sont ignorées.
+    pub fn position(&mut self, position_us: i64, serial: u32) -> Vec<Effect> {
         if serial >= self.seek_serial {
             self.position_us = position_us.clamp(0, self.duration_us.max(0));
         }
+        if let (Some(a), Some(b)) = (self.marker_a_us, self.marker_b_us)
+            && self.position_us >= b
+            && self.video_interactive()
+        {
+            return self.seek_to(a);
+        }
+        Vec::new()
     }
 
-    /// Fin du flux (`Eos`).
-    pub fn ended(&mut self) {
-        if self.has_video() {
-            self.ended = true;
-            self.position_us = self.duration_us;
+    /// Fin du flux (`Eos`). Une boucle A-B reprend à A (C57) ; la boucle du fichier reprend à 0 (C59) ; sinon l'action de fin choisie s'exécute
+    /// (C60) : fichier suivant, fermer, quitter. Sans action, la lecture reste terminée.
+    pub fn ended(&mut self) -> Vec<Effect> {
+        if !self.has_video() {
+            return Vec::new();
+        }
+        // Le moteur annonce la position tous les `POSITION_STEP_US` : un B proche de la fin peut n'être jamais
+        // annoncé avant `Eos`. Avec les deux repères posés la fin de flux vaut l'atteinte de B (C57), avant la
+        // boucle du fichier et sans action de fin.
+        let restart_at = match (self.marker_a_us, self.marker_b_us) {
+            (Some(a), Some(_)) => Some(a),
+            _ if self.file_loop => Some(0),
+            _ => None,
+        };
+        if let Some(target_us) = restart_at
+            && self.video_interactive()
+        {
+            let mut effects = self.seek_to(target_us);
+            if self.wants_playing {
+                effects.push(Effect::Resume);
+            }
+            return effects;
+        }
+        self.ended = true;
+        self.position_us = self.duration_us;
+        match self.end_action {
+            EndAction::Nothing => Vec::new(),
+            EndAction::NextFile => vec![Effect::NextFile],
+            EndAction::CloseFile => vec![Effect::CloseFile],
+            EndAction::Quit => vec![Effect::Quit],
         }
     }
 
@@ -467,6 +723,7 @@ impl Model {
             effects.push(Effect::Pause);
         }
         self.close_goto();
+        self.end_choice_open = false;
         self.notice = Some(error);
         effects
     }
@@ -474,6 +731,7 @@ impl Model {
     /// Plus de fichier (fermeture).
     pub fn closed(&mut self) -> Vec<Effect> {
         self.minimal = false;
+        self.bitrate_shown = false;
         let leave = self.reset_for_new_file();
         self.screen = Screen::Empty;
         leave
@@ -482,6 +740,11 @@ impl Model {
     fn reset_for_new_file(&mut self) -> Vec<Effect> {
         self.notice = None;
         self.close_goto();
+        self.end_choice_open = false;
+        // Les repères sont au fichier ; la boucle du fichier et l'action de fin sont à la session (jamais enregistrées).
+        self.marker_a_us = None;
+        self.marker_b_us = None;
+        self.marker_error = None;
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -503,6 +766,7 @@ impl Model {
         }
         let mut effects = Vec::new();
         self.close_goto();
+        self.end_choice_open = false;
         if self.fullscreen {
             self.set_fullscreen(false);
             effects.push(Effect::SetFullscreen(false));
@@ -520,6 +784,7 @@ impl Model {
     /// ouvertes ou en plein écran (la barre du plein écran n'a pas de champ), elle ne s'ouvre pas.
     fn open_goto(&mut self) -> Vec<Effect> {
         if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.end_choice_open = false;
             self.goto_open = true;
         }
         Vec::new()
@@ -528,6 +793,68 @@ impl Model {
     fn close_goto(&mut self) {
         self.goto_open = false;
         self.goto_error = None;
+    }
+
+    /// Pose le repère A à `at_us` (la position courante par l'action). Sans vidéo interactive, rien ne se passe.
+    /// Un B devenu antérieur ou égal est retiré : la plage ne peut pas s'inverser. Refusé avec un message dans les
+    /// derniers `END_GUARD_US` du fichier : le seek de retour à A y serait borné sous A.
+    pub fn set_marker_a_at(&mut self, at_us: i64) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        if at_us > self.last_target() {
+            self.marker_error =
+                Some(MarkerError { kind: MarkerErrorKind::TooCloseToEnd, b_us: at_us, ref_us: self.duration_us });
+            return Vec::new();
+        }
+        self.marker_a_us = Some(at_us);
+        self.marker_error = None;
+        if self.marker_b_us.is_some_and(|b| b <= at_us) {
+            self.marker_b_us = None;
+        }
+        Vec::new()
+    }
+
+    /// Pose le repère B à `at_us` (la position courante par l'action). Refusé avec un message s'il n'est pas
+    /// strictement après A et dans la durée (C58) ; les repères restent alors inchangés.
+    pub fn set_marker_b_at(&mut self, at_us: i64) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        if let Some(a) = self.marker_a_us
+            && at_us <= a
+        {
+            self.marker_error = Some(MarkerError { kind: MarkerErrorKind::BeforeA, b_us: at_us, ref_us: a });
+            return Vec::new();
+        }
+        if at_us > self.duration_us {
+            self.marker_error =
+                Some(MarkerError { kind: MarkerErrorKind::AfterDuration, b_us: at_us, ref_us: self.duration_us });
+            return Vec::new();
+        }
+        self.marker_b_us = Some(at_us);
+        self.marker_error = None;
+        Vec::new()
+    }
+
+    /// Ouvre le choix de l'action de fin en ligne sous la barre (maquette 3d), sur l'action courante. Comme la
+    /// boîte « Aller à un temps » : pas en plein écran, pas sous un panneau, et les deux ne coexistent pas.
+    fn open_end_choice(&mut self) {
+        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.close_goto();
+            self.end_choice_open = true;
+            self.end_choice_index = usize::try_from(self.end_action.code()).unwrap_or(0);
+        }
+    }
+
+    /// Applique l'option `index` du choix de fin et ferme la rangée (clic ou Entrée). Une option hors liste ne
+    /// change rien.
+    pub fn pick_end_choice(&mut self, index: usize) -> Vec<Effect> {
+        if let Some(action) = EndAction::from_code(i32::try_from(index).unwrap_or(i32::MAX)) {
+            self.end_action = action;
+        }
+        self.end_choice_open = false;
+        Vec::new()
     }
 
     /// Valide la saisie de la boîte : un temps accepté ferme la boîte et se place comme un seek de la barre (C78) ;
@@ -1226,6 +1553,45 @@ mod tests {
         assert_eq!(m.handle(Input::gesture(Gesture::DoubleClick), t(1_000)), [Effect::SetFullscreen(true)]);
     }
 
+    // --- 2.16 : indicateur de débit (C74) ---
+
+    #[test]
+    fn given_a_video_when_the_bitrate_indicator_is_toggled_then_it_switches_on_and_off() {
+        let mut m = playing_model();
+        assert!(!m.is_bitrate_shown(), "caché au démarrage");
+        assert_eq!(m.perform(ActionId::ToggleBitrate), [Effect::ToggleBitrate(true)]);
+        assert!(m.is_bitrate_shown());
+        assert_eq!(m.perform(ActionId::ToggleBitrate), [Effect::ToggleBitrate(false)]);
+        assert!(!m.is_bitrate_shown());
+    }
+
+    #[test]
+    fn given_no_video_when_the_bitrate_indicator_is_toggled_then_nothing_happens() {
+        let mut opening = model();
+        opening.opening();
+        for mut m in [model(), opening] {
+            assert!(m.perform(ActionId::ToggleBitrate).is_empty());
+            assert!(!m.is_bitrate_shown());
+        }
+    }
+
+    #[test]
+    fn given_the_preferences_panel_when_the_bitrate_indicator_is_toggled_then_nothing_changes() {
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        assert!(m.perform(ActionId::ToggleBitrate).is_empty());
+        assert!(!m.is_bitrate_shown());
+    }
+
+    #[test]
+    fn given_the_bitrate_indicator_shown_when_the_file_is_closed_then_it_is_reset() {
+        let mut m = playing_model();
+        m.perform(ActionId::ToggleBitrate);
+        assert!(m.is_bitrate_shown());
+        m.closed();
+        assert!(!m.is_bitrate_shown());
+    }
+
     // --- 1.9 : panneau des préférences (maquette, choix 5) ---
 
     #[test]
@@ -1316,6 +1682,149 @@ mod tests {
 
     fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
         effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+    }
+
+    #[test]
+    fn given_a_video_when_faster_is_performed_then_the_speed_climbs_the_nine_steps_and_the_engine_is_told() {
+        let mut m = playing_model();
+        let mut seen = vec![m.rate];
+        for _ in 0..4 {
+            let effects = m.perform(ActionId::Faster);
+            assert!(effects.contains(&Effect::Rate(m.rate)), "{effects:?}");
+            seen.push(m.rate);
+        }
+        assert_eq!(seen, [100, 125, 150, 200, 300]);
+        assert_eq!(osds(&m.perform(ActionId::Faster)), [OsdMessage::Rate { percent: 400, bounded: false }]);
+    }
+
+    #[test]
+    fn given_the_top_speed_when_faster_is_performed_then_it_stays_at_400_and_the_osd_says_the_limit() {
+        let mut m = playing_model();
+        m.set_rate(400);
+        let effects = m.perform(ActionId::Faster);
+        assert_eq!(m.rate, 400, "400 ne monte pas à 401");
+        assert_eq!(m.requested_rate, 400);
+        assert!(effects.contains(&Effect::Rate(400)), "{effects:?}");
+        assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 400, bounded: true }]);
+    }
+
+    #[test]
+    fn given_a_video_when_slower_is_performed_then_the_speed_descends_the_nine_steps() {
+        let mut m = playing_model();
+        let mut seen = vec![m.rate];
+        for _ in 0..3 {
+            let effects = m.perform(ActionId::Slower);
+            assert!(effects.contains(&Effect::Rate(m.rate)), "{effects:?}");
+            seen.push(m.rate);
+        }
+        assert_eq!(seen, [100, 75, 50, 25]);
+    }
+
+    #[test]
+    fn given_the_lowest_speed_when_slower_is_performed_then_it_stays_at_25_and_the_osd_says_the_limit() {
+        let mut m = playing_model();
+        m.set_rate(25);
+        let effects = m.perform(ActionId::Slower);
+        assert_eq!(m.rate, 25, "25 ne descend pas à 24");
+        assert_eq!(m.requested_rate, 25);
+        assert!(effects.contains(&Effect::Rate(25)), "{effects:?}");
+        assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 25, bounded: true }]);
+    }
+
+    #[test]
+    fn given_a_speed_between_two_steps_when_faster_or_slower_then_the_next_listed_step_is_taken() {
+        let mut m = playing_model();
+        m.set_rate(130);
+        m.perform(ActionId::Faster);
+        assert_eq!(m.rate, 150);
+        m.set_rate(130);
+        m.perform(ActionId::Slower);
+        assert_eq!(m.rate, 125);
+    }
+
+    #[test]
+    fn given_any_speed_when_normal_rate_is_performed_then_it_is_back_to_1x_with_its_osd() {
+        for start in [25, 400, 130] {
+            let mut m = playing_model();
+            m.set_rate(start);
+            let effects = m.perform(ActionId::NormalRate);
+            assert_eq!((m.rate, m.requested_rate), (100, 100));
+            assert!(effects.contains(&Effect::Rate(100)), "{effects:?}");
+            assert_eq!(osds(&effects), [OsdMessage::Rate { percent: 100, bounded: false }]);
+        }
+    }
+
+    #[test]
+    fn given_no_video_or_a_panel_when_a_speed_action_is_performed_then_nothing_changes_and_nothing_is_sent() {
+        let mut empty = model();
+        for action in [ActionId::Faster, ActionId::Slower, ActionId::NormalRate] {
+            assert!(empty.perform(action).is_empty(), "{action:?} sans vidéo");
+        }
+        assert_eq!(empty.rate, 100);
+        let mut m = playing_model();
+        m.perform(ActionId::Preferences);
+        for action in [ActionId::Faster, ActionId::Slower, ActionId::NormalRate] {
+            assert!(m.perform(action).is_empty(), "{action:?} sous les préférences");
+        }
+        assert_eq!(m.rate, 100);
+    }
+
+    #[test]
+    fn given_the_speed_keys_when_pressed_then_the_model_changes_the_speed_through_the_table() {
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let mut m = playing_model();
+        let effects = m.handle(Input::Key(KeyCode::Up, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 125);
+        assert!(effects.contains(&Effect::Rate(125)), "{effects:?}");
+        m.handle(Input::Key(KeyCode::Down, ctrl_shift), Duration::ZERO);
+        m.handle(Input::Key(KeyCode::Down, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 75);
+        m.handle(Input::Key(KeyCode::Enter, ctrl_shift), Duration::ZERO);
+        assert_eq!(m.rate, 100);
+    }
+
+    #[test]
+    fn given_a_limited_speed_when_the_engine_reports_it_then_the_displayed_speed_is_the_applied_one_whatever_the_seek()
+    {
+        let mut m = playing_model();
+        m.set_rate(400);
+        // Un seek part, puis l'avis du moteur arrive : le numéro de seek ne le rend pas périmé.
+        m.seek_absolute(10_000_000);
+        let effects = m.limited(200, 400);
+        assert_eq!((m.rate, m.requested_rate), (200, 400));
+        assert_eq!(osds(&effects), [OsdMessage::Limited { percent: 200, requested: 400 }]);
+    }
+
+    #[test]
+    fn given_a_limit_notice_for_an_older_request_when_it_arrives_then_it_is_ignored() {
+        let mut m = playing_model();
+        m.set_rate(400);
+        m.set_rate(100);
+        assert!(m.limited(200, 400).is_empty(), "le moteur a déjà reçu la demande à 1x");
+        assert_eq!((m.rate, m.requested_rate), (100, 100));
+        let mut closed = model();
+        assert!(closed.limited(200, 400).is_empty(), "sans vidéo");
+        assert_eq!(closed.rate, 100);
+    }
+
+    #[test]
+    fn given_a_limited_speed_when_faster_is_performed_then_the_steps_start_from_the_request() {
+        let mut m = playing_model();
+        m.set_rate(300);
+        m.limited(150, 300);
+        m.perform(ActionId::Faster);
+        assert_eq!((m.rate, m.requested_rate), (400, 400), "plus vite que la demande, pas que la vitesse réelle");
+    }
+
+    #[test]
+    fn speed_is_bounded_and_reset_on_open() {
+        let mut m = playing_model();
+        assert!(m.set_rate(450).contains(&Effect::Osd(OsdMessage::Rate { percent: 400, bounded: true })));
+        assert_eq!(m.rate, 400);
+        m.set_rate(-1);
+        assert_eq!(m.rate, 25);
+        m.opening();
+        assert_eq!(m.rate, 100);
     }
 
     #[test]

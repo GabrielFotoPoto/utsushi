@@ -14,31 +14,41 @@
 //!
 //! La liste « Documents récents » de Windows n'est jamais appelée (`SHAddToRecentDocs` est absent de la crate).
 
-#![cfg(windows)]
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
 mod cng;
 mod error;
+#[cfg(windows)]
 pub mod exclusions;
+#[cfg(windows)]
 mod fsio;
 mod identity;
+#[cfg(windows)]
 mod journal;
 pub mod prefs;
 pub mod recent;
+#[cfg(windows)]
 pub mod resume;
+#[cfg(windows)]
 mod store;
 
 pub use error::StoreError;
+#[cfg(windows)]
 pub use exclusions::{ExclusionError, ExclusionFault};
+#[cfg(windows)]
 pub use identity::{ResumeId, identify};
+#[cfg(windows)]
 pub use journal::{
     Event, FILE_NAME as JOURNAL_FILE_NAME, MAX_BYTES as JOURNAL_MAX_BYTES, ROTATED_NAME as JOURNAL_ROTATED_NAME,
 };
 pub use prefs::{ColorChoice, Language, Preferences, PrefsFault, Schema, Theme, WindowPlacement};
 pub use recent::RecentEntry;
+#[cfg(windows)]
 pub use store::{AddedExclusion, CacheKind, NotWritten, SaveOutcome, Store, default_dir};
 
 /// Primitives CNG exposées pour leurs vecteurs de test (RFC 4231) et la génération de la clé locale.
+#[cfg(windows)]
 pub mod crypto {
     pub use crate::cng::{KEY_LEN, MAC_LEN, hmac_sha256, random_key};
 }

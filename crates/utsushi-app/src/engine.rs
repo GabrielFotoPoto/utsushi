@@ -69,8 +69,13 @@ pub enum Command {
     },
     /// Matrice de couleur choisie dans les préférences (C31) : appliquée à l'image affichée et aux lectures suivantes.
     SetColor(ColorSetting),
+    /// Vitesse de lecture demandée, en pour cent (2.11). Le moteur la ramène à 25 - 400 puis, si le décodeur ne la
+    /// tient pas, à la vitesse mesurée ([`Event::Limited`]).
+    Rate(i32),
     /// Fermer le fichier (sans erreur).
     Close,
+    /// Demande le débit vidéo courant (2.16, C74) : répond par [`Event::Bitrate`]. Sans effet hors lecture.
+    Stats,
     Shutdown,
 }
 
@@ -89,7 +94,9 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("Resize").field("width", width).field("height", height).finish()
             }
             Self::SetColor(color) => f.debug_tuple("SetColor").field(color).finish(),
+            Self::Rate(rate) => f.debug_tuple("Rate").field(rate).finish(),
             Self::Close => f.write_str("Close"),
+            Self::Stats => f.write_str("Stats"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -100,12 +107,18 @@ impl std::fmt::Debug for Command {
 pub enum Event {
     /// La première image est affichée.
     Started(Started),
+    /// Le décodeur ne tient pas la vitesse demandée (C72) : le moteur lit désormais à `percent`. `requested` est la
+    /// demande qu'il a ramenée, pour que l'interface ignore un avis que l'utilisateur a dépassé en la changeant.
+    Limited { percent: i32, requested: i32 },
     /// Position de lecture (horodatage de l'image montrée).
     Position { us: i64, serial: u32 },
     /// Fin du flux : la dernière image a été montrée.
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed(UserError),
+    /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
+    /// (C75).
+    Bitrate(Option<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,6 +193,8 @@ struct Play {
     duration_us: i64,
     queue: VecDeque<Frame>,
     pacer: Pacer,
+    /// Dernière vitesse demandée par l'utilisateur, en pour cent (le cadencement peut lire moins vite, C72).
+    requested_rate: i32,
     paused: bool,
     pool_ready: bool,
     eos: bool,
@@ -279,6 +294,12 @@ impl Worker {
                     self.fail(kind);
                 }
             }
+            Command::Rate(percent) => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.requested_rate = percent.clamp(25, 400);
+                    play.pacer.set_rate_percent(play.requested_rate as u32);
+                }
+            }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
                 if let Err(kind) = self.request_seek(target_us) {
@@ -302,6 +323,11 @@ impl Worker {
                 }
             }
             Command::Close => self.close_session(),
+            Command::Stats => {
+                if let Err(kind) = self.request_stats() {
+                    self.fail(kind);
+                }
+            }
             Command::Shutdown => return false,
         }
         true
@@ -373,6 +399,7 @@ impl Worker {
             duration_us,
             queue: VecDeque::new(),
             pacer: Pacer::default(),
+            requested_rate: 100,
             paused: false,
             pool_ready: false,
             eos: false,
@@ -425,7 +452,7 @@ impl Worker {
         let result = match play.child.next_event(wait) {
             None => Ok(()),
             Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
-            Some(ChildEvent::Message(message)) => play.on_message(message, renderer),
+            Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink),
         }
         .map(|()| play.confirm_fences(renderer))
         .and_then(|()| play.present(renderer, sink, *serial, *origin))
@@ -448,6 +475,15 @@ impl Worker {
     fn request_resume(&mut self) -> Result<(), ErrorKind> {
         let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
         play.request_resume(renderer).map_err(Stop::kind)
+    }
+
+    /// Demande le débit vidéo courant (2.16) ; sans effet tant que le pool n'est pas annoncé.
+    fn request_stats(&mut self) -> Result<(), ErrorKind> {
+        let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
+        if !play.pool_ready {
+            return Ok(());
+        }
+        play.child.send(Message::Stats { epoch: play.epoch }).map_err(|e| map::kind_of_send(&e))
     }
 
     // --- Fin de session et erreurs -----------------------------------------------------------------------------
@@ -513,7 +549,7 @@ impl From<utsushi_process::SendError> for Stop {
 }
 
 impl Play {
-    fn on_message(&mut self, message: Message, renderer: &mut Renderer) -> Result<(), Stop> {
+    fn on_message(&mut self, message: Message, renderer: &mut Renderer, sink: &Sink) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
                 self.child.open(&self._file, 1, 0)?;
@@ -524,6 +560,11 @@ impl Play {
                 self.on_frame(Frame { slot, fence_val, pts_us }, renderer)
             }
             Message::Eos { .. } => self.on_eos(renderer),
+            // 2.16 : réponse à `Command::Stats`. `0` est « inconnu » sur le fil (C75), `None` à l'interface.
+            Message::StatsReply { video_bitrate_bps, .. } => {
+                sink(Event::Bitrate((video_bitrate_bps != 0).then_some(video_bitrate_bps)));
+                Ok(())
+            }
             // Le contrat n'en laisse passer aucun autre : la session les a déjà refusés.
             _ => Err(Stop::Kind(ErrorKind::DecoderFault)),
         }
@@ -667,7 +708,7 @@ impl Play {
                 Decision::Show
             } else {
                 let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.pacer.decide(frame.pts_us, now_us)
+                pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
             };
             match decision {
                 Decision::Wait(_) => break,
@@ -715,6 +756,16 @@ impl Play {
     }
 }
 
+/// Décision pour une image, avec le repli de vitesse de C72 : si le décodeur ne suit pas la vitesse demandée, le
+/// cadencement passe à la vitesse mesurée et `Event::Limited` le dit, une fois par changement de vitesse.
+fn pace(pacer: &mut Pacer, requested: i32, pts_us: i64, now_us: u64, sink: &Sink) -> Decision {
+    if let Some(percent) = pacer.sustainable_rate(pts_us, now_us) {
+        pacer.set_rate_percent(percent);
+        sink(Event::Limited { percent: pacer.rate_percent() as i32, requested });
+    }
+    pacer.decide(pts_us, now_us)
+}
+
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction : ni message, ni journal.
 fn open_file(path: &std::path::Path) -> Result<File, ErrorKind> {
     match File::open(path) {
@@ -744,5 +795,137 @@ mod debug_tests {
         );
         assert!(shown.contains("Open") && shown.contains('7'), "le reste de la commande reste lisible : {shown}");
         assert_eq!(format!("{:?}", Command::Pause), "Pause");
+    }
+}
+
+/// C72 de bout en bout, sans GPU ni décodeur réel : un décodeur simulé qui ne produit que 120 images par seconde
+/// d'une vidéo à 60 i/s (donc 2x au mieux) sur une horloge simulée, la vitesse 4x demandée par le modèle de
+/// l'interface, le cadencement du moteur (`pace`), puis les événements rendus au modèle.
+#[cfg(test)]
+mod repli_de_vitesse_tests {
+    use std::sync::{Arc, Mutex};
+
+    use utsushi_ui::osd::OsdMessage;
+    use utsushi_ui::{ActionId, ActionTable, Effect, Model};
+
+    use super::*;
+
+    const CONTENT_FRAME_US: i64 = 16_667;
+    const DECODER_FRAME_US: u64 = 8_333;
+    const FRAMES: i64 = 600;
+
+    struct Run {
+        events: Vec<Event>,
+        pacer: Pacer,
+        /// (instant simulé, horodatage de la vidéo) de chaque image montrée.
+        shown: Vec<(u64, i64)>,
+    }
+
+    fn playing_model() -> Model {
+        let mut model = Model::new(ActionTable::standard().expect("table"));
+        model.opening();
+        model.started(10_000_000);
+        model
+    }
+
+    /// Ce que le moteur ferait de la commande `Rate` que le modèle émet (voir `Worker::on_command`).
+    fn engine_receives(effects: &[Effect], pacer: &mut Pacer) -> i32 {
+        let percent = effects
+            .iter()
+            .find_map(|effect| if let Effect::Rate(percent) = effect { Some(*percent) } else { None })
+            .expect("le modèle demande la vitesse au moteur");
+        pacer.set_rate_percent(percent.clamp(25, 400) as u32);
+        percent
+    }
+
+    /// Joue la vidéo : l'image `n` arrive du décodeur à `n * 8,3 ms` et le moteur la cadence à la demande.
+    fn play_with_a_saturated_decoder(requested: i32, pacer: Pacer) -> Run {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |event| events.lock().expect("événements").push(event))
+        };
+        let mut pacer = pacer;
+        let (mut now, mut shown) = (0_u64, Vec::new());
+        for n in 0..FRAMES {
+            now = now.max(n as u64 * DECODER_FRAME_US);
+            let pts = n * CONTENT_FRAME_US;
+            loop {
+                match pace(&mut pacer, requested, pts, now, &sink) {
+                    Decision::Wait(wait) => now += wait.as_micros() as u64,
+                    Decision::Show => {
+                        shown.push((now, pts));
+                        break;
+                    }
+                    Decision::Drop => break,
+                }
+            }
+        }
+        let events = events.lock().expect("événements").clone();
+        Run { events, pacer, shown }
+    }
+
+    #[test]
+    fn given_4x_on_a_decoder_that_gives_2x_when_played_then_the_engine_falls_back_once_and_the_interface_shows_what_is_applied()
+     {
+        let mut model = playing_model();
+        let mut pacer = Pacer::default();
+        let requested = engine_receives(&model.set_rate(400), &mut pacer);
+        assert_eq!((requested, pacer.rate_percent()), (400, 400));
+
+        let run = play_with_a_saturated_decoder(requested, pacer);
+
+        // Le moteur émet un seul avis, avec la vitesse mesurée (2x, à 5 % près) et la demande ramenée.
+        let limits: Vec<_> = run.events.iter().filter(|e| matches!(e, Event::Limited { .. })).collect();
+        let [Event::Limited { percent, requested: asked }] = limits[..] else { panic!("avis : {limits:?}") };
+        assert!((190..=210).contains(percent), "vitesse mesurée {percent} %");
+        assert_eq!(*asked, 400);
+        assert_eq!(i64::from(run.pacer.rate_percent()), i64::from(*percent), "le cadencement applique l'avis");
+
+        // Pendant ce temps, l'utilisateur a fait un seek : l'avis arrive avec un numéro de seek périmé.
+        model.seek_absolute(5_000_000);
+
+        // L'interface rend la vitesse appliquée et l'OSD dit « limited » avec la vitesse réelle et la demande.
+        let effects = model.limited(*percent, *asked);
+        assert_eq!(i64::from(model.rate), i64::from(run.pacer.rate_percent()), "affichée = appliquée");
+        let [Effect::Osd(message)] = effects[..] else { panic!("effets : {effects:?}") };
+        assert_eq!(message, OsdMessage::Limited { percent: *percent, requested: 400 });
+        assert_eq!((message.kind(), message.amount()), ("limited", *percent));
+
+        // Après le repli, la lecture avance à la vitesse appliquée, à 5 % près, sans autre repli.
+        let after: Vec<_> = run.shown.iter().filter(|(now, _)| *now > 1_100_000).collect();
+        let (first, last) = (after.first().expect("images montrées"), after.last().expect("images montrées"));
+        let speed = (last.1 - first.1) as f64 / (last.0 - first.0) as f64;
+        assert!((1.9..=2.1).contains(&speed), "vitesse de lecture après le repli : {speed}");
+        // Les images d'avant le repli sont jetées (retard), jamais montrées en rafale.
+        assert!(run.shown.len() > 300, "{} images montrées", run.shown.len());
+    }
+
+    #[test]
+    fn given_a_decoder_that_holds_the_speed_when_played_then_no_fallback_is_sent() {
+        let mut pacer = Pacer::default();
+        pacer.set_rate_percent(200);
+        let run = play_with_a_saturated_decoder(200, pacer);
+        assert!(!run.events.iter().any(|e| matches!(e, Event::Limited { .. })), "{:?}", run.events);
+        assert_eq!(run.pacer.rate_percent(), 200);
+    }
+
+    #[test]
+    fn given_the_user_changing_the_speed_after_the_notice_left_when_it_arrives_then_the_displayed_speed_follows_the_new_request()
+     {
+        let mut model = playing_model();
+        let mut pacer = Pacer::default();
+        let requested = engine_receives(&model.set_rate(400), &mut pacer);
+        let run = play_with_a_saturated_decoder(requested, pacer);
+        let Some(Event::Limited { percent, requested: asked }) =
+            run.events.iter().find(|e| matches!(e, Event::Limited { .. })).cloned()
+        else {
+            panic!("aucun avis")
+        };
+        // L'utilisateur revient à 1x avant que l'avis n'arrive : le moteur appliquera 1x, l'avis est périmé.
+        let mut engine_pacer = run.pacer;
+        engine_receives(&model.perform(ActionId::NormalRate), &mut engine_pacer);
+        assert!(model.limited(percent, asked).is_empty());
+        assert_eq!((i64::from(model.rate), i64::from(engine_pacer.rate_percent())), (100, 100));
     }
 }

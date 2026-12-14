@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `step-frame` (2.9), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -49,6 +49,14 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
 | Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |
 | Ctrl+Droite | image suivante : met en pause si besoin, avance d'une image et reste en pause (sous-lot 2.9) ; sans effet sur la dernière image | toujours |
+| Ctrl+B, Ctrl+Maj+B | pose le repère A, le repère B à la position courante (2.5) ; B refusé avec message s'il n'est pas strictement après A ou s'il dépasse la durée ; poser A à ou après B retire B | toujours |
+| Ctrl+Retour arrière | efface les repères A et B (2.5 ; touche hors D15, recommandation de la maquette, Ctrl+Alt écarté car AltGr ; sous Windows Ctrl+H arrive comme le caractère de Retour arrière et efface donc aussi les repères) | toujours |
+| Ctrl+L | boucle du fichier (2.5) : la fin du flux reprend à 0, badge dans la ligne d'état | toujours |
+| Ctrl+Maj+L | action de fin suivante en cycle (2.5) : Rien, Fichier suivant, Fermer le fichier, Quitter le lecteur | toujours |
+| Ctrl+Maj+F, bouton « Fin : ... » | ouvre le choix de l'action de fin en ligne sous la barre (2.5 ; touche proposée, non fixée par D15) ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
+| Gauche, Droite | déplace la sélection du choix de fin (la rangée est horizontale) | choix de fin ouvert |
+| Entrée | applique la sélection du choix de fin et ferme la rangée | choix de fin ouvert |
+| Échap | ferme le choix de fin sans changer l'action | choix de fin ouvert |
 | Échap | ferme la boîte « Aller à un temps » sans seek (2.3) | boîte ouverte |
 | Échap | ferme le panneau des préférences | panneau ouvert (prioritaire) |
 | Échap | ferme l'erreur | erreur affichée |
@@ -69,7 +77,8 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 | État | Ordre de Tab |
 |---|---|
 | Aucun fichier | Ouvrir un fichier (centre), Ouvrir, Préférences (barre du bas) |
-| Vidéo | Position, Ouvrir, Lecture ou Pause, Préférences, Plein écran |
+| Vidéo | Position, Ouvrir, Lecture ou Pause, Préférences, Plein écran, A, B, Boucle, Fin (2.5) |
+| Vidéo, choix de fin ouvert | ... Fin, puis les quatre options (Rien, Fichier suivant, Fermer le fichier, Quitter le lecteur) ; le focus suit la sélection, la fermeture le rend à la position |
 | Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
 | Plein écran, barre | Lecture ou Pause, Position, Quitter le plein écran |
 

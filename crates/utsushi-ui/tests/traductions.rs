@@ -149,9 +149,10 @@ fn given_the_french_file_when_read_then_it_repeats_the_source_text_and_english_r
     for (id, value) in &french {
         assert_eq!(id, value, "le français est la langue source");
     }
-    // Les seuls textes identiques dans les deux langues (un mot commun aux deux).
+    // Les seuls textes identiques dans les deux langues : un mot commun aux deux, et le symbole « x » d'une vitesse
+    // (son nombre est déjà mis en forme selon la langue, voir `Texts.speed-number`).
     let same: Vec<_> = english.iter().filter(|(id, value)| id == value).map(|(id, _)| id.as_str()).collect();
-    assert_eq!(same, ["Pause"], "textes non traduits en anglais : {same:?}");
+    assert_eq!(same, ["Pause", "{}x"], "textes non traduits en anglais : {same:?}");
 }
 
 #[test]
@@ -227,4 +228,16 @@ fn given_the_overlay_window_when_the_sources_are_scanned_then_its_file_is_swept_
     }
     let english = po(Language::English);
     assert_eq!(english.get("+{} s").map(String::as_str), Some("+{} sec"));
+}
+
+#[test]
+fn given_the_slint_sources_when_scanned_then_a_speed_is_never_formatted_outside_the_catalog_function() {
+    // « 0.25x » écrit avec un nombre brut ne suivrait pas la langue (0,25x en français) : tout passe par
+    // `Texts.speed-number`, dans `texts.slint`.
+    for (name, source) in slint_sources() {
+        if name.ends_with("texts.slint") {
+            continue;
+        }
+        assert!(!source.contains("/ 100.0"), "{name} : une vitesse se met en forme par `Texts.speed-*`");
+    }
 }
