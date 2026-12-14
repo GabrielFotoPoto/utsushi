@@ -46,4 +46,9 @@ windows = { version = "0.62", features = [
 utsushi-media = { path = ".", version = "0.0.0", features = ["synth"] }
 # Corpus de fichiers MP4 corrompus généré par du code (1.5), rejoué contre le décodeur (C10).
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
-windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Console"] }
+windows = { version = "0.62", features = [
+  "Win32_Security_Authorization",
+  "Win32_Security_Isolation",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Console",
+] }
