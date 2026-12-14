@@ -161,6 +161,7 @@ struct SampleIndex {
 struct StscEntry {
     first_chunk: u32,
     samples_per_chunk: u32,
+    sample_description_index: u32,
 }
 
 enum TrackCandidate {
@@ -186,7 +187,7 @@ impl<R: Read + Seek> MovDemuxer<R> {
         if file_len < 8 {
             return Err(DemuxError::Truncated);
         }
-        let mut parser = Parser { reader, file_len, boxes: 0 };
+        let mut parser = Parser { reader, file_len, boxes: 0, mdat_ranges: Vec::new() };
         let (track, samples) = parser.parse_file()?;
         Ok(Self { reader: parser.reader, file_len, track, samples, cursor: 0, discontinuity: false })
     }
@@ -256,6 +257,7 @@ struct Parser<R> {
     reader: R,
     file_len: u64,
     boxes: u32,
+    mdat_ranges: Vec<(u64, u64)>,
 }
 
 impl<R: Read + Seek> Parser<R> {
@@ -349,6 +351,9 @@ impl<R: Read + Seek> Parser<R> {
                         return Err(DemuxError::MoovTooLarge);
                     }
                     moov = Some(header);
+                }
+                b"mdat" => {
+                    self.mdat_ranges.push((header.payload_start, header.end));
                 }
                 _ => {}
             }
@@ -614,9 +619,9 @@ impl<R: Read + Seek> Parser<R> {
         let mut seen_stsz = false;
         let mut seen_chunks = false;
 
-        let mut stsd_info: Option<Option<DemuxTrackInfo>> = None;
+        let mut stsd_info: Option<Option<(DemuxTrackInfo, u32)>> = None;
         let mut stts: Vec<(u32, u32)> = Vec::new();
-        let mut ctts: Vec<(u32, i64)> = Vec::new();
+        let mut ctts: Option<Vec<(u32, i64)>> = None;
         let mut stss: Option<Vec<u32>> = None;
         let mut stsc: Vec<StscEntry> = Vec::new();
         let mut stsz: Vec<u32> = Vec::new();
@@ -634,7 +639,7 @@ impl<R: Read + Seek> Parser<R> {
                 }
                 b"ctts" => {
                     only_once(&mut seen_ctts)?;
-                    ctts = self.parse_ctts(&child)?;
+                    ctts = Some(self.parse_ctts(&child)?);
                 }
                 b"stss" => {
                     only_once(&mut seen_stss)?;
@@ -663,7 +668,7 @@ impl<R: Read + Seek> Parser<R> {
         let Some(maybe_track) = stsd_info else {
             return Err(DemuxError::IncompleteSampleTable);
         };
-        let Some(mut track) = maybe_track else {
+        let Some((mut track, stsd_entry_count)) = maybe_track else {
             return Ok(TrackCandidate::UnsupportedVideo);
         };
 
@@ -674,13 +679,15 @@ impl<R: Read + Seek> Parser<R> {
         let samples = build_sample_index(
             &stsz,
             &stts,
-            &ctts,
+            ctts.as_deref(),
             stss.as_deref(),
             &stsc,
+            stsd_entry_count,
             &chunk_offsets,
             timescale,
             edts_media_time,
             self.file_len,
+            &self.mdat_ranges,
         )?;
 
         if let Some(max_pts) = samples.iter().map(|s| s.pts_us).max()
@@ -693,7 +700,7 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     /// Renvoie `Ok(None)` si le codec vidéo est hors H.264/HEVC (ProRes, MJPEG, VP9, AV1...).
-    fn parse_stsd(&mut self, stsd: &BoxHeader) -> Result<Option<DemuxTrackInfo>> {
+    fn parse_stsd(&mut self, stsd: &BoxHeader) -> Result<Option<(DemuxTrackInfo, u32)>> {
         if stsd.payload_len() < 8 {
             return Err(DemuxError::BoxTooShort);
         }
@@ -746,7 +753,7 @@ impl<R: Read + Seek> Parser<R> {
             }
         }
         let codec_private = codec_private.ok_or(DemuxError::MissingCodecPrivate)?;
-        Ok(Some(DemuxTrackInfo { codec, width, height, duration_us: 0, codec_private }))
+        Ok(Some((DemuxTrackInfo { codec, width, height, duration_us: 0, codec_private }, entry_count)))
     }
 
     fn parse_stts(&mut self, stts: &BoxHeader) -> Result<Vec<(u32, u32)>> {
@@ -822,8 +829,8 @@ impl<R: Read + Seek> Parser<R> {
         for _ in 0..count_usize {
             let first_chunk = f.u32().ok_or(DemuxError::BoxTooShort)?;
             let samples_per_chunk = f.u32().ok_or(DemuxError::BoxTooShort)?;
-            let _desc_idx = f.u32().ok_or(DemuxError::BoxTooShort)?;
-            out.push(StscEntry { first_chunk, samples_per_chunk });
+            let sample_description_index = f.u32().ok_or(DemuxError::BoxTooShort)?;
+            out.push(StscEntry { first_chunk, samples_per_chunk, sample_description_index });
         }
         Ok(out)
     }
@@ -896,47 +903,54 @@ impl<R: Read + Seek> Parser<R> {
 fn build_sample_index(
     stsz: &[u32],
     stts: &[(u32, u32)],
-    ctts: &[(u32, i64)],
+    ctts: Option<&[(u32, i64)]>,
     stss: Option<&[u32]>,
     stsc: &[StscEntry],
+    stsd_entry_count: u32,
     chunk_offsets: &[u64],
     timescale: u32,
     edts_media_time: i64,
     file_len: u64,
+    mdat_ranges: &[(u64, u64)],
 ) -> Result<Vec<SampleIndex>> {
     let sample_count = stsz.len();
+
+    // Validation stricte de stts : la somme exacte des compteurs doit égaler stsz.len().
+    let mut total_stts = 0usize;
+    for &(count, _) in stts {
+        let c = usize::try_from(count).map_err(|_| DemuxError::IncompleteSampleTable)?;
+        total_stts = total_stts.checked_add(c).ok_or(DemuxError::IncompleteSampleTable)?;
+    }
+    if total_stts != sample_count {
+        return Err(DemuxError::IncompleteSampleTable);
+    }
 
     let mut dts_list = Vec::with_capacity(sample_count);
     let mut cur_dts: i128 = 0;
     for &(count, delta) in stts {
         for _ in 0..count {
-            if dts_list.len() >= sample_count {
-                break;
-            }
             dts_list.push(cur_dts);
             cur_dts = cur_dts.checked_add(i128::from(delta)).ok_or(DemuxError::TimestampOutOfRange)?;
         }
-        if dts_list.len() >= sample_count {
-            break;
-        }
-    }
-    if dts_list.len() < sample_count {
-        return Err(DemuxError::IncompleteSampleTable);
     }
 
+    // Validation stricte de ctts : si la boîte est présente, la somme exacte des compteurs doit égaler stsz.len().
     let mut cts_list = vec![0i128; sample_count];
-    if !ctts.is_empty() {
+    if let Some(ctts_entries) = ctts {
+        let mut total_ctts = 0usize;
+        for &(count, _) in ctts_entries {
+            let c = usize::try_from(count).map_err(|_| DemuxError::IncompleteSampleTable)?;
+            total_ctts = total_ctts.checked_add(c).ok_or(DemuxError::IncompleteSampleTable)?;
+        }
+        if total_ctts != sample_count {
+            return Err(DemuxError::IncompleteSampleTable);
+        }
         let mut idx = 0usize;
-        for &(count, offset) in ctts {
+        for &(count, offset) in ctts_entries {
             for _ in 0..count {
-                let Some(slot) = cts_list.get_mut(idx) else {
-                    break;
-                };
+                let slot = cts_list.get_mut(idx).ok_or(DemuxError::IncompleteSampleTable)?;
                 *slot = i128::from(offset);
                 idx = idx.saturating_add(1);
-            }
-            if idx >= sample_count {
-                break;
             }
         }
     }
@@ -944,41 +958,87 @@ fn build_sample_index(
     let mut is_key = vec![stss.is_none(); sample_count];
     if let Some(sync_samples) = stss {
         for &s1 in sync_samples {
-            if let Some(idx_u32) = s1.checked_sub(1)
-                && let Ok(idx) = usize::try_from(idx_u32)
-                && let Some(slot) = is_key.get_mut(idx)
-            {
-                *slot = true;
+            let idx_u32 = s1.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?;
+            let idx = usize::try_from(idx_u32).map_err(|_| DemuxError::IncompleteSampleTable)?;
+            let slot = is_key.get_mut(idx).ok_or(DemuxError::IncompleteSampleTable)?;
+            *slot = true;
+        }
+    }
+
+    // Validation stricte de stsc avant d'émettre les paquets :
+    // - first_chunk commence à 1, strictement croissant, <= total_chunks ;
+    // - samples_per_chunk > 0 ;
+    // - sample_description_index == 1 (seule la description 1 de stsd est analysée) et <= stsd_entry_count ;
+    // - le nombre total d'échantillons couverts par tous les runs égale exactement stsz.len().
+    let total_chunks = chunk_offsets.len();
+    let mut total_stsc_samples = 0usize;
+    let mut prev_first_chunk: Option<usize> = None;
+    for (run_idx, run) in stsc.iter().enumerate() {
+        if run.samples_per_chunk == 0 {
+            return Err(DemuxError::IncompleteSampleTable);
+        }
+        if run.sample_description_index != 1 || run.sample_description_index > stsd_entry_count {
+            return Err(DemuxError::IncompleteSampleTable);
+        }
+        let first_chunk_0 = usize::try_from(run.first_chunk.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?)
+            .map_err(|_| DemuxError::IncompleteSampleTable)?;
+        if first_chunk_0 >= total_chunks {
+            return Err(DemuxError::IncompleteSampleTable);
+        }
+        match prev_first_chunk {
+            None => {
+                if first_chunk_0 != 0 {
+                    return Err(DemuxError::IncompleteSampleTable);
+                }
+            }
+            Some(prev) => {
+                if first_chunk_0 <= prev {
+                    return Err(DemuxError::IncompleteSampleTable);
+                }
             }
         }
+        prev_first_chunk = Some(first_chunk_0);
+
+        let next_chunk_0 = if let Some(next) = stsc.get(run_idx.saturating_add(1)) {
+            let nc = usize::try_from(next.first_chunk.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?)
+                .map_err(|_| DemuxError::IncompleteSampleTable)?;
+            if nc <= first_chunk_0 || nc > total_chunks {
+                return Err(DemuxError::IncompleteSampleTable);
+            }
+            nc
+        } else {
+            total_chunks
+        };
+        let chunks_in_run = next_chunk_0.checked_sub(first_chunk_0).ok_or(DemuxError::IncompleteSampleTable)?;
+        let spc = usize::try_from(run.samples_per_chunk).map_err(|_| DemuxError::IncompleteSampleTable)?;
+        let run_samples = chunks_in_run.checked_mul(spc).ok_or(DemuxError::IncompleteSampleTable)?;
+        total_stsc_samples = total_stsc_samples.checked_add(run_samples).ok_or(DemuxError::IncompleteSampleTable)?;
+    }
+    if total_stsc_samples != sample_count {
+        return Err(DemuxError::IncompleteSampleTable);
     }
 
     let mut samples = Vec::with_capacity(sample_count);
     let mut sample_idx = 0usize;
-    let total_chunks = chunk_offsets.len();
     let ts_i128 = i128::from(timescale);
     let edts_i128 = i128::from(edts_media_time);
 
     for (run_idx, run) in stsc.iter().enumerate() {
         let first_chunk_0 = usize::try_from(run.first_chunk.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?)
             .map_err(|_| DemuxError::IncompleteSampleTable)?;
-        let next_chunk_0 = stsc
-            .get(run_idx.saturating_add(1))
-            .and_then(|next| next.first_chunk.checked_sub(1))
-            .and_then(|c| usize::try_from(c).ok())
-            .map_or(total_chunks, |c| c.min(total_chunks));
-        if first_chunk_0 > next_chunk_0 || first_chunk_0 >= total_chunks {
-            return Err(DemuxError::IncompleteSampleTable);
-        }
+        let next_chunk_0 = if let Some(next) = stsc.get(run_idx.saturating_add(1)) {
+            usize::try_from(next.first_chunk.checked_sub(1).ok_or(DemuxError::IncompleteSampleTable)?)
+                .map_err(|_| DemuxError::IncompleteSampleTable)?
+        } else {
+            total_chunks
+        };
 
         for chunk_idx in first_chunk_0..next_chunk_0 {
             let mut offset = *chunk_offsets.get(chunk_idx).ok_or(DemuxError::IncompleteSampleTable)?;
             for _ in 0..run.samples_per_chunk {
-                let Some(&size) = stsz.get(sample_idx) else {
-                    break;
-                };
+                let &size = stsz.get(sample_idx).ok_or(DemuxError::IncompleteSampleTable)?;
                 let end = offset.checked_add(u64::from(size)).ok_or(DemuxError::SampleOutOfBounds)?;
-                if end > file_len {
+                if end > file_len || !in_any_mdat(offset, end, mdat_ranges) {
                     return Err(DemuxError::SampleOutOfBounds);
                 }
                 let dts_ticks = *dts_list.get(sample_idx).ok_or(DemuxError::IncompleteSampleTable)?;
@@ -995,12 +1055,6 @@ fn build_sample_index(
                 offset = end;
                 sample_idx = sample_idx.saturating_add(1);
             }
-            if sample_idx >= sample_count {
-                break;
-            }
-        }
-        if sample_idx >= sample_count {
-            break;
         }
     }
 
@@ -1008,6 +1062,10 @@ fn build_sample_index(
         return Err(DemuxError::IncompleteSampleTable);
     }
     Ok(samples)
+}
+
+fn in_any_mdat(start: u64, end: u64, mdat_ranges: &[(u64, u64)]) -> bool {
+    mdat_ranges.iter().any(|&(m_start, m_end)| start >= m_start && end <= m_end)
 }
 
 fn ticks_to_us(ticks: i128, timescale: i128) -> Result<i64> {

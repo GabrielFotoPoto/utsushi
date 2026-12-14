@@ -3,22 +3,19 @@
 //! Généré entièrement par du code (aucune donnée personnelle ni média réel, noms `ZZ-TEST-*`).
 //! Compilé uniquement avec la fonctionnalité `corpus`.
 
-use crate::corpus::Rng;
 use crate::demux_mov::DemuxError;
 use crate::limits::{
     MAX_BOX_DEPTH, MAX_CODEC_PRIVATE_BYTES, MAX_DEMUX_MOOV_BYTES, MAX_INDEX_ENTRIES, MAX_PACKET_BYTES,
 };
 use utsushi_ipc::limits::MAX_TRACKS;
 
-/// Résultat attendu du démultiplexeur MOV sur un échantillon du corpus.
+/// Résultat attendu du démultiplexeur MOV sur un échantillon du corpus CF2b-3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovExpected {
-    /// Erreur exacte attendue.
+    /// Erreur exacte attendue (`CorruptMedia` ou `LimitExceeded`).
     Error(DemuxError),
-    /// Une erreur typée quelconque (`CorruptMedia`, `LimitExceeded` ou `UnsupportedFormat`).
+    /// Une erreur typée quelconque (`CorruptMedia` ou `LimitExceeded`).
     AnyError,
-    /// Aucune panique ni blocage (mutation pseudo-aléatoire).
-    NoPanic,
 }
 
 pub struct MovSample {
@@ -67,14 +64,15 @@ impl Default for SynthMovSpec {
             timescale: 30_000,
             frame_delta: 1_000,
             frame_count: 300,
-            // Motif I/P/B/B (ordre DTS : 0, +3, +1, +1 -> PTS 2, 5, 3, 4 ; puis +2, +3, +1, +1...)
-            // Motif simple de 3 images : [2000, 0, -1000] en ctts v1 ou [2000, 1000, 0] en ctts v0.
-            ctts_pattern: vec![2_000, 0, 1_000],
+            // Motif de 3 images (I/P, P, B) : en ordre de décodage (dts 0, 1000, 2000) ->
+            // pts_raw (1000, 3000, 2000) ; avec edts media_time=1000 -> pts (0, 2000, 1000).
+            // En ordre de présentation : (0, 1000, 2000, 3000, ...), 0 doublon et 0 inversion.
+            ctts_pattern: vec![1_000, 2_000, 0],
             ctts_version: 0,
             keyframe_interval: 60,
             moov_at_end: true,
             use_co64: false,
-            simple_edts_media_time: Some(2_000),
+            simple_edts_media_time: Some(1_000),
         }
     }
 }
@@ -219,15 +217,30 @@ pub fn build_elst(entries: &[(u32, i32, i16, i16)]) -> Vec<u8> {
     mov_box(b"edts", &elst)
 }
 
-/// Construit un fichier MOV synthétique complet avec données d'échantillons identifiables.
+/// Construit un fichier MOV synthétique complet avec NALU length-prefixed plausibles (H.264 ou HEVC).
 pub fn build_synth_mov(spec: &SynthMovSpec) -> Vec<u8> {
     let mut mdat_payload = Vec::new();
     let mut sample_sizes = Vec::with_capacity(spec.frame_count as usize);
+    let step = spec.keyframe_interval.max(1);
+    let is_hevc = spec.codec_fourcc == *b"hvc1" || spec.codec_fourcc == *b"hev1";
     for i in 0..spec.frame_count {
-        // Chaque échantillon est un faux NALU length-prefixed de 12 octets contenant son index.
+        let is_key = i % step == 0;
+        // NALU AVCC/HVCC length-prefixed (préfixe 4 octets BE = 8 octets de NALU) :
+        // - H.264 : 0x65 (IDR slice, type 5) pour image clé, 0x41 (slice non-IDR, type 1) sinon.
+        // - HEVC  : [0x26, 0x01] (IDR_W_RADL, type 19, tid=1) pour image clé, [0x02, 0x01] (TRAIL_R, type 1) sinon.
         let mut pkt = Vec::with_capacity(12);
         pkt.extend_from_slice(&8u32.to_be_bytes());
-        pkt.extend_from_slice(b"PKT!");
+        if is_hevc {
+            if is_key {
+                pkt.extend_from_slice(&[0x26, 0x01, 0xAF, 0x08]);
+            } else {
+                pkt.extend_from_slice(&[0x02, 0x01, 0xAF, 0x04]);
+            }
+        } else if is_key {
+            pkt.extend_from_slice(&[0x65, 0x88, 0x84, 0x21]);
+        } else {
+            pkt.extend_from_slice(&[0x41, 0x9A, 0x24, 0x6C]);
+        }
         pkt.extend_from_slice(&i.to_be_bytes());
         sample_sizes.push(pkt.len() as u32);
         mdat_payload.extend_from_slice(&pkt);
@@ -305,7 +318,7 @@ pub fn reference_mov_hevc() -> Vec<u8> {
             0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xF0, 0x00, 0xFC, 0xFD, 0xF8,
             0xF8, 0x00, 0x00, 0x0F, 0x00,
         ],
-        ctts_pattern: vec![2_000, -1_000, 0],
+        ctts_pattern: vec![0, 1_000, -1_000],
         ctts_version: 1,
         moov_at_end: false,
         use_co64: true,
@@ -401,25 +414,235 @@ pub fn unsupported_codec_mov() -> Vec<u8> {
     })
 }
 
+/// Construit un MOV minimal dont les tables `stbl` et la position des échantillons sont personnalisables.
+fn build_custom_stbl_mov(
+    mdat_payload: &[u8],
+    stts: Vec<u8>,
+    ctts: Option<Vec<u8>>,
+    stsc: Vec<u8>,
+    stsz: Vec<u8>,
+    chunk_offsets: Vec<u8>,
+) -> Vec<u8> {
+    let spec = SynthMovSpec { frame_count: 1, simple_edts_media_time: None, ..SynthMovSpec::default() };
+    let ftyp = ftyp_mov();
+    let mdat = mov_box(b"mdat", mdat_payload);
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&build_stsd(&spec));
+    stbl_payload.extend_from_slice(&stts);
+    if let Some(ctts_box) = ctts {
+        stbl_payload.extend_from_slice(&ctts_box);
+    }
+    stbl_payload.extend_from_slice(&stsc);
+    stbl_payload.extend_from_slice(&stsz);
+    stbl_payload.extend_from_slice(&chunk_offsets);
+    let minf = mov_box(b"minf", &mov_box(b"stbl", &stbl_payload));
+
+    let mut mdia_payload = build_mdhd(30_000, 4_000);
+    mdia_payload.extend_from_slice(&build_hdlr(b"vide"));
+    mdia_payload.extend_from_slice(&minf);
+    let trak = mov_box(b"trak", &mov_box(b"mdia", &mdia_payload));
+
+    let mut moov_payload = build_mvhd(30_000, 4_000);
+    moov_payload.extend_from_slice(&trak);
+    [ftyp, mdat, mov_box(b"moov", &moov_payload)].concat()
+}
+
+fn build_stsc_entries(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + entries.len() * 12);
+    body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for &(first_chunk, spc, desc_idx) in entries {
+        body.extend_from_slice(&first_chunk.to_be_bytes());
+        body.extend_from_slice(&spc.to_be_bytes());
+        body.extend_from_slice(&desc_idx.to_be_bytes());
+    }
+    full_box(b"stsc", 0, [0, 0, 0], &body)
+}
+
+fn build_stco_list(offsets: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + offsets.len() * 4);
+    body.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+    for &off in offsets {
+        body.extend_from_slice(&off.to_be_bytes());
+    }
+    full_box(b"stco", 0, [0, 0, 0], &body)
+}
+
+/// Cas d'erreur de cohérence de tables (point 3) : `stts` excédentaire, `ctts` incomplet/excédentaire,
+/// `stsc` excédentaire ou identifiant `stsd` invalide.
+pub fn inconsistent_table_mov_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let mdat_off = (ftyp_mov().len() + 8) as u32;
+    let payload = vec![0u8; 48];
+    let stsz_4 = build_stsz(&[12, 12, 12, 12]);
+    let stco_1 = build_stco_list(&[mdat_off]);
+    let stco_2 = build_stco_list(&[mdat_off, mdat_off + 24]);
+
+    vec![
+        (
+            "stts-excedentaire",
+            build_custom_stbl_mov(&payload, build_stts(5, 1000), None, build_stsc(4), stsz_4.clone(), stco_1.clone()),
+        ),
+        (
+            "stts-incomplet",
+            build_custom_stbl_mov(&payload, build_stts(3, 1000), None, build_stsc(4), stsz_4.clone(), stco_1.clone()),
+        ),
+        (
+            "ctts-incomplet",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                Some(build_ctts(2, &[1000, 0], 0)),
+                build_stsc(4),
+                stsz_4.clone(),
+                stco_1.clone(),
+            ),
+        ),
+        (
+            "ctts-excedentaire",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                Some(build_ctts(6, &[1000, 0], 0)),
+                build_stsc(4),
+                stsz_4.clone(),
+                stco_1.clone(),
+            ),
+        ),
+        (
+            "stsc-excedentaire",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(1, 3, 1), (2, 3, 1)]),
+                stsz_4.clone(),
+                stco_2.clone(),
+            ),
+        ),
+        (
+            "stsc-entree-en-trop-apres-total",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(1, 4, 1), (2, 1, 1)]),
+                stsz_4.clone(),
+                stco_2.clone(),
+            ),
+        ),
+        (
+            "stsc-desc-idx-zero",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(1, 4, 0)]),
+                stsz_4.clone(),
+                stco_1.clone(),
+            ),
+        ),
+        (
+            "stsc-desc-idx-invalide",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(1, 4, 2)]),
+                stsz_4.clone(),
+                stco_1.clone(),
+            ),
+        ),
+        (
+            "stsc-first-chunk-non-croissant",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(1, 2, 1), (1, 2, 1)]),
+                stsz_4.clone(),
+                stco_2,
+            ),
+        ),
+        (
+            "stsc-first-chunk-debut-non-1",
+            build_custom_stbl_mov(
+                &payload,
+                build_stts(4, 1000),
+                None,
+                build_stsc_entries(&[(2, 4, 1)]),
+                stsz_4,
+                stco_1,
+            ),
+        ),
+    ]
+}
+
+/// Cas d'erreur de bornes `mdat` (point 4) : échantillon dans `ftyp`, dans l'en-tête `mdat`,
+/// chevauchant la fin de `mdat`, ou pointant dans `moov`.
+pub fn out_of_mdat_mov_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let ftyp_len = ftyp_mov().len() as u32;
+    let mdat_payload_len = 24u32;
+    let mdat_start = ftyp_len;
+    let mdat_payload_start = ftyp_len + 8;
+    let moov_start = mdat_payload_start + mdat_payload_len;
+    let payload = vec![0u8; mdat_payload_len as usize];
+    let stts_1 = build_stts(1, 1000);
+    let stsc_1 = build_stsc(1);
+    let stsz_1 = build_stsz(&[12]);
+
+    vec![
+        (
+            "sample-dans-ftyp",
+            build_custom_stbl_mov(
+                &payload,
+                stts_1.clone(),
+                None,
+                stsc_1.clone(),
+                stsz_1.clone(),
+                build_stco_list(&[0]),
+            ),
+        ),
+        (
+            "sample-dans-entete-mdat",
+            build_custom_stbl_mov(
+                &payload,
+                stts_1.clone(),
+                None,
+                stsc_1.clone(),
+                stsz_1.clone(),
+                build_stco_list(&[mdat_start]),
+            ),
+        ),
+        (
+            "sample-chevauche-fin-mdat",
+            build_custom_stbl_mov(
+                &payload,
+                stts_1.clone(),
+                None,
+                stsc_1.clone(),
+                stsz_1.clone(),
+                build_stco_list(&[moov_start - 4]),
+            ),
+        ),
+        (
+            "sample-dans-moov",
+            build_custom_stbl_mov(&payload, stts_1, None, stsc_1, stsz_1, build_stco_list(&[moov_start + 8])),
+        ),
+    ]
+}
+
 /// Retourne un corpus déterministe d'au moins 50 fichiers MOV synthétiques mutés (CF2b-3).
+/// Chaque cas doit renvoyer une erreur typée (`CorruptMedia` ou `LimitExceeded`), sans `UnsupportedFormat` ni succès.
 pub fn mov_samples() -> Vec<MovSample> {
     let mut out = Vec::with_capacity(64);
     let mut push = |name: &str, bytes: Vec<u8>, expected: MovExpected| {
         out.push(MovSample { name: format!("ZZ-TEST-mov-{name}"), bytes, expected });
     };
 
-    // 1-4 : en-têtes absents ou tronqués
+    // 1-3 : en-têtes absents ou tronqués
     push("vide", Vec::new(), MovExpected::Error(DemuxError::Truncated));
     push("trop-court-4", b"ftyp".to_vec(), MovExpected::Error(DemuxError::Truncated));
-    push("pas-isobmff", b"RIFF\x00\x00\x00\x00AVI ".to_vec(), MovExpected::Error(DemuxError::NotIsoBmff));
     push("sans-moov", ftyp_mov(), MovExpected::Error(DemuxError::MissingMoov));
-
-    // 5-7 : MOV fragmenté et edts complexes (CF2b-2)
-    push("frag-moof", fragmented_mov_moof(), MovExpected::Error(DemuxError::FragmentedMov));
-    push("frag-mvex", fragmented_mov_mvex(), MovExpected::Error(DemuxError::FragmentedMov));
-    push("edts-multi", edts_multi_segment_mov(), MovExpected::Error(DemuxError::UnsupportedEditList));
-    push("edts-cadence", edts_rate_change_mov(), MovExpected::Error(DemuxError::UnsupportedEditList));
-    push("codec-prores", unsupported_codec_mov(), MovExpected::Error(DemuxError::UnsupportedCodec));
 
     // 10 : profondeur > 32 (boîtes conteneurs imbriquées sur 36 niveaux dans moov)
     {
@@ -639,30 +862,58 @@ pub fn mov_samples() -> Vec<MovSample> {
         push("double-moov", dup, MovExpected::Error(DemuxError::DuplicateBox));
     }
 
-    // 27-36 : troncatures systématiques du fichier de référence court
+    // 20-39 : 20 troncatures systématiques du fichier de référence court (toutes dans moov/mdat)
     let small_valid = build_synth_mov(&SynthMovSpec {
         frame_count: 6,
         moov_at_end: false,
         simple_edts_media_time: Some(1000),
         ..SynthMovSpec::default()
     });
-    for (idx, frac) in
-        [8usize, 16, 24, 48, 80, 120, 180, 240, 320, small_valid.len().saturating_sub(5)].into_iter().enumerate()
+    for (idx, frac) in [
+        8usize,
+        12,
+        16,
+        20,
+        24,
+        32,
+        48,
+        64,
+        80,
+        100,
+        120,
+        150,
+        180,
+        210,
+        240,
+        270,
+        300,
+        320,
+        small_valid.len().saturating_sub(24),
+        small_valid.len().saturating_sub(5),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let cut = frac.min(small_valid.len().saturating_sub(1));
-        push(&format!("tronque-{idx}"), small_valid[..cut].to_vec(), MovExpected::AnyError);
+        push(&format!("tronque-{idx:02}"), small_valid[..cut].to_vec(), MovExpected::AnyError);
     }
 
-    // 37-60 : 24 mutations pseudo-aléatoires déterministes (graine fixe) -> total 60 cas >= 50 !
-    let mut rng = Rng::new(0xF2B0_2026_1214_0001);
-    for idx in 0..24 {
+    // 40-49 : tables incohérentes (stts, ctts, stsc, identifiant stsd)
+    for (name, bytes) in inconsistent_table_mov_cases() {
+        push(name, bytes, MovExpected::Error(DemuxError::IncompleteSampleTable));
+    }
+
+    // 50-53 : échantillons hors charge utile d'un mdat
+    for (name, bytes) in out_of_mdat_mov_cases() {
+        push(name, bytes, MovExpected::Error(DemuxError::SampleOutOfBounds));
+    }
+
+    // 54-59 : 6 corruptions structurelles déterministes de tailles de boîtes dans moov -> total 59 cas >= 50
+    let ftyp_len = ftyp_mov().len();
+    for (idx, bad_size) in [0u32, 2, 7, 9, 0x00FF_FFFF, u32::MAX].into_iter().enumerate() {
         let mut mutated = small_valid.clone();
-        let flips = 1 + rng.below(6);
-        for _ in 0..flips {
-            let pos = rng.below(mutated.len());
-            mutated[pos] ^= 1u8 << (rng.below(8));
-        }
-        push(&format!("mute-{idx:02}"), mutated, MovExpected::NoPanic);
+        mutated[ftyp_len..ftyp_len + 4].copy_from_slice(&bad_size.to_be_bytes());
+        push(&format!("taille-moov-corrompue-{idx:02}"), mutated, MovExpected::AnyError);
     }
 
     out

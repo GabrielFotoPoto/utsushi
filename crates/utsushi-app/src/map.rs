@@ -250,4 +250,51 @@ mod tests {
         assert_eq!(kind_of_send(&SendError::Handoff(io::Error::other("x"))), ErrorKind::OpenFailed);
         assert_eq!(kind_of_send(&SendError::Refused(IpcError::Truncated)), ErrorKind::Internal);
     }
+
+    /// CF2b-2 (C104 / C29) : les MOV fragmentés, `edts` complexes ou codecs hors H.264/HEVC
+    /// produisent `UnsupportedFormat` -> `ErrorKind::Unsupported`, traduit en FR et EN sans chemin.
+    #[test]
+    fn cf2b_2_given_mov_refuse_when_traduit_c104_then_message_fr_et_en_sans_chemin() {
+        use std::io::Cursor;
+        use utsushi_analyze::MovDemuxer;
+        use utsushi_analyze::corpus_mov::{
+            edts_multi_segment_mov, edts_rate_change_mov, fragmented_mov_moof, fragmented_mov_mvex,
+            unsupported_codec_mov,
+        };
+        use utsushi_ui::UserError;
+
+        let po_en = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../utsushi-ui/translations/en/LC_MESSAGES/utsushi-ui.po"),
+        )
+        .expect("lecture du catalogue EN C104")
+        .replace("\r\n", "\n");
+
+        for (label, bytes) in [
+            ("ZZ-TEST-frag-moof.mov", fragmented_mov_moof()),
+            ("ZZ-TEST-frag-mvex.mov", fragmented_mov_mvex()),
+            ("ZZ-TEST-edts-multi.mov", edts_multi_segment_mov()),
+            ("ZZ-TEST-edts-rate.mov", edts_rate_change_mov()),
+            ("ZZ-TEST-prores.mov", unsupported_codec_mov()),
+        ] {
+            let err = MovDemuxer::open(Cursor::new(bytes)).err().unwrap_or_else(|| panic!("{label} devait échouer"));
+            assert_eq!(err.code(), ErrorCode::UnsupportedFormat, "{label}");
+            let kind = kind_of_code(err.code());
+            assert_eq!(kind, ErrorKind::Unsupported, "{label}");
+
+            let user_err = UserError::new(kind);
+            let title_fr = user_err.title();
+            let detail_fr = user_err.detail();
+            assert!(!title_fr.is_empty() && !detail_fr.is_empty(), "{label}");
+            for text in [title_fr, detail_fr] {
+                assert!(!text.contains("ZZ-TEST") && !text.contains('\\') && !text.contains('/'), "{text}");
+            }
+
+            // Vérifie la présence d'une traduction EN non vide dans le catalogue C104.
+            let expected_msgid = format!("msgid \"{title_fr}\"\nmsgstr \"");
+            let rest = po_en.split(&expected_msgid).nth(1).expect("traduction EN du titre C104 absente");
+            let title_en = rest.split('"').next().unwrap_or("");
+            assert!(!title_en.is_empty() && title_en != title_fr, "titre EN manquant pour {title_fr}");
+        }
+    }
 }
