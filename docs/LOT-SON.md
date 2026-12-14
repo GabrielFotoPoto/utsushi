@@ -1,6 +1,6 @@
 # Lot son : cadrage (décodage audio, horloge maître, sonie, fichiers audio seuls et playlists)
 
-Statut : **proposition de cadrage** (2026-12-14), documentation seule, aucun code produit, aucune dépendance ajoutée. Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-14, décisions Q1 à Q8 tranchées par l'utilisateur le 2026-12-14 ; maquettes HTML statiques FR/EN prêtes dans `docs/maquettes/son/`), documentation seule, aucun code produit, aucune dépendance ajoutée au workspace. Document vivant, mis à jour par pull request.
 
 Méthode (`docs/METHODE.md`) : ce cadrage fixe l'intention, les décisions déjà prises, l'état réel relevé dans le code (`main`), l'architecture confinée (D10), les critères mesurables de synchronisation A/V et de performance (D9), le découpage en petits sous-lots vérifiables (Hors périmètre, critères GIVEN/WHEN/THEN avec cas d'erreur/refus et sécurité, alternatives écartées), la sécurité et la vie privée (RGPD), puis les questions à trancher par l'utilisateur.
 
@@ -71,7 +71,7 @@ flowchart LR
 ```
 
 - **Confinement du décodeur audio (D10)** : le processus de décodage audio (démultiplexage audio Symphonia, décodeurs `symphonia`, `oxideav-ac3`, et MFT AAC Media Foundation sous liste blanche) tourne en **AppContainer sans capacité** (`CapabilityCount = 0`), profil distinct, bloc d'environnement minimal, `SetDefaultDllDirectories(SYSTEM32)`, poignée de fichier en lecture seule uniquement (C14), aucun accès disque par chemin ni réseau (C18), aucun repli silencieux hors AppContainer.
-- **Frontière PCM -> WASAPI** : le fils confiné produit uniquement du **PCM f32 fini** (vérifié contre `NaN`/`Inf`, fréquence et canaux bornés) dans un tampon circulaire anonyme en mémoire partagée (poignée anonyme importée par `Child::import_handle` avec droits stricts, jamais d'objet nommé global). Le traitement PCM pur (`rubato`, downmix BS.775, `ebur128`, limiteur `-1 dBTP`) et la sortie `cpal` (WASAPI partagé) s'exécutent sur des flux PCM déjà décodés et validés, côté principal (ou dans un fil audio dédié du principal) - voir question ouverte Q3.
+- **Frontière PCM -> WASAPI** : le fils confiné produit uniquement du **PCM f32 fini** (vérifié contre `NaN`/`Inf`, fréquence et canaux bornés) dans un tampon circulaire anonyme en mémoire partagée (poignée anonyme importée par `Child::import_handle` avec droits stricts, jamais d'objet nommé global). Le traitement PCM pur (`rubato`, downmix BS.775, `ebur128`, limiteur `-1 dBTP`) et la sortie `cpal` (WASAPI partagé) s'exécutent sur des flux PCM déjà décodés et validés, côté principal (ou dans un fil audio dédié du principal) - décision **Q3** du 2026-12-14.
 - **Articulation avec F.2 et F.5** : sur MP4 et fichiers audio seuls, le décodeur audio lit directement la poignée en lecture seule (C14). Sur MKV/MOV (F.2), il s'appuie sur le même contrat de démultiplexage/paquets borné. AAC 5.1 via MF, Opus (après micro-spike Rust) et ALAC s'intègrent sur ce socle dans le cadre de F.5 (`docs/LOT-FORMATS.md:257-271`).
 
 ---
@@ -112,7 +112,8 @@ Chaque sous-lot vise un résultat observable petit, testable en TDD (rouge puis 
 ```mermaid
 flowchart LR
   D10["Prerequis : Confinement D10"] --> S1["S.1 IPC v4, PCM borne et processus audio confine"]
-  S1 --> S2["S.2 Decodeurs S1 et sortie WASAPI"]
+  S1 --> S2["S.2 Decodeurs S1 (hors AC-3) et sortie WASAPI"]
+  S2 -. "Apres reserves Q2" .-> S2b["S.2b Activation AC-3 / E-AC-3"]
   S2 --> S3["S.3 Horloge audio maitre et synchro A/V"]
   S2 --> S4["S.4 Downmix 5.1/7.1, sonie -18 LUFS, volume/muet"]
   S3 --> S5["S.5 Choix piste audio et debit audio"]
@@ -143,23 +144,36 @@ flowchart LR
   - Décoder l'audio dans le processus principal `utsushi.exe` (viole le modèle 3 processus #16 et expose le broker à des parseurs audio non fiables).
   - Utiliser un objet nommé global `CreateFileMappingW` (surface d'accès latéral entre processus ; une poignée anonyme dupliquée par `Child::import_handle` suffit).
 
-### S.2 : Décodeurs audio socle S1 et sortie WASAPI
+### S.2 : Décodeurs audio socle S1 (hors AC-3/E-AC-3) et sortie WASAPI
 
-- **Résultat observable** : un flux audio de synthèse (FLAC, Vorbis, WAV/PCM, AAC stéréo via MF, et AC-3/E-AC-3 si réserves levées) est décodé dans le fils confiné S.1, rééchantillonné si besoin (`rubato`) et envoyé proprement sur la sortie WASAPI partagée (`cpal`) avec 0 underrun.
+- **Résultat observable** : un flux audio de synthèse (FLAC, Vorbis, WAV/PCM, MP3, AAC stéréo via MF) est décodé dans le fils confiné S.1, rééchantillonné si besoin (`rubato`) et envoyé proprement sur la sortie WASAPI partagée (`cpal`) avec 0 underrun. Tout flux AC-3 ou E-AC-3 renvoie un message clair traduit FR/EN, jamais un silence (décision Q2).
 - **Périmètre** :
-  - Intégration dans le fils audio confiné des briques Go de S1 validées une par une (D9) : `symphonia` (FLAC, Vorbis, PCM/WAV, et MP3 si validé en Q1), décodeur AAC <= 2 canaux via Media Foundation sous liste blanche MFT (#15), et `oxideav-ac3` (conditionnel à Q2 : avis juridique #15, diagnostic 22 dB et fuzzing préalable).
-  - Sortie audio WASAPI partagé (`cpal`) + rééchantillonnage haute qualité (`rubato`) vers la fréquence du périphérique si nécessaire.
-  - Refus typé et explicite (jamais de silence, `spikes/s1-audio/RAPPORT.md:29`) pour DTS, TrueHD, Opus (jusqu'à F.5) et AAC > 2 canaux (jusqu'à F.5).
-  - Retrait propre du délai d'amorçage codec (ex. 256 échantillons AC-3) et gestion du changement ou de la déconnexion du périphérique audio.
-- **Dépendances** : S.1, validation utilisateur des crates Go (Q1, Q2).
-- **Hors périmètre** : synchronisation vidéo (S.3), downmix avancé et normalisation LUFS (S.4), choix de piste (S.5), fichiers audio seuls dans l'UI (S.6), AAC 5.1 / Opus / ALAC (F.5), passthrough HDMI/S/PDIF.
+  - Intégration dans le fils audio confiné des briques validées le 2026-12-14 (Q1) : `symphonia` (FLAC, Vorbis, PCM/WAV et feature `mp3`) et décodeur AAC <= 2 canaux via Media Foundation sous liste blanche MFT (#15).
+  - Sortie audio WASAPI partagé (`cpal`) + rééchantillonnage haute qualité (`rubato`) vers la fréquence du périphérique si nécessaire, côté processus principal (Q3).
+  - Refus typé et explicite (message clair traduit FR/EN, jamais de silence, `spikes/s1-audio/RAPPORT.md:29`) pour **AC-3 et E-AC-3 (repoussés en S.2b par Q2)**, DTS, TrueHD, Opus (jusqu'à F.5) et AAC > 2 canaux (jusqu'à F.5).
+  - Retrait propre du délai d'amorçage codec et gestion du changement ou de la déconnexion du périphérique audio.
+- **Dépendances** : S.1 ; dépendances validées le 2026-12-14 (Q1).
+- **Hors périmètre** : AC-3 et E-AC-3 (repoussés en **S.2b**, Q2), synchronisation vidéo (S.3), downmix avancé et normalisation LUFS (S.4), choix de piste (S.5), fichiers audio seuls dans l'UI (S.6), AAC 5.1 / Opus / ALAC (F.5), passthrough HDMI/S/PDIF.
 - **Critères** :
-  - **CS4** GIVEN des fichiers de synthèse `ZZ-TEST-son.flac`, `ZZ-TEST-son.ogg` (Vorbis), `ZZ-TEST-son.wav` et un MP4 AAC stéréo WHEN ils sont décodés et envoyés vers la sortie audio THEN le signal décodé atteint le SNR de référence S1, la sortie WASAPI fonctionne avec 0 underrun et CPU <= 5 % d'un cœur.
-  - **CS5** *(erreur / refus)* GIVEN un flux audio DTS, TrueHD, Opus, AAC 7.1 ou un fichier FLAC tronqué/corrompu WHEN le décodeur tente de l'ouvrir THEN il renvoie une erreur typée (`UnsupportedFormat` ou `CorruptMedia`), ne produit jamais un silence trompeur, et le principal reste utilisable.
+  - **CS4** GIVEN des fichiers de synthèse `ZZ-TEST-son.flac`, `ZZ-TEST-son.ogg` (Vorbis), `ZZ-TEST-son.wav`, `ZZ-TEST-son.mp3` et un MP4 AAC stéréo WHEN ils sont décodés et envoyés vers la sortie audio THEN le signal décodé atteint le SNR de référence S1, la sortie WASAPI fonctionne avec 0 underrun et CPU <= 5 % d'un cœur.
+  - **CS5** *(erreur / refus)* GIVEN un flux audio AC-3, E-AC-3 (tant que S.2b n'est pas livré), DTS, TrueHD, Opus, AAC 7.1 ou un fichier FLAC tronqué/corrompu WHEN le décodeur tente de l'ouvrir THEN il renvoie une erreur typée (`UnsupportedFormat` ou `CorruptMedia`) accompagnée d'un message clair traduit FR/EN, ne produit jamais un silence trompeur, et le principal reste utilisable.
   - **CS6** *(sécurité, confinement D10)* GIVEN un corpus de flux audio malformés (trames tronquées, tailles falsifiées, en-têtes corrompus) soumis au décodeur dans son processus AppContainer D10 WHEN le décodage échoue ou que le fils est tué THEN le fils n'accède ni au disque ni au réseau, aucune allocation ne dépasse le budget mémoire (<= 32 Mo) et le principal récupère sans fuite de poignée.
 - **Alternatives écartées** :
   - Utiliser le décodeur AAC de Symphonia par défaut (brevets actifs #15 ; de plus Symphonia refuse > 2 canaux et HE-AAC, `RAPPORT.md:24`).
   - Laisser Windows rééchantillonner silencieusement 44,1 kHz -> 96 kHz (qualité non maîtrisée, `RAPPORT.md:9` ; `rubato` ne coûte que 0,05 % d'un cœur).
+
+### S.2b : Activation AC-3 et E-AC-3 (`oxideav-ac3` + `oxideav-core`, repoussé par Q2)
+
+- **Déclenchement** : ce sous-lot est **repoussé** tant que les trois réserves de Q2 ne sont pas levées : (1) avis juridique #15 obtenu, (2) cause de l'écart de 22 dB sur bruit rose/voix (`spikes/s1-audio/RAPPORT.md:22`) élucidée et corrigée, (3) fuzzing préalable de `oxideav-ac3` et `oxideav-core` exécuté dans le fils confiné D10 sans crash ni fuite.
+- **Comportement d'ici S.2b** : tout fichier ou piste AC-3 / E-AC-3 est refusé proprement (`UnsupportedFormat`) avec un **message clair traduit FR/EN** affiché à l'utilisateur (ex. « Format audio AC-3 / E-AC-3 pas encore pris en charge »), **jamais un silence**. Si un conteneur vidéo comporte une autre piste audio prise en charge, l'utilisateur peut la choisir et la lecture reste utilisable.
+- **Résultat observable** : une fois les trois réserves levées, les flux AC-3 et E-AC-3 sont décodés dans le fils audio confiné D10 via `oxideav-ac3` + `oxideav-core` (crates acceptées en Q1), avec retrait du délai d'amorçage (256 échantillons) et sans écart de niveau anormal.
+- **Dépendances** : S.2, levée des trois réserves Q2 (avis #15, écart 22 dB, fuzzing).
+- **Hors périmètre** : passthrough S/PDIF ou HDMI, DTS, TrueHD.
+- **Critères** :
+  - **CS6b** GIVEN des fichiers de synthèse `ZZ-TEST-ac3.mkv` et `ZZ-TEST-eac3.mp4` (tonal, bruit rose et voix) WHEN ils sont décodés dans le fils audio confiné D10 THEN le signal décodé est conforme à la référence (écart 22 dB résolu), le délai d'amorçage est retiré et le CPU total audio reste `<= 5 %` d'un cœur.
+  - **CS6c** *(erreur / sécurité D10)* GIVEN un corpus fuzzé de trames AC-3/E-AC-3 malformées soumis au fils audio confiné D10 WHEN le décodeur les traite THEN aucune panique non capturée ni dépassement mémoire (> 32 Mo) ne survient, le fils reste confiné (0 accès disque/réseau) et toute trame invalide renvoie une erreur typée sans produire de silence.
+- **Alternatives écartées** :
+  - Activer `oxideav-ac3` dès S.2 avant résolution de l'écart de 22 dB, du fuzzing et de l'avis #15 (risque juridique, qualité non maîtrisée et surface mémoire non fuzzée).
 
 ### S.3 : Horloge audio maître et synchronisation audio/vidéo
 
@@ -187,8 +201,8 @@ flowchart LR
   - Chaîne DSP stéréo prioritaire (reprise de S1) : downmix BS.775 5.1/7.1 vers stéréo, options « voix claires » (+3 / +6 dB centre) et « mode nuit » (compression douce), mesure `ebur128` (métadonnées ReplayGain/EBU R128 d'abord, puis mesure complète en tâche de fond dans le fils confiné, jamais l'estimation précoce seule qui échoue de 12,6 LU, `RAPPORT.md:45`), limiteur vraie crête `-1 dBTP`.
   - Réglage de cible de normalisation `-23` à `-16 LUFS` (défaut `-18 LUFS`), persisté dans les préférences.
   - Volume (0 à 100 %, ou bornes définies sur maquette) et muet : actions `Ctrl+Haut` / `Ctrl+Bas`, `Ctrl+molette`, `F8` (D15), retour OSD (2.8), persistance des clés `volume` et `muted` dans `Preferences` (D12, `crates/utsushi-store/src/prefs.rs`), aucune écriture en mode privé (C26/C87).
-  - **Maquette HTML préalable validée par l'utilisateur** (FR/EN, C104) avant tout code d'interface.
-- **Dépendances** : S.2, validation `ebur128` (Q1), validation maquette.
+  - **Maquette HTML statique FR/EN** (`docs/maquettes/son/`, Q8) validée avant tout code d'interface.
+- **Dépendances** : S.2, `ebur128` validée (Q1), validation des maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : sortie multicanal directe (5.1/7.1 natif, hors priorité stéréo), égaliseur multibande, écriture de tags ReplayGain dans les fichiers média.
 - **Critères** :
   - **CS11** GIVEN un flux de synthèse 5.1 ou 7.1 à -12 LUFS WHEN la normalisation est réglée à -18 LUFS (puis -23 et -16 LUFS) THEN la sonie mesurée en sortie atteint la cible à `<= 0,5 LU` près, la vraie crête ne dépasse jamais `-1,0 dBTP` et le CPU de la chaîne reste `<= 2 %` d'un cœur.
@@ -206,9 +220,9 @@ flowchart LR
   - Enrichissement de la sonde `utsushi-analyze` pour renseigner les métadonnées audio dans `TrackInfo` (codec, canaux, fréquence, défaut, langue ISO 639-2, titre assaini C47).
   - Changement de piste audio à la volée (#6) : commande vers le fils audio confiné à l'instant courant de l'horloge, sans recréer le décodeur vidéo ni perdre la position, avec fondu court `<= 5 ms`.
   - Extension de `StatsReply` (`crates/utsushi-ipc/src/message.rs:353-356`) avec `audio_bitrate_bps` (`0` = inconnu -> affiche « - », C75) et mise à jour de l'OSD débit (`Ctrl+Maj+D`, coût nul quand masqué, C74).
-  - Préférence de langue audio (Q4) sans mémorisation par fichier.
-  - **Maquette HTML préalable validée par l'utilisateur** (menu/sélecteur de pistes et bloc débit, FR/EN, C104).
-- **Dépendances** : S.3, S.4, validation maquette, Q4.
+  - Préférence de langue audio globale uniquement dans `preferences.toml`, sans mémorisation par fichier (décision Q4 du 2026-12-14).
+  - **Maquette HTML statique FR/EN** (`docs/maquettes/son/`, Q8) validée avant tout code d'interface.
+- **Dépendances** : S.3, S.4, validation des maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : pistes de sous-titres (lot 3, #5), pistes audio externes (fichiers séparés), mémorisation de la piste par fichier.
 - **Critères** :
   - **CS15** GIVEN un fichier de synthèse `ZZ-TEST-bipiste.mp4` contenant deux pistes audio (FR et EN) WHEN l'utilisateur bascule vers la piste 2 THEN la piste change en `<= 150 ms` sans redémarrer la vidéo ni décaler l'image au-delà de 40 ms, et l'indicateur `Ctrl+Maj+D` affiche le débit audio (ou « - » si inconnu, C75).
@@ -225,9 +239,9 @@ flowchart LR
   - Passage de `playable: true` pour les formats audio couverts dans `FORMATS` (`crates/utsushi-app/src/formats.rs:45-51`), mettant à jour automatiquement le dialogue d'ouverture et « suivant/précédent ».
   - Acceptation dans `map::check_probe` (`crates/utsushi-app/src/map.rs:82-91`) des sondes avec `video: None` et au moins une piste audio couverte.
   - Chemin d'exécution sans pool GPU dans `Worker::begin_decode` (`crates/utsushi-app/src/engine.rs:526-560`) : aucun `utsushi-decode.exe` vidéo ni texture D3D12 n'est créé.
-  - Vue audio sobre dans la fenêtre principale (contrôles de lecture, temps, volume, normalisation, piste ; **maquette HTML préalable validée**, FR/EN C104).
-  - Application stricte de `note_opened` / `save_position`, filtre d'exclusion (2.7, C92) et mode privé (C26).
-- **Dépendances** : S.2, S.4, validation maquette.
+  - Vue audio sobre dans la fenêtre principale (contrôles de lecture, temps, volume, normalisation, piste ; maquettes HTML statiques FR/EN dans `docs/maquettes/son/`, Q8).
+  - Application stricte de `note_opened` / `save_position`, filtre d'exclusion (2.7, C92) et mode privé (C26). SMTC sans métadonnée (D16 maintenue, Q6).
+- **Dépendances** : S.2, S.4, validation des maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : affichage de pochettes embarquées (risque parseur image hors lot), édition de tags ID3/Vorbis, bibliothèque musicale / indexation de disque, visualiseur spectral.
 - **Critères** :
   - **CS18** GIVEN un fichier de synthèse `ZZ-TEST-son.flac` (5.1) WHEN il est ouvert dans Utsushi THEN la sonde annonce `video: None`, aucun pool de textures GPU ni processus `utsushi-decode` vidéo n'est créé, la lecture démarre en `<= 150 ms` (médiane) et va jusqu'à `Eos` avec seek et pause fonctionnels (reprend CF9).
@@ -242,10 +256,10 @@ flowchart LR
 - **Résultat observable** : l'utilisateur peut ouvrir un dossier comme liste de lecture, voir la liste dans un panneau dédié avec le fichier en cours repéré, cliquer pour passer à un autre fichier, et naviguer de façon cohérente avec « suivant/précédent », l'action de fin et SMTC.
 - **Périmètre** :
   - Ouverture d'un **dossier comme liste de lecture** (D20) : énumération bornée (`<= 10 000` entrées, ordre naturel comme C81/C85, mêmes filtres `FORMATS` et contrôles `checked_path`).
-  - **Panneau de la liste de lecture** (D20) : affiche les entrées en texte brut assaini (jamais de chemin complet exposé si non souhaité, pas d'interprétation), repère le fichier en cours, permet un clic ou le clavier pour passer à une autre entrée. **Maquette HTML préalable validée** (FR/EN, C104).
-  - Cohérence avec « fichier suivant / précédent » (2.4), action de fin (2.5) et touches multimédia SMTC (2.10) : quand une liste de lecture est active, « suivant / précédent » suit la liste.
-  - Respect du filtre d'exclusion (2.7) et du mode privé (C26) : liste tenue en mémoire seulement par défaut (voir Q5 pour les fichiers `.m3u8`).
-- **Dépendances** : S.6, validation maquette, Q5.
+  - **Panneau de la liste de lecture** (D20) : affiche les entrées en texte brut assaini (jamais de chemin complet exposé si non souhaité, pas d'interprétation), repère le fichier en cours, permet un clic ou le clavier pour passer à une autre entrée. Maquettes HTML statiques FR/EN dans `docs/maquettes/son/` (Q8).
+  - Cohérence avec « fichier suivant / précédent » (2.4), action de fin (2.5) et touches multimédia SMTC (2.10, règle D16 maintenue par Q6) : quand une liste de lecture est active, « suivant / précédent » suit la liste.
+  - Respect du filtre d'exclusion (2.7) et du mode privé (C26) : liste tenue en mémoire seulement en v1 (décision Q5 du 2026-12-14 ; aucun fichier `.m3u8` en v1).
+- **Dépendances** : S.6, validation des maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : playlists distantes/HTTP (interdit par C18 zéro réseau), lecture récursive profonde non bornée, création/édition de bibliothèque musicale persistante.
 - **Critères** :
   - **CS21** GIVEN un dossier contenant `ZZ-TEST-2.flac`, `ZZ-TEST-10.flac`, `ZZ-TEST-3.mp4` WHEN l'utilisateur ouvre le dossier comme liste de lecture THEN le panneau affiche les 3 fichiers dans l'ordre naturel (2, 3, 10), repère le fichier en cours, un clic ou « suivant » passe à l'entrée choisie, et la fin d'un fichier enchaîne selon l'action de fin.
@@ -262,7 +276,7 @@ flowchart LR
   - **Micro-spike qualité préalable** (D17, `docs/LOT-2.md:51,295`) : comparer WSOLA maison (~300 lignes Rust pur, 0 dépendance, 0 `unsafe`) face à une alternative uniquement si la qualité s'avère insuffisante sur voix à 0,5x, 1,25x, 1,5x et 2x.
   - Activation de `Message::Rate { epoch, rate_permille }` (déjà réservé dans `crates/utsushi-ipc/src/message.rs:343-346`, 250..=4000, aujourd'hui refusé par `decoder.rs:192`) et ajustement de l'horloge audio maître au facteur de vitesse.
   - Comportement cohérent avec 2.11 : retour à 1x à l'ouverture d'un nouveau fichier (C73), alignement si la vitesse est ramenée par `Pacer::sustainable_rate` (C72).
-- **Dépendances** : S.3, S.4, micro-spike D17, Q7.
+- **Dépendances** : S.3, S.4, micro-spike WSOLA maison D17 (validé en Q7), maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : vitesse hors `[0,25x, 4x]`, réglage indépendant de la hauteur (pitch shift manuel), mémorisation de la vitesse entre fichiers (C73).
 - **Critères** :
   - **CS24** *(mesurable)* GIVEN une vidéo de synthèse de 10 s avec un sinus de 440 Hz et voix synthétique WHEN la vitesse passe à 0,5x, 1,5x et 2x THEN la durée réelle suit le facteur de vitesse (tolérance 5 %), la fréquence fondamentale reste à 440 Hz (tolérance <= 2 %), l'écart A/V reste `<= 40 ms` et le CPU total audio reste `<= 6 %` d'un cœur.
@@ -280,21 +294,21 @@ Aucune dépendance n'est ajoutée sans accord explicite de l'utilisateur (D9).
 
 ### 6.1 Liste Go du spike S1 (`spikes/s1-audio/Cargo.toml:13-17`, `RAPPORT.md:64-67`)
 
-| Crate | Version S1 | Rôle | Licence | `unsafe` (S1) | Statut et précaution |
+| Crate | Version S1 | Rôle | Licence | `unsafe` (S1) | Statut (décisions Q1 et Q2 du 2026-12-14) |
 |---|---|---|---|---|---|
-| `symphonia` | 0.6.1 | Décodage FLAC, Vorbis, PCM/WAV (+ démultiplexage) | MPL-2.0 | 0 (`forbid(unsafe_code)`) | **GO S1** ; `cargo deny` OK. À valider (Q1). |
-| `ebur128` | 0.1.11 | Mesure sonie EBU R128 (I, LRA, vraie crête) | MIT | 44 lignes | **GO S1** ; ne traite que du PCM déjà décodé. À valider (Q1). |
-| `rubato` | 5.1.1 | Rééchantillonnage FFT haute qualité | MIT | 54 lignes | **GO S1** ; ne traite que du PCM déjà décodé. À valider (Q1). |
-| `cpal` | 0.18.2 | Sortie audio WASAPI partagé | Apache-2.0 | via API OS | **GO S1** ; sortie audio uniquement. À valider (Q1). |
-| `oxideav-ac3` | 0.0.12 | Décodage AC-3 et E-AC-3 | MIT | 1 ligne | **GO conditionnel S1** : très jeune (`0.0.12`), avis juridique #15, écart 22 dB bruit/voix, fuzzing obligatoire dans le fils confiné (Q2). |
+| `symphonia` | 0.6.1 | Décodage FLAC, Vorbis, PCM/WAV, MP3 (+ démultiplexage) | MPL-2.0 | 0 (`forbid(unsafe_code)`) | **Acceptée le 2026-12-14 (Q1)**, feature `mp3` incluse ; `cargo deny` OK. |
+| `ebur128` | 0.1.11 | Mesure sonie EBU R128 (I, LRA, vraie crête) | MIT | 44 lignes | **Acceptée le 2026-12-14 (Q1)** ; ne traite que du PCM déjà décodé. |
+| `rubato` | 5.1.1 | Rééchantillonnage FFT haute qualité | MIT | 54 lignes | **Acceptée le 2026-12-14 (Q1)** ; ne traite que du PCM déjà décodé. |
+| `cpal` | 0.18.2 | Sortie audio WASAPI partagé | Apache-2.0 | via API OS | **Acceptée le 2026-12-14 (Q1)** ; sortie audio uniquement (côté principal, Q3). |
+| `oxideav-ac3` | 0.0.12 | Décodage AC-3 et E-AC-3 | MIT | 1 ligne | **Acceptée le 2026-12-14 (Q1), activation repoussée en S.2b (Q2)** : attente avis juridique #15, résolution écart 22 dB et fuzzing dans le fils confiné. |
 
 *(Le limiteur vraie crête `-1 dBTP`, le downmix BS.775 et les filtres voix claires/mode nuit sont du code maison Rust pur, 0 dépendance, 0 `unsafe`.)*
 
-### 6.2 Dépendances hors liste Go signalées comme questions
+### 6.2 Dépendances hors liste Go initialement signalées
 
-- **`oxideav-core` (`0.1`, MIT, 11 lignes `unsafe`)** : **hors liste Go initiale**, mais **imposée directement** par `oxideav-ac3` qui ne ré-exporte pas ses types d'interface publique (`spikes/s1-audio/Cargo.toml:18-19`, `RAPPORT.md:65`). Soumise à validation explicite en Q1/Q2.
-- **Fonctionnalité `mp3` de `symphonia`** : déjà dans la même crate `symphonia` (MPL-2.0, 0 `unsafe`), mais **non testée en S1** (`docs/LOT-FORMATS.md:45,72`). Soumise à confirmation en Q1.
-- **Correction de hauteur (S.8 / D17)** : aucune crate proposée par défaut (recommandation : WSOLA maison sans dépendance, Q7).
+- **`oxideav-core` (`0.1`, MIT, 11 lignes `unsafe`)** : **acceptée le 2026-12-14 (Q1)** (imposée par `oxideav-ac3` qui ne ré-exporte pas ses types d'interface publique, `spikes/s1-audio/Cargo.toml:18-19`, `RAPPORT.md:65`), **activation repoussée avec `oxideav-ac3` en S.2b (Q2)**.
+- **Fonctionnalité `mp3` de `symphonia`** : **acceptée le 2026-12-14 (Q1)** (même crate MPL-2.0, 0 `unsafe` ; à couvrir par tests et fuzzing en S.2).
+- **Correction de hauteur (S.8 / D17)** : aucune crate ajoutée (micro-spike WSOLA maison validé le 2026-12-14 en Q7).
 
 ---
 
@@ -321,24 +335,20 @@ Aucune dépendance n'est ajoutée sans accord explicite de l'utilisateur (D9).
 
 ---
 
-## 8. Questions ouvertes à trancher par l'utilisateur
+## 8. Décisions de l'utilisateur du 2026-12-14 (Q1 à Q8)
 
-1. **Validation une par une des dépendances Go de S1 + écarts hors liste Go (D9)** : confirmez-vous l'ajout au workspace de `symphonia` (FLAC, Vorbis, PCM/WAV + fonctionnalité `mp3` non testée en S1), `ebur128`, `rubato` et `cpal` ? Et, si AC-3/E-AC-3 est retenu, acceptez-vous **`oxideav-core`** (hors liste Go initiale, imposée par `oxideav-ac3`, `spikes/s1-audio/Cargo.toml:19`) ?
-   - *Recommandation* : valider `symphonia` (avec `mp3`), `ebur128`, `rubato`, `cpal` dès maintenant ; différer `oxideav-ac3` + `oxideav-core` jusqu'à levée des réserves S1 (Q2).
-2. **Stratégie pour `oxideav-ac3` (AC-3 / E-AC-3)** : faut-il démarrer S.2 sans AC-3/E-AC-3 et l'activer dans un lot de suivi après (a) avis juridique #15, (b) élucidation de l'écart 22 dB sur bruit/voix (`RAPPORT.md:22`) et (c) fuzzing préalable de la crate 0.0.12 ?
-   - *Recommandation* : **oui**, démarrer S.2 sur FLAC/Vorbis/WAV/MP3/AAC stéréo MF et n'activer `oxideav-ac3` + `oxideav-core` qu'une fois les trois réserves levées.
-3. **Emplacement de la sortie WASAPI (`cpal`) vis-à-vis du confinement D10** : placer la sortie WASAPI et la chaîne PCM (`rubato`/`ebur128`/limiteur) dans le processus principal alimenté par un tampon circulaire PCM f32 anonyme validé venant du fils audio confiné D10, ou tenter WASAPI directement depuis l'AppContainer ?
-   - *Recommandation* : **tampon circulaire PCM f32 anonyme -> sortie WASAPI côté principal** ; le fils de décodage reste en AppContainer strict à 0 capacité (aucune capacité audio à ouvrir, risque nul de blocage WASAPI en AppContainer).
-4. **Mémoire du choix de piste audio (S.5)** : mémoriser une langue audio préférée globale dans `preferences.toml` (zéro donnée par fichier), ou mémoriser la piste par fichier ?
-   - *Recommandation* : **langue préférée globale uniquement** (conforme à la minimisation RGPD).
-5. **Format des listes de lecture (S.7, D20)** : en v1, limiter la liste de lecture à l'ouverture d'un dossier en mémoire uniquement (zéro fichier écrit sur disque), ou inclure aussi la lecture de fichiers `.m3u8` locaux ?
-   - *Recommandation* : **dossier en mémoire uniquement en v1** (simple, rapide, zéro nouvelle donnée personnelle sur disque ; lecture `.m3u8` bornée dans un sous-lot ultérieur si besoin).
-6. **Contrôles système SMTC (D16) pour l'audio seul et les playlists** : conserver la règle D16 actuelle (aucune métadonnée publiée : titre générique, désactivé en mode privé), ou afficher le titre de la piste hors mode privé ?
-   - *Recommandation* : **conserver D16** (aucune métadonnée publiée) par cohérence vie privée.
-7. **Correction de hauteur (S.8 / D17)** : partir sur un micro-spike WSOLA maison (0 dépendance, ~300 lignes Rust pur) avant d'envisager une crate externe ?
-   - *Recommandation* : **oui**, WSOLA maison évalué par micro-spike de qualité sur voix (0,5x à 2x).
-8. **Maquettes d'interface (S.4, S.5, S.6, S.7)** : confirmez-vous la production d'un lot de maquettes HTML (FR/EN) pour les contrôles audio (volume, normalisation -23..-16 LUFS, voix claires, mode nuit), le sélecteur de pistes, la vue audio seul et le panneau de liste de lecture avant tout code d'interface ?
-   - *Recommandation* : **oui**, conformément à la méthode commune.
+Le 2026-12-14, l'utilisateur a validé l'ensemble des 8 recommandations (« ok pour tout »). Elles sont actées ci-dessous et retirées des questions ouvertes.
+
+- **Q1 - Validation des dépendances (D9)** : les crates de la liste Go (`symphonia`, `ebur128`, `rubato`, `cpal`, `oxideav-ac3`), plus `oxideav-core` et la feature `mp3` de `symphonia`, sont **acceptées**. L'activation d'`oxideav-ac3` et `oxideav-core` reste conditionnée à Q2.
+- **Q2 - Stratégie AC-3 et E-AC-3** : AC-3 et E-AC-3 sont **repoussés** tant que l'avis juridique #15, l'écart de 22 dB sur bruit rose/voix (`spikes/s1-audio/RAPPORT.md:22`) et le fuzzing préalable ne sont pas réglés. Ils seront repris dans le sous-lot dédié **S.2b**. D'ici là (dès S.2), lorsqu'un utilisateur ouvre un fichier ou sélectionne une piste AC-3/E-AC-3, Utsushi affiche un **message clair traduit FR/EN** indiquant que ce format audio n'est pas encore pris en charge (`UnsupportedFormat`), **jamais un silence**.
+- **Q3 - Emplacement de la sortie WASAPI (`cpal`) et confinement D10** : le fils de décodage audio reste en AppContainer D10 strict à 0 capacité et produit du PCM f32 validé dans un tampon circulaire anonyme ; la chaîne PCM (`rubato`, `ebur128`, downmix, limiteur) et la sortie WASAPI (`cpal`) tournent côté processus principal.
+- **Q4 - Mémoire du choix de piste audio (S.5)** : mémorisation d'une **langue audio préférée globale uniquement** dans `preferences.toml` (aucune mémorisation de piste par fichier, conforme à la minimisation RGPD).
+- **Q5 - Format des listes de lecture (S.7, D20)** : **dossier ouvert en mémoire uniquement en v1** (zéro fichier écrit sur disque ; une lecture `.m3u8` locale bornée pourra faire l'objet d'un sous-lot ultérieur si besoin).
+- **Q6 - Contrôles système SMTC (D16)** : **conserver D16** pour les fichiers audio seuls et les listes de lecture (aucune métadonnée publiée : titre générique, désactivé en mode privé).
+- **Q7 - Correction de hauteur (S.8 / D17)** : démarrer par un **micro-spike qualité WSOLA maison** (0 dépendance, ~300 lignes Rust pur) évalué sur voix de 0,5x à 2x avant d'envisager une crate externe.
+- **Q8 - Maquettes d'interface (S.4, S.5, S.6, S.7, S.8)** : produire des **maquettes HTML statiques FR/EN** (sans script inline) couvrant volume, coupure (muet), choix de piste, débit audio, vue audio seul, playlist, vitesse et préférences audio avant tout code d'interface. Fichiers livrés dans `docs/maquettes/son/` (`son-fr.html`, `son-en.html`, `son.css`).
+
+**Questions ouvertes** : aucune.
 
 ---
 

@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Utsushi - maquette de l'interface son (FR, lot son Q8)</title>
+<link rel="stylesheet" href="son.css">
+</head>
+<body>
+<a class="skip" href="#raccourcis">Aller aux raccourcis et limites</a>
+
+<header class="page">
+  <h1>Utsushi - maquette de l'interface son (français)</h1>
+  <p class="lead">
+    <span class="tag">Lot son (S.4 à S.8)</span>
+    <span class="tag">Décision Q8 (2026-12-14)</span>
+    <span class="tag">HTML statique sans script</span>
+    <span class="tag">Données fictives (DEMO-*)</span><br>
+    Cette page présente les écrans statiques de l'interface son avant tout code Slint : volume, coupure (muet), choix de piste audio, indicateur de débit, vue fichier audio seul, panneau de liste de lecture (playlist), vitesse avec correction de hauteur, préférences audio et refus clair AC-3/E-AC-3.
+  </p>
+  <div class="langbar" aria-label="Langue de la maquette">
+    <a href="son-fr.html" aria-current="page">Français</a>
+    <a href="son-en.html" lang="en">English</a>
+  </div>
+  <nav class="toc" aria-label="Sections de la maquette">
+    <ul>
+      <li><a href="#volume">1. Volume et coupure</a></li>
+      <li><a href="#piste-debit">2. Choix de piste et débit</a></li>
+      <li><a href="#vitesse">3. Vitesse (hauteur conservée)</a></li>
+      <li><a href="#playlist">4. Audio seul et playlist</a></li>
+      <li><a href="#prefs">5. Préférences audio</a></li>
+      <li><a href="#ac3">6. Message clair AC-3 (Q2)</a></li>
+      <li><a href="#themes">7. Thèmes clair et contraste élevé</a></li>
+      <li><a href="#raccourcis">8. Raccourcis et limites</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main id="main">
+  <div class="box warn">
+    <strong>Contrainte de composition (D1, S4)</strong> : en fenêtre, la vidéo est dans une fenêtre fille qui passe toujours au-dessus de Slint. Les contrôles audio, le sélecteur de piste, la ligne de débit et le panneau de playlist sont donc placés <em>hors de la zone vidéo</em> (sous la vidéo ou en panneau latéral), jamais dessinés par-dessus l'image.
+  </div>
+
+  <!-- ===== 1. VOLUME ET COUPURE ===== -->
+  <h2 id="volume">1. Volume et coupure (muet) - sous-lot S.4</h2>
+  <p class="lead">Le contrôle de volume (0 à 100 %) et le bouton de coupure (<kbd>F8</kbd>) prennent place dans la barre de commandes sous la vidéo. Les touches <kbd>Ctrl+Haut</kbd> / <kbd>Ctrl+Bas</kbd> et <kbd>Ctrl+molette</kbd> modifient le volume avec un retour immédiat dans le bandeau d'état/OSD (latence &lt;= 50 ms).</p>
+
+  <h3>1a. Lecture vidéo avec volume actif (75 %)</h3>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, volume 75 pour cent">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-conference.mp4</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:14:22</span>
+        </div>
+      </div>
+      <div class="osd-row">
+        <span class="osd-pill">Volume : 75 %</span>
+        <span>Normalisation : -18 LUFS (plafond -1 dBTP)</span>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">14:22</span>
+          <div class="trackbar" aria-label="Position 14:22 sur 42:10"><div class="fill" style="width: 34%;"></div></div>
+          <span class="time">42:10</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+            Muet
+          </span>
+          <span class="volgroup" aria-label="Volume 75 pour cent">
+            <span class="volslider"><span class="fill" style="width: 75%;"></span></span>
+            <span class="volval">75 %</span>
+          </span>
+          <span class="btn compact">Piste : FR (AAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact" aria-pressed="false">Débit</span>
+          <span class="btn compact">Liste</span>
+          <span class="btn compact">Plein écran</span>
+          <span class="btn compact">Préférences</span>
+        </div>
+      </div>
+      <div class="status">
+        <span>Lecture en cours</span>
+        <span>Audio : AAC stéréo, 48 kHz</span>
+      </div>
+    </section>
+  </div>
+
+  <h3>1b. Son coupé (muet actif via F8)</h3>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, son coupé">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-conference.mp4</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="osd-row">
+        <span class="osd-pill err">Son coupé (F8)</span>
+        <span>Niveau mémorisé : 75 %</span>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">14:28</span>
+          <div class="trackbar"><div class="fill" style="width: 35%;"></div></div>
+          <span class="time">42:10</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact muted-on" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>
+            Son coupé
+          </span>
+          <span class="volgroup" aria-label="Volume coupé, niveau 75 pour cent">
+            <span class="volslider is-muted"><span class="fill" style="width: 75%;"></span></span>
+            <span class="volval is-muted">Muet</span>
+          </span>
+          <span class="btn compact">Piste : FR (AAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Débit</span>
+          <span class="btn compact">Liste</span>
+          <span class="btn compact">Préférences</span>
+        </div>
+      </div>
+      <div class="status">
+        <span>Lecture en cours - son coupé</span>
+        <span>Appuyez sur F8 pour rétablir le son</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 2. CHOIX DE PISTE ET DEBIT ===== -->
+  <h2 id="piste-debit">2. Choix de piste audio et indicateur de débit - sous-lot S.5</h2>
+  <p class="lead">Le sélecteur de piste s'ouvre sous la zone vidéo sans interrompre la lecture. Les titres sont assainis (C47). Si l'utilisateur clique sur une piste non prise en charge (ici AC-3 en attente de S.2b, ou DTS), un message clair s'affiche et <strong>la piste active reste en cours</strong> sans couper la vidéo ni jouer de silence (CS16). L'indicateur de débit (<kbd>Ctrl+Maj+D</kbd>) affiche le débit vidéo et le débit audio, ou « - » si inconnu (C75).</p>
+
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, choix de piste et débit affiché">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="notice warn">
+        <p><strong>Piste 3 non prise en charge</strong> : le format audio AC-3 n'est pas encore pris en charge dans cette version. La piste 1 (Français, FLAC) reste active.</p>
+        <span class="btn compact">Fermer</span>
+      </div>
+      <div class="popover" aria-label="Pistes audio du fichier">
+        <div class="popover-head">
+          <strong>Pistes audio (3)</strong>
+          <span class="track-meta">Préférence globale : Français (Q4)</span>
+        </div>
+        <ul class="track-list">
+          <li class="track-item active">
+            <span>1. Français - Version originale <span class="pill-small ok">Active</span><span class="pill-small">Défaut</span></span>
+            <span class="track-meta">FLAC - 5.1 (downmix stéréo) - 48 kHz</span>
+          </li>
+          <li class="track-item">
+            <span>2. English - Original commentary</span>
+            <span class="track-meta">Vorbis - Stéréo - 48 kHz</span>
+          </li>
+          <li class="track-item unsupported">
+            <span>3. Français - Piste cinéma <span class="pill-small ko">Non prise en charge</span></span>
+            <span class="track-meta">AC-3 - 5.1 - 48 kHz</span>
+          </li>
+        </ul>
+      </div>
+      <p class="debit">
+        <span><strong>Débit</strong> : vidéo 8,4 Mb/s, audio 1 420 kb/s</span>
+        <span>|</span>
+        <span>Cas débit audio inconnu (C75) : vidéo 8,4 Mb/s, audio -</span>
+      </p>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact" aria-pressed="true">Piste : FR (FLAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact" aria-pressed="true">Débit</span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status">
+        <span>Lecture en cours</span>
+        <span>Piste 1/3 - FLAC 5.1 vers stéréo</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 3. VITESSE ===== -->
+  <h2 id="vitesse">3. Vitesse de lecture avec correction de hauteur - sous-lot S.8 (D17)</h2>
+  <p class="lead">De 0,25x à 4x, le son reste synchronisé avec la vidéo et garde sa hauteur naturelle (micro-spike WSOLA maison, Q7). Raccourcis : <kbd>Ctrl+Maj+Haut</kbd> (plus vite), <kbd>Ctrl+Maj+Bas</kbd> (moins vite), <kbd>Ctrl+Maj+Entrée</kbd> (retour à 1x). La vitesse revient automatiquement à 1x à l'ouverture d'un nouveau fichier (C73).</p>
+
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, vitesse 1,5x">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-cours-technique.mp4</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="osd-row">
+        <span class="osd-pill">Vitesse : 1,5x (hauteur conservée)</span>
+        <span>Retour à 1x : Ctrl+Maj+Entrée</span>
+      </div>
+      <div class="popover" aria-label="Paliers de vitesse">
+        <div class="popover-head">
+          <strong>Vitesse de lecture (0,25x à 4x)</strong>
+          <span class="track-meta">Correction de hauteur active</span>
+        </div>
+        <div class="row2">
+          <span class="btn compact">0,25x</span>
+          <span class="btn compact">0,5x</span>
+          <span class="btn compact">0,75x</span>
+          <span class="btn compact">1x</span>
+          <span class="btn compact">1,25x</span>
+          <span class="btn compact primary" aria-pressed="true">1,5x</span>
+          <span class="btn compact">2x</span>
+          <span class="btn compact">3x</span>
+          <span class="btn compact">4x</span>
+        </div>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">21:10</span>
+          <div class="trackbar"><div class="fill" style="width: 52%;"></div></div>
+          <span class="time">40:30</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 70%;"></span></span><span class="volval">70 %</span></span>
+          <span class="btn compact">Piste : FR (AAC)</span>
+          <span class="btn compact" aria-pressed="true">1,5x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Débit</span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status">
+        <span>Lecture en cours - 1,5x</span>
+        <span>Synchronisation audio maître active</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 4. AUDIO SEUL ET PLAYLIST ===== -->
+  <h2 id="playlist">4. Fichier audio seul et panneau de liste de lecture - sous-lots S.6 et S.7 (D20)</h2>
+  <p class="lead">Un fichier audio seul (<code>.flac</code>, <code>.wav</code>, <code>.ogg</code>, <code>.mp3</code>, <code>.m4a</code>, <code>.mka</code>) s'ouvre sans créer de fenêtre vidéo ni de pool GPU. Un dossier ouvert comme liste de lecture s'affiche dans le panneau latéral en <strong>mémoire uniquement</strong> (Q5 : aucun fichier enregistré sur disque), trié en ordre naturel (2, 3, 10), borné à 10 000 entrées, avec noms assainis et sans chemin complet. SMTC reste sans métadonnée (D16, Q6).</p>
+
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, fichier audio seul avec panneau playlist">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-3-symphonie.flac</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="body-split">
+        <div class="main-col">
+          <div class="audio-stage">
+            <div class="audio-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            </div>
+            <p class="audio-title">DEMO-3-symphonie.flac</p>
+            <p class="audio-sub">Lecture audio seule - aucun contexte vidéo GPU créé</p>
+            <div class="audio-chips">
+              <span class="chip">FLAC 5.1 -> stéréo</span>
+              <span class="chip">48 kHz / 24 bits</span>
+              <span class="chip">Cible : -18 LUFS</span>
+              <span class="chip">Mode nuit : désactivé</span>
+            </div>
+          </div>
+          <p class="debit">
+            <span><strong>Débit</strong> : vidéo -, audio 1 680 kb/s</span>
+          </p>
+          <div class="bar">
+            <div class="row1">
+              <span class="time">02:44</span>
+              <div class="trackbar"><div class="fill" style="width: 46%;"></div></div>
+              <span class="time">05:58</span>
+            </div>
+            <div class="row2">
+              <span class="btn compact">Préc.</span>
+              <span class="btn primary">Pause</span>
+              <span class="btn compact">Suiv.</span>
+              <span class="btn compact">Muet</span>
+              <span class="volgroup"><span class="volslider"><span class="fill" style="width: 85%;"></span></span><span class="volval">85 %</span></span>
+              <span class="btn compact">1x</span>
+              <span class="grow"></span>
+              <span class="btn compact" aria-pressed="true">Débit</span>
+              <span class="btn compact" aria-pressed="true">Liste</span>
+            </div>
+          </div>
+        </div>
+        <aside class="playlist-pane" aria-label="Liste de lecture en mémoire">
+          <div class="playlist-head">
+            <div class="pl-title">
+              <span>Liste de lecture</span>
+              <span class="pill-small">En mémoire</span>
+            </div>
+            <div class="pl-meta">Dossier : DEMO-album (4 fichiers, ordre naturel)</div>
+          </div>
+          <ul class="playlist-items">
+            <li class="pl-item">
+              <span class="pl-num">1</span>
+              <span class="pl-name">DEMO-2-ouverture.flac</span>
+              <span class="pl-dur">03:12</span>
+            </li>
+            <li class="pl-item current">
+              <span class="pl-num">&gt;</span>
+              <span class="pl-name">DEMO-3-symphonie.flac</span>
+              <span class="pl-dur">05:58</span>
+            </li>
+            <li class="pl-item">
+              <span class="pl-num">3</span>
+              <span class="pl-name">DEMO-10-final.ogg</span>
+              <span class="pl-dur">04:25</span>
+            </li>
+            <li class="pl-item broken">
+              <span class="pl-num">!</span>
+              <span class="pl-name">DEMO-11-archive.dts</span>
+              <span class="pl-dur">Non lu</span>
+            </li>
+          </ul>
+          <div class="playlist-foot">
+            Entrée 2 sur 4 (max 10 000). Aucun chemin enregistré sur disque (Q5).
+          </div>
+        </aside>
+      </div>
+      <div class="status">
+        <span>Lecture en cours - liste de lecture</span>
+        <span>Action de fin : fichier suivant</span>
+        <span class="badge">SMTC : titre masqué (D16)</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 5. PREFERENCES AUDIO ===== -->
+  <h2 id="prefs">5. Préférences audio - sous-lots S.4 et S.5</h2>
+  <p class="lead">Comme pour les préférences du lot 1, ce panneau remplace la zone vidéo dans la même fenêtre (<kbd>Échap</kbd> pour revenir). En mode privé, aucune modification n'est écrite sur disque (C87).</p>
+
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, préférences audio">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">Préférences - Son</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="prefs">
+        <h3>Préférences : Son</h3>
+        <fieldset>
+          <legend>Normalisation de la sonie (EBU R128)</legend>
+          <div class="opt-row">
+            <span class="chk-box on" aria-hidden="true">X</span>
+            <span>Activer la normalisation automatique (plafond vraie crête : -1 dBTP)</span>
+          </div>
+          <div class="lufs-scale">
+            <span>-23 LUFS</span>
+            <div class="lufs-bar"><div class="fill"></div></div>
+            <span>-16 LUFS</span>
+            <strong>Cible : -18 LUFS (défaut)</strong>
+          </div>
+          <p class="hint">Lit d'abord les métadonnées ReplayGain / EBU R128, puis mesure le fichier en tâche de fond dans le processus confiné.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Confort d'écoute stéréo (downmix 5.1 / 7.1 BS.775)</legend>
+          <div class="opt-row">
+            <span class="chk-box on" aria-hidden="true">X</span>
+            <span>Voix claires (+3 dB sur le canal central)</span>
+          </div>
+          <p class="hint">Améliore l'intelligibilité des dialogues sur un film multicanal. Option +6 dB disponible.</p>
+          <div class="opt-row">
+            <span class="chk-box" aria-hidden="true"></span>
+            <span>Mode nuit (compression douce des écarts de volume)</span>
+          </div>
+          <p class="hint">Réduit les pics sonores forts pour une écoute à faible volume.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Langue audio préférée (Q4)</legend>
+          <div class="opt-row">
+            <span class="select-fake"><span>Français (fra)</span><span>v</span></span>
+          </div>
+          <p class="hint">Préférence globale uniquement : aucune piste n'est mémorisée par fichier (vie privée).</p>
+        </fieldset>
+
+        <div class="row2">
+          <span class="btn primary">Fermer les préférences (Échap)</span>
+        </div>
+      </div>
+      <div class="status">
+        <span>Lecture mise en pause pendant l'ouverture des préférences</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 6. MESSAGE CLAIR AC-3 ===== -->
+  <h2 id="ac3">6. Message clair pour un fichier AC-3 / E-AC-3 (décision Q2)</h2>
+  <p class="lead">Tant que le sous-lot S.2b n'est pas livré (attente avis juridique #15, résolution de l'écart 22 dB et fuzzing), un fichier audio seul AC-3 ou E-AC-3 affiche un message explicite traduit FR/EN, <strong>jamais un silence</strong>.</p>
+
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Fenêtre lecteur, erreur format AC-3 non pris en charge">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-piste-cinema.ac3</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage">
+        <div class="panel">
+          <div class="err">
+            <h3>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg>
+              Format audio non pris en charge (AC-3 / E-AC-3)
+            </h3>
+            <p>Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier.</p>
+            <p>Formats audio pris en charge : FLAC, Vorbis, WAV/PCM, MP3 et AAC stéréo.</p>
+            <div class="row">
+              <span class="btn primary">Ouvrir un autre fichier</span>
+              <span class="btn">Fermer</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="status">
+        <span>Erreur : format audio non pris en charge</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== 7. THEMES CLAIR ET CONTRASTE ELEVE ===== -->
+  <h2 id="themes">7. Aperçu des thèmes Clair et Contraste élevé</h2>
+  <p class="lead">Les mêmes jetons de couleurs que <code>docs/maquette/lecteur.html</code> sont appliqués en pur CSS statique.</p>
+
+  <div class="theme-grid">
+    <div class="stagewrap">
+      <section class="win" data-theme="light" style="min-height: 220px;" aria-label="Aperçu thème clair">
+        <div class="tb">
+          <span class="app">Utsushi</span>
+          <span class="ttl">DEMO-symphonie.flac - Thème clair</span>
+          <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+        </div>
+        <div class="osd-row">
+          <span class="osd-pill">Volume : 80 %</span>
+          <span>Débit : vidéo -, audio 1 420 kb/s</span>
+        </div>
+        <div class="bar">
+          <div class="row1">
+            <span class="time">01:12</span>
+            <div class="trackbar"><div class="fill" style="width: 30%;"></div></div>
+            <span class="time">04:00</span>
+          </div>
+          <div class="row2">
+            <span class="btn primary">Pause</span>
+            <span class="btn compact">Muet</span>
+            <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+            <span class="btn compact">Piste : FR</span>
+            <span class="btn compact">1,25x</span>
+            <span class="btn compact">Liste</span>
+          </div>
+        </div>
+        <div class="status"><span>Lecture en cours (thème clair)</span></div>
+      </section>
+    </div>
+
+    <div class="stagewrap">
+      <section class="win" data-theme="hc" style="min-height: 240px;" aria-label="Aperçu thème contraste élevé">
+        <div class="tb">
+          <span class="app">Utsushi</span>
+          <span class="ttl">DEMO-symphonie.flac - Contraste élevé</span>
+          <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+        </div>
+        <div class="osd-row">
+          <span class="osd-pill">Volume : 80 %</span>
+          <span>Débit : audio 1 420 kb/s</span>
+        </div>
+        <div class="bar">
+          <div class="row1">
+            <span class="time">01:12</span>
+            <div class="trackbar"><div class="fill" style="width: 30%;"></div></div>
+            <span class="time">04:00</span>
+          </div>
+          <div class="row2">
+            <span class="btn primary">Pause</span>
+            <span class="btn compact muted-on" aria-pressed="true">Son coupé</span>
+            <span class="btn compact">Piste : FR</span>
+            <span class="btn compact">1,5x</span>
+            <span class="btn compact">Liste</span>
+          </div>
+        </div>
+        <div class="status"><span>Lecture en cours (contraste élevé)</span></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ===== 8. RACCOURCIS ET LIMITES ===== -->
+  <h2 id="raccourcis">8. Raccourcis clavier (D15) et limites de la maquette</h2>
+  <table class="data">
+    <thead>
+      <tr><th>Action</th><th>Raccourci (aucune lettre seule, D15)</th><th>Sous-lot</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Augmenter / baisser le volume</td><td><kbd>Ctrl+Haut</kbd> / <kbd>Ctrl+Bas</kbd> ou <kbd>Ctrl+molette</kbd></td><td>S.4</td></tr>
+      <tr><td>Couper / rétablir le son (muet)</td><td><kbd>F8</kbd></td><td>S.4</td></tr>
+      <tr><td>Afficher / masquer le débit (vidéo + audio)</td><td><kbd>Ctrl+Maj+D</kbd></td><td>S.5</td></tr>
+      <tr><td>Fichier suivant / précédent (ou entrée de playlist)</td><td><kbd>Ctrl+PageSuivante</kbd> / <kbd>Ctrl+PagePrécédente</kbd></td><td>S.7</td></tr>
+      <tr><td>Augmenter / baisser la vitesse (0,25x à 4x)</td><td><kbd>Ctrl+Maj+Haut</kbd> / <kbd>Ctrl+Maj+Bas</kbd></td><td>S.8</td></tr>
+      <tr><td>Revenir à la vitesse normale (1x)</td><td><kbd>Ctrl+Maj+Entrée</kbd></td><td>S.8</td></tr>
+      <tr><td>Fermer un panneau (pistes, préférences)</td><td><kbd>Échap</kbd></td><td>S.4 / S.5</td></tr>
+    </tbody>
+  </table>
+
+  <div class="box">
+    <strong>Limites et non vérifié</strong> : maquette HTML/CSS statique sans script (CSP stricte), aucune ressource externe, noms de fichiers fictifs (<code>DEMO-*</code>). Le rendu réel Slint (polices, DPI), l'écoute réelle des filtres voix claires / mode nuit et la qualité WSOLA restent à valider dans leurs sous-lots respectifs.
+  </div>
+</main>
+
+<footer class="page">
+  <p>Maquette statique du lot son (<code>docs/maquettes/son/son-fr.html</code>) - aucun script inline, aucune ressource externe, aucune donnée personnelle. Version anglaise : <a href="son-en.html">son-en.html</a>.</p>
+</footer>
+</body>
+</html>
