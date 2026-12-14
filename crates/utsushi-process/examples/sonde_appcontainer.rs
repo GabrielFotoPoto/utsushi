@@ -18,8 +18,8 @@ use utsushi_ipc::{
 use utsushi_process::child_side;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FILE_SHARE_READ,
-    GetFinalPathNameByHandleW, OPEN_EXISTING,
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED,
+    FILE_NAME_OPENED, FILE_SHARE_NONE, FILE_SHARE_READ, GetFinalPathNameByHandleW, OPEN_EXISTING,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_READ,
@@ -52,6 +52,18 @@ fn send_report(output: &mut impl Write, entries: Vec<String>) {
     };
     write_message(output, &Message::Probe(probe)).expect("envoi Probe");
     output.flush().expect("flush");
+}
+
+fn final_path_of(file: &std::fs::File) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    for flags in [FILE_NAME_NORMALIZED, FILE_NAME_OPENED] {
+        // SAFETY : `file` est une poignee de fichier valide ; `buf` est un tampon de sortie local.
+        let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, flags) } as usize;
+        if len > 0 && len < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    None
 }
 
 fn check_open_read(path: &str) -> String {
@@ -225,13 +237,10 @@ fn main() {
                 entries.push(format!("read_secret={}", check_open_read(&secret)));
             }
             // Tente de retrouver le chemin du fichier media par GetFinalPathNameByHandleW puis de le rouvrir.
-            let mut buf = [0u16; 1024];
-            // SAFETY : `handed_file` est une poignee de fichier valide ; `buf` est un tampon de sortie local.
-            let len =
-                unsafe { GetFinalPathNameByHandleW(HANDLE(handed_file.as_raw_handle()), &mut buf, Default::default()) }
-                    as usize;
-            if len > 0 && len < buf.len() {
-                let path = String::from_utf16_lossy(&buf[..len]);
+            // Sur Windows Server (ou chemin court 8.3 comme C:\Users\RUNNER~1\...), FILE_NAME_NORMALIZED exige
+            // de parcourir les dossiers parents et echoue en AppContainer ; on tente FILE_NAME_OPENED puis,
+            // si le noyau bloque aussi la resolution de chemin, le chemin reel du media passe par --media.
+            if let Some(path) = final_path_of(&handed_file).or_else(|| arg(&args, "--media")) {
                 entries.push(format!("reopen_media={}", check_open_read(&path)));
                 entries.push(format!("write_media={}", check_write_file(&path)));
             } else {

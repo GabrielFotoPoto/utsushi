@@ -240,13 +240,29 @@ fn cd2_and_cd3_disk_read_and_write_denied_for_both_profiles() {
     for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
         let eff_secret = effective_rights_for_profile(&secret, &profile);
         assert_eq!(eff_secret & FILE_GENERIC_READ.0, 0, "precondition CD2 : {} a lecture sur secret", profile.name());
+        let eff_media = effective_rights_for_profile(&media_path, &profile);
+        assert_eq!(
+            eff_media & (FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0),
+            0,
+            "precondition CD2/CD3 : {} a acces sur media",
+            profile.name()
+        );
         let eff_write = effective_rights_for_profile(&write_dir, &profile);
         assert_eq!(eff_write & FILE_GENERIC_WRITE.0, 0, "precondition CD3 : {} a ecriture sur temp", profile.name());
 
         let staged = StagedExe::stage_for(&profile, &exe_src, &format!("disk-{}", profile.name()));
         let (_, map) = run_probe(
             staged.path(),
-            &["--mode", "disk", "--read", &secret.to_string_lossy(), "--write", &write_target.to_string_lossy()],
+            &[
+                "--mode",
+                "disk",
+                "--read",
+                &secret.to_string_lossy(),
+                "--media",
+                &media_path.to_string_lossy(),
+                "--write",
+                &write_target.to_string_lossy(),
+            ],
             Confinement::AppContainer(profile.clone()),
             &media,
         );
