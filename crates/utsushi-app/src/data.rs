@@ -431,15 +431,28 @@ impl Data {
         self.store.as_mut().is_none_or(|store| store.erase_playback_data().is_ok())
     }
 
-    /// Un fichier vient de démarrer : il entre dans les récents, et la position où reprendre est rendue (C25).
+    /// Position où reprendre ce fichier (C25), sans l'inscrire aux récents tant qu'aucune image n'a été présentée.
+    pub fn resume_target(&self, path: &Path, duration_us: i64) -> Option<i64> {
+        let store = self.store.as_ref()?;
+        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+    }
+
+    /// La première image du fichier vient d'être présentée : il entre dans les récents (C25).
     /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin, mais
     /// un événement fixe va au journal.
-    pub fn on_started(&mut self, path: &Path, duration_us: i64, now: u64) -> Option<i64> {
-        let store = self.store.as_mut()?;
+    pub fn note_presented(&mut self, path: &Path, now: u64) {
+        let Some(store) = self.store.as_mut() else { return };
         if store.note_opened(path, now).is_err() {
             store.report(Event::OperationFailed("recent"));
         }
-        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+    }
+
+    /// Un fichier vient de démarrer et de présenter une image : il entre dans les récents, et la position où
+    /// reprendre est rendue (C25).
+    #[cfg(test)]
+    pub fn on_started(&mut self, path: &Path, duration_us: i64, now: u64) -> Option<i64> {
+        self.note_presented(path, now);
+        self.resume_target(path, duration_us)
     }
 
     /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.

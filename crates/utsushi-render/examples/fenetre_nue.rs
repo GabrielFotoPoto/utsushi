@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use support::pattern::{bars_ok, mids_ok, read_number};
 use support::{Producer, Spec};
 use utsushi_render::{
-    Decision, Pacer, PhysicalRect, Renderer, RendererConfig, SourceProcess, VideoWindow, WindowTarget,
+    Decision, Pacer, PhysicalRect, Presented, Renderer, RendererConfig, SourceProcess, VideoWindow, WindowTarget,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -52,12 +52,8 @@ struct Playback {
     child: VideoWindow,
     _window: Window,
     producer: Producer,
-    pacer: Pacer,
-    free: Vec<usize>,
-    next_frame: u32,
+    frames: FrameLoop,
     started: Instant,
-    shown: u32,
-    dropped: u32,
     wrong: u32,
     verify_frames: u32,
     spec: Spec,
@@ -103,53 +99,92 @@ fn build(el: &ActiveEventLoop, options: &Options) -> Result<Playback, String> {
         report.matrix.source
     );
     Ok(Playback {
-        free: (0..report.slots).collect(),
+        frames: FrameLoop {
+            pacer: Pacer::default(),
+            free: (0..report.slots).collect(),
+            next_frame: 0,
+            shown: 0,
+            dropped: 0,
+        },
         renderer,
         child,
         _window: window,
         producer,
-        pacer: Pacer::default(),
-        next_frame: 0,
         started: Instant::now(),
-        shown: 0,
-        dropped: 0,
         wrong: 0,
         verify_frames: 0,
         spec,
     })
 }
 
-impl Playback {
-    fn step(&mut self, options: &Options) -> Result<bool, String> {
-        for release in self.renderer.take_releasable().map_err(|e| e.to_string())? {
-            self.free.push(release.slot as usize);
-        }
-        if self.started.elapsed() >= Duration::from_secs(options.seconds) {
-            return Ok(false);
-        }
-        let Some(slot) = self.free.pop() else { return Ok(true) };
-        let pts_us = i64::from(self.next_frame) * 1_000_000 / i64::from(options.fps);
-        let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+struct FrameLoop {
+    pacer: Pacer,
+    free: Vec<usize>,
+    next_frame: u32,
+    shown: u32,
+    dropped: u32,
+}
+
+impl FrameLoop {
+    fn step_frame(
+        &mut self,
+        fps: u32,
+        now_us: u64,
+        mut produce: impl FnMut(usize, u32) -> u64,
+        mut show: impl FnMut(u32, u64) -> Result<Presented, String>,
+        mut on_wait: impl FnMut(Duration),
+    ) -> Result<Option<u32>, String> {
+        let Some(slot) = self.free.pop() else { return Ok(None) };
+        let pts_us = i64::from(self.next_frame) * 1_000_000 / i64::from(fps);
         match self.pacer.decide(pts_us, now_us) {
             Decision::Wait(wait) => {
                 self.free.push(slot);
-                std::thread::sleep(wait.min(Duration::from_millis(8)));
-                return Ok(true);
+                on_wait(wait.min(Duration::from_millis(8)));
+                return Ok(None);
             }
             Decision::Drop => {
                 // Image trop en retard : jetée sans être montrée, l'emplacement revient tout de suite.
                 self.free.push(slot);
                 self.next_frame += 1;
                 self.dropped += 1;
-                return Ok(true);
+                return Ok(None);
             }
             Decision::Show => {}
         }
         let number = self.next_frame;
-        let fence_val = self.producer.produce(slot, number);
-        self.renderer.show(slot as u32, fence_val).map_err(|e| e.to_string())?;
+        let fence_val = produce(slot, number);
+        if show(slot as u32, fence_val)? == Presented::Skipped {
+            self.free.push(slot);
+            on_wait(Duration::from_millis(8));
+            return Ok(None);
+        }
         self.next_frame += 1;
         self.shown += 1;
+        Ok(Some(number))
+    }
+}
+
+impl Playback {
+    fn step(&mut self, options: &Options) -> Result<bool, String> {
+        for release in self.renderer.take_releasable().map_err(|e| e.to_string())? {
+            self.frames.free.push(release.slot as usize);
+        }
+        if self.started.elapsed() >= Duration::from_secs(options.seconds) {
+            return Ok(false);
+        }
+        let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let producer = &mut self.producer;
+        let renderer = &mut self.renderer;
+        let Some(number) = self.frames.step_frame(
+            options.fps,
+            now_us,
+            |slot, n| producer.produce(slot, n),
+            |slot, fence_val| renderer.show(slot, fence_val).map_err(|e| e.to_string()),
+            std::thread::sleep,
+        )?
+        else {
+            return Ok(true);
+        };
         if options.verify {
             let capture = self.renderer.capture().map_err(|e| e.to_string())?;
             let (w, h) = (self.spec.width as usize, self.spec.height as usize);
@@ -218,9 +253,9 @@ fn main() {
         let elapsed = p.started.elapsed().as_secs_f64();
         println!(
             "RESULT frames={} dropped={} fps={:.1} verified={} wrong={} seconds={elapsed:.1}",
-            p.shown,
-            p.dropped,
-            f64::from(p.shown) / elapsed.max(1e-9),
+            p.frames.shown,
+            p.frames.dropped,
+            f64::from(p.frames.shown) / elapsed.max(1e-9),
             p.verify_frames,
             p.wrong
         );
@@ -231,5 +266,34 @@ fn main() {
     if let Some(e) = outcome.err().or(app.failure.take()) {
         eprintln!("échec : {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_skipped_shows_when_stepping_then_slots_return_to_free_list_and_pool_never_exhausts() {
+        let mut frames = FrameLoop { pacer: Pacer::default(), free: vec![0, 1], next_frame: 0, shown: 0, dropped: 0 };
+
+        // 10 présentations sautées d'affilée (plus que les 2 emplacements du pool) : aucun slot ne doit être perdu.
+        for i in 0..10u64 {
+            let shown = frames
+                .step_frame(60, i * 1_000, |_, n| u64::from(n) + 1, |_, _| Ok(Presented::Skipped), |_| {})
+                .expect("step");
+            assert_eq!(shown, None, "aucune image ne doit être comptée ni vérifiée sur Skipped");
+            assert_eq!(frames.free.len(), 2, "le slot doit revenir dans la liste libre après Skipped");
+            assert_eq!(frames.shown, 0);
+            assert_eq!(frames.next_frame, 0);
+        }
+
+        // Dès que la surface accepte la présentation, l'image est montrée et le slot est tenu par le rendu.
+        let shown =
+            frames.step_frame(60, 12_000, |_, n| u64::from(n) + 1, |_, _| Ok(Presented::Yes), |_| {}).expect("step");
+        assert_eq!(shown, Some(0));
+        assert_eq!(frames.shown, 1);
+        assert_eq!(frames.next_frame, 1);
+        assert_eq!(frames.free.len(), 1);
     }
 }

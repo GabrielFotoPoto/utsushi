@@ -70,7 +70,10 @@ Positions pseudo-aléatoires (graine fixe) dans 600 images 1080p60 ; chaque seek
 | Pour comparaison (S2, `SetCurrentPosition`) | +18 à +25 Mio par 100 boucles | +11 Mio par seek |
 
 - **Seuils des tests** : H.264, croissance mémoire inférieure à **16 Mio** (4 passes : +4,5 à +9,4) et poignées **+12 au plus** (4 passes : +1 à +6, le bruit des fils de Media Foundation) ; HEVC, mémoire inférieure à **16 Mio** (mesuré 1,6) et poignées **1,2 par seek au plus**.
-- **Fuite de poignées en HEVC, non corrigée** : exactement une poignée perdue par seek (987 pour 980), comme au micro-spike 1.2a. La cause est dans Media Foundation ou l'extension HEVC, pas dans notre `IStream` (le compteur de flux vivants revient à zéro) ni dans le pool. À une poignée par seek, 16 millions de seeks seraient nécessaires pour atteindre la limite de Windows : sans conséquence pratique, mais le principal pourra relancer le décodeur après quelques milliers de seeks (décision de 1.7).
+- **Fuite de poignées en HEVC (#124), cause externe et atténuation** :
+  - **Cause** : l'extension `Microsoft.HEVCVideoExtension` 2.5.25.0 (`HEVCVideoExtension`) fuit exactement une poignée NT de type `Semaphore` par seek (et non notre `IStream`, `IMFSourceReader`, `D3D11` ou le pool).
+  - **Preuves** : `given_1000_seeks_on_hevc` (+981 à +987 poignées sur 980 seeks) ; diagnostic par type NT (`NtQueryInformationProcess` + `NtQueryObject`) montrant une fuite uniquement sur `Semaphore` (+445 en 10 s, 276 -> 721, autres types stables) ; isolation directe d'`IMFTransform` (`HEVCVideoExtension`) sans `IMFSourceReader`, `D3D11` ni `HandleStream` : +20 poignées sur 20 cycles `Activate + ProcessInput + Shutdown` et +20 sur 20 cycles `COMMAND_FLUSH + ProcessInput`.
+  - **Atténuation** : le principal (`utsushi-app`) lit le nombre de poignées du fils `utsushi-decode` sur sa propre poignée (`GetProcessHandleCount` dans `utsushi-process`). Au-delà de `DECODE_HANDLE_RECYCLE_THRESHOLD` (5 000 poignées), une mise en pause hors seek en cours relance `utsushi-decode` sur le même fichier, à la même position et en gardant l'état pause ; l'ancien pool reste actif dans `PoolHold` pour maintenir la dernière image affichée sans écran noir jusqu'à ce qu'une image du nouveau fils soit réellement présentée (`Presented` non `Skipped` ; si `draw` renvoie `Presented::Skipped`, `PoolHold` conserve l'ancien pool). Un seek reçu pendant le recyclage avant que le nouveau pool soit prêt est mémorisé (la dernière cible gagne) et appliqué dès `PoolInit` (aucun recyclage pendant la lecture continue, pendant un seek en cours - reporté à la prochaine pause stable - ni sous le seuil ; un changement de fichier ouvre déjà un fils neuf).
 
 ### Fichiers corrompus (C9, C10)
 
@@ -103,4 +106,4 @@ Les tests marqués `#[ignore]` exigent un GPU, que le runner GitHub n'a pas (dé
 - **Autres GPU et pilotes** (Intel, anciennes générations), poste sans extension HEVC, Windows 10, perte du périphérique GPU (TDR, #26).
 - **C17 sur le vrai décodeur** : `restrict_dll_search` est la première instruction de `main` (relu), mais le test de la DLL canari de 1.3 tourne sur le faux fils, pas sur `utsushi-decode`.
 - **Fence en `GENERIC_ALL` côté décodeur** (comme S2, ouverte par D3D12) : non resserrée ; le principal l'importe en `GENERIC_READ` (mesuré en D3D11, pas en D3D12).
-- **AppContainer** (lot 2), attente de la fence côté GPU et import dans wgpu / D3D12 (1.6), fuite de poignées HEVC (cause non cherchée).
+- **AppContainer** (lot 2), attente de la fence côté GPU et import dans wgpu / D3D12 (1.6).

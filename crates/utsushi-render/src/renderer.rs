@@ -129,13 +129,106 @@ struct Surface {
     config: wgpu::SurfaceConfiguration,
 }
 
+struct Preserved<P, H> {
+    pool: P,
+    held: H,
+    aspect: Option<(u32, u32)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DrawTarget<'a, P> {
+    pool: &'a P,
+    slot: usize,
+    aspect: Option<(u32, u32)>,
+}
+
+/// État des pools et de l'image tenue : garde l'ancien pool et sa dernière image affichée pendant un
+/// recyclage (`prepare_recycle` -> `import_pool`), jusqu'à ce que la première image du nouveau fils soit montrée.
+struct PoolHold<P, H> {
+    active: Option<P>,
+    current: Option<H>,
+    /// Ratio d'affichage de la vidéo (SAR compris) ; à défaut, celui des dimensions décodées.
+    display_aspect: Option<(u32, u32)>,
+    preserved: Option<Preserved<P, H>>,
+}
+
+impl<P, H> Default for PoolHold<P, H> {
+    fn default() -> Self {
+        Self { active: None, current: None, display_aspect: None, preserved: None }
+    }
+}
+
+impl<P, H> PoolHold<P, H> {
+    fn set_display_aspect(&mut self, aspect: (u32, u32)) {
+        self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
+    }
+
+    fn resolve_draw(&self, source: DrawSource) -> Option<DrawTarget<'_, P>> {
+        match (source, &self.active, &self.preserved) {
+            (DrawSource::Active(slot), Some(pool), _) => Some(DrawTarget { pool, slot, aspect: self.display_aspect }),
+            (DrawSource::Preserved(slot), _, Some(p)) => Some(DrawTarget { pool: &p.pool, slot, aspect: p.aspect }),
+            _ => None,
+        }
+    }
+
+    fn prepare_recycle(&mut self) -> Option<P> {
+        let old_pool = self.active.take();
+        let old_held = self.current.take();
+        let aspect = self.display_aspect;
+        match (old_pool, old_held) {
+            (Some(pool), Some(held)) => self.preserved.replace(Preserved { pool, held, aspect }).map(|p| p.pool),
+            (Some(pool), None) => Some(pool),
+            _ => None,
+        }
+    }
+
+    fn import_pool(&mut self, pool: P) {
+        self.active = Some(pool);
+    }
+
+    fn on_show(&mut self, presented: Presented, held: H) -> (Option<H>, Option<P>) {
+        if presented == Presented::Skipped {
+            return (None, None);
+        }
+        let old_held = self.current.replace(held);
+        let old_pool = self.preserved.take().map(|p| p.pool);
+        (old_held, old_pool)
+    }
+
+    fn redraw_source(&self) -> Option<(&P, &H, bool)> {
+        if let Some((pool, current)) = self.active.as_ref().zip(self.current.as_ref()) {
+            Some((pool, current, true))
+        } else if let Some(p) = self.preserved.as_ref() {
+            Some((&p.pool, &p.held, false))
+        } else {
+            None
+        }
+    }
+
+    fn current_or_preserved_mut(&mut self) -> Option<&mut H> {
+        if self.current.is_some() { self.current.as_mut() } else { self.preserved.as_mut().map(|p| &mut p.held) }
+    }
+
+    fn clear_current(&mut self) {
+        self.current = None;
+    }
+
+    fn release_pool(&mut self) -> (Option<P>, Option<P>) {
+        self.current = None;
+        (self.active.take(), self.preserved.take().map(|p| p.pool))
+    }
+}
+
+enum DrawSource {
+    Active(usize),
+    Preserved(usize),
+    Black,
+}
+
 pub struct Renderer {
     // Ordre des champs = ordre de destruction : la surface avant le périphérique.
     surface: Option<Surface>,
-    pool: Option<Pool>,
-    /// Ratio d'affichage de la vidéo (SAR compris) ; à défaut, celui des dimensions décodées.
-    display_aspect: Option<(u32, u32)>,
-    current: Option<Held>,
+    hold: PoolHold<Pool, Held>,
     retired: Vec<Held>,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -210,9 +303,7 @@ impl Renderer {
         });
         let mut renderer = Renderer {
             surface,
-            pool: None,
-            display_aspect: None,
-            current: None,
+            hold: PoolHold::default(),
             retired: Vec::new(),
             pipeline,
             layout,
@@ -241,7 +332,7 @@ impl Renderer {
     /// chaque texture, compare chaque description réelle à l'annonce (C16), puis résout la matrice (C5).
     pub fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
         self.check_device()?;
-        if self.pool.is_some() {
+        if self.hold.active.is_some() {
             return Err(RenderError::PoolAlreadyImported);
         }
         check_luid(pool.luid, self.gpu.luid)?;
@@ -308,7 +399,7 @@ impl Renderer {
             view_formats: &[],
         });
         let report_slots = slots.len();
-        self.pool = Some(Pool {
+        self.hold.import_pool(Pool {
             slots,
             fence,
             width: pool.width,
@@ -331,7 +422,7 @@ impl Renderer {
     /// appliquée, ou `None` s'il n'y a pas de pool.
     pub fn set_color_setting(&mut self, setting: ColorSetting) -> Result<Option<ResolvedMatrix>, RenderError> {
         self.color = setting;
-        if self.pool.is_none() {
+        if self.hold.active.is_none() && self.hold.preserved.is_none() {
             return Ok(None);
         }
         let resolved = self.apply_color();
@@ -340,7 +431,8 @@ impl Renderer {
     }
 
     fn apply_color(&mut self) -> ResolvedMatrix {
-        let pool = self.pool.as_ref().expect("pool importé");
+        let pool =
+            self.hold.active.as_ref().or_else(|| self.hold.preserved.as_ref().map(|p| &p.pool)).expect("pool importé");
         let resolved = resolve(pool.announced, self.color, pool.width, pool.height);
         let bytes = shader_params(resolved.matrix, pool.full_range);
         self.gpu.queue.write_buffer(&self.params, 0, &bytes);
@@ -351,13 +443,17 @@ impl Renderer {
     /// et la présente. L'image précédemment montrée est mise de côté pour être rendue (`take_releasable`).
     pub fn show(&mut self, slot: u32, fence_val: u64) -> Result<Presented, RenderError> {
         self.check_device()?;
-        let pool = self.pool.as_ref().ok_or(RenderError::SlotOutOfPool { slot, pool_len: 0 })?;
+        let pool = self.hold.active.as_ref().ok_or(RenderError::SlotOutOfPool { slot, pool_len: 0 })?;
         let index = check_slot(slot, pool.slots.len())?;
         d3d::wait_fence(&pool.fence, fence_val, self.fence_timeout, &mut self.event)?;
-        let (presented, done) = self.draw(Some(index))?;
-        let held = Held { slot, fence_val, done };
-        if let Some(old) = self.current.replace(held) {
+        let (presented, done) = self.draw(DrawSource::Active(index))?;
+        let (old_held, old_pool) = self.hold.on_show(presented, Held { slot, fence_val, done });
+        if let Some(old) = old_held {
             self.retired.push(old);
+        }
+        if let Some(old_pool) = old_pool {
+            self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+            drop(old_pool);
         }
         Ok(presented)
     }
@@ -366,18 +462,24 @@ impl Renderer {
     /// dès l'arrivée d'un `FrameReady`, pour que le délai de C13 ne court pas pendant qu'une image attend sa
     /// présentation (pause). `None` sans pool importé, ou si le périphérique est retiré.
     pub fn fence_completed(&self) -> Option<u64> {
-        let value = d3d::completed_value(&self.pool.as_ref()?.fence);
+        let value = d3d::completed_value(&self.hold.active.as_ref()?.fence);
         (value != u64::MAX).then_some(value)
     }
 
     /// Redessine l'image courante (redimensionnement, fenêtre exposée, pause), ou du noir s'il n'y en a pas.
     pub fn redraw(&mut self) -> Result<Presented, RenderError> {
         self.check_device()?;
-        let index = self.current.as_ref().map(|c| c.slot as usize);
-        let (presented, done) = self.draw(index)?;
-        if let Some(current) = self.current.as_mut() {
+        let source = match self.hold.redraw_source() {
+            Some((_, held, true)) => DrawSource::Active(held.slot as usize),
+            Some((_, held, false)) => DrawSource::Preserved(held.slot as usize),
+            None => DrawSource::Black,
+        };
+        let (presented, done) = self.draw(source)?;
+        if presented == Presented::Yes
+            && let Some(held) = self.hold.current_or_preserved_mut()
+        {
             // Les lectures se terminent dans l'ordre de la file : la dernière soumission suffit.
-            current.done = done;
+            held.done = done;
         }
         Ok(presented)
     }
@@ -412,29 +514,42 @@ impl Renderer {
     }
 
     /// À appeler **avant** d'émettre l'`Open` d'un seek (`docs/IPC.md`) : attend la fin de tout rendu en cours,
-    /// puis oublie toutes les images tenues, que le fils peut réécrire dès qu'il traite l'`Open`. L'écran reste
-    /// noir jusqu'à la première image de la nouvelle époque.
+    /// puis oublie les images du pool actif, que le fils peut réécrire dès qu'il traite l'`Open`. Hors recyclage,
+    /// l'écran reste noir jusqu'à la première image de la nouvelle époque ; pendant un recyclage, l'image
+    /// préservée de l'ancien fils reste affichée jusqu'à la première présentation réelle du nouveau fils.
     pub fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
         self.check_device()?;
         self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
-        self.current = None;
+        self.hold.clear_current();
         self.retired.clear();
         self.redraw().map(drop)
     }
 
+    /// Prépare un recyclage de `utsushi-decode` : garde l'ancien pool et la dernière image montrée affichables
+    /// jusqu'à la première image du nouveau fils (`show`), sans écran noir ni clignotement.
+    pub fn prepare_recycle(&mut self) -> Result<(), RenderError> {
+        self.check_device()?;
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+        self.retired.clear();
+        self.hold.prepare_recycle();
+        Ok(())
+    }
+
     /// Abandonne le pool (fin de session ou nouveau fichier) : le prochain `import_pool` est permis.
     pub fn release_pool(&mut self) -> Result<(), RenderError> {
-        self.quiesce_for_seek()?;
-        self.pool = None;
-        Ok(())
+        self.check_device()?;
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+        self.hold.release_pool();
+        self.retired.clear();
+        self.redraw().map(drop)
     }
 
     /// Relit l'image courante à la taille de la vidéo (vérification, tests) : la dessine hors écran avec le
     /// même pipeline, donc le même shader et la même matrice qu'à l'écran.
     pub fn capture(&mut self) -> Result<Capture, RenderError> {
         self.check_device()?;
-        let pool = self.pool.as_ref().ok_or(RenderError::NothingToShow)?;
-        let current = self.current.as_ref().ok_or(RenderError::NothingToShow)?;
+        let pool = self.hold.active.as_ref().ok_or(RenderError::NothingToShow)?;
+        let current = self.hold.current.as_ref().ok_or(RenderError::NothingToShow)?;
         let (width, height) = (pool.width, pool.height);
         let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -509,11 +624,11 @@ impl Renderer {
 
     /// Fixe le ratio d'affichage de la vidéo (calculé par `display_aspect`) ; la capture garde la taille décodée.
     pub fn set_display_aspect(&mut self, aspect: (u32, u32)) {
-        self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
+        self.hold.set_display_aspect(aspect);
     }
 
-    /// Dessine `slot` (ou du noir) sur la surface. Sans surface : rien à dessiner, la lecture est immédiate.
-    fn draw(&mut self, slot: Option<usize>) -> Result<(Presented, Arc<AtomicBool>), RenderError> {
+    /// Dessine `source` (ou du noir) sur la surface. Sans surface : rien à dessiner, la lecture est immédiate.
+    fn draw(&mut self, source: DrawSource) -> Result<(Presented, Arc<AtomicBool>), RenderError> {
         let finished = || Arc::new(AtomicBool::new(true));
         let Some(surface) = self.surface.as_ref() else {
             return Ok((Presented::Yes, finished()));
@@ -535,15 +650,15 @@ impl Renderer {
                 return Err(RenderError::Gpu("surface invalide".into()));
             }
         };
-        let (bind_group, viewport) = match (&self.pool, slot) {
-            (Some(pool), Some(i)) => {
-                let aspect = self.display_aspect.unwrap_or((pool.width, pool.height));
+        let (bind_group, viewport) = match self.hold.resolve_draw(source) {
+            Some(target) => {
+                let aspect = target.aspect.unwrap_or((target.pool.width, target.pool.height));
                 (
-                    Some(&pool.slots[i].bind_group),
+                    Some(&target.pool.slots[target.slot].bind_group),
                     fit_rect(aspect.0, aspect.1, surface.config.width, surface.config.height),
                 )
             }
-            _ => (None, None),
+            None => (None, None),
         };
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -602,4 +717,97 @@ fn create_surface(instance: &wgpu::Instance, window: &WindowTarget) -> Result<wg
         })
     }
     .map_err(|e| gpu_error("surface", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_shown_frame_when_pool_reimported_for_recycle_then_old_frame_stays_visible_until_new_frame_shown() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        let retired = hold.on_show(Presented::Yes, 7);
+        assert!(retired.0.is_none() && retired.1.is_none());
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &7, true)));
+
+        // Recyclage : l'ancien pool est préservé et le nouveau pool est importé.
+        assert!(hold.prepare_recycle().is_none());
+        hold.import_pool("pool2");
+        assert_eq!(
+            hold.redraw_source(),
+            Some((&"pool1", &7, false)),
+            "l'ancienne image reste affichée sans écran noir"
+        );
+
+        // La 1re image du nouveau fils est montrée : l'ancien pool est enfin libéré.
+        let (old_held, old_pool) = hold.on_show(Presented::Yes, 2);
+        assert!(old_held.is_none());
+        assert_eq!(old_pool, Some("pool1"));
+        assert_eq!(hold.redraw_source(), Some((&"pool2", &2, true)));
+    }
+
+    #[test]
+    fn given_recycled_pool_when_show_is_skipped_then_preserved_pool_stays_until_presented() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        hold.on_show(Presented::Yes, 7);
+        hold.prepare_recycle();
+        hold.import_pool("pool2");
+
+        // Fenêtre occultée ou délai dépassé : `show` n'a rien présenté, l'ancien pool reste en place et l'image
+        // sautée n'est pas consommée ni rendue (le moteur la garde en file pour le prochain redessin).
+        let (retired_skipped, old_pool) = hold.on_show(Presented::Skipped, 1);
+        assert_eq!(retired_skipped, None);
+        assert_eq!(old_pool, None);
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &7, false)));
+
+        // Présentation réelle suivante : l'ancien pool est libéré et `redraw` bascule sur le nouveau.
+        let (retired, old_pool) = hold.on_show(Presented::Yes, 2);
+        assert_eq!(retired, None);
+        assert_eq!(old_pool, Some("pool1"));
+        assert_eq!(hold.redraw_source(), Some((&"pool2", &2, true)));
+    }
+
+    #[test]
+    fn given_preserved_pool_when_quiesced_for_seek_then_preserved_stays_and_release_pool_clears_to_black() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        hold.on_show(Presented::Yes, 3);
+        hold.prepare_recycle();
+        hold.import_pool("pool2");
+        hold.clear_current();
+        assert_eq!(hold.redraw_source(), Some((&"pool1", &3, false)));
+
+        let (active, preserved) = hold.release_pool();
+        assert_eq!((active, preserved), (Some("pool2"), Some("pool1")));
+        assert_eq!(hold.redraw_source(), None);
+    }
+
+    #[test]
+    fn given_preserved_pool_with_aspect_a_when_new_pool_sets_aspect_b_then_preserved_redraw_keeps_aspect_a() {
+        let mut hold: PoolHold<&str, u32> = PoolHold::default();
+        hold.import_pool("pool1");
+        hold.set_display_aspect((16, 9));
+        hold.on_show(Presented::Yes, 7);
+
+        hold.prepare_recycle();
+        hold.import_pool("pool2");
+        hold.set_display_aspect((4, 3));
+
+        // Redessin avant la première image du nouveau fils : l'image préservée garde son propre ratio A.
+        let source = match hold.redraw_source() {
+            Some((_, &slot, false)) => DrawSource::Preserved(slot as usize),
+            other => panic!("attendait la source préservée, reçu {other:?}"),
+        };
+        assert_eq!(hold.resolve_draw(source), Some(DrawTarget { pool: &"pool1", slot: 7, aspect: Some((16, 9)) }));
+
+        // Dès que la première image du nouveau fils est présentée, Active utilise le ratio B.
+        hold.on_show(Presented::Yes, 2);
+        let source = match hold.redraw_source() {
+            Some((_, &slot, true)) => DrawSource::Active(slot as usize),
+            other => panic!("attendait la source active, reçu {other:?}"),
+        };
+        assert_eq!(hold.resolve_draw(source), Some(DrawTarget { pool: &"pool2", slot: 2, aspect: Some((4, 3)) }));
+    }
 }

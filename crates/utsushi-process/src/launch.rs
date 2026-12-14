@@ -24,7 +24,7 @@ use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -259,6 +259,14 @@ pub(crate) fn exit_code(process: &OwnedHandle, wait_ms: u32) -> Option<u32> {
         GetExitCodeProcess(handle, &mut code).ok()?;
         Some(code)
     }
+}
+
+/// Nombre de poignées NT actuellement ouvertes dans `process`.
+pub(crate) fn handle_count(process: &OwnedHandle) -> io::Result<u32> {
+    let mut count = 0u32;
+    // SAFETY : poignée de processus valide que nous possédons ; `count` est une sortie locale.
+    unsafe { GetProcessHandleCount(HANDLE(process.as_raw_handle()), &mut count) }.map_err(io::Error::from)?;
+    Ok(count)
 }
 
 /// Un tube anonyme dont les deux extrémités sont héritables à la création ; le principal rend privée

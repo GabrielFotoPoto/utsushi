@@ -146,6 +146,14 @@ impl Child {
         self.failure.is_none() && !self.stopped
     }
 
+    /// Nombre de poignées NT actuellement ouvertes dans le fils (lu par le principal sur sa propre poignée).
+    pub fn handle_count(&self) -> io::Result<u32> {
+        if !self.is_running() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "fils arrêté"));
+        }
+        launch::handle_count(&self.process)
+    }
+
     /// La cause de l'arrêt, si le fils a échoué.
     pub fn failure(&self) -> Option<&Failure> {
         self.failure.as_ref()

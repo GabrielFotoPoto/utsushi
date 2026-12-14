@@ -127,7 +127,7 @@ fn given_a_seek_past_the_end_when_it_completes_then_the_end_of_the_video_is_anno
     let mut harness = Harness::new();
     play(&mut harness, SHORT);
     harness.seek(seconds(10) + 500_000);
-    let events = harness.wait_for(Duration::from_secs(10), |e| matches!(e, Event::Ended | Event::Failed(_)));
+    let events = harness.wait_for(Duration::from_secs(10), |e| matches!(e, Event::Ended | Event::Failed { .. }));
     assert!(matches!(events.last(), Some(Event::Ended)), "{events:?}");
 }
 
@@ -200,7 +200,7 @@ fn given_damaged_files_when_opened_then_each_gives_a_readable_error_or_plays_and
         let path = scratch.write(name, &bytes);
         harness.open(&path);
         let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
-        if let Some(Event::Failed(error)) = events.last() {
+        if let Some(Event::Failed { error, .. }) = events.last() {
             let text = error.to_string();
             assert!(
                 !text.contains(name) && !text.contains("DEMO") && !text.contains('\\'),
@@ -293,7 +293,7 @@ fn given_a_closed_file_when_the_engine_shuts_down_then_it_stops_promptly_without
     let Harness { engine, events, .. } = harness;
     engine.shutdown();
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(events.try_iter().all(|e| !matches!(e, Event::Failed(_))));
+    assert!(events.try_iter().all(|e| !matches!(e, Event::Failed { .. })));
 }
 
 // --- 2.4, C84 : fermer sans quitter ---------------------------------------------------------------------------------
@@ -342,7 +342,7 @@ fn given_a_color_matrix_chosen_in_the_preferences_when_files_are_played_then_it_
 /// Attend la position de l'unique image montrée par un `StepFrame`, puis vérifie que le moteur reste immobile.
 fn step_once(harness: &mut Harness) -> i64 {
     harness.engine.send(Command::StepFrame);
-    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. } | Event::Ended | Event::Failed(_)));
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Position { .. } | Event::Ended | Event::Failed { .. }));
     match events.last() {
         Some(Event::Position { us, .. }) => *us,
         other => panic!("une position d'image était attendue, reçu {other:?}"),

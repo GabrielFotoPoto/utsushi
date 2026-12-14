@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use utsushi_render::{
-    Decision, Pacer, PhysicalRect, Renderer, RendererConfig, SourceProcess, VideoWindow, WindowTarget,
+    Decision, Pacer, PhysicalRect, Presented, Renderer, RendererConfig, SourceProcess, VideoWindow, WindowTarget,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -148,7 +148,11 @@ fn play(
             }
             Decision::Show => {
                 let value = producer.produce(slot, frame);
-                renderer.show(slot as u32, value)?;
+                if renderer.show(slot as u32, value)? == Presented::Skipped {
+                    free.push(slot);
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
                 frame += 1;
                 shown += 1;
                 let now = Instant::now();

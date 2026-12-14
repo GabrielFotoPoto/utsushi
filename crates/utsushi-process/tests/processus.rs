@@ -715,3 +715,13 @@ fn an_imported_handle_has_exactly_the_requested_access_and_never_more_than_the_c
         assert!(child.import_handle(bogus, FILE_READ_DATA).is_err(), "{bogus:#x}");
     }
 }
+
+#[test]
+fn handle_count_reads_running_child_and_rejects_stopped_child() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let count = child.handle_count().expect("poignées du fils vivant");
+    assert!(count > 0, "un fils vivant tient au moins ses poignées standards ({count})");
+    child.stop();
+    assert!(child.handle_count().is_err(), "un fils arrêté ne renvoie plus de compte");
+}

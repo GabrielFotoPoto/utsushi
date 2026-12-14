@@ -236,9 +236,9 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
     );
 }
 
-/// C4 (HEVC, fuite de poignées connue de 1.2a). GIVEN 1000 seeks sur un HEVC WHEN la mémoire privée est mesurée THEN
-/// elle reste plate (le lecteur recréé supprime la fuite de 11 à 37 Mio par seek) ; les poignées croissent d'environ une
-/// par seek (cause dans Media Foundation, non corrigée) : le plafond documenté est de 1,2 par seek (mesuré : 1,0).
+/// C4 (HEVC, issue #124). GIVEN 1000 seeks sur un HEVC WHEN la mémoire privée et les poignées sont mesurées THEN
+/// la mémoire reste plate ; la fuite de poignées (+1 sémaphore par seek) est externe (HEVCVideoExtension 2.5.25.0),
+/// donc le test garde le plafond de 1,2 poignée par seek et l'atténuation se fait par recyclage du fils à la pause.
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
@@ -258,7 +258,7 @@ fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handl
 const SEEK_MEMORY_BUDGET_MIB: f64 = 16.0;
 const SEEK_HANDLE_BUDGET: u32 = 12;
 const SEEK_MEMORY_BUDGET_HEVC_MIB: f64 = 16.0;
-/// Poignées perdues au plus par seek en HEVC (mesuré : une par seek).
+/// Fuite externe dans `HEVCVideoExtension` 2.5.25.0 (+1 sémaphore par seek) : plafond documenté à 1,2 par seek.
 const SEEK_HEVC_HANDLES_PER_SEEK_X10: u32 = 12;
 
 // --- C5 : couleurs -------------------------------------------------------------------------------------------------
