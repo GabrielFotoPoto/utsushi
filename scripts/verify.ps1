@@ -30,6 +30,24 @@ Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsush
 # Recette du lot 1 (sous-lot 1.10) : C1, C18 (aucun socket dans les trois processus) et C30 (consommation, seuils de docs/LOT-1.md). En release : C30 est une mesure, le profil de debug la fausse. Un test a la fois (ils se mesurent entre eux) ; vrai lecteur, vraies fenetres (une minute au repos, vingt secondes de lecture), UTSUSHI_TEST_PIPE_TAG pose par les tests. --nocapture : les mesures s'affichent.
 Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -p utsushi-app --locked --test recette -- --ignored --test-threads=1 --nocapture }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
+Invoke-Step 'refus test-faults en release (CD8)' {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & cargo check --release --all-features -p utsushi-process --locked 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($code -eq 0) {
+        throw 'CD8 : cargo check --release --all-features -p utsushi-process aurait du echouer'
+    }
+    if ($out -notmatch 'test-faults') {
+        Write-Host $out
+        throw 'CD8 : echec inattendu (message compile_error! absent)'
+    }
+    $global:LASTEXITCODE = 0
+}
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     Invoke-Step 'cargo deny' { cargo deny --manifest-path Cargo.toml --all-features check }
 } else {

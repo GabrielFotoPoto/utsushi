@@ -407,15 +407,15 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
         "192.0.2.1:80",
         "--udp-ext",
         "192.0.2.1:53",
-        "--tcp6-ext",
-        "[2001:db8::1]:80",
-        "--udp6-ext",
-        "[2001:db8::1]:53",
     ];
+    let expected_keys = ["tcp", "udp", "tcp6", "udp6", "tcp_ext", "udp_ext"];
 
     // Temoin non confine : atteint exactement ces memes sockets IPv4 et IPv6 (TCP et UDP).
     let (_ref_child, ref_map) = run_probe(&exe_src, &net_args, Confinement::Unconfined, &media);
     thread::sleep(Duration::from_millis(150));
+    for key in expected_keys {
+        assert!(ref_map.contains_key(key), "CD4 temoin : resultat sonde manquant pour `{key}` ({ref_map:?})");
+    }
     assert_eq!(ref_map.get("tcp").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP4 doit reussir");
     assert_eq!(ref_map.get("tcp6").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP6 doit reussir");
     assert!(tcp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP4");
@@ -428,14 +428,9 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     // - Boucle locale IPv4/IPv6 (`127.0.0.1` / `::1`) sans exemption loopback : Windows renvoie `WSAEACCES` (10013)
     //   ou filtre silencieusement le SYN par WFP (`TimedOut`, spike D10.0 RAPPORT.md:121), accepte grace au temoin
     //   qui atteint ces memes ports, a l'absence d'exemption loopback verifiee et aux compteurs serveur inchanges.
-    // - Hors boucle locale IPv6 (`[2001:db8::1]:80`) : seul `WSAEACCES` (10013) prouve le confinement ;
-    //   `WSAENETUNREACH` (10051) indique l'absence de route IPv6 externe sur le runner et n'est pas compte comme preuve.
+    // - Hors boucle locale IPv6 (`[2001:db8::1]:80`) : teste separement (`cd4_external_ipv6_denied_requires_ipv6_route`,
+    //   marque `#[ignore]` car les runners CI Windows n'ont pas de route IPv6 externe).
     let wsa_acces = format!("ERR({})", WSAEACCES.0);
-    let wsa_netunreach = format!("ERR({})", WSAENETUNREACH.0);
-    let wsa_hostunreach = format!("ERR({})", WSAEHOSTUNREACH.0);
-    let ref_tcp6_ext = ref_map.get("tcp6_ext").map(String::as_str);
-    let runner_has_external_ipv6 =
-        ref_tcp6_ext != Some(wsa_netunreach.as_str()) && ref_tcp6_ext != Some(wsa_hostunreach.as_str());
     for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
         let before = (
             tcp4_hits.load(Ordering::Relaxed),
@@ -446,6 +441,9 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
         let staged = StagedExe::stage_for(&profile, &exe_src, &format!("net-{}", profile.name()));
         let (_ac_child, map) = run_probe(staged.path(), &net_args, Confinement::AppContainer(profile.clone()), &media);
         thread::sleep(Duration::from_millis(150));
+        for key in expected_keys {
+            assert!(map.contains_key(key), "CD4 ({}) : resultat sonde manquant pour `{key}` ({map:?})", profile.name());
+        }
         assert_eq!(
             tcp4_hits.load(Ordering::Relaxed),
             before.0,
@@ -484,22 +482,6 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
                 profile.name()
             );
         }
-        let tcp6_ext = map.get("tcp6_ext").map(String::as_str);
-        assert_ne!(tcp6_ext, Some("CONNECTED"), "CD4 ({}) : tcp6_ext ne doit jamais se connecter", profile.name());
-        if runner_has_external_ipv6 {
-            assert_eq!(
-                tcp6_ext,
-                Some(wsa_acces.as_str()),
-                "CD4 ({}) : tcp6_ext doit echouer par WSAEACCES (WSAENETUNREACH non accepte comme preuve)",
-                profile.name()
-            );
-        } else if tcp6_ext != Some(wsa_acces.as_str()) {
-            // Pas de route IPv6 externe sur ce runner : ne pas compter ce cas comme une preuve reussie de confinement.
-            eprintln!(
-                "CD4 [NON VERIFIE] ({}) : pas de route IPv6 externe sur le runner (temoin={ref_tcp6_ext:?}, fils={tcp6_ext:?}) ; cas IPv6 externe non compte comme preuve.",
-                profile.name()
-            );
-        }
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -507,6 +489,52 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     let _ = t_udp4.join();
     let _ = t_tcp6.join();
     let _ = t_udp6.join();
+}
+
+#[test]
+#[ignore = "exige une route IPv6 externe (absente des runners CI Windows) ; non verifie en CI (voir docs/LOT-D10.md)"]
+fn cd4_external_ipv6_denied_requires_ipv6_route() {
+    let scratch = commun::Scratch::new("cd4-ipv6-ext");
+    let media_path = scratch.write("ZZ-TEST-media.mp4", b"media");
+    let media = File::open(&media_path).expect("media");
+    let exe_src = commun::example("sonde_appcontainer");
+
+    for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
+        assert_no_loopback_exemption(&profile);
+    }
+
+    let net_args = ["--mode", "network", "--tcp6-ext", "[2001:db8::1]:80", "--udp6-ext", "[2001:db8::1]:53"];
+    let wsa_acces = format!("ERR({})", WSAEACCES.0);
+    let wsa_netunreach = format!("ERR({})", WSAENETUNREACH.0);
+    let wsa_hostunreach = format!("ERR({})", WSAEHOSTUNREACH.0);
+
+    let (_ref_child, ref_map) = run_probe(&exe_src, &net_args, Confinement::Unconfined, &media);
+    let ref_tcp6_ext =
+        ref_map.get("tcp6_ext").map(String::as_str).expect("CD4 IPv6 externe temoin : resultat sonde tcp6_ext absent");
+    assert!(ref_map.contains_key("udp6_ext"), "CD4 IPv6 externe temoin : resultat sonde udp6_ext absent");
+    assert!(
+        ref_tcp6_ext != wsa_netunreach.as_str() && ref_tcp6_ext != wsa_hostunreach.as_str(),
+        "CD4 IPv6 externe : aucune route IPv6 externe sur ce poste (temoin={ref_tcp6_ext})"
+    );
+
+    for profile in [AppContainerProfile::ANALYZE, AppContainerProfile::DECODE] {
+        let staged = StagedExe::stage_for(&profile, &exe_src, &format!("net6-ext-{}", profile.name()));
+        let (_ac_child, map) = run_probe(staged.path(), &net_args, Confinement::AppContainer(profile.clone()), &media);
+        let tcp6_ext = map.get("tcp6_ext").map(String::as_str).unwrap_or_else(|| {
+            panic!("CD4 IPv6 externe ({}) : resultat sonde tcp6_ext absent ({map:?})", profile.name())
+        });
+        assert!(
+            map.contains_key("udp6_ext"),
+            "CD4 IPv6 externe ({}) : resultat sonde udp6_ext absent ({map:?})",
+            profile.name()
+        );
+        assert_eq!(
+            tcp6_ext,
+            wsa_acces.as_str(),
+            "CD4 IPv6 externe ({}) : tcp6_ext doit echouer par WSAEACCES ({wsa_acces}), recu {tcp6_ext}",
+            profile.name()
+        );
+    }
 }
 
 #[test]
