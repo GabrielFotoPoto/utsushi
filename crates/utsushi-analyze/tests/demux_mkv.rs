@@ -171,6 +171,7 @@ fn cf2c_2_given_lacing_video_sur_second_bloc_when_lu_then_refus_au_paquet() {
     let err = demux.next_packet().unwrap_err();
     assert_eq!(err, DemuxError::UnsupportedLacing);
     assert_eq!(err.code(), ErrorCode::UnsupportedFormat);
+    assert_eq!(err.to_string(), "l'entrelacement vidéo MKV n'est pas pris en charge");
     assert_eq!(demux.next_packet().expect("arrêt propre après lacing au paquet"), None);
 }
 
@@ -609,4 +610,182 @@ fn cf2c_1_given_seek_refuse_when_lecture_reprend_then_etat_et_curseur_inchanges(
     assert!(!second.discontinuity, "un seek refusé ne doit pas poser discontinuity");
     let third = demux.next_packet().expect("3e paquet après seek refusé").expect("paquet attendu");
     assert_eq!(third.pts_us, 500_000);
+}
+
+#[test]
+fn cf2c_1_given_seek_et_restauration_curseur_en_echec_when_suite_appelee_then_etat_inutilisable_sans_panique() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct FailingRestoreReader {
+        inner: Cursor<Vec<u8>>,
+        fail_next_read: Rc<Cell<bool>>,
+        fail_restore_seek: Rc<Cell<bool>>,
+    }
+    impl Read for FailingRestoreReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_next_read.replace(false) {
+                // Arme l'échec du seek de restauration immédiatement après l'échec de lecture.
+                self.fail_restore_seek.set(true);
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "erreur seek simulée"));
+            }
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for FailingRestoreReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.fail_restore_seek.replace(false) {
+                return Err(io::Error::other("échec restauration curseur"));
+            }
+            self.inner.seek(pos)
+        }
+    }
+
+    let fail_read = Rc::new(Cell::new(false));
+    let fail_restore = Rc::new(Cell::new(false));
+    let reader = FailingRestoreReader {
+        inner: Cursor::new(reference_mkv_h264()),
+        fail_next_read: Rc::clone(&fail_read),
+        fail_restore_seek: Rc::clone(&fail_restore),
+    };
+    let mut demux = MkvDemuxer::open(reader).expect("ouverture MKV référence");
+    let first = demux.next_packet().expect("1er paquet").expect("paquet attendu");
+    assert_eq!(first.pts_us, 0);
+
+    // seek() échoue sur la lecture d'en-tête PUIS la restauration du curseur échoue à son tour.
+    fail_read.set(true);
+    assert_eq!(demux.seek(5_000_000), Err(DemuxError::Io(io::ErrorKind::Other)));
+
+    // L'état est marqué inutilisable : aucun appel ultérieur ne lit à une position incohérente ni ne panique.
+    assert_eq!(demux.next_packet(), Err(DemuxError::Io(io::ErrorKind::Other)));
+    assert_eq!(demux.seek(0), Err(DemuxError::Io(io::ErrorKind::Other)));
+}
+
+#[test]
+fn cf2c_3_given_cluster_taille_inconnue_suivi_cues_when_ouvert_then_ok_et_zero_lecture_offset_non_verifie() {
+    let info = make_info(1_000_000, 2_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &[0x01, 0x64, 0x00, 0x28],
+            width: 1280,
+            height: 720,
+            content_encodings: None,
+        }),
+    );
+
+    // Cluster de taille inconnue (ID 0x1F43B675, taille VINT 0xFF = inconnue) avec 2 paquets.
+    let mut unknown_cluster = vec![0x1F, 0x43, 0xB6, 0x75, 0xFF];
+    unknown_cluster.extend_from_slice(&ebml_uint(0xE7, 0));
+    unknown_cluster.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01])));
+    unknown_cluster.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 1000, 0x00, &[0x41, 0x02])));
+
+    // Cas A : SeekHead en tête pointant vers Cues situé APRÈS le Cluster de taille inconnue.
+    let sh_placeholder = 48usize;
+    let cluster_rel = (sh_placeholder + info.len() + tracks.len()) as u64;
+    let cues_rel = cluster_rel + unknown_cluster.len() as u64;
+
+    let mut sh_entry = ebml_elem(0x53AB, &0x1C53_BB6Bu32.to_be_bytes());
+    sh_entry.extend_from_slice(&ebml_uint(0x53AC, cues_rel));
+    let mut seekhead = ebml_elem(0x114D_9B74, &ebml_elem(0x4DBB, &sh_entry));
+    let pad = sh_placeholder - seekhead.len() - 2;
+    seekhead.push(0xEC);
+    seekhead.push((pad as u8) | 0x80);
+    seekhead.resize(sh_placeholder, 0);
+
+    let mut cp = ebml_uint(0xB3, 0);
+    let mut ctp = ebml_uint(0xF7, 1);
+    ctp.extend_from_slice(&ebml_uint(0xF1, cluster_rel));
+    cp.extend_from_slice(&ebml_elem(0xB7, &ctp));
+    let cues = ebml_elem(0x1C53_BB6B, &ebml_elem(0xBB, &cp));
+
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&seekhead);
+    seg.extend_from_slice(&info);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&unknown_cluster);
+    let cues_offset_in_seg = seg.len() as u64;
+    seg.extend_from_slice(&cues);
+
+    let hdr = ebml_header("matroska");
+    let seg_elem = ebml_elem(0x1853_8067, &seg);
+    let seg_header_len = (seg_elem.len() - seg.len()) as u64;
+    let cues_abs_start = hdr.len() as u64 + seg_header_len + cues_offset_in_seg;
+    let cues_abs_end = cues_abs_start + cues.len() as u64;
+
+    let mut mkv = hdr;
+    mkv.extend_from_slice(&seg_elem);
+
+    let reader = GuardedReader::new(mkv, cues_abs_start..cues_abs_end);
+    let demux = MkvDemuxer::open(reader).expect("MKV avec Cluster de taille inconnue + Cues doit s'ouvrir");
+    assert_eq!(demux.cues_count(), 0, "Cues après un Cluster de taille inconnue doit être ignoré");
+
+    // Vérifie 0 lecture dans la plage du Cues non vérifiable pendant open().
+    let reader_after_open = demux.into_inner();
+    assert!(!reader_after_open.touched_forbidden, "aucun octet du Cues non vérifiable ne doit être lu à l'ouverture");
+
+    // Rouvre pour vérifier lecture complète et seek cohérent.
+    let mut demux = MkvDemuxer::open(Cursor::new(reader_after_open.inner.into_inner()))
+        .expect("réouverture MKV Cluster taille inconnue");
+    let p1 = demux.next_packet().expect("1er paquet").expect("paquet 1");
+    let p2 = demux.next_packet().expect("2e paquet").expect("paquet 2");
+    assert_eq!((p1.pts_us, p2.pts_us), (0, 1_000_000));
+    assert_eq!(demux.next_packet().expect("fin de flux"), None);
+
+    // Seek sans Cues : revient au 1er Cluster connu avec discontinuité.
+    demux.seek(500_000).expect("seek sur 1er Cluster");
+    let after_seek = demux.next_packet().expect("paquet après seek").expect("paquet attendu");
+    assert_eq!(after_seek.pts_us, 0);
+    assert!(after_seek.discontinuity);
+
+    // Cas B : Cues en tête contenant un CuePoint vérifié (Cluster inconnu) et un CuePoint non vérifiable (2e Cluster).
+    let mut cluster2_body = ebml_uint(0xE7, 2000);
+    cluster2_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x03])));
+    let cluster2 = ebml_elem(0x1F43_B675, &cluster2_body);
+
+    let cues_placeholder = 96usize;
+    let c1_rel = (info.len() + tracks.len() + cues_placeholder) as u64;
+    let c2_rel = c1_rel + unknown_cluster.len() as u64;
+
+    let mut cp1 = ebml_uint(0xB3, 0);
+    let mut ctp1 = ebml_uint(0xF7, 1);
+    ctp1.extend_from_slice(&ebml_uint(0xF1, c1_rel));
+    cp1.extend_from_slice(&ebml_elem(0xB7, &ctp1));
+
+    let mut cp2 = ebml_uint(0xB3, 2000);
+    let mut ctp2 = ebml_uint(0xF7, 1);
+    ctp2.extend_from_slice(&ebml_uint(0xF1, c2_rel));
+    cp2.extend_from_slice(&ebml_elem(0xB7, &ctp2));
+
+    let mut cues_body = ebml_elem(0xBB, &cp1);
+    cues_body.extend_from_slice(&ebml_elem(0xBB, &cp2));
+    let mut cues_front = ebml_elem(0x1C53_BB6B, &cues_body);
+    let pad2 = cues_placeholder - cues_front.len() - 2;
+    cues_front.push(0xEC);
+    cues_front.push((pad2 as u8) | 0x80);
+    cues_front.resize(cues_placeholder, 0);
+
+    let mut seg2 = Vec::new();
+    seg2.extend_from_slice(&info);
+    seg2.extend_from_slice(&tracks);
+    seg2.extend_from_slice(&cues_front);
+    seg2.extend_from_slice(&unknown_cluster);
+    let c2_offset_in_seg = seg2.len() as u64;
+    seg2.extend_from_slice(&cluster2);
+
+    let hdr2 = ebml_header("matroska");
+    let seg2_elem = ebml_elem(0x1853_8067, &seg2);
+    let seg2_hdr_len = (seg2_elem.len() - seg2.len()) as u64;
+    let c2_abs_start = hdr2.len() as u64 + seg2_hdr_len + c2_offset_in_seg;
+    let c2_abs_end = c2_abs_start + cluster2.len() as u64;
+
+    let mut mkv2 = hdr2;
+    mkv2.extend_from_slice(&seg2_elem);
+
+    let reader2 = GuardedReader::new(mkv2, c2_abs_start..c2_abs_end);
+    let demux2 = MkvDemuxer::open(reader2).expect("MKV avec Cues mixtes vérifié/non vérifiable doit s'ouvrir");
+    assert_eq!(demux2.cues_count(), 1, "seul le CuePoint vérifié doit être retenu");
+    assert!(!demux2.into_inner().touched_forbidden, "aucune lecture sur le 2e Cluster non vérifiable à l'ouverture");
 }

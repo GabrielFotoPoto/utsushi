@@ -102,6 +102,8 @@ struct SegmentIndex {
     attachments_skipped: u32,
     /// Limite atteinte par le scan top-level (pour éviter un double comptage d'`Attachments`).
     scanned_end: u64,
+    /// Indique qu'un `Cluster` de taille inconnue a interrompu la cartographie avant `segment_end`.
+    has_unknown_cluster: bool,
 }
 
 struct ParsedVideoTrack {
@@ -268,6 +270,7 @@ pub struct MkvDemuxer<R> {
     current_cluster_ts: u64,
     pending_discontinuity: bool,
     at_eos: bool,
+    poisoned: Option<DemuxError>,
 }
 
 impl<R: Read + Seek> MkvDemuxer<R> {
@@ -350,6 +353,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         while sh_idx < seek_targets.extra_seekheads.len() {
             let target = seek_targets.extra_seekheads[sh_idx];
             sh_idx += 1;
+            if is_unverifiable_offset(&seg_index, target) {
+                continue;
+            }
             if visited_seekheads.contains(&target)
                 || lookup_top_level(&seg_index.top_level, target) != Some(ID_SEEK_HEAD)
             {
@@ -366,7 +372,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
 
         // Valide et complète Info, Tracks et Cues via SeekHead (liste blanche top_level avant lecture).
-        if let Some(pos) = seek_targets.info {
+        // Les offsets situés au-delà d'un Cluster de taille inconnue sont ignorés sans lecture.
+        if let Some(pos) = seek_targets.info
+            && !is_unverifiable_offset(&seg_index, pos)
+        {
             if lookup_top_level(&seg_index.top_level, pos) != Some(ID_INFO) {
                 return Err(DemuxError::MalformedData);
             }
@@ -379,7 +388,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 duration_ticks = dur;
             }
         }
-        if let Some(pos) = seek_targets.tracks {
+        if let Some(pos) = seek_targets.tracks
+            && !is_unverifiable_offset(&seg_index, pos)
+        {
             if lookup_top_level(&seg_index.top_level, pos) != Some(ID_TRACKS) {
                 return Err(DemuxError::MalformedData);
             }
@@ -390,7 +401,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
             }
         }
-        if let Some(pos) = seek_targets.cues {
+        if let Some(pos) = seek_targets.cues
+            && !is_unverifiable_offset(&seg_index, pos)
+        {
             if lookup_top_level(&seg_index.top_level, pos) != Some(ID_CUES) {
                 return Err(DemuxError::MalformedData);
             }
@@ -427,6 +440,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut cues = Vec::new();
         for rc in raw_cues {
             if seg_index.cluster_positions.binary_search(&rc.cluster_abs_pos).is_err() {
+                if is_unverifiable_offset(&seg_index, rc.cluster_abs_pos) {
+                    continue;
+                }
                 return Err(DemuxError::MalformedData);
             }
             if rc.track == track.track_number {
@@ -462,6 +478,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             current_cluster_ts: 0,
             pending_discontinuity: false,
             at_eos: first_cluster_pos.is_none(),
+            poisoned: None,
         })
     }
 
@@ -482,6 +499,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
 
     /// Lit le paquet vidéo suivant dans l'ordre du conteneur. Renvoie `Ok(None)` en fin de flux.
     pub fn next_packet(&mut self) -> Result<Option<DemuxPacket>, DemuxError> {
+        if let Some(err) = self.poisoned {
+            return Err(err);
+        }
         if self.at_eos {
             return Ok(None);
         }
@@ -568,8 +588,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     }
 
     /// Repositionne le démultiplexeur via `Cues` sur l'image clé la plus proche `<= target_us`.
-    /// En cas de refus ou d'erreur, l'état de lecture et la position du curseur restent inchangés.
+    /// En cas de refus ou d'erreur, l'état de lecture et la position du curseur restent inchangés ;
+    /// si la restauration du curseur échoue, le démultiplexeur est marqué inutilisable.
     pub fn seek(&mut self, target_us: i64) -> Result<(), DemuxError> {
+        if let Some(err) = self.poisoned {
+            return Err(err);
+        }
         let idx = self.cues.partition_point(|c| c.pts_us <= target_us);
         let target_pos = if idx > 0 {
             self.cues[idx - 1].cluster_abs_pos
@@ -599,7 +623,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let (end, unknown_size) = match res {
             Ok(v) => v,
             Err(e) => {
-                let _ = self.cursor.seek_to(saved_pos);
+                if let Err(restore_err) = self.cursor.seek_to(saved_pos) {
+                    self.poisoned = Some(restore_err);
+                    self.current_cluster_end = None;
+                    self.current_cluster_unknown_size = false;
+                    return Err(restore_err);
+                }
                 return Err(e);
             }
         };
@@ -719,6 +748,10 @@ fn lookup_top_level(top_level: &[(u64, u32)], pos: u64) -> Option<u32> {
     top_level.binary_search_by_key(&pos, |&(p, _)| p).ok().map(|i| top_level[i].1)
 }
 
+fn is_unverifiable_offset(seg_index: &SegmentIndex, pos: u64) -> bool {
+    seg_index.has_unknown_cluster && pos >= seg_index.scanned_end
+}
+
 /// Parcourt de façon bornée les en-têtes des éléments de premier niveau du `Segment` en sautant
 /// tous les corps par leur taille (CF2c-3 : aucun octet du corps d'`Attachments` n'est jamais lu).
 fn scan_segment_top_level<R: Read + Seek>(
@@ -744,12 +777,13 @@ fn scan_segment_top_level<R: Read + Seek>(
                 cluster_positions.push(elem_start);
                 if size.is_none() {
                     // Cluster de taille inconnue : impossible de sauter son corps sans lire son contenu.
-                    // Tout offset SeekHead/Cue au-delà sera absent de la carte et refusé sans lecture.
+                    // Les offsets SeekHead/Cue au-delà de `scanned_end` seront ignorés sans lecture.
                     return Ok(SegmentIndex {
                         top_level,
                         cluster_positions,
                         attachments_skipped,
                         scanned_end: cursor.pos,
+                        has_unknown_cluster: true,
                     });
                 }
                 let end = cursor.resolve_end(size, segment_end, false)?;
@@ -781,7 +815,13 @@ fn scan_segment_top_level<R: Read + Seek>(
         }
     }
 
-    Ok(SegmentIndex { top_level, cluster_positions, attachments_skipped, scanned_end: cursor.pos })
+    Ok(SegmentIndex {
+        top_level,
+        cluster_positions,
+        attachments_skipped,
+        scanned_end: cursor.pos,
+        has_unknown_cluster: false,
+    })
 }
 
 /// Inspecte de manière bornée l'en-tête du premier bloc vidéo à partir du premier `Cluster`
