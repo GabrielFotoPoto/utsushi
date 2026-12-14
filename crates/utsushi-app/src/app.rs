@@ -50,6 +50,7 @@ use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
+use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -58,6 +59,8 @@ const BAR_MARGIN: f32 = 24.0;
 const IDLE_POLL: Duration = Duration::from_millis(200);
 /// Un second fichier déposé presque en même temps que le premier est ignoré (un seul fichier à la fois).
 const DROP_WINDOW: Duration = Duration::from_millis(400);
+/// Sondage du débit vidéo (2.16, C74) : mis à jour chaque seconde tant que l'indicateur est actif.
+const BITRATE_POLL: Duration = Duration::from_secs(1);
 
 /// Le thème intégré qui correspond au choix enregistré (C22).
 pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
@@ -253,7 +256,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, command, mut data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
@@ -286,6 +289,19 @@ fn build(setup: Setup) -> Result<(), StartError> {
     )
     .map_err(|e| StartError::Engine(e.to_string()))?;
 
+    let smtc = Smtc::try_init(
+        || {
+            WindowsSmtc::new(main_hwnd, |command| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.on_media_command(command);
+                    }
+                });
+            })
+        },
+        || data.smtc_unavailable(),
+    );
+
     let app = Rc::new(App {
         main,
         main_hwnd,
@@ -296,6 +312,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
+        bitrate_timer: Timer::default(),
         model: RefCell::new(Model::new(table)),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
@@ -304,6 +321,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         data: RefCell::new(data),
         current: RefCell::default(),
         file: RefCell::default(),
+        file_excluded: Cell::new(false),
         pending: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -323,6 +341,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         fullscreen_on_start: Cell::new(fullscreen_on_start),
         instance: RefCell::new(None),
         instance_closing: Arc::new(AtomicBool::new(false)),
+        smtc: RefCell::new(smtc),
     });
     app.wire(Rc::downgrade(&app));
     app.apply_window_level();
@@ -411,6 +430,8 @@ struct App {
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
+    /// Sondage du débit vidéo, une fois par seconde tant que l'indicateur est actif (2.16, C74).
+    bitrate_timer: Timer,
     model: RefCell<Model>,
     engine: RefCell<Option<Engine>>,
     video: RefCell<Option<VideoWindow>>,
@@ -445,6 +466,10 @@ struct App {
     instance: RefCell<Option<Server>>,
     /// Levé dès que la fermeture commence : le serveur cesse d'attendre l'interface (qui, elle, attend sa fin).
     instance_closing: Arc<AtomicBool>,
+    /// Contrôles multimédia système Windows (sous-lot 2.10).
+    smtc: RefCell<Option<Smtc>>,
+    /// Résultat du filtre d'exclusion pour le fichier affiché, calculé à l'ouverture (pas à chaque position).
+    file_excluded: Cell<bool>,
 }
 
 impl App {
@@ -499,11 +524,28 @@ impl App {
                 }
             }
         });
+        self.main.on_choose_rate({
+            let weak = weak.clone();
+            move |rate| {
+                if let Some(app) = with_app(&weak) {
+                    let effects = app.model.borrow_mut().set_rate(rate);
+                    app.apply(effects);
+                }
+            }
+        });
         self.main.on_goto_submit({
             let weak = weak.clone();
             move |text| {
                 if let Some(app) = with_app(&weak) {
                     app.on_goto_submit(&text);
+                }
+            }
+        });
+        self.main.on_end_choice_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_end_choice_pick(index);
                 }
             }
         });
@@ -584,6 +626,21 @@ impl App {
         self.apply(effects);
     }
 
+    /// Commande reçue des contrôles multimédia système (2.10, C97 à C100).
+    fn on_media_command(&self, command: MediaCommand) {
+        if self.data.borrow().is_private() || self.file_excluded.get() {
+            return;
+        }
+        let action = {
+            let model = self.model.borrow();
+            resolve_action(command, model.has_video(), model.is_playing(), model.is_ended())
+        };
+        if let Some(action) = action {
+            let effects = self.model.borrow_mut().perform(action);
+            self.apply(effects);
+        }
+    }
+
     fn on_seek(&self, target_us: i64) {
         let effects = self.model.borrow_mut().seek_absolute(target_us);
         self.apply(effects);
@@ -592,6 +649,12 @@ impl App {
     /// Entrée ou « Aller » dans la boîte « Aller à un temps » : le modèle lit la saisie (C78, C79).
     fn on_goto_submit(&self, text: &str) {
         let effects = self.model.borrow_mut().submit_goto(text);
+        self.apply(effects);
+    }
+
+    /// Clic sur une option du choix de fin (2.5, maquette 3d) : même chemin que les touches, par le modèle.
+    fn on_end_choice_pick(&self, index: i32) {
+        let effects = self.model.borrow_mut().pick_end_choice(usize::try_from(index).unwrap_or(0));
         self.apply(effects);
     }
 
@@ -623,9 +686,11 @@ impl App {
     fn apply(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
+                Effect::StepFrame => self.send(EngineCommand::StepFrame),
                 Effect::Seek { target_us, serial } => self.send(EngineCommand::Seek { target_us, serial }),
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::OpenPreferences => {
@@ -642,6 +707,8 @@ impl App {
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
                 Effect::CloseFile => self.close_file(),
+                Effect::Quit => self.quit(),
+                Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
             }
         }
         self.refresh();
@@ -683,6 +750,7 @@ impl App {
         // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
         self.leave_current();
         self.file.borrow_mut().opening();
+        self.file_excluded.set(false);
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
             let effects = model.opening();
@@ -756,7 +824,9 @@ impl App {
     fn close_file(&self) {
         self.leave_current();
         self.file.borrow_mut().closed();
+        self.file_excluded.set(false);
         self.pending.borrow_mut().take();
+        self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
         let effects = self.model.borrow_mut().closed();
         self.set_notice(None, None);
@@ -794,21 +864,32 @@ impl App {
                     engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
                 }
             }
-            Event::Position { us, serial } => self.model.borrow_mut().position(us, serial),
+            Event::Position { us, serial } => effects.extend(self.model.borrow_mut().position(us, serial)),
+            Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
             Event::Ended => {
-                self.model.borrow_mut().ended();
-                self.leave_current();
+                let ended = self.model.borrow_mut().ended();
+                // Boucle du fichier (C59) : le fichier n'est pas quitté, sa reprise n'est pas enregistrée.
+                if self.model.borrow().is_ended() {
+                    self.leave_current();
+                }
+                effects.extend(ended);
             }
             Event::Failed(error) => {
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
+                self.file_excluded.set(false);
                 self.pending.borrow_mut().take();
                 // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
                 self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
             }
+            // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
+            Event::Bitrate(value) if self.model.borrow().is_bitrate_shown() => {
+                self.show_osd(OsdMessage::debit(value));
+            }
+            Event::Bitrate(_) => {}
         }
         self.apply(effects);
     }
@@ -822,9 +903,15 @@ impl App {
         let path = self.pending.borrow_mut().take()?;
         let target = self.data.borrow_mut().on_started(&path, duration_us, unix_now());
         self.file.borrow_mut().started(path.clone());
+        self.refresh_file_excluded();
         *self.current.borrow_mut() = Some(path);
         self.sync_data();
         target
+    }
+
+    fn refresh_file_excluded(&self) {
+        let excluded = self.file.borrow().path().is_some_and(|path| self.data.borrow().is_excluded(path));
+        self.file_excluded.set(excluded);
     }
 
     /// On quitte le fichier courant (autre fichier, fin du flux, fermeture) : sa position est gardée ou oubliée.
@@ -995,6 +1082,7 @@ impl App {
     fn after_exclusion(&self, note: ExclusionNote) {
         self.excluded_note.set(note);
         self.note.set(PanelNote::None);
+        self.refresh_file_excluded();
         self.sync_data();
     }
 
@@ -1096,6 +1184,8 @@ impl App {
             .collect();
         main.set_recents(ModelRc::new(VecModel::from(rows)));
         *self.recent_paths.borrow_mut() = items.into_iter().map(|item| item.path).collect();
+        drop(data);
+        self.sync_smtc();
     }
 
     // --- Affichage ------------------------------------------------------------------------------------------------------
@@ -1125,18 +1215,35 @@ impl App {
         let right_text = model.right_time_text();
         main.set_duration_text(right_text.as_str().into());
         main.set_remaining(model.remaining());
+        main.set_rate(model.rate);
+        main.set_requested_rate(model.requested_rate);
         main.set_goto_open(model.goto_open());
         main.set_goto_duration_text(format_time(duration).into());
         let goto_error = model.goto_error();
         main.set_goto_error_code(goto_error.map_or(0, |error| error.kind.code()));
         main.set_goto_error_input(goto_error.map_or("", |error| error.input.as_str()).into());
         main.set_status(model.status().code());
+        // Boucles et action de fin (2.5) : les temps sont formats ici, l'interface les met en phrase.
+        main.set_marker_a_seconds(model.marker_a_us().map_or(-1.0, seconds));
+        main.set_marker_b_seconds(model.marker_b_us().map_or(-1.0, seconds));
+        main.set_marker_a_text(format_time(model.marker_a_us().unwrap_or(0)).into());
+        main.set_marker_b_text(format_time(model.marker_b_us().unwrap_or(0)).into());
+        let marker_error = model.marker_error();
+        main.set_marker_error_code(marker_error.map_or(0, |error| error.kind.code()));
+        main.set_marker_error_b_text(format_time(marker_error.map_or(0, |error| error.b_us)).into());
+        main.set_marker_error_ref_text(format_time(marker_error.map_or(0, |error| error.ref_us)).into());
+        main.set_file_loop(model.file_loop());
+        main.set_end_action(model.end_action().code());
+        main.set_end_choice_open(model.end_choice_open());
+        main.set_end_choice_index(i32::try_from(model.end_choice_index()).unwrap_or(0));
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.set_playing(model.is_playing());
             bar.set_position_seconds(seconds(position));
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
             bar.set_duration_text(right_text.as_str().into());
+            bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
+            bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
         }
         main.set_prefs_open(model.preferences_open());
         let covered = model.preferences_open() || model.notice_shown();
@@ -1151,6 +1258,25 @@ impl App {
             }
         }
         self.guard.borrow_mut().update(model.is_playing());
+        drop(model);
+        self.sync_smtc();
+    }
+
+    fn sync_smtc(&self) {
+        let mut slot = self.smtc.borrow_mut();
+        let Some(smtc) = slot.as_mut() else { return };
+        let data = self.data.borrow();
+        let model = self.model.borrow();
+        let title = self.main.global::<Texts>().get_smtc_title();
+        let snapshot = compute_snapshot(
+            data.is_private(),
+            self.file_excluded.get(),
+            model.has_video(),
+            model.is_playing(),
+            model.is_ended(),
+            &title,
+        );
+        smtc.apply(&snapshot);
     }
 
     /// Note sur la matrice de couleur devinée (C5) : le nom de la matrice et le nombre de lignes, ou rien.
@@ -1475,6 +1601,22 @@ impl App {
         }
     }
 
+    /// Démarre ou arrête le sondage du débit (2.16, C74) : désactivé, aucune commande n'est plus envoyée (aucun
+    /// coût mesurable). Une demande immédiate évite d'attendre la première seconde.
+    fn set_bitrate_polling(&self, on: bool) {
+        if on {
+            self.send(EngineCommand::Stats);
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+            self.bitrate_timer.start(TimerMode::Repeated, BITRATE_POLL, move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.send(EngineCommand::Stats);
+                }
+            });
+        } else {
+            self.bitrate_timer.stop();
+        }
+    }
+
     fn hide_overlay(&self) {
         if let Some(overlay) = self.overlay.borrow().as_ref() {
             overlay.set_message(None);
@@ -1508,6 +1650,14 @@ impl App {
 
     // --- Fermeture --------------------------------------------------------------------------------------------------------------
 
+    /// Action de fin « quitter le lecteur » (2.5, C60) : fermeture normale, même chemin que le bouton de fermeture
+    /// de la fenêtre (position retenue, moteur arrêté, ressources libérées).
+    fn quit(&self) {
+        self.remember_window();
+        self.shutdown();
+        let _ = slint::quit_event_loop();
+    }
+
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
@@ -1517,10 +1667,12 @@ impl App {
         self.leave_current();
         self.idle_timer.stop();
         self.osd_timer.stop();
+        self.bitrate_timer.stop();
         if let Some(engine) = self.engine.borrow_mut().take() {
             engine.shutdown();
         }
         self.guard.borrow_mut().update(false);
+        self.smtc.borrow_mut().take();
         self.overlay.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();

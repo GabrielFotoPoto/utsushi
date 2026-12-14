@@ -10,10 +10,10 @@ mod commun;
 
 use std::time::{Duration, Instant};
 
-use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
-use utsushi_ipc::{ColorMatrix, SeekMode};
+use commun::{Outcome, Player, ProcessStats, Step, WAIT, default_luid, run_to_outcome, video};
+use utsushi_ipc::{ColorMatrix, Message, SeekMode};
 use utsushi_media::synth::{Matrix, Spec, VideoCodec};
-use utsushi_process::Timeouts;
+use utsushi_process::{Event, Timeouts};
 
 fn quick() -> Timeouts {
     Timeouts {
@@ -502,4 +502,182 @@ fn given_a_plain_file_when_decoded_then_the_pool_has_no_rotation_and_square_pixe
     let pool = player.expect_pool();
     assert_eq!(pool.rotation, utsushi_ipc::Rotation::Deg0);
     assert!(pool.sar.is_none_or(|sar| sar.num == sar.den), "{:?}", pool.sar);
+}
+
+// --- 2.9 : image par image (`Step`, C66, C67, C69) -------------------------------------------------------
+
+/// C66 (côté décodeur). GIVEN une lecture ouverte WHEN `Step` est envoyé 10 fois THEN le décodeur livre une image à la
+/// fois (puis se tait tant qu'aucun `Step` suivant n'arrive), consécutives, sans saut ni doublon (`pts` strictement
+/// croissants).
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_stepped_decoder_when_step_is_sent_ten_times_then_one_consecutive_frame_comes_per_step() {
+    use utsushi_ipc::Message;
+    let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 60);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    // Premier `Step` : les quelques images déjà décodées avant qu'il n'arrive sont rendues ; le décodeur s'arrête.
+    player.child.send(Message::Step { epoch: player.epoch }).expect("premier Step");
+    let mut seen = Vec::new();
+    while let Some(event) = player.child.next_event(Duration::from_millis(300)) {
+        match event {
+            utsushi_process::Event::Message(Message::FrameReady { epoch, slot, fence_val, pts_us }) => {
+                player.check_frame(slot, fence_val, pts_us, &spec, Matrix::Bt709);
+                seen.push(pts_us);
+                player.release(epoch, slot, fence_val);
+            }
+            other => panic!("événement inattendu avant la halte : {other:?}"),
+        }
+    }
+    assert!(!seen.is_empty() && seen.len() <= 6, "images avant la halte : {}", seen.len());
+    // Les emplacements sont libres, mais rien n'arrive sans `Step`.
+    assert!(player.child.next_event(Duration::from_millis(400)).is_none(), "le décodeur ne doit plus avancer seul");
+
+    let base = seen.len();
+    for i in 0..10 {
+        player.child.send(Message::Step { epoch: player.epoch }).expect("Step");
+        let (epoch, slot, fence, pts) = expect_frame(&mut player);
+        player.check_frame(slot, fence, pts, &spec, Matrix::Bt709);
+        seen.push(pts);
+        player.release(epoch, slot, fence);
+        // Aucune seconde image ne suit ce `Step`, bien que tous les emplacements soient libres.
+        assert!(
+            player.child.next_event(Duration::from_millis(200)).is_none(),
+            "pas {i} : plus d'une image livrée pour un seul Step"
+        );
+    }
+    assert_eq!(seen.len(), base + 10);
+    for (index, pts) in seen.iter().copied().enumerate() {
+        assert!(pts.abs_diff(spec.frame_time_us(index as u32)) < 500, "image {index} : pts {pts}");
+    }
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "horodatages non strictement croissants : {seen:?}");
+}
+
+/// C67 (côté décodeur). GIVEN la fin du flux atteinte (`Eos`) WHEN `Step` est répété THEN le décodeur reste silencieux,
+/// sans erreur ni second `Eos`.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_the_end_of_the_stream_when_step_is_repeated_then_nothing_comes_and_no_error_is_raised() {
+    use utsushi_ipc::Message;
+    let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    assert_eq!(player.play_to_end(&spec, Matrix::Bt709).len(), 30);
+    for _ in 0..3 {
+        player.child.send(Message::Step { epoch: player.epoch }).expect("Step après Eos");
+    }
+    assert!(player.child.next_event(Duration::from_millis(400)).is_none(), "rien après Eos");
+    assert!(player.child.is_running());
+}
+
+/// C69 (côté décodeur). GIVEN un `Step` d'une époque différente de l'époque courante (par exemple en cours de seek)
+/// WHEN le décodeur le lit THEN il le rejette (`Error(Internal)`) et s'arrête.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_step_with_a_mismatched_epoch_when_read_by_the_decoder_then_it_is_rejected_and_the_child_stops() {
+    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use utsushi_ipc::{ErrorCode, Message, Role, read_message, write_message};
+    use windows::Win32::Foundation::{DuplicateHandle, GENERIC_READ, HANDLE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 30);
+    let file = std::fs::File::open(video(spec)).expect("vidéo");
+    let mut child = Command::new(commun::decoder_exe())
+        .args(["--luid", &format!("{:x}", default_luid())])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("lancement");
+    // Dupliquer la poignée en lecture seule dans le fils (sans l'automate du principal, qui bloquerait déjà le Step).
+    let remote = unsafe {
+        let me = GetCurrentProcess();
+        let target = HANDLE(child.as_raw_handle());
+        let mut out = HANDLE::default();
+        DuplicateHandle(me, HANDLE(file.as_raw_handle()), target, &mut out, GENERIC_READ.0, false, Default::default())
+            .expect("DuplicateHandle");
+        out.0 as usize as u64
+    };
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_message(&mut input, &Message::Hello { role: Role::Main }).unwrap();
+    assert_eq!(read_message(&mut output).unwrap(), Some(Message::Hello { role: Role::Decode }));
+    write_message(&mut input, &Message::Open { epoch: 1, file_handle: remote, start_us: 0 }).unwrap();
+    assert!(matches!(read_message(&mut output).unwrap(), Some(Message::PoolInit(_))));
+    // Époque 2 sans `Seek` (comme un `Step` hors séquence par rapport au seek) : rejeté par le décodeur.
+    write_message(&mut input, &Message::Step { epoch: 2 }).unwrap();
+    input.flush().unwrap();
+    loop {
+        match read_message(&mut output).unwrap() {
+            Some(Message::FrameReady { .. }) => {}
+            Some(Message::Error { code }) => {
+                assert_eq!(code, ErrorCode::Internal);
+                break;
+            }
+            other => panic!("Error(Internal) attendu, reçu {other:?}"),
+        }
+    }
+    let status = child.wait().expect("arrêt du fils");
+    assert_eq!(status.code(), Some(1));
+}
+
+// --- 2.16 : indicateur de débit (C74, C75) ---------------------------------------------------------
+
+/// Attend la réponse à un `Stats` envoyé à l'époque `epoch`, en rendant au passage les images reçues entre-temps
+/// (le décodeur continue de décoder : rien ne garantit que la réponse arrive avant la prochaine image). Renvoie
+/// le débit et le nombre d'images ainsi rendues, à ajouter au compte d'un `play_to_end` qui suit.
+fn expect_stats_reply(player: &mut Player, epoch: u32) -> (u32, usize) {
+    let end = Instant::now() + WAIT;
+    let mut skipped = 0;
+    while Instant::now() < end {
+        match player.child.next_event(Duration::from_millis(200)) {
+            Some(Event::Message(Message::StatsReply { epoch: got, video_bitrate_bps })) => {
+                assert_eq!(got, epoch, "époque de la réponse");
+                return (video_bitrate_bps, skipped);
+            }
+            Some(Event::Message(Message::FrameReady { epoch, slot, fence_val, .. })) => {
+                player.release(epoch, slot, fence_val);
+                skipped += 1;
+            }
+            other => panic!("StatsReply attendue, reçu {other:?}"),
+        }
+    }
+    panic!("aucune StatsReply en {WAIT:?}");
+}
+
+/// C74. GIVEN une lecture en cours WHEN le principal demande les statistiques THEN le décodeur répond (le débit
+/// moyen déclaré par l'encodeur de synthèse, non nul) sans s'arrêter, et la lecture continue normalement après.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_running_decode_when_stats_is_requested_then_a_reply_comes_and_decoding_continues() {
+    let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+    let (bitrate, skipped) = expect_stats_reply(&mut player, 1);
+    assert!(bitrate > 0, "l'encodeur H.264 de synthèse déclare un débit moyen");
+    let seen = player.play_to_end(&spec, Matrix::Bt709).len();
+    assert_eq!(skipped + seen, spec.frames as usize, "la lecture continue sans perdre ni dédoubler d'image");
+}
+
+/// C74. GIVEN un flux avec un débit déclaré WHEN les statistiques sont demandées plusieurs fois THEN chaque
+/// réponse redit le même débit (c'est une valeur du conteneur, pas une mesure instantanée recalculée à chaque
+/// fois). Non vérifié ici : le cas « inconnu » (`0`, C75), le générateur de synthèse ne produisant que des fichiers
+/// dont le débit moyen est déclaré.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_a_declared_bitrate_when_stats_is_requested_repeatedly_then_always_the_same() {
+    let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30);
+    let mut player = Player::open(&video(spec), default_luid(), 0, quick());
+    player.expect_pool();
+    player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+    let (first, _) = expect_stats_reply(&mut player, 1);
+    assert!(first > 0);
+    for _ in 0..2 {
+        player.child.send(Message::Stats { epoch: 1 }).expect("Stats");
+        let (bitrate, _) = expect_stats_reply(&mut player, 1);
+        assert_eq!(bitrate, first);
+    }
 }

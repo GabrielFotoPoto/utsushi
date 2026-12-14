@@ -76,6 +76,8 @@ Tout se fait au clavier ; aucune lettre seule n'est liée (pour ne pas déclench
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |
+| `Ctrl+Maj+Haut` / `Ctrl+Maj+Bas` | Vitesse vidéo suivante ou précédente, de 0,25x à 4x. Le bouton Vitesse donne accès aux neuf valeurs. |
+| `Ctrl+Maj+Entrée` | Retour à 1x. Chaque ouverture de fichier rétablit aussi 1x. |
 | `Ctrl+T` | « Aller à un temps » (`mm:ss` ou `h:mm:ss`, `Entrée` valide, `Échap` annule) ; la lecture continue |
 | `Ctrl+Maj+T` | durée ou temps restant |
 | `Ctrl+Page suiv.`, `Ctrl+Page préc.` | fichier suivant, précédent du même dossier (ordre naturel : 2, 3, 10 ; sans boucle) |

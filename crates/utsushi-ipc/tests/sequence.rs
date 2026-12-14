@@ -128,6 +128,7 @@ fn attendu_reception(peer: Peer, etat: State, kind: Kind) -> Attendu {
         Kind::Probe if peer == Peer::Analyze && etat == State::AwaitProbe => Accepte,
         Kind::PoolInit if peer == Peer::Decode && etat == State::AwaitPoolInit => Accepte,
         Kind::FrameReady | Kind::Eos if peer == Peer::Decode && etat == State::Streaming => Accepte,
+        Kind::StatsReply if peer == Peer::Decode && matches!(etat, State::Streaming | State::EndOfStream) => Accepte,
         _ => HorsSequence,
     }
 }
@@ -182,7 +183,7 @@ fn given_chaque_etat_when_chaque_message_est_envoye_ou_recu_then_seules_les_tran
             }
         }
     }
-    assert_eq!(transitions, 2 * 12 * (7 + 6));
+    assert_eq!(transitions, 2 * 13 * (7 + 6));
 }
 
 // ---- Déroulement nominal ----------------------------------------------------------------------
@@ -468,8 +469,10 @@ fn given_un_message_reserve_when_l_epoque_est_perimee_ou_la_lecture_pas_commence
     let mut s = decodeur();
     assert_eq!(s.send(&Message::Step { epoch: 0 }), Err(IpcError::EpochMismatch { expected: 1, got: 0 }));
     assert_eq!(s.send(&Message::Stats { epoch: 2 }), Err(IpcError::EpochMismatch { expected: 1, got: 2 }));
-    let mut s = session_en(Peer::Decode, State::AwaitPoolInit);
-    assert!(matches!(s.send(&Message::Step { epoch: 1 }), Err(IpcError::OutOfSequence { .. })));
+    for state in [State::AwaitMainHello, State::AwaitPeerHello, State::Idle, State::AwaitPoolInit] {
+        let mut s = session_en(Peer::Decode, state);
+        assert!(matches!(s.send(&Message::Step { epoch: 1 }), Err(IpcError::OutOfSequence { .. })), "{state:?}");
+    }
 }
 
 #[test]
@@ -481,6 +484,30 @@ fn given_un_message_reserve_venu_du_fils_when_recu_then_refuse_par_direction() {
         assert_eq!(s.receive(&msg), Err(IpcError::WrongDirection(msg.kind())));
         assert_eq!(s.state(), State::Closed);
     }
+}
+
+// ---- StatsReply (2.16) -------------------------------------------------------------------------
+
+#[test]
+fn given_une_reponse_de_stats_when_la_lecture_est_en_cours_sous_l_epoque_courante_then_livree() {
+    let mut s = decodeur();
+    assert_eq!(s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000 }), Ok(Verdict::Deliver));
+    assert_eq!(s.state(), State::Streaming, "ne change pas l'état");
+}
+
+#[test]
+fn given_une_reponse_de_stats_when_l_epoque_est_perimee_then_jetee_sans_fermer_la_session() {
+    let mut s = decodeur();
+    s.send(&seek(2)).unwrap();
+    assert_eq!(s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 0 }), Ok(Verdict::Stale));
+    assert_eq!(s.state(), State::Streaming);
+}
+
+#[test]
+fn given_une_reponse_de_stats_when_envoyee_par_le_principal_then_refusee_par_direction() {
+    let mut s = decodeur();
+    let msg = Message::StatsReply { epoch: 1, video_bitrate_bps: 0 };
+    assert_eq!(s.send(&msg), Err(IpcError::WrongDirection(msg.kind())));
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn given_une_longueur_nulle_when_lue_then_refusee() {
 
 #[test]
 fn given_une_etiquette_inconnue_when_lue_then_refusee() {
-    for tag in [0u8, 13, 14, 100, 255] {
+    for tag in [0u8, 14, 15, 100, 255] {
         assert_eq!(lire(&trame_brute(tag, &[0, 0, 0, 0])), Err(IpcError::UnknownTag(tag)));
     }
 }
