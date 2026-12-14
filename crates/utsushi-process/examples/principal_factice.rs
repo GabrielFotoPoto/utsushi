@@ -16,6 +16,7 @@ fn main() {
         args: vec!["--mode".into(), "idle".into(), "--role".into(), "decode".into()],
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     let first = supervisor.spawn(&spec, Peer::Decode, Timeouts::default()).expect("fils 1");
     let second = supervisor.spawn(&spec, Peer::Decode, Timeouts::default()).expect("fils 2");

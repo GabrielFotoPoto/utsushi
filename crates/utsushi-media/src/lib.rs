@@ -68,8 +68,10 @@ impl Drop for Runtime {
     }
 }
 
-/// Arguments du processus : `--luid <hexadécimal>` (obligatoire), `--diag <fichier>` (optionnel) et
-/// `--packet-channel` (mode canal de paquets v1 F.2a sur l'entrée standard).
+/// Arguments du processus : `--luid <hexadécimal>` (obligatoire), `--packet-channel` (mode canal de paquets v1
+/// F.2a sur l'entrée standard, confiné en AppContainer `utsushi.decode`) et, sous la fonctionnalité de développement
+/// `dev-diag` uniquement (absente du binaire livré, CD12), `--diag <fichier>` (une ligne de diagnostic sans chemin ni
+/// nom de la vidéo ajoutée au fichier quand le décodeur échoue).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub luid: u64,
@@ -80,7 +82,11 @@ pub struct Args {
 /// Lit les arguments ; tout ce qui n'est pas connu est refusé (le principal est le seul à lancer ce processus).
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'static str> {
     let mut args = args.into_iter();
-    let (mut luid, mut diag, mut packet_channel) = (None, None, false);
+    let (mut luid, mut packet_channel) = (None, false);
+    #[cfg(feature = "dev-diag")]
+    let mut diag = None;
+    #[cfg(not(feature = "dev-diag"))]
+    let diag = None;
     while let Some(name) = args.next() {
         match name.as_str() {
             "--packet-channel" => packet_channel = true,
@@ -89,6 +95,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'sta
                 let digits = !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_hexdigit());
                 luid = Some(u64::from_str_radix(&value, 16).ok().filter(|_| digits).ok_or("bad --luid")?);
             }
+            #[cfg(feature = "dev-diag")]
             "--diag" => {
                 let value = args.next().ok_or("missing value")?;
                 diag = Some(std::path::PathBuf::from(value));
@@ -133,9 +140,16 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "dev-diag")]
     #[test]
     fn given_a_diag_file_when_parsed_then_it_is_kept() {
         let args = parse(&["--luid", "1", "--diag", "d.txt"]).unwrap();
         assert_eq!(args.diag.as_deref(), Some(std::path::Path::new("d.txt")));
+    }
+
+    #[cfg(not(feature = "dev-diag"))]
+    #[test]
+    fn given_a_diag_file_without_dev_feature_when_parsed_then_refused() {
+        assert!(parse(&["--luid", "1", "--diag", "d.txt"]).is_err());
     }
 }

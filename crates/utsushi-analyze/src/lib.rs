@@ -25,6 +25,9 @@
 
 #[cfg(feature = "corpus")]
 pub mod corpus;
+#[cfg(feature = "corpus")]
+pub mod corpus_mkv;
+pub mod demux;
 mod error;
 pub mod limits;
 mod probe;

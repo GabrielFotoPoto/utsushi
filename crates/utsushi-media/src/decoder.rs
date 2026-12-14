@@ -40,6 +40,8 @@ pub struct Config {
 
 /// Ajoute au fichier `path` une ligne de diagnostic (code, endroit, `HRESULT` ; jamais de chemin ni de nom).
 /// Écrite **avant** l'annonce d'`Error` : le principal tue le fils dès qu'il la lit.
+/// Compilée uniquement sous la fonctionnalité de développement `dev-diag` (CD12).
+#[cfg(feature = "dev-diag")]
 fn write_diag(path: &std::path::Path, fail: &Fail) {
     use std::io::Write as _;
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -103,9 +105,12 @@ pub fn run(
     let mut decoder = Decoder { output, input: spawn_reader(input), luid: config.luid, active: None };
     let result = decoder.serve();
     if let Err(Exit::Failed(fail)) = &result {
+        #[cfg(feature = "dev-diag")]
         if let Some(path) = diag {
             write_diag(path, fail);
         }
+        #[cfg(not(feature = "dev-diag"))]
+        let _ = diag;
         // Au mieux : si le tube est déjà fermé, le principal sait déjà.
         let _ = write_message(decoder.output, &Message::Error { code: fail.code });
     }
@@ -360,5 +365,35 @@ mod tests {
         assert_eq!(discard_threshold(SeekMode::Precise, 90_000_000), 90_000_000);
         assert_eq!(discard_threshold(SeekMode::Keyframe, 90_000_000), i64::MIN);
         assert!((-7_000_000..=7_000_000).all(|pts| pts >= discard_threshold(SeekMode::Keyframe, 5)));
+    }
+
+    #[cfg(feature = "dev-diag")]
+    #[test]
+    fn cd6_diag_file_output_never_contains_username_or_paths() {
+        let diag_path = std::env::temp_dir().join(format!("ZZ-TEST-cd6-diag-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&diag_path);
+        let fail = Fail {
+            code: ErrorCode::DecoderFailed,
+            at: "read_sample",
+            hresult: Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult().0),
+        };
+        write_diag(&diag_path, &fail);
+        let content = std::fs::read_to_string(&diag_path).expect("lecture --diag");
+        let _ = std::fs::remove_file(&diag_path);
+
+        assert!(content.contains("code=DecoderFailed"), "CD6 : champ code attendu dans --diag");
+        assert!(content.contains("at=read_sample"), "CD6 : champ at attendu dans --diag");
+        assert!(!content.contains('\\'), "CD6 : separateur de chemin dans --diag");
+        assert!(!content.contains(":/"), "CD6 : chemin dans --diag");
+
+        let lower = content.to_ascii_lowercase();
+        for var in ["USERNAME", "LOCALAPPDATA", "USERPROFILE"] {
+            if let Ok(val) = std::env::var(var) {
+                let needle = val.to_ascii_lowercase();
+                if !needle.is_empty() {
+                    assert!(!lower.contains(&needle), "CD6 : fuite d'environnement dans la sortie --diag");
+                }
+            }
+        }
     }
 }

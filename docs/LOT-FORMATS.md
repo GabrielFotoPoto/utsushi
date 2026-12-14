@@ -1,6 +1,6 @@
 # Lot formats : cadrage (conteneurs, codecs vidéo et audio)
 
-Statut : **cadrage validé** (2026-12-13), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2d cadré ci-dessous. Prochain prérequis avant F.2 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-13, **D-F1 révisée le 2026-12-14** : F.6 passe en v1), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2d et F.6 cadrés ci-dessous. Prochain prérequis avant exposition de F.2 et F.6 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -92,19 +92,23 @@ Le présent lot formats **ne remplace pas** le lot son et ne duplique pas son ca
 flowchart LR
   F1[F.1 Sonde multi-conteneurs et erreurs typees] --> F2[F.2 MKV et MOV video H.264 et HEVC]
   F1 --> F3[F.3 Lot son D9 : MP4 + audio seul + playlists]
+  F2 --> F6[F.6 Formats Windows MF v1 : AVI, TS/M2TS, ASF/WMV/WMA, MPEG-2]
   F2 --> F4[F.4 Video libre : WebM, VP9, AV1, VP8 materiel]
   F3 --> F5[F.5 Audio manquant S1 : Opus, AAC 5.1/HE-AAC, ALAC]
-  F4 --> F6[F.6 Formats herites et lot dedie modules externes]
-  F5 --> F6
+  F3 -. audio et WMA seul .-> F6
+  F4 --> M[Lot dedie hors v1 : modules externes DivX/Xvid, FLV, DTS, TrueHD]
+  F5 --> M
+  F6 --> M
 ```
 
 Pourquoi cet ordre :
 1. **F.1 d'abord** : poser une table unique des extensions/conteneurs reconnus, une sonde multi-conteneurs dans `utsushi-analyze` et des codes d'erreur précis (distinguer fichier corrompu, extension système absente confirmée, profil/GPU incompatible, échec MFT). Cela débloque à la fois la vidéo (F.2) et le lot son (F.3) sans retoucher `dialog.rs` et `folder.rs` à chaque format.
 2. **F.3 = lot son (D9) dès F.1, sur MP4 et fichiers audio seuls** : le lot son démarre sans attendre F.2 sur MP4 (déjà en place) et sur les fichiers audio seuls (`.flac`, `.wav`, `.ogg`, `.mp3`, `.m4a`, `.mka`, déjà permis par la sonde IPC v2 `docs/IPC.md:38-44`). Conformément à **D9 et D20 (`docs/LOT-2.md:47,59`)**, le lot son conserve en propre les **playlists** (dossier comme playlist, panneau), les **seuils de performance** (latence, CPU, mémoire, démarrage) et la **validation de chaque bibliothèque une par une**.
 3. **F.2 en parallèle ou juste après F.1** : apporter le démultiplexage **MKV et MOV** pour H.264 et HEVC (WebM est déplacé en F.4 car il transporte VP8/VP9/AV1). Le confinement D10 (`docs/LOT-2.md:48`) est exigé avant d'exposer les nouveaux parseurs.
-4. **F.4 ensuite** : ajouter **WebM** ainsi que VP9, AV1 et VP8 en vidéo (voie matérielle Media Foundation d'abord, sans retour CPU D2 ; confirmer avec l'utilisateur que #33 « avant tout AV1 » ne porte que sur `rav1d` logiciel).
-5. **F.5 après le socle son** : combler les NO-GO utiles de S1 (AAC 5.1 et HE-AAC jusqu'à 6 canaux max via Media Foundation pour respecter #15, Opus via micro-spike Rust pur ou MF conforme RFC 7845, ALAC via Symphonia).
-6. **F.6 en dernier (hors v1 recommandé)** : conteneurs hérités (AVI, TS/M2TS, FLV, ASF) ; tout chargement de **module externe** (DTS, TrueHD) relève d'un **lot dédié** (confinement, intégrité, révision `MODELE-MENACE.md`).
+4. **F.6 en v1 juste après F.2d (révision D-F1 du 2026-12-14)** : ouvrir les conteneurs et codecs pris en charge par Media Foundation sous Windows 11 (**AVI, MPEG-TS/M2TS, ASF/WMV/WMA et MPEG-2**) sans nouvelle dépendance, sous confinement D10. La partie **vidéo** peut avancer avant F.3 ou en parallèle de F.3 ; les pistes audio F.6 et `.wma` seul se branchent sur F.3.
+5. **F.4 ensuite** : ajouter **WebM** ainsi que VP9, AV1 et VP8 en vidéo (voie matérielle Media Foundation d'abord, sans retour CPU D2 ; confirmer avec l'utilisateur que #33 « avant tout AV1 » ne porte que sur `rav1d` logiciel).
+6. **F.5 après le socle son** : combler les NO-GO utiles de S1 (AAC 5.1 et HE-AAC jusqu'à 6 canaux max via Media Foundation pour respecter #15, Opus via micro-spike Rust pur ou MF conforme RFC 7845, ALAC via Symphonia).
+7. **Lot dédié modules externes (hors v1)** : **DivX/Xvid (MPEG-4 Part 2), FLV, DTS et TrueHD** restent à part dans un lot dédié ultérieur (dépendance à valider, confinement, intégrité, révision `MODELE-MENACE.md`).
 
 ---
 
@@ -183,14 +187,14 @@ F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vé
   - Démultiplexeur MKV maison borné dans `utsushi-analyze` (0 `unsafe`, zéro dépendance, sur la base du prototype du spike `docs/SPIKE-F2.md:65`), gérant `SeekHead`, `Tracks` (<= 64 pistes), `Cues` (<= 8 Mio, <= 100 000 entrées), `SimpleBlock`, `BlockGroup`, profondeur EBML <= 32, paquet <= 16 Mio.
   - **Traitement explicite des cas identifiés par le spike** :
     - **`ContentEncodings`** : prise en charge bornée du `header stripping` (préfixe <= 64 octets, utilisé pour `00 00 00 01`) ; **refus propre** (`UnsupportedFormat`) de la compression `zlib`/bzip2/lzo et du chiffrement sur piste vidéo (évite bombes de décompression et dépendance C/zlib).
-    - **Lacing MKV sur piste vidéo** : **refus propre** (`UnsupportedFormat`) sur piste vidéo (non standard en H.264/HEVC moderne ; évite la surface de découpage Xiph/EBML/fixed-size sur entrée non fiable).
+    - **Lacing MKV sur piste vidéo** : **refus propre** (`UnsupportedFormat`) sur piste vidéo (non standard en H.264/HEVC moderne ; évite la surface de découpage Xiph/EBML/fixed-size sur entrée non fiable). Refuser à l'ouverture un bloc lacé situé n'importe où dans le fichier imposerait de lire tous les `Cluster`s dès l'ouverture ; le refus se fait donc à l'ouverture si le premier bloc vidéo (trouvé par sondage borné ; `LimitExceeded` s'il est introuvable dans la borne) est lacé, puis au paquet (`UnsupportedFormat`) avec arrêt propre de la lecture si un bloc vidéo ultérieur est lacé.
     - **Pièces jointes et polices (`Attachments`)** et `Tags` : strictement sautés par `seek` sans jamais lire leur contenu en mémoire (menace 4, ex-CF8).
   - Corpus de régression déterministe >= 50 fichiers MKV synthétiques mutés en CI + cible de fuzzing dédiée.
-- **Dépendances** : F.2a (le confinement AppContainer **D10** n'est pas requis avant le développement de F.2c, qui peut avancer en parallèle ; D10 reste obligatoire avant exposition en F.2d).
+- **Dépendances** : F.2a (le confinement AppContainer **D10** n'est pas requis avant le développement de F.2b, qui peut avancer en parallèle ; D10 reste obligatoire avant exposition en F.2d).
 - **Hors périmètre** : WebM et codecs VP8/VP9/AV1 (F.4), piste audio (F.3), sous-titres intégrés MKV (lot 3, #5), compression `zlib` et lacing sur piste vidéo, extraction ou installation de polices.
 - **Critères** :
   - **CF2c-1** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mkv` (H.264 ou HEVC, B-frames, avec ou sans `header stripping` <= 64 octets) WHEN il est lu et repositionné (`Seek` à 5 s via `Cues`) THEN les paquets sont décodés sur GPU (D2) jusqu'à `Eos` avec 0 inversion PTS et le seek livre une image `pts >= 5 s`.
-  - **CF2c-2** *(erreur, `ContentEncodings` non permis et lacing vidéo)* GIVEN un fichier `ZZ-TEST-zlib.mkv` (compression `zlib` ou chiffrement), `ZZ-TEST-strip-geante.mkv` (préfixe `header stripping` > 64 octets) ou `ZZ-TEST-lacing.mkv` (lacing sur piste vidéo) WHEN il est ouvert THEN `utsushi-analyze` le refuse proprement (`UnsupportedFormat` ou `LimitExceeded`), sans décompression ni allocation non bornée.
+  - **CF2c-2** *(erreur, `ContentEncodings` non permis et lacing vidéo)* GIVEN un fichier `ZZ-TEST-zlib.mkv` (compression `zlib` ou chiffrement), `ZZ-TEST-strip-geante.mkv` (préfixe `header stripping` > 64 octets) ou `ZZ-TEST-lacing.mkv` (lacing sur piste vidéo) WHEN il est ouvert THEN `utsushi-analyze` le refuse proprement (`UnsupportedFormat` ou `LimitExceeded`), sans décompression ni allocation non bornée : pour le lacing vidéo, le refus a lieu à l'ouverture lorsque le premier bloc vidéo (atteint par sondage borné, `LimitExceeded` si hors borne) est lacé, et au paquet avec arrêt propre de la lecture et message clair lorsqu'un bloc vidéo ultérieur est lacé (*ajustement validé par l'utilisateur le 14/12/2026* : une garantie à l'ouverture imposerait de lire tout le fichier).
   - **CF2c-3** *(sécurité, pièces jointes, ex-CF8)* GIVEN un fichier MKV contenant des pièces jointes (polices) et des pistes de sous-titres ASS WHEN il est ouvert THEN les pièces jointes sont sautées par `seek` sans être lues en mémoire au-delà de leur en-tête, ni extraites ni installées.
   - **CF2c-4** *(erreur, corpus de régression et bornes, ex-CF7)* GIVEN un corpus de régression >= 50 fichiers MKV synthétiques mutés (profondeur EBML > 32, > 64 pistes, tailles falsifiées 10 Gio, clusters bouclés, `Cues` > 8 Mio / > 100 000 entrées, paquet > 16 Mio) WHEN ils sont ouverts ou annulés THEN chacun renvoie une erreur typée, 0 panique, 0 blocage, 0 fuite de poignée, principal vivant.
 - **Alternatives écartées** :
@@ -269,20 +273,51 @@ F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vé
   - Embarquer `libopus` ou `fdk-aac` en C (surface C ; de plus `fdk-aac` a une licence non compatible GPL-3.0 et des brevets).
   - Laisser AAC 5.1 en échec permanent (très fréquent dans les MP4/MKV modernes, bloquerait le besoin prioritaire du downmix 5.1).
 
-### F.6 : Conteneurs hérités (AVI, TS/M2TS, ASF, MPEG-2) et lot dédié aux modules externes (DTS, TrueHD, FLV, MPEG-4 Part 2)
+### F.6 : Formats Windows Media Foundation en v1 (AVI, MPEG-TS / M2TS, ASF / WMV / WMA et MPEG-2)
 
-- **Périmètre** :
-  - Conteneurs hérités lisibles par Media Foundation (AVI, ASF/WMV/WMA, MPEG-TS/M2TS) et codec MPEG-2 (via extension système utilisateur), strictement isolés dans `utsushi-decode` confiné (D10) avec liste blanche MFT.
-  - **Modules externes (DTS, TrueHD, FLV, MPEG-4 Part 2)** : si retenus par l'utilisateur (point #5), le chargement de modules externes fera l'objet de **son propre lot dédié** (cadrage spécifique : confinement strict sans droit réseau ni accès fichiers, vérification d'intégrité, révision complète de `docs/MODELE-MENACE.md`, jamais téléchargé par Utsushi, #15).
-- **Dépendances** : F.1 à F.5 stabilisés, confinement D10 ; lot dédié séparé avec révision de `docs/MODELE-MENACE.md` avant tout mécanisme de module externe.
-- **Hors périmètre** : DVD / Blu-ray / menus, flux réseau / IPTV sur TS (`CADRAGE.md:55`), téléchargement automatique de codecs, filtres DirectShow (`CADRAGE.md:55`).
+*Révision D-F1 du 2026-12-14 : F.6 passe en v1, juste après F.2d. Les formats exigeant un module externe ou une dépendance à valider (DivX/Xvid MPEG-4 Part 2, FLV, DTS, TrueHD) sont sortis de F.6 vers un lot dédié ultérieur.*
+
+- **Intention** : ouvrir dès la v1 le maximum de formats vidéo et audio courants pris en charge par **Windows Media Foundation** (**AVI**, **MPEG-TS / M2TS**, **ASF / WMV / WMA** et **MPEG-2**), **sans nouvelle dépendance Cargo** et sans embarquer de décodeur soumis à brevets (#15), en maintenant l'isolation par AppContainer (D10), la liste blanche MFT (menace 6) et la sortie GPU NV12 sans retour CPU (D2).
+- **Prise en charge native Windows 11 (Microsoft Learn)** :
+
+| Format / codec | Support Windows 11 (Media Foundation) | Extension Windows requise ? | Référence Microsoft Learn |
+|---|---|---|---|
+| **AVI** (`.avi`) | Natif via *AVI File Source* (conteneur RIFF/AVI ; codecs internes courants : H.264, MJPEG, PCM, MP3, ADPCM) | Non pour le conteneur ; dépend du codec interne | [Supported Media Formats in Media Foundation](https://learn.microsoft.com/en-us/windows/win32/medfound/supported-media-formats-in-media-foundation), [Supported codecs](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/supported-codecs) |
+| **ASF / WMV / WMA** (`.asf`, `.wmv`, `.wma`) | Natif via *ASF Media Source*, *Windows Media Video 9 Decoder* (`CLSID_CWMVDecMediaObject` : `WMV3`, `WVC1`/VC-1, `WMVP`/`WVP2`) et *Windows Media Audio Decoder* (`CLSID_CWMADecMediaObject` : WMA Standard `0x0161`, Pro `0x0162`, Lossless `0x0163`) | Non (composants natifs Windows) | [Supported Media Formats in Media Foundation](https://learn.microsoft.com/en-us/windows/win32/medfound/supported-media-formats-in-media-foundation), [Windows Media Video 9 Decoder](https://learn.microsoft.com/en-us/windows/win32/medfound/windows-media-video-9-decoder), [Windows Media Audio Decoder](https://learn.microsoft.com/en-us/windows/win32/medfound/windows-media-audio-decoder) |
+| **MPEG-TS / M2TS** (`.ts`, `.m2ts`) | Pris en charge par les composants média Windows (conteneurs MPEG-2 TS / M2TS) pour la lecture de flux H.264, HEVC ou MPEG-2 | Dépend du codec vidéo (H.264 natif ; HEVC -> *HEVC Video Extensions* ; MPEG-2 -> *MPEG-2 Video Extension*) | [Supported codecs](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/supported-codecs) |
+| **MPEG-2 vidéo** (H.262, ISO/IEC 13818-2) | Décodeur MFT MPEG-1/MPEG-2 (Simple/Main jusqu'à 1080p, DXVA D3D11) | **Oui sur Windows 11** si non préinstallé : *MPEG-2 Video Extension* (installée par l'utilisateur, jamais téléchargée par Utsushi, C18/D-F6) | [MPEG-2 Video Decoder](https://learn.microsoft.com/en-us/windows/win32/medfound/mpeg-2-video-decoder), [Supported codecs](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/supported-codecs) |
+
+- **Voie technique choisie et justification** : **lecteur de source Media Foundation (`IMFSourceReader`)** dans `utsushi-decode` confiné (D10), plutôt que le canal de paquets F.2a :
+  - `Source::open` (`crates/utsushi-media/src/source.rs:123-160`) ouvre déjà un `IMFSourceReader` à partir d'une poignée en lecture seule (`HandleStream::open` -> `MFCreateMFByteStreamOnStreamEx` -> `MFCreateSourceReaderFromByteStream`, `:127-130`), impose la sortie GPU NV12 sans retour CPU (`IMFDXGIBuffer`, `source.rs:79-98`) et recrée le lecteur au seek (`:3-5`, `:145-156`).
+  - `decoder_name` (`crates/utsushi-media/src/source.rs:336-361`) inspecte déjà `IMFSourceReaderEx::GetTransformForStream` (`:342`) et `MF_SA_D3D11_AWARE` (`:356`), ce qui permet d'appliquer la **liste blanche MFT** (menace 6) et de refuser explicitement les sous-types vidéo exclus (DivX/Xvid `DIVX`/`DX50`/`XVID`/`MP4V`) dès `GetNativeMediaType` (`source.rs:244`).
+  - Passer par le canal de paquets F.2a exigerait d'écrire et fuzzer trois démultiplexeurs Rust complets (RIFF/AVI, MPEG-TS/M2TS PAT/PMT/PES, ASF GUID) uniquement pour alimenter des décodeurs Windows MF, sans gain de portabilité ni de simplicité.
+  - **Encadrement sécurité (dérogation explicite à #16, identique à MP4 au lot 1)** : pré-validation bornée par signature d'en-tête dans `utsushi-analyze` (AVI déjà détecté dans `crates/utsushi-analyze/src/probe.rs:308-318`, MPEG-TS/M2TS dans `probe.rs:362-385` ; ajout de la signature ASF GUID 16 octets `30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C` dans `probe.rs`, de `Container::Asf` et des variantes `Codec` nécessaires dans `crates/utsushi-ipc/src/message.rs:58-92` avec incrément de version IPC selon D11, et des entrées `.asf`/`.wmv`/`.wma` + `playable: true` dans `crates/utsushi-app/src/formats.rs:33-52`), puis exécution stricte dans `utsushi-decode` sous **AppContainer D10** et liste blanche MFT.
+- **Place dans l'ordre des sous-lots et dépendances** :
+  - **Place** : juste après **F.2d** (qui valide le confinement AppContainer D10 bout en bout et l'activation coordonnée dans `formats.rs`). La partie **vidéo** de F.6 (AVI, MPEG-TS/M2TS, ASF/WMV, MPEG-2) **peut avancer avant F.3 ou en parallèle de F.3** : rien ne l'en empêche, car `Source::open` (`crates/utsushi-media/src/source.rs:132-135`) ne sélectionne que `FIRST_VIDEO`. En revanche, les pistes audio des conteneurs F.6 et les fichiers audio seuls `.wma` dépendent de **F.3** (le principal refuse `video == 0` tant que le lot son n'est pas en place, `docs/IPC.md:44`).
+  - **Dépendances** : F.1 (livré), **confinement AppContainer D10** (prérequis bloquant avant toute exposition de `IMFSourceReader` aux nouveaux conteneurs), F.2d (chaîne confinée et registre `formats.rs` en place) ; **aucune dépendance au canal de paquets F.2a** ; **F.3** requis uniquement pour les pistes audio et `.wma` seul.
+- **Hors périmètre** :
+  - **DivX / Xvid (MPEG-4 Part 2)**, **FLV**, **DTS**, **TrueHD** (reportés au lot dédié modules externes, hors v1, dépendance à valider) ;
+  - **VOB / DVD** (menus, chiffrement CSS, IFO, `docs/CADRAGE.md:55`) ;
+  - **Flux réseau / IPTV** sur MPEG-TS (`docs/CADRAGE.md:55`, C18 zéro réseau) ;
+  - Téléchargement automatique ou lien vers le Microsoft Store pour une extension absente (C18, D-F6), filtres DirectShow (`docs/CADRAGE.md:55`), encodage/remuxage, et tout repli en décodage vidéo CPU (D2 maintenue, décision utilisateur 2026-12-14 : les anciens profils WMV7/WMV8 ou autres flux sans décodage GPU sont refusés avec un message clair).
 - **Critères** :
-  - **CF19** GIVEN un fichier `ZZ-TEST-ancien.avi` (H.264 + PCM) WHEN il est ouvert THEN il est lu dans `utsushi-decode` sans charger de codec tiers non autorisé (liste blanche MFT, menace 6).
-  - **CF20** *(erreur, droits et intégrité)* GIVEN un module optionnel absent, corrompu ou qui tente d'ouvrir un fichier par chemin ou un socket réseau WHEN un fichier DTS est ouvert THEN le lecteur refuse proprement le format ou tue le processus isolé, zéro socket (C18), principal vivant.
-  - **CF21** *(erreur, flux hostile)* GIVEN un fichier MPEG-TS synthétique sans paquet de synchronisation valide sur 1 Mio WHEN il est sondé THEN la sonde s'arrête sur borne (`CorruptMedia` / `LimitExceeded`) en moins de 100 ms.
+  - **CF6-1** *(lecture nominale AVI, MPEG-TS/M2TS, ASF/WMV, MPEG-2)* GIVEN des fichiers vidéo de synthèse `ZZ-TEST-clip.avi` (H.264), `ZZ-TEST-clip.ts` et `ZZ-TEST-clip.m2ts` (H.264 ou MPEG-2 si l'extension est présente), et `ZZ-TEST-clip.wmv` (WMV9/VC-1) WHEN ils sont ouverts dans `utsushi-decode` confiné sous AppContainer (D10) via `IMFSourceReader` THEN `utsushi-analyze` identifie chaque conteneur par sa signature d'en-tête, la MFT sélectionnée appartient à la liste blanche (menace 6), le flux est décodé sur GPU NV12 sans retour CPU (D2, `CopySubresourceRegion`) jusqu'à `Eos`, et un `Seek` livre l'image cible sans régression sur MP4/MKV/MOV.
+  - **CF6-2** *(erreur, extension Windows absente sans lien)* GIVEN un fichier de synthèse `ZZ-TEST-mpeg2.ts` (vidéo MPEG-2) sur un poste dépourvu de « MPEG-2 Video Extension » WHEN l'ouverture est tentée THEN le lecteur renvoie `SystemExtensionMissing` et affiche un message traduit FR/EN (C104) nommant l'extension et la démarche manuelle, **sans lien ni appel réseau** (C18, D-F6), et le principal reste utilisable (preuve réelle exigée sur poste sans extension, sinon notée « Non vérifié »).
+  - **CF6-3** *(erreur, fichier corrompu sans chemin)* GIVEN un fichier corrompu ou tronqué `ZZ-TEST-corrompu.avi`, `ZZ-TEST-corrompu.asf` ou un fichier `ZZ-TEST-bruit.ts` sans paquet de synchronisation `0x47` valide sur 1 Mio WHEN il est sondé ou ouvert THEN `utsushi-analyze` (en <= 100 ms sur borne) ou `utsushi-decode` renvoie une erreur typée (`CorruptMedia` ou `LimitExceeded`), **sans chemin ni nom de fichier dans le message ni dans le journal** (C29), 0 panique, 0 fuite de poignée, principal vivant.
+  - **CF6-4** *(erreur, codec non pris en charge dans un AVI, ex. DivX/Xvid)* GIVEN un fichier de synthèse `ZZ-TEST-divx.avi` contenant une piste vidéo MPEG-4 Part 2 (FourCC `DIVX`, `DX50`, `XVID` ou `MP4V`) WHEN il est ouvert THEN `utsushi-decode` le **refuse proprement et explicitement** avec `UnsupportedFormat` (message traduit FR/EN C104, sans chemin C29), sans charger de MFT tierce ni de filtre DirectShow hors liste blanche (menace 6).
+  - **CF6-5** *(sécurité, confinement D10 et liste blanche MFT)* GIVEN `utsushi-decode` confiné sous AppContainer (D10) ouvrant un conteneur F.6 (`ZZ-TEST-clip.avi`, `.ts`, `.asf`) WHEN un test tente un accès fichier par chemin, une ouverture de socket réseau (C18) ou le chargement d'une MFT hors liste blanche THEN l'OS ou la liste blanche bloque l'opération avant décodage, 0 fuite de poignée, principal vivant.
+  - **CF6-6** *(articulation audio / `.wma` avec F.3)* GIVEN un fichier audio seul de synthèse `ZZ-TEST-son.wma` WHEN il est ouvert avant F.3 THEN `utsushi-analyze` l'identifie comme `Container::Asf` et le principal le refuse proprement (`UnsupportedFormat`) ; WHEN il est ouvert après F.3 THEN il est décodé via Media Foundation (*Windows Media Audio Decoder*) vers la chaîne audio F.3 sans créer de pool de textures GPU.
+  - **CF6-7** *(erreur, flux sans décodage GPU, ex. WMV7/WMV8, décision utilisateur 2026-12-14)* GIVEN un fichier de synthèse `ZZ-TEST-wmv8.wmv` (ou tout flux WMV7/WMV8 dont la MFT ne produit pas d'`IMFDXGIBuffer` D3D11) WHEN il est ouvert dans `utsushi-decode` THEN le lecteur le **refuse proprement** avec `UnsupportedProfile` (`crates/utsushi-ipc/src/message.rs:115`) et affiche un message clair traduit FR/EN (C104, sans chemin C29), sans bascule en décodage CPU (D2), sans fuite de poignée, et le principal reste utilisable.
 - **Alternatives écartées** :
+  - Démultiplexer AVI, MPEG-TS/M2TS et ASF en Rust dans `utsushi-analyze` via le canal F.2a (trois nouveaux parseurs complets à écrire et fuzzer pour des formats hérités alors que `IMFSourceReader` existe déjà dans `crates/utsushi-media/src/source.rs:123-160`).
   - Charger automatiquement les filtres DirectShow ou codecs tiers installés sur Windows (menace 6 de `MODELE-MENACE.md`, vecteur connu de détournement de DLL et d'instabilité).
-  - Embarquer un décodeur DTS/TrueHD dans le binaire Utsushi (contraire à la décision #15 sur les brevets).
+  - Accepter silencieusement DivX/Xvid dans un AVI ou embarquer un décodeur FFmpeg/DTS/TrueHD (contraire à #15, `docs/CADRAGE.md:57,69` et à la séparation du lot modules externes).
+  - Afficher un lien cliquable vers le Microsoft Store quand l'extension MPEG-2 manque (contraire à C18 zéro réseau et à D-F6).
+  - Ajouter un chemin de décodage vidéo CPU pour WMV7/WMV8 ou autres flux sans sortie GPU (plus de code et un chemin de plus à sécuriser ; à revoir si l'utilisateur croise de tels fichiers).
+
+### Lot dédié hors v1 : Modules externes (DivX / Xvid, FLV, DTS, TrueHD)
+
+- **Statut** : hors v1 (D-F5 et révision D-F1 du 2026-12-14). Tout chargement de module externe ou nouvelle dépendance pour **DivX/Xvid (MPEG-4 Part 2)**, **FLV**, **DTS** et **TrueHD** fera l'objet de son propre lot dédié après stabilisation de la v1 (validation de dépendance, confinement sans droit disque/réseau, vérification d'intégrité, révision de `docs/MODELE-MENACE.md`, jamais téléchargé automatiquement par Utsushi, #15).
 
 ---
 
@@ -346,10 +381,10 @@ Vérification : aucune nouvelle catégorie de donnée persistée. Le seul point 
 Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« ok pour tout » : les 7 options conseillées sont retenues telles quelles).
 
 1. **Périmètre de la première version (v1) sur les formats**
-   - *Option A* : F.1 + F.2 (MKV et MOV H.264/HEVC) + F.3 (articulation lot son D9/D20 : démarrage sur MP4 et fichiers audio seuls, playlists, seuils de performance et validation de chaque bibliothèque une par une ; FLAC, WAV, Vorbis, MP3, AAC stéréo via OS, AC-3/E-AC-3 conditionnels) + F.4 matériel (WebM, VP9/AV1/VP8) + F.5 (Opus RFC 7845, AAC 5.1/HE-AAC jusqu'à 6 ch max, ALAC) ; reporter **F.6** (AVI, TS/M2TS, FLV, MPEG-2) et le lot dédié aux modules externes (DTS, TrueHD) après la v1.
-   - *Option B* : inclure aussi F.6 (au moins AVI et TS via Media Foundation) dès la v1.
-   - **Conseil : Option A.** Elle couvre les principaux formats vidéo et audio courants (dont le 5.1 sur MP4/MKV et les fichiers audio seuls) tout en préservant le périmètre D9/D20 du lot son et sans alourdir la v1 avec des formats hérités ou des modules externes complexes.
-   - **Tranché le 2026-12-13 (D-F1) : option conseillée retenue** (Option A).
+   - *Option A (historique, 2026-12-13)* : F.1 + F.2 (MKV et MOV H.264/HEVC) + F.3 (articulation lot son D9/D20 : démarrage sur MP4 et fichiers audio seuls, playlists, seuils de performance et validation de chaque bibliothèque une par une ; FLAC, WAV, Vorbis, MP3, AAC stéréo via OS, AC-3/E-AC-3 conditionnels) + F.4 matériel (WebM, VP9/AV1/VP8) + F.5 (Opus RFC 7845, AAC 5.1/HE-AAC jusqu'à 6 ch max, ALAC) ; reporter **F.6** (AVI, TS/M2TS, FLV, MPEG-2) et le lot dédié aux modules externes (DTS, TrueHD) après la v1.
+   - *Option B (retenue en révision, 2026-12-14)* : inclure **F.6 en v1**, juste après MKV et MOV (F.2d), pour **AVI, MPEG-TS / M2TS, ASF / WMV / WMA et MPEG-2** décodés par Windows (Media Foundation) **sans nouvelle dépendance** ; laisser **DivX/Xvid (MPEG-4 Part 2), FLV, DTS et TrueHD** à part dans le lot dédié aux modules externes (plus tard, dépendance à valider).
+   - **Historique (2026-12-13, D-F1 initiale)** : Option A retenue au premier cadrage (F.6 reporté hors v1).
+   - **Révisé le 2026-12-14 (D-F1 révisée, « oui » de l'utilisateur) : Option B retenue.** Raison : « ouvrir le maximum de formats » dès la v1 en s'appuyant sur Media Foundation sous Windows 11, sans nouvelle dépendance ni exposition aux modules externes.
 
 2. **Démultiplexage MKV et MOV pour la vidéo (F.2) et placement des parseurs**
    - *Option A* : démultiplexeur **Rust** (Symphonia ou crate EBML dédiée) qui extrait les paquets vidéo et alimente directement les décodeurs MFT Media Foundation (conforme à `CADRAGE.md:46` et à la séparation 3 processus ; exige de définir le canal analyse -> décodage si le démux reste dans `utsushi-analyze`, car l'IPC de contrôle plafonne à 256 octets, `docs/IPC.md:11`). Le Source Reader actuel (`crates/utsushi-media/src/source.rs:127`) ne prouve pas l'alimentation directe d'une MFT : un **micro-spike court** doit valider : formatage **Annex B**, transmission des **paramètres codec** (SPS/PPS/VPS), **ordre de décodage (DTS) et PTS**, **seek avec purge**, **fin de flux (drain/EOS)** et **sortie en texture GPU D3D11 (D2)**.
@@ -369,7 +404,7 @@ Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« 
    - **Conseil : Option A.** L'AAC 5.1 et l'Opus (WebM, MKV, audio seul) sont très répandus ; l'option A reste fidèle à #15 et à l'architecture hybride.
    - **Tranché le 2026-12-13 (D-F4) : option conseillée retenue** (Option A).
 
-5. **Codecs propriétaires absents de l'OS (DTS, TrueHD) et mécanisme de module optionnel (F.6)**
+5. **Codecs propriétaires ou hérités absents de l'OS (DivX/Xvid, FLV, DTS, TrueHD) et mécanisme de module optionnel**
    - *Option A* : **refus propre avec message clair** en v1 ; le chargement de modules externes fera l'objet de **son propre lot dédié** (confinement, intégrité, révision `MODELE-MENACE.md`) après stabilisation du cœur.
    - *Option B* : concevoir dès maintenant un protocole de module externe isolé fourni par l'utilisateur (#15).
    - **Conseil : Option A.** Un mécanisme de plugin/module externe crée une frontière de sécurité majeure (confinement, intégrité, maintenance) qui exige son propre lot dédié et ne doit pas retarder MKV et le lot son.
@@ -395,7 +430,8 @@ Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« 
 - **Non vérifié à l'issue du micro-spike F.2 (à couvrir dans F.2a à F.2d)** : exécution sous confinement AppContainer (D10) et surcoût du canal inter-processus `utsushi-analyze` -> `utsushi-decode` ; recréation de la MFT HEVC sur >= 10 cycles de seek avec tolérance 0 poignée ; refus propre des MOV fragmentés (`moof`), `edts` complexes, `ContentEncodings` (`zlib`/chiffrement) et lacing vidéo MKV.
 - **Repli Media Foundation pour MKV et MOV** : prise en charge et comportement non vérifiés par conteneur et par version de Windows.
 - **Décodage matériel effectif VP9, AV1 et décodage AAC 5.1 / HE-AAC (<= 6 ch) via Media Foundation** dans `utsushi-decode` (masque de canaux, vérification par canal avant downmix, profils et GPU cibles non mesurés dans le dépôt ; seul H.264 et HEVC ont été mesurés au lot 1).
-- **Détection d'absence réelle d'extension système (HEVC, AV1, VP9)** sur un poste effectivement dépourvu de l'extension (un refus simulé ne prouve que le parcours d'erreur).
+- **Détection d'absence réelle d'extension système (HEVC, AV1, VP9, MPEG-2)** sur un poste effectivement dépourvu de l'extension (un refus simulé ne prouve que le parcours d'erreur).
+- **Sortie GPU D3D11 / DXVA (`IMFDXGIBuffer`, D2) pour WMV9/VC-1, WMV7/WMV8 et MPEG-2 sous Windows 11** via `IMFSourceReader` : non encore mesurée dans Utsushi (à vérifier sur matériel réel lors de l'implémentation de F.6 ; conformément à la décision utilisateur du 2026-12-14, tout flux sans sortie GPU `IMFDXGIBuffer`, notamment WMV7/WMV8, est refusé proprement avec `UnsupportedProfile`, cf. CF6-7).
 - **Statut exact d'Opus dans Symphonia** (absent de 0.6.1 selon S1 ; présent mais non évalué sur `master` selon `docs/CADRAGE.md:227`) et conformité RFC 7845 (5.1 multistream, ordre des canaux, délai initial, pré-roll au seek, fin de flux) des crates Rust pures alternatives.
 - **Statut juridique des brevets** (notamment AC-3, E-AC-3, MPEG-2, MPEG-4 Part 2, et toute utilisation hors OS d'AAC) : aucun avis juridique n'a été rendu (`docs/CADRAGE.md:69,243`).
 - **Cause de l'écart de 22 dB d'`oxideav-ac3`** sur du bruit rose et de la voix (`spikes/s1-audio/RAPPORT.md:22,75`) et sa robustesse face au fuzzing (`RAPPORT.md:67`).

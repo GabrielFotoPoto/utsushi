@@ -4,13 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use utsushi_app::engine::{Command, Engine, EngineConfig, Event};
 use utsushi_media::Runtime;
 use utsushi_media::synth::{Spec, VideoCodec, generate};
-use utsushi_process::Timeouts;
+use utsushi_process::{AppContainerProfile, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_render::ColorSetting;
 
 /// Attente maximale d'un événement dans les tests.
@@ -108,11 +109,52 @@ impl Drop for Scratch {
     }
 }
 
+/// Copie un exécutable fils dans le dossier `AC` de son profil AppContainer (emplacement déjà lisible/exécutable
+/// par ce profil, sans aucune modification d'ACL, D10), et supprime ce dossier temporaire à la destruction.
+struct StagedChildren {
+    dirs: Vec<PathBuf>,
+}
+
+impl StagedChildren {
+    fn stage_pair(analyze_src: &Path, decode_src: &Path) -> (Self, PathBuf, PathBuf) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+
+        let (analyze_dir, analyze_exe) =
+            stage_for_profile(&AppContainerProfile::ANALYZE, analyze_src, &format!("ZZ-TEST-moteur-a-{pid}-{seq}"));
+        let (decode_dir, decode_exe) =
+            stage_for_profile(&AppContainerProfile::DECODE, decode_src, &format!("ZZ-TEST-moteur-d-{pid}-{seq}"));
+
+        (Self { dirs: vec![analyze_dir, decode_dir] }, analyze_exe, decode_exe)
+    }
+}
+
+impl Drop for StagedChildren {
+    fn drop(&mut self) {
+        for dir in &self.dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn stage_for_profile(profile: &AppContainerProfile, src: &Path, tag: &str) -> (PathBuf, PathBuf) {
+    ensure_appcontainer_profile(profile).expect("profil AppContainer");
+    let dir = profile_ac_dir(profile).expect("dossier AC du profil").join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dossier stage");
+    let file_name = src.file_name().expect("nom de fichier exécutable");
+    let dst = dir.join(file_name);
+    std::fs::copy(src, &dst).expect("copie exécutable dans le dossier AC");
+    (dir, dst)
+}
+
 /// Un moteur et ses événements.
 pub struct Harness {
     pub engine: Engine,
     pub events: Receiver<Event>,
     serial: u32,
+    _staged: StagedChildren,
 }
 
 impl Harness {
@@ -122,9 +164,11 @@ impl Harness {
 
     /// `decoder` : l'exécutable du fils de décodage (une copie renommée permet de le tuer sans toucher aux autres tests).
     pub fn with_decoder(decoder: PathBuf) -> Harness {
+        let analyze_src = child_exe("utsushi-analyze-child");
+        let (staged, analyze_exe, decode_exe) = StagedChildren::stage_pair(&analyze_src, &decoder);
         let config = EngineConfig {
-            decode_exe: decoder,
-            analyze_exe: child_exe("utsushi-analyze-child"),
+            decode_exe,
+            analyze_exe,
             timeouts: Timeouts::default(),
             color: ColorSetting::Auto,
             window: None,
@@ -134,7 +178,7 @@ impl Harness {
             let _ = tx.send(event);
         })
         .expect("moteur");
-        Harness { engine, events, serial: 0 }
+        Harness { engine, events, serial: 0, _staged: staged }
     }
 
     pub fn serial(&self) -> u32 {
