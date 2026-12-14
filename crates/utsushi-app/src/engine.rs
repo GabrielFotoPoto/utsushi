@@ -336,6 +336,8 @@ struct Play<C = Child> {
     /// Horodatage de la dernière image montrée sous l'époque courante (sert à relancer la lecture après le pas à pas).
     last_shown_pts: Option<i64>,
     last_position_sent: Option<i64>,
+    /// Position de reprise d'un recyclage : la plus récente entre la dernière image présentée et la cible du dernier seek.
+    resume_target_us: i64,
     announce_position: bool,
     /// Plus haute fence que le GPU a atteinte et que le superviseur connaît (C13).
     confirmed_fence: u64,
@@ -543,6 +545,7 @@ impl Worker {
             child_stepping: false,
             last_shown_pts: None,
             last_position_sent: None,
+            resume_target_us: 0,
             announce_position: false,
             confirmed_fence: 0,
             matrix: None,
@@ -628,21 +631,7 @@ impl Worker {
         let child =
             self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
         let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
-        let resume_at = play.last_shown_pts.or(play.last_position_sent).unwrap_or(0).max(0);
-        play.child = child;
-        play.open_start_us = resume_at;
-        play.epoch = 1;
-        play.queue.clear();
-        play.pacer.reset();
-        play.paused = true;
-        play.seek.on_recycle();
-        play.eos = false;
-        play.seeking = true;
-        play.seek_pending_present = true;
-        play.show_one = false;
-        play.pending_steps = 0;
-        play.child_stepping = false;
-        play.confirmed_fence = 0;
+        play.recycle_with(child);
         Ok(())
     }
 
@@ -736,6 +725,24 @@ impl From<utsushi_process::SendError> for Stop {
 impl<C: DecodeChild> Play<C> {
     fn seek_in_progress(&self) -> bool {
         self.seeking || self.seek_pending_present || self.seek.is_in_flight() || !self.seek.is_pool_ready()
+    }
+
+    fn recycle_with(&mut self, child: C) {
+        let resume_at = self.resume_target_us.max(0);
+        self.child = child;
+        self.open_start_us = resume_at;
+        self.epoch = 1;
+        self.queue.clear();
+        self.pacer.reset();
+        self.paused = true;
+        self.seek.on_recycle();
+        self.eos = false;
+        self.seeking = true;
+        self.seek_pending_present = true;
+        self.show_one = false;
+        self.pending_steps = 0;
+        self.child_stepping = false;
+        self.confirmed_fence = 0;
     }
 
     fn on_message(
@@ -869,6 +876,7 @@ impl<C: DecodeChild> Play<C> {
         self.pending_steps = 0;
         self.child_stepping = false;
         self.last_shown_pts = None;
+        self.resume_target_us = target_us.max(0);
         self.announce_position = true;
         Ok(())
     }
@@ -941,6 +949,7 @@ impl<C: DecodeChild> Play<C> {
                         false
                     };
                     self.last_shown_pts = Some(frame.pts_us);
+                    self.resume_target_us = frame.pts_us.max(0);
                     self.after_show(frame, sink, serial, announce_step);
                 }
             }
@@ -1392,6 +1401,7 @@ mod recyclage_fils_tests {
             child_stepping: false,
             last_shown_pts: None,
             last_position_sent: None,
+            resume_target_us: 0,
             announce_position: false,
             confirmed_fence: 0,
             matrix: Some((640, 360, Matrix::Bt709, false)),
@@ -1580,5 +1590,60 @@ mod recyclage_fils_tests {
             RecyclePoint::Pause,
             play.seek_in_progress(),
         ));
+    }
+
+    #[test]
+    fn given_seek_then_eos_without_frame_when_paused_above_threshold_then_recycle_resumes_at_seek_target() {
+        let mut play = test_play(FakeChild::default(), false);
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+        let origin = Instant::now();
+
+        // Lecture normale jusqu'à 5 s : une image est présentée et sa position annoncée.
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 4).expect("PoolInit");
+        play.on_message(
+            Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 5_000_000 },
+            &mut renderer,
+            &sink,
+            4,
+        )
+        .expect("FrameReady 5s");
+        play.present(&mut renderer, &sink, 4, origin).expect("present 5s");
+        assert_eq!(play.last_shown_pts, Some(5_000_000));
+        assert_eq!(play.last_position_sent, Some(5_000_000));
+        events.lock().expect("events").clear();
+
+        // Seek vers T = 25 s puis Eos sans aucune image postérieure au seek.
+        play.request_seek(25_000_000, &mut renderer).expect("seek 25s");
+        assert!(events.lock().expect("events").is_empty(), "begin_seek ne doit pas annoncer de Position");
+        play.on_message(Message::Eos { epoch: 2 }, &mut renderer, &sink, 4).expect("Eos");
+        play.present(&mut renderer, &sink, 4, origin).expect("present Eos");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+        events.lock().expect("events").clear();
+
+        // Pause au-dessus du seuil : le recyclage est autorisé et doit reprendre à T (pas à 5 s).
+        play.paused = true;
+        assert!(should_recycle_decode_child(
+            DECODE_HANDLE_RECYCLE_THRESHOLD + 1,
+            RecyclePoint::Pause,
+            play.seek_in_progress(),
+        ));
+        play.recycle_with(FakeChild::default());
+        assert_eq!(play.open_start_us, 25_000_000);
+        assert!(play.paused, "le recyclage après Eos ne doit pas relancer la lecture");
+
+        // Le nouveau fils ouvre à T, reçoit Eos et reste en pause sans reculer ni réémettre Ended.
+        play.on_message(Message::Hello { role: utsushi_ipc::Role::Decode }, &mut renderer, &sink, 4).expect("Hello");
+        assert_eq!(play.child.sent, vec![Message::Open { epoch: 1, file_handle: 0, start_us: 25_000_000 }]);
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 4).expect("PoolInit 2");
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 4).expect("Eos 2");
+        play.present(&mut renderer, &sink, 4, origin).expect("present Eos 2");
+        assert!(play.paused);
+        assert!(play.eos);
+        assert!(events.lock().expect("events").is_empty(), "aucune régression de Position ni doublon Ended");
     }
 }
