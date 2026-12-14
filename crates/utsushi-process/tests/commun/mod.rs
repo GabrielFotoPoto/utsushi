@@ -97,7 +97,7 @@ fn launch(
     let role = if peer == Peer::Analyze { "analyze" } else { "decode" };
     let mut args: Vec<String> = ["--mode", mode, "--role", role].map(String::from).to_vec();
     args.extend(extra.iter().map(|a| a.to_string()));
-    let spec = ChildSpec { exe: example("fils_factice"), args, work_dir, policies };
+    let spec = ChildSpec { exe: example("fils_factice"), args, work_dir, policies, confinement: Default::default() };
     supervisor.spawn(&spec, peer, timeouts).expect("lancement du faux fils")
 }
 

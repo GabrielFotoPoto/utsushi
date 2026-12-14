@@ -549,3 +549,10 @@ msgstr "A ({}) is too close to the end ({}): the loop cannot restart there. Mark
 
 msgid "Lecture vidéo"
 msgstr "Video playback"
+
+
+msgid "Confinement impossible depuis ce dossier"
+msgstr "Sandboxing unavailable from this folder"
+
+msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
+msgstr "The folder containing Utsushi cannot be read by the Windows security sandbox. Install Utsushi with the installer or move the folder to a readable location, then reopen the file."

@@ -17,20 +17,25 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{
-    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-    WAIT_OBJECT_0,
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessHandleCount,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
+use crate::appcontainer::{
+    AppContainerProfile, AppContainerSid, TokenInfo, build_minimal_env_block, exe_readable_by_appcontainer,
+    inspect_process_token,
+};
 use crate::job::Job;
 
 /// Taille des tubes : bien plus que le plus gros message (260 octets), pour qu'un fils lent ne bloque
@@ -72,6 +77,57 @@ impl Default for Policies {
     }
 }
 
+/// Mode de confinement système d'un processus fils (lot D10).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Confinement {
+    /// Sans AppContainer (tests témoins, ou en attendant D10.2 pour `utsushi-decode`).
+    #[default]
+    Unconfined,
+    /// AppContainer Windows sans capacité (zéro capability) et bloc d'environnement minimal.
+    AppContainer(AppContainerProfile),
+}
+
+/// Erreur typée de lancement d'un fils (CD8, CD11, CD6).
+///
+/// Ne contient jamais de chemin, de nom de compte Windows ni de valeur d'environnement (CD6) :
+/// `Display` et `Debug` peuvent être journalisés ou affichés sans fuite de donnée personnelle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    /// Chemin d'exécutable non absolu.
+    InvalidExecutable,
+    /// Nom de profil AppContainer invalide.
+    InvalidProfile,
+    /// Échec d'initialisation du profil AppContainer ou de résolution du dossier `AC`.
+    AppContainerProfileFailed { code: Option<i32> },
+    /// En mode AppContainer (ex. dossier portable), le dossier des binaires n'accorde pas la lecture/exécution
+    /// au profil ciblé (`ERROR_ACCESS_DENIED`). Aucune ACL n'est modifiée et aucun repli non confiné n'a lieu.
+    ExecutableUnreadableByAppContainer,
+    /// Autre échec système lors de la création des tubes, attributs ou du processus.
+    LaunchFailed { code: Option<i32> },
+    /// Échec d'envoi de la poignée de main initiale après création.
+    HandshakeFailed,
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnError::InvalidExecutable => write!(f, "chemin de l'exécutable invalide"),
+            SpawnError::InvalidProfile => write!(f, "nom de profil AppContainer invalide"),
+            SpawnError::AppContainerProfileFailed { .. } => {
+                write!(f, "échec d'initialisation du confinement AppContainer")
+            }
+            SpawnError::ExecutableUnreadableByAppContainer => write!(
+                f,
+                "le dossier de l'application n'est pas lisible par le confinement Windows : installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible"
+            ),
+            SpawnError::LaunchFailed { .. } => write!(f, "échec de lancement du processus fils"),
+            SpawnError::HandshakeFailed => write!(f, "poignée de main initiale impossible"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
 /// Ce qu'il faut pour lancer un fils.
 #[derive(Debug, Clone)]
 pub struct ChildSpec {
@@ -79,9 +135,11 @@ pub struct ChildSpec {
     pub exe: std::path::PathBuf,
     /// Arguments, jamais un chemin de fichier vidéo (C14).
     pub args: Vec<String>,
-    /// Dossier de travail du fils ; celui du principal par défaut.
+    /// Dossier de travail du fils ; `%SystemRoot%` par défaut sous AppContainer, sinon celui du principal.
     pub work_dir: Option<std::path::PathBuf>,
     pub policies: Policies,
+    /// Confinement système à appliquer dès `CreateProcessW` (aucun repli non confiné en cas d'échec, CD8).
+    pub confinement: Confinement,
 }
 
 /// Un fils lancé : sa poignée de processus et les extrémités de tube que le principal garde.
@@ -99,34 +157,79 @@ pub(crate) struct Launched {
 /// du principal, en parallèle, les hérite par une autre voie.
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
-pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> io::Result<Launched> {
+pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chemin de l'exécutable non absolu"));
+        return Err(SpawnError::InvalidExecutable);
     }
     let _guard = LAUNCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let to_child = Pipe::new()?; // le principal écrit dans `write`, le fils lit `read`
-    let from_child = Pipe::new()?; // le fils écrit dans `write`, le principal lit `read`
-    to_child.keep_private(Side::Write)?;
-    from_child.keep_private(Side::Read)?;
+    let to_child = Pipe::new().map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    let from_child = Pipe::new().map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    to_child.keep_private(Side::Write).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    from_child.keep_private(Side::Read).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
 
     let app = wide(spec.exe.as_os_str());
     let mut command_line = wide_string(&command_line(&spec.exe, &spec.args));
-    let work_dir = spec.work_dir.as_ref().map(|dir| wide(dir.as_os_str()));
     let job_handle = job.raw();
     // Les deux seules poignées héritées par le fils (C35).
     let inherited = [to_child.read.as_handle(), from_child.write.as_handle()];
     let policy = mitigation_flags(spec.policies);
     let child_policy = if spec.policies.no_child_process { CHILD_PROCESS_RESTRICTED } else { 0 };
 
-    let mut attributes = AttributeList::new(4)?;
-    // SAFETY (les quatre appels) : chaque valeur pointée (`inherited`, `job_handle`, `child_policy`,
-    // `policy`) vit au-delà de `CreateProcessW` ; la taille passée est celle de la valeur.
+    // Confinement AppContainer (CD1, CD6, CD8) : aucun repli non confiné en cas d'échec.
+    let (ac_sid, env_block, default_work_dir) = match &spec.confinement {
+        Confinement::Unconfined => (None, None, None),
+        Confinement::AppContainer(profile) => {
+            let sid = AppContainerSid::ensure(profile)?;
+            // CD11/CD15 : verifier en lecture seule que l'executable est lisible/executable par le profil
+            // AppContainer (ou ALL APPLICATION PACKAGES), sans jamais modifier aucune ACL.
+            if spec.exe.exists() && !exe_readable_by_appcontainer(&spec.exe, sid.raw())? {
+                return Err(SpawnError::ExecutableUnreadableByAppContainer);
+            }
+            let local_app = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .ok_or(SpawnError::AppContainerProfileFailed { code: None })?;
+            let env = build_minimal_env_block(&local_app);
+            let neutral_dir = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+            (Some(sid), Some(env), neutral_dir)
+        }
+    };
+    let work_dir = spec.work_dir.as_ref().or(default_work_dir.as_ref()).map(|dir| wide(dir.as_os_str()));
+
+    let mut sec_caps = ac_sid.as_ref().map(|sid| SECURITY_CAPABILITIES {
+        AppContainerSid: sid.raw(),
+        Capabilities: std::ptr::null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    });
+
+    let attr_count = if sec_caps.is_some() { 5 } else { 4 };
+    let mut attributes =
+        AttributeList::new(attr_count).map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+    // SAFETY (les quatre ou cinq appels) : chaque valeur pointée (`inherited`, `job_handle`, `child_policy`,
+    // `policy`, `sec_caps`) vit au-delà de `CreateProcessW` ; la taille passée est celle de la valeur.
     unsafe {
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(&inherited))?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const job_handle).cast(), size_of::<HANDLE>())?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const child_policy).cast(), 4)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const policy).cast(), 8)?;
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(&inherited))
+            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const job_handle).cast(), size_of::<HANDLE>())
+            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const child_policy).cast(), 4)
+            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const policy).cast(), 8)
+            .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+        if let Some(caps) = sec_caps.as_mut() {
+            attributes
+                .set(
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (caps as *mut SECURITY_CAPABILITIES).cast(),
+                    size_of::<SECURITY_CAPABILITIES>(),
+                )
+                .map_err(|e| SpawnError::LaunchFailed { code: e.raw_os_error() })?;
+        }
     }
 
     let mut startup = STARTUPINFOEXW { lpAttributeList: attributes.raw(), ..Default::default() };
@@ -137,25 +240,43 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> io::Result<Launched> {
     // L'erreur standard n'est pas un canal : elle est fermée, rien du fils n'atteint la console du principal.
     startup.StartupInfo.hStdError = HANDLE::default();
 
+    let mut creation_flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+    let env_ptr = if let Some(block) = &env_block {
+        creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+        Some(block.as_ptr().cast())
+    } else {
+        None
+    };
+
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY : `app`, `command_line` et `work_dir` sont des chaînes UTF-16 terminées par zéro qui vivent
-    // pendant l'appel ; `startup` et sa liste d'attributs sont complets ; `info` est une sortie locale.
-    // `bInheritHandles` est vrai : seule la liste explicite est alors héritée.
-    unsafe {
+    // SAFETY : `app`, `command_line`, `env_block` et `work_dir` sont des chaînes/blocs UTF-16 terminés par zéro
+    // qui vivent pendant l'appel ; `startup` et sa liste d'attributs (y compris `sec_caps` et `ac_sid`) sont
+    // complets ; `info` est une sortie locale. `bInheritHandles` est vrai : seule la liste explicite est héritée.
+    let created = unsafe {
         CreateProcessW(
             PCWSTR(app.as_ptr()),
             Some(PWSTR(command_line.as_mut_ptr())),
             None,
             None,
             true,
-            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
-            None,
+            creation_flags,
+            env_ptr,
             work_dir.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
             &startup.StartupInfo,
             &mut info,
         )
+    };
+    if let Err(err) = created {
+        let io_err = io::Error::from(err);
+        let code = io_err.raw_os_error();
+        if matches!(spec.confinement, Confinement::AppContainer(_))
+            && code == Some(ERROR_ACCESS_DENIED.0 as i32)
+            && spec.exe.exists()
+        {
+            return Err(SpawnError::ExecutableUnreadableByAppContainer);
+        }
+        return Err(SpawnError::LaunchFailed { code });
     }
-    .map_err(io::Error::from)?;
 
     // SAFETY : `CreateProcessW` a réussi : ces deux poignées sont à nous, et chacune est confiée une fois.
     let (process, _thread) =
@@ -168,6 +289,11 @@ pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> io::Result<Launched> {
         to_child: File::from(to_child.write.into_owned()),
         from_child: File::from(from_child.read.into_owned()),
     })
+}
+
+/// Inspecte le jeton d'un processus fils lancé (CD1).
+pub(crate) fn inspect_token(process: &OwnedHandle) -> io::Result<TokenInfo> {
+    inspect_process_token(HANDLE(process.as_raw_handle()))
 }
 
 fn mitigation_flags(policies: Policies) -> u64 {
@@ -440,8 +566,14 @@ mod tests {
     #[test]
     fn a_relative_executable_is_refused() {
         let job = Job::new().expect("job");
-        let spec = ChildSpec { exe: "fils.exe".into(), args: vec![], work_dir: None, policies: Policies::STRICT };
+        let spec = ChildSpec {
+            exe: "fils.exe".into(),
+            args: vec![],
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::Unconfined,
+        };
         let error = launch(&job, &spec).expect_err("chemin relatif");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error, SpawnError::InvalidExecutable);
     }
 }

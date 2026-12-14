@@ -7,7 +7,7 @@
 use std::io;
 
 use utsushi_ipc::{Codec, Container, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
-use utsushi_process::{Failure, SendError};
+use utsushi_process::{Failure, SendError, SpawnError};
 use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
 
@@ -60,6 +60,18 @@ pub fn kind_of_send(error: &SendError) -> ErrorKind {
         SendError::Refused(_) => ErrorKind::Internal,
         SendError::Dead(failure) => kind_of_failure(failure),
         SendError::Handoff(_) => ErrorKind::OpenFailed,
+    }
+}
+
+/// Pourquoi un processus fils n'a pas pu démarrer (D10, CD8, CD11).
+pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
+    match error {
+        SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
+        SpawnError::InvalidExecutable
+        | SpawnError::InvalidProfile
+        | SpawnError::AppContainerProfileFailed { .. }
+        | SpawnError::LaunchFailed { .. }
+        | SpawnError::HandshakeFailed => ErrorKind::DecoderStopped,
     }
 }
 
@@ -249,5 +261,19 @@ mod tests {
         assert_eq!(kind_of_send(&SendError::Dead(Failure::Lost)), ErrorKind::DecoderStopped);
         assert_eq!(kind_of_send(&SendError::Handoff(io::Error::other("x"))), ErrorKind::OpenFailed);
         assert_eq!(kind_of_send(&SendError::Refused(IpcError::Truncated)), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn given_spawn_errors_when_mapped_then_unreadable_folder_is_distinct_and_never_leaks_user_account() {
+        assert_eq!(kind_of_spawn(&SpawnError::ExecutableUnreadableByAppContainer), ErrorKind::SandboxFolderUnreadable);
+        assert_eq!(kind_of_spawn(&SpawnError::AppContainerProfileFailed { code: Some(5) }), ErrorKind::DecoderStopped);
+        assert_eq!(kind_of_spawn(&SpawnError::LaunchFailed { code: Some(2) }), ErrorKind::DecoderStopped);
+        let (title, detail) = ErrorKind::SandboxFolderUnreadable.texts();
+        let combined = format!("{title} {detail}").to_ascii_lowercase();
+        assert!(!combined.contains('\\') && !combined.contains(":/"));
+        let username = std::env::var("USERNAME").unwrap_or_default().to_ascii_lowercase();
+        if !username.is_empty() {
+            assert!(!combined.contains(&username), "CD6 : USERNAME dans message UI");
+        }
     }
 }

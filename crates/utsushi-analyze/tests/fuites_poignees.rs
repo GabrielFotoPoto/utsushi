@@ -89,6 +89,7 @@ fn spawn(supervisor: &Supervisor) -> Child {
         args: Vec::new(),
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     let mut child = supervisor.spawn(&spec, Peer::Analyze, Timeouts::default()).expect("lancement du fils");
     assert_eq!(next(&mut child), Event::Message(Message::Hello { role: Role::Analyze }));

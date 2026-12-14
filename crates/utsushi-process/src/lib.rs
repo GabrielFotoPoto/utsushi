@@ -18,6 +18,8 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
+mod appcontainer;
 mod child;
 #[allow(unsafe_code)]
 pub mod child_side;
@@ -28,9 +30,10 @@ mod job;
 mod launch;
 mod watchdog;
 
+pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
 pub use child::{Child, Event, SendError, Supervisor};
 pub use failure::Failure;
-pub use launch::{ChildSpec, Policies};
+pub use launch::{ChildSpec, Confinement, Policies, SpawnError};
 pub use watchdog::Timeouts;
 
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne
