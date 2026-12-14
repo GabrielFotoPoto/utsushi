@@ -65,12 +65,12 @@ pub struct Constraint {
     pub min: (u32, u32),
     /// Zone de travail de l'écran (gauche, haut, droite, bas) : la fenêtre n'en dépasse pas la taille.
     pub work: Edges,
-    /// Rectangle actuel de la fenêtre : rendu tel quel quand le minimum ne tient pas dans la zone de travail.
-    pub previous: Edges,
 }
 
 /// Le rectangle à imposer pour `proposed` quand on tire `edge`, en gardant le ratio de la zone vidéo.
-/// Le bord opposé (ou le coin opposé) ne bouge pas ; si le minimum ne tient pas dans la zone de travail, on garde `previous`. Un ratio nul laisse `proposed` tel quel.
+/// Le bord opposé (ou le coin opposé) ne bouge pas. Priorités : 1) la zone de travail, 2) le ratio, 3) la taille minimale :
+/// si le minimum au ratio ne tient pas depuis ce bord ou ce coin, on prend le plus grand rectangle au ratio qui tient,
+/// même sous le minimum. Un ratio nul laisse `proposed` tel quel.
 pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
     let (aw, ah) = (i64::from(c.aspect.0), i64::from(c.aspect.1));
     if aw == 0 || ah == 0 {
@@ -105,11 +105,10 @@ pub fn constrain(proposed: Edges, edge: Edge, c: Constraint) -> Edges {
         i64::from(c.work.3) - i64::from(proposed.1)
     };
     let max_video = (room_width - cw).min((room_height - ch) * aw / ah);
-    // La zone de travail prime sur le minimum : s'il n'y tient pas depuis le bord fixe, le glissement est sans effet.
-    if min_video > max_video {
-        return c.previous;
-    }
-    let video_width = wanted.clamp(min_video, max_video);
+    // La zone de travail prime sur le minimum : s'il n'y tient pas depuis le bord fixe, on prend la plus grande largeur
+    // qui tient (au moins 1, pour ne jamais produire une zone vidéo vide).
+    let max_video = max_video.max(1);
+    let video_width = wanted.clamp(min_video.min(max_video), max_video);
     let video_height = ceil_div(video_width * ah, aw);
 
     let (new_width, new_height) = (video_width + cw, video_height + ch);
@@ -142,17 +141,15 @@ mod tests {
 
     /// Zone vidéo 16:9, cadre et barres : 16 pixels de large, 100 de haut ; minimum 656 x 420 ; écran 1920 x 1040.
     fn sixteen_nine() -> Constraint {
-        Constraint {
-            aspect: (16, 9),
-            chrome: (16, 100),
-            min: (656, 420),
-            work: (0, 0, 1920, 1040),
-            previous: (0, 0, 800, 550),
-        }
+        Constraint { aspect: (16, 9), chrome: (16, 100), min: (656, 420), work: (0, 0, 1920, 1040) }
     }
 
     fn video_of(rect: Edges, c: Constraint) -> (i64, i64) {
         (i64::from(rect.2 - rect.0) - i64::from(c.chrome.0), i64::from(rect.3 - rect.1) - i64::from(c.chrome.1))
+    }
+
+    fn inside(rect: Edges, c: Constraint) -> bool {
+        rect.0 >= c.work.0 && rect.1 >= c.work.1 && rect.2 <= c.work.2 && rect.3 <= c.work.3
     }
 
     fn keeps_ratio(rect: Edges, c: Constraint) -> bool {
@@ -263,17 +260,17 @@ mod tests {
     }
 
     #[test]
-    fn given_a_work_area_smaller_than_the_minimum_when_constrained_then_the_previous_rectangle_is_kept() {
-        let c = Constraint { work: (0, 0, 300, 200), previous: (0, 0, 250, 150), ..sixteen_nine() };
-        assert_eq!(constrain((0, 0, 400, 300), Edge::BottomRight, c), (0, 0, 250, 150));
+    fn given_a_work_area_smaller_than_the_minimum_when_constrained_then_the_largest_ratio_rectangle_that_fits_is_taken()
+    {
+        let c = Constraint { work: (0, 0, 300, 200), ..sixteen_nine() };
+        let result = constrain((0, 0, 400, 300), Edge::BottomRight, c);
+        assert_eq!(result, (0, 0, 193, 200), "il reste 100 de hauteur vidéo : 178 de large (100 x 16 / 9 = 177,8)");
     }
 
     #[test]
-    fn given_a_fixed_corner_too_low_for_the_minimum_when_dragged_then_the_work_area_wins_and_the_previous_rectangle_stays()
-     {
+    fn given_a_fixed_corner_too_low_for_the_minimum_when_dragged_then_the_work_area_and_ratio_win_over_the_minimum() {
         // Coin haut gauche fixe en (100, 600) : il reste 440 de haut, le minimum au ratio en demande 460.
-        let previous = (100, 600, 100 + 700, 600 + 420);
-        let c = Constraint { previous, ..sixteen_nine() };
+        let c = sixteen_nine();
         for (edge, proposed) in [
             (Edge::BottomRight, (100, 600, 100 + 900, 600 + 480)),
             (Edge::Right, (100, 600, 100 + 900, 600 + 420)),
@@ -281,8 +278,31 @@ mod tests {
             (Edge::Left, (50, 600, 100 + 700, 600 + 420)),
         ] {
             let result = constrain(proposed, edge, c);
-            assert_eq!(result, previous, "{edge:?}");
-            assert!(result.3 <= 1040, "{edge:?} : {result:?}");
+            assert!(inside(result, c), "{edge:?} : {result:?}");
+            assert!(keeps_ratio(result, c), "{edge:?} : {:?}", video_of(result, c));
+            assert!(result.3 - result.1 <= 440, "{edge:?} : plus grand rectangle qui tient, sous le minimum");
         }
+    }
+
+    #[test]
+    fn given_a_fixed_corner_too_far_right_and_down_for_the_minimum_when_dragged_left_and_up_then_the_ratio_holds_inside_the_work_area()
+     {
+        // Coin bas droit fixe en (500, 300) : il reste 500 x 300 vers la gauche et le haut, le minimum en demande plus.
+        let c = sixteen_nine();
+        let result = constrain((0, 0, 500, 300), Edge::TopLeft, c);
+        assert_eq!((result.2, result.3), (500, 300), "le coin fixe ne bouge pas");
+        assert_eq!(video_of(result, c), (355, 200), "plus grand rectangle au ratio qui tient dans les 500 x 300");
+        assert!(inside(result, c) && keeps_ratio(result, c), "{result:?}");
+    }
+
+    #[test]
+    fn given_a_free_form_window_after_shift_when_dragged_again_without_shift_then_the_ratio_is_restored() {
+        // Scénario de la relecture : forme libre 684 x 320 (zone vidéo 668 x 220) obtenue avec Maj, puis glissement
+        // sans Maj depuis le coin haut gauche (100, 600), où le minimum au ratio ne tient pas dans la zone de travail.
+        let c = sixteen_nine();
+        let result = constrain((100, 600, 100 + 684, 600 + 320), Edge::BottomRight, c);
+        assert!(inside(result, c), "{result:?}");
+        assert!(keeps_ratio(result, c), "{:?}", video_of(result, c));
+        assert_ne!(video_of(result, c), (668, 220), "la forme libre n'est pas gardée");
     }
 }

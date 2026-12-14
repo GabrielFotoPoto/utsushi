@@ -138,6 +138,5 @@ fn constraint_for(hwnd: HWND, state: &State, aspect: (u32, u32), proposed: RECT)
         return None;
     }
     let work = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom);
-    let previous = (window.left, window.top, window.right, window.bottom);
-    Some(Constraint { aspect, chrome, min, work, previous })
+    Some(Constraint { aspect, chrome, min, work })
 }
