@@ -294,6 +294,11 @@ impl Model {
         self.minimal
     }
 
+    /// Le retour à montrer pour une réponse de débit : aucun si l'indicateur est masqué (réponse tardive, C74).
+    pub fn bitrate_message(&self, bps: Option<u32>) -> Option<OsdMessage> {
+        self.bitrate_shown.then(|| OsdMessage::debit(bps))
+    }
+
     /// L'indicateur de débit est montré (2.16, C74).
     pub fn is_bitrate_shown(&self) -> bool {
         self.bitrate_shown
@@ -1590,6 +1595,17 @@ mod tests {
         assert!(m.is_bitrate_shown());
         m.closed();
         assert!(!m.is_bitrate_shown());
+    }
+
+    #[test]
+    fn given_the_bitrate_shown_when_toggled_again_then_it_is_hidden_and_a_late_reply_shows_nothing() {
+        let mut m = playing_model();
+        let on = m.handle(Input::Key(KeyCode::Char('d'), Modifiers { ctrl: true, alt: false, shift: true }), t(0));
+        assert_eq!(on, [Effect::ToggleBitrate(true)]);
+        assert_eq!(m.bitrate_message(Some(4_000_000)), Some(OsdMessage::debit(Some(4_000_000))));
+        let off = m.handle(Input::Key(KeyCode::Char('d'), Modifiers { ctrl: true, alt: false, shift: true }), t(1));
+        assert_eq!(off, [Effect::ToggleBitrate(false)], "le second appui masque et arrête le sondage");
+        assert_eq!(m.bitrate_message(Some(4_000_000)), None, "une réponse tardive ne réaffiche rien");
     }
 
     // --- 1.9 : panneau des préférences (maquette, choix 5) ---

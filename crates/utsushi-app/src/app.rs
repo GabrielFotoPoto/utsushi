@@ -886,10 +886,12 @@ impl App {
                 self.set_notice(None, None);
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
-            Event::Bitrate(value) if self.model.borrow().is_bitrate_shown() => {
-                self.show_osd(OsdMessage::debit(value));
+            Event::Bitrate(value) => {
+                let message = self.model.borrow().bitrate_message(value);
+                if let Some(message) = message {
+                    self.show_osd(message);
+                }
             }
-            Event::Bitrate(_) => {}
         }
         self.apply(effects);
     }
@@ -1614,6 +1616,11 @@ impl App {
             });
         } else {
             self.bitrate_timer.stop();
+            // Le bandeau en cours disparaît tout de suite au lieu d'attendre la fin de son retour (1,5 s).
+            if self.osd.borrow_mut().clear_debit() {
+                self.osd_timer.stop();
+                self.hide_overlay();
+            }
         }
     }
 

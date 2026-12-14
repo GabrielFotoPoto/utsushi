@@ -93,6 +93,15 @@ impl Osd {
         }
     }
 
+    /// Efface le retour de débit s'il est montré, sans toucher un autre retour (2.16, C74). Vrai s'il a disparu.
+    pub fn clear_debit(&mut self) -> bool {
+        if matches!(self.shown, Some((OsdMessage::Debit { .. }, _))) {
+            self.shown = None;
+            return true;
+        }
+        false
+    }
+
     /// Efface tout, échu ou non (autre fichier, plein écran quitté, fenêtre indisponible). Vrai s'il y avait un retour.
     pub fn clear(&mut self) -> bool {
         self.shown.take().is_some()
@@ -172,6 +181,19 @@ mod tests {
         assert!(osd.expire(OSD_DURATION), "vient de disparaître");
         assert!(!osd.expire(OSD_DURATION + MS(1)), "une seule fois");
         assert_eq!(osd.current(OSD_DURATION), None);
+    }
+
+    #[test]
+    fn given_the_bitrate_shown_when_it_is_cleared_then_it_goes_at_once_and_another_message_stays() {
+        let mut osd = Osd::new();
+        osd.show(OsdMessage::debit(Some(4_000_000)), MS(0));
+        assert!(osd.clear_debit(), "le débit disparaît sans attendre 1,5 s");
+        assert_eq!(osd.current(MS(1)), None);
+        assert!(!osd.clear_debit(), "une seule fois");
+        let skip = OsdMessage::skip(5_000_000).unwrap();
+        osd.show(skip, MS(0));
+        assert!(!osd.clear_debit(), "un autre retour n'est pas touché");
+        assert_eq!(osd.current(MS(1)), Some(skip));
     }
 
     #[test]
