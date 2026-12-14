@@ -245,8 +245,12 @@ impl Worker {
     }
 
     fn run(mut self, inbox: &Receiver<Command>) {
+        // Commande lue d'avance par la fusion des redimensionnements, à traiter avant toute autre.
+        let mut pending: Option<Command> = None;
         loop {
-            let command = if matches!(self.phase, Phase::Idle) {
+            let command = if let Some(command) = pending.take() {
+                Some(command)
+            } else if matches!(self.phase, Phase::Idle) {
                 match inbox.recv() {
                     Ok(command) => Some(command),
                     Err(_) => break,
@@ -259,6 +263,8 @@ impl Worker {
                 }
             };
             if let Some(command) = command {
+                let (command, next) = coalesce_resizes(command, inbox);
+                pending = next;
                 if !self.handle(command) {
                     break;
                 }
@@ -781,6 +787,24 @@ fn open_file(path: &std::path::Path) -> Result<File, ErrorKind> {
     }
 }
 
+/// Fusionne les `Resize` qui se suivent dans la file : chacun redessine en présentation cadencée (un intervalle
+/// d'écran), donc N tailles intermédiaires d'un glissement retardent la taille finale de N intervalles. Seule la
+/// dernière compte. La première autre commande rencontrée est rendue pour être traitée ensuite, dans l'ordre.
+fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Option<Command>) {
+    let mut current = first;
+    if !matches!(current, Command::Resize { .. }) {
+        return (current, None);
+    }
+    while let Ok(next) = inbox.try_recv() {
+        if matches!(next, Command::Resize { .. }) {
+            current = next;
+        } else {
+            return (current, Some(next));
+        }
+    }
+    (current, None)
+}
+
 #[cfg(test)]
 mod debug_tests {
     use super::*;
@@ -795,6 +819,50 @@ mod debug_tests {
         );
         assert!(shown.contains("Open") && shown.contains('7'), "le reste de la commande reste lisible : {shown}");
         assert_eq!(format!("{:?}", Command::Pause), "Pause");
+    }
+
+    fn resize(width: u32, height: u32) -> Command {
+        Command::Resize { width, height }
+    }
+
+    #[test]
+    fn une_rafale_de_redimensionnements_ne_garde_que_la_taille_finale_et_laisse_la_pause_en_file() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for width in [800, 900, 1000] {
+            tx.send(resize(width, 600)).expect("envoi");
+        }
+        tx.send(Command::Pause).expect("envoi");
+        tx.send(resize(1200, 700)).expect("envoi");
+        let first = rx.recv().expect("première");
+        let (merged, next) = coalesce_resizes(first, &rx);
+        assert!(matches!(merged, Command::Resize { width: 1000, height: 600 }), "{merged:?}");
+        assert!(matches!(next, Some(Command::Pause)), "la Pause est rendue, à sa place : {next:?}");
+        let after = rx.try_recv().expect("le Resize suivant la Pause reste en file");
+        assert!(matches!(after, Command::Resize { width: 1200, height: 700 }), "{after:?}");
+        assert!(rx.try_recv().is_err(), "plus rien en file");
+    }
+
+    #[test]
+    fn une_commande_ordinaire_laisse_la_file_intacte() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(resize(640, 480)).expect("envoi");
+        tx.send(Command::Close).expect("envoi");
+        let (same, none) = coalesce_resizes(Command::Pause, &rx);
+        assert!(matches!(same, Command::Pause) && none.is_none(), "{same:?} {none:?}");
+        assert!(matches!(rx.try_recv(), Ok(Command::Resize { width: 640, height: 480 })), "Resize intact");
+        assert!(matches!(rx.try_recv(), Ok(Command::Close)), "Close intact");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn un_resize_arrive_apres_le_vidage_de_la_file_est_traite() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (first, none) = coalesce_resizes(resize(800, 600), &rx);
+        assert!(matches!(first, Command::Resize { width: 800, height: 600 }) && none.is_none(), "file vide");
+        tx.send(resize(900, 500)).expect("envoi");
+        let late = rx.recv().expect("tardif");
+        let (late, none) = coalesce_resizes(late, &rx);
+        assert!(matches!(late, Command::Resize { width: 900, height: 500 }) && none.is_none(), "{late:?}");
     }
 }
 
