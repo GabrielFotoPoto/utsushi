@@ -15,12 +15,16 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod annexb;
 pub mod decoder;
 pub mod error;
 #[allow(unsafe_code)]
 pub mod gpu;
 #[allow(unsafe_code)]
 pub mod handle_stream;
+#[allow(unsafe_code)]
+pub mod mft;
+pub mod packet_decoder;
 #[allow(unsafe_code)]
 pub mod source;
 /// Vidéos de synthèse et motif de contrôle (tests uniquement).
