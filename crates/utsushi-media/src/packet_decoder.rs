@@ -3,12 +3,15 @@
 //! Relie `utsushi_ipc::packet` (revalidation de session et bornes) à l'adaptateur Annex B ([`crate::annexb`])
 //! et au décodeur MFT D3D11 ([`crate::mft`]). Zéro `unsafe`.
 
+use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use utsushi_ipc::ErrorCode;
 use utsushi_ipc::packet::{
-    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketMessage, PacketSession, nal_length_size_from_codec_private,
-    read_packet_message_with_scratch,
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PacketError, PacketMessage, PacketSession,
+    nal_length_size_from_codec_private, read_packet_message_with_scratch_budget,
 };
 
 use crate::annexb::{CodecConfig, packet_to_annexb};
@@ -110,28 +113,118 @@ impl<'a> PacketDecoder<'a> {
     }
 }
 
+fn message_queue_bytes(msg: &PacketMessage) -> usize {
+    match msg {
+        PacketMessage::StreamInit(init) => init.codec_private.len(),
+        PacketMessage::VideoPacket(pkt) => pkt.data.len(),
+        _ => 0,
+    }
+}
+
+struct ChannelQueueState {
+    queue: VecDeque<PacketMessage>,
+    queued_items: usize,
+    queued_bytes: usize,
+    read_err: Option<PacketError>,
+    eof: bool,
+    stopped: bool,
+}
+
 /// Boucle processus fils du canal de paquets v1 (`utsushi-decode --luid <hex> --packet-channel`).
 ///
-/// Lit les trames `PacketMessage` sur `input` via `read_packet_message_with_scratch` (revalidation
-/// complète avant allocation), décode sur GPU D3D11 sans retour CPU (D2) et écrit sur `output` une
-/// ligne par image décodée (`FRAME <pts_us>`), fin de flux (`EOS`) ou faute typée (`ERR <code>`).
-pub fn run_packet_channel(luid: u64, input: impl Read, output: &mut impl Write) -> Result<(), Fail> {
+/// Un thread lecteur alimente une file bornée (`MAX_PACKET_QUEUE_ITEMS` = 64 trames,
+/// `MAX_PACKET_QUEUE_BYTES` = 32 Mio) via `read_packet_message_with_scratch` (tampon fixe pré-alloué
+/// à `MAX_VIDEO_PACKET_LEN`, budgets persistants entre lectures, revalidation complète avant
+/// allocation). Le thread principal décode sur GPU D3D11 sans retour CPU (D2) et écrit sur `output`
+/// une ligne par image décodée (`FRAME <pts_us>`), crédit libéré (`CREDIT 1 <bytes>`), fin de flux
+/// (`EOS`) ou faute typée (`ERR <code>`).
+pub fn run_packet_channel(luid: u64, input: impl Read + Send + 'static, output: &mut impl Write) -> Result<(), Fail> {
     let gpu = Gpu::new(luid)?;
     let mut decoder = PacketDecoder::new(&gpu);
-    let mut reader = BufReader::new(input);
-    let mut scratch = Vec::with_capacity(256 * 1024);
-    let mut nal_length_size = None;
+    let shared = Arc::new((
+        Mutex::new(ChannelQueueState {
+            queue: VecDeque::with_capacity(MAX_PACKET_QUEUE_ITEMS),
+            queued_items: 0,
+            queued_bytes: 0,
+            read_err: None,
+            eof: false,
+            stopped: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let reader_shared = Arc::clone(&shared);
+    let reader_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(input);
+        let mut scratch = Vec::with_capacity(MAX_VIDEO_PACKET_LEN);
+        let mut nal_length_size = None;
+        loop {
+            if reader_shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+                return;
+            }
+            let budget = || {
+                let st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    MAX_PACKET_QUEUE_ITEMS.saturating_sub(st.queued_items),
+                    MAX_PACKET_QUEUE_BYTES.saturating_sub(st.queued_bytes),
+                )
+            };
+            match read_packet_message_with_scratch_budget(&mut reader, &mut scratch, budget, nal_length_size) {
+                Ok(Some(msg)) => {
+                    if let PacketMessage::StreamInit(ref init) = msg {
+                        nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
+                    }
+                    let bytes = message_queue_bytes(&msg);
+                    let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stopped {
+                        return;
+                    }
+                    st.queued_items = st.queued_items.saturating_add(1);
+                    st.queued_bytes = st.queued_bytes.saturating_add(bytes);
+                    st.queue.push_back(msg);
+                    reader_shared.1.notify_one();
+                }
+                Ok(None) => {
+                    let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.eof = true;
+                    reader_shared.1.notify_one();
+                    return;
+                }
+                Err(err) => {
+                    let mut st = reader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.read_err = Some(err);
+                    reader_shared.1.notify_one();
+                    return;
+                }
+            }
+        }
+    });
 
     loop {
-        let msg = match read_packet_message_with_scratch(
-            &mut reader,
-            &mut scratch,
-            MAX_PACKET_QUEUE_ITEMS,
-            MAX_PACKET_QUEUE_BYTES,
-            nal_length_size,
-        ) {
+        let next = {
+            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(err) = st.read_err.take() {
+                    st.stopped = true;
+                    break Err(err);
+                }
+                if let Some(msg) = st.queue.pop_front() {
+                    break Ok(Some(msg));
+                }
+                if st.eof {
+                    st.stopped = true;
+                    break Ok(None);
+                }
+                st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let msg = match next {
             Ok(Some(msg)) => msg,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                let _ = reader_handle.join();
+                return Ok(());
+            }
             Err(err) => {
                 let code = err.to_error_code();
                 if err.is_incompatible() {
@@ -140,29 +233,41 @@ pub fn run_packet_channel(luid: u64, input: impl Read, output: &mut impl Write) 
                     let _ = writeln!(output, "ERR {code:?}");
                 }
                 let _ = output.flush();
+                let _ = reader_handle.join();
                 return Err(Fail::new(code, "packet read"));
             }
         };
 
-        if let PacketMessage::StreamInit(ref init) = msg {
-            nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
+        let msg_bytes = message_queue_bytes(&msg);
+        let is_eos = matches!(msg, PacketMessage::Eos { .. });
+        let handle_res = decoder.handle_message(&msg);
+
+        {
+            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.queued_items = st.queued_items.saturating_sub(1);
+            st.queued_bytes = st.queued_bytes.saturating_sub(msg_bytes);
+            if handle_res.is_err() {
+                st.stopped = true;
+            }
         }
 
-        let is_eos = matches!(msg, PacketMessage::Eos { .. });
-        match decoder.handle_message(&msg) {
+        match handle_res {
             Ok(frames) => {
                 for frame in frames {
                     if let Some(mft) = decoder.mft() {
                         mft.pool().wait_fence(frame.fence_val);
                     }
                     if writeln!(output, "FRAME {}", frame.pts_us).is_err() {
+                        shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
                         return Ok(());
                     }
                 }
                 if is_eos && writeln!(output, "EOS").is_err() {
+                    shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
                     return Ok(());
                 }
-                if output.flush().is_err() {
+                if writeln!(output, "CREDIT 1 {msg_bytes}").is_err() || output.flush().is_err() {
+                    shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
                     return Ok(());
                 }
             }

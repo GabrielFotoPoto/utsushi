@@ -539,7 +539,7 @@ pub fn read_packet_message_validated(
     remaining_bytes: usize,
     nal_length_size: Option<usize>,
 ) -> Result<Option<PacketMessage>, PacketError> {
-    read_packet_message_inner(r, None, remaining_items, remaining_bytes, nal_length_size)
+    read_packet_message_inner(r, None, || (remaining_items, remaining_bytes), nal_length_size)
 }
 
 /// Comme [`read_packet_message_validated`], avec un tampon réutilisable fourni par l'appelant pour
@@ -552,14 +552,25 @@ pub fn read_packet_message_with_scratch(
     remaining_bytes: usize,
     nal_length_size: Option<usize>,
 ) -> Result<Option<PacketMessage>, PacketError> {
-    read_packet_message_inner(r, Some(scratch), remaining_items, remaining_bytes, nal_length_size)
+    read_packet_message_inner(r, Some(scratch), || (remaining_items, remaining_bytes), nal_length_size)
+}
+
+/// Comme [`read_packet_message_with_scratch`], mais interroge le budget de file `(remaining_items,
+/// remaining_bytes)` au moment où l'en-tête de la trame arrive sur le flux (avant toute lecture ou
+/// allocation de la charge), afin de refléter les crédits libérés pendant l'attente sur le tube.
+pub fn read_packet_message_with_scratch_budget(
+    r: &mut impl Read,
+    scratch: &mut Vec<u8>,
+    budget: impl FnOnce() -> (usize, usize),
+    nal_length_size: Option<usize>,
+) -> Result<Option<PacketMessage>, PacketError> {
+    read_packet_message_inner(r, Some(scratch), budget, nal_length_size)
 }
 
 fn read_packet_message_inner(
     r: &mut impl Read,
     scratch: Option<&mut Vec<u8>>,
-    remaining_items: usize,
-    remaining_bytes: usize,
+    budget: impl FnOnce() -> (usize, usize),
     nal_length_size: Option<usize>,
 ) -> Result<Option<PacketMessage>, PacketError> {
     let mut header = [0u8; 4];
@@ -580,6 +591,7 @@ fn read_packet_message_inner(
     if len > MAX_VIDEO_PACKET_FRAME_LEN {
         return Err(PacketError::FrameTooLarge { len, max: MAX_VIDEO_PACKET_FRAME_LEN });
     }
+    let (remaining_items, remaining_bytes) = budget();
     if remaining_items == 0 {
         return Err(PacketError::QueueLimitExceeded {
             queued_packets: MAX_PACKET_QUEUE_ITEMS.saturating_add(1),
@@ -780,6 +792,12 @@ fn read_validated_nalu_payload(
     if let Some(buf) = scratch.as_deref_mut() {
         buf.clear();
         if data_len > STACK_NALU_VALIDATION_BUF {
+            if data_len > buf.capacity() {
+                return Err(PacketError::FrameTooLarge {
+                    len: data_len,
+                    max: buf.capacity().max(STACK_NALU_VALIDATION_BUF),
+                });
+            }
             using_scratch = true;
         }
     }

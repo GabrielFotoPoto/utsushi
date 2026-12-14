@@ -110,27 +110,156 @@ pub fn is_trusted_microsoft_appx(pkg: &VerifiedAppxPackage) -> bool {
 }
 
 /// Vérifie que `module_path` réside strictement à l'intérieur du dossier d'installation `install_dir`
-/// (comparaison insensible à la casse par composants sur Windows, sans collision de préfixe).
+/// après canonicalisation système (comparaison insensible à la casse par composants sur Windows,
+/// sans collision de préfixe). Tout échec de canonicalisation entraîne un refus par défaut.
 pub fn is_module_in_package_dir(module_path: &Path, install_dir: &Path) -> bool {
-    let mod_norm = normalize_windows_components(module_path);
-    let dir_norm = normalize_windows_components(install_dir);
+    let Some(mod_norm) = normalize_windows_components(module_path) else {
+        return false;
+    };
+    let Some(dir_norm) = normalize_windows_components(install_dir) else {
+        return false;
+    };
     !dir_norm.is_empty() && mod_norm.len() > dir_norm.len() && mod_norm[..dir_norm.len()] == dir_norm[..]
 }
 
-fn normalize_windows_components(path: &Path) -> Vec<String> {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn normalize_windows_components(path: &Path) -> Option<Vec<String>> {
+    let resolved = std::fs::canonicalize(path).ok()?;
     let s = resolved.to_string_lossy();
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    Path::new(stripped)
-        .components()
-        .filter_map(|c| match c {
-            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
-            Component::RootDir => None,
-            Component::CurDir => None,
-            Component::ParentDir => Some("..".to_string()),
-            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
-        })
-        .collect()
+    Some(
+        Path::new(stripped)
+            .components()
+            .filter_map(|c| match c {
+                Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+                Component::RootDir => None,
+                Component::CurDir => None,
+                Component::ParentDir => Some("..".to_string()),
+                Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            })
+            .collect(),
+    )
+}
+
+fn current_appx_arch() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x64"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm64"
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        "x86"
+    }
+}
+
+/// Extrait le chemin relatif de la DLL d'un `MediaCodec` `videoDecoder` depuis `AppxManifest.xml`.
+fn extract_appx_media_codec_dll(
+    manifest_xml: &str,
+    display_name: &str,
+    activatable_class_id: &str,
+    arch: &str,
+) -> Option<PathBuf> {
+    let mut rest = manifest_xml;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..gt];
+        rest = &rest[gt + 1..];
+        let tag_name = tag.split_whitespace().next().unwrap_or("");
+        let local_name = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if local_name != "MediaCodec" {
+            continue;
+        }
+        let attrs = &tag[tag_name.len()..];
+        let got_display = find_xml_attr(attrs, "DisplayName")?;
+        let got_category = find_xml_attr(attrs, "Category")?;
+        let got_class = find_xml_attr(attrs, "ActivatableClassId")?;
+        let got_path = find_xml_attr(attrs, "Path")?;
+        let got_arch = find_xml_attr(attrs, "ProcessorArchitecture");
+        if got_display != display_name
+            || got_category != "videoDecoder"
+            || got_class != activatable_class_id
+            || got_arch.is_some_and(|a| !a.eq_ignore_ascii_case(arch))
+        {
+            continue;
+        }
+        let rel = PathBuf::from(got_path);
+        if rel.is_absolute()
+            || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return None;
+        }
+        return Some(rel);
+    }
+    None
+}
+
+fn find_xml_attr<'a>(attrs: &'a str, target_local_name: &str) -> Option<&'a str> {
+    let mut s = attrs;
+    while let Some(eq) = s.find('=') {
+        let name_part = s[..eq].trim_end();
+        let name_token = name_part.split_whitespace().last().unwrap_or("");
+        let local = name_token.rsplit(':').next().unwrap_or(name_token);
+        let after_eq = s[eq + 1..].trim_start();
+        let quote = after_eq.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let val_rest = &after_eq[1..];
+        let end = val_rest.find(quote)?;
+        let val = &val_rest[..end];
+        if local == target_local_name {
+            return Some(val);
+        }
+        s = &val_rest[end + 1..];
+    }
+    None
+}
+
+/// Résout et vérifie sur disque le chemin canonicalisé de la DLL déclarée par le manifeste d'un
+/// paquet AppX Microsoft signé, **avant** toute activation COM (`ActivateObject`).
+pub fn resolve_verified_appx_dll(
+    pkg: &VerifiedAppxPackage,
+    display_name: &str,
+    activatable_class_id: &str,
+) -> Option<PathBuf> {
+    if !is_trusted_microsoft_appx(pkg) {
+        return None;
+    }
+    let manifest_path = pkg.install_dir.join("AppxManifest.xml");
+    if !is_module_in_package_dir(&manifest_path, &pkg.install_dir) {
+        return None;
+    }
+    let manifest_xml = std::fs::read_to_string(&manifest_path).ok()?;
+    let rel_dll = extract_appx_media_codec_dll(&manifest_xml, display_name, activatable_class_id, current_appx_arch())?;
+    let candidate = pkg.install_dir.join(rel_dll);
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical.is_file() || !is_module_in_package_dir(&canonical, &pkg.install_dir) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Construit et vérifie une `MftIdentity` à partir des attributs bruts d'un descripteur MFT
+/// (`PackageManager` + résolution manifeste/chemin canonicalisé de la DLL avant chargement).
+pub fn verify_mft_identity(
+    clsid: Option<GUID>,
+    package_family_name: Option<String>,
+    activatable_class_id: Option<String>,
+    friendly_name: &str,
+) -> MftIdentity {
+    let verified_appx =
+        if clsid.is_none() { package_family_name.as_deref().and_then(query_verified_appx_package) } else { None };
+    let module_path = match (&verified_appx, activatable_class_id.as_deref()) {
+        (Some(pkg), Some(class_id)) => resolve_verified_appx_dll(pkg, friendly_name, class_id),
+        _ => None,
+    };
+    MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path }
 }
 
 /// Interroge Windows (`PackageManager`) pour vérifier qu'un paquet AppX de cette famille est
@@ -192,12 +321,10 @@ pub fn is_allowed_mft(codec: Codec, identity: &MftIdentity, friendly_name: &str)
             if pkg.package_family_name != declared_family || !is_trusted_microsoft_appx(pkg) {
                 return false;
             }
-            if let Some(mod_path) = identity.module_path.as_deref()
-                && !is_module_in_package_dir(mod_path, &pkg.install_dir)
-            {
+            let Some(mod_path) = identity.module_path.as_deref() else {
                 return false;
-            }
-            true
+            };
+            is_module_in_package_dir(mod_path, &pkg.install_dir)
         }
         _ => false,
     }
@@ -239,7 +366,9 @@ pub fn enumerate_mft_descriptors(codec: Codec) -> Result<Vec<MftDescriptor>, Fai
         let mut out = Vec::with_capacity(slice.len());
         for slot in slice.iter_mut() {
             if let Some(act) = slot.take() {
-                out.push(MftDescriptor { identity: read_mft_identity(&act), friendly_name: read_friendly_name(&act) });
+                let friendly_name = read_friendly_name(&act);
+                let identity = read_mft_identity(&act, &friendly_name);
+                out.push(MftDescriptor { identity, friendly_name });
             }
         }
         CoTaskMemFree(Some(activates.cast()));
@@ -688,10 +817,11 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
             let Some(act) = slot.take() else {
                 continue;
             };
-            let mut identity = read_mft_identity(&act);
             let friendly_name = read_friendly_name(&act);
+            let mut identity = read_mft_identity(&act, &friendly_name);
             if !is_allowed_mft(codec, &identity, &friendly_name) {
-                // MFT tierce hors liste blanche ou paquet AppX non vérifié : jamais activée (menace 6).
+                // MFT tierce hors liste blanche, paquet AppX non vérifié ou DLL non résolue/hors dossier :
+                // jamais activée (menace 6, contrôle avant chargement sans fenêtre TOCTOU).
                 candidates.push(MftCandidate {
                     identity,
                     friendly_name,
@@ -713,16 +843,20 @@ fn open_mft_instance(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result
                 activated_instances.push(None);
                 continue;
             };
-            // Pour l'extension Store HEVC (AppX), vérifie que la DLL effectivement chargée par
-            // l'objet COM activé réside dans le dossier d'installation du paquet signé Microsoft.
+            // Défense en profondeur post-activation : confirme que la DLL effectivement chargée par
+            // l'objet COM correspond au chemin canonicalisé vérifié avant `ActivateObject`.
             if codec == Codec::Hevc && identity.clsid.is_none() {
-                let mod_path = com_object_module_path(&mft);
-                let in_package = match (&mod_path, identity.verified_appx.as_ref()) {
-                    (Some(p), Some(pkg)) => is_module_in_package_dir(p, &pkg.install_dir),
-                    _ => false,
-                };
-                identity.module_path = mod_path;
-                if !in_package {
+                let actual_mod = com_object_module_path(&mft);
+                let matches_expected =
+                    match (&actual_mod, identity.module_path.as_deref(), identity.verified_appx.as_ref()) {
+                        (Some(actual), Some(expected), Some(pkg)) => {
+                            is_module_in_package_dir(actual, &pkg.install_dir)
+                                && normalize_windows_components(actual) == normalize_windows_components(expected)
+                        }
+                        _ => false,
+                    };
+                identity.module_path = actual_mod;
+                if !matches_expected {
                     let _discard = MftInstance { mft: Some(mft), activate: act, friendly_name: friendly_name.clone() };
                     candidates.push(MftCandidate {
                         identity,
@@ -888,13 +1022,11 @@ unsafe fn select_nv12_output(mft: &IMFTransform, fallback_w: u32, fallback_h: u3
     }
 }
 
-unsafe fn read_mft_identity(act: &IMFActivate) -> MftIdentity {
+unsafe fn read_mft_identity(act: &IMFActivate, friendly_name: &str) -> MftIdentity {
     let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() };
     let package_family_name = unsafe { read_string_attr(act, &MFT_APPX_PACKAGE_FAMILY_ATTR) };
     let activatable_class_id = unsafe { read_string_attr(act, &MFT_APPX_ACTIVATABLE_CLASS_ATTR) };
-    let verified_appx =
-        if clsid.is_none() { package_family_name.as_deref().and_then(query_verified_appx_package) } else { None };
-    MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path: None }
+    verify_mft_identity(clsid, package_family_name, activatable_class_id, friendly_name)
 }
 
 /// Résout le chemin de la DLL qui implémente l'objet COM `mft` à partir du pointeur de fonction

@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 /// Sérialise les tests GPU de ce binaire : ils mesurent le nombre de poignées et les sockets du processus courant.
@@ -31,8 +31,9 @@ fn ensure_mf_runtime() {
 
 use commun::{default_luid, video};
 use utsushi_ipc::packet::{
-    MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC, PacketError, PacketKind,
-    PacketMessage, StreamInit, VideoPacket, read_packet_message, read_packet_message_bounded, write_packet_message,
+    MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC,
+    PacketError, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message, read_packet_message_bounded,
+    write_packet_message,
 };
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Role, Rotation, Sar};
 use utsushi_media::Runtime;
@@ -42,7 +43,7 @@ use utsushi_media::mft::{
     ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_ACTIVATABLE_CLASS, ALLOWED_HEVC_APPX_FAMILIES,
     ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, ALLOWED_MICROSOFT_PUBLISHER, AppxSignatureKind, MftCandidate, MftDecoder,
     MftIdentity, VerifiedAppxPackage, enumerate_mft_descriptors, is_allowed_mft, is_module_in_package_dir,
-    select_mft_candidate,
+    resolve_verified_appx_dll, select_mft_candidate, verify_mft_identity,
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_media::synth::{Spec, VideoCodec};
@@ -107,36 +108,74 @@ fn cf2a_2_given_bad_version_oversized_frames_and_queue_overflow_when_read_then_r
 
 // --- CF2a-4 : liste blanche MFT (CLSID + nom) et diagnostic distingué (sans GPU, actif en CI) ----
 
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("utsushi-f2a-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("création répertoire temporaire test");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct_errors() {
+    let tmp = TempDirGuard::new("mft-whitelist");
+    let install_dir = tmp.0.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
+    let evil_prefix_dir = tmp.0.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe_evil");
+    let outside_dir = tmp.0.join("outside");
+    std::fs::create_dir_all(install_dir.join("x64")).expect("install_dir/x64");
+    std::fs::create_dir_all(&evil_prefix_dir).expect("evil_prefix_dir");
+    std::fs::create_dir_all(&outside_dir).expect("outside_dir");
+    let valid_dll = install_dir.join("x64").join("HEVCDECODER_STORE.dll");
+    let evil_prefix_dll = evil_prefix_dir.join("HEVCDECODER_STORE.dll");
+    let outside_dll = outside_dir.join("HEVCDECODER_STORE.dll");
+    std::fs::write(&valid_dll, b"fake-dll").expect("valid_dll");
+    std::fs::write(&evil_prefix_dll, b"fake-dll").expect("evil_prefix_dll");
+    std::fs::write(&outside_dll, b"fake-dll").expect("outside_dll");
+    let manifest_ok = r#"<Package><Applications><Application><Extensions><uap4:Extension Category="windows.mediaCodec"><uap4:MediaCodec DisplayName="HEVCVideoExtension" Category="videoDecoder" wincap3:ActivatableClassId="H265Decoder.CH265DecoderTransform" wincap3:Path="x64\HEVCDECODER_STORE.dll" wincap3:ProcessorArchitecture="x64" /></uap4:Extension></Extensions></Application></Applications></Package>"#;
+    std::fs::write(install_dir.join("AppxManifest.xml"), manifest_ok).expect("AppxManifest.xml");
+
     let fake_clsid = GUID::from_u128(0xdeadbeef_1234_5678_9abc_def012345678);
     let h264_ok = MftIdentity { clsid: Some(ALLOWED_H264_MFT_CLSID), ..Default::default() };
     let hevc_com_ok = MftIdentity { clsid: Some(ALLOWED_HEVC_MFT_CLSID), ..Default::default() };
-    let install_dir =
-        PathBuf::from(r"C:\Program Files\WindowsApps\Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
     let verified_store_pkg = VerifiedAppxPackage {
         package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
         publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
         signature_kind: AppxSignatureKind::Store,
         install_dir: install_dir.clone(),
     };
+    let resolved_dll = resolve_verified_appx_dll(&verified_store_pkg, ALLOWED_HEVC_MFT, ALLOWED_HEVC_ACTIVATABLE_CLASS)
+        .expect("DLL résolue depuis AppxManifest.xml avant activation");
     let hevc_appx_ok = MftIdentity {
         clsid: None,
         package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
         activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
         verified_appx: Some(verified_store_pkg.clone()),
-        module_path: Some(install_dir.join("x64").join("HEVCVideoExtension.dll")),
+        module_path: Some(resolved_dll),
     };
     let fake_id = MftIdentity { clsid: Some(fake_clsid), ..Default::default() };
     let empty_id = MftIdentity::default();
-    // Faux descripteur reprenant EXACTEMENT les mêmes noms déclaratifs (nom, famille, classe WinRT)
-    // sans paquet signé vérifié derrière : doit être refusé (menace 6).
-    let spoof_exact_names_no_pkg = MftIdentity {
-        clsid: None,
-        package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
-        activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
-        verified_appx: None,
-        module_path: None,
+    // Faux descripteur passant par la vraie vérification avec une famille AppX usurpée : refusé.
+    let spoof_appx = verify_mft_identity(
+        None,
+        Some("ThirdParty.HEVCVideoExtension_0000000000000".into()),
+        Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+        ALLOWED_HEVC_MFT,
+    );
+    // Faux descripteur sans module_path résolu avant activation : refusé (anti-TOCTOU).
+    let spoof_no_module = MftIdentity { module_path: None, ..hevc_appx_ok.clone() };
+    // Faux descripteur avec chemin inexistant (canonicalisation en échec) : refusé (pas de fallback lexical).
+    let spoof_nonexistent_dll = MftIdentity {
+        module_path: Some(install_dir.join("x64").join("missing_nonexistent.dll")),
+        ..hevc_appx_ok.clone()
     };
     // Même noms mais signature non Store/System (ex. Developer/sideload).
     let spoof_dev_sig = MftIdentity {
@@ -151,33 +190,22 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
         verified_appx: Some(VerifiedAppxPackage { publisher: "CN=Evil Corp".into(), ..verified_store_pkg.clone() }),
         ..hevc_appx_ok.clone()
     };
-    // Paquet signé Microsoft mais DLL activée hors du dossier d'installation (y compris collision de préfixe).
-    let spoof_outside_dir =
-        MftIdentity { module_path: Some(PathBuf::from(r"C:\Temp\HEVCVideoExtension.dll")), ..hevc_appx_ok.clone() };
-    let spoof_prefix_collision = MftIdentity {
-        module_path: Some(PathBuf::from(
-            r"C:\Program Files\WindowsApps\Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe_evil\HEVCVideoExtension.dll",
-        )),
-        ..hevc_appx_ok.clone()
-    };
-    let spoof_appx = MftIdentity {
-        clsid: None,
-        package_family_name: Some("ThirdParty.HEVCVideoExtension_0000000000000".into()),
-        activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
-        verified_appx: None,
-        module_path: None,
-    };
+    // Paquet signé Microsoft mais DLL réelle hors du dossier d'installation (y compris collision de préfixe).
+    let spoof_outside_dir = MftIdentity { module_path: Some(outside_dll), ..hevc_appx_ok.clone() };
+    let spoof_prefix_collision = MftIdentity { module_path: Some(evil_prefix_dll), ..hevc_appx_ok.clone() };
 
-    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + dossier).
+    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + DLL canonicalisée).
     assert!(is_allowed_mft(Codec::H264, &h264_ok, ALLOWED_H264_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_com_ok, ALLOWED_HEVC_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_appx_ok, ALLOWED_HEVC_MFT));
-    assert!(is_module_in_package_dir(&install_dir.join("x64\\hevc.dll"), &install_dir));
+    assert!(is_module_in_package_dir(&valid_dll, &install_dir));
+    assert!(!is_module_in_package_dir(&install_dir.join("x64").join("inexistant.dll"), &install_dir));
     assert!(!is_allowed_mft(Codec::H264, &fake_id, ALLOWED_H264_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &fake_id, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::H264, &empty_id, ALLOWED_H264_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &empty_id, ALLOWED_HEVC_MFT));
-    assert!(!is_allowed_mft(Codec::Hevc, &spoof_exact_names_no_pkg, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_no_module, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &spoof_nonexistent_dll, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &spoof_dev_sig, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &spoof_wrong_publisher, ALLOWED_HEVC_MFT));
     assert!(!is_allowed_mft(Codec::Hevc, &spoof_outside_dir, ALLOWED_HEVC_MFT));
@@ -192,7 +220,7 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     let err = select_mft_candidate(Codec::Hevc, &[]).unwrap_err();
     assert_eq!(err.code, ErrorCode::SystemExtensionMissing);
 
-    // 2. Uniquement des MFT tierces ou faux descripteur HEVC sans paquet signé -> SystemExtensionMissing.
+    // 2. Uniquement des MFT tierces ou faux descripteur HEVC -> SystemExtensionMissing.
     let third_party = [
         MftCandidate {
             identity: fake_id.clone(),
@@ -202,7 +230,7 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
             d3d_manager_accepted: true,
         },
         MftCandidate {
-            identity: spoof_exact_names_no_pkg,
+            identity: spoof_no_module,
             friendly_name: ALLOWED_HEVC_MFT.into(),
             activated: true,
             d3d11_aware: true,
@@ -272,6 +300,9 @@ fn cf2a_4_given_real_mft_enum_and_spoofed_candidate_when_opened_then_whitelist_e
     let pid = std::process::id();
     assert!(sockets_of_pid(pid).is_empty(), "C18 : aucun socket ouvert avant énumération MFT");
 
+    let tmp_outside = TempDirGuard::new("mft-spoof-real");
+    let outside_dll = tmp_outside.0.join("HEVCDECODER_STORE.dll");
+    std::fs::write(&outside_dll, b"fake").expect("outside_dll");
     let fake_id =
         MftIdentity { clsid: Some(GUID::from_u128(0xbadc0ffe_0000_0000_0000_000000000001)), ..Default::default() };
     for codec in [Codec::H264, Codec::Hevc] {
@@ -282,30 +313,50 @@ fn cf2a_4_given_real_mft_enum_and_spoofed_candidate_when_opened_then_whitelist_e
             "MFTEnumEx ({codec:?}) ne contient aucun candidat autorisé : {descriptors:?}"
         );
 
-        // Injecte devant les vrais résultats un faux candidat usurpant les mêmes noms déclaratifs
-        // (y compris famille AppX et classe WinRT en HEVC) sans paquet signé derrière.
-        let (spoof_name, spoof_identity) = match codec {
-            Codec::H264 => (ALLOWED_H264_MFT, fake_id.clone()),
-            Codec::Hevc => (
-                ALLOWED_HEVC_MFT,
-                MftIdentity {
-                    clsid: None,
-                    package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
-                    activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
-                    verified_appx: None,
-                    module_path: None,
-                },
-            ),
+        // Injecte devant les vrais résultats de faux descripteurs évalués par la vraie fonction
+        // `verify_mft_identity` (sans court-circuiter `verified_appx: None` à la main).
+        let (spoof_name, spoof_identities): (&str, Vec<MftIdentity>) = match codec {
+            Codec::H264 => (ALLOWED_H264_MFT, vec![fake_id.clone()]),
+            Codec::Hevc => {
+                let spoof_untrusted_family = verify_mft_identity(
+                    None,
+                    Some("ThirdParty.HEVCVideoExtension_0000000000000".into()),
+                    Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+                    ALLOWED_HEVC_MFT,
+                );
+                let spoof_bad_class = verify_mft_identity(
+                    None,
+                    Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+                    Some("H265Decoder.CFakeDecoderTransform".into()),
+                    ALLOWED_HEVC_MFT,
+                );
+                // Même paquet Microsoft vérifié mais DLL réelle (canonicalisable) hors du dossier d'installation.
+                let mut spoof_wrong_dll = verify_mft_identity(
+                    None,
+                    Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+                    Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
+                    ALLOWED_HEVC_MFT,
+                );
+                assert!(
+                    spoof_wrong_dll.verified_appx.is_some() && spoof_wrong_dll.module_path.is_some(),
+                    "la vraie vérification doit résoudre le paquet Microsoft HEVC et sa DLL avant activation"
+                );
+                spoof_wrong_dll.module_path = Some(outside_dll.clone());
+                (ALLOWED_HEVC_MFT, vec![spoof_untrusted_family, spoof_bad_class, spoof_wrong_dll])
+            }
             _ => unreachable!(),
         };
-        let mut with_spoof = Vec::with_capacity(descriptors.len() + 1);
-        with_spoof.push(MftCandidate {
-            identity: spoof_identity,
-            friendly_name: spoof_name.into(),
-            activated: true,
-            d3d11_aware: true,
-            d3d_manager_accepted: true,
-        });
+        let spoof_count = spoof_identities.len();
+        let mut with_spoof = Vec::with_capacity(descriptors.len() + spoof_count);
+        for spoof_identity in spoof_identities {
+            with_spoof.push(MftCandidate {
+                identity: spoof_identity,
+                friendly_name: spoof_name.into(),
+                activated: true,
+                d3d11_aware: true,
+                d3d_manager_accepted: true,
+            });
+        }
         for d in &descriptors {
             with_spoof.push(MftCandidate {
                 identity: d.identity.clone(),
@@ -315,8 +366,8 @@ fn cf2a_4_given_real_mft_enum_and_spoofed_candidate_when_opened_then_whitelist_e
                 d3d_manager_accepted: true,
             });
         }
-        let chosen = select_mft_candidate(codec, &with_spoof).expect("vrai candidat choisi après rejet du faux");
-        assert!(chosen >= 1, "le faux candidat en indice 0 doit être refusé pour {codec:?}");
+        let chosen = select_mft_candidate(codec, &with_spoof).expect("vrai candidat choisi après rejet des faux");
+        assert!(chosen >= spoof_count, "tous les faux candidats en tête doivent être refusés pour {codec:?}");
     }
 
     // Ouverture réelle des MFT D3D11 + contrôle C18 (zéro socket TCP/UDP).
@@ -465,8 +516,27 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
     let mut child_stdin = child.stdin.take().expect("stdin fils");
     let child_stdout = child.stdout.take().expect("stdout fils");
 
+    let credits = Arc::new((Mutex::new((MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES, false)), Condvar::new()));
+    let prod_credits = Arc::clone(&credits);
+
     let producer = thread::spawn(move || {
+        let take_credit = |items: usize, bytes: usize| {
+            let mut guard = prod_credits.0.lock().unwrap_or_else(|e| e.into_inner());
+            while (guard.0 < items || guard.1 < bytes) && !guard.2 {
+                guard = prod_credits.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.2 {
+                return false;
+            }
+            guard.0 -= items;
+            guard.1 -= bytes;
+            true
+        };
+
+        assert!(take_credit(1, 0), "crédit Hello");
         write_packet_message(&mut child_stdin, &PacketMessage::Hello { role: Role::Analyze }).expect("hello");
+        let priv_len = extracted.codec_private.len();
+        assert!(take_credit(1, priv_len), "crédit StreamInit");
         write_packet_message(
             &mut child_stdin,
             &PacketMessage::StreamInit(StreamInit {
@@ -482,9 +552,12 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
             }),
         )
         .expect("stream init");
+        child_stdin.flush().expect("flush init");
         for pkt in extracted.packets {
+            assert!(take_credit(1, pkt.data.len()), "crédit VideoPacket");
             write_packet_message(&mut child_stdin, &PacketMessage::VideoPacket(pkt)).expect("envoi paquet");
         }
+        assert!(take_credit(1, 0), "crédit Eos");
         write_packet_message(&mut child_stdin, &PacketMessage::Eos { epoch: 1 }).expect("eos");
         child_stdin.flush().expect("flush stdin fils");
     });
@@ -495,11 +568,27 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
         let line = line.expect("lecture stdout fils");
         if let Some(pts_str) = line.strip_prefix("FRAME ") {
             pts_list.push(pts_str.parse::<i64>().expect("pts entier"));
+        } else if let Some(rest) = line.strip_prefix("CREDIT ") {
+            let mut parts = rest.split_whitespace();
+            let items: usize = parts.next().expect("credit items").parse().expect("items u");
+            let bytes: usize = parts.next().expect("credit bytes").parse().expect("bytes u");
+            let mut guard = credits.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = (guard.0 + items).min(MAX_PACKET_QUEUE_ITEMS);
+            guard.1 = (guard.1 + bytes).min(MAX_PACKET_QUEUE_BYTES);
+            credits.1.notify_all();
         } else if line == "EOS" {
             saw_eos = true;
         } else {
+            let mut guard = credits.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.2 = true;
+            credits.1.notify_all();
             panic!("réponse inattendue du fils utsushi-decode : {line}");
         }
+    }
+    {
+        let mut guard = credits.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.2 = true;
+        credits.1.notify_all();
     }
     producer.join().expect("thread producteur");
     let status = child.wait().expect("attente fin fils");
@@ -600,6 +689,77 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
         );
     }
 
+    // 5. Dépassement inter-processus > 64 trames en file (sans attendre les crédits) -> LimitExceeded.
+    {
+        let mut child = spawn_packet_child(luid);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let init_msg = make_stream_init(1, Codec::H264, &extracted);
+        let sample_pkt = extracted.packets[0].clone();
+        let writer = thread::spawn(move || {
+            let _ = write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze });
+            let _ = write_packet_message(&mut stdin, &init_msg);
+            for i in 0..(MAX_PACKET_QUEUE_ITEMS + 64) {
+                let mut pkt = sample_pkt.clone();
+                pkt.pts_us = (i as i64) * 33_333;
+                pkt.dts_us = Some(pkt.pts_us);
+                pkt.discontinuity = i == 0;
+                if write_packet_message(&mut stdin, &PacketMessage::VideoPacket(pkt)).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+        });
+        let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
+        let _ = writer.join();
+        let status = child.wait().expect("wait fils > 64 trames");
+        assert!(!status.success(), "CF2a-2 (> 64 trames) : le fils fautif doit s'arrêter en erreur");
+        assert!(
+            lines.iter().any(|l| l == "ERR LimitExceeded"),
+            "CF2a-2 (> 64 trames) : attendu `ERR LimitExceeded`, reçu {lines:?}"
+        );
+    }
+
+    // 6. Dépassement inter-processus > 32 Mio en file (sans attendre les crédits) -> LimitExceeded.
+    {
+        let mut child = spawn_packet_child(luid);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let init_msg = make_stream_init(1, Codec::H264, &extracted);
+        let writer = thread::spawn(move || {
+            let _ = write_packet_message(&mut stdin, &PacketMessage::Hello { role: Role::Analyze });
+            let _ = write_packet_message(&mut stdin, &init_msg);
+            // 4 paquets de 12 Mio (= 48 Mio > 32 Mio) contenant un NALU filler H.264 (type 0x0C) valide.
+            let nalu_body_len = 12 * 1024 * 1024 - 4;
+            let mut big_data = Vec::with_capacity(4 + nalu_body_len);
+            big_data.extend_from_slice(&(nalu_body_len as u32).to_be_bytes());
+            big_data.push(0x0C);
+            big_data.resize(4 + nalu_body_len, 0xFF);
+            for i in 0..4 {
+                let pkt = VideoPacket {
+                    epoch: 1,
+                    pts_us: (i as i64) * 33_333,
+                    dts_us: Some((i as i64) * 33_333),
+                    is_keyframe: i == 0,
+                    discontinuity: i == 0,
+                    data: big_data.clone(),
+                };
+                if write_packet_message(&mut stdin, &PacketMessage::VideoPacket(pkt)).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+        });
+        let lines: Vec<String> = BufReader::new(stdout).lines().map(|l| l.expect("ligne")).collect();
+        let _ = writer.join();
+        let status = child.wait().expect("wait fils > 32 Mio");
+        assert!(!status.success(), "CF2a-2 (> 32 Mio) : le fils fautif doit s'arrêter en erreur");
+        assert!(
+            lines.iter().any(|l| l == "ERR LimitExceeded"),
+            "CF2a-2 (> 32 Mio) : attendu `ERR LimitExceeded`, reçu {lines:?}"
+        );
+    }
+
     let parent_handles_after = current_process_handle_count();
     assert_eq!(
         parent_handles_after, parent_handles_before,
@@ -659,6 +819,8 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
                 }
             } else if trimmed == "EOS" {
                 break;
+            } else if trimmed.starts_with("CREDIT ") {
+                continue;
             } else {
                 panic!("réponse inattendue du fils HEVC : {trimmed}");
             }
@@ -780,11 +942,21 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
     warmup_packet_decoder(&mut decoder, &init_for_epoch, &extracted.packets, &targets, &gpu);
 
     let before = current_process_handle_snapshot();
+    assert_eq!(
+        before.unknown_types, 0,
+        "CF2a-3 ({ipc_codec:?}) : le bilan initial de poignées ne doit contenir aucun type NT inconnu"
+    );
     let mem_before_mb = current_process_working_set_mb();
+    let mut mem_peak_mb = mem_before_mb;
     let cycles = targets.len() as u32;
     for (i, target) in targets.iter().enumerate() {
         let epoch = 20 + i as u32;
         let seek_before = current_process_handle_snapshot();
+        assert_eq!(
+            seek_before.unknown_types, 0,
+            "CF2a-3 ({ipc_codec:?}) cycle {i} : types NT inconnus avant seek ({})",
+            seek_before.unknown_types
+        );
         let (got_pts, fence_val) = run_one_seek_cycle(
             &mut decoder,
             &init_for_epoch(epoch),
@@ -805,7 +977,8 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
         // Mesure par seek (avec au plus 200 ms pour le nettoyage asynchrone WDDM/DXVA des `Section`s transitoires).
         let mut seek_after = current_process_handle_snapshot();
         for _ in 0..20 {
-            if !has_non_semaphore_growth(&seek_before, &seek_after)
+            if seek_after.unknown_types == 0
+                && !has_non_semaphore_growth(&seek_before, &seek_after)
                 && (allow_hevc_semaphore || seek_after.total <= seek_before.total)
             {
                 break;
@@ -814,6 +987,19 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
             gpu.flush();
             seek_after = current_process_handle_snapshot();
         }
+        assert_eq!(
+            seek_after.unknown_types, 0,
+            "CF2a-3 ({ipc_codec:?}) cycle {i} : types NT inconnus après seek ({})",
+            seek_after.unknown_types
+        );
+        let mem_now_mb = current_process_working_set_mb();
+        mem_peak_mb = mem_peak_mb.max(mem_now_mb);
+        let mem_cycle_delta_mb = mem_now_mb - mem_before_mb;
+        assert!(
+            mem_cycle_delta_mb <= 32.0,
+            "CF2a-3 ({ipc_codec:?}) cycle {i} : dérive mémoire excessive pendant la série \
+             (avant={mem_before_mb:.1} Mio, courant={mem_now_mb:.1} Mio, pic={mem_peak_mb:.1} Mio, delta={mem_cycle_delta_mb:+.1} Mio)"
+        );
         let seek_diffs: Vec<(String, i64)> = seek_after
             .by_type
             .iter()
@@ -854,12 +1040,19 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
         }
     }
     let after = current_process_handle_snapshot();
+    assert_eq!(
+        after.unknown_types, 0,
+        "CF2a-3 ({ipc_codec:?}) : le bilan cumulé de poignées ne doit contenir aucun type NT inconnu ({})",
+        after.unknown_types
+    );
     let mem_after_mb = current_process_working_set_mb();
+    mem_peak_mb = mem_peak_mb.max(mem_after_mb);
     let mem_delta_mb = mem_after_mb - mem_before_mb;
+    let mem_peak_delta_mb = mem_peak_mb - mem_before_mb;
     assert!(
-        mem_delta_mb <= 32.0,
+        mem_delta_mb <= 32.0 && mem_peak_delta_mb <= 32.0,
         "CF2a-3 ({ipc_codec:?}) : dérive mémoire excessive sur {cycles} seeks \
-         (avant={mem_before_mb:.1} Mio, après={mem_after_mb:.1} Mio, delta={mem_delta_mb:+.1} Mio)"
+         (avant={mem_before_mb:.1} Mio, après={mem_after_mb:.1} Mio, pic={mem_peak_mb:.1} Mio, delta={mem_delta_mb:+.1} Mio)"
     );
 
     let delta_total = after.total as i64 - before.total as i64;
@@ -933,7 +1126,8 @@ fn build_distinct_seek_targets(packets: &[VideoPacket], cycles: usize) -> Vec<Se
 }
 
 fn has_non_semaphore_growth(before: &HandleSnapshot, after: &HandleSnapshot) -> bool {
-    after.by_type.iter().any(|(k, &v)| k != "Semaphore" && v > before.by_type.get(k).copied().unwrap_or(0))
+    after.unknown_types > 0
+        || after.by_type.iter().any(|(k, &v)| k != "Semaphore" && v > before.by_type.get(k).copied().unwrap_or(0))
 }
 
 fn make_stream_init(epoch: u32, codec: Codec, extracted: &ExtractedTrack) -> PacketMessage {
@@ -1034,6 +1228,7 @@ fn run_one_seek_cycle(
 struct HandleSnapshot {
     total: u32,
     semaphores: u32,
+    unknown_types: u32,
     by_type: BTreeMap<String, u32>,
 }
 
@@ -1215,40 +1410,52 @@ fn current_process_handle_snapshot() -> HandleSnapshot {
     let mut name_by_type: HashMap<u32, String> = HashMap::new();
     let mut by_type: BTreeMap<String, u32> = BTreeMap::new();
     let mut type_buf = vec![0u8; 4096];
-    let mut semaphores = 0u32;
+    // Passe 1 : résout les noms de types NT sans jamais mettre en cache un échec transitoire.
     for entry in entries {
-        let type_name = name_by_type.entry(entry.object_type_index).or_insert_with(|| {
-            let mut out_len = 0u32;
-            // SAFETY : `ObjectTypeInformation` lit uniquement le nom du type NT sans bloquer.
-            let st = unsafe {
-                NtQueryObject(
-                    entry.handle_value as *mut c_void,
-                    OBJECT_TYPE_INFORMATION,
-                    type_buf.as_mut_ptr().cast(),
-                    type_buf.len() as u32,
-                    &mut out_len,
-                )
-            };
-            if st != 0 {
-                return format!("UnknownType({:#x})", entry.object_type_index);
-            }
-            // SAFETY : le premier champ de `PUBLIC_OBJECT_TYPE_INFORMATION` est `UNICODE_STRING`.
-            unsafe {
-                let us = &*(type_buf.as_ptr().cast::<UnicodeString>());
-                if us.buffer.is_null() || us.length == 0 {
-                    return format!("UnknownType({:#x})", entry.object_type_index);
-                }
-                let units = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
-                String::from_utf16_lossy(units)
-            }
-        });
-        if type_name == "Semaphore" {
-            semaphores += 1;
+        if name_by_type.contains_key(&entry.object_type_index) {
+            continue;
         }
-        *by_type.entry(type_name.clone()).or_insert(0) += 1;
+        let mut out_len = 0u32;
+        // SAFETY : `ObjectTypeInformation` lit uniquement le nom du type NT sans bloquer.
+        let st = unsafe {
+            NtQueryObject(
+                entry.handle_value as *mut c_void,
+                OBJECT_TYPE_INFORMATION,
+                type_buf.as_mut_ptr().cast(),
+                type_buf.len() as u32,
+                &mut out_len,
+            )
+        };
+        if st != 0 {
+            continue;
+        }
+        // SAFETY : le premier champ de `PUBLIC_OBJECT_TYPE_INFORMATION` est `UNICODE_STRING`.
+        let name = unsafe {
+            let us = &*(type_buf.as_ptr().cast::<UnicodeString>());
+            if us.buffer.is_null() || us.length == 0 {
+                continue;
+            }
+            let units = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
+            String::from_utf16_lossy(units)
+        };
+        name_by_type.insert(entry.object_type_index, name);
     }
 
-    HandleSnapshot { total, semaphores, by_type }
+    // Passe 2 : comptabilise séparément les types NT résolus et les poignées de type inconnu.
+    let mut semaphores = 0u32;
+    let mut unknown_types = 0u32;
+    for entry in entries {
+        if let Some(type_name) = name_by_type.get(&entry.object_type_index) {
+            if type_name == "Semaphore" {
+                semaphores += 1;
+            }
+            *by_type.entry(type_name.clone()).or_insert(0) += 1;
+        } else {
+            unknown_types += 1;
+        }
+    }
+
+    HandleSnapshot { total, semaphores, unknown_types, by_type }
 }
 
 // --- Extracteur MP4 minimal pour les vidéos synthétiques générées par `synth` --------------------

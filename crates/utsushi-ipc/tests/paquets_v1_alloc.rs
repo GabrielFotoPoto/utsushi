@@ -120,3 +120,41 @@ fn given_large_packet_with_invalid_last_nalu_when_read_with_scratch_then_zero_al
         "un grand paquet à NALU final invalide ne doit provoquer aucune allocation avec tampon réutilisable"
     );
 }
+
+/// CF2a-2 : paquet dépassant la capacité pré-allouée du tampon `scratch` (> 64 Kio) avec dernier
+/// NALU invalide -> rejet `FrameTooLarge` (`LimitExceeded`) avant toute croissance de `scratch` et
+/// avec zéro allocation tas.
+#[test]
+fn given_large_packet_exceeding_scratch_capacity_when_read_with_scratch_then_rejected_without_allocation() {
+    let mut payload = Vec::new();
+    let first_nalu = vec![0x65u8; 200 * 1024];
+    payload.extend_from_slice(&(first_nalu.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&first_nalu);
+    // 2e NALU (dernière position) : longueur hors paquet
+    payload.extend_from_slice(&500u32.to_be_bytes());
+    payload.extend_from_slice(&[0x41, 0x00]);
+
+    let wire = build_video_packet_wire(&payload);
+    let mut cursor = Cursor::new(wire.as_slice());
+    let cap = 128 * 1024;
+    let mut scratch = Vec::with_capacity(cap);
+
+    let (res, allocs) = count_allocs(|| {
+        read_packet_message_with_scratch(
+            &mut cursor,
+            &mut scratch,
+            MAX_PACKET_QUEUE_ITEMS,
+            MAX_PACKET_QUEUE_BYTES,
+            Some(4),
+        )
+    });
+    let err = res.unwrap_err();
+
+    assert!(
+        matches!(err, PacketError::FrameTooLarge { len, max } if len == payload.len() && max == cap),
+        "attendu FrameTooLarge avant croissance de scratch, obtenu {err:?}"
+    );
+    assert_eq!(err.to_error_code(), ErrorCode::LimitExceeded);
+    assert_eq!(scratch.capacity(), cap, "scratch ne doit jamais grandir avant validation complète");
+    assert_eq!(allocs, 0, "un tampon scratch trop petit doit rejeter sans aucune allocation tas");
+}
