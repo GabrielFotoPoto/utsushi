@@ -20,7 +20,7 @@ pub mod window;
 
 pub use d3d::SourceProcess;
 pub use error::{RenderError, SharedObject};
-pub use geometry::{LogicalRect, PhysicalRect, Rect, fit_rect, to_physical};
+pub use geometry::{LogicalRect, PhysicalRect, Rect, display_aspect, fit_rect, to_physical};
 pub use gpu::AdapterChoice;
 pub use matrix::{ColorSetting, Matrix, MatrixSource, ResolvedMatrix};
 pub use pacer::{Decision, Pacer};

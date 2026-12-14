@@ -19,7 +19,7 @@ use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, PoolReport, Presented, Release, RenderError, Renderer, RendererConfig,
-    SourceProcess, WindowTarget,
+    SourceProcess, WindowTarget, display_aspect,
 };
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
@@ -143,6 +143,8 @@ pub struct Started {
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
+    /// Ratio d'affichage (SAR compris), le même pour le rendu et pour la fenêtre.
+    pub aspect: (u32, u32),
     pub matrix: Matrix,
     /// La matrice est une supposition (aucune dans le flux) : l'interface le signale (C5).
     pub matrix_guessed: bool,
@@ -279,6 +281,7 @@ impl DecodeChild for Child {
 
 trait VideoRenderer {
     fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError>;
+    fn set_display_aspect(&mut self, aspect: (u32, u32));
     fn quiesce_for_seek(&mut self) -> Result<(), RenderError>;
     fn fence_completed(&self) -> Option<u64>;
     fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError>;
@@ -288,6 +291,10 @@ trait VideoRenderer {
 impl VideoRenderer for Renderer {
     fn import_pool(&mut self, pool: &PoolInit, source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
         Renderer::import_pool(self, pool, source)
+    }
+
+    fn set_display_aspect(&mut self, aspect: (u32, u32)) {
+        Renderer::set_display_aspect(self, aspect);
     }
 
     fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
@@ -343,6 +350,10 @@ struct Play<C = Child> {
     confirmed_fence: u64,
     /// Largeur, hauteur, matrice appliquée et « devinée » : lus à l'import du pool, annoncés avec la première image.
     matrix: Option<(u32, u32, Matrix, bool)>,
+    /// SAR de la sonde, appliqué à l'import du pool pour obtenir le ratio d'affichage.
+    sar: Option<(u32, u32)>,
+    /// Ratio d'affichage calculé une seule fois à l'import du pool.
+    aspect: (u32, u32),
 }
 
 enum Phase {
@@ -549,6 +560,8 @@ impl Worker {
             announce_position: false,
             confirmed_fence: 0,
             matrix: None,
+            sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
+            aspect: (0, 0),
         }));
         Ok(())
     }
@@ -776,6 +789,8 @@ impl<C: DecodeChild> Play<C> {
         map::check_pool(pool).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, self.child.source_process())?;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
+        self.aspect = display_aspect(report.width, report.height, self.sar);
+        renderer.set_display_aspect(self.aspect);
         if let Some(target) = self.seek.on_pool_ready() {
             return self.begin_seek(target, renderer);
         }
@@ -974,6 +989,7 @@ impl<C: DecodeChild> Play<C> {
                 duration_us: self.duration_us,
                 width,
                 height,
+                aspect: self.aspect,
                 matrix,
                 matrix_guessed,
             }));
@@ -1343,6 +1359,8 @@ mod recyclage_fils_tests {
             })
         }
 
+        fn set_display_aspect(&mut self, _aspect: (u32, u32)) {}
+
         fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
             self.has_current = false;
             if !self.has_current && !self.preserved {
@@ -1405,6 +1423,8 @@ mod recyclage_fils_tests {
             announce_position: false,
             confirmed_fence: 0,
             matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
         }
     }
 
@@ -1519,6 +1539,7 @@ mod recyclage_fils_tests {
             duration_us: 60_000_000,
             width: 640,
             height: 360,
+            aspect: (16, 9),
             matrix: Matrix::Bt709,
             matrix_guessed: false,
         });
