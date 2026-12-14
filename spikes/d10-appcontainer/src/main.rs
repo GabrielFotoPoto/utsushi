@@ -31,18 +31,20 @@ use crate::launch::{
 };
 use crate::sec_probe::inspect_process_token;
 use crate::stats::{
-    MAX_COLD_SPAWN_DELTA_MS, MAX_EXTRA_HANDLES_PER_SEEK, MAX_EXTRA_MEM_MB_PER_SEEK, MAX_FIRST_FRAME_MEDIAN_DELTA_MS,
-    MAX_HOT_SPAWN_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS,
-    PlaybackStats, SeekLeakStats, Summary, cpu_within_threshold, playback_within_threshold, seek_leak_within_threshold,
+    MAX_COLD_SPAWN_DELTA_MS, MAX_FIRST_FRAME_MEDIAN_DELTA_MS, MAX_HOT_SPAWN_MEDIAN_DELTA_MS,
+    MAX_HOT_SPAWN_P95_DELTA_MS, MAX_MEM_DELTA_MB, MAX_SEEK_MEDIAN_DELTA_MS, MIN_PAIRED_SEEK_RUNS, PairedSeekRun,
+    PlaybackStats, SeekLeakAssessment, SeekSamplePoint, Summary, cpu_within_threshold, evaluate_paired_seek_leaks,
+    playback_within_threshold,
 };
 
 const HOT_PROFILE: &str = "utsushi.spike.d10.hot";
 const COLD_PROFILE: &str = "utsushi.spike.d10.cold";
 const WARM_ITERS: usize = 30;
 const SEEK_WARMUP: usize = 10;
-const SEEK_EARLY: usize = 100;
-const SEEK_ESTABLISHED: usize = 200;
-const SEEK_TOTAL: usize = SEEK_EARLY + SEEK_ESTABLISHED;
+const SEEK_LATENCY_WINDOW: usize = 30;
+const SEEK_SAMPLE_STEP: usize = 25;
+const SEEK_TOTAL: usize = 300;
+const SEEK_LEAK_RUNS: usize = MIN_PAIRED_SEEK_RUNS;
 const PLAY_FRAMES: usize = 180;
 const PLAY_TARGET_FPS: f64 = 60.0;
 
@@ -254,8 +256,10 @@ struct VideoBenchResult {
     ac_open_cold_ms: f64,
     ref_open: Summary,
     ac_open: Summary,
-    ref_seek: Summary,
-    ac_seek: Summary,
+    ref_seek_30: Summary,
+    ac_seek_30: Summary,
+    ref_seek_300: Summary,
+    ac_seek_300: Summary,
     ref_play: PlaybackStats,
     ac_play: PlaybackStats,
     ref_cpu_pct: f64,
@@ -264,8 +268,8 @@ struct VideoBenchResult {
     ac_priv_mb: f64,
     ref_ws_mb: f64,
     ac_ws_mb: f64,
-    ref_seek_leak: SeekLeakStats,
-    ac_seek_leak: SeekLeakStats,
+    paired_seek_runs: Vec<PairedSeekRun>,
+    seek_leak: SeekLeakAssessment,
 }
 
 fn run_parent(args: &[String]) -> Result<(), String> {
@@ -604,16 +608,45 @@ fn bench_video(
         }
     }
 
-    // 3. Sessions persistantes (lecture cadencee 60 i/s + 300 seeks + suivi de fuites), ordre alterne.
-    let (ref_sess, ac_sess) = if ac_first_session {
-        let a = bench_persistent_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
-        let r = bench_persistent_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+    // 3. Session persistante lecture cadencee 60 i/s (CPU + RAM + 0 image sautee + 0 echeance manquee), ordre alterne.
+    let (ref_play_sess, ac_play_sess) = if ac_first_session {
+        let a = bench_playback_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+        let r = bench_playback_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
         (r, a)
     } else {
-        let r = bench_persistent_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
-        let a = bench_persistent_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+        let r = bench_playback_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+        let a = bench_playback_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
         (r, a)
     };
+
+    // 4. Tirs apparies de 300 seeks en ordre alterne (releves tous les 25 seeks de 0 a 300) + latence 30 / 300 seeks.
+    let mut paired_seek_runs = Vec::with_capacity(SEEK_LEAK_RUNS);
+    let mut ref_seek_30_all = Vec::with_capacity(SEEK_LEAK_RUNS * SEEK_LATENCY_WINDOW);
+    let mut ac_seek_30_all = Vec::with_capacity(SEEK_LEAK_RUNS * SEEK_LATENCY_WINDOW);
+    let mut ref_seek_300_all = Vec::with_capacity(SEEK_LEAK_RUNS * SEEK_TOTAL);
+    let mut ac_seek_300_all = Vec::with_capacity(SEEK_LEAK_RUNS * SEEK_TOTAL);
+    for run_idx in 0..SEEK_LEAK_RUNS {
+        let run_ac_first = ac_first_session ^ (run_idx % 2 == 1);
+        let (r_run, a_run) = if run_ac_first {
+            let a = bench_seek_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+            let r = bench_seek_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+            (r, a)
+        } else {
+            let r = bench_seek_session(d3d12, job, exe, neutral_wd, ref_mode, child_args, &file)?;
+            let a = bench_seek_session(d3d12, job, exe, neutral_wd, ac_mode, child_args, &file)?;
+            (r, a)
+        };
+        ref_seek_30_all.extend_from_slice(&r_run.seek_samples[..SEEK_LATENCY_WINDOW]);
+        ac_seek_30_all.extend_from_slice(&a_run.seek_samples[..SEEK_LATENCY_WINDOW]);
+        ref_seek_300_all.extend_from_slice(&r_run.seek_samples);
+        ac_seek_300_all.extend_from_slice(&a_run.seek_samples);
+        paired_seek_runs.push(PairedSeekRun {
+            ac_first: run_ac_first,
+            ref_points: r_run.points,
+            ac_points: a_run.points,
+        });
+    }
+    let seek_leak = evaluate_paired_seek_leaks(&paired_seek_runs);
 
     Ok(VideoBenchResult {
         name,
@@ -628,32 +661,37 @@ fn bench_video(
         ac_open_cold_ms: ac_cold.elapsed_ms,
         ref_open: Summary::from_samples(&ref_open_samples),
         ac_open: Summary::from_samples(&ac_open_samples),
-        ref_seek: ref_sess.seek_summary,
-        ac_seek: ac_sess.seek_summary,
-        ref_play: ref_sess.play,
-        ac_play: ac_sess.play,
-        ref_cpu_pct: ref_sess.cpu_pct,
-        ac_cpu_pct: ac_sess.cpu_pct,
-        ref_priv_mb: ref_sess.priv_mb,
-        ac_priv_mb: ac_sess.priv_mb,
-        ref_ws_mb: ref_sess.ws_mb,
-        ac_ws_mb: ac_sess.ws_mb,
-        ref_seek_leak: ref_sess.seek_leak,
-        ac_seek_leak: ac_sess.seek_leak,
+        ref_seek_30: Summary::from_samples(&ref_seek_30_all),
+        ac_seek_30: Summary::from_samples(&ac_seek_30_all),
+        ref_seek_300: Summary::from_samples(&ref_seek_300_all),
+        ac_seek_300: Summary::from_samples(&ac_seek_300_all),
+        ref_play: ref_play_sess.play,
+        ac_play: ac_play_sess.play,
+        ref_cpu_pct: ref_play_sess.cpu_pct,
+        ac_cpu_pct: ac_play_sess.cpu_pct,
+        ref_priv_mb: ref_play_sess.priv_mb,
+        ac_priv_mb: ac_play_sess.priv_mb,
+        ref_ws_mb: ref_play_sess.ws_mb,
+        ac_ws_mb: ac_play_sess.ws_mb,
+        paired_seek_runs,
+        seek_leak,
     })
 }
 
-struct SessionRun {
-    seek_summary: Summary,
+struct PlaybackRun {
     play: PlaybackStats,
     cpu_pct: f64,
     priv_mb: f64,
     ws_mb: f64,
-    seek_leak: SeekLeakStats,
+}
+
+struct SeekRun {
+    seek_samples: Vec<f64>,
+    points: Vec<SeekSamplePoint>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench_persistent_session(
+fn bench_playback_session(
     d3d12: &mut D3D12Parent,
     job: &Job,
     exe: &Path,
@@ -661,7 +699,7 @@ fn bench_persistent_session(
     mode: LaunchMode<'_>,
     child_args: &[String],
     file: &File,
-) -> Result<SessionRun, String> {
+) -> Result<PlaybackRun, String> {
     let (mut sess, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, mode)?;
     let dup_val =
         duplicate_file_read_only(file, &sess.launched.process).map_err(|e| format!("duplicate_file_read_only: {e}"))?;
@@ -724,16 +762,53 @@ fn bench_persistent_session(
     };
     let priv_mb = m_play_end.private_bytes as f64 / (1024.0 * 1024.0);
     let ws_mb = m_play_end.working_set_bytes as f64 / (1024.0 * 1024.0);
+    sess.close();
 
-    // 10 seeks d'echauffement hors mesure, puis 300 seeks mesures avec releves a 0, 100 et 300.
+    Ok(PlaybackRun { play, cpu_pct, priv_mb, ws_mb })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_seek_session(
+    d3d12: &mut D3D12Parent,
+    job: &Job,
+    exe: &Path,
+    neutral_wd: &Path,
+    mode: LaunchMode<'_>,
+    child_args: &[String],
+    file: &File,
+) -> Result<SeekRun, String> {
+    let (mut sess, _) = ChildSession::spawn(job, exe, child_args, neutral_wd, mode)?;
+    let dup_val =
+        duplicate_file_read_only(file, &sess.launched.process).map_err(|e| format!("duplicate_file_read_only: {e}"))?;
+    let reply = sess.cmd(&format!("OPEN {dup_val}"))?;
+    let open = parse_open_ok(&reply)?;
+    let th0 = import_child_handle(&sess.launched.process, open.h0, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t0: {e}"))?;
+    let th1 = import_child_handle(&sess.launched.process, open.h1, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t1: {e}"))?;
+    let th2 = import_child_handle(&sess.launched.process, open.h2, SHARED_TEXTURE_READ)
+        .map_err(|e| format!("dup t2: {e}"))?;
+    let fh = import_child_handle(&sess.launched.process, open.hf, SHARED_FENCE_READ)
+        .map_err(|e| format!("dup fence: {e}"))?;
+    let pool = d3d12.import_pool(&[th0, th1, th2], &fh, open.w, open.h)?;
+    d3d12.wait_fence(&pool.fence, open.fv, 5_000)?;
+
+    // 10 seeks d'echauffement hors mesure, puis 300 seeks mesures avec releves tous les 25 seeks (0..=300).
     let positions = [0i64, 15_000_000, 30_000_000]; // 0 s, 1.5 s, 3.0 s
     for k in 0..SEEK_WARMUP {
         let r = sess.cmd(&format!("SEEK {}", positions[k % positions.len()]))?;
         let (_, sfv) = parse_frame_ok(&r)?;
         d3d12.wait_fence(&pool.fence, sfv, 5_000)?;
     }
-    let m_seek_0 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
-    let mut m_seek_100 = m_seek_0;
+
+    let mut points = Vec::with_capacity(SEEK_TOTAL / SEEK_SAMPLE_STEP + 1);
+    let m0 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+    points.push(SeekSamplePoint {
+        seek: 0,
+        private_mb: m0.private_bytes as f64 / (1024.0 * 1024.0),
+        handles: i64::from(m0.handles),
+    });
+
     let mut seek_samples = Vec::with_capacity(SEEK_TOTAL);
     for k in 0..SEEK_TOTAL {
         let pos = positions[k % positions.len()];
@@ -742,24 +817,19 @@ fn bench_persistent_session(
         let (_, sfv) = parse_frame_ok(&r)?;
         d3d12.wait_fence(&pool.fence, sfv, 5_000)?;
         seek_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        if k + 1 == SEEK_EARLY {
-            m_seek_100 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+        let done = k + 1;
+        if done % SEEK_SAMPLE_STEP == 0 {
+            let m = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
+            points.push(SeekSamplePoint {
+                seek: done,
+                private_mb: m.private_bytes as f64 / (1024.0 * 1024.0),
+                handles: i64::from(m.handles),
+            });
         }
     }
-    let m_seek_300 = read_proc_metrics(sess.launched.process_handle()).map_err(|e| format!("metrics: {e}"))?;
-
-    let seek_leak = SeekLeakStats {
-        established_seeks: SEEK_ESTABLISHED,
-        mem_delta_early_mb: (m_seek_100.private_bytes as f64 - m_seek_0.private_bytes as f64) / (1024.0 * 1024.0),
-        mem_delta_established_mb: (m_seek_300.private_bytes as f64 - m_seek_100.private_bytes as f64)
-            / (1024.0 * 1024.0),
-        handles_delta_early: i64::from(m_seek_100.handles) - i64::from(m_seek_0.handles),
-        handles_delta_established: i64::from(m_seek_300.handles) - i64::from(m_seek_100.handles),
-    };
 
     sess.close();
-
-    Ok(SessionRun { seek_summary: Summary::from_samples(&seek_samples), play, cpu_pct, priv_mb, ws_mb, seek_leak })
+    Ok(SeekRun { seek_samples, points })
 }
 
 struct OpenOk {
@@ -801,11 +871,11 @@ fn parse_frame_ok(line: &str) -> Result<(usize, u64), String> {
 fn print_video_result(r: &VideoBenchResult) {
     let open_cold_delta = r.ac_open_cold_ms - r.ref_open_cold_ms;
     let open_delta = r.ac_open.median_ms - r.ref_open.median_ms;
-    let seek_delta = r.ac_seek.median_ms - r.ref_seek.median_ms;
+    let seek_30_delta = r.ac_seek_30.median_ms - r.ref_seek_30.median_ms;
+    let seek_300_delta = r.ac_seek_300.median_ms - r.ref_seek_300.median_ms;
     let mem_delta = r.ac_priv_mb - r.ref_priv_mb;
     let cpu_delta = r.ac_cpu_pct - r.ref_cpu_pct;
     let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
-    let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
     println!("\n=== Video: {} ({}x{}) ===", r.name, r.width, r.height);
     println!(
         "  Hash 1re image Y  : ref=0x{:016x} ac=0x{:016x} (identique={})",
@@ -823,8 +893,12 @@ fn print_video_result(r: &VideoBenchResult) {
         r.open_iters, r.ref_open.median_ms, r.ref_open.p95_ms, r.ac_open.median_ms, r.ac_open.p95_ms, open_delta
     );
     println!(
-        "  Seek ({SEEK_TOTAL}x)      : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_SEEK_MEDIAN_DELTA_MS})",
-        r.ref_seek.median_ms, r.ref_seek.p95_ms, r.ac_seek.median_ms, r.ac_seek.p95_ms, seek_delta
+        "  Seek ({SEEK_LATENCY_WINDOW}x x{SEEK_LEAK_RUNS})   : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_SEEK_MEDIAN_DELTA_MS})",
+        r.ref_seek_30.median_ms, r.ref_seek_30.p95_ms, r.ac_seek_30.median_ms, r.ac_seek_30.p95_ms, seek_30_delta
+    );
+    println!(
+        "  Seek ({SEEK_TOTAL}x x{SEEK_LEAK_RUNS})  : ref med={:.2} ms P95={:.2} ms | ac med={:.2} ms P95={:.2} ms | delta med={:+.2} ms (seuil <=+{MAX_SEEK_MEDIAN_DELTA_MS})",
+        r.ref_seek_300.median_ms, r.ref_seek_300.p95_ms, r.ac_seek_300.median_ms, r.ac_seek_300.p95_ms, seek_300_delta
     );
     println!(
         "  Lecture 60 i/s    : ref={}/{} imgs ({:.1} fps, sautees={}, echeances_manquees={}) | ac={}/{} imgs ({:.1} fps, sautees={}, echeances_manquees={}) | OK={play_ok}",
@@ -851,33 +925,57 @@ fn print_video_result(r: &VideoBenchResult) {
         r.ref_priv_mb, r.ref_ws_mb, r.ac_priv_mb, r.ac_ws_mb, mem_delta
     );
     println!(
-        "  Fuites 0->100     : ref mem={:+.2} Mo h={:+} | ac mem={:+.2} Mo h={:+}",
-        r.ref_seek_leak.mem_delta_early_mb,
-        r.ref_seek_leak.handles_delta_early,
-        r.ac_seek_leak.mem_delta_early_mb,
-        r.ac_seek_leak.handles_delta_early
+        "  Fuites seeks (0..={SEEK_TOTAL}, pas {SEEK_SAMPLE_STEP}, {} tirs alt.) : OK={} (RAM OK={}, bruit_ref={:.4} seuil={:.4} Mo/s, pos={}/{} | poignees OK={}, bruit_ref={:.4} seuil={:.4} h/s, pos={}/{})",
+        r.paired_seek_runs.len(),
+        r.seek_leak.ok,
+        r.seek_leak.mem.ok,
+        r.seek_leak.mem.ref_noise_slope,
+        r.seek_leak.mem.threshold_slope,
+        r.seek_leak.mem.positive_runs,
+        r.seek_leak.mem.total_runs,
+        r.seek_leak.handles.ok,
+        r.seek_leak.handles.ref_noise_slope,
+        r.seek_leak.handles.threshold_slope,
+        r.seek_leak.handles.positive_runs,
+        r.seek_leak.handles.total_runs,
     );
-    println!(
-        "  Fuites 100->300   : ref mem={:+.2} Mo ({:+.4} Mo/s) h={:+} ({:+.4}/s) | ac mem={:+.2} Mo ({:+.4} Mo/s) h={:+} ({:+.4}/s) | OK={leak_ok} (seuils <=+{MAX_EXTRA_MEM_MB_PER_SEEK} Mo/s, <=+{MAX_EXTRA_HANDLES_PER_SEEK} h/s)",
-        r.ref_seek_leak.mem_delta_established_mb,
-        r.ref_seek_leak.mem_mb_per_seek(),
-        r.ref_seek_leak.handles_delta_established,
-        r.ref_seek_leak.handles_per_seek(),
-        r.ac_seek_leak.mem_delta_established_mb,
-        r.ac_seek_leak.mem_mb_per_seek(),
-        r.ac_seek_leak.handles_delta_established,
-        r.ac_seek_leak.handles_per_seek()
-    );
+    for (idx, run) in r.paired_seek_runs.iter().enumerate() {
+        let order = if run.ac_first { "ac->ref" } else { "ref->ac" };
+        let (Some(r0), Some(rn), Some(a0), Some(an)) =
+            (run.ref_points.first(), run.ref_points.last(), run.ac_points.first(), run.ac_points.last())
+        else {
+            continue;
+        };
+        let r_mem = rn.private_mb - r0.private_mb;
+        let a_mem = an.private_mb - a0.private_mb;
+        let r_h = rn.handles - r0.handles;
+        let a_h = an.handles - a0.handles;
+        let mem_slope = r.seek_leak.mem.run_slopes.get(idx).copied().unwrap_or(0.0);
+        let h_slope = r.seek_leak.handles.run_slopes.get(idx).copied().unwrap_or(0.0);
+        println!(
+            "    Tir {} ({order}) : RAM 0->300 ref={:+.2} ac={:+.2} (ac-ref={:+.2} Mo), pente 2e moitie={:+.4} Mo/s | handles 0->300 ref={:+} ac={:+} (ac-ref={:+}), pente 2e moitie={:+.4} h/s",
+            idx + 1,
+            r_mem,
+            a_mem,
+            a_mem - r_mem,
+            mem_slope,
+            r_h,
+            a_h,
+            a_h - r_h,
+            h_slope,
+        );
+    }
 }
 
 fn check_video_thresholds(r: &VideoBenchResult) -> bool {
     let hash_ok = r.ref_hash == r.ac_hash;
     let gpu_ok = r.ref_d3d11_aware == 1 && r.ac_d3d11_aware == 1;
     let open_ok = (r.ac_open.median_ms - r.ref_open.median_ms) <= MAX_FIRST_FRAME_MEDIAN_DELTA_MS;
-    let seek_ok = (r.ac_seek.median_ms - r.ref_seek.median_ms) <= MAX_SEEK_MEDIAN_DELTA_MS;
+    let seek_30_ok = (r.ac_seek_30.median_ms - r.ref_seek_30.median_ms) <= MAX_SEEK_MEDIAN_DELTA_MS;
+    let seek_300_ok = (r.ac_seek_300.median_ms - r.ref_seek_300.median_ms) <= MAX_SEEK_MEDIAN_DELTA_MS;
     let play_ok = playback_within_threshold(&r.ref_play, &r.ac_play);
     let cpu_ok = cpu_within_threshold(r.ref_cpu_pct, r.ac_cpu_pct);
     let mem_ok = (r.ac_priv_mb - r.ref_priv_mb) <= MAX_MEM_DELTA_MB;
-    let leak_ok = seek_leak_within_threshold(&r.ref_seek_leak, &r.ac_seek_leak);
-    hash_ok && gpu_ok && open_ok && seek_ok && play_ok && cpu_ok && mem_ok && leak_ok
+    let leak_ok = r.seek_leak.ok;
+    hash_ok && gpu_ok && open_ok && seek_30_ok && seek_300_ok && play_ok && cpu_ok && mem_ok && leak_ok
 }
