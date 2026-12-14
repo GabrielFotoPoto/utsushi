@@ -132,7 +132,7 @@ fn run_child_cancel_and_survival_cycle(supervisor: &Supervisor, mov_file: &File,
     let mut cancelled = spawn_blocking_demux(supervisor);
     cancelled.open(mov_file, 1, 0).expect("Open MOV");
     // Signal déterministe : le fils a ouvert MovDemuxer sur la poignée OS, démuxé 2 paquets réels
-    // et entre dans le 3e paquet où son flux bloque volontairement jusqu'à stop().
+    // et émet Probe depuis l'intérieur du read() bloquant du 3e paquet, juste avant thread::park().
     let probe_info = expect_probe(next(&mut cancelled));
     assert_eq!(probe_info.container, Container::Mov);
     assert!(

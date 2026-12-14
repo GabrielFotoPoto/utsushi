@@ -8,10 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Générateur du corpus de fichiers corrompus (tests uniquement, absent du binaire livré).
+# Générateur du corpus de fichiers corrompus (tests et fuzzing uniquement, absent du binaire livré).
 corpus = []
 # Binaire de développement qui ouvre un fichier par son chemin : absent de `cargo build --release`.
 dev-cli = []
+# Fils de test F.2b (dev-dependencies uniquement, absent de `cargo build --workspace --release`).
+test-child = []
 
 [[bin]]
 name = "utsushi-analyze"
@@ -23,12 +25,12 @@ required-features = ["dev-cli"]
 name = "utsushi-analyze-child"
 path = "src/child_main.rs"
 
-# Fils de test F.2b (corpus uniquement, absent du binaire livré) : preuve déterministe d'annulation
-# et de non-blocage sur flux bloquant pendant le démux MOV.
+# Fils de test F.2b (test-child uniquement, absent de `cargo build --workspace --release`) : preuve
+# déterministe d'annulation et de non-blocage sur flux bloquant pendant le démux MOV.
 [[bin]]
 name = "mov-demux-test-child"
 path = "src/bin/mov_demux_test_child.rs"
-required-features = ["corpus"]
+required-features = ["test-child"]
 
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
@@ -39,5 +41,5 @@ utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
 
 [dev-dependencies]
-# Active le générateur de corpus pour les tests d'intégration sans l'exposer par défaut.
-utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus", "dev-cli"] }
+# Active le générateur de corpus et les binaires dev/test pour les tests d'intégration sans les exposer par défaut.
+utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus", "dev-cli", "test-child"] }
