@@ -245,8 +245,12 @@ impl Worker {
     }
 
     fn run(mut self, inbox: &Receiver<Command>) {
+        // Commande lue d'avance par la fusion des redimensionnements, à traiter avant toute autre.
+        let mut pending: Option<Command> = None;
         loop {
-            let command = if matches!(self.phase, Phase::Idle) {
+            let command = if let Some(command) = pending.take() {
+                Some(command)
+            } else if matches!(self.phase, Phase::Idle) {
                 match inbox.recv() {
                     Ok(command) => Some(command),
                     Err(_) => break,
@@ -259,6 +263,8 @@ impl Worker {
                 }
             };
             if let Some(command) = command {
+                let (command, next) = coalesce_resizes(command, inbox);
+                pending = next;
                 if !self.handle(command) {
                     break;
                 }
@@ -781,6 +787,24 @@ fn open_file(path: &std::path::Path) -> Result<File, ErrorKind> {
     }
 }
 
+/// Fusionne les `Resize` qui se suivent dans la file : chacun redessine en présentation cadencée (un intervalle
+/// d'écran), donc N tailles intermédiaires d'un glissement retardent la taille finale de N intervalles. Seule la
+/// dernière compte. La première autre commande rencontrée est rendue pour être traitée ensuite, dans l'ordre.
+fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Option<Command>) {
+    let mut current = first;
+    if !matches!(current, Command::Resize { .. }) {
+        return (current, None);
+    }
+    while let Ok(next) = inbox.try_recv() {
+        if matches!(next, Command::Resize { .. }) {
+            current = next;
+        } else {
+            return (current, Some(next));
+        }
+    }
+    (current, None)
+}
+
 #[cfg(test)]
 mod debug_tests {
     use super::*;
@@ -795,6 +819,24 @@ mod debug_tests {
         );
         assert!(shown.contains("Open") && shown.contains('7'), "le reste de la commande reste lisible : {shown}");
         assert_eq!(format!("{:?}", Command::Pause), "Pause");
+    }
+
+    #[test]
+    fn une_rafale_de_redimensionnements_ne_garde_que_la_taille_finale() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for width in [800, 900, 1000] {
+            tx.send(Command::Resize { width, height: 600 }).expect("envoi");
+        }
+        tx.send(Command::Pause).expect("envoi");
+        tx.send(Command::Resize { width: 1200, height: 700 }).expect("envoi");
+        let first = rx.recv().expect("première");
+        let (merged, next) = coalesce_resizes(first, &rx);
+        assert!(matches!(merged, Command::Resize { width: 1000, height: 600 }), "{merged:?}");
+        assert!(matches!(next, Some(Command::Pause)), "l'ordre des autres commandes est gardé : {next:?}");
+        let (last, none) = coalesce_resizes(Command::Resize { width: 1200, height: 700 }, &rx);
+        assert!(matches!(last, Command::Resize { width: 1200, height: 700 }) && none.is_none());
+        let (other, none) = coalesce_resizes(Command::Close, &rx);
+        assert!(matches!(other, Command::Close) && none.is_none());
     }
 }
 
