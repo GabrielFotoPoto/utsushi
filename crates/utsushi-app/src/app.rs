@@ -322,7 +322,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         current: RefCell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
-        pending: RefCell::default(),
+        opening: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
         excluded_note: Cell::new(ExclusionNote::None),
@@ -443,7 +443,7 @@ struct App {
     current: RefCell<Option<PathBuf>>,
     /// Le fichier affiché, connu jusqu'à l'ouverture d'un autre (même après la fin du flux) : 2.4 et 2.7 le lisent.
     file: RefCell<CurrentFile>,
-    pending: RefCell<Option<PathBuf>>,
+    opening: RefCell<Opening>,
     /// Les chemins des lignes de la liste des récents, dans l'ordre affiché (la ligne choisie arrive par son rang).
     recent_paths: RefCell<Vec<PathBuf>>,
     note: Cell<PanelNote>,
@@ -756,7 +756,7 @@ impl App {
             let effects = model.opening();
             (effects, model.seek_serial())
         };
-        *self.pending.borrow_mut() = Some(path.clone());
+        self.opening.borrow_mut().begin(path.clone());
         self.send(EngineCommand::Open { path, serial });
         self.apply(effects);
     }
@@ -825,7 +825,7 @@ impl App {
         self.leave_current();
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
-        self.pending.borrow_mut().take();
+        self.opening.borrow_mut().clear();
         self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
         let effects = self.model.borrow_mut().closed();
@@ -864,7 +864,12 @@ impl App {
                     engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
                 }
             }
-            Event::Position { us, serial } => effects.extend(self.model.borrow_mut().position(us, serial)),
+            Event::Position { us, serial } => {
+                if self.opening.borrow_mut().presented(&mut self.data.borrow_mut(), unix_now()) {
+                    self.sync_data();
+                }
+                effects.extend(self.model.borrow_mut().position(us, serial));
+            }
             Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
             Event::Ended => {
                 let ended = self.model.borrow_mut().ended();
@@ -879,7 +884,7 @@ impl App {
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
-                self.pending.borrow_mut().take();
+                self.opening.borrow_mut().clear();
                 // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
                 self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
@@ -898,12 +903,12 @@ impl App {
 
     // --- Données locales (sous-lot 1.9) -----------------------------------------------------------------------------
 
-    /// La première image du fichier demandé est affichée : il entre dans les récents, et la position où reprendre
-    /// est rendue (C25). Rien n'est écrit si la reprise ou les récents sont coupés, en mode privé ou tant que les
-    /// préférences illisibles attendent la décision (C26, C32).
+    /// La première image du fichier demandé est décodée : la fenêtre vidéo se débloque et la position où reprendre
+    /// est rendue (C25). L'inscription aux récents attend la première image réellement présentée (`Event::Position`).
+    /// Rien n'est écrit si la reprise ou les récents sont coupés, en mode privé ou tant que les préférences illisibles
+    /// attendent la décision (C26, C32).
     fn on_file_started(&self, duration_us: i64) -> Option<i64> {
-        let path = self.pending.borrow_mut().take()?;
-        let target = self.data.borrow_mut().on_started(&path, duration_us, unix_now());
+        let (path, target) = self.opening.borrow_mut().started(&self.data.borrow(), duration_us)?;
         self.file.borrow_mut().started(path.clone());
         self.refresh_file_excluded();
         *self.current.borrow_mut() = Some(path);
@@ -1688,6 +1693,41 @@ impl App {
     }
 }
 
+/// Suivi du fichier en cours d'ouverture avant son inscription aux récents :
+/// - `Started` débloque la fenêtre vidéo et lit la reprise ;
+/// - la première image présentée (`Position`) inscrit le fichier aux récents une seule fois ;
+/// - un échec (`Failed`), une fermeture ou une autre ouverture avant présentation annule l'inscription.
+#[derive(Default)]
+struct Opening {
+    pending: Option<PathBuf>,
+    pending_recent: Option<PathBuf>,
+}
+
+impl Opening {
+    fn begin(&mut self, path: PathBuf) {
+        self.pending = Some(path);
+        self.pending_recent = None;
+    }
+
+    fn started(&mut self, data: &Data, duration_us: i64) -> Option<(PathBuf, Option<i64>)> {
+        let path = self.pending.take()?;
+        let target = data.resume_target(&path, duration_us);
+        self.pending_recent = Some(path.clone());
+        Some((path, target))
+    }
+
+    fn presented(&mut self, data: &mut Data, now: u64) -> bool {
+        let Some(path) = self.pending_recent.take() else { return false };
+        data.note_presented(&path, now);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+        self.pending_recent = None;
+    }
+}
+
 fn seconds(us: i64) -> f32 {
     (us.max(0) as f64 / 1_000_000.0) as f32
 }
@@ -1767,6 +1807,43 @@ mod tests {
         // Un second dépôt dans la fenêtre DROP_WINDOW reste ignoré (anti-rebond).
         assert_eq!(accept_drop(&mut last, now + Duration::from_millis(50), path), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_started_then_failed_before_first_frame_when_opened_then_file_is_not_in_recents() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-recents-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-echec-rendu.mp4");
+
+        let mut opening = Opening::default();
+        opening.begin(path);
+        assert!(opening.started(&data, 60_000_000).is_some());
+        // Échec du premier rendu (`Event::Failed`) avant toute image présentée.
+        opening.clear();
+
+        assert!(data.recents().is_empty(), "un fichier qui n'a jamais présenté d'image ne doit pas entrer aux récents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_started_then_presented_when_opened_then_file_is_in_recents() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-recents-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-rendu-ok.mp4");
+
+        let mut opening = Opening::default();
+        opening.begin(path.clone());
+        assert!(opening.started(&data, 60_000_000).is_some());
+        assert!(data.recents().is_empty(), "pas encore dans les récents avant la première image présentée");
+        assert!(opening.presented(&mut data, 1_700_000_002));
+        assert!(!opening.presented(&mut data, 1_700_000_003), "inscription aux récents une seule fois par ouverture");
+
+        let recents = data.recents();
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].path, path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
