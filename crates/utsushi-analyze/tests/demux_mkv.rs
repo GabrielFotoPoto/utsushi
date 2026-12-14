@@ -662,6 +662,74 @@ fn cf2c_1_given_seek_et_restauration_curseur_en_echec_when_suite_appelee_then_et
 }
 
 #[test]
+fn cf2c_1_given_seek_initial_deplace_puis_echoue_when_restauration_ok_ou_ko_then_coherent_ou_poisoned() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct MovingFailingSeekReader {
+        inner: Cursor<Vec<u8>>,
+        fail_initial_seek: Rc<Cell<bool>>,
+        fail_restore_seek: Rc<Cell<bool>>,
+    }
+    impl Read for MovingFailingSeekReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for MovingFailingSeekReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.fail_initial_seek.replace(false) {
+                let _ = self.inner.seek(pos);
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "seek initial deplace puis echoue"));
+            }
+            if self.fail_restore_seek.replace(false) {
+                return Err(io::Error::other("echec restauration apres seek initial"));
+            }
+            self.inner.seek(pos)
+        }
+    }
+
+    // Cas 1 : restauration reussie -> l'etat et la position restent coherents.
+    let fail_initial = Rc::new(Cell::new(false));
+    let fail_restore = Rc::new(Cell::new(false));
+    let reader = MovingFailingSeekReader {
+        inner: Cursor::new(reference_mkv_h264()),
+        fail_initial_seek: Rc::clone(&fail_initial),
+        fail_restore_seek: Rc::clone(&fail_restore),
+    };
+    let mut demux = MkvDemuxer::open(reader).expect("ouverture MKV reference");
+    let first = demux.next_packet().expect("1er paquet").expect("paquet attendu");
+    assert_eq!(first.pts_us, 0);
+
+    fail_initial.set(true);
+    assert_eq!(demux.seek(5_000_000), Err(DemuxError::Cancelled));
+
+    let second = demux.next_packet().expect("2e paquet apres seek restaure").expect("paquet attendu");
+    assert_eq!(second.pts_us, 1_000_000);
+    assert!(!second.discontinuity, "un seek refuse ne doit pas poser discontinuity");
+    let third = demux.next_packet().expect("3e paquet apres seek restaure").expect("paquet attendu");
+    assert_eq!(third.pts_us, 500_000);
+
+    // Cas 2 : restauration en echec -> demultiplexeur empoisonne.
+    let fail_initial_2 = Rc::new(Cell::new(false));
+    let fail_restore_2 = Rc::new(Cell::new(false));
+    let reader_2 = MovingFailingSeekReader {
+        inner: Cursor::new(reference_mkv_h264()),
+        fail_initial_seek: Rc::clone(&fail_initial_2),
+        fail_restore_seek: Rc::clone(&fail_restore_2),
+    };
+    let mut demux_2 = MkvDemuxer::open(reader_2).expect("ouverture MKV reference");
+    let first_2 = demux_2.next_packet().expect("1er paquet").expect("paquet attendu");
+    assert_eq!(first_2.pts_us, 0);
+
+    fail_initial_2.set(true);
+    fail_restore_2.set(true);
+    assert_eq!(demux_2.seek(5_000_000), Err(DemuxError::Io(io::ErrorKind::Other)));
+    assert_eq!(demux_2.next_packet(), Err(DemuxError::Io(io::ErrorKind::Other)));
+    assert_eq!(demux_2.seek(0), Err(DemuxError::Io(io::ErrorKind::Other)));
+}
+
+#[test]
 fn cf2c_3_given_cluster_taille_inconnue_suivi_cues_when_ouvert_then_ok_et_zero_lecture_offset_non_verifie() {
     let info = make_info(1_000_000, 2_000.0);
     let tracks = ebml_elem(

@@ -116,6 +116,7 @@ struct ParsedVideoTrack {
 struct EbmlCursor<R> {
     reader: R,
     pos: u64,
+    pos_known: bool,
     len: u64,
 }
 
@@ -123,17 +124,29 @@ impl<R: Read + Seek> EbmlCursor<R> {
     fn new(mut reader: R) -> Result<Self, DemuxError> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
-        Ok(Self { reader, pos: 0, len })
+        Ok(Self { reader, pos: 0, pos_known: true, len })
     }
 
     fn seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
         if target > self.len {
             return Err(DemuxError::Truncated);
         }
-        if target != self.pos {
-            self.reader.seek(SeekFrom::Start(target))?;
-            self.pos = target;
+        if !self.pos_known || target != self.pos {
+            return self.force_seek_to(target);
         }
+        Ok(())
+    }
+
+    fn force_seek_to(&mut self, target: u64) -> Result<(), DemuxError> {
+        if target > self.len {
+            return Err(DemuxError::Truncated);
+        }
+        // Le contrat de `std::io::Seek` ne garantit pas la position apres une erreur :
+        // invalider la position memorisee avant l'appel force un vrai `Seek` au prochain repositionnement.
+        self.pos_known = false;
+        self.reader.seek(SeekFrom::Start(target))?;
+        self.pos = target;
+        self.pos_known = true;
         Ok(())
     }
 
@@ -623,7 +636,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let (end, unknown_size) = match res {
             Ok(v) => v,
             Err(e) => {
-                if let Err(restore_err) = self.cursor.seek_to(saved_pos) {
+                if let Err(restore_err) = self.cursor.force_seek_to(saved_pos) {
                     self.poisoned = Some(restore_err);
                     self.current_cluster_end = None;
                     self.current_cluster_unknown_size = false;
