@@ -86,6 +86,9 @@ const MFT_APPX_ACTIVATABLE_CLASS_ATTR: GUID = GUID::from_u128(0xde106d30_42fb_47
 pub const ALLOWED_MICROSOFT_PUBLISHER: &str =
     "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
 
+/// Identifiant d'éditeur Microsoft dans les noms de famille et de dossier AppX (`*_8wekyb3d8bbwe`).
+pub const ALLOWED_MICROSOFT_PUBLISHER_ID: &str = "8wekyb3d8bbwe";
+
 /// Type de signature d'un paquet AppX vérifié par le système (`Package.SignatureKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppxSignatureKind {
@@ -494,6 +497,123 @@ fn find_xml_attr<'a>(attrs: &'a str, target_local_name: &str) -> Option<&'a str>
     None
 }
 
+/// Extrait `(Name, Publisher)` de la balise `<Identity ...>` de `AppxManifest.xml`,
+/// en ignorant les commentaires XML `<!-- ... -->`.
+fn extract_appx_manifest_identity(manifest_xml: &str) -> Option<(&str, &str)> {
+    let mut rest = manifest_xml;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        if let Some(after_comment) = rest.strip_prefix("!--") {
+            let end = after_comment.find("-->")?;
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..gt];
+        rest = &rest[gt + 1..];
+        if tag.starts_with('/') || tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        let tag_name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
+        if tag_name != "Identity" {
+            continue;
+        }
+        let attrs = &tag[tag_name.len()..];
+        let name = find_xml_attr(attrs, "Name")?;
+        let publisher = find_xml_attr(attrs, "Publisher")?;
+        return Some((name, publisher));
+    }
+    None
+}
+
+fn allowed_hevc_family_parts(family: &str) -> Option<(&str, &str)> {
+    if !ALLOWED_HEVC_APPX_FAMILIES.contains(&family) {
+        return None;
+    }
+    let (name, pub_id) = family.split_once('_')?;
+    if name.is_empty() || pub_id != ALLOWED_MICROSOFT_PUBLISHER_ID {
+        return None;
+    }
+    Some((name, pub_id))
+}
+
+fn is_valid_appx_version(version: &str) -> bool {
+    let mut count = 0usize;
+    for part in version.split('.') {
+        if part.is_empty() || part.parse::<u16>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn is_valid_appx_resource_id(resource_id: &str) -> bool {
+    resource_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+/// Vérifie que le nom du dossier correspond au format `PackageFullName`
+/// (`<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>`) pour une famille de
+/// `ALLOWED_HEVC_APPX_FAMILIES` et l'identifiant d'éditeur Microsoft (`8wekyb3d8bbwe`).
+fn appx_dir_name_matches_family(dir_name: &str, family: &str) -> bool {
+    let Some((expected_name, expected_pub_id)) = allowed_hevc_family_parts(family) else {
+        return false;
+    };
+    let parts: Vec<&str> = dir_name.split('_').collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let [name, version, arch, resource_id, pub_id] = [parts[0], parts[1], parts[2], parts[3], parts[4]];
+    name.eq_ignore_ascii_case(expected_name)
+        && is_valid_appx_version(version)
+        && matches!(arch.to_ascii_lowercase().as_str(), "x64" | "arm64" | "x86" | "neutral")
+        && is_valid_appx_resource_id(resource_id)
+        && pub_id.eq_ignore_ascii_case(expected_pub_id)
+}
+
+fn system_windows_apps_components() -> Option<Vec<String>> {
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).or_else(|| {
+        let drive = std::env::var_os("SystemDrive")?;
+        let mut p = PathBuf::from(drive);
+        p.push(r"\Program Files");
+        Some(p)
+    })?;
+    let win_apps = program_files.join("WindowsApps");
+    normalize_windows_components(&win_apps).or_else(|| {
+        let mut comps = normalize_windows_components(&program_files)?;
+        comps.push("windowsapps".to_string());
+        Some(comps)
+    })
+}
+
+fn is_canonical_dir_under_root_for_family(dir: &Path, windows_apps_root: &[String], family: &str) -> bool {
+    if windows_apps_root.is_empty() {
+        return false;
+    }
+    let Some(dir_norm) = normalize_windows_components(dir) else {
+        return false;
+    };
+    if dir_norm.len() != windows_apps_root.len() + 1 {
+        return false;
+    }
+    if dir_norm[..windows_apps_root.len()] != *windows_apps_root {
+        return false;
+    }
+    appx_dir_name_matches_family(&dir_norm[windows_apps_root.len()], family)
+}
+
+fn manifest_identity_matches(manifest_xml: &str, family: &str, expected_publisher: &str) -> bool {
+    let Some((expected_name, _)) = allowed_hevc_family_parts(family) else {
+        return false;
+    };
+    let Some((name, publisher)) = extract_appx_manifest_identity(manifest_xml) else {
+        return false;
+    };
+    name == expected_name && publisher == expected_publisher
+}
+
 /// Résout et vérifie sur disque le chemin canonicalisé de la DLL déclarée par le manifeste d'un
 /// paquet AppX Microsoft signé, **avant** toute activation COM (`ActivateObject`).
 pub fn resolve_verified_appx_dll(
@@ -509,6 +629,9 @@ pub fn resolve_verified_appx_dll(
         return None;
     }
     let manifest_xml = std::fs::read_to_string(&manifest_path).ok()?;
+    if !manifest_identity_matches(&manifest_xml, &pkg.package_family_name, &pkg.publisher) {
+        return None;
+    }
     let rel_dll = extract_appx_media_codec_dll(&manifest_xml, display_name, activatable_class_id, current_appx_arch())?;
     let candidate = pkg.install_dir.join(rel_dll);
     let canonical = std::fs::canonicalize(&candidate).ok()?;
@@ -519,8 +642,8 @@ pub fn resolve_verified_appx_dll(
 }
 
 /// Construit et vérifie une `MftIdentity` à partir des attributs bruts d'un descripteur MFT
-/// (`PackageManager` ou dossier d'installation pré-vérifié par le principal + contrôle DACL non inscriptible
-/// + résolution manifeste/chemin canonicalisé de la DLL avant chargement).
+/// (`PackageManager` ou dossier d'installation pré-vérifié par le principal + contrôle WindowsApps,
+/// nom de paquet, DACL non inscriptible et `<Identity>` de `AppxManifest.xml` avant chargement).
 pub fn verify_mft_identity(
     clsid: Option<GUID>,
     package_family_name: Option<String>,
@@ -531,14 +654,43 @@ pub fn verify_mft_identity(
 }
 
 fn verify_prechecked_store_dir(family: &str, dir: &Path) -> Option<VerifiedAppxPackage> {
-    if !ALLOWED_HEVC_APPX_FAMILIES.contains(&family) || !dir.is_absolute() || !is_package_dir_protected_dacl(dir) {
+    let root = system_windows_apps_components()?;
+    verify_prechecked_store_dir_with_root(family, dir, &root, true)
+}
+
+fn verify_prechecked_store_dir_with_root(
+    family: &str,
+    dir: &Path,
+    windows_apps_root: &[String],
+    check_dacl: bool,
+) -> Option<VerifiedAppxPackage> {
+    allowed_hevc_family_parts(family)?;
+    if !dir.is_absolute() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(dir).ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    if !is_canonical_dir_under_root_for_family(&canonical, windows_apps_root, family) {
+        return None;
+    }
+    if check_dacl && !is_package_dir_protected_dacl(&canonical) {
+        return None;
+    }
+    let manifest_path = canonical.join("AppxManifest.xml");
+    if !is_module_in_package_dir(&manifest_path, &canonical) {
+        return None;
+    }
+    let manifest_xml = std::fs::read_to_string(&manifest_path).ok()?;
+    if !manifest_identity_matches(&manifest_xml, family, ALLOWED_MICROSOFT_PUBLISHER) {
         return None;
     }
     Some(VerifiedAppxPackage {
         package_family_name: family.to_owned(),
         publisher: ALLOWED_MICROSOFT_PUBLISHER.to_owned(),
         signature_kind: AppxSignatureKind::Store,
-        install_dir: dir.to_path_buf(),
+        install_dir: canonical,
     })
 }
 
@@ -1138,13 +1290,18 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
     Path::new(clean).as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Charge directement la DLL AppX depuis son chemin canonique vérifié après contrôle de la DACL du
-/// dossier d'installation (non inscriptible hors Windows/administrateurs), avec drapeaux de recherche
+/// Charge directement la DLL AppX depuis son chemin canonique vérifié après contrôle complet du
+/// dossier d'installation (racine `WindowsApps`, nom de paquet autorisé avec éditeur Microsoft,
+/// DACL non inscriptible et `<Identity>` de `AppxManifest.xml`), avec drapeaux de recherche
 /// restreints (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`).
-/// La confiance repose sur la signature du paquet vérifiée par `PackageManager` (décision du 14/12).
-unsafe fn load_appx_dll(canonical_path: &Path, install_dir: &Path) -> Result<LoadedAppxModule, Fail> {
-    if !is_package_dir_protected_dacl(install_dir) {
-        return Err(Fail::new(ErrorCode::DecoderFailed, "appx install dir writable"));
+/// La confiance repose sur `WindowsApps` protégé par Windows et le paquet Microsoft vérifié (décision du 14/12).
+unsafe fn load_appx_dll(
+    canonical_path: &Path,
+    install_dir: &Path,
+    expected_family: &str,
+) -> Result<LoadedAppxModule, Fail> {
+    if verify_prechecked_store_dir(expected_family, install_dir).is_none() {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "appx install dir invalid"));
     }
     if !is_module_in_package_dir(canonical_path, install_dir) {
         return Err(Fail::new(ErrorCode::DecoderFailed, "appx dll outside package dir"));
@@ -1329,7 +1486,7 @@ fn open_mft_instance(
                 ) else {
                     return Err(Fail::new(ErrorCode::DecoderFailed, "appx identity incomplete"));
                 };
-                let module = load_appx_dll(&expected_path, &pkg.install_dir)?;
+                let module = load_appx_dll(&expected_path, &pkg.install_dir, &pkg.package_family_name)?;
                 let mft = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)?;
                 // `act` est libéré ici sans jamais avoir été activé.
                 drop(act);
@@ -1700,5 +1857,104 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn verify_prechecked_store_dir_rejects_protected_dir_outside_windows_apps() {
+        // C:\Windows\System32 est absolu et protégé par DACL (TrustedInstaller), mais hors WindowsApps.
+        let family = ALLOWED_HEVC_APPX_FAMILIES[0];
+        let system32 = Path::new(r"C:\Windows\System32");
+        assert!(is_package_dir_protected_dacl(system32));
+        assert!(
+            verify_prechecked_store_dir(family, system32).is_none(),
+            "un dossier protégé par DACL hors WindowsApps doit être refusé"
+        );
+    }
+
+    #[test]
+    fn verify_prechecked_store_dir_rejects_unauthorized_family_or_folder_name() {
+        let family = ALLOWED_HEVC_APPX_FAMILIES[0];
+        // Dossier réel de l'extension HEVC s'il existe, sinon test sur un dossier protégé :
+        // une famille hors liste blanche ou un mauvais identifiant d'éditeur doit toujours être refusé.
+        let root = std::env::temp_dir().join(format!("ZZ-TEST-winapps-fam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bad_pkg_dir = root.join("ThirdParty.HEVCVideoExtension_2.5.25.0_x64__0000000000000");
+        let bad_pub_dir = root.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__0000000000000");
+        std::fs::create_dir_all(&bad_pkg_dir).expect("bad_pkg_dir");
+        std::fs::create_dir_all(&bad_pub_dir).expect("bad_pub_dir");
+        let valid_manifest = format!(
+            r#"<Package><Identity Name="Microsoft.HEVCVideoExtension" Publisher="{ALLOWED_MICROSOFT_PUBLISHER}" Version="2.5.25.0" ProcessorArchitecture="x64" /></Package>"#
+        );
+        std::fs::write(bad_pkg_dir.join("AppxManifest.xml"), &valid_manifest).expect("manifest 1");
+        std::fs::write(bad_pub_dir.join("AppxManifest.xml"), &valid_manifest).expect("manifest 2");
+
+        let root_comps = normalize_windows_components(&root).expect("root_comps");
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &bad_pkg_dir, &root_comps, false).is_none(),
+            "un nom de dossier hors famille autorisée doit être refusé"
+        );
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &bad_pub_dir, &root_comps, false).is_none(),
+            "un dossier avec mauvais identifiant d'éditeur Microsoft doit être refusé"
+        );
+        assert!(
+            verify_prechecked_store_dir_with_root(
+                "ThirdParty.HEVCVideoExtension_0000000000000",
+                &bad_pkg_dir,
+                &root_comps,
+                false,
+            )
+            .is_none(),
+            "une famille hors ALLOWED_HEVC_APPX_FAMILIES doit être refusée"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_prechecked_store_dir_rejects_mismatched_manifest_identity() {
+        let family = ALLOWED_HEVC_APPX_FAMILIES[0];
+        let root = std::env::temp_dir().join(format!("ZZ-TEST-winapps-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg_dir = root.join("Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe");
+        std::fs::create_dir_all(&pkg_dir).expect("pkg_dir");
+        let root_comps = normalize_windows_components(&root).expect("root_comps");
+
+        // 1) Manifeste sans balise Identity.
+        std::fs::write(pkg_dir.join("AppxManifest.xml"), "<Package></Package>").expect("no identity");
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &pkg_dir, &root_comps, false).is_none(),
+            "un manifeste sans Identity doit être refusé"
+        );
+
+        // 2) Identity avec Name différent du nom du dossier / de la famille.
+        let wrong_name = format!(
+            r#"<Package><Identity Name="Microsoft.OtherExtension" Publisher="{ALLOWED_MICROSOFT_PUBLISHER}" Version="2.5.25.0" /></Package>"#
+        );
+        std::fs::write(pkg_dir.join("AppxManifest.xml"), wrong_name).expect("wrong name");
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &pkg_dir, &root_comps, false).is_none(),
+            "un manifeste dont Identity.Name ne correspond pas doit être refusé"
+        );
+
+        // 3) Identity avec Publisher différent de Microsoft.
+        let wrong_pub = r#"<Package><Identity Name="Microsoft.HEVCVideoExtension" Publisher="CN=Evil Corp" Version="2.5.25.0" /></Package>"#;
+        std::fs::write(pkg_dir.join("AppxManifest.xml"), wrong_pub).expect("wrong pub");
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &pkg_dir, &root_comps, false).is_none(),
+            "un manifeste dont Identity.Publisher ne correspond pas doit être refusé"
+        );
+
+        // 4) Témoin positif : même dossier, Identity.Name et Identity.Publisher concordants.
+        let ok_manifest = format!(
+            r#"<Package><Identity Name="Microsoft.HEVCVideoExtension" Publisher="{ALLOWED_MICROSOFT_PUBLISHER}" Version="2.5.25.0" /></Package>"#
+        );
+        std::fs::write(pkg_dir.join("AppxManifest.xml"), ok_manifest).expect("ok manifest");
+        assert!(
+            verify_prechecked_store_dir_with_root(family, &pkg_dir, &root_comps, false).is_some(),
+            "un paquet concordant sous la racine attendue doit être accepté"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

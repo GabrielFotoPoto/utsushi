@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use utsushi_media::decoder::{self, Config, Exit};
 use utsushi_media::{Runtime, packet_decoder, parse_args};
-use utsushi_process::{AppContainerProfile, child_side};
+use utsushi_process::{AppContainerProfile, Policies, child_side};
 
 fn main() -> ExitCode {
     // Première instruction : plus aucune DLL cherchée hors de System32 (C17).
@@ -23,9 +23,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if args.packet_channel {
-        // Confinement AppContainer obligatoire et vérification du profil/rôle par le noyau Windows
-        // (`TokenAppContainerSid == utsushi.decode`, zéro capacité, Low IL 0x1000 ; jamais autodéclaré).
-        if !matches!(child_side::is_confined_in_profile(&AppContainerProfile::DECODE), Ok(true)) {
+        // Confinement AppContainer obligatoire, politiques d'atténuation STRICT et vérification
+        // du profil/rôle par le noyau Windows (`TokenAppContainerSid == utsushi.decode`,
+        // zéro capacité, Low IL 0x1000, Policies::STRICT ; jamais autodéclaré).
+        if !matches!(child_side::is_confined_in_profile(&AppContainerProfile::DECODE), Ok(true))
+            || !matches!(child_side::current_policies(), Ok(p) if p == Policies::STRICT)
+        {
             return ExitCode::from(3);
         }
     }
