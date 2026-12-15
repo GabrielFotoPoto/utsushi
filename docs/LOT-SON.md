@@ -1,6 +1,6 @@
 # Lot son : cadrage (décodage audio, horloge maître, sonie, fichiers audio seuls et playlists)
 
-Statut : **cadrage validé** (2026-12-14, décisions Q1 à Q8 tranchées par l'utilisateur le 2026-12-14 ; maquettes HTML statiques FR/EN prêtes dans `docs/maquettes/son/`), documentation seule, aucun code produit, aucune dépendance ajoutée au workspace. Document vivant, mis à jour par pull request.
+Statut : **cadrage et maquettes validés** (cadrage Q1 à Q8 validé par l'utilisateur le 2026-12-14 ; maquettes HTML statiques FR/EN dans `docs/maquettes/son/` validées le 2026-12-15 : « parfait tu peux y aller »), documentation seule, aucun code produit, aucune dépendance ajoutée au workspace. Document vivant, mis à jour par pull request.
 
 Méthode (`docs/METHODE.md`) : ce cadrage fixe l'intention, les décisions déjà prises, l'état réel relevé dans le code (`main`), l'architecture confinée (D10), les critères mesurables de synchronisation A/V et de performance (D9), le découpage en petits sous-lots vérifiables (Hors périmètre, critères GIVEN/WHEN/THEN avec cas d'erreur/refus et sécurité, alternatives écartées), la sécurité et la vie privée (RGPD), puis les questions à trancher par l'utilisateur.
 
@@ -346,7 +346,7 @@ Le 2026-12-14, l'utilisateur a validé l'ensemble des 8 recommandations (« ok p
 - **Q5 - Format des listes de lecture (S.7, D20)** : **dossier ouvert en mémoire uniquement en v1** (zéro fichier écrit sur disque ; une lecture `.m3u8` locale bornée pourra faire l'objet d'un sous-lot ultérieur si besoin).
 - **Q6 - Contrôles système SMTC (D16)** : **conserver D16** pour les fichiers audio seuls et les listes de lecture (aucune métadonnée publiée : titre générique, désactivé en mode privé).
 - **Q7 - Correction de hauteur (S.8 / D17)** : démarrer par un **micro-spike qualité WSOLA maison** (0 dépendance, ~300 lignes Rust pur) évalué sur voix de 0,5x à 2x avant d'envisager une crate externe.
-- **Q8 - Maquettes d'interface (S.4, S.5, S.6, S.7, S.8)** : produire des **maquettes HTML statiques FR/EN** (sans script inline) couvrant volume, coupure (muet), choix de piste, débit audio, vue audio seul, playlist, vitesse et préférences audio avant tout code d'interface. Fichiers livrés dans `docs/maquettes/son/` (`son-fr.html`, `son-en.html`, `son.css`).
+- **Q8 - Maquettes d'interface (S.4, S.5, S.6, S.7, S.8)** : produire des **maquettes HTML statiques FR/EN** (sans script inline) couvrant volume, coupure (muet), choix de piste, débit audio, vue audio seul, playlist, vitesse et préférences audio avant tout code d'interface. Fichiers livrés dans `docs/maquettes/son/` (`son-fr.html`, `son-en.html`, `son.css`), **validés par l'utilisateur le 2026-12-15** (« parfait tu peux y aller »).
 
 **Questions ouvertes** : aucune.
 
