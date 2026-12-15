@@ -1,6 +1,6 @@
 # Lot formats : cadrage (conteneurs, codecs vidéo et audio)
 
-Statut : **cadrage validé** (2026-12-13, **D-F1 révisée le 2026-12-14** : F.6 passe en v1), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2d et F.6 cadrés ci-dessous. Prochain prérequis avant exposition de F.2 et F.6 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-13, **D-F1 révisée le 2026-12-14** : F.6 passe en v1, **F.2d validé le 2026-12-15**), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2e et F.6 cadrés ci-dessous. Prochain prérequis avant exposition de F.2 et F.6 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -141,7 +141,7 @@ Le micro-spike F.2 (PR #112, `docs/SPIKE-F2.md`) a validé en **GO conditionnel*
 - **F.1** (livré, PR #110) : sonde multi-conteneurs, registre unique `crates/utsushi-app/src/formats.rs`, IPC v3 et codes d'erreur typés (`SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`).
 - **Confinement AppContainer D10 (`docs/LOT-2.md:48`)** : cadré en parallèle par un autre lot ; obligatoire avant d'exposer les nouveaux parseurs MKV/MOV et l'adaptateur MFT à des fichiers non fiables (tests de refus d'accès disque par chemin, refus de socket réseau C18, respect du seuil de performance D10).
 
-F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vérifiable indépendamment. Les critères d'ensemble CF5 à CF8 d'origine sont déclinés et tracés ci-dessous.
+F.2 est découpé en **quatre sous-lots pour MKV/MOV** (F.2a à F.2d), chacun livrable et vérifiable indépendamment, suivis de **F.2e** (MP4 HEVC). Les critères d'ensemble CF5 à CF8 d'origine sont déclinés et tracés ci-dessous.
 
 #### F.2a : Canal de paquets `utsushi-analyze` -> `utsushi-decode` et adaptateur MFT D3D11
 
@@ -205,22 +205,91 @@ F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vé
 
 #### F.2d : Intégration lecteur, filtres, confinement D10 vérifié et validation bout en bout
 
-- **Périmètre** :
-  - Passage à `playable: true` pour `.mkv` et `.mov` dans le registre unique F.1 (`crates/utsushi-app/src/formats.rs:37-38`), mettant à jour automatiquement le dialogue d'ouverture (`dialog.rs`) et « fichier suivant / précédent » (`folder.rs`). Tant que le sous-lot **F.2d.3** (branchement complet dans le lecteur et émission réelle de `Credit` v1 en `--packet-ipc`) n'est pas livré et vérifié, `.mov` et `.mkv` restent `playable: false`.
-  - Branchement complet de la chaîne confinée **AppContainer D10** (`utsushi-analyze` -> canal F.2a -> `utsushi-decode` -> rendu GPU) avec vérification de non-régression sur MP4, y compris l'alignement de `decode_child_spec` (`crates/utsushi-app/src/engine.rs:712`) pour passer par le lancement confiné `--packet-channel` / `--packet-ipc` et transmettre le dossier d'extension HEVC pré-vérifié par le principal hors AppContainer. En **F.2d.3**, une méthode duplex dédiée est ajoutée côté `utsushi-process` pour transmettre le canal de paquets v1 en lecture/écriture vers `utsushi-decode --packet-ipc` (`Child::open` reste strictement en lecture seule pour les poignées de fichiers, C14) afin d'activer l'émission réelle de `Credit` v1 sur la voie retour.
-  - **Déclenchement du recyclage par le moteur (`engine.rs`) sur `--packet-channel`** *(décision de l'utilisateur du 14/12)* : branchement dans `engine.rs` de la détection du dépassement de `DECODE_HANDLE_RECYCLE_THRESHOLD` (= 5 000 poignées, #131) et du recyclage à la pause stable (hors seek en cours, conservation de l'image affichée, reprise sur fils neuf, 0 fuite de poignée côté principal) pour la chaîne `--packet-channel`.
-  - Tests bout en bout de lecture, seek, diagnostic d'erreur traduit FR/EN (C104, sans chemin C29), résilience après crash/redémarrage d'un fils, et tests de sécurité D10 (refus disque par chemin et refus réseau C18) sur MKV et MOV.
-- **Dépendances** : F.2a, F.2b, F.2c, confinement AppContainer **D10** livré et mesuré.
-- **Hors périmètre** : piste audio des MKV/MOV (F.3 / lot son), WebM/VP9/AV1 (F.4), sous-titres intégrés (lot 3, #5), changement de résolution en cours de flux, 10 bits P010 (lot 4, C49).
+- **Statut** : cadrage détaillé validé par l'utilisateur le 2026-12-15 (PR #140, aucune nouvelle dépendance Cargo).
+- **Constats vérifiés sur `main` (`84999ee`)** :
+  - `crates/utsushi-app/src/formats.rs:37-38` garde `mov` et `mkv` à `playable: false` ; `crates/utsushi-app/src/map.rs:95-104` (`check_probe`) n'accepte que `Container::Mp4` et `Codec::H264`.
+  - `crates/utsushi-analyze/src/probe.rs:578` renvoie `container_only(Container::Mkv)` (sans `video`, `duration_ms` ni `tracks`) ; `crates/utsushi-analyze/src/serve.rs:32-75` ne sert qu'une sonde ponctuelle (`Probe`) puis s'arrête.
+  - `crates/utsushi-media/src/packet_decoder.rs:149-159,336-359` (`--packet-channel`) consomme le canal de paquets v1 mais renvoie encore des lignes texte (`FRAME`, `CREDIT`, `EOS`, `ERR`) sur `stdout` au lieu de partager un `Pool` GPU via `utsushi-ipc` v3 (`PoolInit`, `FrameReady`, `FrameRelease`, `Seek`, `Step`, `Stats`).
+  - `crates/utsushi-app/src/engine.rs:535,641,712` lance uniquement `utsushi-decode` en mode `IMFSourceReader` (`decode_child_spec`) ; la pré-vérification AppX HEVC `query_verified_appx_package` vit dans `crates/utsushi-media/src/mft.rs:767`, alors que `crates/utsushi-app/Cargo.toml:18-51` ne dépend pas de `utsushi-media` en `[dependencies]`.
+- **Prérequis livrés** : F.1 (#110), F.2a (#132), F.2b (#136), F.2c (#134), D10.1 (#135), D10.2 (#137), sonde MKV multi-clusters (#139).
+- **Hors périmètre global F.2d** :
+  - piste audio des MKV/MOV (lot son F.3, #138) ;
+  - WebM, VP8, VP9, AV1 (F.4) et formats Windows MF AVI/TS/ASF/MPEG-2 (F.6) ;
+  - sous-titres intégrés MKV (lot 3, #5) ;
+  - changement de résolution ou de codec en cours de flux, flux 10 bits P010 (lot 4, C49) ;
+  - décodage logiciel vidéo (D2) et toute nouvelle dépendance Cargo ;
+  - lecture HEVC dans MP4 (reportée au lot **F.2e** ci-dessous, décision Q1 du 2026-12-15).
+
+##### Ce qui change à l'écran (texte seulement, pas de maquette)
+
+Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette visuelle requise**. Seuls le filtre d'ouverture et trois textes existants évoluent (traduits FR/EN via `fr.po` / `en.po`, C104, aucun chemin C29) :
+- **Menu Ouvrir (`crates/utsushi-app/src/dialog.rs:64-68`, `formats.rs:37-38`)** : le filtre principal passe de `*.mp4` à `*.mp4;*.mov;*.mkv` ; son libellé (`crates/utsushi-ui/ui/texts.slint:46`) passe de « Vidéos MP4 (*.mp4) » à « Vidéos (*.mp4;*.mov;*.mkv) ». « Fichier suivant / précédent » (`crates/utsushi-app/src/folder.rs:46-60`) inclut automatiquement `.mov` et `.mkv`.
+- **Écran vide (`crates/utsushi-ui/ui/texts.slint:13`)** : « Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC). » (au lieu de « Format lu : MP4 (H.264). »).
+- **Message `ErrorKind::Unsupported` (`crates/utsushi-ui/src/errors.rs:110-113`, `texts.slint:166`)** : mise à jour du détail pour refléter MP4, MKV et MOV (H.264, HEVC) au lieu de citer MKV et HEVC comme exemples refusés (les exemples deviennent par ex. WebM, AVI ou AV1). Les messages `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed` et `SandboxFolderUnreadable` existent déjà (`errors.rs:159-174`).
+
+##### Découpage en 4 sous-lots petits (F.2d.1 à F.2d.4)
+
+###### F.2d.1 : Sonde MKV complète et mode démultiplexage continu de `utsushi-analyze`
+
+- **Résultat observable** : `utsushi-analyze-child` (toujours confiné sous AppContainer `utsushi.analyze`, poignée lecture seule C14, 0 `unsafe`) renseigne un `ProbeInfo` complet pour MKV (`video`, `duration_ms`, `tracks` via `MkvDemuxer`) et dispose d'un mode démultiplexage continu pour MOV et MKV alimentant le canal de paquets v1 (`StreamInit`, `VideoPacket`, `Eos`, `Cancel`) avec contre-pression `Credit` et commandes `Seek` / arrêt du principal.
+- **Hors périmètre** : décodage vidéo, rendu GPU, activation UI.
 - **Critères** :
-  - **CF2d-1** *(bout en bout, ex-CF5)* GIVEN des fichiers de synthèse `ZZ-TEST-1080p.mkv` et `ZZ-TEST-1080p.mov` (H.264 et HEVC) WHEN ils sont ouverts depuis le lecteur sous AppContainer D10 THEN ils apparaissent dans les filtres et « suivant / précédent », sont décodés sur GPU sans retour CPU (D2, `CopySubresourceRegion`) jusqu'à `Eos`, et un `Seek` à 5 s livre une image `pts >= 5 s` (C3), sans régression sur MP4.
-  - **CF2d-2** *(sécurité, confinement D10)* GIVEN `utsushi-analyze` et `utsushi-decode` confinés sous AppContainer D10 lisant un MKV ou MOV WHEN un test tente un accès fichier par chemin ou l'ouverture d'un socket réseau depuis l'un ou l'autre fils THEN l'OS refuse l'opération, 0 fuite de poignée, et les seuils de performance D10 sont respectés.
-  - **CF2d-3** *(erreur, diagnostic et résilience, ex-CF6/CF7)* GIVEN un MKV/MOV corrompu, un arrêt forcé d'un processus fils ou un échec d'ouverture HEVC WHEN l'événement survient THEN le principal affiche un message traduit FR/EN (C104, sans chemin C29) distinguant `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed`, ferme et nettoie le canal sans fuite de poignée, et reste utilisable pour le fichier suivant.
-  - **CF2d-4** *(recyclage moteur `--packet-channel`, décision de l'utilisateur du 14/12)* GIVEN une lecture MKV/MOV en cours via `--packet-channel` dans le moteur `engine.rs` dont le fils `utsushi-decode` dépasse `DECODE_HANDLE_RECYCLE_THRESHOLD` (5 000 poignées, #131) WHEN le lecteur passe en pause stable (hors seek en cours) THEN `engine.rs` déclenche automatiquement le recyclage du fils, conserve l'image affichée, reprend la lecture sur un fils neuf revenu sous le seuil et ne laisse 0 fuite de poignée côté principal.
-  - **CF2d.3-1** *(F.2d.3 : émission réelle de `Credit` v1 en `--packet-ipc` et méthode duplex `utsushi-process`, reporté depuis F.2d.2)* GIVEN un processus `utsushi-decode --packet-ipc` confiné sous AppContainer (`utsushi.decode`, `Policies::STRICT`) dont le canal de paquets v1 est transmis par une méthode duplex dédiée côté `utsushi-process` (`Child::open` restant strictement en lecture seule pour les fichiers, C14), et un producteur v1 qui attend les `Credit` avant de dépasser la fenêtre (<= 64 trames / <= 32 Mio) WHEN plus de 64 trames (et au moins un `Seek`) sont diffusées sur ce canal réel THEN `utsushi-decode --packet-ipc` émet effectivement `Hello(Decode)` puis les messages `Credit` v1 sur la voie retour au fil de la consommation, le producteur en attente de crédits progresse jusqu'à `Eos` sans blocage ni erreur, et `.mov` / `.mkv` restent `playable: false` tant que ce critère F.2d.3 n'est pas livré et vérifié.
-- **Alternatives écartées** :
-  - Activer `.mkv` et `.mov` dans `formats.rs` avant la livraison du confinement D10 et des deux démultiplexeurs (exposerait des formats partiels ou non confinés dans l'interface).
-  - Maintenir des listes d'extensions séparées dans `dialog.rs` et `folder.rs` au lieu d'utiliser `FORMATS` de F.1.
+  - **CF2d.1-1** GIVEN des fichiers de synthèse `ZZ-TEST-1080p.mkv` et `ZZ-TEST-1080p.mov` (H.264 et HEVC) ouverts par poignée seule WHEN `utsushi-analyze-child` les sonde puis les démultiplexe avec un `Seek` à 5 s THEN la sonde renvoie `Container::Mkv` / `Container::Mov`, le codec exact, la durée et la piste vidéo, et le canal de paquets v1 émet une époque 1 jusqu'à `Eos` puis une époque 2 (`discontinuity = true`, `is_keyframe = true`) après `Seek` en respectant la contre-pression `Credit` (<= 64 trames / <= 32 Mio).
+  - **CF2d.1-2** *(erreur / sécurité, fichier hostile et confinement)* GIVEN un fichier hostile `ZZ-TEST-hostile.mkv` (lacing vidéo en cours de flux, taille EBML falsifiée ou `Cluster` de taille inconnue) ou `ZZ-TEST-frag.mov`, ou une tentative d'accès disque par chemin / socket réseau depuis `utsushi-analyze-child` sous AppContainer `utsushi.analyze` WHEN l'opération s'exécute THEN le fichier hostile renvoie une erreur typée (`UnsupportedFormat` / `CorruptMedia` / `LimitExceeded`) sans panique ni fuite de poignée, et l'OS bloque tout accès disque par chemin et tout socket réseau (C18).
+
+###### F.2d.2 : Pont `utsushi-decode` canal de paquets v1 <-> pool GPU `utsushi-ipc` v3 (et HEVC open-GOP / RASL)
+
+- **Résultat observable** : `utsushi-decode` (toujours confiné `utsushi.decode`, `Policies::STRICT`) lit le canal de paquets v1 depuis un tube dédié (direct depuis `utsushi-analyze`, sans transit par le principal, #16), décode sur GPU NV12 sans retour CPU (D2), et dialogue avec le principal sur le tube de contrôle `utsushi-ipc` v3 (`PoolInit` avec textures partagées D3D11/D3D12 + `Fence`, `FrameReady`, `FrameRelease`, `Seek` précis et image clé, `Step` branché dès ce sous-lot, `Stats` répondant `video_bitrate_bps = 0` pour débit inconnu selon C75 / `docs/IPC.md:123`, `Eos`, `Error`). En HEVC après `Seek` (`discontinuity`), les trames `RASL_N`/`RASL_R` (NAL 8/9) associées à un `CRA` (NAL 21) sont filtrées avant décodage pour éviter artefacts, blocages et inversions PTS.
+- **Hors périmètre** : orchestration par `engine.rs`, calcul du débit moyen dans les démultiplexeurs (C75), changement de résolution en cours de flux, 10 bits P010 (C49).
+- **Critères** :
+  - **CF2d.2-1** GIVEN un flux de paquets synthétiques H.264 ou HEVC (incluant B-frames `ctts` et un flux HEVC open-GOP `CRA` + `RASL`) envoyé sur le canal v1 vers `utsushi-decode` confiné WHEN il est lu, repositionné par `Seek` (`Precise` à 5 s et `Keyframe`), avancé en `Step` et interrogé par `Stats` THEN `utsushi-decode` annonce un `PoolInit` NV12 valide, livre des `FrameReady` sur GPU sans retour CPU (D2), filtre les trames `RASL` post-`CRA` au seek sans inversion PTS ni faux `CorruptMedia`, livre une image `pts >= 5 s` en mode `Precise`, répond `video_bitrate_bps = 0` à `Stats` (C75), et libère proprement ses emplacements.
+  - **CF2d.2-2** *(erreur / sécurité, HEVC sans extension et canal hostile)* GIVEN un flux HEVC avec absence d'extension Store (`MFTEnumEx` vide), un `--hevc-store-dir` pointant hors `WindowsApps` ou une MFT tierce hors liste blanche, ou une trame de canal v1 malformée / mauvaise version WHEN `utsushi-decode` les traite THEN il renvoie `SystemExtensionMissing` (sans socket réseau C18 ; preuve réelle sur poste sans extension, sinon notée « Non vérifié ») ou rejette la MFT/trame avant allocation et s'arrête proprement avec 0 fuite de poignée côté principal.
+
+###### F.2d.3 : Orchestration moteur `engine.rs`, pré-vérification AppX HEVC et recyclage `--packet-channel`
+
+- **Résultat observable** : `map::check_probe` accepte `Container::Mov` et `Container::Mkv` en H.264/HEVC ; `engine.rs` pré-vérifie l'extension Store HEVC hors AppContainer en appelant `query_verified_appx_package` (déplacée de `utsushi-media` vers `utsushi-process` pour éviter de lier D3D11/MF dans le principal, sans nouvelle dépendance externe), lance et supervise la paire confinée `utsushi-analyze` + `utsushi-decode` reliée par un tube OS direct, gère pause, sauts, image par image, arrêt/crash d'un fils, et déclenche automatiquement le recyclage de `utsushi-decode` à la pause stable lorsque ses poignées dépassent `DECODE_HANDLE_RECYCLE_THRESHOLD` (5 000 poignées, #131, décision utilisateur du 14/12).
+- **Hors périmètre** : activation de `.mov`/`.mkv` dans `formats.rs` et modification des textes UI (F.2d.4).
+- **Critères** :
+  - **CF2d.3-1** GIVEN un fichier de synthèse `ZZ-TEST-1080p.mkv` ou `ZZ-TEST-1080p.mov` (H.264 ou HEVC) ouvert dans `engine.rs` WHEN la lecture démarre, passe en pause, exécute un `Seek` à 5 s puis reprend jusqu'à `Eos` THEN le principal pré-vérifie `query_verified_appx_package` hors AppContainer pour HEVC, relie `utsushi-analyze` et `utsushi-decode` confinés, affiche les textures GPU sans retour CPU (D2) et ne laisse 0 fuite de poignée à la fermeture.
+  - **CF2d.3-2** *(recyclage moteur, décision du 14/12)* GIVEN une lecture MKV/MOV via le canal de paquets dont `utsushi-decode` dépasse `DECODE_HANDLE_RECYCLE_THRESHOLD` (5 000 poignées) WHEN le lecteur passe en pause stable (hors seek en cours) THEN `engine.rs` recycle automatiquement le fils, conserve l'image affichée (`prepare_recycle`), reprend la lecture sur un fils neuf revenu sous le seuil et ne laisse 0 fuite de poignée côté principal.
+  - **CF2d.3-3** *(erreur / sécurité, échec de confinement et crash d'un fils)* GIVEN un échec d'initialisation du confinement AppContainer (ex. dossier portable illisible `ExecutableUnreadableByAppContainer` ou erreur OS `AppContainerProfileFailed`) ou un arrêt forcé d'un des deux fils (`analyze` ou `decode`) en cours de lecture THEN `engine.rs` refuse tout repli non confiné (renvoie `SandboxFolderUnreadable` ou `DecoderStopped`), tue et nettoie l'autre fils et les tubes sans fuite de poignée, et reste utilisable pour le fichier suivant.
+  - **CF2d.3-4** *(F.2d.3 : émission réelle de `Credit` v1 en `--packet-ipc` et méthode duplex `utsushi-process`, reporté depuis F.2d.2, ex-CF2d.3-1)* GIVEN un processus `utsushi-decode --packet-ipc` confiné sous AppContainer (`utsushi.decode`, `Policies::STRICT`) dont le canal de paquets v1 est transmis par une méthode duplex dédiée côté `utsushi-process` (`Child::open` restant strictement en lecture seule pour les fichiers, C14), et un producteur v1 qui attend les `Credit` avant de dépasser la fenêtre (<= 64 trames / <= 32 Mio) WHEN plus de 64 trames (et au moins un `Seek`) sont diffusées sur ce canal réel THEN `utsushi-decode --packet-ipc` émet effectivement `Hello(Decode)` puis les messages `Credit` v1 sur la voie retour au fil de la consommation, le producteur en attente de crédits progresse jusqu'à `Eos` sans blocage ni erreur, et `.mov` / `.mkv` restent `playable: false` tant que ce critère F.2d.3 n'est pas livré et vérifié.
+
+###### F.2d.4 : Activation interface (`formats.rs`, textes FR/EN) et recette bout en bout D10
+
+- **Résultat observable** : `mov` et `mkv` passent à `playable: true` dans `crates/utsushi-app/src/formats.rs:37-38`, le menu Ouvrir et « fichier suivant / précédent » les prennent en charge, les textes FR/EN (`texts.slint`, `errors.rs`, `.po`) sont mis à jour (C104, C29), et la recette bout en bout valide MP4 (non-régression), MKV et MOV (H.264 et HEVC) sous confinement AppContainer D10 avec mesure des seuils de performance D10.
+- **Hors périmètre** : piste audio (F.3), formats F.4/F.6, 10 bits P010.
+- **Critères** :
+  - **CF2d.4-1** *(bout en bout, ex-CF5)* GIVEN un dossier de test contenant `ZZ-TEST-01.mp4`, `ZZ-TEST-02.mov` et `ZZ-TEST-03.mkv` (H.264 et HEVC) WHEN l'utilisateur les ouvre via le lecteur et navigue avec « suivant / précédent », pause et `Seek` à 5 s THEN les trois formats apparaissent dans le filtre d'ouverture, sont lus sur GPU sans retour CPU (D2) jusqu'à `Eos` avec `pts >= 5 s` au seek (C3), sans régression sur MP4 et sous les seuils de performance D10 (`docs/LOT-D10.md:86-91`).
+  - **CF2d.4-2** *(erreur / sécurité, fichier hostile, HEVC sans extension et confinement D10)* GIVEN un fichier `ZZ-TEST-corrompu.mkv` (ou renommé `.mp4`), un fichier `ZZ-TEST-hevc.mkv` sur poste sans extension HEVC, et un test d'accès disque par chemin / socket réseau depuis les deux fils confinés THEN le lecteur affiche le message traduit FR/EN exact (`Corrupt`, `SystemExtensionMissing`, `UnsupportedProfile` ou `DecoderFailed`, aucun chemin C29), l'OS bloque disque et réseau (CD2, CD4, C18), 0 fuite de poignée, et le lecteur reste utilisable pour le fichier suivant.
+
+##### Risques identifiés et parades
+
+| Risque | Impact | Parade prévue en F.2d |
+|---|---|---|
+| **HEVC open-GOP et trames RASL au seek** (déjà vu en F.2b) | Après un seek sur un `CRA` (NAL 21), les trames `RASL_N`/`RASL_R` (NAL 8/9) référencent des images absentes : artefacts, blocage MFT ou inversion PTS rejetée par `check_monotonic_pts` (`packet_decoder.rs:116-126`) | Filtrer les NALU `RASL` (8/9) rattachées au premier `CRA` après `discontinuity`, rejeter les images `pts < target_us` en mode `SeekMode::Precise` (C3), et ajouter un flux synthétique HEVC open-GOP (`CRA` + `RASL`) dans les tests F.2d.2. |
+| **Interblocage entre 3 processus** (`main`, `analyze`, `decode`) | `analyze` bloqué en écriture sur le tube de paquets pendant que `decode` attend un `FrameRelease` du principal ou un `Seek` | Contre-pression bornée (`Credit`, <= 64 trames / 32 Mio), lectures de contrôle dans un thread dédié côté `analyze` et `decode`, fermeture immédiate des tubes sur `Cancel` / changement d'époque / crash de l'un des pairs. |
+| **Rupture d'isolation ou fuite de poignées au recyclage** | Relancer `utsushi-decode` à la pause (seuil 5 000 poignées, #131) doit recréer le lien vers `utsushi-analyze` sans fuiter les tubes ni régresser sur `HEVCVideoExtension` (+1 sémaphore/seek) | Fermer proprement la paire de tubes du canal avant de recréer le fils neuf (ou la paire `analyze` + `decode` à `resume_target_us`), conserver l'image affichée (`prepare_recycle`), mesurer 0 fuite de poignée côté principal. |
+| **Pré-vérification AppX HEVC depuis le principal** | `PackageManager` échoue sous AppContainer ; `utsushi-app` ne dépend pas de `utsushi-media` | Déplacer `query_verified_appx_package` et `ALLOWED_HEVC_APPX_FAMILIES` dans `utsushi-process` (feature WinRT déjà dans `windows 0.62`, zéro nouvelle crate) ; le fils `utsushi-decode` continue de re-vérifier `MFTEnumEx`, DACL et `AppxManifest.xml`. |
+| **Poste CI sans GPU ni extension HEVC** | Les runners CI n'ont pas de GPU D3D11/D3D12 ; les tests réels GPU et absence d'extension HEVC ne passent pas tous en CI | Conserver la séparation CI (tests contrat, sonde, corpus hostiles, confinement, mapping erreurs) + recette locale GPU (`scripts/verify.ps1`), et noter explicitement « Non vérifié » tout cas non exécuté sur un vrai poste sans extension HEVC. |
+
+##### Alternatives écartées
+
+- Activer `.mkv` et `.mov` dans `formats.rs` avant le branchement complet du canal de paquets sur `engine.rs` et le confinement D10 (exposerait des formats non lus ou non confinés dans l'interface).
+- Faire transiter les paquets vidéo compressés par le processus principal `utsushi-app` (viole l'isolation 3 processus #16 et augmente la surface d'attaque du broker).
+- Faire dépendre `utsushi-app` de `utsushi-media` en `[dependencies]` pour appeler `query_verified_appx_package` (tirerait D3D11/Media Foundation dans le principal alors que la vérification AppX tient dans `utsushi-process`).
+- Ajouter une nouvelle dépendance Cargo pour le démultiplexage ou les dialogues (inutile : `MovDemuxer`, `MkvDemuxer`, `IFileOpenDialog` et `windows 0.62` sont déjà en place).
+- Maintenir des listes d'extensions séparées dans `dialog.rs` et `folder.rs` au lieu d'utiliser `FORMATS` de F.1.
+
+##### Arbitrages validés par l'utilisateur (2026-12-15)
+
+1. **Q1 - MP4 en HEVC (`crates/utsushi-app/src/map.rs:95-104`)** : validé - les MP4 HEVC restent hors de F.2d (`MP4` reste sur H.264 seul dans F.2d) et sont traités dans le lot **F.2e** ajouté ci-dessous.
+2. **Q2 - Image par image (`Step`) et débit affiché (`Stats`) sur MKV/MOV** : validé - `Step` est branché dès F.2d.2, et `Stats` répond `video_bitrate_bps = 0` sur MKV et MOV (débit inconnu, affiché « Débit : - », C75, `docs/IPC.md:123`).
+
+#### F.2e : MP4 HEVC
+
+- **Intention** : activer la lecture vidéo HEVC dans le conteneur MP4 en réutilisant la pré-vérification AppX HEVC et le décodage matériel GPU NV12 (D2) sous confinement AppContainer D10, sans régression sur MP4 H.264.
+- **Hors périmètre** : cadrage détaillé et critères GIVEN/WHEN/THEN (à rédiger avant codage), piste audio (F.3), flux 10 bits P010 (C49), décodage logiciel (D2), nouvelle dépendance Cargo.
 
 ### F.3 : Articulation Lot Son (D9) - MP4, fichiers audio seuls et pistes audio (socle S1)
 

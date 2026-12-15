@@ -21,6 +21,8 @@ use utsushi_ipc::{
     VideoInfo,
 };
 
+use crate::demux::DemuxError as MkvDemuxError;
+use crate::demux::mkv::MkvDemuxer;
 use crate::error::ProbeError;
 use crate::isobmff::{BoxHeader, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
@@ -575,7 +577,58 @@ impl<R: Read + Seek> Prober<R> {
                 }
             }
         }
+        if container == Container::Mkv {
+            return self.enrich_mkv_probe();
+        }
         Ok(container_only(container))
+    }
+
+    /// Complète la sonde MKV (`video`, `duration_ms`, `tracks`) via `MkvDemuxer` (F.2d.1),
+    /// en passant par un lecteur compté afin que toutes les lectures (y compris `CodecPrivate`)
+    /// respectent le budget cumulé `MAX_BYTES_READ`.
+    /// Un fichier Matroska minimal sans `Segment` ou sans piste vidéo reste reconnu comme `Container::Mkv`
+    /// (`video: None`), tandis que toute anomalie ou limite hostile renvoie une erreur typée.
+    fn enrich_mkv_probe(&mut self) -> Result<ProbeInfo> {
+        self.reader.seek(SeekFrom::Start(0)).map_err(|e| ProbeError::Io(e.kind()))?;
+        let mut exceeded = false;
+        let result = {
+            let counted = BudgetedReader {
+                inner: &mut self.reader,
+                bytes_read: &mut self.bytes_read,
+                limit: MAX_BYTES_READ,
+                exceeded: &mut exceeded,
+            };
+            match MkvDemuxer::open(counted) {
+                Ok(demux) => {
+                    let cfg = demux.video_config();
+                    let duration_ms = cfg.duration_us.checked_div(1_000).unwrap_or(0);
+                    if duration_ms > MAX_DURATION_MS {
+                        Err(ProbeError::DurationOutOfRange)
+                    } else {
+                        Ok(ProbeInfo {
+                            container: Container::Mkv,
+                            duration_ms,
+                            video: Some(VideoInfo {
+                                codec: cfg.codec,
+                                width: cfg.width,
+                                height: cfg.height,
+                                pixel_format: PixelFormat::Unknown,
+                                sar: cfg.sar,
+                                rotation: cfg.rotation,
+                            }),
+                            tracks: demux.tracks().to_vec(),
+                            chapters: Vec::new(),
+                        })
+                    }
+                }
+                Err(MkvDemuxError::NoVideoTrack | MkvDemuxError::Truncated) => Ok(container_only(Container::Mkv)),
+                Err(err) => Err(map_mkv_demux_error(err)),
+            }
+        };
+        if exceeded {
+            return Err(ProbeError::ReadBudgetExceeded);
+        }
+        result
     }
 
     /// Parcourt un bloc `Cues` borné (`end - start <= MAX_INDEX_BYTES`) dans un tampon fixe de 8 Kio
@@ -1090,4 +1143,66 @@ fn is_ebml_master(id: u64) -> bool {
             | 0x1043_A770 // Chapters
             | 0x1254_C367 // Tags
     )
+}
+
+/// Lecteur compté partagé avec `MkvDemuxer::open` lors de l'enrichissement de la sonde MKV :
+/// chaque octet lu alimente le budget cumulé `MAX_BYTES_READ` du `Prober`.
+struct BudgetedReader<'a, R> {
+    inner: &'a mut R,
+    bytes_read: &'a mut u64,
+    limit: u64,
+    exceeded: &'a mut bool,
+}
+
+impl<R: Read> Read for BudgetedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if *self.bytes_read >= self.limit {
+            *self.exceeded = true;
+            return Err(std::io::Error::other("read budget exceeded"));
+        }
+        let remaining = self.limit.saturating_sub(*self.bytes_read);
+        let want = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len()).min(buf.len());
+        let Some(slice) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        let n = self.inner.read(slice)?;
+        *self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if *self.bytes_read > self.limit {
+            *self.exceeded = true;
+            return Err(std::io::Error::other("read budget exceeded"));
+        }
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for BudgetedReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+fn map_mkv_demux_error(err: MkvDemuxError) -> ProbeError {
+    match err {
+        MkvDemuxError::Io(kind) => ProbeError::Io(kind),
+        MkvDemuxError::Truncated => ProbeError::Truncated,
+        MkvDemuxError::UnsupportedContainer
+        | MkvDemuxError::UnsupportedCodec
+        | MkvDemuxError::UnsupportedEncoding
+        | MkvDemuxError::UnsupportedLacing
+        | MkvDemuxError::NoVideoTrack => ProbeError::UnsupportedContainer,
+        MkvDemuxError::NestingTooDeep => ProbeError::NestingTooDeep,
+        MkvDemuxError::TooManyTracks => ProbeError::TooManyTracks,
+        MkvDemuxError::IndexTooLarge => ProbeError::IndexTooLarge,
+        MkvDemuxError::PacketTooLarge
+        | MkvDemuxError::CodecPrivateTooLarge
+        | MkvDemuxError::HeaderStripTooLarge
+        | MkvDemuxError::LimitExceeded => ProbeError::ElementTooLarge,
+        MkvDemuxError::InvalidDimensions => ProbeError::InvalidDimensions,
+        MkvDemuxError::MalformedData | MkvDemuxError::InvalidTimestamp | MkvDemuxError::Cancelled => {
+            ProbeError::InvalidBoxSize
+        }
+    }
 }

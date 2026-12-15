@@ -31,6 +31,7 @@ pub mod corpus_mkv;
 pub mod corpus_mov;
 pub mod demux;
 pub mod demux_mov;
+pub mod demux_stream;
 mod error;
 mod isobmff;
 pub mod limits;
@@ -38,6 +39,7 @@ mod probe;
 mod serve;
 
 pub use demux_mov::{DemuxError, DemuxPacket, DemuxTrackInfo, MovDemuxer};
+pub use demux_stream::{DemuxStreamConfig, serve_demux_stdio, serve_demux_stream};
 pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};
