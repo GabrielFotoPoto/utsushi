@@ -23,8 +23,8 @@ use utsushi_ipc::{
 
 use crate::error::ProbeError;
 use crate::limits::{
-    MAX_BOXES, MAX_BYTES_READ, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS, MAX_EBML_HEADER_SIZE,
-    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
+    MAX_BOXES, MAX_BYTES_READ, MAX_DEMUX_OPEN_ELEMENTS, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS,
+    MAX_EBML_HEADER_SIZE, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
 };
 
 type Result<T> = std::result::Result<T, ProbeError>;
@@ -478,9 +478,14 @@ impl<R: Read + Seek> Prober<R> {
         }
         let container = container.ok_or(ProbeError::UnsupportedContainer)?;
 
-        // Parcours itératif borné des éléments suivants (Segment, Tracks, Cluster sauté, Cues...).
+        // Parcours itératif borné des éléments suivants (Segment, SeekHead, Tracks, Cluster, Cues...).
+        // Les Cluster de premier niveau du Segment (taille connue) sont sautés sur un compteur dédié
+        // borné à `MAX_DEMUX_OPEN_ELEMENTS` (16 384) sans faire confiance au `SeekHead`, afin de
+        // contrôler chaque bloc `Cues` rencontré (doublons compris).
         let mut stack = [0u64; MAX_EBML_DEPTH];
         let mut depth: usize = 0;
+        let mut in_segment = false;
+        let mut clusters: u32 = 0;
         let mut cue_entries: u32 = 0;
         let mut cues_bytes: u64 = 0;
         while pos < self.len {
@@ -492,14 +497,46 @@ impl<R: Read + Seek> Prober<R> {
                     break;
                 }
             }
+            if depth == 0 {
+                in_segment = false;
+            }
             let limit =
                 if depth > 0 { stack.get(depth.saturating_sub(1)).copied().unwrap_or(self.len) } else { self.len };
+            let bytes_before = self.bytes_read;
+            let id = self.read_ebml_vint(&mut pos, limit, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let size = self.read_ebml_vint(&mut pos, limit, true)?;
+            if id == 0x1F43_B675 && depth == 1 && in_segment {
+                match size {
+                    Some(sz) => {
+                        clusters = clusters.saturating_add(1);
+                        if clusters > MAX_DEMUX_OPEN_ELEMENTS {
+                            return Err(ProbeError::TooManyBoxes);
+                        }
+                        self.bytes_read = bytes_before;
+                        if sz > MAX_EBML_ELEMENT_SIZE && pos.checked_add(sz).is_none_or(|e| e > limit) {
+                            return Err(ProbeError::ElementTooLarge);
+                        }
+                        let elem_end = pos.checked_add(sz).ok_or(ProbeError::ElementTooLarge)?;
+                        if elem_end > limit {
+                            return Err(ProbeError::BoxOverflow);
+                        }
+                        pos = elem_end;
+                        continue;
+                    }
+                    None => {
+                        // Cluster de taille inconnue suivi de données dans le Segment : impossible
+                        // de garantir qu'aucun `Cues` hors budget ne suit (CF3).
+                        if pos < limit {
+                            return Err(ProbeError::InvalidBoxSize);
+                        }
+                        continue;
+                    }
+                }
+            }
             self.boxes = self.boxes.saturating_add(1);
             if self.boxes > MAX_EBML_ELEMENTS {
                 return Err(ProbeError::TooManyBoxes);
             }
-            let id = self.read_ebml_vint(&mut pos, limit, false)?.ok_or(ProbeError::InvalidBoxSize)?;
-            let size = self.read_ebml_vint(&mut pos, limit, true)?;
             match size {
                 Some(sz) => {
                     if id == 0x1C53_BB6B {
@@ -526,6 +563,9 @@ impl<R: Read + Seek> Prober<R> {
                         if depth >= MAX_EBML_DEPTH {
                             return Err(ProbeError::NestingTooDeep);
                         }
+                        if id == 0x1853_8067 && depth == 0 {
+                            in_segment = true;
+                        }
                         if let Some(slot) = stack.get_mut(depth) {
                             *slot = elem_end;
                         }
@@ -536,11 +576,17 @@ impl<R: Read + Seek> Prober<R> {
                 }
                 None => {
                     if id == 0x1F43_B675 {
-                        break;
+                        if pos < limit {
+                            return Err(ProbeError::InvalidBoxSize);
+                        }
+                        continue;
                     }
                     if is_ebml_master(id) {
                         if depth >= MAX_EBML_DEPTH {
                             return Err(ProbeError::NestingTooDeep);
+                        }
+                        if id == 0x1853_8067 && depth == 0 {
+                            in_segment = true;
                         }
                         if let Some(slot) = stack.get_mut(depth) {
                             *slot = limit;
