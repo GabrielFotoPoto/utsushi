@@ -8,7 +8,7 @@
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
-use utsushi_ipc::{Codec, ColorMatrix, Rotation};
+use utsushi_ipc::{Codec, ColorMatrix, Rotation, Title, TrackInfo, TrackKind};
 
 use super::{DemuxError, DemuxPacket, VideoTrackConfig};
 use crate::limits::{
@@ -68,6 +68,8 @@ const ID_ATTACHMENTS: u32 = 0x1941_A469;
 const ID_TAGS: u32 = 0x1254_C367;
 
 const TRACK_TYPE_VIDEO: u64 = 1;
+const TRACK_TYPE_AUDIO: u64 = 2;
+const TRACK_TYPE_SUBTITLE: u64 = 17;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_DOC_TYPE_BYTES: usize = 64;
 const MAX_CODEC_ID_BYTES: usize = 64;
@@ -316,6 +318,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
 pub struct MkvDemuxer<R> {
     cursor: EbmlCursor<R>,
     config: VideoTrackConfig,
+    tracks: Vec<TrackInfo>,
     video_track_number: u64,
     header_strip: Vec<u8>,
     timestamp_scale_ns: u64,
@@ -352,6 +355,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut timestamp_scale_ns: Option<u64> = None;
         let mut duration_ticks: Option<f64> = None;
         let mut video_track: Option<ParsedVideoTrack> = None;
+        let mut parsed_tracks: Vec<TrackInfo> = Vec::new();
         let mut raw_cues: Vec<RawCue> = Vec::new();
         let mut total_cues_bytes: u64 = 0;
         let mut total_cue_points: u32 = 0;
@@ -382,7 +386,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     cursor.seek_to(elem_start)?;
                     let (_, size) = cursor.read_header(segment_end)?;
                     let end = cursor.resolve_end(size, segment_end, false)?;
-                    video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
+                    let (video, tracks) = parse_tracks(&mut cursor, end, &mut budget)?;
+                    video_track = Some(video);
+                    parsed_tracks = tracks;
                 }
                 ID_CUES => {
                     cursor.seek_to(elem_start)?;
@@ -457,7 +463,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 cursor.seek_to(pos)?;
                 let (_, size) = cursor.read_header(segment_end)?;
                 let end = cursor.resolve_end(size, segment_end, false)?;
-                video_track = Some(parse_tracks(&mut cursor, end, &mut budget)?);
+                let (video, tracks) = parse_tracks(&mut cursor, end, &mut budget)?;
+                video_track = Some(video);
+                parsed_tracks = tracks;
             }
         }
         if let Some(pos) = seek_targets.cues
@@ -523,6 +531,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         Ok(Self {
             cursor,
             config: track.config,
+            tracks: parsed_tracks,
             video_track_number: track.track_number,
             header_strip: track.header_strip,
             timestamp_scale_ns: scale_ns,
@@ -543,6 +552,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     /// Configuration de la piste vidéo sélectionnée.
     pub fn video_config(&self) -> &VideoTrackConfig {
         &self.config
+    }
+
+    /// Liste bornée des pistes déclarées dans `Tracks` (au plus `MAX_TRACKS`).
+    pub fn tracks(&self) -> &[TrackInfo] {
+        &self.tracks
     }
 
     /// Nombre d'entrées d'index (`Cues`) retenues pour la piste vidéo.
@@ -1166,9 +1180,10 @@ fn parse_tracks<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
     budget: &mut u32,
-) -> Result<ParsedVideoTrack, DemuxError> {
+) -> Result<(ParsedVideoTrack, Vec<TrackInfo>), DemuxError> {
     let mut track_count = 0u32;
     let mut selected: Option<ParsedVideoTrack> = None;
+    let mut tracks: Vec<TrackInfo> = Vec::new();
     while cursor.pos < end {
         tick_budget(budget)?;
         let (id, size) = cursor.read_header(end)?;
@@ -1178,7 +1193,8 @@ fn parse_tracks<R: Read + Seek>(
             if track_count > u32::from(MAX_TRACKS) {
                 return Err(DemuxError::TooManyTracks);
             }
-            let parsed = parse_track_entry(cursor, elem_end, budget)?;
+            let (info, parsed) = parse_track_entry(cursor, elem_end, budget)?;
+            tracks.push(info);
             if selected.is_none()
                 && let Some(video) = parsed
             {
@@ -1187,14 +1203,14 @@ fn parse_tracks<R: Read + Seek>(
         }
         cursor.seek_to(elem_end)?;
     }
-    selected.ok_or(DemuxError::NoVideoTrack)
+    Ok((selected.ok_or(DemuxError::NoVideoTrack)?, tracks))
 }
 
 fn parse_track_entry<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
     budget: &mut u32,
-) -> Result<Option<ParsedVideoTrack>, DemuxError> {
+) -> Result<(TrackInfo, Option<ParsedVideoTrack>), DemuxError> {
     let mut track_number: Option<u64> = None;
     let mut track_type: Option<u64> = None;
     let mut codec_id: Option<Vec<u8>> = None;
@@ -1249,8 +1265,15 @@ fn parse_track_entry<R: Read + Seek>(
     let Some(num) = track_number else {
         return Err(DemuxError::MalformedData);
     };
+    let kind = match track_type {
+        Some(TRACK_TYPE_VIDEO) => TrackKind::Video,
+        Some(TRACK_TYPE_AUDIO) => TrackKind::Audio,
+        Some(TRACK_TYPE_SUBTITLE) => TrackKind::Subtitle,
+        _ => TrackKind::Other,
+    };
+    let track_info = TrackInfo { kind, language: None, title: Title::sanitized("") };
     if track_type != Some(TRACK_TYPE_VIDEO) {
-        return Ok(None);
+        return Ok((track_info, None));
     }
     if let Some(err) = has_encoding_error {
         return Err(err);
@@ -1263,21 +1286,24 @@ fn parse_track_entry<R: Read + Seek>(
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(DemuxError::InvalidDimensions);
     }
-    Ok(Some(ParsedVideoTrack {
-        track_number: num,
-        config: VideoTrackConfig {
-            codec,
-            width,
-            height,
-            duration_us: 0,
-            matrix: ColorMatrix::Unknown,
-            full_range: false,
-            sar: None,
-            rotation: Rotation::Deg0,
-            codec_private,
-        },
-        header_strip,
-    }))
+    Ok((
+        track_info,
+        Some(ParsedVideoTrack {
+            track_number: num,
+            config: VideoTrackConfig {
+                codec,
+                width,
+                height,
+                duration_us: 0,
+                matrix: ColorMatrix::Unknown,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private,
+            },
+            header_strip,
+        }),
+    ))
 }
 
 fn parse_video_settings<R: Read + Seek>(

@@ -18,9 +18,9 @@ fn main() -> std::process::ExitCode {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use utsushi_analyze::{MovDemuxer, probe, serve};
+    use utsushi_analyze::{DemuxStreamConfig, MovDemuxer, probe, serve, serve_demux_stdio};
     use utsushi_ipc::{Message, ProbeInfo, Role, read_message, write_message};
-    use utsushi_process::child_side;
+    use utsushi_process::{AppContainerProfile, Policies, child_side};
 
     struct ArmedBlockingReader {
         inner: File,
@@ -80,15 +80,19 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let mut args = std::env::args().skip(1);
-    let (Some(mode), None) = (args.next(), args.next()) else {
+    let Some(mode) = args.next() else {
         return ExitCode::from(2);
     };
+    let extra = args.next();
+    if args.next().is_some() {
+        return ExitCode::from(2);
+    }
 
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
     match mode.as_str() {
-        "--block-in-serve" => {
+        "--block-in-serve" if extra.is_none() => {
             let served = serve(&mut stdin, &mut stdout, |handle| {
                 let file = child_side::take_handed_file(handle)?;
                 Ok(BlockAfterRewind { inner: file, rewound: false })
@@ -98,7 +102,7 @@ fn main() -> std::process::ExitCode {
                 Err(_) => ExitCode::from(3),
             }
         }
-        "--signal-and-block" => {
+        "--signal-and-block" if extra.is_none() => {
             let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
                 return ExitCode::from(3);
             };
@@ -132,6 +136,38 @@ fn main() -> std::process::ExitCode {
             // Entre dans le 3e paquet : ArmedBlockingReader::read() émet Probe puis bloque jusqu'à stop().
             let _ = demux.next_packet();
             ExitCode::from(3)
+        }
+        "--check-confinement" => {
+            let Some(disk_path) = extra else {
+                return ExitCode::from(2);
+            };
+            if !matches!(child_side::is_confined_in_profile(&AppContainerProfile::ANALYZE), Ok(true))
+                || !matches!(child_side::current_policies(), Ok(p) if p == Policies::STRICT)
+            {
+                return ExitCode::from(4);
+            }
+            // Vérifie que l'OS bloque l'accès disque par chemin (CD2, PermissionDenied) et la connexion réseau (C18 / CD4, WSAEACCES=10013)
+            // dans l'AppContainer `utsushi.analyze`, avant de servir le flux continu par poignée seule.
+            match File::open(&disk_path) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                _ => return ExitCode::from(5),
+            }
+            match std::net::TcpStream::connect("192.0.2.1:80") {
+                Err(err) if err.raw_os_error() == Some(10013) => {}
+                _ => return ExitCode::from(6),
+            }
+            drop(stdin);
+            drop(stdout);
+            let served = serve_demux_stdio(
+                io::stdin(),
+                io::stdout(),
+                DemuxStreamConfig::default(),
+                child_side::take_handed_file,
+            );
+            match served {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(3),
+            }
         }
         _ => ExitCode::from(2),
     }
