@@ -15,9 +15,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{
-    AppContainerProfile, Child, ChildSpec, Confinement, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts,
+    AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
+    Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
 };
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, PoolReport, Presented, Release, RenderError, Renderer, RendererConfig,
@@ -255,6 +256,12 @@ impl SeekState {
 trait DecodeChild {
     fn source_process(&self) -> SourceProcess<'_>;
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError>;
+    fn open_pipe_duplex(
+        &mut self,
+        pipe: &DuplexPipeEnd,
+        epoch: u32,
+        start_us: i64,
+    ) -> Result<(), utsushi_process::SendError>;
     fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError>;
     fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError>;
     fn fence_signaled(&mut self, value: u64);
@@ -267,6 +274,15 @@ impl DecodeChild for Child {
 
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
         Child::open(self, file, epoch, start_us)
+    }
+
+    fn open_pipe_duplex(
+        &mut self,
+        pipe: &DuplexPipeEnd,
+        epoch: u32,
+        start_us: i64,
+    ) -> Result<(), utsushi_process::SendError> {
+        Child::open_pipe_duplex(self, pipe, epoch, start_us)
     }
 
     fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
@@ -317,8 +333,19 @@ impl VideoRenderer for Renderer {
     }
 }
 
+/// Paire confinée (`utsushi-analyze-child --demux-stream` + tube OS duplex direct vers
+/// `utsushi-decode --packet-ipc`) utilisée pour les conteneurs MOV et MKV (F.2d.3, #16).
+struct PacketPair {
+    demux: DemuxChild,
+    /// Extrémité duplex remise à `utsushi-decode` lors de son `Hello`, puis fermée côté principal.
+    decode_pipe: Option<DuplexPipeEnd>,
+    /// Dossier d'installation AppX HEVC pré-vérifié hors AppContainer (conservé pour le recyclage).
+    hevc_store_dir: Option<PathBuf>,
+}
+
 struct Play<C = Child> {
     child: C,
+    packet_channel: Option<PacketPair>,
     _file: File,
     /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
     open_start_us: i64,
@@ -532,14 +559,27 @@ impl Worker {
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
-        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
-        let child = self
-            .supervisor
-            .spawn(&spec, Peer::Decode, self.config.timeouts)
-            .map_err(|error| map::kind_of_spawn(&error))?;
+        let (child, packet_channel) = if matches!(info.container, Container::Mov | Container::Mkv) {
+            let hevc_store_dir = if info.video.as_ref().is_some_and(|v| v.codec == Codec::Hevc) {
+                let pkg = query_verified_hevc_appx_package().ok_or(ErrorKind::SystemExtensionMissing)?;
+                Some(pkg.install_dir)
+            } else {
+                None
+            };
+            let (child, pair) = self.spawn_packet_pair(luid, hevc_store_dir)?;
+            (child, Some(pair))
+        } else {
+            let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
+            let child = self
+                .supervisor
+                .spawn(&spec, Peer::Decode, self.config.timeouts)
+                .map_err(|error| map::kind_of_spawn(&error))?;
+            (child, None)
+        };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         self.phase = Phase::Playing(Box::new(Play {
             child,
+            packet_channel,
             _file: analysis.file,
             open_start_us: 0,
             epoch: 1,
@@ -567,6 +607,28 @@ impl Worker {
             aspect: (0, 0),
         }));
         Ok(())
+    }
+
+    /// Crée le tube OS duplex direct (#16) et lance la paire confinée `utsushi-analyze-child --demux-stream`
+    /// + `utsushi-decode --packet-ipc` sans aucun repli non confiné (CF2d.3-3).
+    fn spawn_packet_pair(&self, luid: u64, hevc_store_dir: Option<PathBuf>) -> Result<(Child, PacketPair), ErrorKind> {
+        let (analyze_pipe, decode_pipe) = create_duplex_pipe().map_err(|_| ErrorKind::DecoderStopped)?;
+        let demux = self
+            .supervisor
+            .spawn_demux_stream(self.config.analyze_exe.clone(), &analyze_pipe, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
+        // Ferme immédiatement l'extrémité côté analyze dans le principal : seul le fils la détient.
+        drop(analyze_pipe);
+        let decode_spec = decode_packet_child_spec(self.config.decode_exe.clone(), luid, hevc_store_dir.as_deref())?;
+        let child = match self.supervisor.spawn(&decode_spec, Peer::Decode, self.config.timeouts) {
+            Ok(child) => child,
+            Err(error) => {
+                // `demux` est arrêté par son Drop avant retour d'erreur (0 processus orphelin, 0 fuite).
+                drop(demux);
+                return Err(map::kind_of_spawn(&error));
+            }
+        };
+        Ok((child, PacketPair { demux, decode_pipe: Some(decode_pipe), hevc_store_dir }))
     }
 
     #[allow(unsafe_code)]
@@ -599,14 +661,16 @@ impl Worker {
         let (Phase::Playing(play), Some(renderer)) = (phase, renderer.as_mut()) else { return };
         let ready = !play.paused && !play.queue.is_empty();
         let wait = if ready { Duration::from_millis(1) } else { POLL };
-        let result = match play.child.next_event(wait) {
-            None => Ok(()),
-            Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
-            Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink, *serial),
-        }
-        .map(|()| play.confirm_fences(renderer))
-        .and_then(|()| play.present(renderer, sink, *serial, *origin))
-        .and_then(|()| play.release_done(renderer));
+        let result = play
+            .poll_demux()
+            .and_then(|()| match play.child.next_event(wait) {
+                None => Ok(()),
+                Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
+                Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink, *serial),
+            })
+            .map(|()| play.confirm_fences(renderer))
+            .and_then(|()| play.present(renderer, sink, *serial, *origin))
+            .and_then(|()| play.release_done(renderer));
         if let Err(stop) = result {
             self.fail_play(stop);
         }
@@ -627,24 +691,37 @@ impl Worker {
         Ok(())
     }
 
-    /// Relance `utsushi-decode` à la pause quand son nombre de poignées dépasse le seuil (issue #124), en
-    /// conservant le fichier, la position courante, l'état pause et l'image affichée jusqu'à la première image
-    /// du nouveau fils.
+    /// Relance `utsushi-decode` (et la paire `analyze` + tube duplex en mode MKV/MOV, CF2d.3-2) à la
+    /// pause quand son nombre de poignées dépasse le seuil (issue #124, #131), en conservant le fichier,
+    /// la position courante, l'état pause et l'image affichée jusqu'à la première image du nouveau fils.
     fn recycle_decode_child(&mut self) -> Result<(), ErrorKind> {
         let luid = self.ensure_renderer()?.luid();
-        if let Phase::Playing(play) = &mut self.phase {
+        let packet_hevc_dir = if let Phase::Playing(play) = &mut self.phase {
             play.child.stop();
-        }
+            play.packet_channel.take().map(|mut pair| {
+                pair.demux.stop();
+                pair.hevc_store_dir
+            })
+        } else {
+            None
+        };
         if let Some(renderer) = &mut self.renderer {
             renderer.prepare_recycle().map_err(|e| map::kind_of_render(&e))?;
         }
-        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
-        let child = self
-            .supervisor
-            .spawn(&spec, Peer::Decode, self.config.timeouts)
-            .map_err(|error| map::kind_of_spawn(&error))?;
+        let (child, new_pair) = if let Some(hevc_store_dir) = packet_hevc_dir {
+            let (child, pair) = self.spawn_packet_pair(luid, hevc_store_dir)?;
+            (child, Some(pair))
+        } else {
+            let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
+            let child = self
+                .supervisor
+                .spawn(&spec, Peer::Decode, self.config.timeouts)
+                .map_err(|error| map::kind_of_spawn(&error))?;
+            (child, None)
+        };
         let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
         play.recycle_with(child);
+        play.packet_channel = new_pair;
         Ok(())
     }
 
@@ -719,6 +796,33 @@ fn decode_child_spec(exe: PathBuf, luid: u64) -> ChildSpec {
     }
 }
 
+/// Descripteur de lancement de `utsushi-decode --packet-ipc` pour MOV/MKV (F.2d.3),
+/// toujours confiné sous `utsushi.decode` et `Policies::STRICT`.
+fn decode_packet_child_spec(
+    exe: PathBuf,
+    luid: u64,
+    hevc_store_dir: Option<&std::path::Path>,
+) -> Result<ChildSpec, ErrorKind> {
+    let mut args = vec!["--luid".into(), format!("{luid:x}"), "--packet-ipc".into()];
+    if let Some(dir) = hevc_store_dir {
+        if !dir.is_absolute() {
+            return Err(ErrorKind::Internal);
+        }
+        let Some(dir_str) = dir.to_str() else {
+            return Err(ErrorKind::Internal);
+        };
+        args.push("--hevc-store-dir".into());
+        args.push(dir_str.to_owned());
+    }
+    Ok(ChildSpec {
+        exe,
+        args,
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
+    })
+}
+
 /// Pourquoi la lecture s'arrête.
 #[derive(Debug)]
 enum Stop {
@@ -748,6 +852,25 @@ impl From<utsushi_process::SendError> for Stop {
 }
 
 impl<C: DecodeChild> Play<C> {
+    /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
+    /// envoie `Open` après `Hello`, accepte `Probe`, et remonte immédiatement tout crash/erreur.
+    fn poll_demux(&mut self) -> Result<(), Stop> {
+        let Some(pair) = self.packet_channel.as_mut() else {
+            return Ok(());
+        };
+        while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
+            match ev {
+                ChildEvent::Message(Message::Hello { .. }) => {
+                    pair.demux.open(&self._file, 1, self.open_start_us)?;
+                }
+                ChildEvent::Message(Message::Probe(_)) => {}
+                ChildEvent::Failed(failure) => return Err(Stop::Kind(map::kind_of_failure(&failure))),
+                ChildEvent::Message(_) => return Err(Stop::Kind(ErrorKind::DecoderFault)),
+            }
+        }
+        Ok(())
+    }
+
     fn seek_in_progress(&self) -> bool {
         self.seeking || self.seek_pending_present || self.seek.is_in_flight() || !self.seek.is_pool_ready()
     }
@@ -779,7 +902,13 @@ impl<C: DecodeChild> Play<C> {
     ) -> Result<(), Stop> {
         match message {
             Message::Hello { .. } => {
-                self.child.open(&self._file, 1, self.open_start_us)?;
+                if let Some(pair) = self.packet_channel.as_mut() {
+                    let pipe = pair.decode_pipe.take().ok_or(Stop::Kind(ErrorKind::Internal))?;
+                    self.child.open_pipe_duplex(&pipe, 1, self.open_start_us)?;
+                    drop(pipe);
+                } else {
+                    self.child.open(&self._file, 1, self.open_start_us)?;
+                }
                 Ok(())
             }
             Message::PoolInit(pool) => self.on_pool(&pool, renderer),
@@ -893,6 +1022,9 @@ impl<C: DecodeChild> Play<C> {
         self.epoch = self.epoch.wrapping_add(1);
         // Un seek de l'utilisateur est précis (C3) ; le mode image clé servira aux grands sauts (lots suivants).
         self.child.seek(self.epoch, SeekMode::Precise, target_us)?;
+        if let Some(pair) = self.packet_channel.as_mut() {
+            pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
+        }
         self.queue.clear();
         self.eos = false;
         self.ended_sent = false;
@@ -1327,6 +1459,16 @@ mod recyclage_fils_tests {
             Ok(())
         }
 
+        fn open_pipe_duplex(
+            &mut self,
+            _pipe: &DuplexPipeEnd,
+            epoch: u32,
+            start_us: i64,
+        ) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(Message::Open { epoch, file_handle: 1, start_us });
+            Ok(())
+        }
+
         fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
             self.sent.push(Message::Seek { epoch, mode, target_us });
             Ok(())
@@ -1412,6 +1554,7 @@ mod recyclage_fils_tests {
         });
         Play {
             child,
+            packet_channel: None,
             _file: file,
             open_start_us: 0,
             epoch: 1,

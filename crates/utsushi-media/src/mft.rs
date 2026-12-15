@@ -15,11 +15,12 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use utsushi_ipc::{Codec, ErrorCode};
-use windows::ApplicationModel::PackageSignatureKind;
-use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FreeLibrary, GENERIC_ALL, GENERIC_WRITE, HLOCAL, HMODULE, LocalFree,
+pub use utsushi_process::{
+    ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
+    ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
+    query_verified_appx_package,
 };
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -33,20 +34,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetNamedSecurityInfoW,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
-};
-use windows::Win32::Security::{
-    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetLengthSid, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorOwner, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-};
-use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
-};
 use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IClassFactory};
+use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -73,10 +62,6 @@ pub const ALLOWED_HEVC_MFT: &str = "HEVCVideoExtension";
 /// CLSID exact de la MFT système autorisée pour HEVC COM (`CLSID_MSH265DecoderMFT`, menace 6).
 pub const ALLOWED_HEVC_MFT_CLSID: GUID = GUID::from_u128(0x420a51a3_d605_430c_b4fc_45274fa6c562);
 
-/// Identifiants de paquet AppX signés Microsoft autorisés pour l'extension Store HEVC (menace 6).
-pub const ALLOWED_HEVC_APPX_FAMILIES: &[&str] =
-    &["Microsoft.HEVCVideoExtension_8wekyb3d8bbwe", "Microsoft.HEVCVideoExtensions_8wekyb3d8bbwe"];
-
 /// Classe WinRT activable de l'extension Store HEVC Microsoft (menace 6).
 pub const ALLOWED_HEVC_ACTIVATABLE_CLASS: &str = "H265Decoder.CH265DecoderTransform";
 
@@ -85,30 +70,6 @@ const MFT_APPX_PACKAGE_FAMILY_ATTR: GUID = GUID::from_u128(0x9d8b61a8_6bc8_4bff_
 
 /// Attribut `IMFActivate` exposant l'`ActivatableClassId` WinRT d'une MFT d'extension AppX Windows.
 const MFT_APPX_ACTIVATABLE_CLASS_ATTR: GUID = GUID::from_u128(0xde106d30_42fb_4767_808d_0fcc6811b0b9);
-
-/// Éditeur officiel Microsoft requis pour les paquets AppX de l'extension HEVC (menace 6).
-pub const ALLOWED_MICROSOFT_PUBLISHER: &str =
-    "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
-
-/// Identifiant d'éditeur Microsoft dans les noms de famille et de dossier AppX (`*_8wekyb3d8bbwe`).
-pub const ALLOWED_MICROSOFT_PUBLISHER_ID: &str = "8wekyb3d8bbwe";
-
-/// Type de signature d'un paquet AppX vérifié par le système (`Package.SignatureKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppxSignatureKind {
-    Store,
-    System,
-    Other,
-}
-
-/// Preuve système d'un paquet AppX réellement installé et vérifié via `PackageManager`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedAppxPackage {
-    pub package_family_name: String,
-    pub publisher: String,
-    pub signature_kind: AppxSignatureKind,
-    pub install_dir: PathBuf,
-}
 
 /// Identité technique d'une MFT renvoyée par `MFTEnumEx` (CLSID COM ou identité AppX vérifiée).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -120,273 +81,6 @@ pub struct MftIdentity {
     pub verified_appx: Option<VerifiedAppxPackage>,
     /// Chemin du module DLL effectivement chargé par l'objet COM activé (`GetModuleHandleExW`), s'il est connu.
     pub module_path: Option<PathBuf>,
-}
-
-/// Constantes ABI Win32 pour les types et drapeaux d'ACE (évite d'ajouter `Win32_System_SystemServices`).
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 0x1;
-const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x5;
-const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x6;
-const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 0x9;
-const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
-const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xB;
-const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
-const INHERIT_ONLY_ACE: u8 = 0x08;
-const ACE_OBJECT_TYPE_PRESENT: u32 = 0x1;
-const ACE_INHERITED_OBJECT_TYPE_PRESENT: u32 = 0x2;
-/// En-tête fixe d'un SID Win32 : `Revision` (1) + `SubAuthorityCount` (1) + `IdentifierAuthority` (6).
-const MIN_SID_HEADER_LEN: usize = 8;
-
-/// Droits d'écriture, de suppression ou de modification d'ACL/propriétaire sur un dossier
-/// (`FILE_WRITE_DATA` == `FILE_ADD_FILE`, `FILE_APPEND_DATA` == `FILE_ADD_SUBDIRECTORY`).
-const DIR_WRITE_MASK: u32 = FILE_WRITE_DATA.0
-    | FILE_APPEND_DATA.0
-    | FILE_ADD_FILE.0
-    | FILE_ADD_SUBDIRECTORY.0
-    | FILE_WRITE_EA.0
-    | FILE_DELETE_CHILD.0
-    | FILE_WRITE_ATTRIBUTES.0
-    | DELETE.0
-    | WRITE_DAC.0
-    | WRITE_OWNER.0
-    | GENERIC_WRITE.0
-    | GENERIC_ALL.0;
-
-/// SID système/administrateurs Windows seuls autorisés à posséder ou écrire dans le dossier
-/// d'installation d'un paquet AppX (`WindowsApps`, décision de l'utilisateur du 14/12) :
-/// - `NT AUTHORITY\SYSTEM` (`S-1-5-18`)
-/// - `BUILTIN\Administrators` (`S-1-5-32-544`)
-/// - `NT SERVICE\TrustedInstaller` (`S-1-5-80-956008885-...`)
-///
-/// Note : `S-1-19-512-4096` (`PROCESS_TRUST_LABEL` Windows Light) appartient à la SACL et non à
-/// la DACL ; il n'a donc pas à figurer dans la liste blanche DACL.
-const PRIVILEGED_WINDOWS_SIDS: &[&str] =
-    &["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
-
-struct LocalMemGuard(HLOCAL);
-
-impl Drop for LocalMemGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY : mémoire allouée par `GetNamedSecurityInfoW` ou `ConvertStringSidToSidW`.
-            unsafe {
-                let _ = LocalFree(Some(self.0));
-            }
-        }
-    }
-}
-
-unsafe fn is_privileged_windows_sid(sid: PSID) -> bool {
-    if sid.is_invalid() {
-        return false;
-    }
-    for sid_str in PRIVILEGED_WINDOWS_SIDS {
-        let wide: Vec<u16> = sid_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut allowed_sid = PSID::default();
-        if unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut allowed_sid) }.is_ok() {
-            let _guard = LocalMemGuard(HLOCAL(allowed_sid.0));
-            if unsafe { EqualSid(sid, allowed_sid) }.is_ok() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-struct ParsedAce {
-    is_allow: bool,
-    ace_flags: u8,
-    mask: u32,
-    sid: PSID,
-}
-
-/// Valide la structure et le SID d'une ACE (tous types confondus : autorisation, refus, objet,
-/// conditionnelle) dans la limite des `remaining` octets restants de l'ACL.
-/// Retourne `(ParsedAce, ace_size)` ou `None` si l'ACE est inconnue, tronquée ou a un SID invalide.
-unsafe fn parse_and_validate_ace(ace_ptr: *const u8, remaining: usize) -> Option<(ParsedAce, usize)> {
-    let header_len = std::mem::size_of::<ACE_HEADER>();
-    if remaining < header_len {
-        return None;
-    }
-    let header = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>()) };
-    let ace_size = usize::from(header.AceSize);
-    if ace_size < header_len || ace_size > remaining || !ace_size.is_multiple_of(4) {
-        return None;
-    }
-    let mask_offset = header_len;
-    let u32_len = std::mem::size_of::<u32>();
-    let (is_allow, mask, sid_offset) = match header.AceType {
-        ACCESS_ALLOWED_ACE_TYPE
-        | ACCESS_DENIED_ACE_TYPE
-        | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-        | ACCESS_DENIED_CALLBACK_ACE_TYPE => {
-            let sid_offset = mask_offset + u32_len;
-            if ace_size < sid_offset {
-                return None;
-            }
-            let mask = unsafe { std::ptr::read_unaligned(ace_ptr.add(mask_offset).cast::<u32>()) };
-            let is_allow = matches!(header.AceType, ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
-            (is_allow, mask, sid_offset)
-        }
-        ACCESS_ALLOWED_OBJECT_ACE_TYPE
-        | ACCESS_DENIED_OBJECT_ACE_TYPE
-        | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
-        | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {
-            let flags_offset = mask_offset + u32_len;
-            let base_len = flags_offset + u32_len;
-            if ace_size < base_len {
-                return None;
-            }
-            let mask = unsafe { std::ptr::read_unaligned(ace_ptr.add(mask_offset).cast::<u32>()) };
-            let flags = unsafe { std::ptr::read_unaligned(ace_ptr.add(flags_offset).cast::<u32>()) };
-            if (flags & !(ACE_OBJECT_TYPE_PRESENT | ACE_INHERITED_OBJECT_TYPE_PRESENT)) != 0 {
-                return None;
-            }
-            let mut sid_offset = base_len;
-            if (flags & ACE_OBJECT_TYPE_PRESENT) != 0 {
-                sid_offset += std::mem::size_of::<GUID>();
-            }
-            if (flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0 {
-                sid_offset += std::mem::size_of::<GUID>();
-            }
-            let is_allow =
-                matches!(header.AceType, ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE);
-            (is_allow, mask, sid_offset)
-        }
-        _ => return None,
-    };
-
-    let sid_avail = ace_size.checked_sub(sid_offset)?;
-    if sid_avail < MIN_SID_HEADER_LEN {
-        return None;
-    }
-    let sid_ptr = unsafe { ace_ptr.add(sid_offset) };
-    let sub_auth_count = unsafe { *sid_ptr.add(1) };
-    let expected_sid_len = MIN_SID_HEADER_LEN.checked_add(4usize.checked_mul(usize::from(sub_auth_count))?)?;
-    if expected_sid_len > sid_avail {
-        return None;
-    }
-    let sid = PSID(sid_ptr.cast_mut().cast());
-    if !unsafe { IsValidSid(sid) }.as_bool() {
-        return None;
-    }
-    let sid_len = unsafe { GetLengthSid(sid) } as usize;
-    if sid_len == 0 || sid_offset.saturating_add(sid_len) > ace_size {
-        return None;
-    }
-    Some((ParsedAce { is_allow, ace_flags: header.AceFlags, mask, sid }, ace_size))
-}
-
-/// Vérifie un couple `(owner, dacl)` Win32 : le propriétaire doit appartenir aux SID privilégiés,
-/// chaque ACE de la DACL doit être structurellement valide avec un SID entier, et aucune ACE
-/// d'autorisation (standard, objet ou conditionnelle) ne doit accorder de droit d'écriture ou de
-/// modification à un SID non privilégié.
-unsafe fn is_dacl_protected(owner: PSID, dacl: *const ACL) -> bool {
-    if dacl.is_null() || owner.is_invalid() || !unsafe { IsValidSid(owner) }.as_bool() {
-        return false;
-    }
-    // Le propriétaire dispose implicitement de WRITE_DAC : il doit appartenir aux SID privilégiés.
-    if !unsafe { is_privileged_windows_sid(owner) } {
-        return false;
-    }
-    let acl = unsafe { *dacl };
-    let acl_size = usize::from(acl.AclSize);
-    let mut offset = std::mem::size_of::<ACL>();
-    if acl_size < offset {
-        return false;
-    }
-    let base = dacl.cast::<u8>();
-    for _ in 0..u32::from(acl.AceCount) {
-        let remaining = acl_size - offset;
-        let Some((ace, ace_size)) = (unsafe { parse_and_validate_ace(base.add(offset), remaining) }) else {
-            return false;
-        };
-        offset += ace_size;
-        if !ace.is_allow || (ace.ace_flags & INHERIT_ONLY_ACE) != 0 || (ace.mask & DIR_WRITE_MASK) == 0 {
-            continue;
-        }
-        if !unsafe { is_privileged_windows_sid(ace.sid) } {
-            return false;
-        }
-    }
-    true
-}
-
-/// Évalue la même politique DACL sur un descripteur de sécurité au format SDDL (utilisé pour
-/// vérifier les ACE conditionnelles et les cas limites en test sans modifier le système de fichiers).
-pub fn is_sddl_protected_dacl(sddl: &str) -> bool {
-    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY : conversion SDDL lecture seule ; `sd` est libéré par `LocalMemGuard`.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), SDDL_REVISION_1, &mut sd, None)
-    }
-    .is_err()
-        || sd.is_invalid()
-    {
-        return false;
-    }
-    let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
-    let mut owner = PSID::default();
-    let mut owner_defaulted = windows::core::BOOL(0);
-    if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted) }.is_err() {
-        return false;
-    }
-    let mut dacl_present = windows::core::BOOL(0);
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut dacl_defaulted = windows::core::BOOL(0);
-    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }.is_err() {
-        return false;
-    }
-    if !dacl_present.as_bool() || dacl.is_null() {
-        return false;
-    }
-    unsafe { is_dacl_protected(owner, dacl) }
-}
-
-/// Vérifie que le dossier d'installation `install_dir` existe, se canonicalise et que sa DACL
-/// ainsi que son propriétaire n'autorisent aucune écriture à l'utilisateur courant ni à aucun groupe
-/// non administrateur (refus par défaut si la DACL est absente/nulle, illisible ou contient un ACE
-/// d'écriture accordé hors SID privilégiés Windows/administrateurs).
-pub fn is_package_dir_protected_dacl(install_dir: &Path) -> bool {
-    let Ok(canonical) = std::fs::canonicalize(install_dir) else {
-        return false;
-    };
-    if !canonical.is_dir() {
-        return false;
-    }
-    let wide = wide_null_terminated(&canonical);
-    let mut owner = PSID::default();
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY : lecture seule du descripteur de sécurité ; `sd` est libéré par `LocalMemGuard`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            Some(&mut dacl),
-            None,
-            &mut sd,
-        )
-    };
-    let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
-    if status != ERROR_SUCCESS {
-        return false;
-    }
-    unsafe { is_dacl_protected(owner, dacl) }
-}
-
-/// Vérifie qu'un paquet AppX installé provient bien de Microsoft avec une signature `Store` ou
-/// `System` et que son dossier d'installation est protégé par DACL contre l'écriture non administrateur.
-pub fn is_trusted_microsoft_appx(pkg: &VerifiedAppxPackage) -> bool {
-    ALLOWED_HEVC_APPX_FAMILIES.contains(&pkg.package_family_name.as_str())
-        && matches!(pkg.signature_kind, AppxSignatureKind::Store | AppxSignatureKind::System)
-        && pkg.publisher == ALLOWED_MICROSOFT_PUBLISHER
-        && !pkg.install_dir.as_os_str().is_empty()
-        && is_package_dir_protected_dacl(&pkg.install_dir)
 }
 
 /// Vérifie que `module_path` réside strictement à l'intérieur du dossier d'installation `install_dir`
@@ -761,62 +455,6 @@ pub(crate) fn verify_mft_identity_with_store_dir(
         _ => None,
     };
     MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path }
-}
-
-/// Garde RAII COM MTA pour les appels WinRT/Shell qui peuvent tourner sur un thread sans `Runtime`.
-/// Sans ce compteur de référence MTA propre au thread, un autre thread qui appelle `CoUninitialize()`
-/// (ex. `Runtime::drop`) peut détruire l'appartement MTA du processus sous les pieds de `PackageManager`.
-struct ComMtaGuard(bool);
-
-impl ComMtaGuard {
-    fn enter() -> Self {
-        // SAFETY : `CoInitializeEx` est apparié avec `CoUninitialize` uniquement si le retour est
-        // `S_OK` ou `S_FALSE` (`is_ok()`). Si le thread est déjà en STA (`RPC_E_CHANGED_MODE`),
-        // COM reste actif sans désinitialisation à faire.
-        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        Self(init)
-    }
-}
-
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY : défait exactement l'initialisation réussie dans `enter()`.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-/// Interroge Windows (`PackageManager`) pour vérifier qu'un paquet AppX de cette famille est
-/// réellement installé, signé `Store` ou `System` et édité par Microsoft.
-pub fn query_verified_appx_package(package_family_name: &str) -> Option<VerifiedAppxPackage> {
-    if !ALLOWED_HEVC_APPX_FAMILIES.contains(&package_family_name) {
-        return None;
-    }
-    // Déclaré avant tout objet WinRT afin que `PackageManager` et ses itérateurs soient libérés
-    // avant `CoUninitialize()` (ordre inverse de déclaration).
-    let _com = ComMtaGuard::enter();
-    let pm = PackageManager::new().ok()?;
-    let empty_sid = HSTRING::new();
-    let family = HSTRING::from(package_family_name);
-    let packages = pm.FindPackagesByUserSecurityIdPackageFamilyName(&empty_sid, &family).ok()?;
-    for pkg in packages {
-        let sig = match pkg.SignatureKind().ok()? {
-            PackageSignatureKind::Store => AppxSignatureKind::Store,
-            PackageSignatureKind::System => AppxSignatureKind::System,
-            _ => AppxSignatureKind::Other,
-        };
-        let id = pkg.Id().ok()?;
-        let actual_family = id.FamilyName().ok()?.to_string();
-        let publisher = id.Publisher().ok()?.to_string();
-        let install_dir = PathBuf::from(pkg.InstalledPath().ok()?.to_string());
-        let verified =
-            VerifiedAppxPackage { package_family_name: actual_family, publisher, signature_kind: sig, install_dir };
-        if verified.package_family_name == package_family_name && is_trusted_microsoft_appx(&verified) {
-            return Some(verified);
-        }
-    }
-    None
 }
 
 /// Vérifie qu'une MFT appartient à la liste blanche explicite du codec par CLSID (ou paquet AppX
@@ -1851,133 +1489,6 @@ unsafe fn read_friendly_name(act: &IMFActivate) -> String {
 mod tests {
     use super::*;
 
-    /// Construit un tampon ACL aligné sur 4 octets (`AclRevision = 4` pour supporter les ACE objet).
-    fn build_raw_acl(acl_size_override: Option<u16>, aces: &[&[u8]]) -> Vec<u32> {
-        let mut bytes = Vec::new();
-        let computed_size: usize = 8 + aces.iter().map(|a| a.len()).sum::<usize>();
-        let acl_size = acl_size_override.unwrap_or(computed_size as u16);
-        let ace_count = aces.len() as u16;
-        // ACL header: AclRevision (4 = ACL_REVISION_DS), Sbz1 (0), AclSize, AceCount, Sbz2 (0).
-        bytes.push(4u8);
-        bytes.push(0u8);
-        bytes.extend_from_slice(&acl_size.to_le_bytes());
-        bytes.extend_from_slice(&ace_count.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        for ace in aces {
-            bytes.extend_from_slice(ace);
-        }
-        // Padding fin de tampon pour alignement Vec<u32>.
-        while !bytes.len().is_multiple_of(4) {
-            bytes.push(0);
-        }
-        bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
-    }
-
-    fn system_sid_bytes() -> Vec<u8> {
-        // S-1-5-18 : Revision=1, SubAuthorityCount=1, IdentifierAuthority=5, SubAuthority[0]=18 (12 octets).
-        let mut sid = vec![1u8, 1u8, 0, 0, 0, 0, 0, 5];
-        sid.extend_from_slice(&18u32.to_le_bytes());
-        sid
-    }
-
-    fn with_system_owner<F: FnOnce(PSID)>(f: F) {
-        let wide: Vec<u16> = "S-1-5-18".encode_utf16().chain(std::iter::once(0)).collect();
-        let mut owner = PSID::default();
-        unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut owner) }.expect("SYSTEM SID");
-        let _guard = LocalMemGuard(HLOCAL(owner.0));
-        f(owner);
-    }
-
-    #[test]
-    fn truncated_deny_ace_is_rejected() {
-        with_system_owner(|owner| {
-            // 1) ACE de refus avec en-tête + masque mais sans SID (AceSize = 8).
-            let mut no_sid_deny = Vec::new();
-            no_sid_deny.push(ACCESS_DENIED_ACE_TYPE);
-            no_sid_deny.push(0u8);
-            no_sid_deny.extend_from_slice(&8u16.to_le_bytes());
-            no_sid_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
-            let acl_buf = build_raw_acl(None, &[&no_sid_deny]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE de refus sans SID doit être refusée");
-
-            // 2) ACE de refus avec SID tronqué (SubAuthorityCount=2 => 16 octets requis, seulement 12 présents).
-            let mut trunc_sid_deny = Vec::new();
-            trunc_sid_deny.push(ACCESS_DENIED_ACE_TYPE);
-            trunc_sid_deny.push(0u8);
-            trunc_sid_deny.extend_from_slice(&20u16.to_le_bytes());
-            trunc_sid_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
-            trunc_sid_deny.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 5]);
-            trunc_sid_deny.extend_from_slice(&32u32.to_le_bytes());
-            let acl_buf = build_raw_acl(None, &[&trunc_sid_deny]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE de refus avec SID tronqué doit être refusée");
-
-            // 3) ACE de refus dont AceSize dépasse la taille restante de l'ACL.
-            let mut overflow_deny = Vec::new();
-            overflow_deny.push(ACCESS_DENIED_ACE_TYPE);
-            overflow_deny.push(0u8);
-            overflow_deny.extend_from_slice(&64u16.to_le_bytes());
-            overflow_deny.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
-            overflow_deny.extend_from_slice(&system_sid_bytes());
-            // AclSize vaut 8 + 20 = 28, mais AceSize prétend 64.
-            let acl_buf = build_raw_acl(Some(28), &[&overflow_deny]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(
-                !unsafe { is_dacl_protected(owner, dacl) },
-                "une ACE de refus dont AceSize dépasse la taille restante de l'ACL doit être refusée"
-            );
-        });
-    }
-
-    #[test]
-    fn truncated_or_sidless_object_read_ace_is_rejected() {
-        with_system_owner(|owner| {
-            // 1) ACE objet de lecture sans SID (Flags = 0, AceSize = 12).
-            let mut sidless_obj = Vec::new();
-            sidless_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
-            sidless_obj.push(0u8);
-            sidless_obj.extend_from_slice(&12u16.to_le_bytes());
-            sidless_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes()); // RX uniquement
-            sidless_obj.extend_from_slice(&0u32.to_le_bytes()); // Flags = 0
-            let acl_buf = build_raw_acl(None, &[&sidless_obj]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(!unsafe { is_dacl_protected(owner, dacl) }, "une ACE objet de lecture sans SID doit être refusée");
-
-            // 2) ACE objet de lecture avec ACE_OBJECT_TYPE_PRESENT (0x1) mais sans SID après le GUID (AceSize = 28).
-            let mut guid_only_obj = Vec::new();
-            guid_only_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
-            guid_only_obj.push(0u8);
-            guid_only_obj.extend_from_slice(&28u16.to_le_bytes());
-            guid_only_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
-            guid_only_obj.extend_from_slice(&0x1u32.to_le_bytes()); // ACE_OBJECT_TYPE_PRESENT
-            guid_only_obj.extend_from_slice(&[0u8; 16]); // ObjectType GUID
-            let acl_buf = build_raw_acl(None, &[&guid_only_obj]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(
-                !unsafe { is_dacl_protected(owner, dacl) },
-                "une ACE objet de lecture avec ObjectType mais sans SID doit être refusée"
-            );
-
-            // 3) ACE objet de lecture avec ObjectType + InheritedObjectType (0x3) et SID tronqué.
-            let mut trunc_obj = Vec::new();
-            trunc_obj.push(ACCESS_ALLOWED_OBJECT_ACE_TYPE);
-            trunc_obj.push(0u8);
-            // 12 (en-tête+mask+flags) + 32 (2 GUIDs) + 8 (SID tronqué, SubAuth=1 attend 12 octets) = 52
-            trunc_obj.extend_from_slice(&52u16.to_le_bytes());
-            trunc_obj.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
-            trunc_obj.extend_from_slice(&0x3u32.to_le_bytes());
-            trunc_obj.extend_from_slice(&[0u8; 32]);
-            trunc_obj.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]); // manque les 4 octets de SubAuthority[0]
-            let acl_buf = build_raw_acl(None, &[&trunc_obj]);
-            let dacl = acl_buf.as_ptr().cast::<ACL>();
-            assert!(
-                !unsafe { is_dacl_protected(owner, dacl) },
-                "une ACE objet de lecture avec SID tronqué doit être refusée"
-            );
-        });
-    }
-
     #[test]
     fn verify_prechecked_store_dir_rejects_writable_relative_or_unknown_family() {
         let family = ALLOWED_HEVC_APPX_FAMILIES[0];
@@ -2009,6 +1520,29 @@ mod tests {
 
     #[test]
     fn verify_prechecked_store_dir_rejects_spoofed_env_outside_real_windows_apps() {
+        const CHILD_SENTINEL: &str = "ZZ_TEST_UTS_SPOOF_ENV_CHILD";
+        // Isole le `set_var` de `ProgramFiles` / `SystemDrive` dans un sous-processus dédié pour ne
+        // jamais perturber les autres tests qui tournent en parallèle dans le même binaire.
+        if std::env::var_os(CHILD_SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(exe)
+                .env(CHILD_SENTINEL, "1")
+                .args([
+                    "--exact",
+                    "mft::tests::verify_prechecked_store_dir_rejects_spoofed_env_outside_real_windows_apps",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn isolated env test");
+            assert!(
+                output.status.success(),
+                "le sous-processus isolé spoof_env a échoué : status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         struct EnvGuard {
             key: &'static str,
             prev: Option<std::ffi::OsString>,
@@ -2016,7 +1550,7 @@ mod tests {
         impl EnvGuard {
             fn set(key: &'static str, val: &Path) -> Self {
                 let prev = std::env::var_os(key);
-                // SAFETY: test unitaire isolé, restauré dans Drop.
+                // SAFETY: sous-processus dédié à ce seul test, restauré dans Drop.
                 unsafe { std::env::set_var(key, val) };
                 Self { key, prev }
             }
@@ -2236,14 +1770,26 @@ mod tests {
     fn query_verified_appx_package_survives_concurrent_runtime_drop() {
         // Non-régression : un thread qui ouvre/ferme `Runtime` (CoInitializeEx/CoUninitialize MTA)
         // en parallèle de `query_verified_appx_package` ne doit pas détruire le MTA sous `PackageManager`.
-        let t1 = std::thread::spawn(|| {
+        // Barrière double à chaque itération pour garantir le chevauchement réel des deux threads.
+        let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let drop_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let sb1 = std::sync::Arc::clone(&start_barrier);
+        let db1 = std::sync::Arc::clone(&drop_barrier);
+        let t1 = std::thread::spawn(move || {
             for _ in 0..8 {
-                let _rt = crate::Runtime::start().expect("MF runtime");
+                let rt = crate::Runtime::start().expect("MF runtime");
+                sb1.wait();
+                drop(rt);
+                db1.wait();
             }
         });
-        let t2 = std::thread::spawn(|| {
+        let sb2 = std::sync::Arc::clone(&start_barrier);
+        let db2 = std::sync::Arc::clone(&drop_barrier);
+        let t2 = std::thread::spawn(move || {
             for _ in 0..8 {
+                sb2.wait();
                 let _ = ALLOWED_HEVC_APPX_FAMILIES.iter().find_map(|fam| query_verified_appx_package(fam));
+                db2.wait();
             }
         });
         t1.join().expect("thread Runtime");

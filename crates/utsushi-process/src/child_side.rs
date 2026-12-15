@@ -4,11 +4,11 @@
 
 use std::fs::File;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessMitigationPolicy, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy,
@@ -17,6 +17,7 @@ use windows::Win32::System::Threading::{
 
 use crate::appcontainer::{AppContainerProfile, TokenInfo, inspect_process_token, token_matches_appcontainer_profile};
 use crate::launch::Policies;
+use crate::pipe::{DuplexPipeEnd, DuplexPipeReader, DuplexPipeWriter};
 
 /// Limite la recherche des DLL chargées par un nom seul au dossier système (`System32`) : ni le dossier
 /// de l'exécutable, ni le dossier de travail, ni le dossier du fichier ouvert (C17).
@@ -58,6 +59,33 @@ pub fn take_handed_file(value: u64) -> io::Result<File> {
     // principal a dupliquée pour nous seuls ; le garde `FILE_TAKEN` assure qu'elle n'est confiée qu'une fois à
     // un `File`, qui la fermera.
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Le tube duplex du canal de paquets v1 a déjà été pris : prise unique par processus.
+static PIPE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Prend possession d'une poignée de tube OS duplex (`FILE_TYPE_PIPE`, `FILE_FLAG_OVERLAPPED`)
+/// transmise par le principal (`Child::open_pipe_duplex` ou `--packet-pipe`) et la sépare en
+/// lecteur et écrivain utilisables concurremment sans interblocage.
+pub fn take_handed_pipe_duplex(value: u64) -> io::Result<(DuplexPipeReader, DuplexPipeWriter)> {
+    let refused = || io::Error::from(io::ErrorKind::InvalidInput);
+    let raw = usize::try_from(value).map_err(|_| refused())?;
+    let handle = raw as RawHandle;
+    let standard = [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()];
+    if raw == 0 || raw == usize::MAX || standard.contains(&handle) {
+        return Err(refused());
+    }
+    // SAFETY : `GetFileType` n'a pas d'effet de bord et rend `FILE_TYPE_UNKNOWN` pour une poignée invalide.
+    if unsafe { GetFileType(HANDLE(handle)) } != FILE_TYPE_PIPE {
+        return Err(refused());
+    }
+    if PIPE_TAKEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(refused());
+    }
+    // SAFETY : poignée de tube valide de ce processus, transmise pour nous seuls par le principal ;
+    // `PIPE_TAKEN` garantit une prise de possession unique, fermée au `Drop`.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    DuplexPipeEnd::from_owned_pipe(owned).split()
 }
 
 /// Lit les informations de confinement AppContainer sur le jeton du processus courant (CD1).

@@ -758,8 +758,22 @@ impl ReadTracker {
         (*guard >= min_bytes, *guard)
     }
 
-    fn bytes_read(&self) -> usize {
-        *self.bytes.lock().expect("lock read bytes")
+    fn wait_quiescent(&self, quiet: Duration, timeout: Duration) -> (bool, usize) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.bytes.lock().expect("lock read bytes");
+        loop {
+            let before = *guard;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return (false, before);
+            }
+            let step = quiet.min(remaining);
+            let (next, _) = self.cv.wait_timeout_while(guard, step, |b| *b == before).expect("wait quiescent");
+            guard = next;
+            if *guard == before {
+                return (true, before);
+            }
+        }
     }
 }
 
@@ -906,10 +920,14 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let (credits_consumed, _) = credit_tracker.wait_at_least(sent_credit_bytes, WAIT);
         assert!(credits_consumed, "les credits en exces n'ont pas ete consommes avant l'echeance");
 
+        // Synchronise la mesure sur l'état du producteur : attend que les lectures sur le fichier
+        // se stabilisent (producteur bloqué sur la borne 64 trames de l'outbox) avant de mesurer.
+        let (quiescent, read_while_blocked) = tracker.wait_quiescent(Duration::from_millis(150), WAIT);
+        assert!(quiescent, "le producteur ne s'est pas stabilisé sur la borne 64 trames ({read_while_blocked} octets)");
+
         // 1 trame en vol dans le writer + <= 64 dans outbox + 1 lue en attente d'enfilement <= ~66 trames (~270 Kio + en-tetes),
         // jamais les 180 trames (~740 Kio) du fichier.
         let max_expected_bytes = 70 * 4 * 1024 + 64 * 1024;
-        let read_while_blocked = tracker.bytes_read();
         assert!(
             read_while_blocked <= max_expected_bytes,
             "outbox a depasse la limite de 64 trames malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"
@@ -1017,10 +1035,13 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let (credits_consumed, _) = credit_tracker.wait_at_least(sent_credit_bytes, WAIT);
         assert!(credits_consumed, "les credits en exces n'ont pas ete consommes avant l'echeance");
 
+        // Synchronise la mesure sur l'état du producteur : attend la stabilisation sur la borne 32 Mio.
+        let (quiescent, read_while_blocked) = tracker.wait_quiescent(Duration::from_millis(150), WAIT);
+        assert!(quiescent, "le producteur ne s'est pas stabilisé sur la borne 32 Mio ({read_while_blocked} octets)");
+
         // Au plus 3 trames de 8 Mio dans outbox (24 Mio + StreamInit <= 32 Mio) + 1 trame lue en attente (8 Mio) = ~32 Mio,
         // jamais les 10 trames (80 Mio).
         let max_expected_bytes = MAX_PACKET_QUEUE_BYTES + frame_size + 2 * 1024 * 1024;
-        let read_while_blocked = tracker.bytes_read();
         assert!(
             read_while_blocked <= max_expected_bytes,
             "outbox a depasse la limite de 32 Mio malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"

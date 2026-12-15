@@ -23,6 +23,8 @@ compile_error!("La feature `test-faults` est reservee aux tests (debug) et inter
 
 #[allow(unsafe_code)]
 mod appcontainer;
+#[allow(unsafe_code)]
+mod appx;
 mod child;
 #[allow(unsafe_code)]
 pub mod child_side;
@@ -31,14 +33,22 @@ mod failure;
 mod job;
 #[allow(unsafe_code)]
 mod launch;
+#[allow(unsafe_code)]
+mod pipe;
 mod watchdog;
 
 pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
-pub use child::{Child, Event, PacketChild, SendError, Supervisor};
+pub use appx::{
+    ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
+    ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
+    query_verified_appx_package, query_verified_hevc_appx_package,
+};
+pub use child::{Child, DemuxChild, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};
+pub use pipe::{DuplexPipeEnd, DuplexPipeReader, DuplexPipeWriter, create_duplex_pipe};
 pub use watchdog::Timeouts;
 
 /// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
