@@ -24,6 +24,7 @@ pub mod gpu;
 pub mod handle_stream;
 #[allow(unsafe_code)]
 pub mod mft;
+pub mod packet_bridge;
 pub mod packet_decoder;
 #[allow(unsafe_code)]
 pub mod source;
@@ -77,13 +78,14 @@ pub struct Args {
     pub luid: u64,
     pub diag: Option<std::path::PathBuf>,
     pub packet_channel: bool,
+    pub packet_ipc: bool,
     pub hevc_store_dir: Option<std::path::PathBuf>,
 }
 
 /// Lit les arguments ; tout ce qui n'est pas connu est refusé (le principal est le seul à lancer ce processus).
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'static str> {
     let mut args = args.into_iter();
-    let (mut luid, mut packet_channel, mut hevc_store_dir) = (None, false, None);
+    let (mut luid, mut packet_channel, mut packet_ipc, mut hevc_store_dir) = (None, false, false, None);
     #[cfg(feature = "dev-diag")]
     let mut diag = None;
     #[cfg(not(feature = "dev-diag"))]
@@ -91,6 +93,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'sta
     while let Some(name) = args.next() {
         match name.as_str() {
             "--packet-channel" => packet_channel = true,
+            "--packet-ipc" => packet_ipc = true,
             "--hevc-store-dir" => {
                 let value = args.next().ok_or("missing value")?;
                 let path = std::path::PathBuf::from(value);
@@ -112,7 +115,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'sta
             _ => return Err("unknown argument"),
         }
     }
-    Ok(Args { luid: luid.ok_or("missing --luid")?, diag, packet_channel, hevc_store_dir })
+    if packet_channel && packet_ipc {
+        return Err("conflicting packet modes");
+    }
+    Ok(Args { luid: luid.ok_or("missing --luid")?, diag, packet_channel, packet_ipc, hevc_store_dir })
 }
 
 #[cfg(test)]
@@ -127,12 +133,16 @@ mod tests {
     fn given_a_luid_when_parsed_then_it_is_read_as_hexadecimal() {
         assert_eq!(
             parse(&["--luid", "1f2a"]).unwrap(),
-            Args { luid: 0x1f2a, diag: None, packet_channel: false, hevc_store_dir: None }
+            Args { luid: 0x1f2a, diag: None, packet_channel: false, packet_ipc: false, hevc_store_dir: None }
         );
         assert_eq!(parse(&["--luid", "ffffffffffffffff"]).unwrap().luid, u64::MAX);
         assert_eq!(
             parse(&["--luid", "1f2a", "--packet-channel"]).unwrap(),
-            Args { luid: 0x1f2a, diag: None, packet_channel: true, hevc_store_dir: None }
+            Args { luid: 0x1f2a, diag: None, packet_channel: true, packet_ipc: false, hevc_store_dir: None }
+        );
+        assert_eq!(
+            parse(&["--luid", "1f2a", "--packet-ipc"]).unwrap(),
+            Args { luid: 0x1f2a, diag: None, packet_channel: false, packet_ipc: true, hevc_store_dir: None }
         );
         assert_eq!(
             parse(&["--luid", "1f2a", "--packet-channel", "--hevc-store-dir", r"C:\Program Files\WindowsApps\pkg"])
@@ -141,6 +151,7 @@ mod tests {
                 luid: 0x1f2a,
                 diag: None,
                 packet_channel: true,
+                packet_ipc: false,
                 hevc_store_dir: Some(std::path::PathBuf::from(r"C:\Program Files\WindowsApps\pkg")),
             }
         );

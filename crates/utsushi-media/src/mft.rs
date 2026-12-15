@@ -931,6 +931,15 @@ pub struct DecodedFrame {
     pub pts_us: i64,
 }
 
+/// Texture GPU NV12 décodée par la MFT, pas encore copiée dans le pool partagé (F.2d.2).
+pub struct RawGpuFrame {
+    texture: ID3D11Texture2D,
+    subresource: u32,
+    width: u32,
+    height: u32,
+    pub pts_us: i64,
+}
+
 /// Module DLL d'un paquet AppX Microsoft vérifié et chargé directement via `LoadLibraryExW`.
 /// Libéré proprement via `FreeLibrary` uniquement après destruction de l'instance `IMFTransform`.
 struct LoadedAppxModule(HMODULE);
@@ -1076,10 +1085,19 @@ impl MftDecoder {
         &self.pool
     }
 
+    /// Réinitialise la MFT pour un seek sans recréer le pool (mode pont `utsushi-ipc` v3, F.2d.2).
+    pub fn reset_for_seek_fixed_pool(&mut self, gpu: &Gpu) -> Result<(), Fail> {
+        self.reset_for_seek_inner(gpu, false)
+    }
+
     /// Réinitialise la MFT pour un seek :
     /// - en HEVC : détruit complètement l'instance courante puis la réactive (<= +1 sémaphore/seek, CF2a-3, #124) ;
     /// - en H.264 : purge par `MFT_MESSAGE_COMMAND_FLUSH` (delta = 0 poignée).
     pub fn reset_for_seek(&mut self, gpu: &Gpu) -> Result<(), Fail> {
+        self.reset_for_seek_inner(gpu, true)
+    }
+
+    fn reset_for_seek_inner(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<(), Fail> {
         match self.codec {
             Codec::Hevc => {
                 // Attendre la fin de la dernière copie GPU avant de détruire l'ancienne MFT DXVA.
@@ -1098,9 +1116,15 @@ impl MftDecoder {
                 };
                 self.friendly_name = new_instance.friendly_name.clone();
                 if out_w != self.width || out_h != self.height {
-                    self.pool = gpu.create_pool(out_w, out_h, POOL_SLOTS)?;
-                    self.width = out_w;
-                    self.height = out_h;
+                    if !allow_resize {
+                        if out_w < self.width || out_h < self.height {
+                            return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek"));
+                        }
+                    } else {
+                        self.pool = gpu.create_pool(out_w, out_h, POOL_SLOTS)?;
+                        self.width = out_w;
+                        self.height = out_h;
+                    }
                 }
                 self.instance = Some(new_instance);
                 Ok(())
@@ -1127,8 +1151,60 @@ impl MftDecoder {
         }
     }
 
+    /// Copie une [`RawGpuFrame`] dans l'emplacement `slot` du pool partagé et signale `fence_val` (100 % GPU, D2).
+    pub fn copy_raw_frame(&mut self, gpu: &Gpu, frame: &RawGpuFrame, slot: usize, fence_val: u64) -> Result<(), Fail> {
+        let region = Region { x: 0, y: 0, width: frame.width, height: frame.height };
+        gpu.copy_and_signal(&self.pool, slot, &frame.texture, frame.subresource, region, fence_val)?;
+        self.fence_val = fence_val;
+        Ok(())
+    }
+
+    /// Envoie un paquet Annex B à la MFT et collecte les textures GPU NV12 sans les copier dans le pool (F.2d.2).
+    pub fn push_packet_raw(&mut self, gpu: &Gpu, annexb: &[u8], pts_us: i64) -> Result<Vec<RawGpuFrame>, Fail> {
+        self.push_packet_inner(gpu, annexb, pts_us, false)
+    }
+
+    /// Draine les dernières textures GPU NV12 en fin de flux sans les copier dans le pool (F.2d.2).
+    pub fn drain_raw(&mut self, gpu: &Gpu) -> Result<Vec<RawGpuFrame>, Fail> {
+        self.drain_inner(gpu, false)
+    }
+
     /// Envoie un paquet Annex B à la MFT et collecte toutes les images GPU NV12 disponibles.
     pub fn push_packet(&mut self, gpu: &Gpu, annexb: &[u8], pts_us: i64) -> Result<Vec<DecodedFrame>, Fail> {
+        let raw_frames = self.push_packet_inner(gpu, annexb, pts_us, true)?;
+        self.copy_raw_frames_round_robin(gpu, &raw_frames)
+    }
+
+    /// Draine les dernières images en attente en fin de flux (`Eos`).
+    pub fn drain(&mut self, gpu: &Gpu) -> Result<Vec<DecodedFrame>, Fail> {
+        let raw_frames = self.drain_inner(gpu, true)?;
+        self.copy_raw_frames_round_robin(gpu, &raw_frames)
+    }
+
+    fn copy_raw_frames_round_robin(
+        &mut self,
+        gpu: &Gpu,
+        raw_frames: &[RawGpuFrame],
+    ) -> Result<Vec<DecodedFrame>, Fail> {
+        let mut frames = Vec::with_capacity(raw_frames.len());
+        for raw in raw_frames {
+            self.fence_val = self.fence_val.saturating_add(1);
+            let slot = self.slot % self.pool.len();
+            self.slot = self.slot.saturating_add(1);
+            let fence_val = self.fence_val;
+            self.copy_raw_frame(gpu, raw, slot, fence_val)?;
+            frames.push(DecodedFrame { slot, fence_val, pts_us: raw.pts_us });
+        }
+        Ok(frames)
+    }
+
+    fn push_packet_inner(
+        &mut self,
+        gpu: &Gpu,
+        annexb: &[u8],
+        pts_us: i64,
+        allow_resize: bool,
+    ) -> Result<Vec<RawGpuFrame>, Fail> {
         let mut frames = Vec::new();
         let len_u32 = u32::try_from(annexb.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
 
@@ -1184,7 +1260,7 @@ impl MftDecoder {
                 match res {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        self.collect_outputs(gpu, &mut frames)?;
+                        self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
                     }
                     Err(e) => {
                         return Err(Fail {
@@ -1195,13 +1271,12 @@ impl MftDecoder {
                     }
                 }
             }
-            self.collect_outputs(gpu, &mut frames)?;
+            self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
         }
         Ok(frames)
     }
 
-    /// Draine les dernières images en attente en fin de flux (`Eos`).
-    pub fn drain(&mut self, gpu: &Gpu) -> Result<Vec<DecodedFrame>, Fail> {
+    fn drain_inner(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Vec<RawGpuFrame>, Fail> {
         let mut frames = Vec::new();
         // SAFETY : COM / Media Foundation sur instance active.
         unsafe {
@@ -1215,12 +1290,17 @@ impl MftDecoder {
                     hresult: Some(e.code().0),
                 })?;
             }
-            self.collect_outputs(gpu, &mut frames)?;
+            self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
         }
         Ok(frames)
     }
 
-    unsafe fn collect_outputs(&mut self, gpu: &Gpu, out: &mut Vec<DecodedFrame>) -> Result<(), Fail> {
+    unsafe fn collect_outputs_raw(
+        &mut self,
+        gpu: &Gpu,
+        out: &mut Vec<RawGpuFrame>,
+        allow_resize: bool,
+    ) -> Result<(), Fail> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -1242,7 +1322,7 @@ impl MftDecoder {
             match res {
                 Ok(()) => {
                     if let Some(sample) = sample {
-                        let frame = unsafe { self.verify_and_copy_gpu_sample(gpu, &sample)? };
+                        let frame = unsafe { self.verify_gpu_sample(&sample)? };
                         out.push(frame);
                     }
                 }
@@ -1257,9 +1337,15 @@ impl MftDecoder {
                         unsafe { select_nv12_output(mft, self.width, self.height)? }
                     };
                     if new_w != self.width || new_h != self.height {
-                        self.pool = gpu.create_pool(new_w, new_h, POOL_SLOTS)?;
-                        self.width = new_w;
-                        self.height = new_h;
+                        if !allow_resize {
+                            if new_w < self.width || new_h < self.height {
+                                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed"));
+                            }
+                        } else {
+                            self.pool = gpu.create_pool(new_w, new_h, POOL_SLOTS)?;
+                            self.width = new_w;
+                            self.height = new_h;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1274,8 +1360,8 @@ impl MftDecoder {
         Ok(())
     }
 
-    /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2) et copie vers le pool.
-    unsafe fn verify_and_copy_gpu_sample(&mut self, gpu: &Gpu, sample: &IMFSample) -> Result<DecodedFrame, Fail> {
+    /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2).
+    unsafe fn verify_gpu_sample(&self, sample: &IMFSample) -> Result<RawGpuFrame, Fail> {
         let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
         let pts_us = pts_hns / 10;
 
@@ -1316,13 +1402,7 @@ impl MftDecoder {
 
         let copy_w = self.width.min(desc.Width);
         let copy_h = self.height.min(desc.Height);
-        let region = Region { x: 0, y: 0, width: copy_w, height: copy_h };
-        self.fence_val = self.fence_val.saturating_add(1);
-        let slot = self.slot % self.pool.len();
-        self.slot = self.slot.saturating_add(1);
-
-        gpu.copy_and_signal(&self.pool, slot, &texture, subresource, region, self.fence_val)?;
-        Ok(DecodedFrame { slot, fence_val: self.fence_val, pts_us })
+        Ok(RawGpuFrame { texture, subresource, width: copy_w, height: copy_h, pts_us })
     }
 }
 

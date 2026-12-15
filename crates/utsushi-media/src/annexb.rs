@@ -11,6 +11,211 @@ use crate::error::Fail;
 /// Code de départ Annex B sur 4 octets.
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
+/// Types NALU HEVC (ITU-T H.265, tableau 7-1) utilisés pour le filtrage open-GOP au seek (F.2d.2).
+pub const HEVC_NAL_TRAIL_N: u8 = 0;
+pub const HEVC_NAL_TRAIL_R: u8 = 1;
+pub const HEVC_NAL_RADL_N: u8 = 6;
+pub const HEVC_NAL_RADL_R: u8 = 7;
+pub const HEVC_NAL_RASL_N: u8 = 8;
+pub const HEVC_NAL_RASL_R: u8 = 9;
+pub const HEVC_NAL_BLA_W_LP: u8 = 16;
+pub const HEVC_NAL_BLA_N_LP: u8 = 18;
+pub const HEVC_NAL_IDR_W_RADL: u8 = 19;
+pub const HEVC_NAL_IDR_N_LP: u8 = 20;
+pub const HEVC_NAL_CRA_NUT: u8 = 21;
+const HEVC_NAL_VCL_MAX: u8 = 31;
+
+/// Extrait le type d'unité NALU HEVC (`(nal[0] >> 1) & 0x3F`, H.265 7.3.1.2).
+/// Retourne `None` si l'unité NALU a moins de 2 octets d'en-tête.
+pub fn hevc_nal_unit_type(nal: &[u8]) -> Option<u8> {
+    if nal.len() < 2 {
+        return None;
+    }
+    Some((nal[0] >> 1) & 0x3F)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenGopState {
+    /// Après ouverture ou `discontinuity` : attend le premier point d'accès aléatoire (IRAP).
+    AwaitFirstIrap,
+    /// Juste après un `CRA` suivant une discontinuité : filtre les `RASL_N`/`RASL_R` (8/9).
+    SkipRaslAfterCra,
+    /// Lecture continue : toutes les références sont dans le DPB, aucun filtrage.
+    PassThrough,
+}
+
+/// Filtre HEVC open-GOP (F.2d.2) : après un seek (`discontinuity`) ou l'ouverture sur un `CRA`
+/// (NAL 21), ignore les trames `RASL_N`/`RASL_R` (NAL 8/9) associées dont les références sont
+/// absentes, jusqu'à la première image non-leading (trailing ou nouvel IRAP).
+#[derive(Debug, Clone)]
+pub struct HevcOpenGopFilter {
+    state: OpenGopState,
+}
+
+impl Default for HevcOpenGopFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HevcOpenGopFilter {
+    pub fn new() -> Self {
+        Self { state: OpenGopState::AwaitFirstIrap }
+    }
+
+    /// À appeler à l'ouverture (`StreamInit`), au `Seek` ou sur un paquet portant `discontinuity`.
+    pub fn on_discontinuity(&mut self) {
+        self.state = OpenGopState::AwaitFirstIrap;
+    }
+
+    /// Convertit un paquet length-prefixed en Annex B en appliquant le filtrage HEVC open-GOP.
+    /// Retourne `Ok(None)` si le paquet ne contenait que des NALU `RASL` à ignorer.
+    pub fn filter_packet_to_annexb(
+        &mut self,
+        config: &CodecConfig,
+        packet: &[u8],
+        prepend_params: bool,
+    ) -> Result<Option<Vec<u8>>, Fail> {
+        if config.codec != Codec::Hevc {
+            return packet_to_annexb(config, packet, prepend_params).map(Some);
+        }
+        if packet.len() > MAX_VIDEO_PACKET_LEN {
+            return Err(Fail::new(ErrorCode::LimitExceeded, "packet limit"));
+        }
+        if !matches!(config.nal_length_size, 1 | 2 | 4) {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "invalid nal_length_size"));
+        }
+
+        // Passe 1 : validation de toutes les longueurs NALU et classification VCL avant toute allocation.
+        let n = config.nal_length_size;
+        let mut pos = 0usize;
+        let mut has_cra = false;
+        let mut has_other_irap = false;
+        let mut has_rasl = false;
+        let mut has_non_leading_vcl = false;
+        let mut has_kept_vcl = false;
+        let mut non_empty_nals = 0usize;
+
+        while pos < packet.len() {
+            let nal_len = read_nal_length(packet, pos, n)?;
+            pos = pos.checked_add(n).ok_or_else(|| Fail::new(ErrorCode::CorruptMedia, "nal pos overflow"))?;
+            let end = pos.checked_add(nal_len).ok_or_else(|| Fail::new(ErrorCode::CorruptMedia, "nal end overflow"))?;
+            if end > packet.len() {
+                return Err(Fail::new(ErrorCode::CorruptMedia, "nal length exceeds packet"));
+            }
+            if nal_len > 0 {
+                non_empty_nals += 1;
+                let nal = packet.get(pos..end).ok_or_else(|| Fail::new(ErrorCode::CorruptMedia, "nal slice"))?;
+                if let Some(t) = hevc_nal_unit_type(nal)
+                    && t <= HEVC_NAL_VCL_MAX
+                {
+                    match t {
+                        HEVC_NAL_CRA_NUT => {
+                            has_cra = true;
+                            has_kept_vcl = true;
+                        }
+                        HEVC_NAL_BLA_W_LP..=HEVC_NAL_IDR_N_LP => {
+                            has_other_irap = true;
+                            has_kept_vcl = true;
+                        }
+                        HEVC_NAL_RASL_N | HEVC_NAL_RASL_R => {
+                            has_rasl = true;
+                            if self.state == OpenGopState::PassThrough {
+                                has_kept_vcl = true;
+                            }
+                        }
+                        HEVC_NAL_RADL_N | HEVC_NAL_RADL_R => {
+                            has_kept_vcl = true;
+                        }
+                        _ => {
+                            has_non_leading_vcl = true;
+                            has_kept_vcl = true;
+                        }
+                    }
+                }
+            }
+            pos = end;
+        }
+
+        if non_empty_nals == 0 && !prepend_params {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "empty annexb packet"));
+        }
+
+        let drop_rasl = self.state != OpenGopState::PassThrough;
+        // Mise à jour de l'automate open-GOP selon les NALU VCL présents dans ce paquet.
+        match self.state {
+            OpenGopState::AwaitFirstIrap => {
+                if has_cra {
+                    self.state = OpenGopState::SkipRaslAfterCra;
+                } else if has_other_irap || has_non_leading_vcl {
+                    self.state = OpenGopState::PassThrough;
+                }
+            }
+            OpenGopState::SkipRaslAfterCra => {
+                if has_non_leading_vcl || has_other_irap || has_cra {
+                    self.state = OpenGopState::PassThrough;
+                }
+            }
+            OpenGopState::PassThrough => {}
+        }
+
+        // Si le paquet contenait des RASL à filtrer et aucun autre NALU VCL à décoder, on l'ignore entièrement.
+        if drop_rasl && has_rasl && !has_kept_vcl {
+            return Ok(None);
+        }
+
+        if !drop_rasl || !has_rasl {
+            return packet_to_annexb(config, packet, prepend_params).map(Some);
+        }
+
+        // Cas mixte rare : le paquet contient des RASL à retirer ET d'autres NALU VCL à conserver.
+        let mut total_len = if prepend_params { config.parameter_sets_annexb.len() } else { 0 };
+        pos = 0;
+        while pos < packet.len() {
+            let nal_len = read_nal_length(packet, pos, n)?;
+            pos += n;
+            let end = pos + nal_len;
+            if nal_len > 0 {
+                let nal = packet.get(pos..end).ok_or_else(|| Fail::new(ErrorCode::CorruptMedia, "nal slice"))?;
+                let is_rasl = matches!(hevc_nal_unit_type(nal), Some(HEVC_NAL_RASL_N | HEVC_NAL_RASL_R));
+                if !is_rasl {
+                    total_len = total_len
+                        .checked_add(START_CODE.len())
+                        .and_then(|v| v.checked_add(nal_len))
+                        .ok_or_else(|| Fail::new(ErrorCode::LimitExceeded, "annexb size overflow"))?;
+                    if total_len > MAX_VIDEO_PACKET_LEN {
+                        return Err(Fail::new(ErrorCode::LimitExceeded, "annexb output limit"));
+                    }
+                }
+            }
+            pos = end;
+        }
+        if total_len == 0 {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(total_len);
+        if prepend_params {
+            out.extend_from_slice(&config.parameter_sets_annexb);
+        }
+        pos = 0;
+        while pos < packet.len() {
+            let nal_len = read_nal_length(packet, pos, n)?;
+            pos += n;
+            let end = pos + nal_len;
+            if nal_len > 0 {
+                let nal = packet.get(pos..end).ok_or_else(|| Fail::new(ErrorCode::CorruptMedia, "nal slice"))?;
+                let is_rasl = matches!(hevc_nal_unit_type(nal), Some(HEVC_NAL_RASL_N | HEVC_NAL_RASL_R));
+                if !is_rasl {
+                    out.extend_from_slice(&START_CODE);
+                    out.extend_from_slice(nal);
+                }
+            }
+            pos = end;
+        }
+        Ok(Some(out))
+    }
+}
+
 /// Configuration extraite de `avcC` ou `hvcC`, prête à être injectée en Annex B.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecConfig {

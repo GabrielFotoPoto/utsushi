@@ -11,6 +11,7 @@ use std::io;
 use std::process::ExitCode;
 
 use utsushi_media::decoder::{self, Config, Exit};
+use utsushi_media::packet_bridge::{self, BridgeConfig};
 use utsushi_media::{Runtime, packet_decoder, parse_args};
 use utsushi_process::{AppContainerProfile, Policies, child_side};
 
@@ -22,7 +23,7 @@ fn main() -> ExitCode {
     let Ok(args) = parse_args(std::env::args().skip(1)) else {
         return ExitCode::from(2);
     };
-    if args.packet_channel {
+    if args.packet_channel || args.packet_ipc {
         // Confinement AppContainer obligatoire, politiques d'atténuation STRICT et vérification
         // du profil/rôle par le noyau Windows (`TokenAppContainerSid == utsushi.decode`,
         // zéro capacité, Low IL 0x1000, Policies::STRICT ; jamais autodéclaré).
@@ -36,6 +37,17 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     let mut output = io::stdout().lock();
+    if args.packet_ipc {
+        return match packet_bridge::run_bridge_stdio(
+            BridgeConfig { luid: args.luid, hevc_store_dir: args.hevc_store_dir },
+            args.diag.as_deref(),
+            io::stdin(),
+            &mut output,
+        ) {
+            Ok(()) | Err(Exit::PrincipalGone) => ExitCode::SUCCESS,
+            Err(Exit::Failed(_)) => ExitCode::from(1),
+        };
+    }
     if args.packet_channel {
         return match packet_decoder::run_packet_channel_with_store_dir(
             args.luid,
