@@ -1,6 +1,6 @@
 # Lot formats : cadrage (conteneurs, codecs vidéo et audio)
 
-Statut : **cadrage validé** (2026-12-13, **D-F1 révisée le 2026-12-14** : F.6 passe en v1), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2d et F.6 cadrés ci-dessous. Prochain prérequis avant exposition de F.2 et F.6 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
+Statut : **cadrage validé** (2026-12-13, **D-F1 révisée le 2026-12-14** : F.6 passe en v1, **F.2d validé le 2026-12-15**), F.1 fusionné (PR #110, `457bc2e`), micro-spike F.2 terminé en **GO conditionnel** (PR #112, `docs/SPIKE-F2.md`), découpage F.2a à F.2e et F.6 cadrés ci-dessous. Prochain prérequis avant exposition de F.2 et F.6 : confinement AppContainer **D10** (cadré en parallèle). Document vivant, mis à jour par pull request.
 
 ## Intention
 
@@ -141,7 +141,7 @@ Le micro-spike F.2 (PR #112, `docs/SPIKE-F2.md`) a validé en **GO conditionnel*
 - **F.1** (livré, PR #110) : sonde multi-conteneurs, registre unique `crates/utsushi-app/src/formats.rs`, IPC v3 et codes d'erreur typés (`SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`).
 - **Confinement AppContainer D10 (`docs/LOT-2.md:48`)** : cadré en parallèle par un autre lot ; obligatoire avant d'exposer les nouveaux parseurs MKV/MOV et l'adaptateur MFT à des fichiers non fiables (tests de refus d'accès disque par chemin, refus de socket réseau C18, respect du seuil de performance D10).
 
-F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vérifiable indépendamment. Les critères d'ensemble CF5 à CF8 d'origine sont déclinés et tracés ci-dessous.
+F.2 est découpé en **quatre sous-lots pour MKV/MOV** (F.2a à F.2d), chacun livrable et vérifiable indépendamment, suivis de **F.2e** (MP4 HEVC). Les critères d'ensemble CF5 à CF8 d'origine sont déclinés et tracés ci-dessous.
 
 #### F.2a : Canal de paquets `utsushi-analyze` -> `utsushi-decode` et adaptateur MFT D3D11
 
@@ -205,7 +205,7 @@ F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vé
 
 #### F.2d : Intégration lecteur, filtres, confinement D10 vérifié et validation bout en bout
 
-- **Statut** : cadrage détaillé proposé (PR brouillon `docs/cadrage-f2d`, aucune nouvelle dépendance Cargo).
+- **Statut** : cadrage détaillé validé par l'utilisateur le 2026-12-15 (PR #140, aucune nouvelle dépendance Cargo).
 - **Constats vérifiés sur `main` (`84999ee`)** :
   - `crates/utsushi-app/src/formats.rs:37-38` garde `mov` et `mkv` à `playable: false` ; `crates/utsushi-app/src/map.rs:95-104` (`check_probe`) n'accepte que `Container::Mp4` et `Codec::H264`.
   - `crates/utsushi-analyze/src/probe.rs:578` renvoie `container_only(Container::Mkv)` (sans `video`, `duration_ms` ni `tracks`) ; `crates/utsushi-analyze/src/serve.rs:32-75` ne sert qu'une sonde ponctuelle (`Probe`) puis s'arrête.
@@ -218,7 +218,7 @@ F.2 est découpé en **quatre sous-lots** (F.2a à F.2d), chacun livrable et vé
   - sous-titres intégrés MKV (lot 3, #5) ;
   - changement de résolution ou de codec en cours de flux, flux 10 bits P010 (lot 4, C49) ;
   - décodage logiciel vidéo (D2) et toute nouvelle dépendance Cargo ;
-  - lecture HEVC dans MP4 (sauf arbitrage contraire au point Q1 ci-dessous).
+  - lecture HEVC dans MP4 (reportée au lot **F.2e** ci-dessous, décision Q1 du 2026-12-15).
 
 ##### Ce qui change à l'écran (texte seulement, pas de maquette)
 
@@ -239,10 +239,10 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
 
 ###### F.2d.2 : Pont `utsushi-decode` canal de paquets v1 <-> pool GPU `utsushi-ipc` v3 (et HEVC open-GOP / RASL)
 
-- **Résultat observable** : `utsushi-decode` (toujours confiné `utsushi.decode`, `Policies::STRICT`) lit le canal de paquets v1 depuis un tube dédié (direct depuis `utsushi-analyze`, sans transit par le principal, #16), décode sur GPU NV12 sans retour CPU (D2), et dialogue avec le principal sur le tube de contrôle `utsushi-ipc` v3 (`PoolInit` avec textures partagées D3D11/D3D12 + `Fence`, `FrameReady`, `FrameRelease`, `Seek` précis et image clé, `Step`, `Stats`, `Eos`, `Error`). En HEVC après `Seek` (`discontinuity`), les trames `RASL_N`/`RASL_R` (NAL 8/9) associées à un `CRA` (NAL 21) sont filtrées avant décodage pour éviter artefacts, blocages et inversions PTS.
-- **Hors périmètre** : orchestration par `engine.rs`, changement de résolution en cours de flux, 10 bits P010 (C49).
+- **Résultat observable** : `utsushi-decode` (toujours confiné `utsushi.decode`, `Policies::STRICT`) lit le canal de paquets v1 depuis un tube dédié (direct depuis `utsushi-analyze`, sans transit par le principal, #16), décode sur GPU NV12 sans retour CPU (D2), et dialogue avec le principal sur le tube de contrôle `utsushi-ipc` v3 (`PoolInit` avec textures partagées D3D11/D3D12 + `Fence`, `FrameReady`, `FrameRelease`, `Seek` précis et image clé, `Step` branché dès ce sous-lot, `Stats` répondant `video_bitrate_bps = 0` pour débit inconnu selon C75 / `docs/IPC.md:123`, `Eos`, `Error`). En HEVC après `Seek` (`discontinuity`), les trames `RASL_N`/`RASL_R` (NAL 8/9) associées à un `CRA` (NAL 21) sont filtrées avant décodage pour éviter artefacts, blocages et inversions PTS.
+- **Hors périmètre** : orchestration par `engine.rs`, calcul du débit moyen dans les démultiplexeurs (C75), changement de résolution en cours de flux, 10 bits P010 (C49).
 - **Critères** :
-  - **CF2d.2-1** GIVEN un flux de paquets synthétiques H.264 ou HEVC (incluant B-frames `ctts` et un flux HEVC open-GOP `CRA` + `RASL`) envoyé sur le canal v1 vers `utsushi-decode` confiné WHEN il est lu puis repositionné par `Seek` (`Precise` à 5 s et `Keyframe`) et avancé en `Step` THEN `utsushi-decode` annonce un `PoolInit` NV12 valide, livre des `FrameReady` sur GPU sans retour CPU (D2), filtre les trames `RASL` post-`CRA` au seek sans inversion PTS ni faux `CorruptMedia`, livre une image `pts >= 5 s` en mode `Precise`, et libère proprement ses emplacements.
+  - **CF2d.2-1** GIVEN un flux de paquets synthétiques H.264 ou HEVC (incluant B-frames `ctts` et un flux HEVC open-GOP `CRA` + `RASL`) envoyé sur le canal v1 vers `utsushi-decode` confiné WHEN il est lu, repositionné par `Seek` (`Precise` à 5 s et `Keyframe`), avancé en `Step` et interrogé par `Stats` THEN `utsushi-decode` annonce un `PoolInit` NV12 valide, livre des `FrameReady` sur GPU sans retour CPU (D2), filtre les trames `RASL` post-`CRA` au seek sans inversion PTS ni faux `CorruptMedia`, livre une image `pts >= 5 s` en mode `Precise`, répond `video_bitrate_bps = 0` à `Stats` (C75), et libère proprement ses emplacements.
   - **CF2d.2-2** *(erreur / sécurité, HEVC sans extension et canal hostile)* GIVEN un flux HEVC avec absence d'extension Store (`MFTEnumEx` vide), un `--hevc-store-dir` pointant hors `WindowsApps` ou une MFT tierce hors liste blanche, ou une trame de canal v1 malformée / mauvaise version WHEN `utsushi-decode` les traite THEN il renvoie `SystemExtensionMissing` (sans socket réseau C18 ; preuve réelle sur poste sans extension, sinon notée « Non vérifié ») ou rejette la MFT/trame avant allocation et s'arrête proprement avec 0 fuite de poignée côté principal.
 
 ###### F.2d.3 : Orchestration moteur `engine.rs`, pré-vérification AppX HEVC et recyclage `--packet-channel`
@@ -280,12 +280,15 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
 - Ajouter une nouvelle dépendance Cargo pour le démultiplexage ou les dialogues (inutile : `MovDemuxer`, `MkvDemuxer`, `IFileOpenDialog` et `windows 0.62` sont déjà en place).
 - Maintenir des listes d'extensions séparées dans `dialog.rs` et `folder.rs` au lieu d'utiliser `FORMATS` de F.1.
 
-##### Questions à l'utilisateur (arbitrages avant codage)
+##### Arbitrages validés par l'utilisateur (2026-12-15)
 
-1. **MP4 en HEVC (`crates/utsushi-app/src/map.rs:95-104`)** : faut-il activer uniquement `MKV` et `MOV` en H.264/HEVC dans F.2d (en gardant `MP4` sur H.264 seul, car `MP4` passe aujourd'hui par `IMFSourceReader` sans le chemin `--hevc-store-dir` de F.2a), ou élargir F.2d pour activer aussi `MP4` en HEVC ?
-   - **Recommandation** : garder `MP4` sur H.264 seul dans F.2d (périmètre strict MKV/MOV, aucun risque de régression MP4) et traiter `MP4` HEVC dans un petit lot séparé juste après.
-2. **Image par image (`Step`) et débit affiché (`Stats`) sur MKV/MOV** : faut-il brancher `Step` dès F.2d.2 et répondre `video_bitrate_bps = 0` (« Débit : - », déjà prévu par `docs/IPC.md:123`, C75) à `Stats`, ou calculer aussi le débit moyen dans le démultiplexeur dès F.2d ?
-   - **Recommandation** : brancher `Step` dès F.2d.2 (parité UX en pause) et répondre `0` à `Stats` en F.2d (éviter un calcul non demandé dans les démultiplexeurs).
+1. **Q1 - MP4 en HEVC (`crates/utsushi-app/src/map.rs:95-104`)** : validé - les MP4 HEVC restent hors de F.2d (`MP4` reste sur H.264 seul dans F.2d) et sont traités dans le lot **F.2e** ajouté ci-dessous.
+2. **Q2 - Image par image (`Step`) et débit affiché (`Stats`) sur MKV/MOV** : validé - `Step` est branché dès F.2d.2, et `Stats` répond `video_bitrate_bps = 0` sur MKV et MOV (débit inconnu, affiché « Débit : - », C75, `docs/IPC.md:123`).
+
+#### F.2e : MP4 HEVC
+
+- **Intention** : activer la lecture vidéo HEVC dans le conteneur MP4 en réutilisant la pré-vérification AppX HEVC et le décodage matériel GPU NV12 (D2) sous confinement AppContainer D10, sans régression sur MP4 H.264.
+- **Hors périmètre** : cadrage détaillé et critères GIVEN/WHEN/THEN (à rédiger avant codage), piste audio (F.3), flux 10 bits P010 (C49), décodage logiciel (D2), nouvelle dépendance Cargo.
 
 ### F.3 : Articulation Lot Son (D9) - MP4, fichiers audio seuls et pistes audio (socle S1)
 
