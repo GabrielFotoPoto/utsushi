@@ -11,6 +11,7 @@ use std::io::Cursor;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,13 @@ use utsushi_analyze::MovDemuxer;
 use utsushi_app::engine::{Command, Event};
 use utsushi_app::folder::{Direction, neighbor};
 use utsushi_app::formats::{is_playable_name, playable_dialog_spec};
-use utsushi_ipc::Codec;
+use utsushi_ipc::{Codec, Message, Peer, Role, SeekMode};
 use utsushi_media::synth::{Spec, VideoCodec};
-use utsushi_process::query_verified_hevc_appx_package;
+use utsushi_process::{
+    AppContainerProfile, ChildSpec, Confinement, Event as ProcEvent, Policies, Supervisor, Timeouts,
+    ensure_appcontainer_profile, profile_ac_dir, query_verified_hevc_appx_package,
+};
+use utsushi_render::AdapterChoice;
 use utsushi_ui::{ErrorKind, Language, MainWindow, Texts};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -44,11 +49,18 @@ use windows::Win32::System::Threading::{
 
 const GPU: &str = "exige un GPU et les fils construits (scripts/verify.ps1)";
 
-/// Seuils de performance D10 (`docs/LOT-D10.md:86-91`) et non-régression MP4 (`docs/LOT-1.md`, `recette.rs:62`).
+/// Seuils de performance D10 (`docs/LOT-D10.md:86-91`) et seuils absolus MP4/MOV/MKV (`docs/LOT-1.md`, `recette.rs:62`).
 const FIRST_VIDEO_MAX_MS: u128 = 800;
+const SEEK_ABSOLUTE_MAX_MS: u128 = 250;
+const D10_SPAWN_OVERHEAD_MAX_MS: i128 = 15;
 const D10_OPEN_OVERHEAD_MAX_MS: i128 = 20;
 const D10_SEEK_OVERHEAD_MAX_MS: i128 = 5;
 const PERF_ITERS: usize = 5;
+
+/// Verrou statique partagé entre les tests de recette : ils mesurent les fils directs, les poignées du processus
+/// courant, les performances GPU et basculent la langue Slint globale (`Language::apply`), ce qui interdit leur
+/// entrelacement lorsque `cargo test` tourne sans `--test-threads=1`.
+static RECETTE_LOCK: Mutex<()> = Mutex::new(());
 
 struct Headless;
 
@@ -322,6 +334,22 @@ fn wait_for_zero_children(timeout: Duration) -> bool {
     direct_children().is_empty()
 }
 
+/// Lit `TOKEN_GROUPS.GroupCount` depuis un tampon brut retourné par `GetTokenInformation(TokenCapabilities)`
+/// après contrôle de la taille, sans aucune hypothèse d'alignement (ni cast `*const TOKEN_GROUPS`).
+fn parse_token_capabilities_group_count(buf: &[u8], returned_len: u32) -> Result<u32, String> {
+    const {
+        assert!(std::mem::offset_of!(TOKEN_GROUPS, GroupCount) == 0);
+    }
+    let len = returned_len as usize;
+    if len < size_of::<u32>() || buf.len() < size_of::<u32>() {
+        return Err(format!(
+            "tampon TokenCapabilities trop court (returned_len={returned_len}, buf_len={})",
+            buf.len()
+        ));
+    }
+    Ok(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))
+}
+
 /// Vérifie que le processus `pid` tourne dans un AppContainer sans aucune capacité (CD1, D10).
 fn assert_pid_is_appcontainer_zero_caps(pid: u32, label: &str) {
     // SAFETY : lecture seule du jeton d'un processus fils direct ; poignées refermées avant retour.
@@ -357,8 +385,9 @@ fn assert_pid_is_appcontainer_zero_caps(pid: u32, label: &str) {
         r_ac.unwrap_or_else(|e| panic!("GetTokenInformation(TokenIsAppContainer, {label}) : {e}"));
         r_cap.unwrap_or_else(|e| panic!("GetTokenInformation(TokenCapabilities, {label}) : {e}"));
         assert_eq!(is_ac, 1, "D10 : {label} (pid={pid}) doit tourner en AppContainer");
-        let groups = &*(cap_buf.as_ptr().cast::<TOKEN_GROUPS>());
-        assert_eq!(groups.GroupCount, 0, "D10 : {label} (pid={pid}) ne doit détenir aucune capacité AppContainer");
+        let group_count = parse_token_capabilities_group_count(&cap_buf, cap_len)
+            .unwrap_or_else(|e| panic!("D10 : {label} (pid={pid}) : {e}"));
+        assert_eq!(group_count, 0, "D10 : {label} (pid={pid}) ne doit détenir aucune capacité AppContainer");
     }
 }
 
@@ -439,76 +468,254 @@ struct PerfSample {
     seek_median_ms: u128,
 }
 
-/// Mesure `PERF_ITERS` cycles ouverture -> pause -> seek précis à 5 s (C3, image décodée avec `pts >= 5 s`,
-/// `Ended` interdit) et vérifie la lecture jusqu'à `Eos` ainsi que le confinement de la paire pour MOV/MKV.
-fn measure_format_playback(harness: &mut Harness, path: &Path, is_packet_pair: bool) -> PerfSample {
+struct StagedDecodeExe {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl StagedDecodeExe {
+    fn new() -> Self {
+        let src = commun::child_exe("utsushi-decode");
+        ensure_appcontainer_profile(&AppContainerProfile::DECODE).expect("profil AppContainer DECODE");
+        let dir = profile_ac_dir(&AppContainerProfile::DECODE)
+            .expect("dossier AC DECODE")
+            .join(format!("ZZ-TEST-cf2d4-d10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("création dossier stage DECODE");
+        let exe = dir.join("utsushi-decode.exe");
+        std::fs::copy(&src, &exe).expect("copie utsushi-decode.exe dans AC");
+        Self { dir, exe }
+    }
+}
+
+impl Drop for StagedDecodeExe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Mesure une itération MP4 H.264 sur la voie historique (`utsushi-decode --luid`, avec ou sans AppContainer) :
+/// renvoie `(spawn_hello_ms, open_first_frame_ms, seek_5s_ms)`.
+fn measure_mp4_historical_iter(
+    sup: &Supervisor,
+    decode_exe: &Path,
+    luid: u64,
+    mp4_path: &Path,
+    confinement: Confinement,
+    target_us: i64,
+) -> (u128, u128, u128) {
+    let spec = ChildSpec {
+        exe: decode_exe.to_path_buf(),
+        args: vec!["--luid".into(), format!("{luid:x}")],
+        work_dir: None,
+        confinement: confinement.clone(),
+        policies: Policies::STRICT,
+    };
+    let spawn_t0 = Instant::now();
+    let mut child = sup.spawn(&spec, Peer::Decode, Timeouts::default()).expect("spawn utsushi-decode");
+    match child.next_event(WAIT) {
+        Some(ProcEvent::Message(Message::Hello { role: Role::Decode })) => {}
+        other => panic!("Hello(Decode) attendu sur voie historique ({confinement:?}) : {other:?}"),
+    }
+    let spawn_ms = spawn_t0.elapsed().as_millis();
+
+    let file = std::fs::File::open(mp4_path).expect("ouverture MP4");
+    let open_t0 = Instant::now();
+    child.open(&file, 1, 0).expect("Open epoch 1");
+    let open_ms = loop {
+        match child.next_event(WAIT) {
+            Some(ProcEvent::Message(Message::PoolInit(_))) => {}
+            Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. })) => {
+                let elapsed = open_t0.elapsed().as_millis();
+                child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease open");
+                break elapsed;
+            }
+            other => panic!("1re image attendue sur voie historique ({confinement:?}) : {other:?}"),
+        }
+    };
+
+    let seek_t0 = Instant::now();
+    child.seek(2, SeekMode::Precise, target_us).expect("Seek epoch 2");
+    let seek_ms = loop {
+        match child.next_event(WAIT) {
+            Some(ProcEvent::Message(Message::PoolInit(_))) => {}
+            Some(ProcEvent::Message(Message::FrameReady { epoch, pts_us, slot, fence_val, .. })) => {
+                child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease seek");
+                if epoch == 2 && pts_us >= target_us {
+                    break seek_t0.elapsed().as_millis();
+                }
+            }
+            other => panic!("FrameReady seek >= {target_us} attendu ({confinement:?}) : {other:?}"),
+        }
+    };
+
+    child.stop();
+    (spawn_ms, open_ms, seek_ms)
+}
+
+/// Option 2b : compare en alternance (`Unconfined`, `AppContainer(DECODE)`, ...) la même vidéo MP4 H.264
+/// sur la voie historique et vérifie les seuils D10 (`docs/LOT-D10.md:88-91` : +15 ms spawn, +20 ms ouverture, +5 ms seek).
+fn assert_d10_mp4_alternated_overhead(mp4_path: &Path, luid: u64) {
     let target_us: i64 = 5_000_000;
-    let mut open_samples = Vec::with_capacity(PERF_ITERS);
-    let mut seek_samples = Vec::with_capacity(PERF_ITERS);
-    let label = path.file_name().unwrap().to_string_lossy().into_owned();
+    let staged = StagedDecodeExe::new();
+    let sup = Supervisor::new().expect("Supervisor D10");
 
-    for iter in 0..PERF_ITERS {
-        let open_t0 = Instant::now();
-        harness.open(path);
-        let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-        let open_ms = open_t0.elapsed().as_millis();
-        let started = match started_ev.last() {
-            Some(Event::Started(s)) => *s,
-            other => panic!("lecture {label} (iter {iter}) non démarrée : {other:?}"),
-        };
-        assert_eq!((started.width, started.height), (640, 360));
-        open_samples.push(open_ms);
+    // Chauffe hors AppContainer et en AppContainer avant les mesures alternées.
+    let _ = measure_mp4_historical_iter(&sup, &staged.exe, luid, mp4_path, Confinement::Unconfined, target_us);
+    let _ = measure_mp4_historical_iter(
+        &sup,
+        &staged.exe,
+        luid,
+        mp4_path,
+        Confinement::AppContainer(AppContainerProfile::DECODE),
+        target_us,
+    );
 
-        harness.engine.send(Command::Pause);
-        let _ = harness.collect(Duration::from_millis(200));
+    let (mut unconf_spawn, mut unconf_open, mut unconf_seek) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut conf_spawn, mut conf_open, mut conf_seek) = (Vec::new(), Vec::new(), Vec::new());
 
-        if iter == 0 && is_packet_pair {
-            assert_packet_pair_confined_and_no_sockets(&label);
-        }
+    for _ in 0..PERF_ITERS {
+        let (us, uo, uk) =
+            measure_mp4_historical_iter(&sup, &staged.exe, luid, mp4_path, Confinement::Unconfined, target_us);
+        unconf_spawn.push(us);
+        unconf_open.push(uo);
+        unconf_seek.push(uk);
 
-        let seek_t0 = Instant::now();
-        harness.seek(target_us);
-        let seek_serial = harness.serial();
-        let seek_ev = harness.wait_for(WAIT, |e| {
-            matches!(e, Event::Position { us, serial } if *serial == seek_serial && *us >= target_us)
-                || is_failed(e)
-                || matches!(e, Event::Ended)
-        });
-        let seek_ms = seek_t0.elapsed().as_millis();
-        assert!(!seek_ev.iter().any(is_failed), "Seek 5 s en erreur sur {label} (iter {iter}) : {seek_ev:?}");
-        assert!(
-            !seek_ev.iter().any(|e| matches!(e, Event::Ended)),
-            "Seek 5 s terminé par Ended sans image décodée à pts >= 5 s sur {label} (iter {iter}) : {seek_ev:?}"
+        let (cs, co, ck) = measure_mp4_historical_iter(
+            &sup,
+            &staged.exe,
+            luid,
+            mp4_path,
+            Confinement::AppContainer(AppContainerProfile::DECODE),
+            target_us,
         );
-        let reached_pts = seek_ev
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                Event::Position { us, serial } if *serial == seek_serial && *us >= target_us => Some(*us),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                panic!("Seek 5 s sans Event::Position (pts >= {target_us}) sur {label} (iter {iter}) : {seek_ev:?}")
-            });
-        assert!(reached_pts >= target_us, "C3 : pts={reached_pts} < {target_us} sur {label}");
-        seek_samples.push(seek_ms);
-
-        if iter == 0 {
-            harness.engine.send(Command::Resume);
-            let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
-            assert!(matches!(end_ev.last(), Some(Event::Ended)), "fin de flux attendue sur {label} : {end_ev:?}");
-        }
-
-        harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close sur {label}");
+        conf_spawn.push(cs);
+        conf_open.push(co);
+        conf_seek.push(ck);
     }
 
-    let open_median_ms = median_u128(&mut open_samples);
-    let seek_median_ms = median_u128(&mut seek_samples);
+    let u_spawn = median_u128(&mut unconf_spawn);
+    let u_open = median_u128(&mut unconf_open);
+    let u_seek = median_u128(&mut unconf_seek);
+    let c_spawn = median_u128(&mut conf_spawn);
+    let c_open = median_u128(&mut conf_open);
+    let c_seek = median_u128(&mut conf_seek);
+
+    let spawn_delta = c_spawn as i128 - u_spawn as i128;
+    let open_delta = c_open as i128 - u_open as i128;
+    let seek_delta = c_seek as i128 - u_seek as i128;
     eprintln!(
-        "CF2d.4-1 {label} : ouverture médiane={open_median_ms} ms ({open_samples:?}), seek 5s médiane={seek_median_ms} ms ({seek_samples:?})"
+        "CF2d.4-1 D10 MP4 historique [2b alterné] : spawn {c_spawn} vs {u_spawn} ms (delta={spawn_delta} ms), ouv {c_open} vs {u_open} ms (delta={open_delta} ms), seek 5s {c_seek} vs {u_seek} ms (delta={seek_delta} ms)"
     );
-    PerfSample { open_median_ms, seek_median_ms }
+
+    assert!(
+        spawn_delta <= D10_SPAWN_OVERHEAD_MAX_MS,
+        "D10 démarrage MP4 : AppContainer {c_spawn} ms vs hors AppContainer {u_spawn} ms (delta={spawn_delta} ms > +{D10_SPAWN_OVERHEAD_MAX_MS} ms)"
+    );
+    assert!(
+        open_delta <= D10_OPEN_OVERHEAD_MAX_MS,
+        "D10 ouverture MP4 : AppContainer {c_open} ms vs hors AppContainer {u_open} ms (delta={open_delta} ms > +{D10_OPEN_OVERHEAD_MAX_MS} ms)"
+    );
+    assert!(
+        seek_delta <= D10_SEEK_OVERHEAD_MAX_MS,
+        "D10 seek 5s MP4 : AppContainer {c_seek} ms vs hors AppContainer {u_seek} ms (delta={seek_delta} ms > +{D10_SEEK_OVERHEAD_MAX_MS} ms)"
+    );
+}
+
+/// Mesure une itération confinée AppContainer via `Harness` (ouverture -> pause -> seek précis 5 s -> fin de flux si `play_to_eos`).
+fn measure_confined_iter(
+    harness: &mut Harness,
+    path: &Path,
+    target_us: i64,
+    check_confinement: bool,
+    play_to_eos: bool,
+    iter: usize,
+) -> (u128, u128) {
+    let label = path.file_name().unwrap().to_string_lossy().into_owned();
+    let open_t0 = Instant::now();
+    harness.open(path);
+    let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    let open_ms = open_t0.elapsed().as_millis();
+    let started = match started_ev.last() {
+        Some(Event::Started(s)) => *s,
+        other => panic!("lecture {label} (iter {iter}) non démarrée : {other:?}"),
+    };
+    assert_eq!((started.width, started.height), (640, 360));
+
+    harness.engine.send(Command::Pause);
+    let _ = harness.collect(Duration::from_millis(200));
+
+    if check_confinement {
+        assert_packet_pair_confined_and_no_sockets(&label);
+    }
+
+    let seek_t0 = Instant::now();
+    harness.seek(target_us);
+    let seek_serial = harness.serial();
+    let seek_ev = harness.wait_for(WAIT, |e| {
+        matches!(e, Event::Position { us, serial } if *serial == seek_serial && *us >= target_us)
+            || is_failed(e)
+            || matches!(e, Event::Ended)
+    });
+    let seek_ms = seek_t0.elapsed().as_millis();
+    assert!(!seek_ev.iter().any(is_failed), "Seek 5 s en erreur sur {label} (iter {iter}) : {seek_ev:?}");
+    assert!(
+        !seek_ev.iter().any(|e| matches!(e, Event::Ended)),
+        "Seek 5 s terminé par Ended sans image décodée à pts >= 5 s sur {label} (iter {iter}) : {seek_ev:?}"
+    );
+    let reached_pts = seek_ev
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Position { us, serial } if *serial == seek_serial && *us >= target_us => Some(*us),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("Seek 5 s sans Event::Position (pts >= {target_us}) sur {label} (iter {iter}) : {seek_ev:?}")
+        });
+    assert!(reached_pts >= target_us, "C3 : pts={reached_pts} < {target_us} sur {label}");
+
+    if play_to_eos {
+        harness.engine.send(Command::Resume);
+        let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+        assert!(matches!(end_ev.last(), Some(Event::Ended)), "fin de flux attendue sur {label} : {end_ev:?}");
+    }
+
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close sur {label}");
+
+    (open_ms, seek_ms)
+}
+
+/// Mesure en alternance tous les formats de la recette (`MP4 H.264`, `MOV H.264`, `MKV H.264`, et HEVC si disponible)
+/// à chaque itération (et non par blocs) afin d'éliminer toute dérive thermique ou de fréquence GPU entre formats.
+fn measure_formats_alternated(harness: &mut Harness, targets: &[(&str, &Path, bool)]) -> Vec<PerfSample> {
+    let target_us: i64 = 5_000_000;
+    let mut open_all: Vec<Vec<u128>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
+    let mut seek_all: Vec<Vec<u128>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
+
+    for iter in 0..PERF_ITERS {
+        for (idx, &(_, path, is_packet_pair)) in targets.iter().enumerate() {
+            let (open_ms, seek_ms) =
+                measure_confined_iter(harness, path, target_us, iter == 0 && is_packet_pair, iter == 0, iter);
+            open_all[idx].push(open_ms);
+            seek_all[idx].push(seek_ms);
+        }
+    }
+
+    targets
+        .iter()
+        .enumerate()
+        .map(|(idx, &(name, _, _))| {
+            let open_median_ms = median_u128(&mut open_all[idx]);
+            let seek_median_ms = median_u128(&mut seek_all[idx]);
+            eprintln!(
+                "CF2d.4-1 {name} [alterné] : ouverture médiane={open_median_ms} ms ({:?}), seek 5s médiane={seek_median_ms} ms ({:?})",
+                open_all[idx], seek_all[idx]
+            );
+            PerfSample { open_median_ms, seek_median_ms }
+        })
+        .collect()
 }
 
 // --- Tests CI (sans GPU) : CF2d.4-1 (filtre et navigation) et CF2d.4-2 (messages d'erreur FR/EN sans chemin) ---
@@ -538,7 +745,22 @@ fn cf2d4_1_given_folder_with_mp4_mov_mkv_when_navigating_and_filtering_then_all_
 }
 
 #[test]
+fn cf2d4_2_given_unaligned_or_short_token_capabilities_buffer_when_parsed_then_checked_without_alignment_ub() {
+    let mut raw = [0u8; 9];
+    // Décalage volontaire d'1 octet : pointeur non aligné sur u32 / TOKEN_GROUPS.
+    raw[1..5].copy_from_slice(&0u32.to_ne_bytes());
+    assert_eq!(parse_token_capabilities_group_count(&raw[1..5], 4), Ok(0));
+
+    raw[1..5].copy_from_slice(&3u32.to_ne_bytes());
+    assert_eq!(parse_token_capabilities_group_count(&raw[1..9], 8), Ok(3));
+
+    assert!(parse_token_capabilities_group_count(&raw[1..4], 3).is_err(), "tampon de 3 octets doit être refusé");
+    assert!(parse_token_capabilities_group_count(&raw[1..9], 2).is_err(), "returned_len < 4 doit être refusé");
+}
+
+#[test]
 fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_leak_no_path() {
+    let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let main = headless_main_window();
     let (_, unsupported_detail) = ErrorKind::Unsupported.texts();
     assert!(
@@ -566,6 +788,7 @@ fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_l
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_gpu_to_eos_without_mp4_regression() {
+    let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = GPU;
     let scratch = Scratch::new("ZZ-TEST-cf2d4-1-e2e");
     // 6 s à 30 i/s (180 trames) pour tester pause, Seek précis à 5 s (C3) et reprise jusqu'à Eos.
@@ -578,6 +801,9 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
     let f3_mkv = scratch.write("ZZ-TEST-03.mkv", &remux_mp4_to_mkv(&mp4_bytes));
 
     let has_hevc = query_verified_hevc_appx_package().is_some();
+    let luid = utsushi_render::gpu::Gpu::open(utsushi_render::gpu::new_instance(), AdapterChoice::Auto)
+        .expect("GPU D3D12")
+        .luid;
     let mut playlist: Vec<PathBuf> = vec![f1_mp4.clone(), f2_mov.clone(), f3_mkv.clone()];
     let mut hevc_paths: Option<(PathBuf, PathBuf)> = None;
     if has_hevc {
@@ -618,52 +844,36 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
     thread::sleep(Duration::from_millis(100));
     let baseline_handles = current_handle_count();
 
-    // Référence comparative MP4 H.264 contre MOV H.264 et MKV H.264 (docs/LOT-D10.md:86-91).
-    let ref_h264 = measure_format_playback(&mut harness, &f1_mp4, false);
-    assert!(
-        ref_h264.open_median_ms <= FIRST_VIDEO_MAX_MS,
-        "régression MP4 H.264 : ouverture médiane {} ms > {} ms",
-        ref_h264.open_median_ms,
-        FIRST_VIDEO_MAX_MS
-    );
-    for (name, path) in [("MOV H.264", &f2_mov), ("MKV H.264", &f3_mkv)] {
-        let sample = measure_format_playback(&mut harness, path, true);
-        let open_delta = sample.open_median_ms as i128 - ref_h264.open_median_ms as i128;
-        let seek_delta = sample.seek_median_ms as i128 - ref_h264.seek_median_ms as i128;
-        assert!(
-            open_delta <= D10_OPEN_OVERHEAD_MAX_MS,
-            "D10 ouverture {name} : médiane {} ms vs MP4 {} ms (delta={open_delta} ms > +{D10_OPEN_OVERHEAD_MAX_MS} ms)",
-            sample.open_median_ms,
-            ref_h264.open_median_ms
-        );
-        assert!(
-            seek_delta <= D10_SEEK_OVERHEAD_MAX_MS,
-            "D10 seek 5s {name} : médiane {} ms vs MP4 {} ms (delta={seek_delta} ms > +{D10_SEEK_OVERHEAD_MAX_MS} ms)",
-            sample.seek_median_ms,
-            ref_h264.seek_median_ms
-        );
-    }
+    // Option 2b :
+    // 1) Comparaison avec et sans AppContainer sur MP4 H.264 par la voie historique (mesures alternées,
+    //    seuils D10 de `docs/LOT-D10.md:88-91` : +15 ms spawn, +20 ms ouverture, +5 ms seek).
+    assert_d10_mp4_alternated_overhead(&f1_mp4, luid);
 
+    // 2) Recette bout en bout confinée sur MP4 (référence non-régression), MOV et MKV (H.264 et HEVC)
+    //    mesurés en alternance (et non par blocs), avec seuils absolus sur ouverture et seek 5 s.
+    let mut targets: Vec<(&str, &Path, bool)> = vec![
+        ("MP4 H.264", f1_mp4.as_path(), false),
+        ("MOV H.264", f2_mov.as_path(), true),
+        ("MKV H.264", f3_mkv.as_path(), true),
+    ];
     if let Some((f4_mov_hevc, f5_mkv_hevc)) = &hevc_paths {
-        // MP4 HEVC est intentionnellement refusé sur la voie historique (`tests/moteur.rs:277`) :
-        // on compare MOV HEVC et MKV HEVC à la référence MP4 (`ref_h264`) sous les mêmes seuils D10.
-        for (name, path) in [("MOV HEVC", f4_mov_hevc), ("MKV HEVC", f5_mkv_hevc)] {
-            let sample = measure_format_playback(&mut harness, path, true);
-            let open_delta = sample.open_median_ms as i128 - ref_h264.open_median_ms as i128;
-            let seek_delta = sample.seek_median_ms as i128 - ref_h264.seek_median_ms as i128;
-            assert!(
-                open_delta <= D10_OPEN_OVERHEAD_MAX_MS,
-                "D10 ouverture {name} : médiane {} ms vs MP4 {} ms (delta={open_delta} ms > +{D10_OPEN_OVERHEAD_MAX_MS} ms)",
-                sample.open_median_ms,
-                ref_h264.open_median_ms
-            );
-            assert!(
-                seek_delta <= D10_SEEK_OVERHEAD_MAX_MS,
-                "D10 seek 5s {name} : médiane {} ms vs MP4 {} ms (delta={seek_delta} ms > +{D10_SEEK_OVERHEAD_MAX_MS} ms)",
-                sample.seek_median_ms,
-                ref_h264.seek_median_ms
-            );
-        }
+        targets.push(("MOV HEVC", f4_mov_hevc.as_path(), true));
+        targets.push(("MKV HEVC", f5_mkv_hevc.as_path(), true));
+    }
+    let samples = measure_formats_alternated(&mut harness, &targets);
+    for ((name, _, _), sample) in targets.iter().zip(samples.iter()) {
+        assert!(
+            sample.open_median_ms <= FIRST_VIDEO_MAX_MS,
+            "CF2d.4-1 ouverture {name} : médiane {} ms > seuil absolu {} ms",
+            sample.open_median_ms,
+            FIRST_VIDEO_MAX_MS
+        );
+        assert!(
+            sample.seek_median_ms <= SEEK_ABSOLUTE_MAX_MS,
+            "CF2d.4-1 seek 5s {name} : médiane {} ms > seuil absolu {} ms",
+            sample.seek_median_ms,
+            SEEK_ABSOLUTE_MAX_MS
+        );
     }
 
     thread::sleep(Duration::from_millis(150));
@@ -678,6 +888,7 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_typed_error_no_leak_and_next_file_plays() {
+    let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = GPU;
     let main = headless_main_window();
     let scratch = Scratch::new("ZZ-TEST-cf2d4-2-err");
@@ -696,14 +907,24 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
     let truncated_mov = scratch.write("ZZ-TEST-tronque.mov", b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ");
 
     let mut harness = Harness::new();
-    // Chauffe D3D11/D3D12 avant la mesure de poignées.
+    // Chauffe D3D11/D3D12 (chemin erreur et chemin nominal jusqu'à Eos), tables sockets et catalogues FR/EN
+    // avant la mesure stricte de poignées (delta == 0).
+    harness.open(&corrupt_mkv);
+    let warm_err = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
+    assert_eq!(failure_kind(&warm_err), Some(ErrorKind::Corrupt), "chauffe erreur MKV : {warm_err:?}");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe erreur");
+
     harness.open(&valid_mkv);
     let warmup = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
     assert!(warmup.last().is_some_and(is_started), "chauffe MKV : {warmup:?}");
+    let warm_end = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+    assert!(matches!(warm_end.last(), Some(Event::Ended)), "chauffe MKV Eos : {warm_end:?}");
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe");
+    assert_rendered_error_fr_en(&main, ErrorKind::Corrupt);
     assert_zero_sockets_for_pids(&[std::process::id()], "chauffe CF2d.4-2");
-    thread::sleep(Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(150));
     let baseline_handles = current_handle_count();
 
     for (label, bad_path, expected_kind) in [
