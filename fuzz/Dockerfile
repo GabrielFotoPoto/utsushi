@@ -34,6 +34,7 @@ COPY --chown=fuzzer:fuzzer crates/utsushi-process/src ./crates/utsushi-process/s
 COPY --chown=fuzzer:fuzzer crates/utsushi-process/examples ./crates/utsushi-process/examples
 COPY --chown=fuzzer:fuzzer fuzz/Cargo.toml fuzz/Cargo.lock fuzz/run.sh ./fuzz/
 COPY --chown=fuzzer:fuzzer fuzz/fuzz_targets ./fuzz/fuzz_targets
+COPY --chown=fuzzer:fuzzer fuzz/seeds ./fuzz/seeds
 
 RUN sed -i 's/\r$//' /work/fuzz/run.sh && chmod 0755 /work/fuzz/run.sh
 

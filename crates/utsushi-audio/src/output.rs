@@ -50,6 +50,9 @@ struct SpscPcmQueue {
     buf: Box<[UnsafeCell<f32>]>,
     read_idx: AtomicUsize,
     write_idx: AtomicUsize,
+    /// Demande de vidage posée par le producteur et appliquée exclusivement par le consommateur.
+    clear_pending: AtomicBool,
+    clear_target: AtomicUsize,
     frames_played: AtomicU64,
     underruns: AtomicU64,
 }
@@ -70,6 +73,8 @@ impl SpscPcmQueue {
             buf: v.into_boxed_slice(),
             read_idx: AtomicUsize::new(0),
             write_idx: AtomicUsize::new(0),
+            clear_pending: AtomicBool::new(false),
+            clear_target: AtomicUsize::new(0),
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
@@ -98,8 +103,21 @@ impl SpscPcmQueue {
     /// # Safety
     /// Doit être appelé exclusivement par l'unique consommateur (`SpscConsumer`).
     unsafe fn pop_into_unchecked(&self, out: &mut [f32], channels: usize) {
-        let read = self.read_idx.load(Ordering::Relaxed);
+        let mut read = self.read_idx.load(Ordering::Relaxed);
+        let clear_target = if self.clear_pending.swap(false, Ordering::Acquire) {
+            Some(self.clear_target.load(Ordering::Acquire))
+        } else {
+            None
+        };
         let write = self.write_idx.load(Ordering::Acquire);
+        if let Some(target) = clear_target {
+            let avail = write.wrapping_sub(read);
+            let skip = target.wrapping_sub(read);
+            if skip <= avail {
+                read = target;
+                self.read_idx.store(read, Ordering::Release);
+            }
+        }
         let avail = write.wrapping_sub(read);
         let take = out.len().min(avail);
         for (i, dst) in out[..take].iter_mut().enumerate() {
@@ -115,11 +133,6 @@ impl SpscPcmQueue {
         if let Some(frames) = take.checked_div(channels) {
             self.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
         }
-    }
-
-    fn clear_when_idle(&self) {
-        let write = self.write_idx.load(Ordering::Acquire);
-        self.read_idx.store(write, Ordering::Release);
     }
 
     fn queued_samples(&self) -> usize {
@@ -156,10 +169,21 @@ impl SpscProducer {
         unsafe { self.queue.push_unchecked(block.samples()) }
     }
 
-    /// Vide la file une fois le consommateur détruit (flux arrêté).
+    /// Demande le vidage de la file jusqu'à l'index d'écriture courant.
+    ///
+    /// Si aucun consommateur n'existe (`Arc::get_mut` prouve l'exclusivité même en release),
+    /// réinitialise immédiatement ; sinon poste une demande atomique que seul `SpscConsumer`
+    /// applique sur `read_idx`.
     pub(crate) fn clear(&mut self) {
-        debug_assert_eq!(Arc::strong_count(&self.queue), 1, "clear exige l'absence de consommateur actif");
-        self.queue.clear_when_idle();
+        if let Some(queue) = Arc::get_mut(&mut self.queue) {
+            let write = *queue.write_idx.get_mut();
+            *queue.read_idx.get_mut() = write;
+            *queue.clear_pending.get_mut() = false;
+        } else {
+            let write = self.queue.write_idx.load(Ordering::Relaxed);
+            self.queue.clear_target.store(write, Ordering::Release);
+            self.queue.clear_pending.store(true, Ordering::Release);
+        }
     }
 
     /// Crée un nouveau consommateur unique après destruction du précédent (réouverture WASAPI).
@@ -188,6 +212,56 @@ impl SpscConsumer {
     }
 }
 
+trait OutputStream {
+    fn play(&self) -> Result<(), AudioOutputError>;
+    fn pause(&self) -> Result<(), AudioOutputError>;
+}
+
+impl OutputStream for Stream {
+    fn play(&self) -> Result<(), AudioOutputError> {
+        StreamTrait::play(self).map_err(|e| AudioOutputError::StreamPlay(e.to_string()))
+    }
+
+    fn pause(&self) -> Result<(), AudioOutputError> {
+        StreamTrait::pause(self).map_err(|e| AudioOutputError::StreamPlay(e.to_string()))
+    }
+}
+
+struct OutputState<S: OutputStream> {
+    stream: Option<S>,
+    producer: SpscProducer,
+    device_lost: Arc<AtomicBool>,
+    format: PcmFormat,
+    playing: bool,
+}
+
+impl<S: OutputStream> OutputState<S> {
+    fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    fn check_and_recover_with<F>(&mut self, open: F) -> Result<bool, AudioOutputError>
+    where
+        F: FnOnce(SpscConsumer, Arc<AtomicBool>) -> Result<(S, PcmFormat), AudioOutputError>,
+    {
+        if !self.is_device_lost() {
+            return Ok(false);
+        }
+        let was_playing = self.playing;
+        self.stream = None;
+        let new_device_lost = Arc::new(AtomicBool::new(false));
+        let consumer = self.producer.reattach_consumer();
+        let (stream, format) = open(consumer, Arc::clone(&new_device_lost))?;
+        if was_playing {
+            stream.play()?;
+        }
+        self.format = format;
+        self.device_lost = new_device_lost;
+        self.stream = Some(stream);
+        Ok(true)
+    }
+}
+
 /// Sortie WASAPI partagée gérée côté processus principal.
 ///
 /// Producteur unique imposé par le type : `WasapiOutput` n'est pas `Sync` et [`WasapiOutput::push_interleaved`]
@@ -204,11 +278,7 @@ impl SpscConsumer {
 /// }
 /// ```
 pub struct WasapiOutput {
-    stream: Option<Stream>,
-    producer: SpscProducer,
-    device_lost: Arc<AtomicBool>,
-    format: PcmFormat,
-    playing: bool,
+    state: OutputState<Stream>,
 }
 
 impl WasapiOutput {
@@ -217,94 +287,81 @@ impl WasapiOutput {
         let (producer, consumer) = spsc_channel();
         let device_lost = Arc::new(AtomicBool::new(false));
         let (stream, format) = build_default_stream(consumer, Arc::clone(&device_lost))?;
-        Ok(Self { stream: Some(stream), producer, device_lost, format, playing: false })
+        Ok(Self { state: OutputState { stream: Some(stream), producer, device_lost, format, playing: false } })
     }
 
     pub fn format(&self) -> PcmFormat {
-        self.format
+        self.state.format
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.format.sample_rate()
+        self.state.format.sample_rate()
     }
 
     pub fn channels(&self) -> u16 {
-        u16::from(self.format.channels())
+        u16::from(self.state.format.channels())
     }
 
     /// Valide puis pousse un bloc PCM f32 entrelacé vers la sortie (rejette `NaN`/`Inf` et désalignement).
     pub fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
-        let validated = ValidatedPcmBlock::validate(self.format, samples)?;
-        Ok(self.producer.push(validated))
+        let validated = ValidatedPcmBlock::validate(self.state.format, samples)?;
+        Ok(self.state.producer.push(validated))
     }
 
     /// Pousse un bloc PCM déjà validé dont le format correspond à la sortie WASAPI.
     pub fn push_validated(&mut self, block: ValidatedPcmBlock<'_>) -> Result<usize, PcmError> {
-        if block.format().sample_rate() != self.format.sample_rate() {
+        if block.format().sample_rate() != self.state.format.sample_rate() {
             return Err(PcmError::InvalidSampleRate(block.format().sample_rate()));
         }
-        if block.format().channels() != self.format.channels() {
+        if block.format().channels() != self.state.format.channels() {
             return Err(PcmError::InvalidChannels(block.format().channels()));
         }
-        Ok(self.producer.push(block))
+        Ok(self.state.producer.push(block))
     }
 
     pub fn queued_samples(&self) -> usize {
-        self.producer.queued_samples()
+        self.state.producer.queued_samples()
     }
 
     pub fn play(&mut self) -> Result<(), AudioOutputError> {
-        let Some(stream) = &self.stream else {
+        let Some(stream) = &self.state.stream else {
             return Err(AudioOutputError::DeviceUnavailable);
         };
-        stream.play().map_err(|e| AudioOutputError::StreamPlay(e.to_string()))?;
-        self.playing = true;
+        OutputStream::play(stream)?;
+        self.state.playing = true;
         Ok(())
     }
 
     pub fn pause(&mut self) -> Result<(), AudioOutputError> {
-        if let Some(stream) = &self.stream {
-            stream.pause().map_err(|e| AudioOutputError::StreamPlay(e.to_string()))?;
+        if let Some(stream) = &self.state.stream {
+            OutputStream::pause(stream)?;
         }
-        self.playing = false;
+        self.state.playing = false;
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.playing = false;
-        self.stream = None;
-        self.producer.clear();
+        self.state.playing = false;
+        self.state.stream = None;
+        self.state.producer.clear();
     }
 
     pub fn frames_played(&self) -> u64 {
-        self.producer.frames_played()
+        self.state.producer.frames_played()
     }
 
     pub fn underruns(&self) -> u64 {
-        self.producer.underruns()
+        self.state.producer.underruns()
     }
 
     pub fn is_device_lost(&self) -> bool {
-        self.device_lost.load(Ordering::Acquire)
+        self.state.is_device_lost()
     }
 
     /// Si le périphérique audio a été débranché ou invalidé par Windows, tente une réouverture sur le
     /// périphérique par défaut courant ; renvoie `Ok(true)` si le flux a été recréé (fréquence peut changer).
     pub fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
-        if !self.is_device_lost() {
-            return Ok(false);
-        }
-        let was_playing = self.playing;
-        self.stream = None;
-        self.device_lost.store(false, Ordering::Release);
-        let consumer = self.producer.reattach_consumer();
-        let (stream, format) = build_default_stream(consumer, Arc::clone(&self.device_lost))?;
-        self.format = format;
-        if was_playing {
-            stream.play().map_err(|e| AudioOutputError::StreamPlay(e.to_string()))?;
-        }
-        self.stream = Some(stream);
-        Ok(true)
+        self.state.check_and_recover_with(build_default_stream)
     }
 }
 
@@ -371,5 +428,132 @@ mod tests {
         cons.pop_into(&mut empty, 2);
         assert_eq!(empty, [0.0; 4]);
         assert_eq!(prod.underruns(), 1);
+    }
+
+    #[test]
+    fn spsc_clear_est_applique_par_le_consommateur_sans_course() {
+        let fmt = PcmFormat::new(48_000, 2).expect("format valide");
+        let (mut prod, mut cons) = spsc_channel();
+
+        let old = ValidatedPcmBlock::validate(fmt, &[0.25, -0.25, 0.5, -0.5]).expect("bloc valide");
+        assert_eq!(prod.push(old), 4);
+        // Demande de vidage alors que le consommateur est encore actif : ne doit pas paniquer ni avancer read_idx.
+        prod.clear();
+        let fresh = ValidatedPcmBlock::validate(fmt, &[0.75, -0.75]).expect("bloc valide");
+        assert_eq!(prod.push(fresh), 2);
+
+        let mut out = [0.0f32; 2];
+        cons.pop_into(&mut out, 2);
+        assert_eq!(out, [0.75, -0.75]);
+    }
+
+    #[test]
+    fn spsc_clear_et_push_concurrents_avec_pop_en_stress() {
+        let fmt = PcmFormat::new(48_000, 2).expect("format valide");
+        let (mut prod, mut cons) = spsc_channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+
+        let reader = std::thread::spawn(move || {
+            let mut out = [0.0f32; 64];
+            let mut pops = 0u64;
+            while !done_reader.load(Ordering::Acquire) {
+                cons.pop_into(&mut out, 2);
+                for &s in &out {
+                    assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "échantillon corrompu : {s}");
+                }
+                pops += 1;
+            }
+            // Vidage final.
+            cons.pop_into(&mut out, 2);
+            assert!(pops > 0);
+        });
+
+        let payload = [0.5f32; 64];
+        let block = ValidatedPcmBlock::validate(fmt, &payload).expect("bloc valide");
+        for i in 0..10_000u32 {
+            let _ = prod.push(block);
+            if i % 7 == 0 {
+                prod.clear();
+            }
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("fil consommateur sans panique");
+    }
+
+    struct FakeStream {
+        _consumer: SpscConsumer,
+        play_calls: Arc<AtomicUsize>,
+        fail_play: bool,
+    }
+
+    impl OutputStream for FakeStream {
+        fn play(&self) -> Result<(), AudioOutputError> {
+            self.play_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_play {
+                return Err(AudioOutputError::StreamPlay("échec simulé".to_owned()));
+            }
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn check_and_recover_conserve_perte_si_reouverture_echoue_puis_reussit() {
+        let fmt_48 = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let fmt_44 = PcmFormat::new(44_100, 2).expect("44.1 kHz");
+        let (producer, consumer) = spsc_channel();
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let initial_plays = Arc::new(AtomicUsize::new(0));
+        let mut state = OutputState {
+            stream: Some(FakeStream { _consumer: consumer, play_calls: initial_plays, fail_play: false }),
+            producer,
+            device_lost: Arc::clone(&device_lost),
+            format: fmt_48,
+            playing: true,
+        };
+
+        // Perte de périphérique signalée par le rappel d'erreur.
+        device_lost.store(true, Ordering::Release);
+        assert!(state.is_device_lost());
+
+        // 1re tentative : périphérique encore indisponible -> erreur, état de perte conservé.
+        let err = state
+            .check_and_recover_with(|_c, _lost| Err(AudioOutputError::DeviceUnavailable))
+            .expect_err("réouverture doit échouer");
+        assert!(matches!(err, AudioOutputError::DeviceUnavailable));
+        assert!(state.is_device_lost(), "device_lost doit rester vrai tant que la réouverture échoue");
+
+        // 2e tentative : ouverture réussit mais play() échoue -> état de perte toujours conservé.
+        let failed_plays = Arc::new(AtomicUsize::new(0));
+        let failed_plays_ref = Arc::clone(&failed_plays);
+        let err_play = state
+            .check_and_recover_with(move |c, _lost| {
+                Ok((FakeStream { _consumer: c, play_calls: failed_plays_ref, fail_play: true }, fmt_44))
+            })
+            .expect_err("play() doit échouer");
+        assert!(matches!(err_play, AudioOutputError::StreamPlay(_)));
+        assert!(state.is_device_lost(), "device_lost doit rester vrai si play() échoue");
+
+        // 3e tentative : périphérique revenu -> réouverture réussie, play() relancé, format mis à jour.
+        let ok_plays = Arc::new(AtomicUsize::new(0));
+        let ok_plays_ref = Arc::clone(&ok_plays);
+        let recovered = state
+            .check_and_recover_with(move |c, _lost| {
+                Ok((FakeStream { _consumer: c, play_calls: ok_plays_ref, fail_play: false }, fmt_44))
+            })
+            .expect("réouverture doit réussir");
+        assert!(recovered);
+        assert!(!state.is_device_lost(), "device_lost doit être effacé après réouverture réussie");
+        assert_eq!(state.format.sample_rate(), 44_100);
+        assert_eq!(ok_plays.load(Ordering::Relaxed), 1, "play() doit être rappelé si was_playing");
+
+        // 4e appel : plus rien à récupérer.
+        let again =
+            state.check_and_recover_with(|_c, _lost| panic!("ne doit pas tenter de rouvrir")).expect("pas de perte");
+        assert!(!again);
     }
 }

@@ -349,4 +349,19 @@ mod tests {
         let got = session.next_block(&mut block).expect("décodage premier bloc MP3");
         assert!(got.is_some() && !block.is_empty());
     }
+
+    #[test]
+    fn given_graines_mp3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = decode_mp3_seeds();
+        let names =
+            ["01-valid.bin", "02-nested-id3.bin", "03-complex-id3.bin", "04-fake-headers.bin", "05-giant-id3.bin"];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
+        }
+    }
 }

@@ -3,6 +3,7 @@ set -eu
 
 MAX_SECONDS=86400
 OUT_DIR="${FUZZ_OUT_DIR:-/out}"
+SEED_ROOT="${FUZZ_SEED_DIR:-/work/fuzz/seeds}"
 
 usage() {
     echo "Usage : run.sh SECONDES [CIBLE...]" >&2
@@ -52,6 +53,11 @@ for target in "$@"; do
     corpus_dir="$OUT_DIR/corpus/$target"
     artifacts_dir="$OUT_DIR/artifacts/$target"
     mkdir -p "$corpus_dir" "$artifacts_dir"
+    if [ -d "$SEED_ROOT/$target" ]; then
+        for seed in "$SEED_ROOT/$target"/*; do
+            [ -f "$seed" ] && cp "$seed" "$corpus_dir/"
+        done
+    fi
     echo "==> Fuzzing guide : $target (${SECONDS_PER_TARGET}s)"
     cargo fuzz run --fuzz-dir /work/fuzz "$target" "$corpus_dir" -- \
         -max_total_time="$SECONDS_PER_TARGET" \
