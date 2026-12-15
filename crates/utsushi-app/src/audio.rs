@@ -368,16 +368,19 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(output) = &mut self.output {
             if paused {
                 let _ = output.pause();
-            } else if self
-                .stop_gate
-                .run_if_active(|| {
-                    let _ = output.play();
-                })
-                .is_none()
-            {
-                output.stop();
-                self.output = None;
-                self.resampler = None;
+            } else {
+                if self.stop_gate.is_stopped() {
+                    output.stop();
+                    self.output = None;
+                    self.resampler = None;
+                    return;
+                }
+                let _ = output.play();
+                if self.stop_gate.is_stopped() {
+                    output.stop();
+                    self.output = None;
+                    self.resampler = None;
+                }
             }
         }
     }
@@ -408,16 +411,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     fn send_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
-        let next_epoch = self.epoch.wrapping_add(1);
-        let child = &mut self.child;
-        let epoch_slot = &mut self.epoch;
-        match self.stop_gate.run_if_active(|| {
-            *epoch_slot = next_epoch;
-            child.seek(next_epoch, SeekMode::Precise, target_us)
-        }) {
-            Some(res) => res.map_err(|e| audio_send_error_kind(&e)),
-            None => Ok(()),
+        if self.stop_gate.is_stopped() {
+            return Ok(());
         }
+        let next_epoch = self.epoch.wrapping_add(1);
+        self.epoch = next_epoch;
+        self.child.seek(next_epoch, SeekMode::Precise, target_us).map_err(|e| audio_send_error_kind(&e))
     }
 
     /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie WASAPI sans jamais bloquer.
@@ -463,13 +462,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             };
             match event {
                 ChildEvent::Message(Message::Hello { .. }) => {
+                    if self.stop_gate.is_stopped() {
+                        return Ok(());
+                    }
                     let epoch = self.epoch;
                     let start_us = self.open_start_us;
-                    let child = &mut self.child;
-                    let Some(res) = self.stop_gate.run_if_active(|| child.open(file, epoch, start_us)) else {
-                        return Ok(());
-                    };
-                    res.map_err(|e| audio_send_error_kind(&e))?;
+                    self.child.open(file, epoch, start_us).map_err(|e| audio_send_error_kind(&e))?;
                 }
                 ChildEvent::Message(Message::AudioRingInit(init)) => {
                     self.on_ring_init(&init)?;
@@ -512,18 +510,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     }
                     let resampler = PcmResampler::new(format.sample_rate(), output.sample_rate(), format.channels())
                         .map_err(|_| ErrorKind::AudioStopped)?;
-                    let paused = self.paused;
-                    let registered = self
-                        .stop_gate
-                        .run_if_active(|| {
-                            if !paused {
-                                let _ = output.play();
-                            }
-                        })
-                        .is_some();
-                    if !registered {
+                    if self.stop_gate.is_stopped() {
                         output.stop();
                         return Ok(());
+                    }
+                    if !self.paused {
+                        let _ = output.play();
+                        if self.stop_gate.is_stopped() {
+                            output.stop();
+                            self.output = None;
+                            return Ok(());
+                        }
                     }
                     self.resampler = Some(resampler);
                     self.output = Some(output);
@@ -591,12 +588,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     fn release_block(&mut self, offset_bytes: u32, frames: u32) -> Result<(), ErrorKind> {
-        let epoch = self.epoch;
-        let child = &mut self.child;
-        match self.stop_gate.run_if_active(|| child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames })) {
-            Some(res) => res.map_err(|e| audio_send_error_kind(&e)),
-            None => Ok(()),
+        if self.stop_gate.is_stopped() {
+            return Ok(());
         }
+        let epoch = self.epoch;
+        self.child
+            .send(Message::AudioBlockRelease { epoch, offset_bytes, frames })
+            .map_err(|e| audio_send_error_kind(&e))
     }
 }
 
@@ -643,7 +641,6 @@ pub struct AudioThread {
     cmd_tx: mpsc::Sender<AudioCmd>,
     notice_rx: mpsc::Receiver<ErrorKind>,
     stop_gate: Arc<StopGate>,
-    output_stop_gate: Arc<StopGate>,
     finished_flag: Arc<AtomicBool>,
 }
 
@@ -661,14 +658,12 @@ impl AudioThread {
     ) -> Result<Self, ErrorKind> {
         let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
         let stop_gate = Arc::new(StopGate::new());
-        let output_stop_gate = Arc::new(StopGate::new());
-        let output_stop = Arc::clone(&output_stop_gate);
+        let output_stop = Arc::clone(&stop_gate);
         Self::spawn_inner(
             cloned_file,
             start_us,
             paused,
             stop_gate,
-            output_stop_gate,
             Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
             move || {
                 let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
@@ -697,7 +692,6 @@ impl AudioThread {
         O: AudioOutput + 'static,
     {
         let stop_gate = Arc::new(StopGate::new());
-        let output_stop_gate = Arc::new(StopGate::new());
         let finished_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -722,7 +716,7 @@ impl AudioThread {
                 drop(notice_tx);
             })
             .map_err(|_| ErrorKind::AudioStopped)?;
-        Ok(Self { cmd_tx, notice_rx, stop_gate, output_stop_gate, finished_flag })
+        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag })
     }
 
     /// Lance le fil audio dédié en exécutant `starter` en arrière-plan (utile aux tests d'échec `Hello`).
@@ -740,8 +734,7 @@ impl AudioThread {
         F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
     {
         let stop_gate = Arc::new(StopGate::new());
-        let output_stop_gate = Arc::new(StopGate::new());
-        Self::spawn_inner(file, start_us, paused, stop_gate, output_stop_gate, Box::new(open_output), starter)
+        Self::spawn_inner(file, start_us, paused, stop_gate, Box::new(open_output), starter)
     }
 
     fn spawn_inner<A, R, O, F>(
@@ -749,7 +742,6 @@ impl AudioThread {
         start_us: i64,
         paused: bool,
         stop_gate: Arc<StopGate>,
-        output_stop_gate: Arc<StopGate>,
         open_output: OpenOutputFn<O>,
         starter: F,
     ) -> Result<Self, ErrorKind>
@@ -805,7 +797,7 @@ impl AudioThread {
                 }
             })
             .map_err(|_| ErrorKind::AudioStopped)?;
-        Ok(Self { cmd_tx, notice_rx, stop_gate, output_stop_gate, finished_flag })
+        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag })
     }
 
     /// Barrière d'arrêt prioritaire partagée avec le fil audio.
@@ -916,14 +908,10 @@ impl AudioControl for AudioThread {
 
 impl Drop for AudioThread {
     fn drop(&mut self) {
-        // Arrêt borné : lève le drapeau sans verrou (coupe immédiatement le rappel WASAPI), ferme les barrières
-        // courtes (qui n'attendent plus qu'une opération bornée : try_send, DuplicateHandle, TerminateProcess(0),
-        // play()), puis envoie Stop au pilote. L'attente de mort du fils et la fermeture de WASAPI (y compris une
-        // ouverture déjà en cours, fermée sans jamais jouer) se font sur le pilote, hors barrière.
+        // Drop n'attend jamais (aucun verrou, aucune attente OS/COM) : lève le drapeau atomique partagé
+        // (silence immédiat dans WASAPI et arrêt des nouveaux appels AudioPipeline), puis réveille le pilote.
         // Le Job Object (`KILL_ON_JOB_CLOSE`) garantit l'absence d'orphelin si le principal quitte avant.
-        self.output_stop_gate.signal_immediate();
         self.stop_gate.stop();
-        self.output_stop_gate.stop();
         let _ = self.cmd_tx.send(AudioCmd::Stop);
     }
 }
@@ -1503,7 +1491,6 @@ mod tests {
                 stopped: Arc::clone(&stopped),
             };
             let stop_gate = Arc::new(StopGate::new());
-            let output_stop_gate = Arc::new(StopGate::new());
             let mut open_gate = Some((entered_tx, release_rx));
             let output_active_open = Arc::clone(&output_active);
             let play_calls_open = Arc::clone(&play_calls);
@@ -1513,7 +1500,6 @@ mod tests {
                 0,
                 false,
                 stop_gate,
-                output_stop_gate,
                 Box::new(move || -> Result<TrackingOutput, AudioOutputError> {
                     if let Some((tx, rx)) = open_gate.take() {
                         let _ = tx.send(());
@@ -1620,13 +1606,17 @@ mod tests {
                 stop_gate_stopper.stop();
                 stop_returned_stopper.store(true, Ordering::Release);
             });
-            thread::sleep(Duration::from_millis(20));
-            assert!(!stop_returned.load(Ordering::Acquire), "cas 2 : stop() doit attendre la fin du play() en cours");
+            // `stop()` ne bloque jamais sur `play()` : stopper rend la main immédiatement.
+            stopper.join().expect("stopper cas 2");
+            assert!(stop_returned.load(Ordering::Acquire), "cas 2 : stop() ne doit pas attendre play()");
 
             let _ = release_tx.send(());
-            stopper.join().expect("stopper cas 2");
             let (res, mut pipeline) = handle.join().expect("join cas 2");
             assert_eq!(res, Ok(()));
+            assert!(
+                !output_active.load(Ordering::Acquire),
+                "cas 2 : la sortie doit être arrêtée dès le retour de play()"
+            );
             assert_eq!(*opens.lock().expect("opens"), 0, "cas 2 : aucun open envoyé au fils");
             assert!(seeks.lock().expect("seeks").is_empty(), "cas 2 : le pending_seek ne doit pas partir après drop");
             assert!(sent.lock().expect("sent").is_empty(), "cas 2 : aucun message envoyé au fils");
@@ -1750,16 +1740,23 @@ mod tests {
                 pipeline.set_paused(false);
                 let _ = pipeline.seek(100_000);
                 let _ = pipeline.poll(&f_worker);
+                pipeline
             });
 
             barrier.wait();
             stop_gate.stop();
             stop_returned.store(true, Ordering::Release);
-            worker.join().expect("worker");
+            let mut pipeline = worker.join().expect("worker");
+            let in_flight = calls_after_stop.load(Ordering::Relaxed);
+            assert!(in_flight <= 1, "au plus un appel déjà engagé avant stop() peut se terminer, observé {in_flight}");
+            // Une fois le drapeau lu, aucun nouvel appel ne démarre.
+            pipeline.set_paused(false);
+            let _ = pipeline.seek(200_000);
+            let _ = pipeline.poll(&file);
             assert_eq!(
                 calls_after_stop.load(Ordering::Relaxed),
-                0,
-                "aucun appel play/seek/open ne doit survenir après le retour de stop()"
+                in_flight,
+                "aucun nouvel appel ne doit démarrer une fois le drapeau lu"
             );
         }
     }
@@ -1859,7 +1856,6 @@ mod tests {
             file,
             0,
             false,
-            Arc::new(StopGate::new()),
             Arc::new(StopGate::new()),
             Box::new(move || {
                 Ok(RecordingOutput {
@@ -2030,7 +2026,6 @@ mod tests {
                 0,
                 false,
                 Arc::new(StopGate::new()),
-                Arc::new(StopGate::new()),
                 Box::new(move || {
                     Ok(CountedOutput { target, entered_tx: out_tx_slot.take(), counter: Arc::clone(&out_counter) })
                 }),
@@ -2125,7 +2120,6 @@ mod tests {
             file,
             0,
             false,
-            Arc::new(StopGate::new()),
             Arc::new(StopGate::new()),
             Box::new(move || {
                 if let Some(tx) = entered_slot.take() {
@@ -2239,11 +2233,11 @@ mod tests {
         };
 
         let mut finished_flags = Vec::with_capacity(200);
-        let calls_after_drop = Arc::new(AtomicUsize::new(0));
         let file = dummy_file();
 
         for iter in 0..200u32 {
             let drop_returned = Arc::new(AtomicBool::new(false));
+            let calls_after_drop = Arc::new(AtomicUsize::new(0));
             let peer = FuzzPeer {
                 events: VecDeque::from([
                     ChildEvent::Message(Message::Hello { role: Role::Audio }),
@@ -2266,7 +2260,6 @@ mod tests {
                 0,
                 iter % 2 == 0,
                 Arc::new(StopGate::new()),
-                Arc::new(StopGate::new()),
                 Box::new(move || {
                     Ok(FuzzOutput {
                         drop_returned: Arc::clone(&out_drop_returned),
@@ -2276,7 +2269,7 @@ mod tests {
                 move || Ok((peer, MockRing::new(), 42)),
             )
             .expect("spawn fuzz");
-            finished_flags.push(driver.finished_flag());
+            let finished = driver.finished_flag();
 
             let delay_us = next_u64() % 1_500;
             if delay_us > 0 {
@@ -2287,19 +2280,31 @@ mod tests {
             if next_u64() % 3 == 0 {
                 thread::sleep(Duration::from_micros(next_u64() % 500));
             }
+            let drop_start = std::time::Instant::now();
             drop(driver);
+            let drop_elapsed = drop_start.elapsed();
             drop_returned.store(true, Ordering::Release);
+            assert!(
+                drop_elapsed < Duration::from_millis(20),
+                "Drop sans verrou doit rendre la main en < 20 ms, mesuré {drop_elapsed:?}"
+            );
+            finished_flags.push((finished, calls_after_drop));
         }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && std::time::Instant::now() < deadline {
+        while finished_flags.iter().any(|(f, _)| !f.load(Ordering::Acquire)) && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(finished_flags.iter().all(|f| f.load(Ordering::Acquire)), "tous les fils pilotes doivent se terminer");
-        assert_eq!(
-            calls_after_drop.load(Ordering::Relaxed),
-            0,
-            "zéro appel open/seek/send/play attendu après 200 Drop aléatoires"
+        assert!(
+            finished_flags.iter().all(|(f, _)| f.load(Ordering::Acquire)),
+            "tous les fils pilotes doivent se terminer"
         );
+        for (idx, (_, calls)) in finished_flags.iter().enumerate() {
+            let count = calls.load(Ordering::Relaxed);
+            assert!(
+                count <= 1,
+                "au plus l'appel déjà en vol avant Drop peut se terminer (itération {idx}, observé {count})"
+            );
+        }
     }
 }

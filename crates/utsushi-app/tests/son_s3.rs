@@ -20,6 +20,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use utsushi_app::audio::{AudioControl, AudioPipeline, AudioThread};
+use utsushi_audio::output::spsc_channel_with_stop;
+use utsushi_audio::{PcmFormat, ValidatedPcmBlock};
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
@@ -533,5 +535,151 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
     assert!(
         after <= baseline,
         "fuite de poignées après rafale d'ouvertures/fermetures (avant={baseline}, après={after}, delta={delta})"
+    );
+}
+
+/// GIVEN un AudioThread réel (`utsushi-audio.exe`) détruit pendant `starter()`, puis en rafale avec un flux actif
+/// WHEN `finished_flag` passe à vrai
+/// THEN `Drop` prend moins de 20 ms, il ne reste aucun orphelin, les poignées reviennent au niveau initial,
+/// et aucun échantillon non nul ne sort de `pop_into` après `Drop`.
+#[test]
+fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_zero_orphans_handles_and_silence() {
+    const ACTIVE_BURST: usize = 10;
+
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    let staged = StagedAudioExe::stage("drop-starter-and-burst");
+    let path = audio_fixture("ZZ-TEST-s2-sine-aac.mp4");
+    let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+    let pcm_non_zero = [0.5f32, -0.5, 0.25, -0.25];
+
+    // Chauffe initiale pour stabiliser COM/WASAPI et les threads système avant le relevé de référence.
+    {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let mut warmup =
+            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                .expect("chauffe AudioThread");
+        let warmup_finished = warmup.finished_flag();
+        let start_deadline = Instant::now() + WAIT;
+        while find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty()
+            && Instant::now() < start_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty(),
+            "processus de chauffe non démarré"
+        );
+        let _ = warmup.poll(&file);
+        drop(warmup);
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !warmup_finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(warmup_finished.load(Ordering::Acquire), "fil de pilotage de chauffe toujours actif");
+        assert!(
+            wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+            "processus de chauffe survivant"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let baseline = current_handle_count();
+
+    let mut finished_flags = Vec::with_capacity(1 + ACTIVE_BURST);
+
+    // Phase 1 : destruction immédiate pendant `starter()` (avant même la fin du lancement AppContainer).
+    {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let driver =
+            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                .expect("lancement AudioThread (phase starter)");
+        let finished = driver.finished_flag();
+        let (mut producer, mut consumer) = spsc_channel_with_stop(driver.stop_gate());
+        let block = ValidatedPcmBlock::validate(fmt, &pcm_non_zero).expect("bloc valide");
+        assert_eq!(producer.push(block), 4);
+
+        let drop_start = Instant::now();
+        drop(driver);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(20),
+            "Drop pendant starter() doit prendre < 20 ms, mesuré {drop_elapsed:?}"
+        );
+
+        let mut out = [1.0f32; 4];
+        consumer.pop_into(&mut out, 2);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "aucun échantillon non nul ne doit sortir de pop_into après Drop");
+        finished_flags.push(finished);
+    }
+
+    // Phase 2 : rafale avec flux actif (PID réel démarré + commandes avant Drop).
+    let mut seen_pids = HashSet::new();
+    for i in 0..ACTIVE_BURST {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let mut driver =
+            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                .expect("lancement AudioThread en rafale active");
+        let finished = driver.finished_flag();
+        let (mut producer, mut consumer) = spsc_channel_with_stop(driver.stop_gate());
+        let block = ValidatedPcmBlock::validate(fmt, &pcm_non_zero).expect("bloc valide");
+        assert_eq!(producer.push(block), 4);
+
+        let spawn_deadline = Instant::now() + WAIT;
+        let mut saw_new_pid = false;
+        while Instant::now() < spawn_deadline {
+            for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
+                if seen_pids.insert(pid) {
+                    saw_new_pid = true;
+                }
+            }
+            if saw_new_pid {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_new_pid, "le fils audio actif n°{} n'a pas démarré", i + 1);
+
+        let _ = driver.poll(&file);
+        driver.set_paused(false);
+        let _ = driver.seek(((i + 1) as i64) * 50_000);
+
+        let drop_start = Instant::now();
+        drop(driver);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(20),
+            "Drop sur flux actif n°{} doit prendre < 20 ms, mesuré {drop_elapsed:?}",
+            i + 1
+        );
+
+        let mut out = [1.0f32; 4];
+        consumer.pop_into(&mut out, 2);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "aucun échantillon non nul ne doit sortir de pop_into après Drop");
+        finished_flags.push(finished);
+    }
+
+    let drivers_deadline = Instant::now() + Duration::from_secs(30);
+    while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        finished_flags.iter().all(|f| f.load(Ordering::Acquire)),
+        "tous les fils de pilotage doivent passer finished_flag à vrai"
+    );
+
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
+        "processus audio orphelin après Drop"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = current_handle_count();
+    while after > baseline && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        after = current_handle_count();
+    }
+    let delta = i64::from(after) - i64::from(baseline);
+    assert!(
+        after <= baseline,
+        "les poignées doivent revenir au niveau initial (avant={baseline}, après={after}, delta={delta})"
     );
 }
