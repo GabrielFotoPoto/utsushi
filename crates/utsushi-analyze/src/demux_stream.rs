@@ -32,6 +32,12 @@ use crate::demux::mkv::MkvDemuxer;
 use crate::{MovDemuxer, ProbeError, ServeError, probe, reply};
 
 /// Fenêtre de contre-pression du mode démultiplexage continu, toujours bornée par le contrat v1.
+///
+/// `max_queued_packets` borne les trames de données (`StreamInit`, `VideoPacket`, `Eos`) et la file
+/// en régime normal ; sur le chemin terminal (`Cancel` ou `Error`), une réserve fixe de contrôle
+/// (`CONTROL_RESERVE_ITEMS` = 2 : au plus `Hello` et un message terminal, 0 octet) s'applique
+/// après purge des trames de données, si bien que la file ne dépasse jamais
+/// `max_queued_packets.max(CONTROL_RESERVE_ITEMS)` ni `MAX_PACKET_QUEUE_ITEMS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemuxStreamConfig {
     pub max_queued_packets: usize,
@@ -124,6 +130,16 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
 /// sans jamais bloquer si le tube OS est plein et le lecteur muet.
 const TERMINAL_DRAIN_WAIT: Duration = Duration::from_millis(100);
 
+/// Réserve fixe de contrôle pour le chemin terminal (`Hello` + 1 message terminal `Cancel` ou `Error`,
+/// 0 octet en file).
+///
+/// En régime normal, `has_outbox_capacity` borne `outbox` à `max_packets` (au plus
+/// `MAX_PACKET_QUEUE_ITEMS` = 64). Sur `finish_with_terminal`, toutes les trames non-`Hello`
+/// sont purgées avant l'ajout du message terminal : la file contient alors au plus
+/// `CONTROL_RESERVE_ITEMS` (2) trames de contrôle et 0 trame de données, donc jamais plus de
+/// `max_packets.max(CONTROL_RESERVE_ITEMS)` trames au total (toujours `<= MAX_PACKET_QUEUE_ITEMS`).
+const CONTROL_RESERVE_ITEMS: usize = 2;
+
 struct SharedState {
     current_epoch: u32,
     credit_packets: usize,
@@ -212,6 +228,18 @@ impl SharedState {
         self.credit_packets >= packets && self.credit_bytes >= bytes
     }
 
+    fn max_outbox_items(&self) -> usize {
+        self.max_packets.max(CONTROL_RESERVE_ITEMS)
+    }
+
+    fn is_control_frame(msg: &PacketMessage) -> bool {
+        matches!(msg, PacketMessage::Hello { .. } | PacketMessage::Cancel { .. } | PacketMessage::Error { .. })
+    }
+
+    fn outbox_data_len(&self) -> usize {
+        self.outbox.iter().filter(|msg| !Self::is_control_frame(msg)).count()
+    }
+
     fn has_outbox_capacity(&self, packets: usize, bytes: usize) -> bool {
         self.outbox.len().saturating_add(packets) <= self.max_packets
             && self.outbox_bytes.saturating_add(bytes) <= self.max_bytes
@@ -220,6 +248,9 @@ impl SharedState {
     fn push_outbox(&mut self, msg: PacketMessage) {
         self.outbox_bytes = self.outbox_bytes.saturating_add(msg.queued_bytes());
         self.outbox.push_back(msg);
+        debug_assert!(self.outbox.len() <= self.max_outbox_items());
+        debug_assert!(self.outbox_data_len() <= self.max_packets);
+        debug_assert!(self.outbox_bytes <= self.max_bytes);
     }
 
     fn pop_outbox(&mut self) -> Option<PacketMessage> {
@@ -520,8 +551,11 @@ fn spawn_writer<W: Write + Send + 'static>(
 }
 
 fn finish_with_terminal(shared: &Arc<(Mutex<SharedState>, Condvar)>, msg: PacketMessage) {
+    debug_assert!(matches!(msg, PacketMessage::Cancel { .. } | PacketMessage::Error { .. }));
     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
     // Préserve `Hello` v1 s'il est encore en file : il doit toujours sortir en premier, y compris sur le chemin terminal.
+    // Toutes les trames de données sont purgées : la file n'utilise alors que la réserve fixe de contrôle
+    // (`CONTROL_RESERVE_ITEMS` = 2 : au plus `Hello` + 1 message terminal, 0 octet).
     st.purge_non_hello_outbox();
     if !st.packet_closed {
         if !st.hello_enqueued {
@@ -529,6 +563,10 @@ fn finish_with_terminal(shared: &Arc<(Mutex<SharedState>, Condvar)>, msg: Packet
             st.hello_enqueued = true;
         }
         st.push_outbox(msg);
+        debug_assert!(st.outbox.len() <= CONTROL_RESERVE_ITEMS);
+        debug_assert!(st.outbox.len() <= st.max_outbox_items());
+        debug_assert_eq!(st.outbox_data_len(), 0);
+        debug_assert_eq!(st.outbox_bytes, 0);
     }
     st.writer_stop = true;
     shared.1.notify_all();
@@ -965,11 +1003,19 @@ mod tests {
         }
     }
 
+    struct HeldWriterSnapshot {
+        outbox_len: usize,
+        outbox_data_len: usize,
+        outbox_bytes: usize,
+        max_outbox_items: usize,
+    }
+
     fn run_early_seek_with_held_writer<R: Read + Seek + Send + 'static>(
         demux: ActiveDemuxer<R>,
+        config: DemuxStreamConfig,
         pending_seek: (u32, i64),
-    ) -> (Result<(), ServeError>, Vec<PacketMessage>) {
-        let shared = Arc::new((Mutex::new(SharedState::new(DemuxStreamConfig::default(), 1)), Condvar::new()));
+    ) -> (Result<(), ServeError>, Vec<PacketMessage>, HeldWriterSnapshot) {
+        let shared = Arc::new((Mutex::new(SharedState::new(config, 1)), Condvar::new()));
         {
             let mut st = shared.0.lock().expect("lock");
             st.pending_seek = Some(pending_seek);
@@ -979,12 +1025,18 @@ mod tests {
         let loop_handle = thread::spawn(move || run_demux_loop(demux, 1, 0, &shared_loop));
 
         // Retient le thread d'ecriture jusqu'a ce que finish_with_terminal ait tourne.
-        {
+        let snapshot = {
             let st = shared.0.lock().expect("lock");
             let (st, _) =
                 shared.1.wait_timeout_while(st, Duration::from_secs(3), |s| !s.writer_stop).expect("wait writer_stop");
             assert!(st.writer_stop, "finish_with_terminal n'a pas ete atteint avant l'echeance");
-        }
+            HeldWriterSnapshot {
+                outbox_len: st.outbox.len(),
+                outbox_data_len: st.outbox_data_len(),
+                outbox_bytes: st.outbox_bytes,
+                max_outbox_items: st.max_outbox_items(),
+            }
+        };
 
         let (mut pkt_r, pkt_w) = io::pipe().expect("pipe pkt");
         let writer_handle = spawn_writer(pkt_w, Arc::clone(&shared));
@@ -1003,7 +1055,7 @@ mod tests {
         reader_handle.join().expect("join reader");
 
         let frames: Vec<PacketMessage> = rx.try_iter().collect();
-        (loop_res, frames)
+        (loop_res, frames, snapshot)
     }
 
     #[test]
@@ -1012,9 +1064,12 @@ mod tests {
         {
             let mkv = crate::corpus_mkv::reference_mkv_h264();
             let demux = ActiveDemuxer::open(Container::Mkv, Cursor::new(mkv)).expect("open mkv");
-            let (res, frames) = run_early_seek_with_held_writer(demux, (1, 0));
+            let (res, frames, snapshot) = run_early_seek_with_held_writer(demux, DemuxStreamConfig::default(), (1, 0));
 
             assert!(matches!(res, Err(ServeError::Unexpected(Kind::Seek))), "res inattendu: {res:?}");
+            assert_eq!(snapshot.max_outbox_items, MAX_PACKET_QUEUE_ITEMS);
+            assert!(snapshot.outbox_len <= snapshot.max_outbox_items);
+            assert_eq!(snapshot.outbox_data_len, 0);
             assert_eq!(
                 frames,
                 vec![PacketMessage::Hello { role: Role::Analyze }, PacketMessage::Cancel { epoch: 1 }],
@@ -1034,9 +1089,13 @@ mod tests {
             let demux = ActiveDemuxer::open(Container::Mkv, reader).expect("open mkv");
             fail_seek.store(true, std::sync::atomic::Ordering::SeqCst);
 
-            let (res, frames) = run_early_seek_with_held_writer(demux, (2, 5_000_000));
+            let (res, frames, snapshot) =
+                run_early_seek_with_held_writer(demux, DemuxStreamConfig::default(), (2, 5_000_000));
 
             assert!(res.is_ok(), "res inattendu: {res:?}");
+            assert_eq!(snapshot.max_outbox_items, MAX_PACKET_QUEUE_ITEMS);
+            assert!(snapshot.outbox_len <= snapshot.max_outbox_items);
+            assert_eq!(snapshot.outbox_data_len, 0);
             assert_eq!(frames.len(), 2, "Hello puis Error attendus, recu: {frames:?}");
             assert_eq!(
                 frames.first(),
@@ -1047,6 +1106,76 @@ mod tests {
                 matches!(frames.get(1), Some(PacketMessage::Error { .. })),
                 "Error attendu en 2e trame: {frames:?}"
             );
+            let mut session = PacketSession::new();
+            for msg in &frames {
+                session.receive(msg).unwrap_or_else(|e| panic!("sequence invalide ({e:?}): {frames:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn early_seek_with_max_queued_packets_one_stays_within_announced_bound() {
+        let cfg = DemuxStreamConfig { max_queued_packets: 1, max_queued_bytes: MAX_PACKET_QUEUE_BYTES };
+
+        // En regime normal, max_queued_packets = 1 n'accepte qu'une trame de donnees en file.
+        {
+            let mut st = SharedState::new(cfg, 1);
+            assert_eq!(st.max_outbox_items(), CONTROL_RESERVE_ITEMS);
+            assert!(st.has_outbox_capacity(1, 0));
+            st.push_outbox(PacketMessage::Eos { epoch: 1 });
+            assert_eq!(st.outbox_data_len(), 1);
+            assert!(
+                !st.has_outbox_capacity(1, 0),
+                "une 2e trame de donnees doit etre refusee pour max_queued_packets=1"
+            );
+        }
+
+        // 1) Hello en file + Seek precoce refuse (epoch <= current_epoch) : reserve de controle bornee a 2, 0 donnee.
+        {
+            let mkv = crate::corpus_mkv::reference_mkv_h264();
+            let demux = ActiveDemuxer::open(Container::Mkv, Cursor::new(mkv)).expect("open mkv");
+            let (res, frames, snapshot) = run_early_seek_with_held_writer(demux, cfg, (1, 0));
+
+            assert!(matches!(res, Err(ServeError::Unexpected(Kind::Seek))), "res inattendu: {res:?}");
+            assert_eq!(snapshot.max_outbox_items, CONTROL_RESERVE_ITEMS);
+            assert!(
+                snapshot.outbox_len <= snapshot.max_outbox_items,
+                "outbox ({}) depasse la borne annoncee ({})",
+                snapshot.outbox_len,
+                snapshot.max_outbox_items
+            );
+            assert_eq!(snapshot.outbox_data_len, 0);
+            assert_eq!(snapshot.outbox_bytes, 0);
+            assert_eq!(frames, vec![PacketMessage::Hello { role: Role::Analyze }, PacketMessage::Cancel { epoch: 1 }]);
+            let mut session = PacketSession::new();
+            for msg in &frames {
+                session.receive(msg).unwrap_or_else(|e| panic!("sequence invalide ({e:?}): {frames:?}"));
+            }
+        }
+
+        // 2) Hello en file + Seek precoce en echec (erreur I/O sur seek) : reserve de controle bornee a 2, 0 donnee.
+        {
+            let mkv = crate::corpus_mkv::reference_mkv_h264();
+            let fail_seek = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = FailOnSeekReader { inner: Cursor::new(mkv), fail_seek: Arc::clone(&fail_seek) };
+            let demux = ActiveDemuxer::open(Container::Mkv, reader).expect("open mkv");
+            fail_seek.store(true, std::sync::atomic::Ordering::SeqCst);
+
+            let (res, frames, snapshot) = run_early_seek_with_held_writer(demux, cfg, (2, 5_000_000));
+
+            assert!(res.is_ok(), "res inattendu: {res:?}");
+            assert_eq!(snapshot.max_outbox_items, CONTROL_RESERVE_ITEMS);
+            assert!(
+                snapshot.outbox_len <= snapshot.max_outbox_items,
+                "outbox ({}) depasse la borne annoncee ({})",
+                snapshot.outbox_len,
+                snapshot.max_outbox_items
+            );
+            assert_eq!(snapshot.outbox_data_len, 0);
+            assert_eq!(snapshot.outbox_bytes, 0);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames.first(), Some(&PacketMessage::Hello { role: Role::Analyze }));
+            assert!(matches!(frames.get(1), Some(PacketMessage::Error { .. })));
             let mut session = PacketSession::new();
             for msg in &frames {
                 session.receive(msg).unwrap_or_else(|e| panic!("sequence invalide ({e:?}): {frames:?}"));

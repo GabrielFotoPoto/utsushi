@@ -758,11 +758,16 @@ impl ReadTracker {
         (*guard >= min_bytes, *guard)
     }
 
-    fn wait_exceeds(&self, max_bytes: usize, window: Duration) -> (bool, usize) {
-        let guard = self.bytes.lock().expect("lock read bytes");
-        let (guard, _) = self.cv.wait_timeout_while(guard, window, |b| *b <= max_bytes).expect("wait max bytes");
-        (*guard > max_bytes, *guard)
+    fn bytes_read(&self) -> usize {
+        *self.bytes.lock().expect("lock read bytes")
     }
+}
+
+fn write_packet_counted(w: &mut impl Write, msg: &PacketMessage) -> usize {
+    let mut buf = Vec::new();
+    write_packet_message(&mut buf, msg).expect("encode packet");
+    w.write_all(&buf).expect("write packet");
+    buf.len()
 }
 
 struct CountingReader<R> {
@@ -842,6 +847,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let mkv = synthetic_mkv_with_frames(180, 4 * 1024);
         let tracker = ReadTracker::new();
         let tracker_srv = Arc::clone(&tracker);
+        let credit_tracker = ReadTracker::new();
+        let credit_tracker_srv = Arc::clone(&credit_tracker);
         let gate = WriteGate::new_blocked();
         let gate_srv = Arc::clone(&gate);
 
@@ -852,7 +859,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
 
         let handle = thread::spawn(move || {
             let gated_out = GatedWriter { inner: pkt_out_w, gate: gate_srv };
-            serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, gated_out, DemuxStreamConfig::default(), |_| {
+            let tracked_pkt_in = CountingReader { inner: pkt_in_r, tracker: credit_tracker_srv };
+            serve_demux_stream(ctrl_in_r, ctrl_out_w, tracked_pkt_in, gated_out, DemuxStreamConfig::default(), |_| {
                 Ok(CountingReader { inner: Cursor::new(mkv), tracker: tracker_srv })
             })
         });
@@ -869,16 +877,14 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         // Envoie des credits massifs pendant que l'ecriture est bloquee :
         // chaque salve recharge credit_packets/credit_bytes apres consommation, ce qui ferait
         // deborder outbox au-dela de 64 trames si outbox n'appliquait pas ses propres limites.
+        let excess_credit = PacketMessage::Credit {
+            epoch: 1,
+            packets: MAX_PACKET_QUEUE_ITEMS as u32,
+            bytes: MAX_PACKET_QUEUE_BYTES as u32,
+        };
+        let mut sent_credit_bytes = 0usize;
         for _ in 0..3 {
-            write_packet_message(
-                &mut pkt_in_w,
-                &PacketMessage::Credit {
-                    epoch: 1,
-                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
-                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
-                },
-            )
-            .expect("excess credit");
+            sent_credit_bytes += write_packet_counted(&mut pkt_in_w, &excess_credit);
         }
         pkt_in_w.flush().expect("flush");
 
@@ -890,26 +896,22 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
             "producteur trop lent ou bloque avant le remplissage de l'outbox : {read_so_far} octets lus (< {min_expected_bytes})"
         );
 
-        // Envoie des credits supplementaires une fois l'outbox pleine pour verifier qu'elle ne deborde pas.
-        for _ in 0..3 {
-            write_packet_message(
-                &mut pkt_in_w,
-                &PacketMessage::Credit {
-                    epoch: 1,
-                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
-                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
-                },
-            )
-            .expect("excess credit");
+        // Envoie des credits supplementaires une fois l'outbox pleine (+ 1 sentinelle dont la lecture
+        // garantit que les 3 precedents ont deja ete appliques via add_credit + notify_all).
+        for _ in 0..4 {
+            sent_credit_bytes += write_packet_counted(&mut pkt_in_w, &excess_credit);
         }
         pkt_in_w.flush().expect("flush");
+
+        let (credits_consumed, _) = credit_tracker.wait_at_least(sent_credit_bytes, WAIT);
+        assert!(credits_consumed, "les credits en exces n'ont pas ete consommes avant l'echeance");
 
         // 1 trame en vol dans le writer + <= 64 dans outbox + 1 lue en attente d'enfilement <= ~66 trames (~270 Kio + en-tetes),
         // jamais les 180 trames (~740 Kio) du fichier.
         let max_expected_bytes = 70 * 4 * 1024 + 64 * 1024;
-        let (exceeded, read_while_blocked) = tracker.wait_exceeds(max_expected_bytes, Duration::from_millis(150));
+        let read_while_blocked = tracker.bytes_read();
         assert!(
-            !exceeded,
+            read_while_blocked <= max_expected_bytes,
             "outbox a depasse la limite de 64 trames malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"
         );
 
@@ -961,6 +963,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let mkv = synthetic_mkv_with_frames(10, frame_size);
         let tracker = ReadTracker::new();
         let tracker_srv = Arc::clone(&tracker);
+        let credit_tracker = ReadTracker::new();
+        let credit_tracker_srv = Arc::clone(&credit_tracker);
         let gate = WriteGate::new_blocked();
         let gate_srv = Arc::clone(&gate);
 
@@ -971,7 +975,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
 
         let handle = thread::spawn(move || {
             let gated_out = GatedWriter { inner: pkt_out_w, gate: gate_srv };
-            serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, gated_out, DemuxStreamConfig::default(), |_| {
+            let tracked_pkt_in = CountingReader { inner: pkt_in_r, tracker: credit_tracker_srv };
+            serve_demux_stream(ctrl_in_r, ctrl_out_w, tracked_pkt_in, gated_out, DemuxStreamConfig::default(), |_| {
                 Ok(CountingReader { inner: Cursor::new(mkv), tracker: tracker_srv })
             })
         });
@@ -985,16 +990,14 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
 
         assert!(gate.wait_until_blocked(WAIT), "le writer doit atteindre le point de blocage");
 
+        let excess_credit = PacketMessage::Credit {
+            epoch: 1,
+            packets: MAX_PACKET_QUEUE_ITEMS as u32,
+            bytes: MAX_PACKET_QUEUE_BYTES as u32,
+        };
+        let mut sent_credit_bytes = 0usize;
         for _ in 0..3 {
-            write_packet_message(
-                &mut pkt_in_w,
-                &PacketMessage::Credit {
-                    epoch: 1,
-                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
-                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
-                },
-            )
-            .expect("excess credit");
+            sent_credit_bytes += write_packet_counted(&mut pkt_in_w, &excess_credit);
         }
         pkt_in_w.flush().expect("flush");
 
@@ -1006,25 +1009,20 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
             "producteur trop lent ou bloque avant le remplissage de l'outbox 32 Mio : {read_so_far} octets lus (< {min_expected_bytes})"
         );
 
-        for _ in 0..3 {
-            write_packet_message(
-                &mut pkt_in_w,
-                &PacketMessage::Credit {
-                    epoch: 1,
-                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
-                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
-                },
-            )
-            .expect("excess credit");
+        for _ in 0..4 {
+            sent_credit_bytes += write_packet_counted(&mut pkt_in_w, &excess_credit);
         }
         pkt_in_w.flush().expect("flush");
+
+        let (credits_consumed, _) = credit_tracker.wait_at_least(sent_credit_bytes, WAIT);
+        assert!(credits_consumed, "les credits en exces n'ont pas ete consommes avant l'echeance");
 
         // Au plus 3 trames de 8 Mio dans outbox (24 Mio + StreamInit <= 32 Mio) + 1 trame lue en attente (8 Mio) = ~32 Mio,
         // jamais les 10 trames (80 Mio).
         let max_expected_bytes = MAX_PACKET_QUEUE_BYTES + frame_size + 2 * 1024 * 1024;
-        let (exceeded, read_while_blocked) = tracker.wait_exceeds(max_expected_bytes, Duration::from_millis(150));
+        let read_while_blocked = tracker.bytes_read();
         assert!(
-            !exceeded,
+            read_while_blocked <= max_expected_bytes,
             "outbox a depasse la limite de 32 Mio malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"
         );
 
