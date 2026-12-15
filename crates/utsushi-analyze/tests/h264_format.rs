@@ -4,7 +4,7 @@
 use std::io::Cursor;
 
 use utsushi_analyze::corpus::*;
-use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, build_reference_mkv};
+use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, avcc_two_sps, build_reference_mkv};
 use utsushi_analyze::{ProbeError, probe};
 use utsushi_ipc::{ErrorCode, PixelFormat};
 
@@ -85,4 +85,17 @@ fn given_un_avcc_tronque_ou_un_sps_illisible_when_on_sonde_then_corrompu_sans_pa
         let _ = probe(Cursor::new(mp4_or_mov(b"isom", &bon[..cut])));
     }
     assert_eq!(pixel_format(mp4_or_mov(b"isom", &[0x02; 20])).unwrap_err().code(), ErrorCode::CorruptMedia);
+}
+
+/// Tous les SPS sont transmis au décodeur : un second SPS en 10 bits ou en 4:2:2 est vu par la sonde.
+#[test]
+fn given_un_second_sps_en_10_bits_ou_en_4_2_2_when_on_sonde_then_il_est_controle() {
+    let second_10_bits = avcc_two_sps((100, 1, 0, 0), (110, 1, 2, 2));
+    assert_eq!(pixel_format(mkv(&second_10_bits)), Ok(PixelFormat::P010));
+    assert_eq!(pixel_format(mp4_or_mov(b"isom", &second_10_bits)), Ok(PixelFormat::P010));
+    let second_422 = avcc_two_sps((100, 1, 0, 0), (122, 2, 0, 0));
+    assert_eq!(pixel_format(mkv(&second_422)), Err(ProbeError::UnsupportedChroma));
+    assert_eq!(pixel_format(mp4_or_mov(b"qt  ", &second_422)), Err(ProbeError::UnsupportedChroma));
+    // Non-régression : deux SPS en 8 bits 4:2:0.
+    assert_eq!(pixel_format(mkv(&avcc_two_sps((100, 1, 0, 0), (110, 1, 0, 0)))), Ok(PixelFormat::Unknown));
 }

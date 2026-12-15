@@ -25,7 +25,7 @@ use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT];
+pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT, SPS];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
@@ -34,6 +34,42 @@ const DECODE_MP3: Target = Target { name: "decode_mp3", seeds: decode_mp3_seeds,
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
+const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
+
+// --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
+
+fn sps_seeds() -> Vec<Vec<u8>> {
+    use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, avcc_two_sps};
+    let nal_of = |avcc: Vec<u8>| avcc[8..8 + usize::from(u16::from_be_bytes([avcc[6], avcc[7]]))].to_vec();
+    vec![
+        avcc_high_8_bit(),
+        avcc_synthetic(110, 1, 2, 2),
+        avcc_synthetic(122, 2, 0, 0),
+        avcc_two_sps((100, 1, 0, 0), (110, 1, 2, 2)),
+        // Un SPS seul (unité NAL complète).
+        nal_of(avcc_synthetic(244, 3, 0, 0)),
+    ]
+}
+
+/// Ni le bloc `avcC` (tous ses SPS) ni une unité NAL seule ne font paniquer ; un format accepté reste dans la norme.
+pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
+    let in_range = |format: utsushi_ipc::h264::SpsFormat| {
+        format.chroma_format_idc <= 3
+            && (8..=14).contains(&format.bit_depth_luma)
+            && (8..=14).contains(&format.bit_depth_chroma)
+    };
+    if let Ok(formats) = utsushi_ipc::h264::avcc_sps_formats(bytes)
+        && !formats.into_iter().all(in_range)
+    {
+        return Err("format de SPS accepté hors norme (bloc avcC)".to_owned());
+    }
+    if let Ok(format) = utsushi_ipc::h264::sps_format(bytes)
+        && !in_range(format)
+    {
+        return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
 
 // --- Sonde MP4 (processus d'analyse) ---------------------------------------------------------------
 

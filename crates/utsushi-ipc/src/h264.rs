@@ -34,30 +34,36 @@ const MAX_SPS_LEN: usize = 64 * 1024;
 /// Type d'unité NAL d'un SPS.
 const NAL_TYPE_SPS: u8 = 7;
 
-/// Premier SPS d'un bloc `avcC` (ISO/IEC 14496-15). `Ok(None)` si le bloc ne porte aucun SPS : le décodeur le
-/// refusera pour son propre motif.
-pub fn avcc_sps_format(avcc: &[u8]) -> Result<Option<SpsFormat>, MalformedSps> {
-    avcc_prefix_sps_format(avcc, avcc.len())
+/// Format de chaque SPS d'un bloc `avcC` (ISO/IEC 14496-15), dans l'ordre. Le décodeur les reçoit tous : les contrôler
+/// tous évite qu'un second SPS 10 bits ou 4:2:2 passe derrière un premier SPS acceptable. Liste vide si le bloc ne
+/// porte aucun SPS : le décodeur le refusera pour son propre motif.
+pub fn avcc_sps_formats(avcc: &[u8]) -> Result<Vec<SpsFormat>, MalformedSps> {
+    avcc_prefix_sps_formats(avcc, avcc.len())
 }
 
-/// Comme [`avcc_sps_format`] quand seul le début du bloc (`prefix`) est lu : `total_len` est la taille réelle du
-/// bloc `avcC`. Le SPS déclaré doit tenir dans `total_len` ; ses champs de format, eux, sont dans les premiers octets.
-pub fn avcc_prefix_sps_format(prefix: &[u8], total_len: usize) -> Result<Option<SpsFormat>, MalformedSps> {
+/// Comme [`avcc_sps_formats`] quand seul le début du bloc (`prefix`) est lu : `total_len` est la taille réelle du
+/// bloc `avcC`. Chaque SPS déclaré doit tenir dans `total_len` ; ses champs de format, eux, sont dans ses premiers
+/// octets. Un SPS dont les octets de tête sont au-delà de `prefix` ne peut pas être contrôlé : bloc refusé.
+pub fn avcc_prefix_sps_formats(prefix: &[u8], total_len: usize) -> Result<Vec<SpsFormat>, MalformedSps> {
     if total_len < 7 || prefix.first() != Some(&1) {
         return Err(MalformedSps);
     }
-    let num_sps = prefix.get(5).map(|b| b & 0x1F).ok_or(MalformedSps)?;
-    if num_sps == 0 {
-        return Ok(None);
+    let num_sps = usize::from(prefix.get(5).map(|b| b & 0x1F).ok_or(MalformedSps)?);
+    let mut formats = Vec::with_capacity(num_sps);
+    let mut pos = 6usize;
+    for _ in 0..num_sps {
+        let len_bytes = prefix.get(pos..pos + 2).ok_or(MalformedSps)?;
+        let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        let start = pos + 2;
+        let end = start.checked_add(len).ok_or(MalformedSps)?;
+        if end > total_len {
+            return Err(MalformedSps);
+        }
+        let nal = prefix.get(start..end.min(prefix.len())).ok_or(MalformedSps)?;
+        formats.push(sps_format(nal)?);
+        pos = end;
     }
-    let len_bytes = prefix.get(6..8).ok_or(MalformedSps)?;
-    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
-    let end = 8usize.checked_add(len).ok_or(MalformedSps)?;
-    if end > total_len {
-        return Err(MalformedSps);
-    }
-    let nal = prefix.get(8..end.min(prefix.len())).ok_or(MalformedSps)?;
-    sps_format(nal).map(Some)
+    Ok(formats)
 }
 
 /// Format d'un SPS (unité NAL complète, en-tête d'un octet compris).
@@ -193,6 +199,11 @@ mod tests {
         nal
     }
 
+    /// Premier SPS seulement (comportement historique, pour les tests de format simples).
+    fn first_sps_format(avcc: &[u8]) -> Result<Option<SpsFormat>, MalformedSps> {
+        avcc_sps_formats(avcc).map(|formats| formats.first().copied())
+    }
+
     fn avcc(sps: &[u8]) -> Vec<u8> {
         let mut data = vec![1, sps[1], 0, 40, 0xFF, 0xE1];
         data.extend((sps.len() as u16).to_be_bytes());
@@ -203,34 +214,34 @@ mod tests {
 
     #[test]
     fn given_high_profile_8_bit_420_then_nv12() {
-        let format = avcc_sps_format(&avcc(&sps(100, 1, 0, 0))).expect("lisible").expect("sps");
+        let format = first_sps_format(&avcc(&sps(100, 1, 0, 0))).expect("lisible").expect("sps");
         assert!(format.is_nv12());
     }
 
     #[test]
     fn given_high10_with_10_bit_then_high_bit_depth() {
-        let format = avcc_sps_format(&avcc(&sps(110, 1, 2, 2))).expect("lisible").expect("sps");
+        let format = first_sps_format(&avcc(&sps(110, 1, 2, 2))).expect("lisible").expect("sps");
         assert_eq!((format.bit_depth_luma, format.bit_depth_chroma), (10, 10));
         assert!(format.is_high_bit_depth() && !format.is_nv12());
     }
 
     #[test]
     fn given_high10_profile_with_8_bit_content_then_still_nv12() {
-        let format = avcc_sps_format(&avcc(&sps(110, 1, 0, 0))).expect("lisible").expect("sps");
+        let format = first_sps_format(&avcc(&sps(110, 1, 0, 0))).expect("lisible").expect("sps");
         assert!(format.is_nv12(), "le profil seul ne décide pas");
     }
 
     #[test]
     fn given_high422_then_chroma_422_in_8_and_10_bit() {
-        let eight = avcc_sps_format(&avcc(&sps(122, 2, 0, 0))).expect("lisible").expect("sps");
+        let eight = first_sps_format(&avcc(&sps(122, 2, 0, 0))).expect("lisible").expect("sps");
         assert_eq!((eight.chroma_format_idc, eight.is_high_bit_depth(), eight.is_nv12()), (2, false, false));
-        let ten = avcc_sps_format(&avcc(&sps(122, 2, 2, 2))).expect("lisible").expect("sps");
+        let ten = first_sps_format(&avcc(&sps(122, 2, 2, 2))).expect("lisible").expect("sps");
         assert!(ten.is_high_bit_depth());
     }
 
     #[test]
     fn given_baseline_then_nv12_without_chroma_fields() {
-        let format = avcc_sps_format(&avcc(&sps(66, 0, 0, 0))).expect("lisible").expect("sps");
+        let format = first_sps_format(&avcc(&sps(66, 0, 0, 0))).expect("lisible").expect("sps");
         assert!(format.is_nv12());
     }
 
@@ -245,25 +256,58 @@ mod tests {
 
     #[test]
     fn given_no_sps_then_none() {
-        assert_eq!(avcc_sps_format(&[1, 100, 0, 40, 0xFF, 0xE0, 0]), Ok(None));
+        assert_eq!(first_sps_format(&[1, 100, 0, 40, 0xFF, 0xE0, 0]), Ok(None));
     }
 
     #[test]
     fn given_truncated_or_inconsistent_data_then_malformed_without_panic() {
         let good = avcc(&sps(110, 1, 2, 2));
         for cut in 0..good.len() {
-            let _ = avcc_sps_format(&good[..cut]);
+            let _ = first_sps_format(&good[..cut]);
         }
-        assert_eq!(avcc_sps_format(&good[..9]), Err(MalformedSps));
-        assert_eq!(avcc_sps_format(&[2, 100, 0, 40, 0xFF, 0xE1, 0, 1, 0x67]), Err(MalformedSps));
+        assert_eq!(first_sps_format(&good[..9]), Err(MalformedSps));
+        assert_eq!(first_sps_format(&[2, 100, 0, 40, 0xFF, 0xE1, 0, 1, 0x67]), Err(MalformedSps));
         // Longueur de SPS déclarée plus grande que le bloc.
-        assert_eq!(avcc_sps_format(&[1, 100, 0, 40, 0xFF, 0xE1, 0xFF, 0xFF, 0x67]), Err(MalformedSps));
+        assert_eq!(first_sps_format(&[1, 100, 0, 40, 0xFF, 0xE1, 0xFF, 0xFF, 0x67]), Err(MalformedSps));
         // Type de NAL qui n'est pas un SPS.
-        assert_eq!(avcc_sps_format(&[1, 100, 0, 40, 0xFF, 0xE1, 0, 4, 0x68, 100, 0, 40]), Err(MalformedSps));
+        assert_eq!(first_sps_format(&[1, 100, 0, 40, 0xFF, 0xE1, 0, 4, 0x68, 100, 0, 40]), Err(MalformedSps));
         // chroma_format_idc 4 et profondeur 15 bits : hors norme.
         assert_eq!(sps_format(&sps(100, 4, 0, 0)), Err(MalformedSps));
         assert_eq!(sps_format(&sps(100, 1, 7, 0)), Err(MalformedSps));
         // Exp-Golomb sans bit à 1.
         assert_eq!(sps_format(&[0x67, 100, 0, 40, 0, 0, 0, 0, 0, 0]), Err(MalformedSps));
+    }
+
+    fn avcc_with(sps_list: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = vec![1, sps_list[0][1], 0, 40, 0xFF, 0xE0 | sps_list.len() as u8];
+        for sps in sps_list {
+            data.extend((sps.len() as u16).to_be_bytes());
+            data.extend(sps);
+        }
+        data.extend([1, 0, 4, 0x68, 0xCE, 0x3C, 0x80]);
+        data
+    }
+
+    #[test]
+    fn given_two_sps_then_each_one_is_read_in_order() {
+        let data = avcc_with(&[sps(100, 1, 0, 0), sps(110, 1, 2, 2), sps(122, 2, 0, 0)]);
+        let formats = avcc_sps_formats(&data).expect("lisible");
+        assert_eq!(formats.len(), 3);
+        assert!(formats[0].is_nv12());
+        assert!(formats[1].is_high_bit_depth());
+        assert_eq!(formats[2].chroma_format_idc, 2);
+    }
+
+    #[test]
+    fn given_a_second_sps_beyond_the_prefix_or_the_block_then_malformed() {
+        let data = avcc_with(&[sps(100, 1, 0, 0), sps(110, 1, 2, 2)]);
+        let first_end = 8 + usize::from(data[7]);
+        // Préfixe qui s'arrête avant le second SPS : non contrôlable, refusé.
+        assert_eq!(avcc_prefix_sps_formats(&data[..first_end + 1], data.len()), Err(MalformedSps));
+        // Second SPS annoncé plus long que le bloc.
+        let mut short = data.clone();
+        short[first_end] = 0xFF;
+        short[first_end + 1] = 0xFF;
+        assert_eq!(avcc_sps_formats(&short), Err(MalformedSps));
     }
 }

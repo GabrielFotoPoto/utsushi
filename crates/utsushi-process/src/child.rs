@@ -265,6 +265,12 @@ impl DemuxChild {
         !self.is_running() || launch::wait_exited(&self.process, 0)
     }
 
+    /// Code de sortie du processus s'il est déjà terminé, même si son événement `Failed` n'a pas encore été
+    /// consommé : distingue une fin normale (0) d'un crash quand Windows signale la sortie avant l'événement.
+    pub fn exit_code(&self) -> Option<u32> {
+        launch::exit_code(&self.process, 0)
+    }
+
     pub fn inspect_token(&self) -> io::Result<TokenInfo> {
         launch::inspect_token(&self.process)
     }

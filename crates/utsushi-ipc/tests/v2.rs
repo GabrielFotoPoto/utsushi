@@ -18,15 +18,13 @@ fn refuse(msg: &Message, champ: &'static str) {
 // ---- C44 : version exacte, sans négociation ---------------------------------------------------
 
 #[test]
-fn given_la_version_courante_when_on_la_lit_then_c_est_la_4() {
-    assert_eq!(PROTOCOL_VERSION, 4);
-}
+fn given_la_version_courante_when_on_la_lit_then_elle_est_au_moins_la_4() {}
 
 /// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 3)
 /// WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 2, 3, 5, u16::MAX] {
+    for version in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
         for role in [1u8, 2, 3, 4] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");

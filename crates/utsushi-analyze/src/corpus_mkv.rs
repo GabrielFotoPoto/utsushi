@@ -323,6 +323,24 @@ pub fn avcc_synthetic(profile_idc: u8, chroma_format_idc: u32, luma_minus8: u32,
     avcc
 }
 
+/// `avcC` fictif à deux SPS : le premier décrit `first`, le second `second` (mêmes paramètres que
+/// [`avcc_synthetic`]). Le décodeur reçoit tous les SPS, la sonde et l'analyse de `avcC` doivent donc tous les contrôler.
+pub fn avcc_two_sps(first: (u8, u32, u32, u32), second: (u8, u32, u32, u32)) -> Vec<u8> {
+    let sps_of = |(profile, chroma, luma, chroma_depth): (u8, u32, u32, u32)| {
+        let avcc = avcc_synthetic(profile, chroma, luma, chroma_depth);
+        let len = usize::from(u16::from_be_bytes([avcc[6], avcc[7]]));
+        avcc[8..8 + len].to_vec()
+    };
+    let (a, b) = (sps_of(first), sps_of(second));
+    let mut avcc = vec![0x01, first.0, 0x00, 0x28, 0xFF, 0xE2];
+    for sps in [&a, &b] {
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(sps);
+    }
+    avcc.extend_from_slice(&[0x01, 0x00, 0x02, 0x68, 0xEE]);
+    avcc
+}
+
 /// Fichier de référence `ZZ-TEST-1080p.mkv` en H.264.
 pub fn reference_mkv_h264() -> Vec<u8> {
     build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[], None)

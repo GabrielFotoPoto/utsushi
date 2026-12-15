@@ -1088,20 +1088,20 @@ impl<R: Read + Seek> Prober<R> {
 /// Début d'un bloc `avcC` lu et sa taille réelle.
 type AvccPrefix = (Vec<u8>, usize);
 
-/// Octets de tête de `avcC` lus par la sonde : les champs de format du SPS y sont (le SPS entier n'est pas lu).
-const AVCC_PREFIX_LEN: usize = 1024;
+/// Octets de tête de `avcC` lus par la sonde : les champs de format de chaque SPS y sont (les SPS entiers ne sont pas
+/// lus). Un SPS plus loin que cette borne est refusé (`InvalidCodecConfig`).
+const AVCC_PREFIX_LEN: usize = 4096;
 
 /// Format de pixels annoncé par la sonde : `P010` au-delà de 8 bits, sinon `Unknown` (comme avant). Un H.264 qui n'est
 /// pas en 4:2:0 est refusé ici (aucun format du contrat ne le décrit) ; un SPS illisible est un fichier abîmé.
 fn pixel_format_from_avcc(prefix: &[u8], total_len: usize) -> Result<PixelFormat> {
-    let format = match utsushi_ipc::h264::avcc_prefix_sps_format(prefix, total_len) {
-        Ok(Some(format)) => format,
-        Ok(None) => return Ok(PixelFormat::Unknown),
-        Err(utsushi_ipc::h264::MalformedSps) => return Err(ProbeError::InvalidCodecConfig),
+    // Tous les SPS partent au décodeur : le plus exigeant décide.
+    let Ok(formats) = utsushi_ipc::h264::avcc_prefix_sps_formats(prefix, total_len) else {
+        return Err(ProbeError::InvalidCodecConfig);
     };
-    if format.is_high_bit_depth() {
+    if formats.iter().any(|format| format.is_high_bit_depth()) {
         Ok(PixelFormat::P010)
-    } else if format.chroma_format_idc != 1 {
+    } else if formats.iter().any(|format| format.chroma_format_idc != 1) {
         Err(ProbeError::UnsupportedChroma)
     } else {
         Ok(PixelFormat::Unknown)

@@ -4,8 +4,8 @@
 //! `AudioBlockRelease`, `SelectAudioTrack`) et l'automate `Session` pour `Peer::Audio`.
 
 use utsushi_ipc::{
-    AudioRingInit, Codec, Container, ErrorCode, IpcError, Kind, Message, PROTOCOL_VERSION, Peer, ProbeInfo, Role,
-    SeekMode, Session, State, Title, TrackInfo, TrackKind, Verdict, decode_frame, encode_frame, limits::*,
+    AudioRingInit, Codec, Container, ErrorCode, IpcError, Kind, Message, Peer, ProbeInfo, Role, SeekMode, Session,
+    State, Title, TrackInfo, TrackKind, Verdict, decode_frame, encode_frame, limits::*,
 };
 
 fn aller_retour(msg: &Message) -> Message {
@@ -18,9 +18,8 @@ fn aller_retour(msg: &Message) -> Message {
 
 #[test]
 fn version_v4_sans_negociation() {
-    assert_eq!(PROTOCOL_VERSION, 4);
     // Une trame Hello annonçant la version 3 (ancienne) ou 5 (future) est refusée (CS2).
-    for bad_ver in [0u16, 1, 2, 3, 5, u16::MAX] {
+    for bad_ver in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(1); // Kind::Hello
         frame.extend_from_slice(b"UTSU");

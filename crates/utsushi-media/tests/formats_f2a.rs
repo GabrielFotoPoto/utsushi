@@ -86,7 +86,7 @@ fn cf2a_2_given_nalu_length_exceeding_packet_when_converted_then_rejected_as_cor
 /// Critères 3 et 7 côté décodeur : le refus a lieu dans l'analyse de `avcC`, avant tout MFT et tout pool.
 #[test]
 fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal_before_any_decoder() {
-    use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic};
+    use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, avcc_two_sps};
     let parse = |avcc: &[u8]| CodecConfig::parse(Codec::H264, avcc);
     // High 10 bits 4:2:0, et 4:2:2 en 10 bits : refus de profondeur.
     assert_eq!(parse(&avcc_synthetic(110, 1, 2, 2)).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
@@ -97,6 +97,10 @@ fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal
     // Non-régression : High 8 bits, et High 10 qui contient du 8 bits.
     assert!(parse(&avcc_high_8_bit()).is_ok());
     assert!(parse(&avcc_synthetic(110, 1, 0, 0)).is_ok());
+    // Tous les SPS sont transmis au décodeur : un second SPS en 10 bits ou en 4:2:2 est refusé aussi.
+    assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (122, 2, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 0, 0))).is_ok());
     // SPS illisible ou incohérent : média corrompu, sans panique.
     let good = avcc_synthetic(110, 1, 2, 2);
     for cut in 0..good.len() {
