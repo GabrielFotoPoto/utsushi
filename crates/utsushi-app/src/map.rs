@@ -248,6 +248,33 @@ mod tests {
         assert_eq!(check_probe(&audio), Err(ErrorKind::Unsupported), "le lecteur ne lit pas encore le son seul");
     }
 
+    #[test]
+    fn given_valid_multi_cluster_mkv_when_probed_and_checked_then_unsupported_not_limit_exceeded() {
+        let mut mkv = vec![
+            0x1A, 0x45, 0xDF, 0xA3, 0x8B, // EBML (11 octets)
+            0x42, 0x82, 0x88, b'm', b'a', b't', b'r', b'o', b's', b'k', b'a', // DocType = "matroska"
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Segment inconnu
+        ];
+        // 2 500 Clusters (> MAX_EBML_ELEMENTS = 2048), comme un MKV courant.
+        for _ in 0..2_500 {
+            mkv.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00]);
+        }
+        let info = utsushi_analyze::probe(io::Cursor::new(&mkv)).expect("sonde MKV courant");
+        let kind = check_probe(&info).unwrap_err();
+        assert_eq!(kind, ErrorKind::Unsupported);
+        assert_eq!(kind.texts().0, "Format non pris en charge");
+
+        // Cas d'erreur : MKV vraiment hors bornes (> 2048 éléments métadonnées) garde son refus LimitExceeded.
+        let mut oob = mkv[..28].to_vec();
+        for _ in 0..2_100 {
+            oob.extend_from_slice(&[0xEC, 0x80]);
+        }
+        let err = utsushi_analyze::probe(io::Cursor::new(&oob)).unwrap_err();
+        let oob_kind = kind_of_code(err.code());
+        assert_eq!(oob_kind, ErrorKind::LimitExceeded);
+        assert_eq!(oob_kind.texts().0, "Fichier hors limites");
+    }
+
     /// C49. GIVEN un format de pixel P010 déclaré WHEN le principal revalide le pool THEN `Unsupported`, sans plantage.
     #[test]
     fn given_a_p010_pool_when_checked_then_unsupported_and_nv12_is_accepted() {
