@@ -91,14 +91,20 @@ pub fn kind_of_io(error: &io::Error) -> ErrorKind {
     }
 }
 
-/// Le principal revalide la sonde avant d'en rien afficher (C19) et refuse ce que le lot ne lit pas (C11, F.1).
+/// Le principal revalide la sonde avant d'en rien afficher (C19) et refuse ce que le lot ne lit pas (C11, F.1, F.2d.3).
 pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
-    if info.container != Container::Mp4 {
+    // Un fichier sans image (audio seul) est une sonde valide du contrat ; il n'est lu qu'au lot son.
+    let Some(video) = &info.video else {
+        return Err(ErrorKind::Unsupported);
+    };
+    if info.tracks.is_empty() {
         return Err(ErrorKind::Unsupported);
     }
-    // Un fichier sans image (audio seul) est une sonde valide du contrat ; il n'est lu qu'au lot son.
-    match &info.video {
-        Some(video) if !info.tracks.is_empty() && video.codec == Codec::H264 => Ok(()),
+    match (info.container, video.codec) {
+        // MP4 reste limité à H.264 dans F.2d (MP4 HEVC est dans F.2e, arbitrage Q1 du 2026-12-15).
+        (Container::Mp4, Codec::H264) => Ok(()),
+        // F.2d.3 : MOV et MKV en H.264 et HEVC sont orchestrés par le moteur via le canal de paquets v1.
+        (Container::Mov | Container::Mkv, Codec::H264 | Codec::Hevc) => Ok(()),
         _ => Err(ErrorKind::Unsupported),
     }
 }
@@ -227,17 +233,31 @@ mod tests {
         assert_eq!(check_probe(&probe(Codec::H264, 1920, 1080, 1)), Ok(()));
         for bad in [
             probe(Codec::Hevc, 1920, 1080, 1),
+            probe(Codec::Hevc, 1920, 1080, 1),
             probe(Codec::Av1, 1920, 1080, 1),
             probe(Codec::Vp9, 1920, 1080, 1),
             probe(Codec::Vp8, 1920, 1080, 1),
             probe(Codec::Unknown, 1920, 1080, 1),
             probe(Codec::H264, 0, 0, 1),
             probe(Codec::H264, 1920, 1080, 0),
-            ProbeInfo { container: Container::Mkv, ..probe(Codec::H264, 1920, 1080, 1) },
-            ProbeInfo { container: Container::Mov, ..probe(Codec::H264, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::Av1, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::Vp9, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::H264, 1920, 1080, 0) },
+            ProbeInfo { container: Container::Mov, ..probe(Codec::Av1, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mov, ..probe(Codec::Vp9, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mov, ..probe(Codec::H264, 1920, 1080, 0) },
             ProbeInfo { container: Container::Flac, ..probe(Codec::Unknown, 0, 0, 1) },
         ] {
             assert_eq!(check_probe(&bad), Err(ErrorKind::Unsupported), "{bad:?}");
+        }
+        // F.2d.3 : MOV et MKV en H.264 et HEVC sont acceptés.
+        for ok in [
+            ProbeInfo { container: Container::Mov, ..probe(Codec::H264, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mov, ..probe(Codec::Hevc, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::H264, 1920, 1080, 1) },
+            ProbeInfo { container: Container::Mkv, ..probe(Codec::Hevc, 1920, 1080, 1) },
+        ] {
+            assert_eq!(check_probe(&ok), Ok(()), "{ok:?}");
         }
     }
 

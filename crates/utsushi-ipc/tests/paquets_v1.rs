@@ -318,3 +318,47 @@ fn given_packet_session_when_out_of_sequence_or_wrong_role_then_rejected() {
         Err(PacketError::InvalidField("codec"))
     );
 }
+
+#[test]
+fn given_transport_eof_mid_frame_vs_invalid_complete_frame_then_distinguished() {
+    let mut full_wire = Vec::new();
+    write_packet_message(&mut full_wire, &PacketMessage::VideoPacket(sample_video_packet(1, 33_333, 32))).unwrap();
+
+    // 1. EOF de transport au milieu de l'en-tete de longueur (4 octets) -> Io(UnexpectedEof).
+    for cut in 1..4 {
+        let err = read_packet_message(&mut Cursor::new(&full_wire[..cut])).unwrap_err();
+        assert_eq!(
+            err,
+            PacketError::Io(std::io::ErrorKind::UnexpectedEof),
+            "EOF au milieu de l'en-tete (cut={cut}) doit renvoyer Io(UnexpectedEof)"
+        );
+    }
+
+    // 2. EOF de transport au milieu du corps d'une trame (tag, en-tete VideoPacket ou charge) -> Io(UnexpectedEof).
+    for cut in [4, 5, 16, full_wire.len() - 1] {
+        let err = read_packet_message(&mut Cursor::new(&full_wire[..cut])).unwrap_err();
+        assert_eq!(
+            err,
+            PacketError::Io(std::io::ErrorKind::UnexpectedEof),
+            "EOF au milieu de la trame (cut={cut}) doit renvoyer Io(UnexpectedEof)"
+        );
+    }
+
+    // 3. Trame recue en entier mais structurellement tronquee (longueur declaree < min_len ou
+    //    data_len interne > charge restante) -> PacketError::Truncated (-> CorruptMedia).
+    let mut short_video_wire = Vec::new();
+    let short_payload = [PacketKind::VideoPacket.to_wire(), 0, 0, 0, 1];
+    short_video_wire.extend_from_slice(&(short_payload.len() as u32).to_le_bytes());
+    short_video_wire.extend_from_slice(&short_payload);
+    let err_short = read_packet_message(&mut Cursor::new(&short_video_wire)).unwrap_err();
+    assert_eq!(err_short, PacketError::Truncated);
+    assert_eq!(err_short.to_error_code(), ErrorCode::CorruptMedia);
+
+    // Charge VideoPacket complete sur le fil, mais champ interne data_len > expected_data_len.
+    let mut inconsistent_wire = full_wire.clone();
+    // 4 (frame_len) + 1 (tag) + 4 (epoch) + 8 (pts) + 8 (dts) + 1 (flags) = offset 26 pour data_len.
+    inconsistent_wire[26..30].copy_from_slice(&64u32.to_le_bytes());
+    let err_inconsistent = read_packet_message(&mut Cursor::new(&inconsistent_wire)).unwrap_err();
+    assert_eq!(err_inconsistent, PacketError::Truncated);
+    assert_eq!(err_inconsistent.to_error_code(), ErrorCode::CorruptMedia);
+}

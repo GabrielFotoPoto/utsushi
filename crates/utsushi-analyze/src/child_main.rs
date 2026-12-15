@@ -30,12 +30,20 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let mut args = std::env::args_os().skip(1);
-    let demux_stream = match (args.next(), args.next()) {
-        (None, None) => false,
-        (Some(flag), None) if flag == "--demux-stream" => true,
+    let mode = match (args.next(), args.next(), args.next(), args.next()) {
+        (None, None, None, None) => None,
+        (Some(flag), None, None, None) if flag == "--demux-stream" => Some(None),
+        (Some(flag), Some(pipe_flag), Some(pipe_val), None)
+            if flag == "--demux-stream" && pipe_flag == "--packet-pipe" =>
+        {
+            let Ok(val) = pipe_val.to_string_lossy().parse::<u64>() else {
+                return ExitCode::from(2);
+            };
+            Some(Some(val))
+        }
         _ => return ExitCode::from(2),
     };
-    if demux_stream
+    if mode.is_some()
         && (!matches!(child_side::is_confined_in_profile(&AppContainerProfile::ANALYZE), Ok(true))
             || !matches!(child_side::current_policies(), Ok(p) if p == Policies::STRICT))
     {
@@ -44,15 +52,25 @@ fn main() -> std::process::ExitCode {
         // Low IL 0x1000, Policies::STRICT ; jamais autodéclaré).
         return ExitCode::from(4);
     }
-    let served = if demux_stream {
-        utsushi_analyze::serve_demux_stdio(
+    let served = match mode {
+        Some(Some(pipe_handle)) => match child_side::take_handed_pipe_duplex(pipe_handle) {
+            Ok((pkt_in, pkt_out)) => utsushi_analyze::serve_demux_stream(
+                io::stdin(),
+                io::stdout(),
+                pkt_in,
+                pkt_out,
+                utsushi_analyze::DemuxStreamConfig::default(),
+                child_side::take_handed_file,
+            ),
+            Err(_) => return ExitCode::from(3),
+        },
+        Some(None) => utsushi_analyze::serve_demux_stdio(
             io::stdin(),
             io::stdout(),
             utsushi_analyze::DemuxStreamConfig::default(),
             child_side::take_handed_file,
-        )
-    } else {
-        utsushi_analyze::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), child_side::take_handed_file)
+        ),
+        None => utsushi_analyze::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), child_side::take_handed_file),
     };
     match served {
         Ok(()) => ExitCode::SUCCESS,

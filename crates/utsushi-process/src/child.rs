@@ -22,6 +22,7 @@ use crate::appcontainer::{AppContainerProfile, TokenInfo};
 use crate::failure::Failure;
 use crate::job::Job;
 use crate::launch::{self, ChildSpec, Confinement, Policies, SpawnError};
+use crate::pipe::DuplexPipeEnd;
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
 /// Messages en attente d'écriture vers un fils. Les commandes sont rares (un `FrameRelease` par image) :
@@ -118,6 +119,248 @@ impl Supervisor {
             from_child: Some(launched.from_child),
             stopped: false,
         })
+    }
+
+    /// Lance `utsushi-analyze-child --demux-stream` confiné sous AppContainer `utsushi.analyze` et
+    /// `Policies::STRICT`, relié directement à `utsushi-decode --packet-ipc` par `packet_pipe` (#16).
+    pub fn spawn_demux_stream(
+        &self,
+        exe: PathBuf,
+        packet_pipe: &DuplexPipeEnd,
+        timeouts: Timeouts,
+    ) -> Result<DemuxChild, SpawnError> {
+        let spec = ChildSpec {
+            exe,
+            args: vec!["--demux-stream".into()],
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+        };
+        let launched = launch::launch_with_extra_pipe(&self.job, &spec, Some(packet_pipe))?;
+        let (events_tx, events) = mpsc::channel();
+        let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        thread::spawn(move || read_loop(launched.from_child, events_tx));
+        thread::spawn(move || write_loop(launched.to_child, outbox_rx));
+
+        let mut child = DemuxChild {
+            process: launched.process,
+            pid: launched.pid,
+            state: DemuxState::AwaitHello,
+            epoch: 0,
+            deadline: Some((Instant::now() + timeouts.handshake, Failure::HandshakeTimeout)),
+            timeouts,
+            events,
+            outbox,
+            remote_file: None,
+            failure: None,
+            stopped: false,
+        };
+        if child.send_raw(&Message::Hello { role: Role::Main }).is_err() {
+            child.stop();
+            return Err(SpawnError::HandshakeFailed);
+        }
+        Ok(child)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemuxState {
+    AwaitHello,
+    Idle,
+    AwaitProbe,
+    Streaming,
+    Closed,
+}
+
+/// Processus `utsushi-analyze-child --demux-stream` supervisé (F.2d.3, #16).
+///
+/// Dialogue en `utsushi-ipc` v3 sur ses tubes de contrôle (`Hello`, `Open`, `Probe`, `Seek`, `Error`)
+/// tandis que les paquets vidéo compressés et `Credit` v1 transitent directement vers/depuis
+/// `utsushi-decode --packet-ipc` par le tube OS duplex hérité.
+#[derive(Debug)]
+pub struct DemuxChild {
+    process: OwnedHandle,
+    pid: u32,
+    state: DemuxState,
+    epoch: u32,
+    deadline: Option<(Instant, Failure)>,
+    timeouts: Timeouts,
+    events: Receiver<ReaderEvent>,
+    outbox: SyncSender<Vec<u8>>,
+    remote_file: Option<u64>,
+    failure: Option<Failure>,
+    stopped: bool,
+}
+
+impl DemuxChild {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.failure.is_none() && !self.stopped
+    }
+
+    /// Indique si le processus OS est déjà terminé (même si son événement `Failed` n'a pas encore
+    /// été consommé sur le canal de contrôle).
+    pub fn has_exited(&self) -> bool {
+        !self.is_running() || launch::wait_exited(&self.process, 0)
+    }
+
+    pub fn inspect_token(&self) -> io::Result<TokenInfo> {
+        launch::inspect_token(&self.process)
+    }
+
+    pub fn matches_profile(&self, profile: &AppContainerProfile) -> io::Result<bool> {
+        launch::matches_profile(&self.process, profile)
+    }
+
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    /// Duplique `file` en lecture seule (C14) et envoie `Open` au démultiplexeur.
+    pub fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.remote_file.is_some() {
+            return Err(SendError::Refused(IpcError::DifferentFile));
+        }
+        if self.state != DemuxState::Idle {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state: State::Idle }));
+        }
+        Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
+        let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        self.send_raw(&Message::Open { epoch, file_handle: handle, start_us })?;
+        self.remote_file = Some(handle);
+        self.epoch = epoch;
+        self.state = DemuxState::AwaitProbe;
+        self.deadline = Some((Instant::now() + self.timeouts.probe, Failure::ProbeTimeout));
+        Ok(())
+    }
+
+    /// Demande un repositionnement du démultiplexeur vers `target_us` sous une époque strictement croissante.
+    pub fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.state != DemuxState::Streaming {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Seek, state: State::Idle }));
+        }
+        if epoch <= self.epoch {
+            return Err(SendError::Refused(IpcError::EpochNotIncreasing { current: self.epoch, got: epoch }));
+        }
+        let msg = Message::Seek { epoch, mode, target_us };
+        msg.validate().map_err(SendError::Refused)?;
+        self.send_raw(&msg)?;
+        self.epoch = epoch;
+        Ok(())
+    }
+
+    pub fn next_event(&mut self, wait: Duration) -> Option<Event> {
+        let limit = Instant::now() + wait;
+        loop {
+            if !self.is_running() {
+                return None;
+            }
+            let now = Instant::now();
+            if let Some((at, ref failure)) = self.deadline
+                && now >= at
+            {
+                let f = failure.clone();
+                return Some(Event::Failed(self.fail(f)));
+            }
+            let until = self.deadline.as_ref().map_or(limit, |(at, _)| (*at).min(limit));
+            match self.events.recv_timeout(until.saturating_duration_since(now)) {
+                Ok(ReaderEvent::Message(msg, _)) => match self.handle_message(msg) {
+                    Ok(ev) => return Some(ev),
+                    Err(failure) => return Some(Event::Failed(self.fail(failure))),
+                },
+                Ok(ReaderEvent::Broken(error)) if !matches!(error, IpcError::Io(_)) => {
+                    return Some(Event::Failed(self.fail(Failure::Ipc(error))));
+                }
+                Ok(ReaderEvent::Broken(_) | ReaderEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                    return Some(Event::Failed(self.lost()));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= limit {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.is_running() {
+            self.state = DemuxState::Closed;
+            self.deadline = None;
+            launch::terminate(&self.process, KILL_WAIT_MS);
+        }
+        self.stopped = true;
+    }
+
+    fn handle_message(&mut self, msg: Message) -> Result<Event, Failure> {
+        msg.validate().map_err(Failure::Ipc)?;
+        match msg {
+            Message::Error { code } => Err(Failure::Reported(code)),
+            Message::Hello { role } if self.state == DemuxState::AwaitHello => {
+                if role != Role::Analyze {
+                    return Err(Failure::Ipc(IpcError::RoleMismatch));
+                }
+                self.state = DemuxState::Idle;
+                self.deadline = None;
+                Ok(Event::Message(Message::Hello { role }))
+            }
+            Message::Probe(info) if self.state == DemuxState::AwaitProbe => {
+                self.state = DemuxState::Streaming;
+                self.deadline = None;
+                Ok(Event::Message(Message::Probe(info)))
+            }
+            other => Err(Failure::Ipc(IpcError::OutOfSequence { message: other.kind(), state: State::Idle })),
+        }
+    }
+
+    fn send_raw(&mut self, msg: &Message) -> Result<(), SendError> {
+        let mut frame = Vec::new();
+        encode_frame(msg, &mut frame).map_err(SendError::Refused)?;
+        match self.outbox.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(SendError::Dead(self.fail(Failure::Overloaded))),
+            Err(TrySendError::Disconnected(_)) => Err(SendError::Dead(self.lost())),
+        }
+    }
+
+    fn check_running(&self) -> Result<(), SendError> {
+        match &self.failure {
+            Some(failure) => Err(SendError::Dead(failure.clone())),
+            None if self.stopped => Err(SendError::Dead(Failure::Lost)),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, failure: Failure) -> Failure {
+        self.state = DemuxState::Closed;
+        self.deadline = None;
+        launch::terminate(&self.process, KILL_WAIT_MS);
+        self.failure = Some(failure.clone());
+        failure
+    }
+
+    fn lost(&mut self) -> Failure {
+        let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
+        let failure = if self.state == DemuxState::AwaitHello && code != Some(2) {
+            Failure::IncompatibleHandshake(code)
+        } else {
+            match code {
+                Some(code) => Failure::Exited(code),
+                None => Failure::Lost,
+            }
+        };
+        self.fail(failure)
+    }
+}
+
+impl Drop for DemuxChild {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -272,6 +515,12 @@ impl Child {
         self.failure.is_none() && !self.stopped
     }
 
+    /// Indique si le processus OS est déjà terminé (même si son événement `Failed` n'a pas encore
+    /// été consommé sur le canal de contrôle).
+    pub fn has_exited(&self) -> bool {
+        !self.is_running() || launch::wait_exited(&self.process, 0)
+    }
+
     /// `true` si la poignée OS du processus fils est signalée (fin réelle du processus) avant `wait`.
     pub fn wait_exited(&self, wait: Duration) -> bool {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
@@ -306,6 +555,28 @@ impl Child {
         }
         Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
         let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        let sent = self.send(Message::Open { epoch, file_handle: handle, start_us });
+        if sent.is_ok() {
+            self.remote_file = Some(handle);
+        }
+        sent
+    }
+
+    /// Premier `Open` pour le canal de paquets v1 (`--packet-ipc`, CF2d.3-4) : vérifie que `pipe`
+    /// est bien un tube OS (`FILE_TYPE_PIPE`), duplique la poignée en mode duplex lecture/écriture
+    /// dans le fils (`utsushi-decode` peut ainsi émettre `Hello(Decode)` et `Credit` sur la voie
+    /// retour), puis envoie `Open`. `Child::open` reste strictement en lecture seule pour les fichiers (C14).
+    pub fn open_pipe_duplex(&mut self, pipe: &DuplexPipeEnd, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.remote_file.is_some() {
+            return Err(SendError::Refused(IpcError::DifferentFile));
+        }
+        let state = self.session.state();
+        if state != State::Idle {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state }));
+        }
+        Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
+        let handle = launch::duplicate_pipe_duplex(pipe, &self.process).map_err(SendError::Handoff)?;
         let sent = self.send(Message::Open { epoch, file_handle: handle, start_us });
         if sent.is_ok() {
             self.remote_file = Some(handle);

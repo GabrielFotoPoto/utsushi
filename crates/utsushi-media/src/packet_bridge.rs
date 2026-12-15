@@ -27,7 +27,6 @@ use crate::annexb::{CodecConfig, HevcOpenGopFilter};
 use crate::decoder::{Exit, POOL_SLOTS, discard_threshold};
 use crate::error::Fail;
 use crate::gpu::Gpu;
-use crate::handle_stream::take_handed_pipe;
 use crate::mft::MftDecoder;
 
 /// Configuration du pont v1 <-> v3.
@@ -49,6 +48,28 @@ struct QueuedPacket {
     bytes: usize,
     received_at: Instant,
 }
+
+/// Indique si une erreur du lecteur de paquets correspond à la fermeture ou la rupture du canal
+/// par le pair (sans trame invalide reçue), distincte d'une corruption du média (CF2d.3-3).
+fn is_peer_channel_closed(err: &PacketError) -> bool {
+    matches!(
+        err,
+        PacketError::Closed
+            | PacketError::Io(
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
+fn is_counted_packet(msg: &PacketMessage) -> bool {
+    matches!(msg, PacketMessage::StreamInit(_) | PacketMessage::VideoPacket(_))
+}
+
+/// Borne stricte sur les trames de contrôle v1 (`Hello`, `Cancel`, `Eos`, `Error`) en attente en file.
+const MAX_CONTROL_QUEUE_ITEMS: usize = 8;
 
 fn packet_message_epoch(msg: &PacketMessage) -> Option<u32> {
     match msg {
@@ -130,13 +151,23 @@ fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<Bri
                     } else if matches!(msg, PacketMessage::Cancel { .. }) {
                         nal_length_size = None;
                     }
+                    let counted = is_counted_packet(&msg);
                     let bytes = msg.queued_bytes();
                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     if st.stopped {
                         return;
                     }
-                    st.queued_items = st.queued_items.saturating_add(1);
-                    st.queued_bytes = st.queued_bytes.saturating_add(bytes);
+                    if counted {
+                        st.queued_items = st.queued_items.saturating_add(1);
+                        st.queued_bytes = st.queued_bytes.saturating_add(bytes);
+                    } else if st.packet_queue.len().saturating_sub(st.queued_items) >= MAX_CONTROL_QUEUE_ITEMS {
+                        st.packet_err = Some(PacketError::QueueLimitExceeded {
+                            queued_packets: st.packet_queue.len(),
+                            queued_bytes: st.queued_bytes,
+                        });
+                        shared.1.notify_one();
+                        return;
+                    }
                     st.packet_queue.push_back(QueuedPacket { msg, bytes, received_at: Instant::now() });
                     shared.1.notify_one();
                 }
@@ -200,8 +231,15 @@ where
     let shared = Arc::new((Mutex::new(BridgeShared::new()), Condvar::new()));
     spawn_control_reader(control_in, Arc::clone(&shared));
 
-    let mut bridge =
-        Bridge { config, control_out, shared: Arc::clone(&shared), injected_packet_in, packet_out, active: None };
+    let mut bridge = Bridge {
+        config,
+        control_out,
+        shared: Arc::clone(&shared),
+        injected_packet_in,
+        packet_out,
+        handed_packet_out: None,
+        active: None,
+    };
 
     let result = bridge.serve();
     shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
@@ -229,8 +267,13 @@ where
 /// arrive avant lui sur le tube de paquets v1 (les deux tubes OS sont indépendants).
 const FUTURE_EPOCH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Délai borné de silence sur le canal de paquets v1 lorsque le pont attend activement
-/// l'initialisation ou le paquet suivant (inférieur au garde-fou `NoFrame` de 20 s du principal).
+/// Délai borné de silence sur le canal de paquets v1 pendant l'initialisation (`open_session`) ou
+/// après un `Seek` (`awaiting_epoch_init`) : couvre le budget `probe` de 10 s du producteur réel
+/// (disque lent / antivirus / gros MKV) tout en restant strictement inférieur à `NoFrame` (20 s).
+const PACKET_INIT_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Délai borné de silence entre deux paquets vidéo v1 en lecture active (hors pause et hors init) :
+/// bien inférieur à `NoFrame` (20 s) pour détecter rapidement un canal muet.
 const PACKET_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 struct DeferredStreamInit {
@@ -349,6 +392,7 @@ struct Bridge<'a, W: Write, PI: Read + Send + 'static, PO: Write + Send + 'stati
     shared: Arc<(Mutex<BridgeShared>, Condvar)>,
     injected_packet_in: Option<PI>,
     packet_out: Option<PO>,
+    handed_packet_out: Option<utsushi_process::DuplexPipeWriter>,
     active: Option<ActiveBridge>,
 }
 
@@ -358,7 +402,10 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
     }
 
     fn send_packet_back(&mut self, msg: &PacketMessage) {
-        if let Some(out) = self.packet_out.as_mut() {
+        if let Some(out) = self.handed_packet_out.as_mut() {
+            let _ = write_packet_message(out, msg);
+            let _ = out.flush();
+        } else if let Some(out) = self.packet_out.as_mut() {
             let _ = write_packet_message(out, msg);
             let _ = out.flush();
         }
@@ -413,15 +460,19 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 NextAction::RetryPacket => self.retry_pending_packet()?,
                 NextAction::Packet(queued) => self.handle_packet(queued)?,
                 NextAction::PacketErr(err) => {
+                    if is_peer_channel_closed(&err) {
+                        return Err(Exit::PrincipalGone);
+                    }
                     let code = err.to_error_code();
                     self.send_packet_back(&PacketMessage::Error { code });
                     return Err(Fail::new(code, "packet read").into());
                 }
                 NextAction::PacketEof => {
-                    // Si le flux paquets se ferme avant Eos sur une époque active, on signale une erreur.
+                    // Fermeture prématurée du canal paquets sans Eos ni Cancel (pair mort / tube
+                    // fermé par l'OS avant la fin de processus) : ne pas attribuer au média (CF2d.3-3).
                     let need_eos = self.active.as_ref().is_some_and(|a| !a.eos_received);
                     if need_eos {
-                        return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before eos").into());
+                        return Err(Exit::PrincipalGone);
                     }
                 }
                 NextAction::PacketTimeout => {
@@ -439,8 +490,10 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         if let Some(packet_in) = self.injected_packet_in.take() {
             spawn_packet_reader(packet_in, Arc::clone(&self.shared));
         } else {
-            let pipe_file = take_handed_pipe(file_handle)?;
-            spawn_packet_reader(pipe_file, Arc::clone(&self.shared));
+            let (pkt_in, pkt_out) = utsushi_process::child_side::take_handed_pipe_duplex(file_handle)
+                .map_err(|_| Fail::new(ErrorCode::OpenFailed, "pipe handle refused"))?;
+            spawn_packet_reader(pkt_in, Arc::clone(&self.shared));
+            self.handed_packet_out = Some(pkt_out);
         }
 
         let gpu = Gpu::new(self.config.luid)?;
@@ -460,18 +513,20 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         break NextAction::PacketErr(err);
                     }
                     if let Some(queued) = st.packet_queue.pop_front() {
-                        st.queued_items = st.queued_items.saturating_sub(1);
-                        st.queued_bytes = st.queued_bytes.saturating_sub(queued.bytes);
+                        if is_counted_packet(&queued.msg) {
+                            st.queued_items = st.queued_items.saturating_sub(1);
+                            st.queued_bytes = st.queued_bytes.saturating_sub(queued.bytes);
+                        }
                         break NextAction::Packet(queued);
                     }
                     if st.packet_eof {
                         break NextAction::PacketEof;
                     }
                     let elapsed = init_idle_since.elapsed();
-                    if elapsed >= PACKET_IDLE_TIMEOUT {
+                    if elapsed >= PACKET_INIT_IDLE_TIMEOUT {
                         break NextAction::PacketTimeout;
                     }
-                    let remaining = PACKET_IDLE_TIMEOUT.saturating_sub(elapsed);
+                    let remaining = PACKET_INIT_IDLE_TIMEOUT.saturating_sub(elapsed);
                     let (guard, _) = self.shared.1.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
                     st = guard;
                 }
@@ -485,12 +540,16 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     return Err(Fail::new(ErrorCode::Internal, "control before pool init").into());
                 }
                 NextAction::PacketErr(err) => {
+                    if is_peer_channel_closed(&err) {
+                        return Err(Exit::PrincipalGone);
+                    }
                     let code = err.to_error_code();
                     self.send_packet_back(&PacketMessage::Error { code });
                     return Err(Fail::new(code, "packet init read").into());
                 }
                 NextAction::PacketEof => {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before init").into());
+                    // Fermeture prématurée du canal paquets avant StreamInit : pair parti, pas CorruptMedia.
+                    return Err(Exit::PrincipalGone);
                 }
                 NextAction::PacketTimeout => {
                     self.send_packet_back(&PacketMessage::Error { code: ErrorCode::CorruptMedia });
@@ -594,7 +653,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             }
 
             let mut future_since: Option<Instant> = None;
-            let mut idle_since: Option<Instant> = None;
+            let mut idle_wait: Option<(Instant, Duration)> = None;
 
             if let Some(active) = self.active.as_mut() {
                 // Démarre le délai d'époque future dès l'arrivée du message en file, quel que soit
@@ -636,7 +695,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         // Un StreamInit d'époque future reste retenu dans `deferred_init` : on garde
                         // son comptage dans la borne de file (64 trames / 32 Mio) jusqu'au `Seek`.
                         let defer = matches!(&queued.msg, PacketMessage::StreamInit(init) if init.epoch > active.epoch);
-                        if !defer {
+                        if !defer && is_counted_packet(&queued.msg) {
                             st.queued_items = st.queued_items.saturating_sub(1);
                             st.queued_bytes = st.queued_bytes.saturating_sub(queued.bytes);
                         }
@@ -647,10 +706,11 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         return NextAction::PacketEof;
                     }
                     let since = *active.packet_wait_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= PACKET_IDLE_TIMEOUT {
+                    let limit = if active.awaiting_epoch_init { PACKET_INIT_IDLE_TIMEOUT } else { PACKET_IDLE_TIMEOUT };
+                    if since.elapsed() >= limit {
                         return NextAction::PacketTimeout;
                     }
-                    idle_since = Some(since);
+                    idle_wait = Some((since, limit));
                 } else {
                     active.packet_wait_since = None;
                 }
@@ -658,7 +718,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
 
             let wait_for = [
                 future_since.map(|s| FUTURE_EPOCH_TIMEOUT.saturating_sub(s.elapsed())),
-                idle_since.map(|s| PACKET_IDLE_TIMEOUT.saturating_sub(s.elapsed())),
+                idle_wait.map(|(s, limit)| limit.saturating_sub(s.elapsed())),
             ]
             .into_iter()
             .flatten()
@@ -719,13 +779,28 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         }
                     }
                 };
-                if let Some(released_bytes) = released_deferred_bytes {
+                let (free_items, free_bytes) = {
                     let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.queued_items = st.queued_items.saturating_sub(1);
-                    st.queued_bytes = st.queued_bytes.saturating_sub(released_bytes);
-                }
+                    if let Some(released_bytes) = released_deferred_bytes {
+                        st.queued_items = st.queued_items.saturating_sub(1);
+                        st.queued_bytes = st.queued_bytes.saturating_sub(released_bytes);
+                    }
+                    (
+                        MAX_PACKET_QUEUE_ITEMS.saturating_sub(st.queued_items),
+                        MAX_PACKET_QUEUE_BYTES.saturating_sub(st.queued_bytes),
+                    )
+                };
                 if let Some((ep, bytes)) = credit_to_send {
                     self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
+                }
+                // Ouvre la fenêtre de crédits de la nouvelle époque pour le producteur réel
+                // (`demux_stream` remet son crédit à 0 sur `Seek`, sans dépasser la capacité libre).
+                if free_items > 0 && free_bytes > 0 {
+                    self.send_packet_back(&PacketMessage::Credit {
+                        epoch,
+                        packets: free_items as u32,
+                        bytes: free_bytes as u32,
+                    });
                 }
                 Ok(())
             }

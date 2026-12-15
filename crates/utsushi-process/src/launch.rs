@@ -21,6 +21,7 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
@@ -37,6 +38,7 @@ use crate::appcontainer::{
     exe_readable_by_appcontainer, inspect_process_token, token_matches_appcontainer_profile,
 };
 use crate::job::Job;
+use crate::pipe::DuplexPipeEnd;
 
 /// Taille des tubes : bien plus que le plus gros message (260 octets), pour qu'un fils lent ne bloque
 /// pas le principal sur une écriture.
@@ -52,6 +54,8 @@ const MITIGATION_NO_REMOTE_IMAGES: u64 = 1 << 52;
 /// Droits donnés au fils sur le fichier : lire les données et les attributs (taille), attendre.
 /// Ni écriture, ni suppression, ni lecture des droits (C14).
 const FILE_READ_DATA: u32 = 0x0001;
+/// Droit d'écriture sur un tube OS duplex du canal de paquets v1 (jamais sur un fichier disque, C14).
+const FILE_WRITE_DATA: u32 = 0x0002;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
@@ -206,20 +210,29 @@ pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R)
 }
 
 pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
+    launch_with_extra_pipe(job, spec, None)
+}
+
+pub(crate) fn launch_with_extra_pipe(
+    job: &Job,
+    spec: &ChildSpec,
+    extra_pipe: Option<&DuplexPipeEnd>,
+) -> Result<Launched, SpawnError> {
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     {
         let fault = INJECTED_FAULT.with(std::cell::Cell::get);
-        launch_inner(job, spec, fault)
+        launch_inner(job, spec, extra_pipe, fault)
     }
     #[cfg(not(any(test, all(feature = "test-faults", debug_assertions))))]
     {
-        launch_inner(job, spec)
+        launch_inner(job, spec, extra_pipe)
     }
 }
 
 fn launch_inner(
     job: &Job,
     spec: &ChildSpec,
+    extra_pipe: Option<&DuplexPipeEnd>,
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))] fault: ConfinementFault,
 ) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
@@ -238,11 +251,43 @@ fn launch_inner(
         .keep_private(Side::Read)
         .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
 
+    let inherited_extra_pipe = if let Some(pipe) = extra_pipe {
+        if !pipe.is_pipe() {
+            return Err(SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: None });
+        }
+        let mut dup = HANDLE::default();
+        // SAFETY : duplique le tube duplex en copie héritable temporaire dans le processus courant ;
+        // fermé dès la fin de `launch_inner` après `CreateProcessW`.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                pipe.raw_handle(),
+                GetCurrentProcess(),
+                &mut dup,
+                FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                true,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+        }
+        .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: io::Error::from(e).raw_os_error() })?;
+        // SAFETY : `DuplicateHandle` a réussi ; propriété transférée à `OwnedHandle`.
+        Some(unsafe { OwnedHandle::from_raw_handle(dup.0) })
+    } else {
+        None
+    };
+
     let app = wide(spec.exe.as_os_str());
-    let mut command_line = wide_string(&command_line(&spec.exe, &spec.args));
+    let mut full_args = spec.args.clone();
+    // Les seules poignées héritées par le fils (C35) : `stdin`, `stdout`, et éventuellement le tube duplex v1.
+    let mut inherited = vec![to_child.read.as_handle(), from_child.write.as_handle()];
+    if let Some(extra) = &inherited_extra_pipe {
+        let raw_val = extra.as_raw_handle() as usize;
+        full_args.push("--packet-pipe".into());
+        full_args.push(raw_val.to_string());
+        inherited.push(HANDLE(extra.as_raw_handle()));
+    }
+    let mut command_line = wide_string(&command_line(&spec.exe, &full_args));
     let job_handle = job.raw();
-    // Les deux seules poignées héritées par le fils (C35).
-    let inherited = [to_child.read.as_handle(), from_child.write.as_handle()];
     let policy = mitigation_flags(spec.policies);
     let child_policy = if spec.policies.no_child_process { CHILD_PROCESS_RESTRICTED } else { 0 };
 
@@ -321,7 +366,7 @@ fn launch_inner(
     // `policy`, `sec_caps`) vit au-delà de `CreateProcessW` ; la taille passée est celle de la valeur.
     unsafe {
         attributes
-            .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(&inherited))
+            .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), inherited.len() * size_of::<HANDLE>())
             .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
         attributes
             .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const job_handle).cast(), size_of::<HANDLE>())
@@ -387,7 +432,7 @@ fn launch_inner(
     let (process, _thread) =
         unsafe { (OwnedHandle::from_raw_handle(info.hProcess.0), OwnedHandle::from_raw_handle(info.hThread.0)) };
     // Les extrémités du fils sont fermées chez le principal : un fils qui meurt ferme alors le tube.
-    drop((to_child.read, from_child.write));
+    drop((to_child.read, from_child.write, inherited_extra_pipe));
     Ok(Launched {
         process,
         pid: info.dwProcessId,
@@ -439,6 +484,37 @@ pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Res
             HANDLE(process.as_raw_handle()),
             &mut duplicate,
             FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(io::Error::from)?;
+    Ok(duplicate.0 as usize as u64)
+}
+
+/// Duplique une poignée de tube OS (`FILE_TYPE_PIPE`) dans `process` en mode duplex lecture/écriture
+/// sans héritage, pour le canal de paquets v1 (`--packet-ipc`, CF2d.3-4).
+///
+/// Refuse tout objet qui n'est pas un tube OS (`FILE_TYPE_PIPE`) afin de préserver l'invariant C14
+/// (`duplicate_read_only` reste l'unique voie pour les fichiers disque, strictement en lecture seule).
+pub(crate) fn duplicate_pipe_duplex(pipe: &DuplexPipeEnd, process: &OwnedHandle) -> io::Result<u64> {
+    duplicate_raw_pipe_duplex(pipe.raw_handle(), process)
+}
+
+fn duplicate_raw_pipe_duplex(handle: HANDLE, process: &OwnedHandle) -> io::Result<u64> {
+    // SAFETY : `GetFileType` n'a pas d'effet de bord.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut duplicate = HANDLE::default();
+    // SAFETY : `handle` est un tube OS valide et `process` dispose de `PROCESS_DUP_HANDLE`.
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle,
+            HANDLE(process.as_raw_handle()),
+            &mut duplicate,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             false,
             DUPLICATE_HANDLE_OPTIONS(0),
         )
@@ -763,5 +839,31 @@ mod tests {
         let err = classify_create_process_error(Some(DaclVerdict::Allowed), Some(denied));
         assert_eq!(err, SpawnError::LaunchFailed { stage: LaunchStage::CreateProcess, code: Some(denied) });
         assert_ne!(err, SpawnError::ExecutableUnreadableByAppContainer);
+    }
+
+    #[test]
+    fn cf2d3_4_duplicate_pipe_duplex_rejects_disk_file() {
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-duplex-reject-{}.bin", std::process::id()));
+        std::fs::write(&path, b"test").expect("write temp");
+        let file = File::open(&path).expect("open temp");
+        let mut self_proc = HANDLE::default();
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                &mut self_proc,
+                0,
+                false,
+                windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+            .expect("dup self");
+        }
+        let proc_owned = unsafe { OwnedHandle::from_raw_handle(self_proc.0) };
+        let err = duplicate_raw_pipe_duplex(HANDLE(file.as_raw_handle()), &proc_owned)
+            .expect_err("un fichier disque doit être refusé par duplicate_pipe_duplex (C14)");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

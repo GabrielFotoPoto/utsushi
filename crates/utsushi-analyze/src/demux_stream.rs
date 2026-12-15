@@ -341,8 +341,12 @@ where
 
     let pkt_shared = Arc::clone(&shared);
     let _pkt_reader = thread::spawn(move || {
+        let mut saw_decode_hello = false;
         loop {
             match read_packet_message(&mut packet_in) {
+                Ok(Some(PacketMessage::Hello { role: Role::Decode })) if !saw_decode_hello => {
+                    saw_decode_hello = true;
+                }
                 Ok(Some(PacketMessage::Credit { epoch, packets, bytes })) => {
                     let mut st = pkt_shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.add_credit(epoch, packets, bytes);

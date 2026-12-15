@@ -1712,7 +1712,8 @@ fn cf2d2_2_given_silent_v1_producer_in_confined_packet_ipc_when_awaiting_packets
         }
 
         // Consomme les trames produites et libère chaque slot ; le pont attend alors la suite sur v1.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Couvre `PACKET_INIT_IDLE_TIMEOUT` (12 s, > budget probe 10 s et < NoFrame 20 s).
+        let deadline = Instant::now() + Duration::from_secs(16);
         let mut got_reported_err = false;
         while Instant::now() < deadline {
             if let Some(ev) = child.next_event(Duration::from_millis(250)) {
@@ -1756,7 +1757,8 @@ fn cf2d2_2_given_silent_v1_producer_in_confined_packet_ipc_when_awaiting_packets
         child.open(&pipe_read_file, 1, 0).expect("Open");
         drop(pipe_read_file);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Couvre `PACKET_INIT_IDLE_TIMEOUT` (12 s, > budget probe 10 s et < NoFrame 20 s).
+        let deadline = Instant::now() + Duration::from_secs(16);
         let mut got_reported_err = false;
         while Instant::now() < deadline {
             if let Some(ev) = child.next_event(Duration::from_millis(250)) {
@@ -1872,7 +1874,9 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
 
         assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
         child.send(Message::Step { epoch: 1 }).expect("Step");
-        // Consomme l'unique image autorisée par Step puis reste en pause Step.
+        // Consomme l'unique image autorisée par Step puis prouve que la pause Step est effective :
+        // même avec des trames disponibles dans le tube et tous les slots libérés, aucune image
+        // supplémentaire n'est livrée avant l'injection de `StreamInit(99)`.
         match next_message(&mut child) {
             Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
                 child.fence_signaled(fence_val);
@@ -1880,6 +1884,25 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
             }
             other => panic!("FrameReady attendu après Step, reçu {other:?}"),
         }
+        // Drene les éventuelles trames déjà en transit dans le tube avant le traitement de `Step`,
+        // puis vérifie un silence stable (budget == 0) avant l'injection.
+        let quiet_target = Duration::from_millis(200);
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        let mut step_paused = false;
+        while Instant::now() < settle_deadline {
+            match child.next_event(quiet_target) {
+                None => {
+                    step_paused = true;
+                    break;
+                }
+                Some(Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. })) => {
+                    child.fence_signaled(fence_val);
+                    child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+                }
+                Some(other) => panic!("attente pause Step avant injection, reçu {other:?}"),
+            }
+        }
+        assert!(step_paused, "la pause Step (budget == 0) doit être effective avant l'injection de StreamInit(99)");
 
         // Envoie StreamInit(99) en pause Step ; aucun Seek(99) ne viendra.
         write_packet_message(&mut pipe_writer, &make_init(99)).unwrap();
@@ -1894,11 +1917,7 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
                         got_corrupt = true;
                         break;
                     }
-                    Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
-                        child.fence_signaled(fence_val);
-                        let _ = child.send(Message::FrameRelease { epoch: 1, slot, fence_val });
-                    }
-                    other => panic!("CorruptMedia attendu en pause Step, reçu {other:?}"),
+                    other => panic!("CorruptMedia attendu en pause Step (aucune FrameReady permise), reçu {other:?}"),
                 }
             }
         }
@@ -2044,4 +2063,466 @@ fn cf2d2_2_given_deferred_stream_init_when_64_more_packets_sent_then_limit_excee
     assert!(got_limit, "le StreamInit différé doit être compté dans la borne de 64 trames");
     child.stop();
     drop(pipe_writer);
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis"]
+fn cf2d3_4_packet_ipc_emits_hello_and_credits_over_duplex_pipe() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use utsushi_ipc::packet::{MAX_PACKET_QUEUE_BYTES, read_packet_message};
+    use utsushi_process::create_duplex_pipe;
+
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+    let staged = StagedDecodeBin::stage("ZZ-TEST-cf2d3-4-duplex");
+
+    // 90 trames H.264 (> 64 trames, fenêtre de crédits v1) pour prouver que le producteur doit
+    // attendre les `Credit` réels émis par `utsushi-decode --packet-ipc` sur le tube duplex.
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 90);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+    let (producer_end, decode_end) = create_duplex_pipe().expect("create_duplex_pipe");
+    let (mut prod_in, mut prod_out) = producer_end.split().expect("split producer pipe");
+
+    let mut child = spawn_confined_bridge(&staged, luid, None);
+    child.open_pipe_duplex(&decode_end, 1, 0).expect("open_pipe_duplex");
+    drop(decode_end);
+
+    struct CreditPool {
+        saw_hello: bool,
+        credit_packets: usize,
+        credit_bytes: usize,
+        total_credit_msgs: u32,
+        closed: bool,
+    }
+    let credits = Arc::new((
+        Mutex::new(CreditPool {
+            saw_hello: false,
+            credit_packets: MAX_PACKET_QUEUE_ITEMS,
+            credit_bytes: MAX_PACKET_QUEUE_BYTES,
+            total_credit_msgs: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let credits_reader = Arc::clone(&credits);
+    let reader_thread = thread::spawn(move || {
+        while let Ok(Some(msg)) = read_packet_message(&mut prod_in) {
+            let mut st = credits_reader.0.lock().unwrap();
+            match msg {
+                PacketMessage::Hello { role: Role::Decode } => {
+                    st.saw_hello = true;
+                    credits_reader.1.notify_all();
+                }
+                PacketMessage::Credit { packets, bytes, .. } => {
+                    st.credit_packets = st.credit_packets.saturating_add(packets as usize).min(MAX_PACKET_QUEUE_ITEMS);
+                    st.credit_bytes = st.credit_bytes.saturating_add(bytes as usize).min(MAX_PACKET_QUEUE_BYTES);
+                    st.total_credit_msgs = st.total_credit_msgs.saturating_add(1);
+                    credits_reader.1.notify_all();
+                }
+                _ => {}
+            }
+        }
+        let mut st = credits_reader.0.lock().unwrap();
+        st.closed = true;
+        credits_reader.1.notify_all();
+    });
+
+    let seek_trigger = Arc::new(AtomicBool::new(false));
+    let seek_sent_epoch2 = Arc::new(AtomicU32::new(0));
+    let credits_prod = Arc::clone(&credits);
+    let seek_trigger_prod = Arc::clone(&seek_trigger);
+    let seek_sent_prod = Arc::clone(&seek_sent_epoch2);
+
+    let producer_thread = thread::spawn(move || {
+        let wait_for_credit = |need_bytes: usize| -> bool {
+            // Couvre `PACKET_INIT_IDLE_TIMEOUT` (12 s, > budget probe 10 s et < NoFrame 20 s).
+            let deadline = Instant::now() + Duration::from_secs(16);
+            let mut st = credits_prod.0.lock().unwrap();
+            while !st.closed && (st.credit_packets == 0 || st.credit_bytes < need_bytes) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                let (guard, _) = credits_prod.1.wait_timeout(st, rem).unwrap();
+                st = guard;
+            }
+            if st.closed {
+                return false;
+            }
+            st.credit_packets -= 1;
+            st.credit_bytes -= need_bytes;
+            true
+        };
+
+        // 1. Attend Hello(Decode) réel avant ou en parallèle de l'envoi.
+        write_packet_message(&mut prod_out, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        let init1 = StreamInit {
+            epoch: 1,
+            codec: Codec::H264,
+            width: track.width,
+            height: track.height,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: Rotation::Deg0,
+            codec_private: track.codec_private.clone(),
+        };
+        let init1_msg = PacketMessage::StreamInit(init1);
+        assert!(wait_for_credit(init1_msg.queued_bytes()), "crédit initial StreamInit(1)");
+        write_packet_message(&mut prod_out, &init1_msg).unwrap();
+
+        // Envoie les 90 trames de l'époque 1 en respectant strictement la fenêtre de crédits.
+        for pkt in &track.samples {
+            let msg = PacketMessage::VideoPacket(pkt.clone());
+            assert!(wait_for_credit(msg.queued_bytes()), "attente de Credit réel bloquée sur époque 1");
+            write_packet_message(&mut prod_out, &msg).unwrap();
+            if seek_trigger_prod.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        // Attend que le principal déclenche le Seek(2) après avoir consommé > 64 trames.
+        let seek_deadline = Instant::now() + Duration::from_secs(10);
+        while !seek_trigger_prod.load(Ordering::Acquire) {
+            assert!(Instant::now() < seek_deadline, "timeout attente déclenchement Seek(2)");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Époque 2 après Seek : StreamInit(2) + 30 trames + Eos(2).
+        let init2 = StreamInit {
+            epoch: 2,
+            codec: Codec::H264,
+            width: track.width,
+            height: track.height,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: Rotation::Deg0,
+            codec_private: track.codec_private.clone(),
+        };
+        let init2_msg = PacketMessage::StreamInit(init2);
+        assert!(wait_for_credit(init2_msg.queued_bytes()), "crédit StreamInit(2)");
+        write_packet_message(&mut prod_out, &init2_msg).unwrap();
+        seek_sent_prod.store(2, Ordering::Release);
+
+        for pkt in track.samples.iter().take(30) {
+            let mut p2 = pkt.clone();
+            p2.epoch = 2;
+            let msg = PacketMessage::VideoPacket(p2);
+            assert!(wait_for_credit(msg.queued_bytes()), "attente de Credit réel bloquée sur époque 2");
+            write_packet_message(&mut prod_out, &msg).unwrap();
+        }
+        write_packet_message(&mut prod_out, &PacketMessage::Eos { epoch: 2 }).unwrap();
+        prod_out.flush().unwrap();
+    });
+
+    assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
+
+    // Consomme 70 trames (> 64) en époque 1, ce qui force l'émission réelle de Credit v1.
+    let mut epoch1_frames = 0usize;
+    while epoch1_frames < 70 {
+        match next_message(&mut child) {
+            Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
+                epoch1_frames += 1;
+                child.fence_signaled(fence_val);
+                child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease ep1");
+            }
+            other => panic!("FrameReady époque 1 attendu (#{epoch1_frames}), reçu {other:?}"),
+        }
+    }
+
+    // Déclenche Seek(2) côté décodeur et producteur.
+    child.seek(2, SeekMode::Precise, 0).expect("Seek(2)");
+    seek_trigger.store(true, Ordering::Release);
+
+    let mut epoch2_frames = 0usize;
+    let mut saw_eos2 = false;
+    while !saw_eos2 {
+        match next_message(&mut child) {
+            Message::FrameReady { epoch: 2, slot, fence_val, .. } => {
+                epoch2_frames += 1;
+                child.fence_signaled(fence_val);
+                child.send(Message::FrameRelease { epoch: 2, slot, fence_val }).expect("FrameRelease ep2");
+            }
+            Message::Eos { epoch: 2 } => {
+                saw_eos2 = true;
+            }
+            other => panic!("FrameReady/Eos époque 2 attendu, reçu {other:?}"),
+        }
+    }
+
+    producer_thread.join().expect("producer thread");
+    child.stop();
+    reader_thread.join().expect("reader thread");
+
+    let st = credits.0.lock().unwrap();
+    assert!(st.saw_hello, "CF2d.3-4 : utsushi-decode --packet-ipc doit émettre Hello(Decode) sur le tube duplex");
+    assert!(
+        st.total_credit_msgs >= 70,
+        "CF2d.3-4 : au moins 70 messages Credit attendus, reçu {}",
+        st.total_credit_msgs
+    );
+    assert!(epoch2_frames > 0, "CF2d.3-4 : au moins une image attendue après Seek(2)");
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d3_3_given_packet_pipe_eof_without_eos_then_bridge_exits_without_corrupt_media() {
+    use utsushi_media::decoder::Exit;
+
+    let luid = default_luid();
+
+    // Cas 1 : EOF prématuré avant StreamInit (le pair ferme le tube avant que l'OS ne signale sa fin).
+    {
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+        // Ferme le canal paquets sans Hello/StreamInit ni Eos/Cancel.
+        drop(pkt_w);
+
+        let reply = read_message(&mut reply_r).unwrap();
+        assert_eq!(reply, None, "EOF prématuré avant init ne doit pas émettre Message::Error (reçu {reply:?})");
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu avant init, reçu {res:?}");
+    }
+
+    // Cas 2 : EOF prématuré en cours de lecture après StreamInit, sans Eos ni Cancel.
+    {
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        write_packet_message(&mut pkt_w, &PacketMessage::VideoPacket(track.samples[0].clone())).unwrap();
+        let _ = pkt_w.flush();
+
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+        // Ferme le canal paquets sans Eos ni Cancel.
+        drop(pkt_w);
+
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            assert!(
+                !matches!(msg, Message::Error { .. }),
+                "EOF prématuré après StreamInit ne doit pas émettre Message::Error (reçu {msg:?})"
+            );
+        }
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu après StreamInit, reçu {res:?}");
+    }
+
+    // Cas 3 : tube cassé (`BrokenPipe`) sur le lecteur de paquets -> Exit::PrincipalGone, pas Error.
+    {
+        struct BrokenPipeReader;
+        impl std::io::Read for BrokenPipeReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+        }
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                BrokenPipeReader,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        let reply = read_message(&mut reply_r).unwrap();
+        assert_eq!(reply, None, "BrokenPipe ne doit pas émettre Message::Error (reçu {reply:?})");
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu sur BrokenPipe, reçu {res:?}");
+    }
+
+    // Cas 4 : EOF de transport au milieu d'une trame VideoPacket après StreamInit (fermeture du tube
+    // en cours d'écriture par le démultiplexeur tué) -> Exit::PrincipalGone, pas Message::Error.
+    {
+        use std::io::Write as _;
+
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        let _ = pkt_w.flush();
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+
+        // Écrit seulement la moitié d'une trame VideoPacket puis coupe le tube.
+        let mut partial_wire = Vec::new();
+        write_packet_message(&mut partial_wire, &PacketMessage::VideoPacket(track.samples[0].clone())).unwrap();
+        pkt_w.write_all(&partial_wire[..partial_wire.len() / 2]).unwrap();
+        let _ = pkt_w.flush();
+        drop(pkt_w);
+
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            assert!(
+                !matches!(msg, Message::Error { .. }),
+                "EOF au milieu d'une trame ne doit pas émettre Message::Error (reçu {msg:?})"
+            );
+        }
+        let res = bridge.join().expect("bridge join");
+        assert!(
+            matches!(res, Err(Exit::PrincipalGone)),
+            "Exit::PrincipalGone attendu sur EOF en cours de trame, reçu {res:?}"
+        );
+    }
+
+    // Cas 5 (contrôle négatif) : trame complète mais structurellement invalide après StreamInit
+    // -> le pont doit bien émettre Message::Error { code: CorruptMedia }.
+    {
+        use std::io::Write as _;
+
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        let _ = pkt_w.flush();
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+
+        // Trame complète sur le fil, mais trop courte pour contenir un en-tête VideoPacket.
+        let invalid_payload = [PacketKind::VideoPacket.to_wire(), 0, 0, 0, 1];
+        pkt_w.write_all(&(invalid_payload.len() as u32).to_le_bytes()).unwrap();
+        pkt_w.write_all(&invalid_payload).unwrap();
+        let _ = pkt_w.flush();
+
+        let mut saw_corrupt = false;
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            if matches!(msg, Message::Error { code: ErrorCode::CorruptMedia }) {
+                saw_corrupt = true;
+            }
+        }
+        assert!(saw_corrupt, "une vraie trame invalide complète doit remonter ErrorCode::CorruptMedia");
+        let res = bridge.join().expect("bridge join");
+        assert!(
+            matches!(res, Err(Exit::Failed(ref fail)) if fail.code == ErrorCode::CorruptMedia),
+            "Exit::Failed(CorruptMedia) attendu sur trame invalide, reçu {res:?}"
+        );
+    }
 }
