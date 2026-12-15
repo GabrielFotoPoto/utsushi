@@ -46,7 +46,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
-use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -602,6 +602,7 @@ fn query_system_package_path(package_full_name: &str) -> Option<PathBuf> {
 /// Retourne les composants normalisés de la vraie racine système `WindowsApps` via
 /// `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` (sans lire aucune variable d'environnement).
 fn system_windows_apps_components() -> Option<Vec<String>> {
+    let _com = ComMtaGuard::enter();
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
     let program_files = {
         let slice = unsafe { raw.as_wide() };
@@ -762,12 +763,39 @@ pub(crate) fn verify_mft_identity_with_store_dir(
     MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path }
 }
 
+/// Garde RAII COM MTA pour les appels WinRT/Shell qui peuvent tourner sur un thread sans `Runtime`.
+/// Sans ce compteur de référence MTA propre au thread, un autre thread qui appelle `CoUninitialize()`
+/// (ex. `Runtime::drop`) peut détruire l'appartement MTA du processus sous les pieds de `PackageManager`.
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        // SAFETY : `CoInitializeEx` est apparié avec `CoUninitialize` uniquement si le retour est
+        // `S_OK` ou `S_FALSE` (`is_ok()`). Si le thread est déjà en STA (`RPC_E_CHANGED_MODE`),
+        // COM reste actif sans désinitialisation à faire.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Self(init)
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY : défait exactement l'initialisation réussie dans `enter()`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Interroge Windows (`PackageManager`) pour vérifier qu'un paquet AppX de cette famille est
 /// réellement installé, signé `Store` ou `System` et édité par Microsoft.
 pub fn query_verified_appx_package(package_family_name: &str) -> Option<VerifiedAppxPackage> {
     if !ALLOWED_HEVC_APPX_FAMILIES.contains(&package_family_name) {
         return None;
     }
+    // Déclaré avant tout objet WinRT afin que `PackageManager` et ses itérateurs soient libérés
+    // avant `CoUninitialize()` (ordre inverse de déclaration).
+    let _com = ComMtaGuard::enter();
     let pm = PackageManager::new().ok()?;
     let empty_sid = HSTRING::new();
     let family = HSTRING::from(package_family_name);
@@ -2202,5 +2230,23 @@ mod tests {
                 "le Drop de RawGpuFrame doit libérer exactement sa référence IMFSample (pendant={during}, après={after})"
             );
         }
+    }
+
+    #[test]
+    fn query_verified_appx_package_survives_concurrent_runtime_drop() {
+        // Non-régression : un thread qui ouvre/ferme `Runtime` (CoInitializeEx/CoUninitialize MTA)
+        // en parallèle de `query_verified_appx_package` ne doit pas détruire le MTA sous `PackageManager`.
+        let t1 = std::thread::spawn(|| {
+            for _ in 0..8 {
+                let _rt = crate::Runtime::start().expect("MF runtime");
+            }
+        });
+        let t2 = std::thread::spawn(|| {
+            for _ in 0..8 {
+                let _ = ALLOWED_HEVC_APPX_FAMILIES.iter().find_map(|fam| query_verified_appx_package(fam));
+            }
+        });
+        t1.join().expect("thread Runtime");
+        t2.join().expect("thread PackageManager");
     }
 }
