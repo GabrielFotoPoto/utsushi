@@ -4564,6 +4564,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "utsushi-audio"
+version = "0.0.0"
+dependencies = [
+ "utsushi-audio",
+ "utsushi-ipc",
+ "utsushi-process",
+ "windows",
+]
+
+[[package]]
 name = "utsushi-fuzz"
 version = "0.0.0"
 dependencies = [

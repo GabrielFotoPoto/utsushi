@@ -45,6 +45,8 @@ impl AppContainerProfile {
     pub const ANALYZE: AppContainerProfile = AppContainerProfile(Cow::Borrowed("utsushi.analyze"));
     /// Profil dedie au processus de decodage (`utsushi-decode.exe`).
     pub const DECODE: AppContainerProfile = AppContainerProfile(Cow::Borrowed("utsushi.decode"));
+    /// Profil dedie au processus de decodage audio (`utsushi-audio.exe`, lot son S.1).
+    pub const AUDIO: AppContainerProfile = AppContainerProfile(Cow::Borrowed("utsushi.audio"));
 
     /// Valide et construit un nom de profil AppContainer (ASCII alphanumerique, `.`, `-`, `_` ;
     /// pas de separateur de chemin ni `..`).

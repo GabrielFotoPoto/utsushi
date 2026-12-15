@@ -1271,7 +1271,7 @@ fn parse_track_entry<R: Read + Seek>(
         Some(TRACK_TYPE_SUBTITLE) => TrackKind::Subtitle,
         _ => TrackKind::Other,
     };
-    let track_info = TrackInfo { kind, language: None, title: Title::sanitized("") };
+    let track_info = TrackInfo::basic(kind, None, Title::sanitized(""));
     if track_type != Some(TRACK_TYPE_VIDEO) {
         return Ok((track_info, None));
     }

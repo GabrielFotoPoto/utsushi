@@ -18,16 +18,16 @@ fn refuse(msg: &Message, champ: &'static str) {
 // ---- C44 : version exacte, sans négociation ---------------------------------------------------
 
 #[test]
-fn given_la_version_courante_when_on_la_lit_then_c_est_la_3() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+fn given_la_version_courante_when_on_la_lit_then_c_est_la_4() {
+    assert_eq!(PROTOCOL_VERSION, 4);
 }
 
-/// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 2, avant
-/// `StatsReply` et `container`) WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
+/// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 3)
+/// WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 2, 4, u16::MAX] {
-        for role in [1u8, 2, 3] {
+    for version in [0u16, 1, 2, 3, 5, u16::MAX] {
+        for role in [1u8, 2, 3, 4] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");
         }
@@ -91,6 +91,7 @@ fn sonde_forgee(pistes: u8, chapitres: u8, titre: &[u8]) -> Vec<u8> {
     for _ in 0..pistes {
         charge.extend_from_slice(&[2, b'f', b'r', b'a', titre.len() as u8]);
         charge.extend_from_slice(titre);
+        charge.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // codec, channels, sample_rate(4), default
     }
     charge.push(chapitres);
     for _ in 0..chapitres {
@@ -274,7 +275,7 @@ fn given_une_sonde_sans_video_when_encodee_puis_decodee_then_elle_est_acceptee_e
         container: Container::Mp4,
         duration_ms: 180_000,
         video: None,
-        tracks: vec![TrackInfo { kind: TrackKind::Audio, language: Some(*b"eng"), title: titre("") }],
+        tracks: vec![TrackInfo::basic(TrackKind::Audio, Some(*b"eng"), titre(""))],
         chapters: vec![],
     };
     let msg = Message::Probe(audio);
@@ -422,9 +423,9 @@ fn given_les_messages_reserves_when_encodes_puis_decodes_then_identiques_et_sans
 #[test]
 fn given_un_debit_video_inconnu_or_connu_when_encode_puis_decode_then_conserve() {
     for video_bitrate_bps in [0u32, 1, 2_500_000, u32::MAX] {
-        let msg = Message::StatsReply { epoch: 1, video_bitrate_bps };
+        let msg = Message::StatsReply { epoch: 1, video_bitrate_bps, audio_bitrate_bps: 0 };
         assert_eq!(decode_frame(&trame(&msg)[4..]).unwrap(), msg);
-        assert_eq!(trame(&msg).len(), 13);
+        assert_eq!(trame(&msg).len(), 17);
     }
 }
 

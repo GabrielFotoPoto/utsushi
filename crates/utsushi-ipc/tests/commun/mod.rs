@@ -4,8 +4,8 @@
 
 use utsushi_ipc::limits::*;
 use utsushi_ipc::{
-    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
-    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
+    AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
 };
 
 /// Générateur SplitMix64 : une graine, toujours la même suite (aucune dépendance).
@@ -85,8 +85,16 @@ pub fn exemple_sonde() -> ProbeInfo {
         duration_ms: 10_000,
         video: Some(exemple_video()),
         tracks: vec![
-            TrackInfo { kind: TrackKind::Video, language: None, title: titre("Image ZZ-TEST") },
-            TrackInfo { kind: TrackKind::Audio, language: Some(*b"fra"), title: titre("Stéréo") },
+            TrackInfo::basic(TrackKind::Video, None, titre("Image ZZ-TEST")),
+            TrackInfo {
+                kind: TrackKind::Audio,
+                language: Some(*b"fra"),
+                title: titre("Stéréo"),
+                codec: Codec::Aac,
+                channels: 2,
+                sample_rate: 48_000,
+                default: true,
+            },
         ],
         chapters: vec![ChapterInfo { start_ms: 0, title: titre("Début") }],
     }
@@ -99,9 +107,7 @@ pub fn sonde_pleine() -> ProbeInfo {
         container: Container::Mp4,
         duration_ms: MAX_DURATION_MS,
         video: Some(VideoInfo { sar: Sar::new(65535, 65535), rotation: Rotation::Deg270, ..exemple_video() }),
-        tracks: (0..MAX_TRACKS)
-            .map(|_| TrackInfo { kind: TrackKind::Subtitle, language: Some(*b"eng"), title: plein.clone() })
-            .collect(),
+        tracks: (0..MAX_TRACKS).map(|_| TrackInfo::basic(TrackKind::Subtitle, Some(*b"eng"), plein.clone())).collect(),
         chapters: (0..MAX_CHAPTERS as u64).map(|i| ChapterInfo { start_ms: i * 1000, title: plein.clone() }).collect(),
     }
 }
@@ -121,7 +127,18 @@ pub fn exemple(kind: Kind) -> Message {
         Kind::Step => Message::Step { epoch: 1 },
         Kind::Rate => Message::Rate { epoch: 1, rate_permille: 1000 },
         Kind::Stats => Message::Stats { epoch: 1 },
-        Kind::StatsReply => Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000 },
+        Kind::StatsReply => Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000, audio_bitrate_bps: 192_000 },
+        Kind::AudioRingInit => Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 0x333,
+            capacity_bytes: 65_536,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "synth-pcm".into(),
+        }),
+        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: 1, track_index: 0 },
+        Kind::AudioBlockReady => Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 },
+        Kind::AudioBlockRelease => Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 },
     }
 }
 
@@ -216,12 +233,24 @@ pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
         rotation: rng.pick(Rotation::ALL),
     });
     let tracks = (0..rng.below(MAX_TRACKS as u64 + 1))
-        .map(|_| TrackInfo {
-            kind: rng.pick(TrackKind::ALL),
-            language: rng
-                .coin()
-                .then(|| [b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8]),
-            title: titre_aleatoire(rng),
+        .map(|_| {
+            let channels = rng.below(u64::from(MAX_AUDIO_CHANNELS) + 1) as u8;
+            let sample_rate = if rng.coin() {
+                0
+            } else {
+                rng.range(u64::from(MIN_AUDIO_SAMPLE_RATE), u64::from(MAX_AUDIO_SAMPLE_RATE)) as u32
+            };
+            TrackInfo {
+                kind: rng.pick(TrackKind::ALL),
+                language: rng
+                    .coin()
+                    .then(|| [b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8]),
+                title: titre_aleatoire(rng),
+                codec: rng.pick(Codec::ALL),
+                channels,
+                sample_rate,
+                default: rng.coin(),
+            }
         })
         .collect();
     let mut debut = 0;

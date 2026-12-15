@@ -774,7 +774,7 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
         let mut got_stats = false;
         while !got_stats {
             match next_message(&mut child) {
-                Message::StatsReply { epoch: 1, video_bitrate_bps } => {
+                Message::StatsReply { epoch: 1, video_bitrate_bps, .. } => {
                     assert_eq!(video_bitrate_bps, 0, "C75 : débit inconnu sur MKV/MOV = 0");
                     got_stats = true;
                 }
@@ -844,7 +844,10 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
         // 6. Step après Eos : sans effet ni erreur (C67) ; Stats après Eos : 0
         child.send(Message::Step { epoch: 2 }).expect("Step après Eos");
         child.send(Message::Stats { epoch: 2 }).expect("Stats après Eos");
-        assert_eq!(next_message(&mut child), Message::StatsReply { epoch: 2, video_bitrate_bps: 0 });
+        assert_eq!(
+            next_message(&mut child),
+            Message::StatsReply { epoch: 2, video_bitrate_bps: 0, audio_bitrate_bps: 0 }
+        );
 
         // 7. Seek Keyframe à 2 s (époque 3)
         child.seek(3, SeekMode::Keyframe, 2_000_000).expect("Seek Keyframe 2s");

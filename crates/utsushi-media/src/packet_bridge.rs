@@ -824,7 +824,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     return Err(Fail::new(ErrorCode::Internal, "stats epoch mismatch").into());
                 }
                 // C75 / décision Q2 du 2026-12-15 : débit inconnu sur MKV/MOV = 0.
-                self.send_control(&Message::StatsReply { epoch, video_bitrate_bps: 0 })
+                self.send_control(&Message::StatsReply { epoch, video_bitrate_bps: 0, audio_bitrate_bps: 0 })
             }
             Message::FrameRelease { epoch, slot, fence_val } => {
                 let Some(active) = self.active.as_mut() else {

@@ -77,7 +77,7 @@ impl Watchdog {
                 self.stepping = false;
                 match self.peer {
                     Peer::Analyze => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
-                    Peer::Decode => self.arm(now, self.timeouts.frame, Failure::NoFrame),
+                    Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
                 }
             }
             Trigger::Sent(Message::Step { .. }) => {
@@ -96,6 +96,11 @@ impl Watchdog {
                 self.rearm_for_frames(session, now);
             }
             Trigger::Received(Message::PoolInit(_)) => self.rearm_for_frames(session, now),
+            Trigger::Received(Message::AudioRingInit(_) | Message::AudioBlockReady { .. }) => {
+                if session.state() == State::Streaming {
+                    self.arm(now, self.timeouts.frame, Failure::NoFrame);
+                }
+            }
             Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
                 self.phase = None;

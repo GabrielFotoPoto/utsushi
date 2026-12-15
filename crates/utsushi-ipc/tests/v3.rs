@@ -10,13 +10,13 @@ fn lire(octets: &[u8]) -> Result<Option<Message>, IpcError> {
 }
 
 #[test]
-fn given_la_version_courante_when_on_la_lit_then_c_est_la_3() {
-    assert_eq!(PROTOCOL_VERSION, 3);
-    for version in [0u16, 1, 2, 4, u16::MAX] {
+fn given_la_version_courante_when_on_la_lit_then_c_est_la_4() {
+    assert_eq!(PROTOCOL_VERSION, 4);
+    for version in [0u16, 1, 2, 3, 5, u16::MAX] {
         let frame = trame_brute(1, &charge_hello(version, 2));
         assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}");
     }
-    let frame = trame_brute(1, &charge_hello(3, 2));
+    let frame = trame_brute(1, &charge_hello(4, 2));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Analyze })));
 }
 

@@ -134,7 +134,7 @@ mod tests {
             sar: None,
             rotation: Rotation::Deg0,
         });
-        let track = TrackInfo { kind: TrackKind::Video, language: None, title: Title::default() };
+        let track = TrackInfo::basic(TrackKind::Video, None, Title::default());
         ProbeInfo {
             container: Container::Mp4,
             duration_ms: 10_000,
