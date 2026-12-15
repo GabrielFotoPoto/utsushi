@@ -400,3 +400,111 @@ fn given_ebml_with_over_2048_metadata_elements_when_probed_then_rejected_with_li
     assert_eq!(err, ProbeError::TooManyBoxes);
     assert_eq!(err.code(), ErrorCode::LimitExceeded);
 }
+
+/// Construit un bloc `Cues` (0x1C53BB6B) déclarant 9 Mio (> `MAX_INDEX_BYTES`).
+fn hostile_oversized_cues() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B]);
+    let nine_mib: u32 = 9 * 1024 * 1024;
+    let vint4 = 0x1000_0000u32 | nine_mib;
+    out.extend_from_slice(&vint4.to_be_bytes());
+    out.extend_from_slice(&[0u8; 32]);
+    out
+}
+
+#[test]
+fn given_mkv_with_hostile_cues_after_16_and_2500_clusters_without_seekhead_when_probed_then_rejected() {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00];
+    for count in [16usize, 2_500usize] {
+        let mut data = ebml_header(b"matroska");
+        data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        for _ in 0..count {
+            data.extend_from_slice(&cluster);
+        }
+        data.extend_from_slice(&hostile_oversized_cues());
+
+        let start = Instant::now();
+        let err = sonde(&data).unwrap_err();
+        assert!(
+            start.elapsed() <= Duration::from_millis(100),
+            "trop lent pour {count} clusters : {:?}",
+            start.elapsed()
+        );
+        assert_eq!(err, ProbeError::IndexTooLarge, "Cues hostiles apres {count} clusters sans SeekHead");
+        assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    }
+}
+
+#[test]
+fn given_mkv_with_lying_seekhead_out_of_file_and_hostile_cues_when_probed_then_rejected() {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00];
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // SeekHead menteur : offset hors fichier.
+    data.extend_from_slice(&ebml_seek_head_to([0x1C, 0x53, 0xBB, 0x6B], 0x00FF_FFFF_FFFF));
+    for _ in 0..2_500 {
+        data.extend_from_slice(&cluster);
+    }
+    data.extend_from_slice(&hostile_oversized_cues());
+
+    let err = sonde(&data).unwrap_err();
+    assert_eq!(err, ProbeError::IndexTooLarge);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_mkv_with_lying_seekhead_wrong_type_and_hostile_cues_when_probed_then_rejected() {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00];
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let seek_head_len = ebml_seek_head_to([0x1C, 0x53, 0xBB, 0x6B], 0).len();
+    // SeekHead menteur : pointe vers un Void (0xEC) apres les Clusters, pas vers Cues.
+    let void_rel_pos = (seek_head_len + 2_500 * cluster.len()) as u64;
+    data.extend_from_slice(&ebml_seek_head_to([0x1C, 0x53, 0xBB, 0x6B], void_rel_pos));
+    for _ in 0..2_500 {
+        data.extend_from_slice(&cluster);
+    }
+    data.extend_from_slice(&[0xEC, 0x80]);
+    data.extend_from_slice(&hostile_oversized_cues());
+
+    let err = sonde(&data).unwrap_err();
+    assert_eq!(err, ProbeError::IndexTooLarge);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_mkv_with_duplicate_cues_after_valid_first_when_probed_then_rejected() {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00];
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let seek_head_len = ebml_seek_head_to([0x1C, 0x53, 0xBB, 0x6B], 0).len();
+    // Premier Cues valide cible par SeekHead, suivi de Clusters puis d'un doublon Cues hors budget.
+    let first_cues_rel = (seek_head_len + 16 * cluster.len()) as u64;
+    data.extend_from_slice(&ebml_seek_head_to([0x1C, 0x53, 0xBB, 0x6B], first_cues_rel));
+    for _ in 0..16 {
+        data.extend_from_slice(&cluster);
+    }
+    data.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B, 0x82, 0xBB, 0x80]);
+    for _ in 0..2_500 {
+        data.extend_from_slice(&cluster);
+    }
+    data.extend_from_slice(&hostile_oversized_cues());
+
+    let err = sonde(&data).unwrap_err();
+    assert_eq!(err, ProbeError::IndexTooLarge);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_mkv_with_more_than_16384_clusters_when_probed_then_rejected_with_limit_exceeded() {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0xE7, 0x81, 0x00, 0x00];
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    for _ in 0..16_385 {
+        data.extend_from_slice(&cluster);
+    }
+
+    let err = sonde(&data).unwrap_err();
+    assert_eq!(err, ProbeError::TooManyBoxes);
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}
