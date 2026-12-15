@@ -451,31 +451,43 @@ mod tests {
     fn spsc_clear_et_push_concurrents_avec_pop_en_stress() {
         let fmt = PcmFormat::new(48_000, 2).expect("format valide");
         let (mut prod, mut cons) = spsc_channel();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let start_reader = Arc::clone(&start);
         let done = Arc::new(AtomicBool::new(false));
         let done_reader = Arc::clone(&done);
+        let pops = Arc::new(AtomicUsize::new(0));
+        let pops_reader = Arc::clone(&pops);
 
         let reader = std::thread::spawn(move || {
             let mut out = [0.0f32; 64];
-            let mut pops = 0u64;
+            start_reader.wait();
             while !done_reader.load(Ordering::Acquire) {
                 cons.pop_into(&mut out, 2);
                 for &s in &out {
                     assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "échantillon corrompu : {s}");
                 }
-                pops += 1;
+                pops_reader.fetch_add(1, Ordering::Release);
             }
             // Vidage final.
             cons.pop_into(&mut out, 2);
-            assert!(pops > 0);
+            for &s in &out {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "échantillon corrompu : {s}");
+            }
+            assert!(pops_reader.load(Ordering::Acquire) > 0);
         });
 
         let payload = [0.5f32; 64];
         let block = ValidatedPcmBlock::validate(fmt, &payload).expect("bloc valide");
+        start.wait();
         for i in 0..10_000u32 {
             let _ = prod.push(block);
             if i % 7 == 0 {
                 prod.clear();
             }
+        }
+        // Garantir au moins un pop_into avant de signaler la fin (sans bloquer si le consommateur a paniqué).
+        while pops.load(Ordering::Acquire) == 0 && !reader.is_finished() {
+            std::thread::yield_now();
         }
         done.store(true, Ordering::Release);
         reader.join().expect("fil consommateur sans panique");
