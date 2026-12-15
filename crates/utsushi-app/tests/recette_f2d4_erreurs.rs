@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use commun::{Harness, Scratch, WAIT, failure_kind, is_failed, is_started, video};
+use commun::{Harness, Scratch, WAIT, decode_spec, encode_spec, failure_kind, is_failed, is_started, video};
 use f2d4_commun::{
     GPU, HandleIdentity, HandleTableEntry, RECETTE_LOCK, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
     STATUS_SUCCESS, assert_packet_pair_confined_and_no_sockets, assert_zero_sockets_for_pids,
@@ -23,7 +23,7 @@ use slint::ComponentHandle;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use utsushi_app::engine::{Command, Event};
-use utsushi_media::synth::{Spec, VideoCodec};
+use utsushi_media::synth::{Matrix, Spec, VideoCodec};
 use utsushi_ui::{ErrorKind, Language, MainWindow, Texts};
 
 struct Headless;
@@ -267,6 +267,30 @@ fn cf2d4_2_given_nt_query_handle_buffer_when_errors_or_unaligned_then_retries_on
 }
 
 #[test]
+fn commun_given_synth_specs_when_encoded_and_decoded_then_roundtrips_and_rejects_invalid() {
+    let specs = [
+        Spec::new(VideoCodec::H264, 640, 360, 30, 90),
+        Spec::new(VideoCodec::Hevc, 1280, 720, 60, 180).with_matrix(Matrix::Bt601).untagged(),
+        Spec::new(VideoCodec::H264, 320, 240, 24, 48).with_display((4, 3), 90),
+    ];
+    for spec in specs {
+        let encoded = encode_spec(&spec);
+        let decoded = decode_spec(&encoded).expect("décodage de spec valide");
+        assert_eq!(decoded, spec);
+    }
+    for bad in [
+        "",
+        "h264:640:360",
+        "vp9:640:360:30:90:bt709:1:1:1:0",
+        "h264:abc:360:30:90:bt709:1:1:1:0",
+        "h264:640:360:30:90:bt2020:1:1:1:0",
+        "h264:640:360:30:90:bt709:2:1:1:0",
+    ] {
+        assert!(decode_spec(bad).is_err(), "spec invalide acceptée : {bad}");
+    }
+}
+
+#[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_typed_error_no_leak_and_next_file_plays() {
     let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,6 +323,8 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
     harness.open(&valid_mkv);
     let warmup = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
     assert!(warmup.last().is_some_and(is_started), "chauffe MKV : {warmup:?}");
+    assert_packet_pair_confined_and_no_sockets("chauffe MKV");
+    harness.seek(1_500_000);
     let warm_end = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
     assert!(matches!(warm_end.last(), Some(Event::Ended)), "chauffe MKV Eos : {warm_end:?}");
     harness.engine.send(Command::Close);

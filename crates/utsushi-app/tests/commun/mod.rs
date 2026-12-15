@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use utsushi_app::engine::{Command, Engine, EngineConfig, Event};
 use utsushi_media::Runtime;
-use utsushi_media::synth::{Spec, VideoCodec, generate};
+use utsushi_media::synth::{Matrix, Spec, VideoCodec, generate};
 use utsushi_process::{AppContainerProfile, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_render::ColorSetting;
 
@@ -52,7 +52,62 @@ pub fn child_exe(name: &str) -> PathBuf {
     path
 }
 
-/// Vidéo de synthèse décrite par `spec`, générée au premier besoin et gardée dans le dossier de build.
+const SYNTH_CHILD_OUT_ENV: &str = "UTSUSHI_TEST_SYNTH_OUT";
+const SYNTH_CHILD_SPEC_ENV: &str = "UTSUSHI_TEST_SYNTH_SPEC";
+const SYNTH_CHILD_TEST: &str = "commun::utsushi_generate_synth_video_child";
+
+pub fn encode_spec(spec: &Spec) -> String {
+    let codec = match spec.codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+    };
+    let matrix = match spec.matrix {
+        Matrix::Bt709 => "bt709",
+        Matrix::Bt601 => "bt601",
+    };
+    let tagged = u8::from(spec.tagged);
+    format!(
+        "{codec}:{}:{}:{}:{}:{matrix}:{tagged}:{}:{}:{}",
+        spec.width, spec.height, spec.fps, spec.frames, spec.sar.0, spec.sar.1, spec.rotation_degrees
+    )
+}
+
+pub fn decode_spec(raw: &str) -> Result<Spec, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 10 {
+        return Err(format!("spec synthétique invalide (10 champs attendus, {} reçus) : {raw}", parts.len()));
+    }
+    let codec = match parts[0] {
+        "h264" => VideoCodec::H264,
+        "hevc" => VideoCodec::Hevc,
+        other => return Err(format!("codec inconnu : {other}")),
+    };
+    let parse_u32 = |field: &str, value: &str| -> Result<u32, String> {
+        value.parse::<u32>().map_err(|e| format!("{field} invalide ({value}) : {e}"))
+    };
+    let width = parse_u32("width", parts[1])?;
+    let height = parse_u32("height", parts[2])?;
+    let fps = parse_u32("fps", parts[3])?;
+    let frames = parse_u32("frames", parts[4])?;
+    let matrix = match parts[5] {
+        "bt709" => Matrix::Bt709,
+        "bt601" => Matrix::Bt601,
+        other => return Err(format!("matrice inconnue : {other}")),
+    };
+    let tagged = match parts[6] {
+        "1" => true,
+        "0" => false,
+        other => return Err(format!("tagged invalide : {other}")),
+    };
+    let sar_num = parse_u32("sar_num", parts[7])?;
+    let sar_den = parse_u32("sar_den", parts[8])?;
+    let rotation_degrees = parse_u32("rotation_degrees", parts[9])?;
+    Ok(Spec { codec, width, height, fps, frames, matrix, tagged, sar: (sar_num, sar_den), rotation_degrees })
+}
+
+/// Vidéo de synthèse décrite par `spec`, générée au premier besoin dans un sous-processus isolé
+/// (afin que le processus de test qui mesure ses poignées ne charge jamais Media Foundation)
+/// et gardée dans le dossier de build.
 pub fn video(spec: Spec) -> PathBuf {
     static GENERATION: Mutex<()> = Mutex::new(());
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("utsushi-app-videos");
@@ -63,10 +118,39 @@ pub fn video(spec: Spec) -> PathBuf {
     }
     std::fs::create_dir_all(&dir).expect("dossier des vidéos");
     let partial = dir.join(format!("partial-{}-{}", std::process::id(), spec.file_name()));
-    let _runtime = Runtime::start().expect("Media Foundation");
-    generate(&partial, &spec).unwrap_or_else(|e| panic!("{e}"));
-    std::fs::rename(&partial, &path).expect("rangement");
+    let _ = std::fs::remove_file(&partial);
+
+    let exe = std::env::current_exe().expect("exécutable du test");
+    let output = std::process::Command::new(exe)
+        .args(["--exact", "--ignored", "--nocapture", "--test-threads=1", SYNTH_CHILD_TEST])
+        .env(SYNTH_CHILD_OUT_ENV, &partial)
+        .env(SYNTH_CHILD_SPEC_ENV, encode_spec(&spec))
+        .output()
+        .expect("lancement du sous-processus de génération synthétique");
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&partial);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("génération synthétique de {spec} échouée ({}) :\nstdout:\n{stdout}\nstderr:\n{stderr}", output.status);
+    }
+    assert!(partial.exists(), "le sous-processus de génération n'a pas créé {}", partial.display());
+    if let Err(e) = std::fs::rename(&partial, &path) {
+        let _ = std::fs::remove_file(&partial);
+        assert!(path.exists(), "rangement de {} vers {} : {e}", partial.display(), path.display());
+    }
     path
+}
+
+#[test]
+#[ignore = "helper interne invoqué en sous-processus par commun::video"]
+fn utsushi_generate_synth_video_child() {
+    let Some(out) = std::env::var_os(SYNTH_CHILD_OUT_ENV) else {
+        return;
+    };
+    let raw_spec = std::env::var(SYNTH_CHILD_SPEC_ENV).expect("variable de spécification synthétique manquante");
+    let spec = decode_spec(&raw_spec).unwrap_or_else(|e| panic!("{e}"));
+    let _runtime = Runtime::start().expect("Media Foundation");
+    generate(Path::new(&out), &spec).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Dossier de travail d'un test, supprimé à la fin (sauf échec).
