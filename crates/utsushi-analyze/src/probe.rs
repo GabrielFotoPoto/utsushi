@@ -22,6 +22,7 @@ use utsushi_ipc::{
 };
 
 use crate::error::ProbeError;
+use crate::isobmff::{BoxHeader, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
     MAX_BOXES, MAX_BYTES_READ, MAX_DEMUX_OPEN_ELEMENTS, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS,
     MAX_EBML_HEADER_SIZE, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
@@ -48,50 +49,36 @@ pub fn reply(result: Result<ProbeInfo>) -> Message {
     }
 }
 
-/// En-tête d'une boîte déjà validé : `payload_start <= end <= fin du parent`.
-#[derive(Clone, Copy)]
-struct BoxHeader {
-    kind: [u8; 4],
-    payload_start: u64,
-    end: u64,
-}
-
-impl BoxHeader {
-    fn payload_len(&self) -> u64 {
-        self.end.saturating_sub(self.payload_start)
-    }
-}
-
 /// Champs d'un tableau d'octets déjà lu, consommés de gauche à droite (entiers grands-boutiens).
-struct Fields<'a>(&'a [u8]);
+struct Fields<'a>(crate::isobmff::Fields<'a>);
 
-impl Fields<'_> {
+impl<'a> Fields<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self(crate::isobmff::Fields(bytes))
+    }
+
     fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let (head, rest) = self.0.split_first_chunk::<N>().ok_or(ProbeError::BoxTooShort)?;
-        self.0 = rest;
-        Ok(*head)
+        self.0.take().ok_or(ProbeError::BoxTooShort)
     }
 
     fn skip(&mut self, count: usize) -> Result<()> {
-        let (_, rest) = self.0.split_at_checked(count).ok_or(ProbeError::BoxTooShort)?;
-        self.0 = rest;
-        Ok(())
+        self.0.skip(count).ok_or(ProbeError::BoxTooShort)
     }
 
     fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_be_bytes(self.take()?))
+        self.0.u16().ok_or(ProbeError::BoxTooShort)
     }
 
     fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_be_bytes(self.take()?))
+        self.0.i32().ok_or(ProbeError::BoxTooShort)
     }
 
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.take()?))
+        self.0.u32().ok_or(ProbeError::BoxTooShort)
     }
 
     fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_be_bytes(self.take()?))
+        self.0.u64().ok_or(ProbeError::BoxTooShort)
     }
 }
 
@@ -209,30 +196,20 @@ impl<R: Read + Seek> Prober<R> {
         if remaining < 8 {
             return Err(ProbeError::Truncated);
         }
-        let mut head = Fields(&self.read_at::<8>(*pos)?);
-        let size32 = head.u32()?;
-        let kind = head.take::<4>()?;
-        let (header_len, size) = match size32 {
-            0 => (8, remaining),
-            1 => {
-                if remaining < 16 {
-                    return Err(ProbeError::Truncated);
-                }
-                let offset = pos.checked_add(8).ok_or(ProbeError::BoxOverflow)?;
-                (16, u64::from_be_bytes(self.read_at::<8>(offset)?))
-            }
-            n => (8, u64::from(n)),
-        };
-        if size < header_len {
-            return Err(ProbeError::InvalidBoxSize);
-        }
-        if size > remaining {
-            return Err(ProbeError::BoxOverflow);
-        }
-        let box_end = pos.checked_add(size).ok_or(ProbeError::BoxOverflow)?;
-        let payload_start = pos.checked_add(header_len).ok_or(ProbeError::BoxOverflow)?;
-        *pos = box_end;
-        Ok(Some(BoxHeader { kind, payload_start, end: box_end }))
+        let head8 = self.read_at::<8>(*pos)?;
+        let header = decode_box_header(
+            *pos,
+            end,
+            head8,
+            |offset| self.read_at::<8>(offset),
+            |err| match err {
+                HeaderError::Truncated => ProbeError::Truncated,
+                HeaderError::InvalidBoxSize => ProbeError::InvalidBoxSize,
+                HeaderError::BoxOverflow => ProbeError::BoxOverflow,
+            },
+        )?;
+        *pos = header.end;
+        Ok(Some(header))
     }
 
     fn run(mut self) -> Result<ProbeInfo> {
@@ -262,7 +239,7 @@ impl<R: Read + Seek> Prober<R> {
             return Err(ProbeError::Truncated);
         }
         let first = self.read_at::<8>(0)?;
-        let mut fields = Fields(&first);
+        let mut fields = Fields::new(&first);
         fields.skip(4)?;
         if fields.take::<4>()? == *b"ftyp" {
             return self.probe_isobmff();
@@ -781,13 +758,13 @@ impl<R: Read + Seek> Prober<R> {
         let (timescale, duration) = match version {
             0 => {
                 let raw = self.payload::<16>(mvhd, 4)?;
-                let mut f = Fields(&raw);
+                let mut f = Fields::new(&raw);
                 f.skip(8)?;
                 (f.u32()?, Some(f.u32()?).filter(|d| *d != u32::MAX).map(u64::from))
             }
             1 => {
                 let raw = self.payload::<28>(mvhd, 4)?;
-                let mut f = Fields(&raw);
+                let mut f = Fields::new(&raw);
                 f.skip(16)?;
                 (f.u32()?, Some(f.u64()?).filter(|d| *d != u64::MAX))
             }
@@ -861,7 +838,7 @@ impl<R: Read + Seek> Prober<R> {
                         return Err(ProbeError::DuplicateBox);
                     }
                     let raw = self.payload::<12>(&child, 0)?;
-                    let mut f = Fields(&raw);
+                    let mut f = Fields::new(&raw);
                     f.skip(8)?;
                     handler = Some(f.take::<4>()?);
                     title = self.parse_handler_name(&child)?;
@@ -915,7 +892,7 @@ impl<R: Read + Seek> Prober<R> {
         };
         // a, b, u, c, d : u est ignoré.
         let Some(raw) = lenient(self.payload::<20>(tkhd, offset))? else { return Ok(Rotation::Deg0) };
-        let mut f = Fields(&raw);
+        let mut f = Fields::new(&raw);
         let (a, b) = (f.i32()?, f.i32()?);
         f.skip(4)?;
         let (c, d) = (f.i32()?, f.i32()?);
@@ -953,7 +930,7 @@ impl<R: Read + Seek> Prober<R> {
                 Err(ProbeError::BoxTooShort) => break,
                 Err(error) => return Err(error),
             };
-            let mut f = Fields(&head);
+            let mut f = Fields::new(&head);
             let start = f.u64()?;
             let [len] = f.take::<1>()?;
             offset = offset.saturating_add(9);
@@ -1006,7 +983,7 @@ impl<R: Read + Seek> Prober<R> {
         let Ok(raw) = self.payload::<44>(stsd, 0) else {
             return Ok(None);
         };
-        let mut f = Fields(&raw);
+        let mut f = Fields::new(&raw);
         f.skip(4)?;
         let count = f.u32()?;
         let entry_size = f.u32()?;
@@ -1030,7 +1007,7 @@ impl<R: Read + Seek> Prober<R> {
         while let Some(child) = self.next_box(&mut pos, end)? {
             if child.kind == *b"pasp" {
                 let raw = self.payload::<8>(&child, 0)?;
-                let mut f = Fields(&raw);
+                let mut f = Fields::new(&raw);
                 return Ok(Sar::from_ratio(f.u32()?, f.u32()?));
             }
         }
@@ -1113,15 +1090,4 @@ fn is_ebml_master(id: u64) -> bool {
             | 0x1043_A770 // Chapters
             | 0x1254_C367 // Tags
     )
-}
-
-fn codec_of(fourcc: &[u8; 4]) -> Codec {
-    match fourcc {
-        b"avc1" | b"avc3" => Codec::H264,
-        b"hvc1" | b"hev1" => Codec::Hevc,
-        b"av01" => Codec::Av1,
-        b"vp09" => Codec::Vp9,
-        b"vp08" => Codec::Vp8,
-        _ => Codec::Unknown,
-    }
 }

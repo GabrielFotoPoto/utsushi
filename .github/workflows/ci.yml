@@ -40,6 +40,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
+      - name: Verifier absence des binaires dev/test en release
+        run: |
+          foreach ($bin in @('target/release/mov-demux-test-child.exe', 'target/release/utsushi-analyze.exe')) {
+            if (Test-Path $bin) { throw "Binaire non livrable present en release : $bin" }
+          }
       - name: Refuser test-faults en release (CD8)
         shell: pwsh
         run: |

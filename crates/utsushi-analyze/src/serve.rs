@@ -6,11 +6,11 @@
 //! Le fichier n'est jamais atteint par un chemin : seule la valeur de poignée reçue dans `Open` est transmise
 //! à `open`. Une seule analyse par processus : le fils répond puis rend la main (il s'arrête).
 
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use utsushi_ipc::{IpcError, Message, Role, read_message, write_message};
+use utsushi_ipc::{Container, IpcError, Message, Role, read_message, write_message};
 
-use crate::{ProbeError, probe, reply};
+use crate::{MovDemuxer, ProbeError, probe, reply};
 
 /// Pourquoi la boucle s'arrête sans avoir répondu à l'`Open`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +50,28 @@ pub fn serve<R: Read + Seek>(
         Message::Open { file_handle, .. } => file_handle,
         other => return Err(ServeError::Unexpected(other.kind())),
     };
-    let result = open(file_handle).map_err(|error| ProbeError::Io(error.kind())).and_then(probe);
-    send(output, &reply(result))
+    let mut reader = match open(file_handle) {
+        Ok(reader) => reader,
+        Err(error) => return send(output, &reply(Err(ProbeError::Io(error.kind())))),
+    };
+    let info = match probe(&mut reader) {
+        Ok(info) => info,
+        Err(error) => return send(output, &reply(Err(error))),
+    };
+    if info.container != Container::Mov {
+        return send(output, &Message::Probe(info));
+    }
+    if let Err(error) = reader.seek(SeekFrom::Start(0)) {
+        return send(output, &reply(Err(ProbeError::Io(error.kind()))));
+    }
+    let mut demux = match MovDemuxer::open(&mut reader) {
+        Ok(demux) => demux,
+        Err(error) => return send(output, &Message::Error { code: error.code() }),
+    };
+    if let Err(error) = demux.next_packet() {
+        return send(output, &Message::Error { code: error.code() });
+    }
+    send(output, &Message::Probe(info))
 }
 
 fn receive(input: &mut impl Read) -> Result<Message, ServeError> {

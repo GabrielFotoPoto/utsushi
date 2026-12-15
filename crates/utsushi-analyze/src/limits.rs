@@ -27,11 +27,23 @@ pub const MAX_EBML_ELEMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// Taille maximale d'un index (ex. `Cues` EBML), en octets (8 Mio, CF3).
 pub const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Nombre maximal d'entrées dans un index (100 000, CF3).
+/// Nombre maximal d'entrées dans un index (100 000, CF3 et F.2b).
 pub const MAX_INDEX_ENTRIES: u32 = 100_000;
 
-/// Taille maximale de `CodecPrivate` (`avcC`/`hvcC`), en octets (64 Kio, F.2a/F.2c).
+/// Profondeur d'imbrication maximale des boîtes ISO BMFF dans le démultiplexeur MOV (F.2b).
+pub const MAX_BOX_DEPTH: usize = 32;
+
+/// Taille maximale de `moov` ou d'un `stbl` dans le démultiplexeur MOV (8 Mio, F.2b).
+pub const MAX_DEMUX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Taille maximale de `CodecPrivate` (`avcC`/`hvcC`), en octets (64 Kio, F.2a/F.2b/F.2c).
 pub const MAX_CODEC_PRIVATE_BYTES: usize = 64 * 1024;
+
+/// Taille maximale d'un paquet vidéo démuxé, en octets (16 Mio, F.2a/F.2b).
+pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Nombre maximal de boîtes ISO BMFF examinées lors de l'ouverture du démultiplexeur MOV.
+pub const MAX_DEMUX_BOXES: u32 = 4096;
 
 /// Taille maximale d'un paquet vidéo démultiplexé, en octets (16 Mio, F.2a/F.2c).
 pub const MAX_VIDEO_PACKET_BYTES: usize = 16 * 1024 * 1024;

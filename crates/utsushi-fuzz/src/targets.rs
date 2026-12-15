@@ -11,8 +11,10 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_file, samples};
 use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc};
+use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
@@ -22,9 +24,10 @@ use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MKV, IPC, PREFERENCES, RECENT];
+pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, IPC, PREFERENCES, RECENT];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
+const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
 const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
@@ -42,6 +45,38 @@ fn probe_seeds() -> Vec<Vec<u8>> {
 pub fn probe_check(bytes: &[u8]) -> Result<(), String> {
     match utsushi_analyze::probe(Cursor::new(bytes)) {
         Ok(info) => Message::Probe(info).validate().map_err(|e| format!("sonde hors contrat : {e}")),
+        Err(error) => {
+            let _ = (error.code(), error.to_string());
+            Ok(())
+        }
+    }
+}
+
+// --- Démultiplexeur MOV (processus d'analyse, F.2b) ------------------------------------------------
+
+fn demux_mov_seeds() -> Vec<Vec<u8>> {
+    const MAX_SEED_LEN: usize = 64 * 1024;
+    let mut seeds = vec![reference_mov_h264(), reference_mov_hevc()];
+    seeds.extend(mov_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
+    seeds
+}
+
+pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
+    match MovDemuxer::open(Cursor::new(bytes)) {
+        Ok(mut demux) => {
+            let track = demux.track();
+            if track.width == 0 || track.height == 0 || track.codec_private.is_empty() {
+                return Err("piste MOV acceptée avec métadonnées invalides".to_owned());
+            }
+            for _ in 0..8 {
+                if demux.next_packet().is_err() {
+                    break;
+                }
+            }
+            let _ = demux.seek(5_000_000);
+            let _ = demux.next_packet();
+            Ok(())
+        }
         Err(error) => {
             let _ = (error.code(), error.to_string());
             Ok(())
@@ -220,6 +255,7 @@ mod tests {
     fn given_une_entree_vide_ou_invalide_when_on_appelle_les_controles_publics_then_aucun_invariant_n_est_viole() {
         for input in [&[][..], b"\x00\xff\xfe\xfd", b"version = 999\n"] {
             assert_eq!(probe_check(input), Ok(()));
+            assert_eq!(demux_mov_check(input), Ok(()));
             assert_eq!(demux_mkv_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));

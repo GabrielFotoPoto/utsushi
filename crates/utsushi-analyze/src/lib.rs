@@ -27,12 +27,17 @@
 pub mod corpus;
 #[cfg(feature = "corpus")]
 pub mod corpus_mkv;
+#[cfg(feature = "corpus")]
+pub mod corpus_mov;
 pub mod demux;
+pub mod demux_mov;
 mod error;
+mod isobmff;
 pub mod limits;
 mod probe;
 mod serve;
 
+pub use demux_mov::{DemuxError, DemuxPacket, DemuxTrackInfo, MovDemuxer};
 pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};

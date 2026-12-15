@@ -59,13 +59,12 @@ impl Job {
         HANDLE(self.0.as_raw_handle())
     }
 
-    /// Nombre total de processus ayant jamais été associés à ce job (lecture noyau).
-    pub(crate) fn total_processes(&self) -> io::Result<u32> {
+    fn accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY : `self.0` est une poignée de job valide ; `info` est une sortie locale de la taille exacte attendue.
+        // SAFETY : poignée de job valide que nous possédons ; `info` est une sortie locale de la taille exacte attendue.
         unsafe {
             QueryInformationJobObject(
-                Some(HANDLE(self.0.as_raw_handle())),
+                Some(self.raw()),
                 JobObjectBasicAccountingInformation,
                 (&raw mut info).cast(),
                 size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -73,6 +72,16 @@ impl Job {
             )
         }
         .map_err(io::Error::from)?;
-        Ok(info.TotalProcesses)
+        Ok(info)
+    }
+
+    /// Nombre de processus encore actifs dans le job object.
+    pub(crate) fn active_processes(&self) -> io::Result<u32> {
+        Ok(self.accounting()?.ActiveProcesses)
+    }
+
+    /// Nombre total de processus ayant jamais été associés à ce job (lecture noyau).
+    pub(crate) fn total_processes(&self) -> io::Result<u32> {
+        Ok(self.accounting()?.TotalProcesses)
     }
 }
