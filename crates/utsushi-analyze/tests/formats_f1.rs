@@ -508,3 +508,49 @@ fn given_mkv_with_more_than_16384_clusters_when_probed_then_rejected_with_limit_
     assert_eq!(err, ProbeError::TooManyBoxes);
     assert_eq!(err.code(), ErrorCode::LimitExceeded);
 }
+
+#[test]
+fn given_mkv_with_unknown_size_cluster_followed_by_hostile_cues_when_probed_then_rejected() {
+    let mut data = ebml_header(b"matroska");
+    // Segment taille inconnue
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // Cluster de taille inconnue suivi de Cues hors budget (9 Mio)
+    data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    data.extend_from_slice(&hostile_oversized_cues());
+
+    let start = Instant::now();
+    let err = sonde(&data).unwrap_err();
+    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
+    assert_eq!(err, ProbeError::InvalidBoxSize);
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}
+
+#[test]
+fn given_mkv_with_unknown_size_cluster_followed_by_data_when_probed_then_rejected() {
+    let mut data = ebml_header(b"matroska");
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // Cluster de taille inconnue suivi de données quelconques (ex. Timestamp 0xE7 0x81 0x00)
+    data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    data.extend_from_slice(&[0xE7, 0x81, 0x00]);
+
+    let err = sonde(&data).unwrap_err();
+    assert_eq!(err, ProbeError::InvalidBoxSize);
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}
+
+#[test]
+fn given_mkv_with_unknown_size_cluster_at_end_of_file_or_segment_when_probed_then_accepted() {
+    // 1) Cluster de taille inconnue jusqu'à la fin du fichier (Segment de taille inconnue)
+    let mut eof_mkv = ebml_header(b"matroska");
+    eof_mkv.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    eof_mkv.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let info = sonde(&eof_mkv).expect("Cluster taille inconnue en fin de fichier accepté");
+    assert_eq!(info.container, Container::Mkv);
+
+    // 2) Cluster de taille inconnue jusqu'à la fin d'un Segment de taille connue (12 octets)
+    let mut seg_mkv = ebml_header(b"matroska");
+    seg_mkv.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | 12]);
+    seg_mkv.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let info_seg = sonde(&seg_mkv).expect("Cluster taille inconnue en fin de Segment accepté");
+    assert_eq!(info_seg.container, Container::Mkv);
+}

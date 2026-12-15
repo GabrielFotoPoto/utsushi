@@ -523,7 +523,14 @@ impl<R: Read + Seek> Prober<R> {
                         pos = elem_end;
                         continue;
                     }
-                    None => break,
+                    None => {
+                        // Cluster de taille inconnue suivi de données dans le Segment : impossible
+                        // de garantir qu'aucun `Cues` hors budget ne suit (CF3).
+                        if pos < limit {
+                            return Err(ProbeError::InvalidBoxSize);
+                        }
+                        continue;
+                    }
                 }
             }
             self.boxes = self.boxes.saturating_add(1);
@@ -569,7 +576,10 @@ impl<R: Read + Seek> Prober<R> {
                 }
                 None => {
                     if id == 0x1F43_B675 {
-                        break;
+                        if pos < limit {
+                            return Err(ProbeError::InvalidBoxSize);
+                        }
+                        continue;
                     }
                     if is_ebml_master(id) {
                         if depth >= MAX_EBML_DEPTH {
