@@ -18,9 +18,9 @@ fn main() -> std::process::ExitCode {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use utsushi_analyze::{MovDemuxer, probe, serve};
+    use utsushi_analyze::{DemuxStreamConfig, MovDemuxer, probe, serve, serve_demux_stdio};
     use utsushi_ipc::{Message, ProbeInfo, Role, read_message, write_message};
-    use utsushi_process::child_side;
+    use utsushi_process::{AppContainerProfile, Policies, child_side};
 
     struct ArmedBlockingReader {
         inner: File,
@@ -141,8 +141,13 @@ fn main() -> std::process::ExitCode {
             let Some(disk_path) = extra else {
                 return ExitCode::from(2);
             };
+            if !matches!(child_side::is_confined_in_profile(&AppContainerProfile::ANALYZE), Ok(true))
+                || !matches!(child_side::current_policies(), Ok(p) if p == Policies::STRICT)
+            {
+                return ExitCode::from(4);
+            }
             // Vérifie que l'OS bloque l'accès disque par chemin (CD2) et la connexion réseau (C18 / CD4, WSAEACCES=10013)
-            // dans l'AppContainer `utsushi.analyze`, avant de servir la sonde par poignée seule.
+            // dans l'AppContainer `utsushi.analyze`, avant de servir le flux continu par poignée seule.
             if File::open(&disk_path).is_ok() {
                 return ExitCode::from(5);
             }
@@ -150,7 +155,14 @@ fn main() -> std::process::ExitCode {
                 Err(err) if err.raw_os_error() == Some(10013) => {}
                 _ => return ExitCode::from(6),
             }
-            let served = serve(&mut stdin, &mut stdout, child_side::take_handed_file);
+            drop(stdin);
+            drop(stdout);
+            let served = serve_demux_stdio(
+                io::stdin(),
+                io::stdout(),
+                DemuxStreamConfig::default(),
+                child_side::take_handed_file,
+            );
             match served {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(3),

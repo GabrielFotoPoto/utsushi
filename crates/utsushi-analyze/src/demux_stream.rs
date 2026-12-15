@@ -16,9 +16,11 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use utsushi_ipc::packet::{
     MAX_PACKET_CONTROL_FRAME_LEN, MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketKind, PacketMessage,
@@ -118,35 +120,87 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
     }
 }
 
+/// Délai borné pour laisser le thread d'écriture purger `Cancel` ou `Error` quand le lecteur est actif,
+/// sans jamais bloquer si le tube OS est plein et le lecteur muet.
+const TERMINAL_DRAIN_WAIT: Duration = Duration::from_millis(100);
+
 struct SharedState {
+    current_epoch: u32,
     credit_packets: usize,
     credit_bytes: usize,
+    pending_epoch_credit: Option<(u32, usize, usize)>,
     max_packets: usize,
     max_bytes: usize,
     pending_seek: Option<(u32, i64)>,
     control_closed: bool,
     control_error: Option<ServeError>,
     packet_closed: bool,
+    outbox: VecDeque<PacketMessage>,
+    writer_stop: bool,
+    writer_done: bool,
 }
 
 impl SharedState {
-    fn new(cfg: DemuxStreamConfig) -> Self {
+    fn new(cfg: DemuxStreamConfig, open_epoch: u32) -> Self {
         let cfg = cfg.clamped();
         Self {
+            current_epoch: open_epoch,
             credit_packets: cfg.max_queued_packets,
             credit_bytes: cfg.max_queued_bytes,
+            pending_epoch_credit: None,
             max_packets: cfg.max_queued_packets,
             max_bytes: cfg.max_queued_bytes,
             pending_seek: None,
             control_closed: false,
             control_error: None,
             packet_closed: false,
+            outbox: VecDeque::new(),
+            writer_stop: false,
+            writer_done: false,
         }
     }
 
-    fn add_credit(&mut self, packets: u32, bytes: u32) {
-        self.credit_packets = self.credit_packets.saturating_add(packets as usize).min(self.max_packets);
-        self.credit_bytes = self.credit_bytes.saturating_add(bytes as usize).min(self.max_bytes);
+    fn add_credit(&mut self, epoch: u32, packets: u32, bytes: u32) {
+        if epoch < self.current_epoch {
+            return;
+        }
+        if epoch == self.current_epoch {
+            self.credit_packets = self.credit_packets.saturating_add(packets as usize).min(self.max_packets);
+            self.credit_bytes = self.credit_bytes.saturating_add(bytes as usize).min(self.max_bytes);
+            return;
+        }
+        // Un crédit pour une époque future peut arriver sur le tube paquets juste avant que le `Seek`
+        // correspondant ne soit consommé sur le tube de contrôle : on le conserve pour cette époque seule.
+        match self.pending_epoch_credit {
+            Some((pending_ep, p, b)) if pending_ep == epoch => {
+                self.pending_epoch_credit = Some((
+                    epoch,
+                    p.saturating_add(packets as usize).min(self.max_packets),
+                    b.saturating_add(bytes as usize).min(self.max_bytes),
+                ));
+            }
+            Some((pending_ep, _, _)) if pending_ep > epoch => {}
+            _ => {
+                self.pending_epoch_credit =
+                    Some((epoch, (packets as usize).min(self.max_packets), (bytes as usize).min(self.max_bytes)));
+            }
+        }
+    }
+
+    fn reset_epoch(&mut self, new_epoch: u32) {
+        self.current_epoch = new_epoch;
+        self.credit_packets = 0;
+        self.credit_bytes = 0;
+        self.outbox.clear();
+        if let Some((pending_ep, p, b)) = self.pending_epoch_credit {
+            if pending_ep == new_epoch {
+                self.credit_packets = p.min(self.max_packets);
+                self.credit_bytes = b.min(self.max_bytes);
+                self.pending_epoch_credit = None;
+            } else if pending_ep < new_epoch {
+                self.pending_epoch_credit = None;
+            }
+        }
     }
 
     fn has_credit(&self, packets: usize, bytes: usize) -> bool {
@@ -173,7 +227,7 @@ pub fn serve_demux_stream<R, CI, CO, PI, PO, F>(
     mut control_in: CI,
     mut control_out: CO,
     mut packet_in: PI,
-    mut packet_out: PO,
+    packet_out: PO,
     config: DemuxStreamConfig,
     open: F,
 ) -> Result<(), ServeError>
@@ -182,14 +236,15 @@ where
     CI: Read + Send + 'static,
     CO: Write,
     PI: Read + Send + 'static,
-    PO: Write,
+    PO: Write + Send + 'static,
     F: FnOnce(u64) -> io::Result<R>,
 {
     let Some((demux, open_epoch, start_us)) = handshake_and_open(&mut control_in, &mut control_out, open)? else {
         return Ok(());
     };
 
-    let shared = Arc::new((Mutex::new(SharedState::new(config)), Condvar::new()));
+    let shared = Arc::new((Mutex::new(SharedState::new(config, open_epoch)), Condvar::new()));
+    let _writer = spawn_writer(packet_out, Arc::clone(&shared));
 
     let ctrl_shared = Arc::clone(&shared);
     let _ctrl_reader = thread::spawn(move || {
@@ -226,9 +281,9 @@ where
     let _pkt_reader = thread::spawn(move || {
         loop {
             match read_packet_message(&mut packet_in) {
-                Ok(Some(PacketMessage::Credit { packets, bytes, .. })) => {
+                Ok(Some(PacketMessage::Credit { epoch, packets, bytes })) => {
                     let mut st = pkt_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.add_credit(packets, bytes);
+                    st.add_credit(epoch, packets, bytes);
                     pkt_shared.1.notify_all();
                 }
                 Ok(Some(_)) | Ok(None) | Err(_) => {
@@ -241,7 +296,7 @@ where
         }
     });
 
-    run_demux_loop(demux, open_epoch, start_us, &mut packet_out, &shared)
+    run_demux_loop(demux, open_epoch, start_us, &shared)
 }
 
 /// Variante sur deux flux `stdin` / `stdout` (mode `--demux-stream` de `utsushi-analyze-child`) :
@@ -256,14 +311,16 @@ pub fn serve_demux_stdio<R, I, O, F>(
 where
     R: Read + Seek,
     I: Read + Send + 'static,
-    O: Write,
+    O: Write + Send + 'static,
     F: FnOnce(u64) -> io::Result<R>,
 {
     let Some((demux, open_epoch, start_us)) = handshake_and_open(&mut input, &mut output, open)? else {
         return Ok(());
     };
 
-    let shared = Arc::new((Mutex::new(SharedState::new(config)), Condvar::new()));
+    let shared = Arc::new((Mutex::new(SharedState::new(config, open_epoch)), Condvar::new()));
+    let _writer = spawn_writer(output, Arc::clone(&shared));
+
     let in_shared = Arc::clone(&shared);
     let _reader = thread::spawn(move || {
         loop {
@@ -273,9 +330,9 @@ where
                     st.pending_seek = Some((epoch, target_us));
                     in_shared.1.notify_all();
                 }
-                Ok(Some(StdioCommand::Credit { packets, bytes })) => {
+                Ok(Some(StdioCommand::Credit { epoch, packets, bytes })) => {
                     let mut st = in_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.add_credit(packets, bytes);
+                    st.add_credit(epoch, packets, bytes);
                     in_shared.1.notify_all();
                 }
                 Ok(None) => {
@@ -294,12 +351,12 @@ where
         }
     });
 
-    run_demux_loop(demux, open_epoch, start_us, &mut output, &shared)
+    run_demux_loop(demux, open_epoch, start_us, &shared)
 }
 
 enum StdioCommand {
     Seek { epoch: u32, target_us: i64 },
-    Credit { packets: u32, bytes: u32 },
+    Credit { epoch: u32, packets: u32, bytes: u32 },
 }
 
 fn read_stdio_command(input: &mut impl Read) -> Result<Option<StdioCommand>, ServeError> {
@@ -335,7 +392,9 @@ fn read_stdio_command(input: &mut impl Read) -> Result<Option<StdioCommand>, Ser
     let tag = buf.first().copied().unwrap_or(0);
     if tag == PacketKind::Credit.to_wire() {
         match decode_packet_frame(buf) {
-            Ok(PacketMessage::Credit { packets, bytes, .. }) => Ok(Some(StdioCommand::Credit { packets, bytes })),
+            Ok(PacketMessage::Credit { epoch, packets, bytes }) => {
+                Ok(Some(StdioCommand::Credit { epoch, packets, bytes }))
+            }
             _ => Err(ServeError::Ipc(IpcError::UnknownTag(tag))),
         }
     } else if tag == Kind::Seek as u8 {
@@ -393,29 +452,97 @@ fn handshake_and_open<R: Read + Seek>(
     Ok(Some((demux, epoch, start_us)))
 }
 
+fn spawn_writer<W: Write + Send + 'static>(
+    mut packet_out: W,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        loop {
+            let next = {
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(msg) = st.outbox.pop_front() {
+                        break Some(msg);
+                    }
+                    if st.writer_stop || st.packet_closed {
+                        st.writer_done = true;
+                        shared.1.notify_all();
+                        break None;
+                    }
+                    st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(msg) = next else {
+                return;
+            };
+            if write_packet_message(&mut packet_out, &msg).is_err() || packet_out.flush().is_err() {
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.packet_closed = true;
+                st.outbox.clear();
+                st.writer_done = true;
+                shared.1.notify_all();
+                return;
+            }
+        }
+    })
+}
+
+fn finish_with_terminal(shared: &Arc<(Mutex<SharedState>, Condvar)>, msg: PacketMessage) {
+    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    st.outbox.clear();
+    if !st.packet_closed {
+        st.outbox.push_back(msg);
+    }
+    st.writer_stop = true;
+    shared.1.notify_all();
+    let _ = shared.1.wait_timeout_while(st, TERMINAL_DRAIN_WAIT, |s| !s.writer_done);
+}
+
+fn apply_seek<R: Read + Seek>(
+    demux: &mut ActiveDemuxer<R>,
+    current_epoch: u32,
+    new_epoch: u32,
+    target_us: i64,
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+) -> Result<u32, Option<ServeError>> {
+    if new_epoch <= current_epoch {
+        finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
+        return Err(Some(ServeError::Unexpected(Kind::Seek)));
+    }
+    if let Err(code) = demux.seek(target_us) {
+        finish_with_terminal(shared, PacketMessage::Error { code });
+        return Err(None);
+    }
+    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    st.reset_epoch(new_epoch);
+    shared.1.notify_all();
+    Ok(new_epoch)
+}
+
 fn run_demux_loop<R: Read + Seek>(
     mut demux: ActiveDemuxer<R>,
     open_epoch: u32,
     start_us: i64,
-    packet_out: &mut impl Write,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
 ) -> Result<(), ServeError> {
     // Envoie la poignée de main du canal de paquets v1 (consomme 1 crédit item, 0 octet).
-    match wait_for_credit(shared, 1, 0) {
-        WaitOutcome::Granted => {
-            if write_pkt(packet_out, &PacketMessage::Hello { role: Role::Analyze }).is_err() {
-                return Ok(());
-            }
+    match wait_credit_and_enqueue(shared, 1, PacketMessage::Hello { role: Role::Analyze }) {
+        WaitOutcome::Granted => {}
+        WaitOutcome::Stop | WaitOutcome::Seek(_, _) => {
+            finish_with_terminal(shared, PacketMessage::Cancel { epoch: open_epoch });
+            return Ok(());
         }
-        WaitOutcome::Stop | WaitOutcome::Seek(_, _) => return Ok(()),
-        WaitOutcome::Error(err) => return Err(err),
+        WaitOutcome::Error(err) => {
+            finish_with_terminal(shared, PacketMessage::Cancel { epoch: open_epoch });
+            return Err(err);
+        }
     }
 
     let mut current_epoch = open_epoch;
     if start_us > 0
         && let Err(code) = demux.seek(start_us)
     {
-        let _ = write_pkt(packet_out, &PacketMessage::Error { code });
+        finish_with_terminal(shared, PacketMessage::Error { code });
         return Ok(());
     }
 
@@ -426,25 +553,23 @@ fn run_demux_loop<R: Read + Seek>(
         if let Some(outcome) = poll_control(shared) {
             match outcome {
                 WaitOutcome::Seek(new_epoch, target_us) => {
-                    if new_epoch <= current_epoch {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
-                        return Err(ServeError::Unexpected(Kind::Seek));
+                    match apply_seek(&mut demux, current_epoch, new_epoch, target_us, shared) {
+                        Ok(ep) => {
+                            current_epoch = ep;
+                            need_stream_init = true;
+                            at_eos = false;
+                            continue;
+                        }
+                        Err(Some(err)) => return Err(err),
+                        Err(None) => return Ok(()),
                     }
-                    if let Err(code) = demux.seek(target_us) {
-                        let _ = write_pkt(packet_out, &PacketMessage::Error { code });
-                        return Ok(());
-                    }
-                    current_epoch = new_epoch;
-                    need_stream_init = true;
-                    at_eos = false;
-                    continue;
                 }
                 WaitOutcome::Stop => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Ok(());
                 }
                 WaitOutcome::Error(err) => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Err(err);
                 }
                 WaitOutcome::Granted => {}
@@ -455,37 +580,32 @@ fn run_demux_loop<R: Read + Seek>(
             let init = match demux.stream_init(current_epoch) {
                 Ok(init) => init,
                 Err(code) => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Error { code });
+                    finish_with_terminal(shared, PacketMessage::Error { code });
                     return Ok(());
                 }
             };
             let msg = PacketMessage::StreamInit(init);
-            match wait_for_credit(shared, 1, msg.queued_bytes()) {
+            match wait_credit_and_enqueue(shared, 1, msg) {
                 WaitOutcome::Granted => {
-                    if write_pkt(packet_out, &msg).is_err() {
-                        return Ok(());
-                    }
                     need_stream_init = false;
                 }
                 WaitOutcome::Seek(new_epoch, target_us) => {
-                    if new_epoch <= current_epoch {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
-                        return Err(ServeError::Unexpected(Kind::Seek));
+                    match apply_seek(&mut demux, current_epoch, new_epoch, target_us, shared) {
+                        Ok(ep) => {
+                            current_epoch = ep;
+                            need_stream_init = true;
+                            at_eos = false;
+                        }
+                        Err(Some(err)) => return Err(err),
+                        Err(None) => return Ok(()),
                     }
-                    if let Err(code) = demux.seek(target_us) {
-                        let _ = write_pkt(packet_out, &PacketMessage::Error { code });
-                        return Ok(());
-                    }
-                    current_epoch = new_epoch;
-                    need_stream_init = true;
-                    at_eos = false;
                 }
                 WaitOutcome::Stop => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Ok(());
                 }
                 WaitOutcome::Error(err) => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Err(err);
                 }
             }
@@ -495,24 +615,22 @@ fn run_demux_loop<R: Read + Seek>(
         if at_eos {
             match wait_for_control(shared) {
                 WaitOutcome::Seek(new_epoch, target_us) => {
-                    if new_epoch <= current_epoch {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
-                        return Err(ServeError::Unexpected(Kind::Seek));
+                    match apply_seek(&mut demux, current_epoch, new_epoch, target_us, shared) {
+                        Ok(ep) => {
+                            current_epoch = ep;
+                            need_stream_init = true;
+                            at_eos = false;
+                        }
+                        Err(Some(err)) => return Err(err),
+                        Err(None) => return Ok(()),
                     }
-                    if let Err(code) = demux.seek(target_us) {
-                        let _ = write_pkt(packet_out, &PacketMessage::Error { code });
-                        return Ok(());
-                    }
-                    current_epoch = new_epoch;
-                    need_stream_init = true;
-                    at_eos = false;
                 }
                 WaitOutcome::Stop => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Ok(());
                 }
                 WaitOutcome::Error(err) => {
-                    let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                    finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                     return Err(err);
                 }
                 WaitOutcome::Granted => {}
@@ -523,69 +641,58 @@ fn run_demux_loop<R: Read + Seek>(
         match demux.next_packet(current_epoch) {
             Ok(Some(pkt)) => {
                 let msg = PacketMessage::VideoPacket(pkt);
-                match wait_for_credit(shared, 1, msg.queued_bytes()) {
-                    WaitOutcome::Granted => {
-                        if write_pkt(packet_out, &msg).is_err() {
-                            return Ok(());
-                        }
-                    }
+                match wait_credit_and_enqueue(shared, 1, msg) {
+                    WaitOutcome::Granted => {}
                     WaitOutcome::Seek(new_epoch, target_us) => {
-                        if new_epoch <= current_epoch {
-                            let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
-                            return Err(ServeError::Unexpected(Kind::Seek));
+                        match apply_seek(&mut demux, current_epoch, new_epoch, target_us, shared) {
+                            Ok(ep) => {
+                                current_epoch = ep;
+                                need_stream_init = true;
+                                at_eos = false;
+                            }
+                            Err(Some(err)) => return Err(err),
+                            Err(None) => return Ok(()),
                         }
-                        if let Err(code) = demux.seek(target_us) {
-                            let _ = write_pkt(packet_out, &PacketMessage::Error { code });
-                            return Ok(());
-                        }
-                        current_epoch = new_epoch;
-                        need_stream_init = true;
-                        at_eos = false;
                     }
                     WaitOutcome::Stop => {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                        finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                         return Ok(());
                     }
                     WaitOutcome::Error(err) => {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                        finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                         return Err(err);
                     }
                 }
             }
             Ok(None) => {
                 let msg = PacketMessage::Eos { epoch: current_epoch };
-                match wait_for_credit(shared, 1, 0) {
+                match wait_credit_and_enqueue(shared, 1, msg) {
                     WaitOutcome::Granted => {
-                        if write_pkt(packet_out, &msg).is_err() {
-                            return Ok(());
-                        }
                         at_eos = true;
                     }
                     WaitOutcome::Seek(new_epoch, target_us) => {
-                        if new_epoch <= current_epoch {
-                            let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
-                            return Err(ServeError::Unexpected(Kind::Seek));
+                        match apply_seek(&mut demux, current_epoch, new_epoch, target_us, shared) {
+                            Ok(ep) => {
+                                current_epoch = ep;
+                                need_stream_init = true;
+                                at_eos = false;
+                            }
+                            Err(Some(err)) => return Err(err),
+                            Err(None) => return Ok(()),
                         }
-                        if let Err(code) = demux.seek(target_us) {
-                            let _ = write_pkt(packet_out, &PacketMessage::Error { code });
-                            return Ok(());
-                        }
-                        current_epoch = new_epoch;
-                        need_stream_init = true;
-                        at_eos = false;
                     }
                     WaitOutcome::Stop => {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                        finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                         return Ok(());
                     }
                     WaitOutcome::Error(err) => {
-                        let _ = write_pkt(packet_out, &PacketMessage::Cancel { epoch: current_epoch });
+                        finish_with_terminal(shared, PacketMessage::Cancel { epoch: current_epoch });
                         return Err(err);
                     }
                 }
             }
             Err(code) => {
-                let _ = write_pkt(packet_out, &PacketMessage::Error { code });
+                finish_with_terminal(shared, PacketMessage::Error { code });
                 return Ok(());
             }
         }
@@ -622,7 +729,12 @@ fn wait_for_control(shared: &Arc<(Mutex<SharedState>, Condvar)>) -> WaitOutcome 
     }
 }
 
-fn wait_for_credit(shared: &Arc<(Mutex<SharedState>, Condvar)>, packets: usize, bytes: usize) -> WaitOutcome {
+fn wait_credit_and_enqueue(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    packets: usize,
+    msg: PacketMessage,
+) -> WaitOutcome {
+    let bytes = msg.queued_bytes();
     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(err) = st.control_error.take() {
@@ -636,6 +748,8 @@ fn wait_for_credit(shared: &Arc<(Mutex<SharedState>, Condvar)>, packets: usize, 
         }
         if st.has_credit(packets, bytes) {
             st.consume_credit(packets, bytes);
+            st.outbox.push_back(msg);
+            shared.1.notify_all();
             return WaitOutcome::Granted;
         }
         st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -649,9 +763,4 @@ fn receive_ctrl(input: &mut impl Read) -> Result<Message, ServeError> {
 fn send_ctrl(output: &mut impl Write, message: &Message) -> Result<(), ServeError> {
     write_message(output, message).map(drop).map_err(ServeError::Ipc)?;
     output.flush().map_err(|e| ServeError::Ipc(IpcError::Io(e.kind())))
-}
-
-fn write_pkt(output: &mut impl Write, message: &PacketMessage) -> Result<(), ()> {
-    write_packet_message(output, message).map_err(|_| ())?;
-    output.flush().map_err(|_| ())
 }
