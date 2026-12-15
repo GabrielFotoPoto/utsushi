@@ -1,0 +1,27 @@
+# Fixtures audio S.2 (`crates/utsushi-audio/tests/son_s2.rs`)
+
+Signaux de synthèse 100 % fictifs (sinusoïde pure 440 Hz, amplitude 0.5, 48 kHz), sans donnée réelle ni métadonnée.
+Ces fichiers sont versionnés pour que les tests d'intégration S.2 (`CS4`, `CS5`) s'exécutent sans `ffmpeg` ni téléchargement externe (en local comme en CI).
+
+## Contenu
+
+- `ZZ-TEST-s2-sine.flac` : sinus 440 Hz stéréo 48 kHz, 0.25 s, FLAC (`-c:a flac -compression_level 8`)
+- `ZZ-TEST-s2-sine.ogg` : sinus 440 Hz stéréo 48 kHz, 0.25 s, Vorbis (`-c:a libvorbis -q:a 5`)
+- `ZZ-TEST-s2-sine.mp3` : sinus 440 Hz stéréo 48 kHz, 0.25 s, MP3 (`-c:a libmp3lame -b:a 128k`)
+- `ZZ-TEST-s2-sine-aac.mp4` : sinus 440 Hz stéréo 48 kHz, 0.5 s, MP4 AAC (`-c:a aac -b:a 128k -movflags +faststart`)
+- `ZZ-TEST-s2-ac3.mp4` : sinus 440 Hz stéréo 48 kHz, 0.1 s, MP4 AC-3 (`-c:a ac3 -b:a 96k -movflags +faststart`)
+- `ZZ-TEST-s2-eac3.mp4` : sinus 440 Hz stéréo 48 kHz, 0.1 s, MP4 E-AC-3 (`-c:a eac3 -b:a 96k -movflags +faststart`)
+- `ZZ-TEST-s2-opus.ogg` : sinus 440 Hz stéréo 48 kHz, 0.1 s, Ogg Opus (`-c:a libopus -b:a 32k`)
+- `ZZ-TEST-s2-aac71.mp4` : sinus 440 Hz 7.1 48 kHz, 0.1 s, MP4 AAC 7.1 (`-c:a aac -b:a 192k -movflags +faststart`)
+
+Les autres cas de `son_s2.rs` sont générés en Rust pur dans le test : WAV PCM (48 kHz et 44,1 kHz), signatures brutes DTS et TrueHD, FLAC tronqué (dérivé de `ZZ-TEST-s2-sine.flac`) et corpus malformé CS6.
+
+## Régénération
+
+Outil utilisé pour la génération courante : `ffmpeg version 9.1-full_build-www.gyan.dev`.
+
+Depuis la racine du dépôt :
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File crates/utsushi-audio/tests/fixtures/generate.ps1
+```

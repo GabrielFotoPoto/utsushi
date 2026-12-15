@@ -13,7 +13,6 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -129,13 +128,12 @@ fn write_synth_wav(path: &Path, rate: u32, duration_ms: u32) {
     f.write_all(&out).expect("écriture WAV");
 }
 
-fn run_ffmpeg(args: &[&str], out: &Path) {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    cmd.args(args);
-    cmd.arg(out);
-    let status = cmd.status().expect("ffmpeg requis pour générer les fixtures audio S.2");
-    assert!(status.success(), "échec ffmpeg pour {}", out.display());
+/// Résout une fixture audio S.2 versionnée sous `crates/utsushi-audio/tests/fixtures/`.
+/// Fait échouer le test immédiatement si le fichier est absent (jamais de skip silencieux).
+fn fixture_path(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
+    assert!(path.is_file(), "fixture audio S.2 manquante : {}", path.display());
+    path
 }
 
 fn spawn_audio(exe: &Path) -> (utsushi_process::Child, PcmRingReader, u64) {
@@ -260,17 +258,12 @@ fn cs4_decodage_confine_flac_vorbis_wav_mp3_aac_et_sortie_wasapi() {
     let _guard = handle_measure_lock().read().expect("rwlock");
     let dir = TempDirGuard::create("cs4");
     let wav = dir.file("ZZ-TEST-son.wav");
-    let flac = dir.file("ZZ-TEST-son.flac");
-    let ogg = dir.file("ZZ-TEST-son.ogg");
-    let mp3 = dir.file("ZZ-TEST-son.mp3");
-    let aac_mp4 = dir.file("ZZ-TEST-son-aac.mp4");
-
-    // 1 seconde de sinus 440 Hz stéréo 48 kHz (WAV en Rust pur), puis transcodages ffmpeg.
+    // 1 seconde de sinus 440 Hz stéréo 48 kHz (WAV en Rust pur) ; les autres formats sont versionnés.
     write_synth_wav(&wav, SAMPLE_RATE, 1000);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "flac"], &flac);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "libvorbis", "-q:a", "6"], &ogg);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "libmp3lame", "-b:a", "192k"], &mp3);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"], &aac_mp4);
+    let flac = fixture_path("ZZ-TEST-s2-sine.flac");
+    let ogg = fixture_path("ZZ-TEST-s2-sine.ogg");
+    let mp3 = fixture_path("ZZ-TEST-s2-sine.mp3");
+    let aac_mp4 = fixture_path("ZZ-TEST-s2-sine-aac.mp4");
 
     let staged = StagedExe::stage_audio("cs4");
     let cases: [(&str, &Path, f64); 5] = [
@@ -345,35 +338,13 @@ fn cs4_decodage_confine_flac_vorbis_wav_mp3_aac_et_sortie_wasapi() {
 fn cs5_refus_type_ac3_eac3_dts_truehd_opus_aac71_et_flac_corrompu() {
     let _guard = handle_measure_lock().read().expect("rwlock");
     let dir = TempDirGuard::create("cs5");
-    let wav = dir.file("ZZ-TEST-base.wav");
-    write_synth_wav(&wav, SAMPLE_RATE, 300);
 
-    // Fichiers conteneurs générés par ffmpeg pour les codecs refusés en S.2.
-    let ac3 = dir.file("ZZ-TEST-ac3.mp4");
-    let eac3 = dir.file("ZZ-TEST-eac3.mp4");
-    let opus = dir.file("ZZ-TEST-opus.ogg");
-    let aac71 = dir.file("ZZ-TEST-aac71.mp4");
-    let flac_ok = dir.file("ZZ-TEST-ok.flac");
-
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "ac3", "-b:a", "192k"], &ac3);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "eac3", "-b:a", "192k"], &eac3);
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "libopus", "-b:a", "96k"], &opus);
-    run_ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=0.3",
-            "-af",
-            "pan=7.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "384k",
-        ],
-        &aac71,
-    );
-    run_ffmpeg(&["-i", wav.to_str().unwrap(), "-c:a", "flac"], &flac_ok);
+    // Fixtures versionnées pour les codecs refusés en S.2 et le FLAC de référence.
+    let ac3 = fixture_path("ZZ-TEST-s2-ac3.mp4");
+    let eac3 = fixture_path("ZZ-TEST-s2-eac3.mp4");
+    let opus = fixture_path("ZZ-TEST-s2-opus.ogg");
+    let aac71 = fixture_path("ZZ-TEST-s2-aac71.mp4");
+    let flac_ok = fixture_path("ZZ-TEST-s2-sine.flac");
 
     // Signatures brutes DTS et TrueHD (garantit le refus typé même sans encodeur expérimental ffmpeg).
     let dts_raw = dir.file("ZZ-TEST-dts.dts");
