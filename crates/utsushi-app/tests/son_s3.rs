@@ -429,12 +429,12 @@ fn given_audio_child_unresponsive_to_hello_when_opened_then_open_returns_fast_an
     );
 }
 
-/// Point 2 (#150) : GIVEN 10 ouvertures et fermetures rapides en rafale de `AudioThread`
+/// Point 2 (#150) : GIVEN 50 ouvertures et fermetures rapides en rafale de `AudioThread`
 /// WHEN chaque fils audio a réellement démarré puis reçoit des commandes avant fermeture
 /// THEN tous les fils de pilotage se terminent, plus aucun processus audio ne tourne et le nombre de poignées revient au niveau de départ.
 #[test]
 fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_returns_to_baseline() {
-    const BURST_COUNT: usize = 10;
+    const BURST_COUNT: usize = 50;
 
     let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
     let staged = StagedAudioExe::stage("burst-open-close");
@@ -472,7 +472,7 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
     std::thread::sleep(Duration::from_millis(250));
     let baseline = current_handle_count();
 
-    // 10 ouvertures / fermetures rapides en rafale : on vérifie chaque démarrage réel (PID distinct vu),
+    // 50 ouvertures / fermetures rapides en rafale : on vérifie chaque démarrage réel (PID distinct vu),
     // on empile des commandes avant `drop`, puis on attend la fin de tous les fils de pilotage.
     let mut seen_pids = HashSet::new();
     let mut finished_flags = Vec::with_capacity(BURST_COUNT);
@@ -510,7 +510,7 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
     );
 
     // Attend la fin complète de tous les fils de pilotage avant tout relevé final.
-    let drivers_deadline = Instant::now() + Duration::from_secs(15);
+    let drivers_deadline = Instant::now() + Duration::from_secs(30);
     while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

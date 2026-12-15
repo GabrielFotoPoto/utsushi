@@ -127,6 +127,7 @@ impl Supervisor {
             remote_file: None,
             failure: None,
             stopped: false,
+            needs_exit_wait: false,
         };
         if child.send(Message::Hello { role: Role::Main }).is_err() {
             child.stop();
@@ -555,6 +556,8 @@ pub struct Child {
     remote_file: Option<u64>,
     failure: Option<Failure>,
     stopped: bool,
+    /// `true` après `fail_nowait` (`terminate(..., 0)`) : `stop()`/`Drop` attendra la fin OS du fils.
+    needs_exit_wait: bool,
 }
 
 impl Child {
@@ -628,6 +631,16 @@ impl Child {
     /// Premier `Open` : duplique la poignée de `file` dans le fils en lecture seule (C14), puis envoie
     /// l'`Open` avec sa valeur. Aucun chemin n'est transmis, ni dans la ligne de commande ni dans l'IPC.
     pub fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        self.open_inner(file, epoch, start_us, false)
+    }
+
+    /// Variante sans attente de [`Child::open`] (utilisable sous barrière courte) : en cas d'échec
+    /// d'envoi (file pleine ou canal fermé), tue le fils avec `terminate(..., 0)` sans attendre sa fin.
+    pub fn open_nowait(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        self.open_inner(file, epoch, start_us, true)
+    }
+
+    fn open_inner(&mut self, file: &File, epoch: u32, start_us: i64, nowait: bool) -> Result<(), SendError> {
         self.check_running()?;
         if self.remote_file.is_some() {
             return Err(SendError::Refused(IpcError::DifferentFile));
@@ -640,7 +653,8 @@ impl Child {
         }
         Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
         let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
-        let sent = self.send(Message::Open { epoch, file_handle: handle, start_us });
+        let msg = Message::Open { epoch, file_handle: handle, start_us };
+        let sent = if nowait { self.send_nowait(msg) } else { self.send(msg) };
         if sent.is_ok() {
             self.remote_file = Some(handle);
         }
@@ -675,8 +689,24 @@ impl Child {
         self.send(Message::Seek { epoch, mode, target_us })
     }
 
+    /// Variante sans attente de [`Child::seek`] (utilisable sous barrière courte).
+    pub fn seek_nowait(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        self.send_nowait(Message::Seek { epoch, mode, target_us })
+    }
+
     /// Envoie un message du principal vers le fils, après l'avoir fait passer par l'automate.
     pub fn send(&mut self, msg: Message) -> Result<(), SendError> {
+        self.send_inner(msg, false)
+    }
+
+    /// Envoie un message sans jamais attendre : si la file sortante est pleine ou le canal déconnecté,
+    /// enregistre l'échec, ferme la session et appelle `terminate(process, 0)` sans attendre ni les 5 s
+    /// ni les 500 ms de `lost()`. L'attente de fin OS reste dans [`Child::stop`] / [`Drop`].
+    pub fn send_nowait(&mut self, msg: Message) -> Result<(), SendError> {
+        self.send_inner(msg, true)
+    }
+
+    fn send_inner(&mut self, msg: Message, nowait: bool) -> Result<(), SendError> {
         self.check_running()?;
         self.session.send(&msg).map_err(SendError::Refused)?;
         let mut frame = Vec::new();
@@ -686,8 +716,15 @@ impl Child {
                 self.watchdog.observe(Trigger::Sent(&msg), &self.session, Instant::now());
                 Ok(())
             }
-            Err(TrySendError::Full(_)) => Err(SendError::Dead(self.fail(Failure::Overloaded))),
-            Err(TrySendError::Disconnected(_)) => Err(SendError::Dead(self.lost())),
+            Err(TrySendError::Full(_)) => {
+                let failure =
+                    if nowait { self.fail_nowait(Failure::Overloaded) } else { self.fail(Failure::Overloaded) };
+                Err(SendError::Dead(failure))
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                let failure = if nowait { self.lost_nowait() } else { self.lost() };
+                Err(SendError::Dead(failure))
+            }
         }
     }
 
@@ -751,7 +788,10 @@ impl Child {
         if self.is_running() {
             self.session.close();
             launch::terminate(&self.process, KILL_WAIT_MS);
+        } else if self.needs_exit_wait {
+            launch::terminate(&self.process, KILL_WAIT_MS);
         }
+        self.needs_exit_wait = false;
         self.stopped = true;
     }
 
@@ -767,6 +807,16 @@ impl Child {
     fn fail(&mut self, failure: Failure) -> Failure {
         self.session.close();
         launch::terminate(&self.process, KILL_WAIT_MS);
+        self.needs_exit_wait = false;
+        self.failure = Some(failure.clone());
+        failure
+    }
+
+    /// Enregistre la défaillance, ferme la session et envoie `TerminateProcess` sans attendre la mort du fils.
+    fn fail_nowait(&mut self, failure: Failure) -> Failure {
+        self.session.close();
+        launch::terminate(&self.process, 0);
+        self.needs_exit_wait = true;
         self.failure = Some(failure.clone());
         failure
     }
@@ -785,6 +835,20 @@ impl Child {
             }
         };
         self.fail(failure)
+    }
+
+    /// Variante sans attente de [`Child::lost`] : n'attend pas `EXIT_WAIT_MS` ni `KILL_WAIT_MS`.
+    fn lost_nowait(&mut self) -> Failure {
+        let code = launch::exit_code(&self.process, 0);
+        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
+            Failure::IncompatibleHandshake(code)
+        } else {
+            match code {
+                Some(code) => Failure::Exited(code),
+                None => Failure::Lost,
+            }
+        };
+        self.fail_nowait(failure)
     }
 }
 

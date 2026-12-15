@@ -357,7 +357,8 @@ impl<S: OutputStream> OutputState<S> {
         self.stream = None;
         let new_device_lost = Arc::new(AtomicBool::new(false));
         let consumer = self.producer.reattach_consumer();
-        // Ouverture lente hors verrou : Drop ne bloque jamais sur WASAPI.
+        // Ouverture lente hors barrière : `Drop` ne bloque jamais sur WASAPI.
+        // Une ouverture déjà en cours peut se terminer sur le pilote, mais elle est fermée sans jamais jouer.
         let (stream, format) = open(consumer, Arc::clone(&new_device_lost))?;
         let outcome = self.producer.stop_gate().run_if_active(|| {
             if was_playing {
@@ -412,14 +413,15 @@ impl WasapiOutput {
     }
 
     /// Comme [`Self::open_default`], mais associe une barrière d'arrêt prioritaire qui coupe le son immédiatement
-    /// dans le rappel WASAPI et empêche tout `play()` après fermeture de la barrière.
+    /// dans le rappel WASAPI et garantit qu'aucun `play()` ne démarre après fermeture de la barrière.
+    /// Une ouverture WASAPI déjà en cours peut se terminer sur le pilote, mais le flux est fermé sans jamais jouer.
     pub fn open_default_with_stop(stop_gate: Arc<StopGate>) -> Result<Self, AudioOutputError> {
         if stop_gate.is_stopped() {
             return Err(AudioOutputError::DeviceUnavailable);
         }
         let (producer, consumer) = spsc_channel_with_stop(stop_gate);
         let device_lost = Arc::new(AtomicBool::new(false));
-        // Ouverture lente hors verrou.
+        // Ouverture lente hors barrière : si la barrière se ferme entre-temps, le flux est fermé sans jamais jouer.
         let (stream, format) = build_default_stream(consumer, Arc::clone(&device_lost))?;
         if producer.stop_gate().run_if_active(|| ()).is_none() {
             drop(stream);
