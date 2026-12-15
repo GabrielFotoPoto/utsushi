@@ -9,11 +9,15 @@ mod commun;
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use commun::{Harness, Scratch, WAIT, failure_kind, is_failed, is_started, video};
+use slint::ComponentHandle;
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform, PlatformError, WindowAdapter};
 use utsushi_analyze::MovDemuxer;
 use utsushi_app::engine::{Command, Event};
 use utsushi_app::folder::{Direction, neighbor};
@@ -21,14 +25,103 @@ use utsushi_app::formats::{is_playable_name, playable_dialog_spec};
 use utsushi_ipc::Codec;
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::query_verified_hevc_appx_package;
-use utsushi_ui::ErrorKind;
+use utsushi_ui::{ErrorKind, Language, MainWindow, Texts};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_GROUPS, TOKEN_QUERY, TokenCapabilities, TokenIsAppContainer,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const GPU: &str = "exige un GPU et les fils construits (scripts/verify.ps1)";
+
+/// Seuils de performance D10 (`docs/LOT-D10.md:86-91`) et non-régression MP4 (`docs/LOT-1.md`, `recette.rs:62`).
+const FIRST_VIDEO_MAX_MS: u128 = 800;
+const D10_OPEN_OVERHEAD_MAX_MS: i128 = 20;
+const D10_SEEK_OVERHEAD_MAX_MS: i128 = 5;
+const PERF_ITERS: usize = 5;
+
+struct Headless;
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+fn headless_main_window() -> MainWindow {
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    MainWindow::new().expect("MainWindow sans écran")
+}
+
+fn expected_en_error(kind: ErrorKind) -> (&'static str, &'static str) {
+    match kind {
+        ErrorKind::Corrupt => (
+            "This file is damaged",
+            "It is incomplete or corrupted, so Utsushi cannot play it. Try copying or downloading it again.",
+        ),
+        ErrorKind::Unsupported => (
+            "Unsupported format",
+            "This version plays MP4, MKV, and MOV files (H.264, HEVC). This file uses another format (for example WebM, AVI, or AV1).",
+        ),
+        ErrorKind::SystemExtensionMissing => (
+            "System extension required",
+            "This format requires a Windows video extension (for example HEVC, AV1 or VP9) that is not installed on this computer. Install it yourself from the Microsoft Store, then open the file again.",
+        ),
+        ErrorKind::UnsupportedProfile => (
+            "Incompatible profile or hardware",
+            "This computer's graphics card cannot decode this video profile in hardware. Utsushi does not fall back to software decoding.",
+        ),
+        ErrorKind::DecoderFailed => (
+            "System decoder failed",
+            "The system decoder (Media Foundation) could not process this stream. Open the file again or choose another one.",
+        ),
+        other => panic!("traduction EN non référencée dans CF2d.4-2 pour {other:?}"),
+    }
+}
+
+/// Vérifie le titre et le détail effectivement affichés par `Texts` en FR puis en EN, sans fuite de chemin (C29).
+fn assert_rendered_error_fr_en(main: &MainWindow, kind: ErrorKind) {
+    let (expected_fr_title, expected_fr_detail) = kind.texts();
+    let (expected_en_title, expected_en_detail) = expected_en_error(kind);
+    let texts = main.global::<Texts>();
+
+    Language::French.apply().expect("langue FR");
+    let fr_title = texts.invoke_error_title(kind.id().into()).to_string();
+    let fr_detail = texts.invoke_error_detail(kind.id().into()).to_string();
+    assert_eq!(fr_title, expected_fr_title, "titre FR affiché pour {kind:?}");
+    assert_eq!(fr_detail, expected_fr_detail, "détail FR affiché pour {kind:?}");
+
+    Language::English.apply().expect("langue EN");
+    let en_title = texts.invoke_error_title(kind.id().into()).to_string();
+    let en_detail = texts.invoke_error_detail(kind.id().into()).to_string();
+    assert_eq!(en_title, expected_en_title, "titre EN affiché pour {kind:?}");
+    assert_eq!(en_detail, expected_en_detail, "détail EN affiché pour {kind:?}");
+
+    Language::French.apply().expect("retour langue FR");
+
+    for text in [&fr_title, &fr_detail, &en_title, &en_detail] {
+        assert!(!text.is_empty(), "texte vide pour {kind:?}");
+        for forbidden in ["C:\\", "ZZ-TEST", ".mkv", ".mov", ".mp4"] {
+            assert!(!text.contains(forbidden), "C29 violé pour {kind:?} ({forbidden}) : {text}");
+        }
+    }
+}
+
+fn median_u128(values: &mut [u128]) -> u128 {
+    assert!(!values.is_empty());
+    values.sort_unstable();
+    values[values.len() / 2]
+}
 
 fn remux_mp4_to_mov(mp4: &[u8]) -> Vec<u8> {
     let mut mov = mp4.to_vec();
@@ -104,9 +197,15 @@ fn remux_mp4_to_mkv(mp4: &[u8]) -> Vec<u8> {
     track_entry.extend_from_slice(&video_elem);
     let tracks_elem = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track_entry));
 
+    // Emplacement fixe de 64 octets en tête du Segment pour `SeekHead` (+ `Void`), afin que
+    // `MkvDemuxer::open` charge directement `Cues` en O(1) lors du seek.
+    const SEEKHEAD_SLOT: usize = 64;
+    let info_pos = SEEKHEAD_SLOT as u64;
+    let tracks_pos = info_pos + info_elem.len() as u64;
+    let base_cluster_offset = tracks_pos + tracks_elem.len() as u64;
+
     let mut clusters_bytes = Vec::new();
     let mut cue_points: Vec<(u64, u64)> = Vec::new();
-    let base_cluster_offset = (info_elem.len() + tracks_elem.len()) as u64;
 
     let mut i = 0;
     while i < samples.len() {
@@ -137,6 +236,7 @@ fn remux_mp4_to_mkv(mp4: &[u8]) -> Vec<u8> {
         clusters_bytes.extend_from_slice(&ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body));
     }
 
+    let cues_pos = base_cluster_offset + clusters_bytes.len() as u64;
     let mut cues_body = Vec::new();
     for (ts_ms, pos) in cue_points {
         let mut cue_track_pos = Vec::new();
@@ -149,7 +249,31 @@ fn remux_mp4_to_mkv(mp4: &[u8]) -> Vec<u8> {
     }
     let cues_elem = ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body);
 
-    let mut seg_body = Vec::with_capacity(info_elem.len() + tracks_elem.len() + clusters_bytes.len() + cues_elem.len());
+    let mut sh_body = Vec::new();
+    for (id, pos) in [
+        ([0x15u8, 0x49, 0xA9, 0x66], info_pos),
+        ([0x16, 0x54, 0xAE, 0x6B], tracks_pos),
+        ([0x1C, 0x53, 0xBB, 0x6B], cues_pos),
+    ] {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&ebml_elem(&[0x53, 0xAB], &id));
+        entry.extend_from_slice(&ebml_uint(&[0x53, 0xAC], pos));
+        sh_body.extend_from_slice(&ebml_elem(&[0x4D, 0xBB], &entry));
+    }
+    let mut seek_head_slot = ebml_elem(&[0x11, 0x4D, 0x9B, 0x74], &sh_body);
+    assert!(
+        seek_head_slot.len() + 2 <= SEEKHEAD_SLOT,
+        "SeekHead dépasse {SEEKHEAD_SLOT} octets ({})",
+        seek_head_slot.len()
+    );
+    let pad = SEEKHEAD_SLOT - seek_head_slot.len() - 2;
+    seek_head_slot.extend_from_slice(&ebml_elem(&[0xEC], &vec![0u8; pad]));
+    assert_eq!(seek_head_slot.len(), SEEKHEAD_SLOT);
+
+    let mut seg_body = Vec::with_capacity(
+        SEEKHEAD_SLOT + info_elem.len() + tracks_elem.len() + clusters_bytes.len() + cues_elem.len(),
+    );
+    seg_body.extend_from_slice(&seek_head_slot);
     seg_body.extend_from_slice(&info_elem);
     seg_body.extend_from_slice(&tracks_elem);
     seg_body.extend_from_slice(&clusters_bytes);
@@ -198,7 +322,196 @@ fn wait_for_zero_children(timeout: Duration) -> bool {
     direct_children().is_empty()
 }
 
-// --- Tests CI (sans GPU) : CF2d.4-1 (filtre et navigation) et CF2d.4-2 (messages d'erreur sans chemin) ---
+/// Vérifie que le processus `pid` tourne dans un AppContainer sans aucune capacité (CD1, D10).
+fn assert_pid_is_appcontainer_zero_caps(pid: u32, label: &str) {
+    // SAFETY : lecture seule du jeton d'un processus fils direct ; poignées refermées avant retour.
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .unwrap_or_else(|e| panic!("OpenProcess({label}, pid={pid}) : {e}"));
+        let mut token = HANDLE::default();
+        let res = OpenProcessToken(proc, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(proc);
+        res.unwrap_or_else(|e| panic!("OpenProcessToken({label}, pid={pid}) : {e}"));
+
+        let mut is_ac: u32 = 0;
+        let mut len: u32 = 0;
+        let r_ac = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some((&mut is_ac as *mut u32).cast()),
+            size_of::<u32>() as u32,
+            &mut len,
+        );
+        let mut cap_len: u32 = 0;
+        let _ = GetTokenInformation(token, TokenCapabilities, None, 0, &mut cap_len);
+        let mut cap_buf = vec![0u8; cap_len.max(size_of::<TOKEN_GROUPS>() as u32) as usize];
+        let r_cap = GetTokenInformation(
+            token,
+            TokenCapabilities,
+            Some(cap_buf.as_mut_ptr().cast()),
+            cap_buf.len() as u32,
+            &mut cap_len,
+        );
+        let _ = CloseHandle(token);
+
+        r_ac.unwrap_or_else(|e| panic!("GetTokenInformation(TokenIsAppContainer, {label}) : {e}"));
+        r_cap.unwrap_or_else(|e| panic!("GetTokenInformation(TokenCapabilities, {label}) : {e}"));
+        assert_eq!(is_ac, 1, "D10 : {label} (pid={pid}) doit tourner en AppContainer");
+        let groups = &*(cap_buf.as_ptr().cast::<TOKEN_GROUPS>());
+        assert_eq!(groups.GroupCount, 0, "D10 : {label} (pid={pid}) ne doit détenir aucune capacité AppContainer");
+    }
+}
+
+fn read_socket_table(mut call: impl FnMut(Option<*mut core::ffi::c_void>, &mut u32) -> u32) -> Vec<u8> {
+    let mut size = 0u32;
+    for _ in 0..50 {
+        let mut buffer = vec![0u8; size as usize];
+        let pointer = (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast());
+        match call(pointer, &mut size) {
+            0 => return buffer,
+            122 => thread::sleep(Duration::from_millis(2)),
+            other => panic!("table de sockets illisible (code {other})"),
+        }
+    }
+    panic!("table de sockets instable après 50 essais");
+}
+
+fn parse_socket_pids(buffer: &[u8], row_len: usize, pid_offset: usize, kind: &str) -> Vec<(u32, String)> {
+    let u32_at = |at: usize| buffer.get(at..at + 4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+    let count = u32_at(0).unwrap_or(0) as usize;
+    (0..count)
+        .filter_map(|n| {
+            let pid = u32_at(4 + n * row_len + pid_offset)?;
+            Some((pid, kind.to_string()))
+        })
+        .collect()
+}
+
+/// Vérifie qu'aucun des PIDs donnés ne détient de socket TCP/UDP IPv4 ou IPv6 (C18).
+fn assert_zero_sockets_for_pids(pids: &[u32], context: &str) {
+    let tcp = |family: u32| {
+        read_socket_table(|buf, sz| unsafe { GetExtendedTcpTable(buf, sz, false, family, TCP_TABLE_OWNER_PID_ALL, 0) })
+    };
+    let udp = |family: u32| {
+        read_socket_table(|buf, sz| unsafe { GetExtendedUdpTable(buf, sz, false, family, UDP_TABLE_OWNER_PID, 0) })
+    };
+    let (v4, v6) = (u32::from(AF_INET.0), u32::from(AF_INET6.0));
+    let mut found = Vec::new();
+    for (pid, kind) in parse_socket_pids(&tcp(v4), 24, 20, "TCP IPv4")
+        .into_iter()
+        .chain(parse_socket_pids(&tcp(v6), 56, 52, "TCP IPv6"))
+        .chain(parse_socket_pids(&udp(v4), 12, 8, "UDP IPv4"))
+        .chain(parse_socket_pids(&udp(v6), 28, 24, "UDP IPv6"))
+    {
+        if pids.contains(&pid) {
+            found.push((pid, kind));
+        }
+    }
+    assert!(found.is_empty(), "C18 ({context}) : sockets ouverts détectés : {found:?}");
+}
+
+/// Vérifie pendant la lecture MOV/MKV que la paire `utsushi-analyze-child.exe` + `utsushi-decode.exe`
+/// tourne en AppContainer sans capacité et sans socket (C18).
+/// Les refus actifs disque (CD2/CD3) et réseau TCP/UDP IPv4/IPv6 (CD4) pour ces deux profils exacts
+/// (`AppContainerProfile::ANALYZE` et `AppContainerProfile::DECODE`) sont prouvés par :
+/// - `crates/utsushi-process/tests/appcontainer.rs:230-297` (CD2/CD3 : lecture/écriture disque refusées),
+/// - `crates/utsushi-process/tests/appcontainer.rs:333-493` (CD4 : TCP/UDP IPv4/IPv6 bloqués avec témoin non confiné),
+/// - `crates/utsushi-analyze/tests/confinement.rs:51-99` et `crates/utsushi-media/tests/confinement.rs:253-325`
+///   (vrais binaires `utsushi-analyze-child.exe` et `utsushi-decode.exe --packet-channel` dans leurs profils).
+fn assert_packet_pair_confined_and_no_sockets(context: &str) {
+    let children = direct_children();
+    let analyze = children
+        .iter()
+        .find(|(_, name)| name.contains("utsushi-analyze"))
+        .unwrap_or_else(|| panic!("{context} : fils utsushi-analyze-child absent ({children:?})"));
+    let decode = children
+        .iter()
+        .find(|(_, name)| name.contains("utsushi-decode"))
+        .unwrap_or_else(|| panic!("{context} : fils utsushi-decode absent ({children:?})"));
+
+    assert_pid_is_appcontainer_zero_caps(analyze.0, &format!("{context}/analyze"));
+    assert_pid_is_appcontainer_zero_caps(decode.0, &format!("{context}/decode"));
+    assert_zero_sockets_for_pids(&[std::process::id(), analyze.0, decode.0], context);
+}
+
+struct PerfSample {
+    open_median_ms: u128,
+    seek_median_ms: u128,
+}
+
+/// Mesure `PERF_ITERS` cycles ouverture -> pause -> seek précis à 5 s (C3, image décodée avec `pts >= 5 s`,
+/// `Ended` interdit) et vérifie la lecture jusqu'à `Eos` ainsi que le confinement de la paire pour MOV/MKV.
+fn measure_format_playback(harness: &mut Harness, path: &Path, is_packet_pair: bool) -> PerfSample {
+    let target_us: i64 = 5_000_000;
+    let mut open_samples = Vec::with_capacity(PERF_ITERS);
+    let mut seek_samples = Vec::with_capacity(PERF_ITERS);
+    let label = path.file_name().unwrap().to_string_lossy().into_owned();
+
+    for iter in 0..PERF_ITERS {
+        let open_t0 = Instant::now();
+        harness.open(path);
+        let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        let open_ms = open_t0.elapsed().as_millis();
+        let started = match started_ev.last() {
+            Some(Event::Started(s)) => *s,
+            other => panic!("lecture {label} (iter {iter}) non démarrée : {other:?}"),
+        };
+        assert_eq!((started.width, started.height), (640, 360));
+        open_samples.push(open_ms);
+
+        harness.engine.send(Command::Pause);
+        let _ = harness.collect(Duration::from_millis(200));
+
+        if iter == 0 && is_packet_pair {
+            assert_packet_pair_confined_and_no_sockets(&label);
+        }
+
+        let seek_t0 = Instant::now();
+        harness.seek(target_us);
+        let seek_serial = harness.serial();
+        let seek_ev = harness.wait_for(WAIT, |e| {
+            matches!(e, Event::Position { us, serial } if *serial == seek_serial && *us >= target_us)
+                || is_failed(e)
+                || matches!(e, Event::Ended)
+        });
+        let seek_ms = seek_t0.elapsed().as_millis();
+        assert!(!seek_ev.iter().any(is_failed), "Seek 5 s en erreur sur {label} (iter {iter}) : {seek_ev:?}");
+        assert!(
+            !seek_ev.iter().any(|e| matches!(e, Event::Ended)),
+            "Seek 5 s terminé par Ended sans image décodée à pts >= 5 s sur {label} (iter {iter}) : {seek_ev:?}"
+        );
+        let reached_pts = seek_ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Position { us, serial } if *serial == seek_serial && *us >= target_us => Some(*us),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("Seek 5 s sans Event::Position (pts >= {target_us}) sur {label} (iter {iter}) : {seek_ev:?}")
+            });
+        assert!(reached_pts >= target_us, "C3 : pts={reached_pts} < {target_us} sur {label}");
+        seek_samples.push(seek_ms);
+
+        if iter == 0 {
+            harness.engine.send(Command::Resume);
+            let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+            assert!(matches!(end_ev.last(), Some(Event::Ended)), "fin de flux attendue sur {label} : {end_ev:?}");
+        }
+
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close sur {label}");
+    }
+
+    let open_median_ms = median_u128(&mut open_samples);
+    let seek_median_ms = median_u128(&mut seek_samples);
+    eprintln!(
+        "CF2d.4-1 {label} : ouverture médiane={open_median_ms} ms ({open_samples:?}), seek 5s médiane={seek_median_ms} ms ({seek_samples:?})"
+    );
+    PerfSample { open_median_ms, seek_median_ms }
+}
+
+// --- Tests CI (sans GPU) : CF2d.4-1 (filtre et navigation) et CF2d.4-2 (messages d'erreur FR/EN sans chemin) ---
 
 #[test]
 fn cf2d4_1_given_folder_with_mp4_mov_mkv_when_navigating_and_filtering_then_all_three_are_playable_in_order() {
@@ -226,6 +539,7 @@ fn cf2d4_1_given_folder_with_mp4_mov_mkv_when_navigating_and_filtering_then_all_
 
 #[test]
 fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_leak_no_path() {
+    let main = headless_main_window();
     let (_, unsupported_detail) = ErrorKind::Unsupported.texts();
     assert!(
         unsupported_detail.contains("MP4")
@@ -243,15 +557,11 @@ fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_l
         ErrorKind::UnsupportedProfile,
         ErrorKind::DecoderFailed,
     ] {
-        let (title, detail) = kind.texts();
-        assert!(!title.is_empty() && !detail.is_empty(), "{kind:?}");
-        for forbidden in ["C:\\", "ZZ-TEST", ".mkv", ".mov", ".mp4"] {
-            assert!(!title.contains(forbidden) && !detail.contains(forbidden), "{kind:?} contient {forbidden}");
-        }
+        assert_rendered_error_fr_en(&main, kind);
     }
 }
 
-// --- Tests GPU bout en bout (D10, D2, C3, C29) ---
+// --- Tests GPU bout en bout (D10, D2, C3, C18, C29) ---
 
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
@@ -269,14 +579,16 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
 
     let has_hevc = query_verified_hevc_appx_package().is_some();
     let mut playlist: Vec<PathBuf> = vec![f1_mp4.clone(), f2_mov.clone(), f3_mkv.clone()];
+    let mut hevc_paths: Option<(PathBuf, PathBuf)> = None;
     if has_hevc {
         let spec_hevc = Spec::new(VideoCodec::Hevc, 640, 360, 30, 180);
         let hevc_src = video(spec_hevc);
         let hevc_bytes = std::fs::read(&hevc_src).expect("lecture MP4 HEVC synthétique");
         let f4_mov_hevc = scratch.write("ZZ-TEST-04-hevc.mov", &remux_mp4_to_mov(&hevc_bytes));
         let f5_mkv_hevc = scratch.write("ZZ-TEST-05-hevc.mkv", &remux_mp4_to_mkv(&hevc_bytes));
-        playlist.push(f4_mov_hevc);
-        playlist.push(f5_mkv_hevc);
+        playlist.push(f4_mov_hevc.clone());
+        playlist.push(f5_mkv_hevc.clone());
+        hevc_paths = Some((f4_mov_hevc, f5_mkv_hevc));
     }
 
     // Navigation « suivant / précédent » sur le dossier réel de recette.
@@ -294,55 +606,64 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
 
     let mut harness = Harness::new();
     // Chauffe D3D11/D3D12, canal paquets et pré-vérification WinRT/AppX sur le thread moteur avant la mesure.
-    for warm in [&f1_mp4, playlist.last().unwrap()] {
+    for warm in [&f1_mp4, &f3_mkv, playlist.last().unwrap()] {
         harness.open(warm);
         let warmup = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
         assert!(warmup.last().is_some_and(is_started), "chauffe {} : {warmup:?}", warm.display());
         harness.engine.send(Command::Close);
         assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe");
     }
+    // Chauffe la lecture des tables iphlpapi/NSI avant la référence de poignées.
+    assert_zero_sockets_for_pids(&[std::process::id()], "chauffe CF2d.4-1");
     thread::sleep(Duration::from_millis(100));
     let baseline_handles = current_handle_count();
 
-    for path in &playlist {
-        let open_t0 = Instant::now();
-        harness.open(path);
-        let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-        let open_ms = open_t0.elapsed().as_millis();
-        let started = match started_ev.last() {
-            Some(Event::Started(s)) => *s,
-            other => panic!("lecture {} non démarrée : {other:?}", path.display()),
-        };
-        assert_eq!((started.width, started.height), (640, 360));
-
-        harness.engine.send(Command::Pause);
-        let _ = harness.collect(Duration::from_millis(250));
-
-        let seek_t0 = Instant::now();
-        let target_us = 5_000_000;
-        harness.seek(target_us);
-        let seek_ev = harness.wait_for(WAIT, |e| {
-            matches!(e, Event::Position { us, .. } if *us >= target_us) || is_failed(e) || matches!(e, Event::Ended)
-        });
-        let seek_ms = seek_t0.elapsed().as_millis();
-        assert!(!seek_ev.iter().any(is_failed), "Seek 5 s en erreur sur {} : {seek_ev:?}", path.display());
-
-        harness.engine.send(Command::Resume);
-        let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+    // Référence comparative MP4 H.264 contre MOV H.264 et MKV H.264 (docs/LOT-D10.md:86-91).
+    let ref_h264 = measure_format_playback(&mut harness, &f1_mp4, false);
+    assert!(
+        ref_h264.open_median_ms <= FIRST_VIDEO_MAX_MS,
+        "régression MP4 H.264 : ouverture médiane {} ms > {} ms",
+        ref_h264.open_median_ms,
+        FIRST_VIDEO_MAX_MS
+    );
+    for (name, path) in [("MOV H.264", &f2_mov), ("MKV H.264", &f3_mkv)] {
+        let sample = measure_format_playback(&mut harness, path, true);
+        let open_delta = sample.open_median_ms as i128 - ref_h264.open_median_ms as i128;
+        let seek_delta = sample.seek_median_ms as i128 - ref_h264.seek_median_ms as i128;
         assert!(
-            matches!(end_ev.last(), Some(Event::Ended)),
-            "fin de flux attendue sur {} : {end_ev:?}",
-            path.display()
+            open_delta <= D10_OPEN_OVERHEAD_MAX_MS,
+            "D10 ouverture {name} : médiane {} ms vs MP4 {} ms (delta={open_delta} ms > +{D10_OPEN_OVERHEAD_MAX_MS} ms)",
+            sample.open_median_ms,
+            ref_h264.open_median_ms
         );
-        eprintln!(
-            "CF2d.4-1 {} : ouverture={} ms, seek 5s={} ms",
-            path.file_name().unwrap().to_string_lossy(),
-            open_ms,
-            seek_ms
+        assert!(
+            seek_delta <= D10_SEEK_OVERHEAD_MAX_MS,
+            "D10 seek 5s {name} : médiane {} ms vs MP4 {} ms (delta={seek_delta} ms > +{D10_SEEK_OVERHEAD_MAX_MS} ms)",
+            sample.seek_median_ms,
+            ref_h264.seek_median_ms
         );
+    }
 
-        harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close");
+    if let Some((f4_mov_hevc, f5_mkv_hevc)) = &hevc_paths {
+        // MP4 HEVC est intentionnellement refusé sur la voie historique (`tests/moteur.rs:277`) :
+        // on compare MOV HEVC et MKV HEVC à la référence MP4 (`ref_h264`) sous les mêmes seuils D10.
+        for (name, path) in [("MOV HEVC", f4_mov_hevc), ("MKV HEVC", f5_mkv_hevc)] {
+            let sample = measure_format_playback(&mut harness, path, true);
+            let open_delta = sample.open_median_ms as i128 - ref_h264.open_median_ms as i128;
+            let seek_delta = sample.seek_median_ms as i128 - ref_h264.seek_median_ms as i128;
+            assert!(
+                open_delta <= D10_OPEN_OVERHEAD_MAX_MS,
+                "D10 ouverture {name} : médiane {} ms vs MP4 {} ms (delta={open_delta} ms > +{D10_OPEN_OVERHEAD_MAX_MS} ms)",
+                sample.open_median_ms,
+                ref_h264.open_median_ms
+            );
+            assert!(
+                seek_delta <= D10_SEEK_OVERHEAD_MAX_MS,
+                "D10 seek 5s {name} : médiane {} ms vs MP4 {} ms (delta={seek_delta} ms > +{D10_SEEK_OVERHEAD_MAX_MS} ms)",
+                sample.seek_median_ms,
+                ref_h264.seek_median_ms
+            );
+        }
     }
 
     thread::sleep(Duration::from_millis(150));
@@ -358,11 +679,13 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_typed_error_no_leak_and_next_file_plays() {
     let _ = GPU;
+    let main = headless_main_window();
     let scratch = Scratch::new("ZZ-TEST-cf2d4-2-err");
     let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 90);
     let mp4_src = video(spec);
     let mp4_bytes = std::fs::read(&mp4_src).expect("lecture MP4 synthétique");
     let valid_mkv = scratch.write("ZZ-TEST-valide.mkv", &remux_mp4_to_mkv(&mp4_bytes));
+    let valid_mov = scratch.write("ZZ-TEST-valide.mov", &remux_mp4_to_mov(&mp4_bytes));
 
     // 1. MKV tronqué après l'en-tête EBML.
     let corrupt_mkv_bytes: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0xFF, 0xFE, 0xFD];
@@ -379,34 +702,39 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
     assert!(warmup.last().is_some_and(is_started), "chauffe MKV : {warmup:?}");
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe");
+    assert_zero_sockets_for_pids(&[std::process::id()], "chauffe CF2d.4-2");
     thread::sleep(Duration::from_millis(100));
     let baseline_handles = current_handle_count();
 
-    for bad_path in [&corrupt_mkv, &renamed_mp4, &truncated_mov] {
+    for (label, bad_path, expected_kind) in [
+        ("MKV tronqué", &corrupt_mkv, ErrorKind::Corrupt),
+        ("MKV renommé en .mp4", &renamed_mp4, ErrorKind::Corrupt),
+        ("MOV tronqué", &truncated_mov, ErrorKind::Corrupt),
+    ] {
         harness.open(bad_path);
         let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
         let kind = failure_kind(&events)
-            .unwrap_or_else(|| panic!("erreur typée attendue sur {} : {events:?}", bad_path.display()));
-        assert!(
-            matches!(kind, ErrorKind::Corrupt | ErrorKind::Unsupported | ErrorKind::LimitExceeded),
-            "erreur typée inattendue sur {} : {kind:?}",
-            bad_path.display()
-        );
-        // C29 : aucun chemin ni nom de fichier dans le titre ou le détail affiché.
-        let (title, detail) = kind.texts();
-        assert!(!title.contains("ZZ-TEST") && !detail.contains("ZZ-TEST"), "C29 violé pour {kind:?}");
+            .unwrap_or_else(|| panic!("erreur typée attendue sur {label} ({}) : {events:?}", bad_path.display()));
+        assert_eq!(kind, expected_kind, "ErrorKind exact attendu sur {label}");
+        // Vérifie le message exact affiché par Slint (`Texts`) en FR et en EN, sans chemin (C29).
+        assert_rendered_error_fr_en(&main, kind);
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après erreur");
+        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après erreur sur {label}");
     }
 
-    // Après les erreurs, le lecteur reste pleinement utilisable pour le fichier valide suivant.
-    harness.open(&valid_mkv);
-    let ok_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-    assert!(ok_ev.last().is_some_and(is_started), "le fichier suivant doit démarrer : {ok_ev:?}");
-    let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
-    assert!(matches!(end_ev.last(), Some(Event::Ended)), "le fichier suivant doit atteindre Eos : {end_ev:?}");
-    harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après lecture valide");
+    // Après les erreurs, le lecteur reste pleinement utilisable sur la paire MKV et MOV,
+    // avec ses deux fils confinés en AppContainer sans capacité ni socket (C18 ; CD2/CD4
+    // prouvés sur ces mêmes profils dans `crates/utsushi-process/tests/appcontainer.rs:230-297,333-493`).
+    for (label, valid_path) in [("MKV valide", &valid_mkv), ("MOV valide", &valid_mov)] {
+        harness.open(valid_path);
+        let ok_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(ok_ev.last().is_some_and(is_started), "{label} doit démarrer : {ok_ev:?}");
+        assert_packet_pair_confined_and_no_sockets(label);
+        let end_ev = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+        assert!(matches!(end_ev.last(), Some(Event::Ended)), "{label} doit atteindre Eos : {end_ev:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après {label}");
+    }
 
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
