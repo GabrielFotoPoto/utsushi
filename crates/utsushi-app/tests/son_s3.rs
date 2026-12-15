@@ -20,8 +20,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use utsushi_app::audio::{AudioControl, AudioPipeline, AudioThread};
-use utsushi_audio::output::spsc_channel_with_stop;
-use utsushi_audio::{PcmFormat, ValidatedPcmBlock};
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
@@ -538,10 +536,11 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
     );
 }
 
-/// GIVEN un AudioThread réel (`utsushi-audio.exe`) détruit pendant `starter()`, puis en rafale avec un flux actif
+/// GIVEN un AudioThread réel (`utsushi-audio.exe`) détruit après entrée effective dans `starter()`,
+/// puis en rafale avec un flux actif (blocs reçus et activité WASAPI observée lorsqu'un périphérique existe)
 /// WHEN `finished_flag` passe à vrai
-/// THEN `Drop` prend moins de 20 ms, il ne reste aucun orphelin, les poignées reviennent au niveau initial,
-/// et aucun échantillon non nul ne sort de `pop_into` après `Drop`.
+/// THEN `Drop` prend moins de 20 ms, `stop_gate` est levé, il ne reste aucun orphelin et les poignées reviennent
+/// au niveau initial.
 #[test]
 fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_zero_orphans_handles_and_silence() {
     const ACTIVE_BURST: usize = 10;
@@ -549,8 +548,6 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
     let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
     let staged = StagedAudioExe::stage("drop-starter-and-burst");
     let path = audio_fixture("ZZ-TEST-s2-sine-aac.mp4");
-    let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
-    let pcm_non_zero = [0.5f32, -0.5, 0.25, -0.25];
 
     // Chauffe initiale pour stabiliser COM/WASAPI et les threads système avant le relevé de référence.
     {
@@ -559,16 +556,28 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("chauffe AudioThread");
         let warmup_finished = warmup.finished_flag();
+        let warmup_blocks = warmup.blocks_received();
+        let warmup_output_active = warmup.output_active();
+        let warmup_frames = warmup.output_frames_played();
         let start_deadline = Instant::now() + WAIT;
-        while find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty()
-            && Instant::now() < start_deadline
-        {
+        while Instant::now() < start_deadline {
+            let pid_ready = !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty();
+            let blocks_ready = warmup_blocks.load(Ordering::Acquire) > 0;
+            let wasapi_ready =
+                !warmup_output_active.load(Ordering::Acquire) || warmup_frames.load(Ordering::Acquire) > 0;
+            if pid_ready && blocks_ready && wasapi_ready {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty(),
             "processus de chauffe non démarré"
         );
+        assert!(warmup_blocks.load(Ordering::Acquire) > 0, "chauffe sans bloc PCM reçu");
+        if warmup_output_active.load(Ordering::Acquire) {
+            assert!(warmup_frames.load(Ordering::Acquire) > 0, "chauffe sans activité WASAPI");
+        }
         let _ = warmup.poll(&file);
         drop(warmup);
         let finish_deadline = Instant::now() + Duration::from_secs(10);
@@ -586,16 +595,24 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
 
     let mut finished_flags = Vec::with_capacity(1 + ACTIVE_BURST);
 
-    // Phase 1 : destruction immédiate pendant `starter()` (avant même la fin du lancement AppContainer).
+    // Phase 1 : destruction après entrée réelle dans `starter()` (synchronisée sur le signal `starter_entered`).
     {
         let file = File::open(&path).expect("ouverture fixture AAC");
         let driver =
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("lancement AudioThread (phase starter)");
         let finished = driver.finished_flag();
-        let (mut producer, mut consumer) = spsc_channel_with_stop(driver.stop_gate());
-        let block = ValidatedPcmBlock::validate(fmt, &pcm_non_zero).expect("bloc valide");
-        assert_eq!(producer.push(block), 4);
+        let starter_entered = driver.starter_entered();
+        let stop_gate = driver.stop_gate();
+
+        let enter_deadline = Instant::now() + WAIT;
+        while !starter_entered.load(Ordering::Acquire) && Instant::now() < enter_deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            starter_entered.load(Ordering::Acquire),
+            "le fil de pilotage doit être effectivement entré dans starter() avant Drop"
+        );
 
         let drop_start = Instant::now();
         drop(driver);
@@ -604,14 +621,11 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
             drop_elapsed < Duration::from_millis(20),
             "Drop pendant starter() doit prendre < 20 ms, mesuré {drop_elapsed:?}"
         );
-
-        let mut out = [1.0f32; 4];
-        consumer.pop_into(&mut out, 2);
-        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "aucun échantillon non nul ne doit sortir de pop_into après Drop");
+        assert!(stop_gate.is_stopped(), "stop_gate doit être levé dès le retour de Drop");
         finished_flags.push(finished);
     }
 
-    // Phase 2 : rafale avec flux actif (PID réel démarré + commandes avant Drop).
+    // Phase 2 : rafale avec flux actif (PID réel + blocs PCM reçus + activité WASAPI observée avant Drop).
     let mut seen_pids = HashSet::new();
     for i in 0..ACTIVE_BURST {
         let file = File::open(&path).expect("ouverture fixture AAC");
@@ -619,24 +633,42 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("lancement AudioThread en rafale active");
         let finished = driver.finished_flag();
-        let (mut producer, mut consumer) = spsc_channel_with_stop(driver.stop_gate());
-        let block = ValidatedPcmBlock::validate(fmt, &pcm_non_zero).expect("bloc valide");
-        assert_eq!(producer.push(block), 4);
+        let stop_gate = driver.stop_gate();
+        let blocks_received = driver.blocks_received();
+        let output_active = driver.output_active();
+        let output_frames_played = driver.output_frames_played();
 
-        let spawn_deadline = Instant::now() + WAIT;
+        let active_deadline = Instant::now() + WAIT;
         let mut saw_new_pid = false;
-        while Instant::now() < spawn_deadline {
-            for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
-                if seen_pids.insert(pid) {
-                    saw_new_pid = true;
+        while Instant::now() < active_deadline {
+            if !saw_new_pid {
+                for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
+                    if seen_pids.insert(pid) {
+                        saw_new_pid = true;
+                    }
                 }
             }
-            if saw_new_pid {
+            let has_blocks = blocks_received.load(Ordering::Acquire) > 0;
+            let wasapi_ready =
+                !output_active.load(Ordering::Acquire) || output_frames_played.load(Ordering::Acquire) > 0;
+            if saw_new_pid && has_blocks && wasapi_ready {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_new_pid, "le fils audio actif n°{} n'a pas démarré", i + 1);
+        assert!(
+            blocks_received.load(Ordering::Acquire) > 0,
+            "le flux audio actif n°{} doit avoir reçu au moins un bloc PCM avant Drop",
+            i + 1
+        );
+        if output_active.load(Ordering::Acquire) {
+            assert!(
+                output_frames_played.load(Ordering::Acquire) > 0,
+                "le flux audio actif n°{} doit avoir consommé des trames WASAPI avant Drop",
+                i + 1
+            );
+        }
 
         let _ = driver.poll(&file);
         driver.set_paused(false);
@@ -650,10 +682,7 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
             "Drop sur flux actif n°{} doit prendre < 20 ms, mesuré {drop_elapsed:?}",
             i + 1
         );
-
-        let mut out = [1.0f32; 4];
-        consumer.pop_into(&mut out, 2);
-        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "aucun échantillon non nul ne doit sortir de pop_into après Drop");
+        assert!(stop_gate.is_stopped(), "stop_gate doit être levé dès le retour de Drop");
         finished_flags.push(finished);
     }
 

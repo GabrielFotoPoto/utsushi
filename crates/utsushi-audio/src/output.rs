@@ -178,14 +178,14 @@ impl SpscPcmQueue {
 }
 
 /// Moitié productrice unique du tampon SPSC : `Send`, non `Sync`, non `Clone`.
-pub struct SpscProducer {
+pub(crate) struct SpscProducer {
     queue: Arc<SpscPcmQueue>,
     /// Empêche `Sync` sans empêcher `Send` : deux fils ne peuvent jamais partager `&SpscProducer`.
     _not_sync: PhantomData<Cell<()>>,
 }
 
 /// Moitié consommatrice unique du tampon SPSC : `Send`, non `Sync`, non `Clone`.
-pub struct SpscConsumer {
+pub(crate) struct SpscConsumer {
     queue: Arc<SpscPcmQueue>,
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -195,7 +195,7 @@ pub(crate) fn spsc_channel() -> (SpscProducer, SpscConsumer) {
     spsc_channel_with_stop(Arc::new(StopGate::new()))
 }
 
-pub fn spsc_channel_with_stop(stop_gate: Arc<StopGate>) -> (SpscProducer, SpscConsumer) {
+pub(crate) fn spsc_channel_with_stop(stop_gate: Arc<StopGate>) -> (SpscProducer, SpscConsumer) {
     let queue = Arc::new(SpscPcmQueue::new_with_stop(stop_gate));
     let consumer = SpscConsumer { queue: Arc::clone(&queue), _not_sync: PhantomData };
     let producer = SpscProducer { queue, _not_sync: PhantomData };
@@ -204,7 +204,7 @@ pub fn spsc_channel_with_stop(stop_gate: Arc<StopGate>) -> (SpscProducer, SpscCo
 
 impl SpscProducer {
     /// Pousse un bloc PCM déjà validé (échantillons finis, alignés) ; renvoie le nombre d'échantillons acceptés.
-    pub fn push(&mut self, block: ValidatedPcmBlock<'_>) -> usize {
+    pub(crate) fn push(&mut self, block: ValidatedPcmBlock<'_>) -> usize {
         // SAFETY : `SpscProducer` est unique (non `Clone`), non `Sync` et pris par `&mut self`.
         unsafe { self.queue.push_unchecked(block.samples()) }
     }
@@ -254,7 +254,7 @@ impl SpscProducer {
 }
 
 impl SpscConsumer {
-    pub fn pop_into(&mut self, out: &mut [f32], channels: usize) {
+    pub(crate) fn pop_into(&mut self, out: &mut [f32], channels: usize) {
         // SAFETY : `SpscConsumer` est unique (non `Clone`), non `Sync` et pris par `&mut self`.
         unsafe { self.queue.pop_into_unchecked(out, channels) };
     }
@@ -687,6 +687,7 @@ mod tests {
         assert_eq!(producer.push(block), 4);
 
         stop_gate.stop();
+        assert_eq!(producer.push(block), 0, "aucun push ne doit passer après le signal d'arrêt");
         let mut out = [1.0f32; 4];
         consumer.pop_into(&mut out, 2);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "la sortie doit être coupée immédiatement dès le signal d'arrêt");
