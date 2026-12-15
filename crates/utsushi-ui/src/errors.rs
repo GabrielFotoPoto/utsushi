@@ -53,10 +53,12 @@ pub enum ErrorKind {
     UnsupportedBitDepth,
     /// Vidéo dont la chrominance n'est pas du 4:2:0 (4:2:2, 4:4:4) : même cause.
     UnsupportedChroma,
+    /// Le processus audio confiné s'est arrêté ou a échoué pendant la lecture : la vidéo continue sans son (S.3).
+    AudioStopped,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 23] = [
+    pub const ALL: [ErrorKind; 24] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -80,6 +82,7 @@ impl ErrorKind {
         ErrorKind::UnsupportedAudio,
         ErrorKind::UnsupportedBitDepth,
         ErrorKind::UnsupportedChroma,
+        ErrorKind::AudioStopped,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -109,6 +112,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedAudio => "unsupported-audio",
             ErrorKind::UnsupportedBitDepth => "unsupported-bit-depth",
             ErrorKind::UnsupportedChroma => "unsupported-chroma",
+            ErrorKind::AudioStopped => "audio-stopped",
         }
     }
 
@@ -203,6 +207,10 @@ impl ErrorKind {
             ErrorKind::UnsupportedChroma => (
                 "Chrominance vidéo non prise en charge",
                 "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre.",
+            ),
+            ErrorKind::AudioStopped => (
+                "Le son s'est arrêté",
+                "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son.",
             ),
         }
     }

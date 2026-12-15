@@ -580,3 +580,9 @@ msgstr "This version of Utsushi only decodes 8-bit H.264 video (4:2:0). This fil
 
 msgid "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."
 msgstr "This version of Utsushi only decodes 4:2:0 H.264 video (8-bit). This file is 4:2:2 or 4:4:4 and cannot be played. Convert it to 4:2:0 or choose another file."
+
+msgid "Le son s'est arrêté"
+msgstr "Audio stopped"
+
+msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
+msgstr "The audio decoding module stopped unexpectedly. Video playback continues without sound."

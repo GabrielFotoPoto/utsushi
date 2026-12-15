@@ -15,7 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
+use utsushi_audio::{PcmRingReader, WasapiOutput};
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, TrackKind};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
     Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
@@ -27,6 +28,7 @@ use utsushi_render::{
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
+use crate::audio::{AudioOutput, AudioPeer, AudioPipeline, AudioRing};
 use crate::map;
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
@@ -62,6 +64,7 @@ pub struct VideoTarget {
 pub struct EngineConfig {
     pub decode_exe: PathBuf,
     pub analyze_exe: PathBuf,
+    pub audio_exe: PathBuf,
     pub timeouts: Timeouts,
     /// Réglage de matrice de couleur de départ (préférences, C31) ; `Command::SetColor` le change ensuite.
     pub color: ColorSetting,
@@ -136,6 +139,8 @@ pub enum Event {
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
+    /// Avis audio non bloquant (AC-3, DTS, panne du fils audio) : la vidéo continue sans son (lot son S.3).
+    AudioNotice { error: UserError, serial: u32 },
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
     Bitrate(Option<u32>),
@@ -379,9 +384,17 @@ struct PacketPair<D = DemuxChild> {
     hevc_store_dir: Option<PathBuf>,
 }
 
-struct Play<C = Child, D = DemuxChild> {
+struct Play<
+    C = Child,
+    D = DemuxChild,
+    A: AudioPeer = Child,
+    R: AudioRing = PcmRingReader,
+    O: AudioOutput = WasapiOutput,
+> {
     child: C,
     packet_channel: Option<PacketPair<D>>,
+    audio: Option<AudioPipeline<A, R, O>>,
+    pending_audio_notice: Option<ErrorKind>,
     /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
     demux_finished: bool,
     _file: File,
@@ -615,9 +628,24 @@ impl Worker {
             (child, None)
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
+        let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
+        let audio = if has_audio_track {
+            match AudioPipeline::spawn(&self.supervisor, self.config.audio_exe.clone(), self.config.timeouts, 0, false)
+            {
+                Ok(pipeline) => Some(pipeline),
+                Err(kind) => {
+                    (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial });
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
+            audio,
+            pending_audio_notice: None,
             demux_finished: false,
             _file: analysis.file,
             open_start_us: 0,
@@ -709,6 +737,9 @@ impl Worker {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
             play.paused = true;
+            if let Some(audio) = play.audio.as_mut() {
+                audio.set_paused(true);
+            }
             let seek_in_progress = play.seek_in_progress();
             play.child
                 .handle_count()
@@ -756,7 +787,11 @@ impl Worker {
 
     fn request_seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
         let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
-        play.request_seek(target_us, renderer).map_err(Stop::kind)
+        let res = play.request_seek(target_us, renderer).map_err(Stop::kind);
+        if let Some(kind) = play.pending_audio_notice.take() {
+            (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial });
+        }
+        res
     }
 
     fn request_step(&mut self) -> Result<(), ErrorKind> {
@@ -766,7 +801,11 @@ impl Worker {
 
     fn request_resume(&mut self) -> Result<(), ErrorKind> {
         let (Phase::Playing(play), Some(renderer)) = (&mut self.phase, self.renderer.as_mut()) else { return Ok(()) };
-        play.request_resume(renderer).map_err(Stop::kind)
+        let res = play.request_resume(renderer).map_err(Stop::kind);
+        if let Some(kind) = play.pending_audio_notice.take() {
+            (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial });
+        }
+        res
     }
 
     /// Demande le débit vidéo courant (2.16) ; sans effet tant que le pool n'est pas annoncé.
@@ -880,7 +919,7 @@ impl From<utsushi_process::SendError> for Stop {
     }
 }
 
-impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
+impl<C: DecodeChild, D: DemuxPeer, A: AudioPeer, R: AudioRing, O: AudioOutput> Play<C, D, A, R, O> {
     fn step_once(
         &mut self,
         renderer: &mut impl VideoRenderer,
@@ -890,6 +929,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         wait: Duration,
     ) -> Result<(), Stop> {
         self.poll_demux()?;
+        self.poll_audio(sink, serial);
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
@@ -900,6 +940,20 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         self.confirm_fences(renderer);
         self.present(renderer, sink, serial, origin)?;
         self.release_done(renderer)
+    }
+
+    /// Fait avancer le fils audio confiné et isole toute panne ou format non pris en charge (AC-3, DTS, crash) :
+    /// le fils audio est arrêté, la vidéo continue sans son et l'incident est attribué au son.
+    fn poll_audio(&mut self, sink: &Sink, serial: u32) {
+        if let Some(kind) = self.pending_audio_notice.take() {
+            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+        }
+        if let Some(audio) = self.audio.as_mut()
+            && let Err(kind) = audio.poll(&self._file)
+        {
+            self.audio = None;
+            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+        }
     }
 
     /// Le rendu a échoué (typiquement : poignées d'un décodeur déjà mort, rejetées) : si le décodeur a laissé une
@@ -1074,6 +1128,9 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
         self.paused = true;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(true);
+        }
         if !self.seek.is_pool_ready() || self.seeking {
             return Ok(());
         }
@@ -1095,6 +1152,9 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     /// `last_shown_pts + 1` microseconde rouvre la lecture libre juste après l'image affichée.
     fn request_resume(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.paused = false;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(false);
+        }
         self.pending_steps = 0;
         self.show_one = false;
         self.pacer.reset();
@@ -1114,6 +1174,12 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         self.child.seek(self.epoch, SeekMode::Precise, target_us)?;
         if let Some(pair) = self.packet_channel.as_mut() {
             pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
+        }
+        if let Some(audio) = self.audio.as_mut()
+            && let Err(kind) = audio.seek(target_us)
+        {
+            self.audio = None;
+            self.pending_audio_notice = Some(kind);
         }
         self.queue.clear();
         self.eos = false;
@@ -1659,6 +1725,8 @@ mod recyclage_fils_tests {
         Play {
             child,
             packet_channel: None,
+            audio: None,
+            pending_audio_notice: None,
             demux_finished: false,
             _file: file,
             open_start_us: 0,
@@ -1976,6 +2044,8 @@ mod recyclage_fils_tests {
         Play {
             child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
+            audio: None,
+            pending_audio_notice: None,
             demux_finished: false,
             _file: file,
             open_start_us: 0,
@@ -2269,5 +2339,435 @@ mod recyclage_fils_tests {
             .step_once(&mut renderer, &sink, 6, origin, Duration::ZERO)
             .expect_err("trame invalide complète doit échouer");
         assert_eq!(err_invalid.kind(), ErrorKind::Corrupt);
+    }
+}
+
+#[cfg(test)]
+mod son_s3_tests {
+    use std::sync::{Arc, Mutex};
+
+    use utsushi_audio::{AudioOutputError, PcmError, PcmFormat, RingError, ValidatedPcmBlock};
+    use utsushi_ipc::{AudioRingInit, ErrorCode, Role};
+
+    use super::*;
+    use crate::audio::{AudioOutput, AudioPeer, AudioPipeline, AudioRing};
+
+    struct FakeAudioChild {
+        events: VecDeque<ChildEvent>,
+        opened: Vec<(u32, i64)>,
+        seeks: Vec<(u32, SeekMode, i64)>,
+        sent: Vec<Message>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeAudioChild {
+        fn new(events: impl IntoIterator<Item = ChildEvent>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            (
+                Self {
+                    events: events.into_iter().collect(),
+                    opened: Vec::new(),
+                    seeks: Vec::new(),
+                    sent: Vec::new(),
+                    stopped: Arc::clone(&stopped),
+                },
+                stopped,
+            )
+        }
+    }
+
+    impl AudioPeer for FakeAudioChild {
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            self.events.pop_front()
+        }
+
+        fn open(&mut self, _file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
+            self.opened.push((epoch, start_us));
+            Ok(())
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+            self.seeks.push((epoch, mode, target_us));
+            Ok(())
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(message);
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct FakeRing {
+        format: Option<PcmFormat>,
+        fail_read: bool,
+        resets: u32,
+    }
+
+    impl FakeRing {
+        fn new(fail_read: bool) -> Self {
+            Self { format: None, fail_read, resets: 0 }
+        }
+    }
+
+    impl AudioRing for FakeRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, expected_handle: u64) -> Result<PcmFormat, RingError> {
+            if ring.handle != expected_handle {
+                return Err(RingError::UntrustedHandle);
+            }
+            let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::OutOfBounds)?;
+            self.format = Some(fmt);
+            Ok(fmt)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            _pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            if self.fail_read {
+                return Err(RingError::NonFiniteSample);
+            }
+            let fmt = self.format.ok_or(RingError::InvalidParam("unconfigured"))?;
+            out.clear();
+            out.resize((frames as usize) * usize::from(fmt.channels()), 0.25);
+            ValidatedPcmBlock::validate(fmt, out.as_slice()).map_err(|_| RingError::OutOfBounds)
+        }
+
+        fn reset_pts(&mut self) {
+            self.resets += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeOutputLog {
+        pushed_samples: usize,
+        plays: u32,
+        pauses: u32,
+        clears: u32,
+        stops: u32,
+    }
+
+    struct FakeOutput {
+        log: Arc<Mutex<FakeOutputLog>>,
+    }
+
+    thread_local! {
+        static TEST_OUTPUT_LOG: std::cell::RefCell<Option<Arc<Mutex<FakeOutputLog>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn set_test_output_log(log: Arc<Mutex<FakeOutputLog>>) {
+        TEST_OUTPUT_LOG.with(|slot| *slot.borrow_mut() = Some(log));
+    }
+
+    fn open_fake_output() -> Result<FakeOutput, AudioOutputError> {
+        let log = TEST_OUTPUT_LOG
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(|| Arc::new(Mutex::new(FakeOutputLog::default())));
+        Ok(FakeOutput { log })
+    }
+
+    impl AudioOutput for FakeOutput {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u8 {
+            2
+        }
+
+        fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+            self.log.lock().expect("log").pushed_samples += samples.len();
+            Ok(samples.len())
+        }
+
+        fn play(&mut self) -> Result<(), AudioOutputError> {
+            self.log.lock().expect("log").plays += 1;
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), AudioOutputError> {
+            self.log.lock().expect("log").pauses += 1;
+            Ok(())
+        }
+
+        fn clear(&mut self) {
+            self.log.lock().expect("log").clears += 1;
+        }
+
+        fn stop(&mut self) {
+            self.log.lock().expect("log").stops += 1;
+        }
+
+        fn is_device_lost(&self) -> bool {
+            false
+        }
+
+        fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+            Ok(false)
+        }
+    }
+
+    struct SimpleVideoChild {
+        events: VecDeque<ChildEvent>,
+    }
+
+    impl DecodeChild for SimpleVideoChild {
+        fn source_process(&self) -> SourceProcess<'_> {
+            SourceProcess::Current
+        }
+
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            self.events.pop_front()
+        }
+
+        fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn open_pipe_duplex(
+            &mut self,
+            _pipe: &DuplexPipeEnd,
+            _epoch: u32,
+            _start_us: i64,
+        ) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn seek(&mut self, _epoch: u32, _mode: SeekMode, _target_us: i64) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn send(&mut self, _message: Message) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn fence_signaled(&mut self, _value: u64) {}
+    }
+
+    struct SimpleRenderer {
+        shown: Vec<u32>,
+    }
+
+    impl VideoRenderer for SimpleRenderer {
+        fn import_pool(&mut self, _pool: &PoolInit, _source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
+            Ok(PoolReport {
+                width: 640,
+                height: 360,
+                slots: 2,
+                matrix: utsushi_render::ResolvedMatrix {
+                    matrix: Matrix::Bt709,
+                    source: utsushi_render::MatrixSource::Stream,
+                },
+                full_range: false,
+            })
+        }
+
+        fn set_display_aspect(&mut self, _aspect: (u32, u32)) {}
+
+        fn quiesce_for_seek(&mut self) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn fence_completed(&self) -> Option<u64> {
+            None
+        }
+
+        fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError> {
+            Ok(Vec::new())
+        }
+
+        fn show(&mut self, slot: u32, _fence_val: u64) -> Result<Presented, RenderError> {
+            self.shown.push(slot);
+            Ok(Presented::Yes)
+        }
+    }
+
+    fn make_play_with_audio(
+        video_events: impl IntoIterator<Item = ChildEvent>,
+        audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
+    ) -> Play<SimpleVideoChild, DemuxChild, FakeAudioChild, FakeRing, FakeOutput> {
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        let mut seek = SeekState::new();
+        let _ = seek.on_pool_ready();
+        Play {
+            child: SimpleVideoChild { events: video_events.into_iter().collect() },
+            packet_channel: None,
+            audio: Some(audio),
+            pending_audio_notice: None,
+            demux_finished: false,
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 10_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek,
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            resume_target_us: 0,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
+        }
+    }
+
+    /// Critère 1 : vidéo avec piste AAC -> le fil audio est lancé, reçoit Open, AudioRingInit et les blocs PCM.
+    #[test]
+    fn given_aac_audio_track_when_playing_then_audio_pipeline_opens_and_receives_blocks() {
+        let log = Arc::new(Mutex::new(FakeOutputLog::default()));
+        set_test_output_log(Arc::clone(&log));
+
+        let (child, _stopped) = FakeAudioChild::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: 256 * 1024,
+                sample_rate: 48_000,
+                channels: 2,
+                decoder: "mft-aac".to_string(),
+            })),
+            ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }),
+        ]);
+        let audio = AudioPipeline::from_parts(child, FakeRing::new(false), 42, open_fake_output, 0, false);
+        let mut play = make_play_with_audio([], audio);
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |ev| events.lock().expect("ev").push(ev))
+        };
+
+        play.step_once(&mut renderer, &sink, 1, Instant::now(), Duration::ZERO).expect("lecture continue");
+        let audio = play.audio.as_ref().expect("pipeline audio actif");
+        assert_eq!(audio.blocks_received(), 1);
+        assert_eq!(log.lock().expect("log").pushed_samples, 960 * 2);
+        assert!(events.lock().expect("ev").is_empty(), "aucun avis d'erreur attendu");
+    }
+
+    /// Critère 2 : piste AC-3 (ou DTS) -> la vidéo continue sans plantage et un avis clair « non pris en charge » est émis.
+    #[test]
+    fn given_ac3_or_dts_audio_when_opened_then_video_continues_and_unsupported_notice_is_emitted() {
+        for (code, expected_kind) in [
+            (ErrorCode::UnsupportedAudioAc3, ErrorKind::UnsupportedAudioAc3),
+            (ErrorCode::UnsupportedAudio, ErrorKind::UnsupportedAudio),
+        ] {
+            let (child, stopped) = FakeAudioChild::new([ChildEvent::Failed(Failure::Reported(code))]);
+            let audio = AudioPipeline::from_parts(child, FakeRing::new(false), 42, open_fake_output, 0, false);
+            let mut play = make_play_with_audio(
+                [ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 })],
+                audio,
+            );
+            let mut renderer = SimpleRenderer { shown: Vec::new() };
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink: Sink = {
+                let events = Arc::clone(&events);
+                Box::new(move |ev| events.lock().expect("ev").push(ev))
+            };
+
+            play.step_once(&mut renderer, &sink, 7, Instant::now(), Duration::ZERO)
+                .expect("la vidéo ne doit pas s'arrêter sur un format audio non pris en charge");
+            assert!(play.audio.is_none(), "le fils audio doit être fermé proprement");
+            assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "child.stop() appelé au drop");
+            assert_eq!(renderer.shown, vec![0], "l'image vidéo est présentée normalement");
+
+            let emitted = events.lock().expect("ev");
+            assert!(
+                emitted
+                    .iter()
+                    .any(|e| matches!(e, Event::AudioNotice { error, serial: 7 } if error.kind == expected_kind)),
+                "avis audio {expected_kind:?} attendu, reçu {emitted:?}"
+            );
+            assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })), "aucune erreur fatale vidéo attendue");
+        }
+    }
+
+    /// Critère 3 : pause, reprise, saut et fermeture sont propagés au fil audio sans processus orphelin.
+    #[test]
+    fn given_playing_audio_when_pause_seek_and_close_then_audio_follows_and_stops_cleanly() {
+        let log = Arc::new(Mutex::new(FakeOutputLog::default()));
+        set_test_output_log(Arc::clone(&log));
+
+        let (child, stopped) = FakeAudioChild::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: 256 * 1024,
+                sample_rate: 48_000,
+                channels: 2,
+                decoder: "mft-aac".to_string(),
+            })),
+        ]);
+        let audio = AudioPipeline::from_parts(child, FakeRing::new(false), 42, open_fake_output, 0, false);
+        let mut play = make_play_with_audio([], audio);
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let sink: Sink = Box::new(|_| {});
+
+        play.step_once(&mut renderer, &sink, 1, Instant::now(), Duration::ZERO).expect("init");
+        play.audio.as_mut().expect("audio").set_paused(true);
+        play.request_resume(&mut renderer).expect("resume");
+        play.request_seek(2_500_000, &mut renderer).expect("seek");
+
+        {
+            let guard = log.lock().expect("log");
+            assert!(guard.pauses >= 1, "pause propagée à la sortie");
+            assert!(guard.plays >= 2, "play initial + reprise propagés à la sortie");
+            assert_eq!(guard.clears, 1, "clear propagé à la sortie lors du seek");
+        }
+
+        drop(play);
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "fils audio arrêté à la fermeture");
+        assert_eq!(log.lock().expect("log").stops, 1, "sortie audio arrêtée à la fermeture");
+    }
+
+    /// Critère 4 : crash ou trame NaN du fils audio -> vidéo continue et panne attribuée au son (`AudioStopped`).
+    #[test]
+    fn given_audio_child_crash_when_playing_then_video_continues_and_fault_is_attributed_to_audio() {
+        let (child, stopped) = FakeAudioChild::new([ChildEvent::Failed(Failure::Exited(3))]);
+        let audio = AudioPipeline::from_parts(child, FakeRing::new(false), 42, open_fake_output, 0, false);
+        let mut play = make_play_with_audio(
+            [ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 })],
+            audio,
+        );
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |ev| events.lock().expect("ev").push(ev))
+        };
+
+        play.step_once(&mut renderer, &sink, 9, Instant::now(), Duration::ZERO)
+            .expect("la vidéo continue malgré le crash audio");
+        assert!(play.audio.is_none());
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(renderer.shown, vec![0], "la lecture vidéo continue");
+
+        let emitted = events.lock().expect("ev");
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, Event::AudioNotice { error, serial: 9 } if error.kind == ErrorKind::AudioStopped)),
+            "la panne doit être attribuée au son (AudioStopped), reçu {emitted:?}"
+        );
+        assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })));
     }
 }

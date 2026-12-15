@@ -111,6 +111,9 @@ export component MainWindow inherits Window {
     // La superposition des retours a l'ecran n'a pas pu etre creee (sous-lot 2.8, C62) : la lecture continue sans elle.
     in property <bool> osd-unavailable: false;
     callback dismiss-osd-notice();
+    // Avis audio non bloquant (lot son S.3 : AC-3, DTS ou panne du module audio) : la video continue sans son.
+    in property <string> audio-notice-id;
+    callback dismiss-audio-notice();
     callback pref-set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -317,6 +320,12 @@ export component MainWindow inherits Window {
                 text: Texts.osd-unavailable;
                 primary-text: Texts.close;
                 primary => { root.dismiss-osd-notice(); }
+            }
+            if root.audio-notice-id != "" && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
+                text: Texts.error-title(root.audio-notice-id);
+                detail: Texts.error-detail(root.audio-notice-id);
+                primary-text: Texts.close;
+                primary => { root.dismiss-audio-notice(); }
             }
             if root.fault-code != 0 && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.faulty-notice;

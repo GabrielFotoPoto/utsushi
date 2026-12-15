@@ -42,7 +42,7 @@ pub fn child_exe(name: &str) -> PathBuf {
     if !path.exists() {
         let release = dir.ends_with("release");
         let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-        build.args(["build", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze"]);
+        build.args(["build", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze", "-p", "utsushi-audio"]);
         if release {
             build.arg("--release");
         }
@@ -200,7 +200,7 @@ struct StagedChildren {
 }
 
 impl StagedChildren {
-    fn stage_pair(analyze_src: &Path, decode_src: &Path) -> (Self, PathBuf, PathBuf) {
+    fn stage_trio(analyze_src: &Path, decode_src: &Path, audio_src: &Path) -> (Self, PathBuf, PathBuf, PathBuf) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -209,8 +209,10 @@ impl StagedChildren {
             stage_for_profile(&AppContainerProfile::ANALYZE, analyze_src, &format!("ZZ-TEST-moteur-a-{pid}-{seq}"));
         let (decode_dir, decode_exe) =
             stage_for_profile(&AppContainerProfile::DECODE, decode_src, &format!("ZZ-TEST-moteur-d-{pid}-{seq}"));
+        let (audio_dir, audio_exe) =
+            stage_for_profile(&AppContainerProfile::AUDIO, audio_src, &format!("ZZ-TEST-moteur-s-{pid}-{seq}"));
 
-        (Self { dirs: vec![analyze_dir, decode_dir] }, analyze_exe, decode_exe)
+        (Self { dirs: vec![analyze_dir, decode_dir, audio_dir] }, analyze_exe, decode_exe, audio_exe)
     }
 }
 
@@ -249,10 +251,13 @@ impl Harness {
     /// `decoder` : l'exécutable du fils de décodage (une copie renommée permet de le tuer sans toucher aux autres tests).
     pub fn with_decoder(decoder: PathBuf) -> Harness {
         let analyze_src = child_exe("utsushi-analyze-child");
-        let (staged, analyze_exe, decode_exe) = StagedChildren::stage_pair(&analyze_src, &decoder);
+        let audio_src = child_exe("utsushi-audio");
+        let (staged, analyze_exe, decode_exe, audio_exe) =
+            StagedChildren::stage_trio(&analyze_src, &decoder, &audio_src);
         let config = EngineConfig {
             decode_exe,
             analyze_exe,
+            audio_exe,
             timeouts: Timeouts::default(),
             color: ColorSetting::Auto,
             window: None,

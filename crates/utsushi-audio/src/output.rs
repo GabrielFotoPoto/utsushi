@@ -340,6 +340,11 @@ impl WasapiOutput {
         Ok(())
     }
 
+    /// Vide immédiatement les échantillons en attente sans détruire le flux WASAPI (ex. lors d'un `Seek`).
+    pub fn clear(&mut self) {
+        self.state.producer.clear();
+    }
+
     pub fn stop(&mut self) {
         self.state.playing = false;
         self.state.stream = None;

@@ -1,0 +1,290 @@
+//! Tests d'intégration réels du branchement audio S.3 (`utsushi-audio.exe` confiné AppContainer D10).
+//!
+//! Couvre les 4 critères S.3 sans GPU requis (exécutable en CI standard) :
+//! 1. GIVEN une piste AAC fictive (`ZZ-TEST-s2-sine-aac.mp4`) WHEN on la lit via `AudioPipeline::spawn`
+//!    THEN le fil audio confiné démarre et reçoit des blocs PCM validés.
+//! 2. GIVEN une piste AC-3 fictive (`ZZ-TEST-s2-ac3.mp4`) WHEN on l'ouvre THEN le fil audio remonte
+//!    `ErrorKind::UnsupportedAudioAc3` (message « Format audio non pris en charge (AC-3 et E-AC-3) ») sans plantage.
+//! 3. GIVEN la lecture en cours WHEN pause, saut et fermeture THEN le fil audio suit, et après fermeture
+//!    il n'y a ni processus `utsushi-audio` orphelin ni fuite de poignées (`delta == 0`).
+//! 4. GIVEN un fil audio qui plante (tué de l'extérieur) WHEN on le sonde THEN la panne est attribuée au son
+//!    (`ErrorKind::AudioStopped`) et le principal reste sain.
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use utsushi_app::audio::AudioPipeline;
+use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
+use utsushi_ui::{ErrorKind, UserError};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+};
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn handle_measure_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+fn supervisor() -> &'static Supervisor {
+    static SUP: OnceLock<Supervisor> = OnceLock::new();
+    SUP.get_or_init(|| Supervisor::new().expect("création Supervisor"))
+}
+
+fn target_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("exécutable de test");
+    exe.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "debug" || n == "release"))
+        .expect("dossier profil cargo")
+        .to_path_buf()
+}
+
+fn build_audio_exe() -> PathBuf {
+    static BUILD: OnceLock<PathBuf> = OnceLock::new();
+    BUILD
+        .get_or_init(|| {
+            let dir = target_dir();
+            let path = dir.join("utsushi-audio.exe");
+            if !path.exists() {
+                let release = dir.ends_with("release");
+                let mut cmd = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+                cmd.args(["build", "--locked", "-p", "utsushi-audio"]);
+                if release {
+                    cmd.arg("--release");
+                }
+                assert!(cmd.status().expect("cargo build utsushi-audio").success());
+            }
+            assert!(path.is_file(), "utsushi-audio.exe introuvable : {}", path.display());
+            path
+        })
+        .clone()
+}
+
+struct StagedAudioExe {
+    path: PathBuf,
+    file_name: String,
+}
+
+impl StagedAudioExe {
+    fn stage(tag: &str) -> Self {
+        let src = build_audio_exe();
+        ensure_appcontainer_profile(&AppContainerProfile::AUDIO).expect("profil AppContainer utsushi.audio");
+        let ac_dir = profile_ac_dir(&AppContainerProfile::AUDIO).expect("dossier AC utsushi.audio");
+        let file_name = format!("ZZ-TEST-s3-audio-{tag}-{}.exe", std::process::id());
+        let path = ac_dir.join(&file_name);
+        fs::copy(&src, &path).expect("copie utsushi-audio dans dossier AC");
+        Self { path, file_name }
+    }
+}
+
+impl Drop for StagedAudioExe {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn audio_fixture(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .join("utsushi-audio")
+        .join("tests")
+        .join("fixtures")
+        .join(name);
+    assert!(path.is_file(), "fixture audio manquante : {}", path.display());
+    path
+}
+
+fn current_handle_count() -> u32 {
+    let mut count = 0u32;
+    // SAFETY : lecture du compteur de poignées du processus courant.
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.is_ok();
+    assert!(ok, "GetProcessHandleCount a échoué");
+    count
+}
+
+fn find_pids_by_name(target_exe: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    // SAFETY : instantané ToolHelp des processus système, fermé avant retour.
+    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) => h,
+        Err(_) => return pids,
+    };
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY : `entry.dwSize` initialisé, `snap` valide.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if name.eq_ignore_ascii_case(target_exe) {
+                pids.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    // SAFETY : poignée ouverte par `CreateToolhelp32Snapshot`.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+fn wait_no_process(target_exe: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if find_pids_by_name(target_exe).is_empty() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    find_pids_by_name(target_exe).is_empty()
+}
+
+/// Critère 1 : GIVEN une vidéo/conteneur MP4 avec piste AAC fictive WHEN on la lit THEN le fil audio confiné
+/// est lancé et reçoit les blocs PCM validés.
+#[test]
+fn critere_1_given_aac_fixture_when_played_then_confined_audio_child_receives_blocks() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    let staged = StagedAudioExe::stage("c1-aac");
+    let file = File::open(audio_fixture("ZZ-TEST-s2-sine-aac.mp4")).expect("ouverture fixture AAC");
+    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+        .expect("lancement utsushi-audio confiné");
+
+    let deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+        pipeline.poll(&file).expect("aucune erreur attendue sur AAC stéréo");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.blocks_received() > 0, "le fil audio confiné doit recevoir et valider des blocs PCM AAC");
+    drop(pipeline);
+    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+}
+
+/// Critère 2 : GIVEN une piste AC-3 WHEN on l'ouvre THEN le fil audio renvoie `UnsupportedAudioAc3`
+/// avec un message clair traduit, sans plantage.
+#[test]
+fn critere_2_given_ac3_fixture_when_opened_then_unsupported_audio_message_without_crash() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    let staged = StagedAudioExe::stage("c2-ac3");
+    let file = File::open(audio_fixture("ZZ-TEST-s2-ac3.mp4")).expect("ouverture fixture AC-3");
+    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+        .expect("lancement utsushi-audio confiné");
+
+    let deadline = Instant::now() + WAIT;
+    let mut reported = None;
+    while Instant::now() < deadline {
+        match pipeline.poll(&file) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(5)),
+            Err(kind) => {
+                reported = Some(kind);
+                break;
+            }
+        }
+    }
+    assert_eq!(reported, Some(ErrorKind::UnsupportedAudioAc3));
+    let err = UserError::new(ErrorKind::UnsupportedAudioAc3);
+    assert!(err.title().contains("non pris en charge"), "titre inattendu : {}", err.title());
+    drop(pipeline);
+    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+}
+
+/// Critère 3 : GIVEN la lecture en cours WHEN pause, saut et fermeture THEN le fil audio suit,
+/// et à la fermeture il n'y a ni processus orphelin ni fuite de poignées.
+#[test]
+fn critere_3_given_playing_audio_when_pause_seek_close_then_zero_orphans_and_zero_handle_leak() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    let staged = StagedAudioExe::stage("c3-lifecycle");
+    let path = audio_fixture("ZZ-TEST-s2-sine-aac.mp4");
+
+    let run_cycle = || {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+            .expect("lancement utsushi-audio");
+        let deadline = Instant::now() + WAIT;
+        while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+            pipeline.poll(&file).expect("poll avant pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pipeline.blocks_received() > 0);
+        pipeline.set_paused(true);
+        pipeline.poll(&file).expect("poll en pause");
+        pipeline.set_paused(false);
+        pipeline.seek(200_000).expect("seek audio");
+        let after_seek_start = pipeline.blocks_received();
+        let seek_deadline = Instant::now() + WAIT;
+        while pipeline.blocks_received() == after_seek_start && !pipeline.is_eos() && Instant::now() < seek_deadline {
+            pipeline.poll(&file).expect("poll après seek");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(pipeline);
+        assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio orphelin");
+    };
+
+    // Chauffe (initialisation COM/WASAPI/threads système) avant mesure stricte des poignées.
+    run_cycle();
+    std::thread::sleep(Duration::from_millis(150));
+    let baseline = current_handle_count();
+
+    run_cycle();
+    std::thread::sleep(Duration::from_millis(150));
+    let after = current_handle_count();
+    let delta = i64::from(after) - i64::from(baseline);
+    assert_eq!(delta, 0, "fuite de poignées détectée (avant={baseline}, après={after}, delta={delta})");
+}
+
+/// Critère 4 : GIVEN le fil audio qui plante (tué de l'extérieur) WHEN la lecture continue THEN
+/// la panne est attribuée au son (`ErrorKind::AudioStopped`).
+#[test]
+fn critere_4_given_killed_audio_child_when_polled_then_fault_is_attributed_to_audio() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    let staged = StagedAudioExe::stage("c4-crash");
+    let file = File::open(audio_fixture("ZZ-TEST-s2-sine-aac.mp4")).expect("ouverture fixture AAC");
+    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+        .expect("lancement utsushi-audio");
+
+    // Attend que le processus soit vivant et ait produit un bloc.
+    let deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+        pipeline.poll(&file).expect("poll initial");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Tue le processus fils audio de l'extérieur pour simuler un crash.
+    let pids = find_pids_by_name(&staged.file_name);
+    assert!(!pids.is_empty(), "processus {} introuvable", staged.file_name);
+    for pid in pids {
+        // SAFETY : terminaison volontaire du processus fils de test dédié à ce test.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            unsafe {
+                let _ = TerminateProcess(handle, 99);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    let crash_deadline = Instant::now() + WAIT;
+    let mut reported = None;
+    while Instant::now() < crash_deadline {
+        match pipeline.poll(&file) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(kind) => {
+                reported = Some(kind);
+                break;
+            }
+        }
+    }
+    assert_eq!(reported, Some(ErrorKind::AudioStopped), "la panne doit être attribuée au son");
+    drop(pipeline);
+    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+}
