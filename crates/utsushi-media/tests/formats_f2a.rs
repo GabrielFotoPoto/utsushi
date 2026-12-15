@@ -101,6 +101,8 @@ fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal
     assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
     assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (122, 2, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
     assert!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 0, 0))).is_ok());
+    // Même priorité que la sonde : un SPS 4:2:2 en 8 bits suivi d'un SPS 10 bits est refusé pour la profondeur.
+    assert_eq!(parse(&avcc_two_sps((122, 2, 0, 0), (110, 1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
     // SPS illisible ou incohérent : média corrompu, sans panique.
     let good = avcc_synthetic(110, 1, 2, 2);
     for cut in 0..good.len() {

@@ -289,14 +289,13 @@ pub fn parse_avcc(data: &[u8]) -> Result<CodecConfig, Fail> {
 fn reject_undecodable_h264(avcc: &[u8]) -> Result<(), Fail> {
     let formats = utsushi_ipc::h264::avcc_sps_formats(avcc)
         .map_err(|_| Fail::new(ErrorCode::CorruptMedia, "avcC sps unreadable"))?;
-    // Tous les SPS partent au décodeur : chacun est contrôlé, pas seulement le premier.
-    for format in formats {
-        if format.is_high_bit_depth() {
-            return Err(Fail::new(ErrorCode::UnsupportedBitDepth, "avcC bit depth above 8"));
-        }
-        if format.chroma_format_idc != 1 {
-            return Err(Fail::new(ErrorCode::UnsupportedChroma, "avcC chroma not 4:2:0"));
-        }
+    // Tous les SPS partent au décodeur : chacun est contrôlé, pas seulement le premier. Même priorité que la sonde :
+    // la profondeur de bits d'abord (sur tous les SPS), puis la chrominance.
+    if formats.iter().any(|format| format.is_high_bit_depth()) {
+        return Err(Fail::new(ErrorCode::UnsupportedBitDepth, "avcC bit depth above 8"));
+    }
+    if formats.iter().any(|format| format.chroma_format_idc != 1) {
+        return Err(Fail::new(ErrorCode::UnsupportedChroma, "avcC chroma not 4:2:0"));
     }
     Ok(())
 }

@@ -57,6 +57,8 @@ pub enum ProbeError {
     InvalidDimensions,
     /// Bloc `avcC` ou SPS H.264 incohérent, tronqué ou illisible.
     InvalidCodecConfig,
+    /// Un SPS H.264 d'un MP4 ou MOV commence au-delà des `AVCC_PREFIX_LEN` premiers octets de `avcC` : non contrôlé.
+    CodecConfigBeyondLimit,
     /// H.264 dont la chrominance n'est pas du 4:2:0 en 8 bits (4:2:2, 4:4:4, monochrome) : non décodable.
     UnsupportedChroma,
 }
@@ -77,6 +79,7 @@ impl ProbeError {
             | ProbeError::ElementTooLarge
             | ProbeError::DurationOutOfRange
             | ProbeError::TooManyTracks
+            | ProbeError::CodecConfigBeyondLimit
             | ProbeError::DimensionOutOfRange => ErrorCode::LimitExceeded,
             ProbeError::Truncated
             | ProbeError::InvalidBoxSize
@@ -110,6 +113,13 @@ impl fmt::Display for ProbeError {
             | ProbeError::DurationOutOfRange
             | ProbeError::TooManyTracks
             | ProbeError::DimensionOutOfRange => "ce fichier dépasse les limites de lecture",
+            ProbeError::CodecConfigBeyondLimit => {
+                return write!(
+                    f,
+                    "ce fichier dépasse les limites de lecture : la configuration du codec H.264 dépasse {} octets",
+                    crate::probe::AVCC_PREFIX_LEN
+                );
+            }
             ProbeError::Truncated
             | ProbeError::InvalidBoxSize
             | ProbeError::BoxOverflow

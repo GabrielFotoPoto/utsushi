@@ -38,29 +38,51 @@ const NAL_TYPE_SPS: u8 = 7;
 /// tous évite qu'un second SPS 10 bits ou 4:2:2 passe derrière un premier SPS acceptable. Liste vide si le bloc ne
 /// porte aucun SPS : le décodeur le refusera pour son propre motif.
 pub fn avcc_sps_formats(avcc: &[u8]) -> Result<Vec<SpsFormat>, MalformedSps> {
-    avcc_prefix_sps_formats(avcc, avcc.len())
+    avcc_prefix_sps_formats(avcc, avcc.len()).map_err(|_| MalformedSps)
+}
+
+/// Échec de [`avcc_prefix_sps_formats`] : bloc illisible, ou SPS que le début lu ne couvre pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixError {
+    /// Bloc `avcC` ou SPS incohérent, tronqué ou illisible.
+    Malformed,
+    /// Un SPS commence au-delà du début lu : il n'a pas été contrôlé.
+    BeyondPrefix,
+}
+
+impl From<MalformedSps> for PrefixError {
+    fn from(_: MalformedSps) -> Self {
+        PrefixError::Malformed
+    }
 }
 
 /// Comme [`avcc_sps_formats`] quand seul le début du bloc (`prefix`) est lu : `total_len` est la taille réelle du
 /// bloc `avcC`. Chaque SPS déclaré doit tenir dans `total_len` ; ses champs de format, eux, sont dans ses premiers
-/// octets. Un SPS dont les octets de tête sont au-delà de `prefix` ne peut pas être contrôlé : bloc refusé.
-pub fn avcc_prefix_sps_formats(prefix: &[u8], total_len: usize) -> Result<Vec<SpsFormat>, MalformedSps> {
+/// octets. Un SPS dont les octets de tête sont au-delà de `prefix` ne peut pas être contrôlé : [`PrefixError::BeyondPrefix`].
+pub fn avcc_prefix_sps_formats(prefix: &[u8], total_len: usize) -> Result<Vec<SpsFormat>, PrefixError> {
     if total_len < 7 || prefix.first() != Some(&1) {
-        return Err(MalformedSps);
+        return Err(PrefixError::Malformed);
     }
-    let num_sps = usize::from(prefix.get(5).map(|b| b & 0x1F).ok_or(MalformedSps)?);
+    let num_sps = usize::from(prefix.get(5).map(|b| b & 0x1F).ok_or(PrefixError::Malformed)?);
     let mut formats = Vec::with_capacity(num_sps);
     let mut pos = 6usize;
+    let beyond = if prefix.len() < total_len { PrefixError::BeyondPrefix } else { PrefixError::Malformed };
     for _ in 0..num_sps {
-        let len_bytes = prefix.get(pos..pos + 2).ok_or(MalformedSps)?;
+        let len_bytes = prefix.get(pos..pos + 2).ok_or(beyond)?;
         let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
         let start = pos + 2;
-        let end = start.checked_add(len).ok_or(MalformedSps)?;
+        let end = start.checked_add(len).ok_or(PrefixError::Malformed)?;
         if end > total_len {
-            return Err(MalformedSps);
+            return Err(PrefixError::Malformed);
         }
-        let nal = prefix.get(start..end.min(prefix.len())).ok_or(MalformedSps)?;
-        formats.push(sps_format(nal)?);
+        // Un SPS coupé par la fin du début lu, dont les champs de format manquent, n'a pas pu être contrôlé.
+        let cut = end > prefix.len();
+        let nal = prefix.get(start..end.min(prefix.len())).ok_or(beyond)?;
+        match sps_format(nal) {
+            Ok(format) => formats.push(format),
+            Err(_) if cut => return Err(PrefixError::BeyondPrefix),
+            Err(_) => return Err(PrefixError::Malformed),
+        }
         pos = end;
     }
     Ok(formats)
@@ -303,7 +325,7 @@ mod tests {
         let data = avcc_with(&[sps(100, 1, 0, 0), sps(110, 1, 2, 2)]);
         let first_end = 8 + usize::from(data[7]);
         // Préfixe qui s'arrête avant le second SPS : non contrôlable, refusé.
-        assert_eq!(avcc_prefix_sps_formats(&data[..first_end + 1], data.len()), Err(MalformedSps));
+        assert_eq!(avcc_prefix_sps_formats(&data[..first_end + 1], data.len()), Err(PrefixError::BeyondPrefix));
         // Second SPS annoncé plus long que le bloc.
         let mut short = data.clone();
         short[first_end] = 0xFF;

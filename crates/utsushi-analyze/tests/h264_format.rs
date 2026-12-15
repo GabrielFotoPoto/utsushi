@@ -99,3 +99,55 @@ fn given_un_second_sps_en_10_bits_ou_en_4_2_2_when_on_sonde_then_il_est_controle
     // Non-régression : deux SPS en 8 bits 4:2:0.
     assert_eq!(pixel_format(mkv(&avcc_two_sps((100, 1, 0, 0), (110, 1, 0, 0)))), Ok(PixelFormat::Unknown));
 }
+
+/// `avcC` à deux SPS dont le premier est rempli (octets de fin, ignorés) pour que le second SPS commence à
+/// `second_start` octets du début du bloc.
+fn avcc_second_sps_starting_at(second_start: usize, second: (u8, u32, u32, u32)) -> Vec<u8> {
+    let base = avcc_two_sps((100, 1, 0, 0), second);
+    let first_len = usize::from(u16::from_be_bytes([base[6], base[7]]));
+    let second_header = 8 + first_len;
+    let padded_len = second_start - 10;
+    let mut avcc = base[..6].to_vec();
+    avcc.extend_from_slice(&(padded_len as u16).to_be_bytes());
+    avcc.extend_from_slice(&base[8..8 + first_len]);
+    avcc.resize(8 + padded_len, 0);
+    avcc.extend_from_slice(&base[second_header..]);
+    avcc
+}
+
+/// Limite réelle de lecture de `avcC` pour un MP4 ou un MOV : 4096 octets. Un second SPS qui commence juste avant
+/// est contrôlé, un second SPS qui commence à la limite ne l'est pas : erreur de limite qui cite la borne.
+#[test]
+fn given_un_second_sps_au_seuil_de_4_kio_when_mp4_ou_mov_then_controle_en_dessous_et_limite_citee_au_dela() {
+    let dedans = avcc_second_sps_starting_at(4096 - 8, (110, 1, 2, 2));
+    assert_eq!(pixel_format(mp4_or_mov(b"isom", &dedans)), Ok(PixelFormat::P010));
+    assert_eq!(pixel_format(mp4_or_mov(b"qt  ", &dedans)), Ok(PixelFormat::P010));
+
+    let dehors = avcc_second_sps_starting_at(4096, (110, 1, 2, 2));
+    for brand in [b"isom", b"qt  "] {
+        let erreur = pixel_format(mp4_or_mov(brand, &dehors)).unwrap_err();
+        assert_eq!(erreur, ProbeError::CodecConfigBeyondLimit);
+        assert_eq!(erreur.code(), ErrorCode::LimitExceeded);
+        assert!(erreur.to_string().contains("4096"), "{erreur}");
+    }
+}
+
+/// MKV : le bloc `CodecPrivate` est lu en entier sous budget, jamais tronqué à 4 Kio. Un fichier que le décodeur
+/// accepte (ou refuse pour son propre motif) n'est pas déclaré abîmé par la sonde.
+#[test]
+fn given_un_second_sps_au_dela_de_4_kio_when_mkv_then_controle_sans_troncature() {
+    let loin_10_bits = avcc_second_sps_starting_at(5000, (110, 1, 2, 2));
+    assert_eq!(pixel_format(mkv(&loin_10_bits)), Ok(PixelFormat::P010));
+    let loin_422 = avcc_second_sps_starting_at(5000, (122, 2, 0, 0));
+    assert_eq!(pixel_format(mkv(&loin_422)), Err(ProbeError::UnsupportedChroma));
+    let loin_8_bits = avcc_second_sps_starting_at(5000, (110, 1, 0, 0));
+    assert_eq!(pixel_format(mkv(&loin_8_bits)), Ok(PixelFormat::Unknown));
+}
+
+/// Règle de priorité commune (sonde et décodeur) : la profondeur de bits de tous les SPS d'abord, puis la chrominance.
+#[test]
+fn given_un_sps_4_2_2_8_bits_suivi_d_un_sps_10_bits_when_on_sonde_then_la_profondeur_l_emporte() {
+    let avcc = avcc_two_sps((122, 2, 0, 0), (110, 1, 2, 2));
+    assert_eq!(pixel_format(mkv(&avcc)), Ok(PixelFormat::P010));
+    assert_eq!(pixel_format(mp4_or_mov(b"isom", &avcc)), Ok(PixelFormat::P010));
+}

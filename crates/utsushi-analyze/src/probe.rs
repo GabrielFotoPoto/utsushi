@@ -23,6 +23,8 @@ use utsushi_ipc::{
 
 use crate::demux::DemuxError as MkvDemuxError;
 use crate::demux::mkv::MkvDemuxer;
+use utsushi_ipc::h264::PrefixError;
+
 use crate::error::ProbeError;
 use crate::isobmff::{BoxHeader, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
@@ -1089,16 +1091,18 @@ impl<R: Read + Seek> Prober<R> {
 type AvccPrefix = (Vec<u8>, usize);
 
 /// Octets de tête de `avcC` lus par la sonde : les champs de format de chaque SPS y sont (les SPS entiers ne sont pas
-/// lus). Un SPS plus loin que cette borne est refusé (`InvalidCodecConfig`).
-const AVCC_PREFIX_LEN: usize = 4096;
+/// lus). Pour un MP4 ou un MOV, un SPS plus loin que cette borne est refusé (`CodecConfigBeyondLimit`) ; pour un MKV,
+/// le bloc est déjà lu en entier sous budget : il n'est pas tronqué.
+pub(crate) const AVCC_PREFIX_LEN: usize = 4096;
 
 /// Format de pixels annoncé par la sonde : `P010` au-delà de 8 bits, sinon `Unknown` (comme avant). Un H.264 qui n'est
 /// pas en 4:2:0 est refusé ici (aucun format du contrat ne le décrit) ; un SPS illisible est un fichier abîmé.
 fn pixel_format_from_avcc(prefix: &[u8], total_len: usize) -> Result<PixelFormat> {
     // Tous les SPS partent au décodeur : le plus exigeant décide.
-    let Ok(formats) = utsushi_ipc::h264::avcc_prefix_sps_formats(prefix, total_len) else {
-        return Err(ProbeError::InvalidCodecConfig);
-    };
+    let formats = utsushi_ipc::h264::avcc_prefix_sps_formats(prefix, total_len).map_err(|error| match error {
+        PrefixError::BeyondPrefix => ProbeError::CodecConfigBeyondLimit,
+        PrefixError::Malformed => ProbeError::InvalidCodecConfig,
+    })?;
     if formats.iter().any(|format| format.is_high_bit_depth()) {
         Ok(PixelFormat::P010)
     } else if formats.iter().any(|format| format.chroma_format_idc != 1) {
@@ -1112,7 +1116,7 @@ fn pixel_format_of(codec: Codec, codec_private: &[u8]) -> Result<PixelFormat> {
     if codec != Codec::H264 {
         return Ok(PixelFormat::Unknown);
     }
-    pixel_format_from_avcc(codec_private.get(..AVCC_PREFIX_LEN).unwrap_or(codec_private), codec_private.len())
+    pixel_format_from_avcc(codec_private, codec_private.len())
 }
 
 /// Une information facultative (langue, rotation) dont la boîte est trop courte est absente, pas une erreur ;

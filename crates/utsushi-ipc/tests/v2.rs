@@ -17,9 +17,6 @@ fn refuse(msg: &Message, champ: &'static str) {
 
 // ---- C44 : version exacte, sans négociation ---------------------------------------------------
 
-#[test]
-fn given_la_version_courante_when_on_la_lit_then_elle_est_au_moins_la_4() {}
-
 /// C44 (contrat). GIVEN une poignée de main d'une autre version (y compris l'ancienne version 3)
 /// WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
