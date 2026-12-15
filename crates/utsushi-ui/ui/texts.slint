@@ -298,12 +298,25 @@ export global Texts {
         return @tr("" => "Le fichier de préférences contient une valeur hors des bornes.");
     }
 
-    // Note sous la zone video : matrice devinee (C5) et/ou reprise de la lecture (C25), a la suite l'une de l'autre.
-    public pure function notice(matrix: string, lines: int, resume: string) -> string {
-        if (matrix == "" && resume == "") { return ""; }
-        if (matrix == "") { return resume-notice(resume); }
-        if (resume == "") { return matrix-notice(matrix, lines); }
-        return matrix-notice(matrix, lines) + " " + resume-notice(resume);
+    // Note sous la zone video : matrice devinee (C5), reprise de la lecture (C25) et/ou son non lu (lot son S.3a),
+    // a la suite les unes des autres.
+    public pure function notice(matrix: string, lines: int, resume: string, sound: string) -> string {
+        return joined(joined(matrix == "" ? "" : matrix-notice(matrix, lines), resume == "" ? "" : resume-notice(resume)), sound-notice(sound));
+    }
+
+    pure function joined(first: string, second: string) -> string {
+        if (first == "") { return second; }
+        if (second == "") { return first; }
+        return first + " " + second;
+    }
+
+    // Son non lu : l'identifiant est `SoundNotice::id`. La video continue dans tous les cas.
+    pure function sound-notice(kind: string) -> string {
+        if (kind == "") { return ""; }
+        if (kind == "ac3") { return @tr("" => "Son non pris en charge (AC-3 ou E-AC-3) : la vidéo se lit sans son."); }
+        if (kind == "unsupported") { return @tr("" => "Son non pris en charge (format audio ou plus de deux canaux) : la vidéo se lit sans son."); }
+        if (kind == "no-device") { return @tr("" => "Aucun périphérique audio disponible : la vidéo se lit sans son."); }
+        return @tr("" => "Le son s'est arrêté : la vidéo continue sans son.");
     }
 
     pure function resume-notice(time: string) -> string {

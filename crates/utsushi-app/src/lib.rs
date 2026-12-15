@@ -24,3 +24,4 @@ pub mod ratio;
 pub mod single;
 pub mod sizing;
 pub mod smtc;
+pub mod sound;

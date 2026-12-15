@@ -70,6 +70,9 @@ pub struct AudioDecoderSession {
     /// Débit estimé (bits/s) sur les paquets lus, 0 si inconnu.
     bitrate_bps: u32,
     bytes_read: u64,
+    /// Copie de la poignÃ©e du fichier : le lecteur MP4 de Symphonia ne se repositionne plus une fois le fichier lu
+    /// jusqu'au bout (isomp4: no atom pending read), il est donc rouvert avant un saut qui suit la fin du flux.
+    reopen: Option<File>,
 }
 
 /// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
@@ -111,7 +114,8 @@ impl AudioDecoderSession {
         }
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
 
-        Self::open_source(Box::new(file), Hint::new(), start_us)
+        let reopen = file.try_clone().ok();
+        Self::open_source(Box::new(file), Hint::new(), start_us, reopen)
     }
 
     /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
@@ -127,10 +131,15 @@ impl AudioDecoderSession {
         if let Some(ext) = hint_ext {
             hint.with_extension(ext);
         }
-        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0)
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None)
     }
 
-    fn open_source(source: Box<dyn MediaSource>, hint: Hint, start_us: i64) -> Result<Self, ErrorCode> {
+    fn open_source(
+        source: Box<dyn MediaSource>,
+        hint: Hint,
+        start_us: i64,
+        reopen: Option<File>,
+    ) -> Result<Self, ErrorCode> {
         let mss = MediaSourceStream::new(source, Default::default());
         let format = symphonia::default::get_probe()
             .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
@@ -215,6 +224,7 @@ impl AudioDecoderSession {
             eof: false,
             bitrate_bps: 0,
             bytes_read: 0,
+            reopen,
         };
 
         if start_us > 0 {
@@ -250,6 +260,9 @@ impl AudioDecoderSession {
     /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
     pub fn seek(&mut self, target_us: i64) -> Result<(), ErrorCode> {
         let clamped = target_us.clamp(0, MAX_POSITION_US);
+        if self.eof {
+            self.reopen_demuxer()?;
+        }
         let time = Time::try_new(clamped / 1_000_000, ((clamped % 1_000_000) * 1_000) as u32)
             .ok_or(ErrorCode::LimitExceeded)?;
         let _ = self
@@ -266,6 +279,24 @@ impl AudioDecoderSession {
         self.epoch_start_us = clamped;
         self.eof = false;
         self.priming_remaining = 0;
+        Ok(())
+    }
+
+    /// Rouvre le dÃ©multiplexeur sur la mÃªme poignÃ©e (pistes et dÃ©codeur inchangÃ©s) : un fichier lu jusqu'au bout se
+    /// repositionne alors comme au premier jour. Sans copie de la poignÃ©e (flux en mÃ©moire), rien ne change.
+    fn reopen_demuxer(&mut self) -> Result<(), ErrorCode> {
+        let Some(file) = self.reopen.as_ref() else { return Ok(()) };
+        let mut file = file.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let format = symphonia::default::get_probe()
+            .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+            .map_err(|e| map_probe_error(&e))?;
+        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::CorruptMedia)?;
+        if track.id != self.track_id {
+            return Err(ErrorCode::CorruptMedia);
+        }
+        self.format = format;
         Ok(())
     }
 

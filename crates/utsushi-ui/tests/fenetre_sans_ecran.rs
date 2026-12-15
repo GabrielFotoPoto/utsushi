@@ -759,10 +759,27 @@ fn panel_texts_follow_the_language(main: &MainWindow) {
     // Les noms des langues s'écrivent dans leur propre langue, quelle que soit celle de l'interface.
     assert_eq!((texts.get_language_french().as_str(), texts.get_language_english().as_str()), ("Français", "English"));
     assert_eq!(texts.get_preferences(), "Preferences");
-    assert_eq!(texts.invoke_notice("".into(), 0, "".into()), "");
-    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into()), "Playback resumed at 00:08.");
-    let both = texts.invoke_notice("BT.601".into(), 480, "00:08".into());
+    assert_eq!(texts.invoke_notice("".into(), 0, "".into(), "".into()), "");
+    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into(), "".into()), "Playback resumed at 00:08.");
+    let both = texts.invoke_notice("BT.601".into(), 480, "00:08".into(), "".into());
     assert!(both.contains("BT.601") && both.ends_with(" Playback resumed at 00:08."), "{both}");
+    // Lot son S.3a : le son non lu s'ajoute à la suite, chaque cas dit autre chose, sans paramètre ni chemin.
+    let with_sound = texts.invoke_notice("BT.601".into(), 480, "00:08".into(), "ac3".into());
+    assert!(
+        with_sound.ends_with(" Sound not supported (AC-3 or E-AC-3): the video plays without sound."),
+        "{with_sound}"
+    );
+    assert_eq!(
+        texts.invoke_notice("".into(), 0, "".into(), "failed".into()),
+        "The sound stopped: the video goes on without sound."
+    );
+    let sounds: Vec<_> = ["ac3", "unsupported", "no-device", "failed"]
+        .iter()
+        .map(|kind| texts.invoke_notice("".into(), 0, "".into(), (*kind).into()).to_string())
+        .collect();
+    let distinct: std::collections::BTreeSet<_> = sounds.iter().collect();
+    assert_eq!(distinct.len(), sounds.len(), "{sounds:?}");
+    assert!(sounds.iter().all(|text| !text.is_empty() && !text.contains('{') && !text.contains('\\')));
     // Chaque code de panneau et de faute dit quelque chose de différent (le dernier sert de repli).
     let notes: Vec<_> = (1..=5).map(|code| texts.invoke_pref_note(code).to_string()).collect();
     let faults: Vec<_> = (1..=10).map(|code| texts.invoke_fault(code).to_string()).collect();
@@ -783,7 +800,7 @@ fn panel_texts_follow_the_language(main: &MainWindow) {
     assert!(notes.iter().chain(&faults).all(|text| !text.contains('{') && !text.contains('\\')));
     Language::French.apply().expect("français");
     assert_eq!(texts.get_preferences(), "Préférences");
-    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into()), "Lecture reprise à 00:08.");
+    assert_eq!(texts.invoke_notice("".into(), 0, "00:08".into(), "".into()), "Lecture reprise à 00:08.");
     Language::English.apply().expect("anglais");
 }
 

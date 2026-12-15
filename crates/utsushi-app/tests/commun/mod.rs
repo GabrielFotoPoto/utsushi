@@ -42,7 +42,7 @@ pub fn child_exe(name: &str) -> PathBuf {
     if !path.exists() {
         let release = dir.ends_with("release");
         let mut build = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-        build.args(["build", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze"]);
+        build.args(["build", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze", "-p", "utsushi-audio"]);
         if release {
             build.arg("--release");
         }
@@ -201,6 +201,16 @@ struct StagedChildren {
 
 impl StagedChildren {
     fn stage_pair(analyze_src: &Path, decode_src: &Path) -> (Self, PathBuf, PathBuf) {
+        let (staged, analyze, decode, _) = Self::stage_all(analyze_src, decode_src, None);
+        (staged, analyze, decode)
+    }
+
+    /// Les deux fils vidéo et, si demandé, le fils de son (profil utsushi.audio).
+    fn stage_all(
+        analyze_src: &Path,
+        decode_src: &Path,
+        audio_src: Option<&Path>,
+    ) -> (Self, PathBuf, PathBuf, Option<PathBuf>) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -210,7 +220,14 @@ impl StagedChildren {
         let (decode_dir, decode_exe) =
             stage_for_profile(&AppContainerProfile::DECODE, decode_src, &format!("ZZ-TEST-moteur-d-{pid}-{seq}"));
 
-        (Self { dirs: vec![analyze_dir, decode_dir] }, analyze_exe, decode_exe)
+        let mut dirs = vec![analyze_dir, decode_dir];
+        let audio_exe = audio_src.map(|src| {
+            let (dir, exe) =
+                stage_for_profile(&AppContainerProfile::AUDIO, src, &format!("ZZ-TEST-moteur-s-{pid}-{seq}"));
+            dirs.push(dir);
+            exe
+        });
+        (Self { dirs }, analyze_exe, decode_exe, audio_exe)
     }
 }
 
@@ -248,11 +265,24 @@ impl Harness {
 
     /// `decoder` : l'exécutable du fils de décodage (une copie renommée permet de le tuer sans toucher aux autres tests).
     pub fn with_decoder(decoder: PathBuf) -> Harness {
+        Harness::build(decoder, false)
+    }
+
+    /// Comme [Harness::new], avec le fils de son : la lecture d'un fichier à piste audio lance le vrai son, sur le
+    /// périphérique par défaut (les vidéos de test ont un signal à -40 dB).
+    pub fn with_sound() -> Harness {
+        Harness::build(child_exe("utsushi-decode"), true)
+    }
+
+    fn build(decoder: PathBuf, with_sound: bool) -> Harness {
         let analyze_src = child_exe("utsushi-analyze-child");
-        let (staged, analyze_exe, decode_exe) = StagedChildren::stage_pair(&analyze_src, &decoder);
+        let audio_src = with_sound.then(|| child_exe("utsushi-audio"));
+        let (staged, analyze_exe, decode_exe, audio_exe) =
+            StagedChildren::stage_all(&analyze_src, &decoder, audio_src.as_deref());
         let config = EngineConfig {
             decode_exe,
             analyze_exe,
+            audio_exe,
             timeouts: Timeouts::default(),
             color: ColorSetting::Auto,
             window: None,

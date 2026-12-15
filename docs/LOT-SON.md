@@ -114,7 +114,8 @@ flowchart LR
   D10["Prerequis : Confinement D10"] --> S1["S.1 IPC v4, PCM borne et processus audio confine"]
   S1 --> S2["S.2 Decodeurs S1 (hors AC-3) et sortie WASAPI"]
   S2 -. "Apres reserves Q2" .-> S2b["S.2b Activation AC-3 / E-AC-3"]
-  S2 --> S3["S.3 Horloge audio maitre et synchro A/V"]
+  S2 --> S3a["S.3a Son branche dans l app"]
+  S3a --> S3["S.3b Horloge audio maitre et synchro A/V"]
   S2 --> S4["S.4 Downmix 5.1/7.1, sonie -18 LUFS, volume/muet"]
   S3 --> S5["S.5 Choix piste audio et debit audio"]
   S4 --> S5
@@ -183,7 +184,7 @@ flowchart LR
   - Adaptation de `Pacer` (`crates/utsushi-render/src/pacer.rs:27-88`) et de `Worker` (`crates/utsushi-app/src/engine.rs:943,1012-1017`) pour asservir la présentation vidéo sur l'horloge audio maître, avec repli propre sur l'horloge monotone pour les vidéos sans son ou après fin de piste audio.
   - Coordination d'époque (`epoch`) entre `utsushi-decode` (vidéo) et le fils audio lors de `Seek`, `Pause`, `Resume`, `StepFrame` (image par image en silence, sans clic) et fin de flux (`Eos`).
   - Fondu court (<= 5 ms) aux transitions pause/reprise/seek pour éviter tout clic audible.
-- **Dépendances** : S.2.
+- **Dépendances** : S.2, S.3a (le son est branché dans l'app ; cette section, nommée S.3b dans le graphe, ajoute l'horloge maître).
 - **Hors périmètre** : vitesse != 1x avec correction de hauteur (S.8), décalage A/V réglable par l'utilisateur (lot 3), sous-titres.
 - **Critères** :
   - **CS7** *(mesurable)* GIVEN une vidéo de synthèse `ZZ-TEST-avsync.mp4` (1080p60 + bip audio 48 kHz aligné sur flash visuel) WHEN elle est lue en continu THEN `|pts_video - horloge_audio| <= 20 ms` en régime établi (`<= 40 ms` P99), 0 dérive cumulative et 0 underrun.
@@ -193,6 +194,30 @@ flowchart LR
 - **Alternatives écartées** :
   - Garder l'horloge système monotone maître et étirer/couper l'audio pour suivre la vidéo (provoque des artefacts audibles ou des craquements ; l'oreille tolère beaucoup moins les dérives que l'œil).
   - Piloter la vidéo et l'audio dans un seul processus de décodage monolithique (mélange la surface pilote GPU avec les parseurs audio et casse l'isolation latérale D10).
+
+### S.3a : Brancher le son dans l'app (lancement, commandes, refus, panne)
+
+Premier pas de S.3, livré seul pour que la vidéo ait enfin du son avant l'horloge maître. Constat sur `main` (`acbf3b7`) : `utsushi-audio.exe` n'est lancé par aucun code de l'app (`crates/utsushi-app/src/app.rs` ne cherche que `utsushi-decode` et `utsushi-analyze-child`) ; une vidéo se lit sans son et une piste AC-3 s'ouvre sans aucun message.
+
+- **Résultat observable** : une vidéo avec piste audio se lit avec son (AAC stéréo, FLAC, Vorbis, MP3, PCM) ; pause, reprise, saut et fermeture sont suivis par le son ; une piste non prise en charge (AC-3, E-AC-3, DTS, plus de deux canaux) donne une note sous la vidéo, qui continue sans son.
+- **Périmètre** :
+  - Le moteur lance `utsushi-audio.exe` (profil AppContainer `utsushi.audio`, job de 32 Mio, `Policies::STRICT`) dès que la sonde annonce une piste audio. Le fils décode le fichier lui-même (poignée en lecture seule, C14) : il ne reçoit pas les paquets de la vidéo. Le principal lit les blocs PCM revalidés (`PcmRingReader`), les rééchantillonne (`PcmResampler`) vers le périphérique et les pousse à la sortie WASAPI, sur un fil dédié (`crates/utsushi-app/src/sound.rs`).
+  - Commandes : le son démarre à la première image ; `Pause` et `StepFrame` le mettent en pause (contre-pression : le bloc n'est pas rendu, le fils s'arrête) ; `Resume` le relance ; tout `Seek` de la vidéo envoie un `Seek` au son (nouvelle époque, file de sortie vidée) ; hors vitesse 1x le son se tait et, au retour à 1x, repart de l'image montrée ; la fermeture le laisse tomber (fil arrêté, fils tué, section PCM libérée).
+  - Avis `AudioUnavailable` (`SoundNotice` : `ac3`, `unsupported`, `no-device`, `failed`), un par fichier au plus, affiché dans la note sous la vidéo (FR/EN, C104). Une panne du son (fils tombé, flux invalide, périphérique perdu sans retour) est attribuée au son : la vidéo n'est jamais arrêtée.
+  - Chien de garde (`utsushi-process`) : le délai de 20 s ne court plus tant que le principal tient un bloc audio (sans quoi une pause de plus de 20 s tuait le fils audio) ; il repart à chaque `AudioBlockRelease`.
+  - Correctif trouvé en testant le saut : un fichier lu jusqu'au bout ne se repositionnait plus pour le MP4 (`isomp4: no atom pending read`) ; le démultiplexeur est rouvert sur la même poignée (`AudioDecoderSession::reopen_demuxer`).
+- **Hors périmètre** : horloge audio maître et synchronisation A/V mesurée (CS7 et CS8 restent à S.3b : le son suit les commandes du moteur mais la vidéo garde l'horloge monotone ; aucun écart mesuré), fondus anti-clic (<= 5 ms), mélange des canaux (S.4), volume et muet (S.4), choix de piste (S.5), fichiers audio seuls (S.6), vitesse avec hauteur corrigée (S.8), AC-3 / E-AC-3 (S.2b), reprise du son après un changement de périphérique avec changement de fréquence au-delà de ce que fait `WasapiOutput::check_and_recover`. Aucun changement du protocole IPC (version inchangée), aucune nouvelle dépendance externe, aucun droit AppContainer supplémentaire.
+- **Critères** :
+  - **CS13** GIVEN une vidéo avec piste AAC (`ZZ-TEST-s2-sine-aac.mp4`, `ZZ-TEST-s3-h264-aac.mp4`) WHEN on la lit THEN le fil audio est lancé sous `utsushi.audio` et ses blocs PCM arrivent à la sortie (signal de 440 Hz, jamais un silence).
+  - **CS14** *(erreur / refus)* GIVEN une piste AC-3 (`ZZ-TEST-s3-h264-ac3.mkv`) ou à plus de deux canaux WHEN on ouvre la vidéo THEN la vidéo se lit, l'avis « son non pris en charge » s'affiche une fois, rien n'est joué et rien ne plante.
+  - **CS15** GIVEN une lecture en cours WHEN pause, `StepFrame`, reprise, saut (y compris après la fin du flux), vitesse != 1x ou fermeture THEN le son suit (pause sans reprise parasite, ancien son jeté au saut) et, à la fermeture, aucun processus orphelin ni fuite de poignées (6 ouvertures et fermetures).
+  - **CS16** *(erreur)* GIVEN le fils audio tué ou en panne pendant la lecture WHEN la lecture continue THEN la vidéo n'est pas arrêtée, la panne est un avis du son (`failed`) et les commandes suivantes au son sont sans effet.
+  - **CS17** *(sécurité)* GIVEN le fils audio WHEN il est lancé par le moteur THEN il l'est sous `Confinement::AppContainer(AUDIO)` et `Policies::STRICT` (jamais `Unconfined`), sans capacité ; un échec de lancement est un avis du son, pas un repli hors AppContainer.
+- **Alternatives écartées** :
+  - Faire passer le PCM par le tube de contrôle ou décoder dans `utsushi.exe` : déjà écartés en S.1.
+  - Envoyer au fils audio les paquets déjà démultiplexés par `utsushi-analyze` : un second contrat de paquets pour rien, le fils audio sait ouvrir MP4, MKV et MOV seul sur sa poignée en lecture seule.
+  - Rendre le fils audio indispensable (échec de la lecture si le son échoue) : contraire à l'exigence « la vidéo continue sans son ».
+  - Reporter le correctif du saut après la fin du flux : le saut est un critère de ce lot, et le MP4 AAC est le cas courant.
 
 ### S.4 : Downmix stéréo 5.1/7.1, normalisation -18 LUFS (-23 à -16) et volume/muet
 

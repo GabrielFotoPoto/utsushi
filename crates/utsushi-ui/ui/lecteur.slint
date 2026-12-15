@@ -52,6 +52,8 @@ export component MainWindow inherits Window {
     // Position de reprise (mm:ss) : vide si la lecture n'a pas repris (C25).
     in property <string> notice-resume;
     in property <int> notice-lines: 0;
+    // Son non lu (`SoundNotice::id` : ac3, unsupported, no-device, failed) : vide si le son est lu ou absent.
+    in property <string> notice-sound;
     in property <bool> cursor-hidden: false;
 
     // --- Navigation dans le temps (sous-lot 2.3) ---
@@ -287,7 +289,7 @@ export component MainWindow inherits Window {
             }
 
             // --- Note sur la matrice de couleur devinee (C5) ---
-            if (root.notice-matrix != "" || root.notice-resume != "") && !root.fullscreen && !root.prefs-open && !root.minimal : Rectangle {
+            if (root.notice-matrix != "" || root.notice-resume != "" || root.notice-sound != "") && !root.fullscreen && !root.prefs-open && !root.minimal : Rectangle {
                 height: notice.preferred-height + Theme.spacing * 1.5;
                 border-width: 2px;
                 border-color: Theme.accent;
@@ -296,7 +298,7 @@ export component MainWindow inherits Window {
                 notice := Body {
                     x: Theme.spacing;
                     width: parent.width - 2 * Theme.spacing;
-                    text: Texts.notice(root.notice-matrix, root.notice-lines, root.notice-resume);
+                    text: Texts.notice(root.notice-matrix, root.notice-lines, root.notice-resume, root.notice-sound);
                 }
             }
 

@@ -62,7 +62,11 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
-        let _ = (commun::child_exe("utsushi-decode"), commun::child_exe("utsushi-analyze-child"));
+        let _ = (
+            commun::child_exe("utsushi-decode"),
+            commun::child_exe("utsushi-analyze-child"),
+            commun::child_exe("utsushi-audio"),
+        );
         let root = std::env::temp_dir().join(format!("utsushi-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let local = root.join("local");

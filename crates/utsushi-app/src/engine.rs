@@ -15,7 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
+use utsushi_audio::WasapiOutput;
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, TrackKind};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
     Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
@@ -28,6 +29,7 @@ use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
 use crate::map;
+use crate::sound::{Sound, SoundNotice};
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
 const POLL: Duration = Duration::from_millis(5);
@@ -62,6 +64,8 @@ pub struct VideoTarget {
 pub struct EngineConfig {
     pub decode_exe: PathBuf,
     pub analyze_exe: PathBuf,
+    /// Le fils de son utsushi-audio ; None : la lecture se fait sans son, sans avis (tests de la vidéo seule).
+    pub audio_exe: Option<PathBuf>,
     pub timeouts: Timeouts,
     /// Réglage de matrice de couleur de départ (préférences, C31) ; `Command::SetColor` le change ensuite.
     pub color: ColorSetting,
@@ -139,6 +143,9 @@ pub enum Event {
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
     Bitrate(Option<u32>),
+    /// Le son n'est pas lu (format non pris en charge, aucun périphérique, panne du fils audio) : la vidéo continue,
+    /// sans son. Un avis par fichier au plus (lot son S.3a).
+    AudioUnavailable { notice: SoundNotice, serial: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -422,6 +429,8 @@ struct Play<C = Child, D = DemuxChild> {
     sar: Option<(u32, u32)>,
     /// Ratio d'affichage calculé une seule fois à l'import du pool.
     aspect: (u32, u32),
+    /// Le son de la lecture : None sans piste audio, sans fils de son configuré, ou une fois tombé (la vidéo continue).
+    sound: Option<Sound>,
 }
 
 enum Phase {
@@ -507,8 +516,7 @@ impl Worker {
             }
             Command::Rate(percent) => {
                 if let Phase::Playing(play) = &mut self.phase {
-                    play.requested_rate = percent.clamp(25, 400);
-                    play.pacer.set_rate_percent(play.requested_rate as u32);
+                    play.set_requested_rate(percent);
                 }
             }
             Command::Seek { target_us, serial } => {
@@ -615,6 +623,7 @@ impl Worker {
             (child, None)
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
+        let sound = self.start_sound(&analysis.file, info);
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
@@ -644,8 +653,26 @@ impl Worker {
             matrix: None,
             sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
             aspect: (0, 0),
+            sound,
         }));
         Ok(())
+    }
+
+    /// Lance le son si le fichier a une piste audio et que le fils de son est configuré. Un échec n'arrête jamais la
+    /// lecture : il devient un avis, la vidéo se lit sans son.
+    fn start_sound(&self, file: &File, info: &ProbeInfo) -> Option<Sound> {
+        let exe = self.config.audio_exe.clone()?;
+        if !info.tracks.iter().any(|track| track.kind == TrackKind::Audio) {
+            return None;
+        }
+        let output = || WasapiOutput::open_default().map_err(|_| SoundNotice::NoDevice);
+        match Sound::launch(&self.supervisor, exe, file, 0, self.config.timeouts, output) {
+            Ok(sound) => Some(sound),
+            Err(notice) => {
+                (self.sink)(Event::AudioUnavailable { notice, serial: self.serial });
+                None
+            }
+        }
     }
 
     /// Crée le tube OS duplex direct (#16) et lance la paire confinée `utsushi-analyze-child --demux-stream`
@@ -709,6 +736,7 @@ impl Worker {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
             play.paused = true;
+            play.sound_pause();
             let seek_in_progress = play.seek_in_progress();
             play.child
                 .handle_count()
@@ -890,6 +918,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         wait: Duration,
     ) -> Result<(), Stop> {
         self.poll_demux()?;
+        self.poll_sound(sink, serial);
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
@@ -958,6 +987,41 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
             }
         }
         Ok(())
+    }
+
+    /// Relève l'avis du son, s'il y en a un. Le son tombé est lâché ; la vidéo n'en sait rien d'autre.
+    fn poll_sound(&mut self, sink: &Sink, serial: u32) {
+        let Some(notice) = self.sound.as_ref().and_then(Sound::poll) else { return };
+        self.sound = None;
+        sink(Event::AudioUnavailable { notice, serial });
+    }
+
+    fn sound_pause(&self) {
+        if let Some(sound) = &self.sound {
+            sound.pause();
+        }
+    }
+
+    /// Le son ne se lit qu'à vitesse normale (la hauteur corrigée est le lot S.8) et hors pause.
+    fn sound_play(&self) {
+        if let Some(sound) = &self.sound
+            && !self.paused
+            && self.requested_rate == 100
+        {
+            sound.play();
+        }
+    }
+
+    /// Vitesse demandée : hors de la vitesse normale le son se tait, au retour il repart de l'image montrée.
+    fn set_requested_rate(&mut self, percent: i32) {
+        self.requested_rate = percent.clamp(25, 400);
+        self.pacer.set_rate_percent(self.requested_rate as u32);
+        if self.requested_rate != 100 {
+            self.sound_pause();
+        } else if let Some(sound) = &self.sound {
+            sound.seek(self.last_shown_pts.unwrap_or(self.resume_target_us).max(0));
+            self.sound_play();
+        }
     }
 
     fn seek_in_progress(&self) -> bool {
@@ -1074,6 +1138,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
         self.paused = true;
+        self.sound_pause();
         if !self.seek.is_pool_ready() || self.seeking {
             return Ok(());
         }
@@ -1100,8 +1165,9 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         self.pacer.reset();
         if self.child_stepping && self.seek.is_pool_ready() && !self.eos {
             let resume_at = self.last_shown_pts.map_or(0, |pts| pts.saturating_add(1).max(0));
-            return self.request_seek(resume_at, renderer);
+            self.request_seek(resume_at, renderer)?;
         }
+        self.sound_play();
         Ok(())
     }
 
@@ -1114,6 +1180,9 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         self.child.seek(self.epoch, SeekMode::Precise, target_us)?;
         if let Some(pair) = self.packet_channel.as_mut() {
             pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
+        }
+        if let Some(sound) = &self.sound {
+            sound.seek(target_us.max(0));
         }
         self.queue.clear();
         self.eos = false;
@@ -1217,6 +1286,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     fn emit_started(&mut self, sink: &Sink, serial: u32) {
         if !self.started {
             self.started = true;
+            self.sound_play();
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
             sink(Event::Started(Started {
                 serial,
@@ -1685,6 +1755,7 @@ mod recyclage_fils_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            sound: None,
         }
     }
 
@@ -2002,6 +2073,7 @@ mod recyclage_fils_tests {
             matrix: None,
             sar: None,
             aspect: (16, 9),
+            sound: None,
         }
     }
 
@@ -2269,5 +2341,111 @@ mod recyclage_fils_tests {
             .step_once(&mut renderer, &sink, 6, origin, Duration::ZERO)
             .expect_err("trame invalide complète doit échouer");
         assert_eq!(err_invalid.kind(), ErrorKind::Corrupt);
+    }
+
+    // --- Son (lot S.3a) : le moteur mène le son sans jamais dépendre de lui --------------------------------------
+
+    use crate::sound::Command as SoundCommand;
+
+    fn play_with_sound(
+        notice: Option<SoundNotice>,
+        paused: bool,
+    ) -> (Play<FakeChild>, std::sync::mpsc::Receiver<SoundCommand>) {
+        let mut play = test_play(FakeChild::default(), paused);
+        let (sound, seen) = Sound::scripted(notice);
+        play.sound = Some(sound);
+        (play, seen)
+    }
+
+    fn recording_sink() -> (Sink, Arc<Mutex<Vec<Event>>>) {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Box::new(move |e| events.lock().expect("events").push(e))
+        };
+        (sink, events)
+    }
+
+    fn commands(seen: &std::sync::mpsc::Receiver<SoundCommand>) -> Vec<SoundCommand> {
+        seen.try_iter().collect()
+    }
+
+    #[test]
+    fn given_a_playing_video_when_stepped_then_resumed_then_the_sound_pauses_then_plays() {
+        let (mut play, seen) = play_with_sound(None, false);
+        let mut renderer = FakeRenderer::new([], true);
+        play.request_step().expect("pas à pas");
+        play.request_resume(&mut renderer).expect("reprise");
+        assert_eq!(commands(&seen), [SoundCommand::Pause, SoundCommand::Play]);
+    }
+
+    #[test]
+    fn given_a_seek_when_begun_then_the_sound_seeks_to_the_same_target_and_a_paused_sound_stays_paused() {
+        let (mut play, seen) = play_with_sound(None, true);
+        let mut renderer = FakeRenderer::new([], true);
+        play.begin_seek(5_000_000, &mut renderer).expect("saut");
+        assert_eq!(commands(&seen), [SoundCommand::Seek(5_000_000)]);
+        // Une cible négative est ramenée à zéro : le son ne reçoit jamais une position hors bornes.
+        play.begin_seek(-10, &mut renderer).expect("saut");
+        assert_eq!(commands(&seen), [SoundCommand::Seek(0)]);
+    }
+
+    #[test]
+    fn given_the_free_play_resumed_after_stepping_when_resumed_then_the_sound_seeks_to_the_picture_then_plays() {
+        let (mut play, seen) = play_with_sound(None, true);
+        let mut renderer = FakeRenderer::new([], true);
+        play.child_stepping = true;
+        play.seek.on_pool_ready();
+        play.last_shown_pts = Some(2_000_000);
+        play.request_resume(&mut renderer).expect("reprise");
+        assert_eq!(commands(&seen), [SoundCommand::Seek(2_000_001), SoundCommand::Play]);
+    }
+
+    #[test]
+    fn given_a_speed_other_than_normal_when_requested_then_the_sound_is_silent_and_returns_from_the_picture() {
+        let (mut play, seen) = play_with_sound(None, false);
+        play.last_shown_pts = Some(3_000_000);
+        play.set_requested_rate(200);
+        assert_eq!(commands(&seen), [SoundCommand::Pause]);
+        play.set_requested_rate(100);
+        assert_eq!(commands(&seen), [SoundCommand::Seek(3_000_000), SoundCommand::Play]);
+        // Revenu à la vitesse normale en pause : le son se repositionne mais ne repart pas.
+        play.paused = true;
+        play.set_requested_rate(50);
+        play.set_requested_rate(100);
+        assert_eq!(commands(&seen), [SoundCommand::Pause, SoundCommand::Seek(3_000_000)]);
+    }
+
+    #[test]
+    fn given_a_sound_that_failed_when_polled_then_one_notice_is_sent_the_sound_is_dropped_and_the_video_goes_on() {
+        let (mut play, seen) = play_with_sound(Some(SoundNotice::Failed), false);
+        let (sink, events) = recording_sink();
+        let mut renderer = FakeRenderer::new([], true);
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 40_000 });
+        let origin = Instant::now();
+        play.step_once(&mut renderer, &sink, 7, origin, Duration::ZERO).expect("la vidéo ne s'arrête pas");
+        let sent = events.lock().expect("events").clone();
+        assert_eq!(sent[0], Event::AudioUnavailable { notice: SoundNotice::Failed, serial: 7 });
+        assert_eq!(sent[1], Event::Position { us: 40_000, serial: 7 }, "la vidéo a montré son image malgré la panne");
+        assert!(play.sound.is_none());
+        // L'image a bien été montrée malgré la panne du son, et les ordres suivants au son sont sans objet.
+        assert_eq!(play.last_shown_pts, Some(40_000));
+        play.sound_pause();
+        let _ = seen;
+        play.step_once(&mut renderer, &sink, 7, origin, Duration::ZERO).expect("toujours en lecture");
+        let notices =
+            events.lock().expect("events").iter().filter(|e| matches!(e, Event::AudioUnavailable { .. })).count();
+        assert_eq!(notices, 1, "un seul avis par panne");
+    }
+
+    #[test]
+    fn given_an_unsupported_ac3_sound_when_polled_then_the_notice_names_the_format() {
+        let (mut play, _seen) = play_with_sound(Some(SoundNotice::UnsupportedAc3), false);
+        let (sink, events) = recording_sink();
+        play.poll_sound(&sink, 3);
+        assert_eq!(
+            *events.lock().expect("events"),
+            [Event::AudioUnavailable { notice: SoundNotice::UnsupportedAc3, serial: 3 }]
+        );
     }
 }

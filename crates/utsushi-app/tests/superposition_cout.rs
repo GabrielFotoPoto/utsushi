@@ -161,6 +161,7 @@ fn measure_the_cost_of_the_overlay_while_a_1080p60_video_plays() {
         EngineConfig {
             decode_exe: commun::child_exe("utsushi-decode"),
             analyze_exe: commun::child_exe("utsushi-analyze-child"),
+            audio_exe: None,
             timeouts: Timeouts::default(),
             color: ColorSetting::Auto,
             window: Some(VideoTarget { hwnd: video.hwnd(), width: size.width, height: size.height }),

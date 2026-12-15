@@ -451,6 +451,18 @@ msgstr "The preferences file contains an out-of-range value."
 msgid "Lecture reprise à {}."
 msgstr "Playback resumed at {}."
 
+msgid "Son non pris en charge (AC-3 ou E-AC-3) : la vidéo se lit sans son."
+msgstr "Sound not supported (AC-3 or E-AC-3): the video plays without sound."
+
+msgid "Son non pris en charge (format audio ou plus de deux canaux) : la vidéo se lit sans son."
+msgstr "Sound not supported (audio format or more than two channels): the video plays without sound."
+
+msgid "Aucun périphérique audio disponible : la vidéo se lit sans son."
+msgstr "No audio device available: the video plays without sound."
+
+msgid "Le son s'est arrêté : la vidéo continue sans son."
+msgstr "The sound stopped: the video goes on without sound."
+
 msgid "Dossier illisible"
 msgstr "Unreadable folder"
 

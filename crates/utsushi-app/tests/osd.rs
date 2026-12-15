@@ -144,7 +144,11 @@ impl Drop for Session {
 #[test]
 #[ignore = "exige un GPU et les fils construits, et affiche le lecteur une quinzaine de secondes (scripts/verify.ps1)"]
 fn given_a_playing_video_when_forward_is_pressed_then_the_overlay_shows_on_the_video_and_goes_after_a_while() {
-    let _ = (commun::child_exe("utsushi-decode"), commun::child_exe("utsushi-analyze-child"));
+    let _ = (
+        commun::child_exe("utsushi-decode"),
+        commun::child_exe("utsushi-analyze-child"),
+        commun::child_exe("utsushi-audio"),
+    );
     let root = std::env::temp_dir().join(format!("utsushi-e2e-osd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let local = root.join("local");

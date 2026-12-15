@@ -451,6 +451,18 @@ msgstr "Le fichier de préférences contient une valeur hors des bornes."
 msgid "Lecture reprise à {}."
 msgstr "Lecture reprise à {}."
 
+msgid "Son non pris en charge (AC-3 ou E-AC-3) : la vidéo se lit sans son."
+msgstr "Son non pris en charge (AC-3 ou E-AC-3) : la vidéo se lit sans son."
+
+msgid "Son non pris en charge (format audio ou plus de deux canaux) : la vidéo se lit sans son."
+msgstr "Son non pris en charge (format audio ou plus de deux canaux) : la vidéo se lit sans son."
+
+msgid "Aucun périphérique audio disponible : la vidéo se lit sans son."
+msgstr "Aucun périphérique audio disponible : la vidéo se lit sans son."
+
+msgid "Le son s'est arrêté : la vidéo continue sans son."
+msgstr "Le son s'est arrêté : la vidéo continue sans son."
+
 msgid "Dossier illisible"
 msgstr "Dossier illisible"
 

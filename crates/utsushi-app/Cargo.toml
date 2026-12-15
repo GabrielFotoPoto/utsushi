@@ -16,6 +16,7 @@ name = "utsushi"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
+utsushi-audio = { path = "../utsushi-audio", version = "0.0.0" }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
 utsushi-render = { path = "../utsushi-render", version = "0.0.0" }

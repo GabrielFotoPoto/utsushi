@@ -346,6 +346,11 @@ impl WasapiOutput {
         self.state.producer.clear();
     }
 
+    /// Jette le son déjà en file sans fermer le flux (saut dans le fichier : l'ancien son ne doit plus s'entendre).
+    pub fn flush(&mut self) {
+        self.state.producer.clear();
+    }
+
     pub fn frames_played(&self) -> u64 {
         self.state.producer.frames_played()
     }
