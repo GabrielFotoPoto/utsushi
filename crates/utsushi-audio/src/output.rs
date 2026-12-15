@@ -208,6 +208,10 @@ impl SpscProducer {
         self.queue.stopped.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.queue.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn queued_samples(&self) -> usize {
         self.queue.queued_samples()
     }
@@ -263,13 +267,31 @@ impl<S: OutputStream> OutputState<S> {
         if !self.is_device_lost() {
             return Ok(false);
         }
+        if self.producer.is_stopped() {
+            self.playing = false;
+            self.stream = None;
+            self.producer.clear();
+            return Ok(false);
+        }
         let was_playing = self.playing;
         self.stream = None;
         let new_device_lost = Arc::new(AtomicBool::new(false));
         let consumer = self.producer.reattach_consumer();
         let (stream, format) = open(consumer, Arc::clone(&new_device_lost))?;
+        if self.producer.is_stopped() {
+            drop(stream);
+            self.playing = false;
+            self.producer.clear();
+            return Ok(false);
+        }
         if was_playing {
             stream.play()?;
+            if self.producer.is_stopped() {
+                drop(stream);
+                self.playing = false;
+                self.producer.clear();
+                return Ok(false);
+            }
         }
         self.format = format;
         self.device_lost = new_device_lost;
@@ -306,9 +328,16 @@ impl WasapiOutput {
     /// Comme [`Self::open_default`], mais associe un signal d'arrêt prioritaire qui coupe le son immédiatement
     /// dans le rappel WASAPI dès qu'il passe à `true`.
     pub fn open_default_with_stop(stop_flag: Arc<AtomicBool>) -> Result<Self, AudioOutputError> {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err(AudioOutputError::DeviceUnavailable);
+        }
         let (producer, consumer) = spsc_channel_with_stop(stop_flag);
         let device_lost = Arc::new(AtomicBool::new(false));
         let (stream, format) = build_default_stream(consumer, Arc::clone(&device_lost))?;
+        if producer.is_stopped() {
+            drop(stream);
+            return Err(AudioOutputError::DeviceUnavailable);
+        }
         Ok(Self { state: OutputState { stream: Some(stream), producer, device_lost, format, playing: false } })
     }
 
@@ -346,10 +375,18 @@ impl WasapiOutput {
     }
 
     pub fn play(&mut self) -> Result<(), AudioOutputError> {
+        if self.state.producer.is_stopped() {
+            self.stop();
+            return Ok(());
+        }
         let Some(stream) = &self.state.stream else {
             return Err(AudioOutputError::DeviceUnavailable);
         };
         OutputStream::play(stream)?;
+        if self.state.producer.is_stopped() {
+            self.stop();
+            return Ok(());
+        }
         self.state.playing = true;
         Ok(())
     }
@@ -609,5 +646,39 @@ mod tests {
         let mut out = [1.0f32; 4];
         consumer.pop_into(&mut out, 2);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "la sortie doit être coupée immédiatement dès le signal d'arrêt");
+    }
+
+    #[test]
+    fn given_stop_flag_set_during_recover_then_stream_dropped_and_not_played() {
+        let fmt_48 = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let fmt_44 = PcmFormat::new(44_100, 2).expect("44.1 kHz");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_flag));
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let initial_plays = Arc::new(AtomicUsize::new(0));
+        let mut state = OutputState {
+            stream: Some(FakeStream { _consumer: consumer, play_calls: initial_plays, fail_play: false }),
+            producer,
+            device_lost: Arc::clone(&device_lost),
+            format: fmt_48,
+            playing: true,
+        };
+
+        device_lost.store(true, Ordering::Release);
+
+        let recover_plays = Arc::new(AtomicUsize::new(0));
+        let recover_plays_ref = Arc::clone(&recover_plays);
+        let stop_during_open = Arc::clone(&stop_flag);
+        let recovered = state
+            .check_and_recover_with(move |c, _lost| {
+                // `drop` s'intercale pendant la réouverture du flux WASAPI.
+                stop_during_open.store(true, Ordering::Release);
+                Ok((FakeStream { _consumer: c, play_calls: recover_plays_ref, fail_play: false }, fmt_44))
+            })
+            .expect("réouverture interrompue par stop ne doit pas échouer");
+        assert!(!recovered, "aucune récupération ne doit être validée après stop");
+        assert!(state.stream.is_none(), "le flux ouvert pendant le stop doit être libéré immédiatement");
+        assert!(!state.playing, "l'état ne doit plus être en lecture après stop");
+        assert_eq!(recover_plays.load(Ordering::Relaxed), 0, "play() ne doit pas être appelé après stop");
     }
 }

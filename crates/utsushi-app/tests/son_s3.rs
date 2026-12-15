@@ -12,8 +12,10 @@
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -393,10 +395,12 @@ fn given_audio_child_unresponsive_to_hello_when_opened_then_open_returns_fast_an
 }
 
 /// Point 2 (#150) : GIVEN 10 ouvertures et fermetures rapides en rafale de `AudioThread`
-/// WHEN des commandes sont empilées avant chaque fermeture
-/// THEN après un délai borné, plus aucun processus audio ne tourne et le nombre de poignées revient au niveau de départ.
+/// WHEN chaque fils audio a réellement démarré puis reçoit des commandes avant fermeture
+/// THEN tous les fils de pilotage se terminent, plus aucun processus audio ne tourne et le nombre de poignées revient au niveau de départ.
 #[test]
 fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_returns_to_baseline() {
+    const BURST_COUNT: usize = 10;
+
     let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
     let staged = StagedAudioExe::stage("burst-open-close");
     let path = audio_fixture("ZZ-TEST-s2-sine-aac.mp4");
@@ -407,29 +411,72 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
         let mut warmup =
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("chauffe AudioThread");
-        std::thread::sleep(Duration::from_millis(150));
+        let warmup_finished = warmup.finished_flag();
+        let start_deadline = Instant::now() + WAIT;
+        while find_pids_by_name(&staged.file_name).is_empty() && Instant::now() < start_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!find_pids_by_name(&staged.file_name).is_empty(), "processus de chauffe non démarré");
         let _ = warmup.poll(&file);
         drop(warmup);
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !warmup_finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(warmup_finished.load(Ordering::Acquire), "fil de pilotage de chauffe toujours actif");
         assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus de chauffe survivant");
     }
     std::thread::sleep(Duration::from_millis(250));
     let baseline = current_handle_count();
 
-    // 10 ouvertures / fermetures rapides en rafale avec commandes en file avant drop.
-    for i in 0..10 {
+    // 10 ouvertures / fermetures rapides en rafale : on vérifie chaque démarrage réel (PID distinct vu),
+    // on empile des commandes avant `drop`, puis on attend la fin de tous les fils de pilotage.
+    let mut seen_pids = HashSet::new();
+    let mut finished_flags = Vec::with_capacity(BURST_COUNT);
+    for i in 0..BURST_COUNT {
         let file = File::open(&path).expect("ouverture fixture AAC");
         let mut driver =
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("lancement AudioThread en rafale");
+        finished_flags.push(driver.finished_flag());
+
+        let spawn_deadline = Instant::now() + WAIT;
+        let mut saw_new_pid = false;
+        while Instant::now() < spawn_deadline {
+            for pid in find_pids_by_name(&staged.file_name) {
+                if seen_pids.insert(pid) {
+                    saw_new_pid = true;
+                }
+            }
+            if saw_new_pid {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_new_pid, "le fils audio n°{} n'a pas démarré avant l'expiration du délai", i + 1);
+
         driver.set_paused(i % 2 == 0);
-        let _ = driver.seek(i * 50_000);
-        let _ = driver.seek((i + 1) * 50_000);
+        let _ = driver.seek((i as i64) * 50_000);
+        let _ = driver.seek(((i + 1) as i64) * 50_000);
         drop(driver);
     }
+    assert!(
+        seen_pids.len() >= BURST_COUNT,
+        "nombre de démarrages réels insuffisant (vus={}, attendus={BURST_COUNT})",
+        seen_pids.len()
+    );
+
+    // Attend la fin complète de tous les fils de pilotage avant tout relevé final.
+    let drivers_deadline = Instant::now() + Duration::from_secs(15);
+    while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let still_running = finished_flags.iter().filter(|f| !f.load(Ordering::Acquire)).count();
+    assert_eq!(still_running, 0, "des fils de pilotage audio ne se sont pas terminés avant le relevé final");
 
     assert!(wait_no_process(&staged.file_name, Duration::from_secs(10)), "processus audio survivant après rafale");
 
-    // Attente bornée que les fils détachés finissent de fermer leurs poignées.
+    // Attente bornée que les poignées système finissent de retomber au niveau de départ.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut after = current_handle_count();
     while after > baseline && Instant::now() < deadline {
