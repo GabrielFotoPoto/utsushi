@@ -43,10 +43,12 @@ pub enum ErrorKind {
     UnsupportedProfile,
     /// Échec du décodeur système (Media Foundation), distinct d'une extension absente ou d'un média corrompu (F.1).
     DecoderFailed,
+    /// Dossier portable de l'application non lisible par le confinement Windows AppContainer (D10, CD11).
+    SandboxFolderUnreadable,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 18] = [
+    pub const ALL: [ErrorKind; 19] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -65,6 +67,7 @@ impl ErrorKind {
         ErrorKind::SystemExtensionMissing,
         ErrorKind::UnsupportedProfile,
         ErrorKind::DecoderFailed,
+        ErrorKind::SandboxFolderUnreadable,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -89,6 +92,7 @@ impl ErrorKind {
             ErrorKind::SystemExtensionMissing => "system-extension-missing",
             ErrorKind::UnsupportedProfile => "unsupported-profile",
             ErrorKind::DecoderFailed => "decoder-failed",
+            ErrorKind::SandboxFolderUnreadable => "sandbox-folder-unreadable",
         }
     }
 
@@ -163,6 +167,10 @@ impl ErrorKind {
             ErrorKind::DecoderFailed => (
                 "Échec du décodeur système",
                 "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre.",
+            ),
+            ErrorKind::SandboxFolderUnreadable => (
+                "Confinement impossible depuis ce dossier",
+                "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier.",
             ),
         }
     }

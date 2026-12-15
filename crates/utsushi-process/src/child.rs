@@ -11,15 +11,17 @@
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::os::windows::io::OwnedHandle;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, SeekMode, Session, State, Verdict, encode_frame, read_message};
 
+use crate::appcontainer::{AppContainerProfile, TokenInfo};
 use crate::failure::Failure;
 use crate::job::Job;
-use crate::launch::{self, ChildSpec};
+use crate::launch::{self, ChildSpec, Confinement, Policies, SpawnError};
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
 /// Messages en attente d'écriture vers un fils. Les commandes sont rares (un `FrameRelease` par image) :
@@ -46,9 +48,14 @@ impl Supervisor {
         self.job.active_processes()
     }
 
+    /// Nombre total de processus ayant jamais été lancés dans le job de ce superviseur.
+    pub fn total_processes(&self) -> io::Result<u32> {
+        self.job.total_processes()
+    }
+
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
-    pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> io::Result<Child> {
+    pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
         let launched = launch::launch(&self.job, spec)?;
         let (events_tx, events) = mpsc::channel();
         let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
@@ -66,11 +73,115 @@ impl Supervisor {
             failure: None,
             stopped: false,
         };
-        if let Err(error) = child.send(Message::Hello { role: Role::Main }) {
+        if child.send(Message::Hello { role: Role::Main }).is_err() {
             child.stop();
-            return Err(io::Error::other(format!("poignée de main impossible : {error}")));
+            return Err(SpawnError::HandshakeFailed);
         }
         Ok(child)
+    }
+
+    /// Lance `utsushi-decode` en mode `--packet-channel` (canal de paquets v1 F.2a),
+    /// toujours confiné sous AppContainer `utsushi.decode` et `Policies::STRICT` (jamais `Unconfined`).
+    ///
+    /// Si l'extension Store HEVC a été préalablement vérifiée hors AppContainer via `PackageManager`,
+    /// son dossier d'installation absolu (`WindowsApps`) peut être transmis via `hevc_store_dir`
+    /// (le fils re-vérifie `MFTEnumEx`, la DACL non inscriptible et `AppxManifest.xml`).
+    pub fn spawn_packet_decode(
+        &self,
+        exe: PathBuf,
+        luid: u64,
+        hevc_store_dir: Option<&Path>,
+    ) -> Result<PacketChild, SpawnError> {
+        let mut args = vec!["--luid".into(), format!("{luid:x}"), "--packet-channel".into()];
+        if let Some(dir) = hevc_store_dir {
+            if !dir.is_absolute() {
+                return Err(SpawnError::InvalidExecutable);
+            }
+            let Some(dir_str) = dir.to_str() else {
+                return Err(SpawnError::InvalidExecutable);
+            };
+            args.push("--hevc-store-dir".into());
+            args.push(dir_str.to_owned());
+        }
+        let spec = ChildSpec {
+            exe,
+            args,
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
+        };
+        let launched = launch::launch(&self.job, &spec)?;
+        Ok(PacketChild {
+            process: launched.process,
+            pid: launched.pid,
+            to_child: Some(launched.to_child),
+            from_child: Some(launched.from_child),
+            stopped: false,
+        })
+    }
+}
+
+/// Processus `utsushi-decode --packet-channel` confiné sous AppContainer `utsushi.decode` (F.2a + D10.2).
+///
+/// Expose les tubes bruts (`to_child`, `from_child`) pour le protocole binaire `utsushi_ipc::packet`
+/// tout en imposant le job object, `Policies::STRICT` et le profil AppContainer `utsushi.decode`.
+#[derive(Debug)]
+pub struct PacketChild {
+    process: OwnedHandle,
+    pid: u32,
+    to_child: Option<File>,
+    from_child: Option<File>,
+    stopped: bool,
+}
+
+impl PacketChild {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Inspecte le jeton Windows du fils (CD1 : AppContainer, capacités, intégrité).
+    pub fn inspect_token(&self) -> io::Result<TokenInfo> {
+        launch::inspect_token(&self.process)
+    }
+
+    /// Vérifie sur le jeton noyau du fils qu'il tourne dans l'AppContainer exact `profile`.
+    pub fn matches_profile(&self, profile: &AppContainerProfile) -> io::Result<bool> {
+        launch::matches_profile(&self.process, profile)
+    }
+
+    /// Nombre de poignées NT actuellement ouvertes dans le fils (#124, #131).
+    pub fn handle_count(&self) -> io::Result<u32> {
+        launch::handle_count(&self.process)
+    }
+
+    /// Prend possession des tubes d'entrée (écriture vers le fils) et de sortie (lecture depuis le fils).
+    pub fn take_io(&mut self) -> Option<(File, File)> {
+        Some((self.to_child.take()?, self.from_child.take()?))
+    }
+
+    /// Attend la fin naturelle du fils jusqu'à `timeout_ms` ms et retourne son code de sortie.
+    pub fn wait_exit(&mut self, timeout_ms: u32) -> Option<u32> {
+        let code = launch::exit_code(&self.process, timeout_ms);
+        if code.is_some() {
+            self.stopped = true;
+        }
+        code
+    }
+
+    /// Arrête le fils immédiatement et attend sa fin.
+    pub fn stop(&mut self) {
+        if !self.stopped {
+            self.to_child = None;
+            self.from_child = None;
+            launch::terminate(&self.process, KILL_WAIT_MS);
+            self.stopped = true;
+        }
+    }
+}
+
+impl Drop for PacketChild {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -131,6 +242,16 @@ pub struct Child {
 impl Child {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Inspecte le jeton Windows du fils (CD1 : AppContainer, nombre de capacités, niveau d'intégrité).
+    pub fn inspect_token(&self) -> io::Result<TokenInfo> {
+        launch::inspect_token(&self.process)
+    }
+
+    /// Vérifie sur le jeton noyau du fils qu'il tourne dans l'AppContainer exact `profile`.
+    pub fn matches_profile(&self, profile: &AppContainerProfile) -> io::Result<bool> {
+        launch::matches_profile(&self.process, profile)
     }
 
     /// Importe dans le principal une poignée du fils (texture ou fence annoncées par `PoolInit`, 1.6), avec

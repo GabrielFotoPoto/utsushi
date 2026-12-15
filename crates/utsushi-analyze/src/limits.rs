@@ -36,7 +36,7 @@ pub const MAX_BOX_DEPTH: usize = 32;
 /// Taille maximale de `moov` ou d'un `stbl` dans le démultiplexeur MOV (8 Mio, F.2b).
 pub const MAX_DEMUX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Taille maximale de `CodecPrivate` (`avcC` / `hvcC`), en octets (64 Kio, F.2a/F.2b).
+/// Taille maximale de `CodecPrivate` (`avcC`/`hvcC`), en octets (64 Kio, F.2a/F.2b/F.2c).
 pub const MAX_CODEC_PRIVATE_BYTES: usize = 64 * 1024;
 
 /// Taille maximale d'un paquet vidéo démuxé, en octets (16 Mio, F.2a/F.2b).
@@ -44,5 +44,20 @@ pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Nombre maximal de boîtes ISO BMFF examinées lors de l'ouverture du démultiplexeur MOV.
 pub const MAX_DEMUX_BOXES: u32 = 4096;
+
+/// Taille maximale d'un paquet vidéo démultiplexé, en octets (16 Mio, F.2a/F.2c).
+pub const MAX_VIDEO_PACKET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Taille maximale d'un préfixe `header stripping` MKV, en octets (64 octets, CF2c-2).
+pub const MAX_HEADER_STRIP_BYTES: usize = 64;
+
+/// Nombre maximal d'entrées examinées dans un `SeekHead` MKV.
+pub const MAX_SEEKHEAD_ENTRIES: u32 = 64;
+
+/// Nombre maximal d'éléments EBML examinés lors de l'ouverture d'un démux MKV (hors entrées `Cues`).
+pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
+
+/// Nombre maximal d'éléments EBML sautés entre deux paquets vidéo lors de la lecture MKV.
+pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;
 
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.

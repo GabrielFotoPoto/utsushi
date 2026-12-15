@@ -85,7 +85,7 @@ fn expect_probe(event: Event) -> ProbeInfo {
 }
 
 fn spawn_child(supervisor: &Supervisor, exe: PathBuf, args: Vec<String>) -> Child {
-    let spec = ChildSpec { exe, args, work_dir: None, policies: Policies::STRICT };
+    let spec = ChildSpec { exe, args, work_dir: None, policies: Policies::STRICT, confinement: Default::default() };
     let mut child = supervisor.spawn(&spec, Peer::Analyze, Timeouts::default()).expect("lancement du fils");
     assert_eq!(next(&mut child), Event::Message(Message::Hello { role: Role::Analyze }));
     child

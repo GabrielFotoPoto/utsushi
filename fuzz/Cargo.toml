@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "demux_mkv"
+path = "fuzz_targets/demux_mkv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc"
 path = "fuzz_targets/ipc.rs"
 test = false

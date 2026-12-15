@@ -16,7 +16,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use utsushi_ipc::{Message, Peer, PoolInit, ProbeInfo, SeekMode};
-use utsushi_process::{Child, ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
+use utsushi_process::{
+    AppContainerProfile, Child, ChildSpec, Confinement, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts,
+};
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, PoolReport, Presented, Release, RenderError, Renderer, RendererConfig,
     SourceProcess, WindowTarget, display_aspect,
@@ -31,7 +33,8 @@ const POLL: Duration = Duration::from_millis(5);
 /// Une nouvelle position est annoncée à l'interface au plus tous les quarts de seconde de vidéo.
 const POSITION_STEP_US: i64 = 250_000;
 /// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
-pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
+/// Source unique dans `utsushi-process` pour être partagée sans copie avec les tests `utsushi-media`.
+pub use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 
 /// Moment du cycle de lecture où l'on évalue le recyclage du fils de décodage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,9 +488,12 @@ impl Worker {
             args: Vec::new(),
             work_dir: None,
             policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
         };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Analyze, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Analyze, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None }));
         Ok(())
     }
@@ -526,14 +532,11 @@ impl Worker {
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
-        let spec = ChildSpec {
-            exe: self.config.decode_exe.clone(),
-            args: vec!["--luid".into(), format!("{luid:x}")],
-            work_dir: None,
-            policies: Policies::STRICT,
-        };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Decode, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         self.phase = Phase::Playing(Box::new(Play {
             child,
@@ -635,14 +638,11 @@ impl Worker {
         if let Some(renderer) = &mut self.renderer {
             renderer.prepare_recycle().map_err(|e| map::kind_of_render(&e))?;
         }
-        let spec = ChildSpec {
-            exe: self.config.decode_exe.clone(),
-            args: vec!["--luid".into(), format!("{luid:x}")],
-            work_dir: None,
-            policies: Policies::STRICT,
-        };
-        let child =
-            self.supervisor.spawn(&spec, Peer::Decode, self.config.timeouts).map_err(|_| ErrorKind::DecoderStopped)?;
+        let spec = decode_child_spec(self.config.decode_exe.clone(), luid);
+        let child = self
+            .supervisor
+            .spawn(&spec, Peer::Decode, self.config.timeouts)
+            .map_err(|error| map::kind_of_spawn(&error))?;
         let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
         play.recycle_with(child);
         Ok(())
@@ -704,6 +704,18 @@ impl Worker {
             Stop::Kind(kind) => self.fail(kind),
             Stop::Render(error) => self.fail_render(&error),
         }
+    }
+}
+
+/// Descripteur commun de lancement de `utsushi-decode` (ouverture initiale et recyclage #131),
+/// confine sous le profil AppContainer dedie `utsushi.decode` (lot D10.2).
+fn decode_child_spec(exe: PathBuf, luid: u64) -> ChildSpec {
+    ChildSpec {
+        exe,
+        args: vec!["--luid".into(), format!("{luid:x}")],
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
     }
 }
 
@@ -1666,5 +1678,13 @@ mod recyclage_fils_tests {
         assert!(play.paused);
         assert!(play.eos);
         assert!(events.lock().expect("events").is_empty(), "aucune régression de Position ni doublon Ended");
+    }
+
+    #[test]
+    fn given_decode_child_spec_when_built_then_it_uses_decode_appcontainer_and_strict_policies() {
+        let spec = decode_child_spec(PathBuf::from(r"C:\Program Files\Utsushi\utsushi-decode.exe"), 0x185cd);
+        assert_eq!(spec.args, vec!["--luid", "185cd"]);
+        assert_eq!(spec.policies, Policies::STRICT);
+        assert_eq!(spec.confinement, Confinement::AppContainer(AppContainerProfile::DECODE));
     }
 }

@@ -55,6 +55,7 @@ fn spawn_with_args(args: &[&str]) -> Child {
         args: args.iter().map(|a| a.to_string()).collect(),
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     supervisor().spawn(&spec, Peer::Analyze, Timeouts::default()).expect("lancement du processus d'analyse")
 }
@@ -373,6 +374,7 @@ fn given_un_flux_mov_bloquant_when_serve_demuxe_then_principal_non_bloque_au_del
         args: vec!["--block-in-serve".into()],
         work_dir: None,
         policies: Policies::STRICT,
+        confinement: Default::default(),
     };
     let probe_timeout = Duration::from_millis(300);
     let timeouts = Timeouts { probe: probe_timeout, ..Timeouts::default() };

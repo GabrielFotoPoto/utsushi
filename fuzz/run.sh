@@ -7,7 +7,7 @@ OUT_DIR="${FUZZ_OUT_DIR:-/out}"
 usage() {
     echo "Usage : run.sh SECONDES [CIBLE...]" >&2
     echo "  SECONDES : entier entre 1 et $MAX_SECONDS par cible (obligatoire)" >&2
-    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, ipc, preferences, recent (defaut : toutes)" >&2
+    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, demux_mkv, ipc, preferences, recent (defaut : toutes)" >&2
 }
 
 if [ "$#" -lt 1 ]; then
@@ -34,13 +34,13 @@ if [ "${#SECONDS_PER_TARGET}" -gt 5 ] || [ "$SECONDS_PER_TARGET" -gt "$MAX_SECON
 fi
 
 if [ "$#" -eq 0 ]; then
-    set -- probe demux_mov ipc preferences recent
+    set -- probe demux_mov demux_mkv ipc preferences recent
 else
     for target in "$@"; do
         case "$target" in
-            probe|demux_mov|ipc|preferences|recent) ;;
+            probe|demux_mov|demux_mkv|ipc|preferences|recent) ;;
             *)
-                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, ipc, preferences, recent)." >&2
+                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, demux_mkv, ipc, preferences, recent)." >&2
                 usage
                 exit 2
                 ;;

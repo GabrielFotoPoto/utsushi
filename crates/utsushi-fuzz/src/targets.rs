@@ -13,18 +13,22 @@ use std::path::Path;
 
 use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_file, samples};
+use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc};
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
-use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
+use utsushi_analyze::demux::mkv::MkvDemuxer;
+use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
+use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, IPC, PREFERENCES, RECENT];
+pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, IPC, PREFERENCES, RECENT];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
+const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
@@ -78,6 +82,62 @@ pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+// --- Démultiplexeur MKV (F.2c, processus d'analyse) ------------------------------------------------
+
+fn demux_mkv_seeds() -> Vec<Vec<u8>> {
+    const MAX_SEED_LEN: usize = 64 * 1024;
+    let mut seeds = vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip()];
+    seeds.extend(mkv_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
+    seeds
+}
+
+pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
+    let mut demux = match MkvDemuxer::open(Cursor::new(bytes)) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = (err.code(), err.to_string());
+            return Ok(());
+        }
+    };
+    let cfg = demux.video_config();
+    if !matches!(cfg.codec, Codec::H264 | Codec::Hevc) {
+        return Err(format!("codec vidéo inattendu : {:?}", cfg.codec));
+    }
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err("dimensions vidéo nulles acceptées".to_owned());
+    }
+    if cfg.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
+        return Err("CodecPrivate dépasse 64 Kio".to_owned());
+    }
+    for _ in 0..64 {
+        match demux.next_packet() {
+            Ok(Some(pkt)) => {
+                if pkt.data.len() > MAX_VIDEO_PACKET_BYTES {
+                    return Err("paquet vidéo dépasse 16 Mio".to_owned());
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let _ = (err.code(), err.to_string());
+                return Ok(());
+            }
+        }
+    }
+    if demux.seek(5_000_000).is_ok() {
+        for _ in 0..4 {
+            match demux.next_packet() {
+                Ok(Some(pkt)) => {
+                    if pkt.data.len() > MAX_VIDEO_PACKET_BYTES {
+                        return Err("paquet vidéo après seek dépasse 16 Mio".to_owned());
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- Trames IPC (principal et fils) ----------------------------------------------------------------
@@ -196,6 +256,7 @@ mod tests {
         for input in [&[][..], b"\x00\xff\xfe\xfd", b"version = 999\n"] {
             assert_eq!(probe_check(input), Ok(()));
             assert_eq!(demux_mov_check(input), Ok(()));
+            assert_eq!(demux_mkv_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));
             assert_eq!(recent_check(input), Ok(()));

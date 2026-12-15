@@ -11,8 +11,8 @@ use std::io;
 use std::process::ExitCode;
 
 use utsushi_media::decoder::{self, Config, Exit};
-use utsushi_media::{Runtime, parse_args};
-use utsushi_process::child_side;
+use utsushi_media::{Runtime, packet_decoder, parse_args};
+use utsushi_process::{AppContainerProfile, Policies, child_side};
 
 fn main() -> ExitCode {
     // Première instruction : plus aucune DLL cherchée hors de System32 (C17).
@@ -22,10 +22,31 @@ fn main() -> ExitCode {
     let Ok(args) = parse_args(std::env::args().skip(1)) else {
         return ExitCode::from(2);
     };
+    if args.packet_channel {
+        // Confinement AppContainer obligatoire, politiques d'atténuation STRICT et vérification
+        // du profil/rôle par le noyau Windows (`TokenAppContainerSid == utsushi.decode`,
+        // zéro capacité, Low IL 0x1000, Policies::STRICT ; jamais autodéclaré).
+        if !matches!(child_side::is_confined_in_profile(&AppContainerProfile::DECODE), Ok(true))
+            || !matches!(child_side::current_policies(), Ok(p) if p == Policies::STRICT)
+        {
+            return ExitCode::from(3);
+        }
+    }
     let Ok(_runtime) = Runtime::start() else {
         return ExitCode::from(3);
     };
     let mut output = io::stdout().lock();
+    if args.packet_channel {
+        return match packet_decoder::run_packet_channel_with_store_dir(
+            args.luid,
+            args.hevc_store_dir.as_deref(),
+            io::stdin(),
+            &mut output,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(1),
+        };
+    }
     match decoder::run(Config { luid: args.luid }, args.diag.as_deref(), io::stdin(), &mut output) {
         Ok(()) | Err(Exit::PrincipalGone) => ExitCode::SUCCESS,
         Err(Exit::Failed(_)) => ExitCode::from(1),

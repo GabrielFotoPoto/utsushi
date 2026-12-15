@@ -45,6 +45,20 @@ jobs:
           foreach ($bin in @('target/release/mov-demux-test-child.exe', 'target/release/utsushi-analyze.exe')) {
             if (Test-Path $bin) { throw "Binaire non livrable present en release : $bin" }
           }
+      - name: Refuser test-faults en release (CD8)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = & cargo check --release --all-features -p utsushi-process --locked 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            throw "CD8 : cargo check --release --all-features -p utsushi-process aurait du echouer"
+          }
+          if ($out -notmatch 'test-faults') {
+            Write-Host $out
+            throw "CD8 : echec inattendu (le message attendu de compile_error! est absent)"
+          }
+          exit 0
   deny:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest

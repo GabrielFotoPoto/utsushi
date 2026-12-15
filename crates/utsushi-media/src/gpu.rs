@@ -79,6 +79,15 @@ impl Pool {
     pub fn fence_handle_value(&self) -> u64 {
         self.fence_handle.value()
     }
+
+    /// Attend que le GPU ait atteint `value` sur la fence du pool (sans créer de poignée système).
+    pub fn wait_fence(&self, value: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY : `GetCompletedValue` est lecture seule et thread-safe sur `ID3D11Fence`.
+        while unsafe { self.fence.GetCompletedValue() } < value && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub struct Gpu {
@@ -149,6 +158,14 @@ impl Gpu {
     /// Le gestionnaire est tenu vivant par le `Gpu` (le lecteur n'en garde qu'une référence).
     pub fn device_manager(&self) -> &IMFDXGIDeviceManager {
         &self.manager
+    }
+
+    /// Soumet les commandes en attente et libère les destructions différées du contexte D3D11.
+    pub fn flush(&self) {
+        // SAFETY : le contexte est protégé pour plusieurs fils (`SetMultithreadProtected`).
+        unsafe {
+            self.context.Flush();
+        }
     }
 
     /// Crée `slots` textures NV12 de `width` x `height` partageables en lecture seule, et la fence.
