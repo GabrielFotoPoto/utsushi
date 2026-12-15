@@ -36,6 +36,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_mp3"
+path = "fuzz_targets/decode_mp3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc"
 path = "fuzz_targets/ipc.rs"
 test = false

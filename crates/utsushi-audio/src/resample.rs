@@ -7,13 +7,15 @@
 use std::fmt;
 
 use rubato::{Fft, FixedSync, Resampler, audioadapter_buffers::owned::InterleavedOwned};
-use utsushi_ipc::limits::{MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MIN_AUDIO_SAMPLE_RATE};
+
+use crate::pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 
 const CHUNK_FRAMES: usize = 1024;
 
 #[derive(Debug)]
 pub enum ResampleError {
     InvalidParam(&'static str),
+    Pcm(PcmError),
     Rubato(String),
 }
 
@@ -21,6 +23,7 @@ impl fmt::Display for ResampleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResampleError::InvalidParam(p) => write!(f, "paramètre de rééchantillonnage invalide : {p}"),
+            ResampleError::Pcm(err) => write!(f, "frontière PCM : {err}"),
             ResampleError::Rubato(msg) => write!(f, "erreur rubato : {msg}"),
         }
     }
@@ -30,9 +33,8 @@ impl std::error::Error for ResampleError {}
 
 /// Rééchantillonneur streaming d'échantillons PCM f32 entrelacés.
 pub struct PcmResampler {
-    from_rate: u32,
-    to_rate: u32,
-    channels: usize,
+    input_format: PcmFormat,
+    output_format: PcmFormat,
     inner: Option<Fft<f32>>,
     /// Tampon d'entrée en attente d'un bloc complet (`input_frames_next`).
     input_fifo: Vec<f32>,
@@ -40,15 +42,8 @@ pub struct PcmResampler {
 
 impl PcmResampler {
     pub fn new(from_rate: u32, to_rate: u32, channels: u8) -> Result<Self, ResampleError> {
-        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&from_rate) {
-            return Err(ResampleError::InvalidParam("from_rate"));
-        }
-        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&to_rate) {
-            return Err(ResampleError::InvalidParam("to_rate"));
-        }
-        if channels == 0 || channels > MAX_AUDIO_CHANNELS {
-            return Err(ResampleError::InvalidParam("channels"));
-        }
+        let input_format = PcmFormat::new(from_rate, channels).map_err(ResampleError::Pcm)?;
+        let output_format = PcmFormat::new(to_rate, channels).map_err(ResampleError::Pcm)?;
         let ch = usize::from(channels);
         let inner = if from_rate == to_rate {
             None
@@ -57,19 +52,27 @@ impl PcmResampler {
                 .map_err(|e| ResampleError::Rubato(e.to_string()))?;
             Some(r)
         };
-        Ok(Self { from_rate, to_rate, channels: ch, inner, input_fifo: Vec::new() })
+        Ok(Self { input_format, output_format, inner, input_fifo: Vec::new() })
     }
 
     pub fn from_rate(&self) -> u32 {
-        self.from_rate
+        self.input_format.sample_rate()
     }
 
     pub fn to_rate(&self) -> u32 {
-        self.to_rate
+        self.output_format.sample_rate()
     }
 
     pub fn channels(&self) -> usize {
-        self.channels
+        usize::from(self.input_format.channels())
+    }
+
+    pub fn input_format(&self) -> PcmFormat {
+        self.input_format
+    }
+
+    pub fn output_format(&self) -> PcmFormat {
+        self.output_format
     }
 
     /// Latence introduite par le rééchantillonneur en trames de sortie (0 si passe-plat).
@@ -85,21 +88,26 @@ impl PcmResampler {
         }
     }
 
-    /// Alimente le rééchantillonneur avec des échantillons f32 entrelacés et renvoie les blocs disponibles.
+    /// Alimente le rééchantillonneur avec des échantillons f32 entrelacés validés à la frontière PCM.
     pub fn process(&mut self, interleaved: &[f32]) -> Result<Vec<f32>, ResampleError> {
-        if !interleaved.len().is_multiple_of(self.channels) {
-            return Err(ResampleError::InvalidParam("alignment"));
+        let block = ValidatedPcmBlock::validate(self.input_format, interleaved).map_err(ResampleError::Pcm)?;
+        self.process_validated(block)
+    }
+
+    /// Alimente le rééchantillonneur avec un [`ValidatedPcmBlock`] déjà contrôlé à la frontière PCM.
+    pub fn process_validated(&mut self, block: ValidatedPcmBlock<'_>) -> Result<Vec<f32>, ResampleError> {
+        if block.format() != self.input_format {
+            return Err(ResampleError::InvalidParam("format"));
         }
-        if interleaved.iter().any(|s| !s.is_finite()) {
-            return Err(ResampleError::InvalidParam("non-finite"));
-        }
+        let interleaved = block.samples();
+        let ch = usize::from(self.input_format.channels());
+        let output_format = self.output_format;
         let Some(resampler) = &mut self.inner else {
             return Ok(interleaved.to_vec());
         };
 
         self.input_fifo.extend_from_slice(interleaved);
         let mut out = Vec::new();
-        let ch = self.channels;
 
         loop {
             let needed_frames = resampler.input_frames_next();
@@ -118,18 +126,23 @@ impl PcmResampler {
             let data = out_buf.take_data();
             out.extend_from_slice(&data[..(out_frames * ch)]);
         }
+        // Revalide aussi la sortie avant livraison à `cpal`.
+        ValidatedPcmBlock::validate(output_format, &out).map_err(ResampleError::Pcm)?;
         Ok(out)
     }
 
     /// Vide le reliquat en fin de flux (`Eos`).
     pub fn flush(&mut self) -> Result<Vec<f32>, ResampleError> {
+        let ch = usize::from(self.input_format.channels());
+        let from_rate = self.input_format.sample_rate();
+        let to_rate = self.output_format.sample_rate();
+        let output_format = self.output_format;
         let Some(resampler) = &mut self.inner else {
             return Ok(Vec::new());
         };
         if self.input_fifo.is_empty() {
             return Ok(Vec::new());
         }
-        let ch = self.channels;
         let rem_frames = self.input_fifo.len() / ch;
         let needed_frames = resampler.input_frames_next();
         let mut padded = std::mem::take(&mut self.input_fifo);
@@ -143,10 +156,12 @@ impl PcmResampler {
             .process_into_buffer(&in_buf, &mut out_buf, None)
             .map_err(|e| ResampleError::Rubato(e.to_string()))?;
         // Tronque au nombre de trames réellement issues du reliquat.
-        let expected_out = ((rem_frames as u64) * u64::from(self.to_rate) / u64::from(self.from_rate)) as usize;
+        let expected_out = ((rem_frames as u64) * u64::from(to_rate) / u64::from(from_rate)) as usize;
         let keep = out_frames.min(expected_out.max(1));
         let data = out_buf.take_data();
-        Ok(data[..(keep * ch)].to_vec())
+        let out = data[..(keep * ch)].to_vec();
+        ValidatedPcmBlock::validate(output_format, &out).map_err(ResampleError::Pcm)?;
+        Ok(out)
     }
 }
 

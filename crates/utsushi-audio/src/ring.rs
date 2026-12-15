@@ -14,10 +14,9 @@ use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use utsushi_ipc::AudioRingInit;
-use utsushi_ipc::limits::{
-    MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_AUDIO_RING_BYTES, MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US,
-    MIN_AUDIO_SAMPLE_RATE,
-};
+use utsushi_ipc::limits::{MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_RING_BYTES, MAX_POSITION_US};
+
+use crate::pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
@@ -143,8 +142,7 @@ impl PcmRingWriter {
 /// (`FILE_MAP_READ`) et revalide chaque bloc PCM.
 pub struct PcmRingReader {
     section: MappedSection,
-    sample_rate: u32,
-    channels: u8,
+    format: Option<PcmFormat>,
     last_pts_us: Option<i64>,
     /// Tampon privé de copie pour éviter tout TOCTOU lors de la validation des `f32`.
     scratch: Vec<u8>,
@@ -194,7 +192,7 @@ impl PcmRingReader {
             return Err(RingError::BackingTooSmall { expected, actual: info.RegionSize });
         }
 
-        Ok(Self { section, sample_rate: 0, channels: 0, last_pts_us: None, scratch: Vec::new() })
+        Ok(Self { section, format: None, last_pts_us: None, scratch: Vec::new() })
     }
 
     /// Poignée de la section à passer à `Supervisor::spawn_with_section` (dupliquée en `FILE_MAP_WRITE` uniquement).
@@ -204,7 +202,7 @@ impl PcmRingReader {
 
     /// Valide le message `AudioRingInit` reçu du fils : refuse toute poignée qui ne correspond pas à la
     /// section créée par le principal (`expected_handle`), ainsi que toute capacité ou format hors bornes.
-    pub fn accept_init(&mut self, ring: &AudioRingInit, expected_handle: u64) -> Result<(), RingError> {
+    pub fn accept_init(&mut self, ring: &AudioRingInit, expected_handle: u64) -> Result<PcmFormat, RingError> {
         if ring.handle != expected_handle {
             return Err(RingError::UntrustedHandle);
         }
@@ -214,24 +212,26 @@ impl PcmRingReader {
                 actual: ring.capacity_bytes as usize,
             });
         }
-        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&ring.sample_rate) {
-            return Err(RingError::InvalidParam("sample_rate"));
-        }
-        if !(1..=MAX_AUDIO_CHANNELS).contains(&ring.channels) {
-            return Err(RingError::InvalidParam("channels"));
-        }
-        self.sample_rate = ring.sample_rate;
-        self.channels = ring.channels;
+        let format = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|e| match e {
+            PcmError::InvalidSampleRate(_) => RingError::InvalidParam("sample_rate"),
+            PcmError::InvalidChannels(_) => RingError::InvalidParam("channels"),
+            _ => RingError::InvalidParam("format"),
+        })?;
+        self.format = Some(format);
         self.last_pts_us = None;
-        Ok(())
+        Ok(format)
+    }
+
+    pub fn format(&self) -> Option<PcmFormat> {
+        self.format
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.format.map_or(0, PcmFormat::sample_rate)
     }
 
     pub fn channels(&self) -> u8 {
-        self.channels
+        self.format.map_or(0, PcmFormat::channels)
     }
 
     pub fn capacity_bytes(&self) -> u32 {
@@ -243,21 +243,20 @@ impl PcmRingReader {
         self.last_pts_us = None;
     }
 
-    /// Lit et revalide un bloc PCM depuis la mémoire partagée dans `out`.
+    /// Lit et revalide un bloc PCM depuis la mémoire partagée dans `out` et renvoie la vue validée
+    /// ([`ValidatedPcmBlock`]) prête pour `PcmResampler` et `WasapiOutput`.
     ///
     /// En cas d'erreur (notamment `NaN` ou `Inf`), `out` est laissé vide et aucun échantillon invalide
     /// n'est propagé (CS2).
-    pub fn read_validated_block(
+    pub fn read_validated_block<'a>(
         &mut self,
         offset_bytes: u32,
         frames: u32,
         pts_us: i64,
-        out: &mut Vec<f32>,
-    ) -> Result<(), RingError> {
+        out: &'a mut Vec<f32>,
+    ) -> Result<ValidatedPcmBlock<'a>, RingError> {
         out.clear();
-        if self.channels == 0 {
-            return Err(RingError::InvalidParam("unconfigured"));
-        }
+        let format = self.format.ok_or(RingError::InvalidParam("unconfigured"))?;
         if !offset_bytes.is_multiple_of(4) || frames == 0 || frames > MAX_AUDIO_BLOCK_FRAMES {
             return Err(RingError::OutOfBounds);
         }
@@ -272,7 +271,7 @@ impl PcmRingReader {
 
         let sample_count = usize::try_from(frames)
             .ok()
-            .and_then(|f| f.checked_mul(usize::from(self.channels)))
+            .and_then(|f| f.checked_mul(usize::from(format.channels())))
             .ok_or(RingError::OutOfBounds)?;
         let byte_len = sample_count.checked_mul(4).ok_or(RingError::OutOfBounds)?;
         let start = offset_bytes as usize;
@@ -290,20 +289,21 @@ impl PcmRingReader {
             std::ptr::copy_nonoverlapping(src, self.scratch.as_mut_ptr(), byte_len);
         }
 
-        // Validation stricte avant de toucher `out` : rejette tout NaN / +Inf / -Inf (CS2).
-        for chunk in self.scratch.as_chunks::<4>().0 {
-            let sample = f32::from_le_bytes(*chunk);
-            if !sample.is_finite() {
-                return Err(RingError::NonFiniteSample);
-            }
-        }
-
         out.reserve(sample_count);
         for chunk in self.scratch.as_chunks::<4>().0 {
             out.push(f32::from_le_bytes(*chunk));
         }
+
+        // Frontière PCM unique : rejette NaN / +Inf / -Inf et désalignement avant toute consommation.
+        if let Err(err) = ValidatedPcmBlock::validate(format, out.as_slice()) {
+            out.clear();
+            return Err(match err {
+                PcmError::NonFiniteSample => RingError::NonFiniteSample,
+                _ => RingError::OutOfBounds,
+            });
+        }
         self.last_pts_us = Some(pts_us);
-        Ok(())
+        ValidatedPcmBlock::validate(format, out.as_slice()).map_err(|_| RingError::OutOfBounds)
     }
 }
 

@@ -20,15 +20,11 @@ use std::time::{Duration, Instant};
 use utsushi_audio::{AudioOutputError, PcmResampler, PcmRingReader, WasapiOutput};
 use utsushi_ipc::{ErrorCode, Message, Peer, Role};
 use utsushi_process::{
-    AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts,
-    ensure_appcontainer_profile, profile_ac_dir,
+    AUDIO_MEMORY_LIMIT_BYTES, AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor,
+    Timeouts, ensure_appcontainer_profile, profile_ac_dir,
 };
 use utsushi_ui::ErrorKind;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
 const WAIT: Duration = Duration::from_secs(20);
 const RING_CAPACITY_BYTES: u32 = 256 * 1024;
@@ -166,18 +162,6 @@ struct DecodedChildOutput {
     elapsed: Duration,
 }
 
-fn process_private_bytes(pid: u32) -> Option<usize> {
-    // SAFETY : ouverture en lecture limitée des compteurs mémoire d'un fils que nous venons de lancer.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut pmc =
-        PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    let ok = unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) }.as_bool();
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    ok.then_some(pmc.PagefileUsage)
-}
-
 fn current_handle_count() -> u32 {
     let mut count = 0u32;
     // SAFETY : lecture du compteur de poignées du processus courant.
@@ -201,7 +185,7 @@ fn decode_via_confined_child(exe: &Path, media_path: &Path) -> Result<DecodedChi
         Some(Event::Failed(f)) => return Err(f),
         other => panic!("AudioRingInit ou Failed attendu, reçu {other:?}"),
     };
-    reader.accept_init(&ring_init, expected_handle).expect("validation AudioRingInit");
+    let format = reader.accept_init(&ring_init, expected_handle).expect("validation AudioRingInit");
 
     let mut all_samples = Vec::new();
     let mut block = Vec::new();
@@ -210,9 +194,9 @@ fn decode_via_confined_child(exe: &Path, media_path: &Path) -> Result<DecodedChi
         match child.next_event(WAIT) {
             Some(Event::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us })) => {
                 assert_eq!(epoch, 1);
-                reader.read_validated_block(offset_bytes, frames, pts_us, &mut block).expect("bloc PCM valide");
-                assert!(block.iter().all(|s| s.is_finite()), "NaN/Inf interdit");
-                all_samples.extend_from_slice(&block);
+                let validated =
+                    reader.read_validated_block(offset_bytes, frames, pts_us, &mut block).expect("bloc PCM valide");
+                all_samples.extend_from_slice(validated.samples());
                 child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames }).expect("release");
             }
             Some(Event::Message(Message::Eos { epoch: 1 })) => break,
@@ -223,8 +207,8 @@ fn decode_via_confined_child(exe: &Path, media_path: &Path) -> Result<DecodedChi
     let elapsed = started.elapsed();
     child.stop();
     Ok(DecodedChildOutput {
-        sample_rate: ring_init.sample_rate,
-        channels: ring_init.channels,
+        sample_rate: format.sample_rate(),
+        channels: format.channels(),
         decoder: ring_init.decoder,
         samples: all_samples,
         elapsed,
@@ -339,9 +323,9 @@ fn cs4_decodage_confine_flac_vorbis_wav_mp3_aac_et_sortie_wasapi() {
             let pcm = resamp.process(&quiet).expect("resample pour WASAPI");
             // Pré-remplit avant démarrage pour garantir 0 underrun.
             let half = (pcm.len() / 2) & !1;
-            output.push_interleaved(&pcm[..half]);
+            output.push_interleaved(&pcm[..half]).expect("push WASAPI pré-remplissage");
             output.play().expect("play WASAPI");
-            output.push_interleaved(&pcm[half..]);
+            output.push_interleaved(&pcm[half..]).expect("push WASAPI suite");
             std::thread::sleep(Duration::from_millis(250));
             assert_eq!(output.underruns(), 0, "CS4 : 0 underrun exigé sur la sortie WASAPI");
             assert!(output.frames_played() > 0, "CS4 : des trames doivent être consommées par WASAPI");
@@ -410,18 +394,18 @@ fn cs5_refus_type_ac3_eac3_dts_truehd_opus_aac71_et_flac_corrompu() {
     let staged = StagedExe::stage_audio("cs5");
 
     let unsupported_cases = [
-        ("AC-3", &ac3),
-        ("E-AC-3", &eac3),
-        ("DTS", &dts_raw),
-        ("TrueHD", &truehd_raw),
-        ("Opus", &opus),
-        ("AAC 7.1", &aac71),
+        ("AC-3", &ac3, ErrorCode::UnsupportedAudioAc3),
+        ("E-AC-3", &eac3, ErrorCode::UnsupportedAudioAc3),
+        ("DTS", &dts_raw, ErrorCode::UnsupportedAudio),
+        ("TrueHD", &truehd_raw, ErrorCode::UnsupportedAudio),
+        ("Opus", &opus, ErrorCode::UnsupportedAudio),
+        ("AAC 7.1", &aac71, ErrorCode::UnsupportedAudio),
     ];
-    for (label, path) in unsupported_cases {
+    for (label, path, expected_code) in unsupported_cases {
         let res = decode_via_confined_child(staged.path(), path);
         match res {
-            Err(Failure::Reported(ErrorCode::UnsupportedFormat)) => {}
-            other => panic!("CS5 ({label}) : UnsupportedFormat attendu, reçu {other:?}"),
+            Err(Failure::Reported(code)) if code == expected_code => {}
+            other => panic!("CS5 ({label}) : {expected_code:?} attendu, reçu {other:?}"),
         }
     }
 
@@ -483,19 +467,19 @@ fn cs6_flux_malformes_confinement_d10_budget_memoire_et_zero_fuite() {
         let ro = File::open(&p).expect("ouverture RO");
         child.open(&ro, 1, 0).expect("Open RO");
 
-        let mut peak_mem = 0usize;
         let event = child.next_event(WAIT);
-        if let Some(mem) = process_private_bytes(child.pid()) {
-            peak_mem = peak_mem.max(mem);
-        }
+        let peak_mem = child
+            .peak_memory_bytes()
+            .unwrap_or_else(|e| panic!("CS6 ({label}) : échec de mesure QueryInformationJobObject : {e}"));
         assert!(
             matches!(event, Some(Event::Failed(_))),
             "CS6 ({label}) : un flux malformé doit échouer proprement, reçu {event:?}"
         );
-        // Budget mémoire CS6 : <= 32 Mo (32 * 1024 * 1024 octets).
+        // Budget mémoire CS6 : pic noyau strictement > 0 et <= 32 Mio (imposé aussi par le Job Object audio).
+        assert!(peak_mem > 0, "CS6 ({label}) : pic mémoire nul inattendu");
         assert!(
-            peak_mem <= 32 * 1024 * 1024,
-            "CS6 ({label}) : dépassement budget mémoire ({peak_mem} octets > 32 Mio)"
+            peak_mem <= AUDIO_MEMORY_LIMIT_BYTES,
+            "CS6 ({label}) : dépassement budget mémoire ({peak_mem} octets > {AUDIO_MEMORY_LIMIT_BYTES} octets)"
         );
         child.stop();
     }

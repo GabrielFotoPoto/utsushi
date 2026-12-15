@@ -23,6 +23,8 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::SystemExtensionMissing => ErrorKind::SystemExtensionMissing,
         ErrorCode::UnsupportedProfile => ErrorKind::UnsupportedProfile,
         ErrorCode::DecoderFailed => ErrorKind::DecoderFailed,
+        ErrorCode::UnsupportedAudioAc3 => ErrorKind::UnsupportedAudioAc3,
+        ErrorCode::UnsupportedAudio => ErrorKind::UnsupportedAudio,
     }
 }
 
@@ -196,7 +198,11 @@ mod tests {
         assert_eq!(kind_of_code(ErrorCode::SystemExtensionMissing), ErrorKind::SystemExtensionMissing);
         assert_eq!(kind_of_code(ErrorCode::UnsupportedProfile), ErrorKind::UnsupportedProfile);
         assert_eq!(kind_of_code(ErrorCode::DecoderFailed), ErrorKind::DecoderFailed);
+        assert_eq!(kind_of_code(ErrorCode::UnsupportedAudioAc3), ErrorKind::UnsupportedAudioAc3);
+        assert_eq!(kind_of_code(ErrorCode::UnsupportedAudio), ErrorKind::UnsupportedAudio);
         assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::CorruptMedia)), ErrorKind::Corrupt);
+        assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::UnsupportedAudioAc3)), ErrorKind::UnsupportedAudioAc3);
+        assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::UnsupportedAudio)), ErrorKind::UnsupportedAudio);
     }
 
     #[test]

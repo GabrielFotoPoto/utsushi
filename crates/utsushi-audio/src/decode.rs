@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
@@ -18,7 +18,7 @@ use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOpt
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 use utsushi_ipc::ErrorCode;
@@ -26,6 +26,7 @@ use utsushi_ipc::limits::{
     MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US, MIN_AUDIO_SAMPLE_RATE,
 };
 
+#[cfg(windows)]
 use crate::mft_aac::MftAacDecoder;
 
 /// Taille maximale acceptée pour un paquet audio individuel (2 Mio, CS6).
@@ -42,6 +43,7 @@ pub const STREAM_BLOCK_FRAMES: u32 = 960;
 
 enum Backend {
     Symphonia(Box<dyn AudioDecoder>),
+    #[cfg(windows)]
     MftAac(MftAacDecoder),
 }
 
@@ -104,24 +106,47 @@ impl AudioDecoderSession {
         // Inspection rapide de l'en-tête pour identifier les flux bruts refusés (AC-3, DTS, TrueHD).
         let mut head = [0u8; 32];
         let n = file.read(&mut head).map_err(|_| ErrorCode::OpenFailed)?;
-        if detect_unsupported_raw_header(&head[..n]).is_some() {
-            return Err(ErrorCode::UnsupportedFormat);
+        if let Some(raw_kind) = detect_unsupported_raw_header(&head[..n]) {
+            return Err(map_unsupported_raw_error(raw_kind));
         }
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
 
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        Self::open_source(Box::new(file), Hint::new(), start_us)
+    }
+
+    /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
+    pub fn open_bytes(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        if bytes.is_empty() {
+            return Err(ErrorCode::CorruptMedia);
+        }
+        let n = bytes.len().min(32);
+        if let Some(raw_kind) = detect_unsupported_raw_header(&bytes[..n]) {
+            return Err(map_unsupported_raw_error(raw_kind));
+        }
+        let mut hint = Hint::new();
+        if let Some(ext) = hint_ext {
+            hint.with_extension(ext);
+        }
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0)
+    }
+
+    fn open_source(source: Box<dyn MediaSource>, hint: Hint, start_us: i64) -> Result<Self, ErrorCode> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let format = symphonia::default::get_probe()
-            .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
             .map_err(|e| map_probe_error(&e))?;
 
-        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedFormat)?;
+        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?;
         let track_id = track.id;
-        let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedFormat)?;
+        let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
 
         let codec = params.codec;
         // Refus typé et explicite des codecs hors périmètre S.2 (CS5, Q2 : jamais de silence).
-        if codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3 || codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
-            return Err(ErrorCode::UnsupportedFormat);
+        if codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3 {
+            return Err(ErrorCode::UnsupportedAudioAc3);
+        }
+        if codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
+            return Err(ErrorCode::UnsupportedAudio);
         }
 
         let sample_rate = params.sample_rate.ok_or(ErrorCode::CorruptMedia)?;
@@ -133,13 +158,13 @@ impl AudioDecoderSession {
         } else if codec == CODEC_ID_AAC {
             match aac_channels_from_asc(params.extra_data.as_deref().unwrap_or(&[])) {
                 Some(c) => usize::from(c),
-                None => return Err(ErrorCode::UnsupportedFormat),
+                None => return Err(ErrorCode::UnsupportedAudio),
             }
         } else {
             return Err(ErrorCode::CorruptMedia);
         };
         if channels_usize == 0 || channels_usize > usize::from(MAX_AUDIO_CHANNELS) {
-            return Err(ErrorCode::UnsupportedFormat);
+            return Err(ErrorCode::UnsupportedAudio);
         }
         let channels = channels_usize as u8;
 
@@ -148,20 +173,27 @@ impl AudioDecoderSession {
         let priming_remaining = 0u64;
 
         let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
-            if channels > 2 {
-                // AAC > 2 canaux (5.1 / 7.1) : refus typé jusqu'à F.5 (CS5).
-                return Err(ErrorCode::UnsupportedFormat);
+            #[cfg(windows)]
+            {
+                if channels > 2 {
+                    // AAC > 2 canaux (5.1 / 7.1) : refus typé jusqu'à F.5 (CS5).
+                    return Err(ErrorCode::UnsupportedAudio);
+                }
+                let asc = params.extra_data.as_deref().unwrap_or(&[]);
+                let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
+                let r = mft.sample_rate();
+                let c = mft.channels();
+                (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
             }
-            let asc = params.extra_data.as_deref().unwrap_or(&[]);
-            let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
-            let r = mft.sample_rate();
-            let c = mft.channels();
-            (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
+            #[cfg(not(windows))]
+            {
+                return Err(ErrorCode::UnsupportedAudio);
+            }
         } else {
             let dec = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
                 .map_err(|e| match e {
-                    SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedFormat,
+                    SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
                     _ => ErrorCode::CorruptMedia,
                 })?;
             let name = symphonia_decoder_name(codec);
@@ -226,6 +258,7 @@ impl AudioDecoderSession {
             .map_err(|_| ErrorCode::CorruptMedia)?;
         match &mut self.backend {
             Backend::Symphonia(dec) => dec.reset(),
+            #[cfg(windows)]
             Backend::MftAac(mft) => mft.reset()?,
         }
         self.pending.clear();
@@ -304,6 +337,7 @@ impl AudioDecoderSession {
                             }
                             Err(_) => return Err(ErrorCode::CorruptMedia),
                         },
+                        #[cfg(windows)]
                         Backend::MftAac(mft) => {
                             mft.decode_packet(&packet.data, &mut tmp)?;
                             consecutive_errors = 0;
@@ -314,6 +348,7 @@ impl AudioDecoderSession {
                 }
                 Ok(None) => {
                     self.eof = true;
+                    #[cfg(windows)]
                     if let Backend::MftAac(mft) = &mut self.backend {
                         tmp.clear();
                         mft.finish(&mut tmp)?;
@@ -409,9 +444,13 @@ pub fn aac_channels_from_asc(asc: &[u8]) -> Option<u8> {
     }
 }
 
+fn map_unsupported_raw_error(raw_kind: &str) -> ErrorCode {
+    if raw_kind == "ac3-raw" { ErrorCode::UnsupportedAudioAc3 } else { ErrorCode::UnsupportedAudio }
+}
+
 fn map_probe_error(err: &SymphoniaError) -> ErrorCode {
     match err {
-        SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedFormat,
+        SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
         _ => ErrorCode::CorruptMedia,
     }
 }

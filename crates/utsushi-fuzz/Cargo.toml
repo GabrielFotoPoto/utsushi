@@ -19,5 +19,6 @@ path = "src/main.rs"
 # le délai du job de la CI. Les analyseurs visés compilent sous Windows et sous Linux (pour `fuzz/`).
 [dependencies]
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
+utsushi-audio = { path = "../utsushi-audio", version = "0.0.0" }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
 utsushi-store = { path = "../utsushi-store", version = "0.0.0" }
