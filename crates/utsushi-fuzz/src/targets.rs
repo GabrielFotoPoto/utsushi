@@ -17,6 +17,7 @@ use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
+use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
@@ -24,11 +25,12 @@ use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, IPC, PREFERENCES, RECENT];
+pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
 const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
+const DECODE_MP3: Target = Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
@@ -135,6 +137,79 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
                 }
                 Ok(None) | Err(_) => break,
             }
+        }
+    }
+    Ok(())
+}
+
+// --- Décodeur MP3 Symphonia (fils audio S.2, LOT-SON.md:310) ---------------------------------------
+
+fn encode_synchsafe(len: usize) -> [u8; 4] {
+    let n = len as u32;
+    [((n >> 21) & 0x7F) as u8, ((n >> 14) & 0x7F) as u8, ((n >> 7) & 0x7F) as u8, (n & 0x7F) as u8]
+}
+
+fn minimal_mp3_frame() -> Vec<u8> {
+    // MPEG-1 Layer III, 128 kbps, 44 100 Hz, stéréo sans CRC : taille de trame = 417 octets.
+    let mut frame = vec![0u8; 417];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    frame
+}
+
+fn decode_mp3_seeds() -> Vec<Vec<u8>> {
+    let frame = minimal_mp3_frame();
+
+    // 1. Flux MP3 minimal valide (deux trames MPEG-1 Layer III fictives).
+    let mut valid = Vec::with_capacity(frame.len() * 2);
+    valid.extend_from_slice(&frame);
+    valid.extend_from_slice(&frame);
+
+    // 2. Tags ID3v2.4 imbriquant un en-tête ID3v2.3 fictif suivi d'une trame MP3.
+    let mut inner_id3 = b"ID3\x03\x00\x00".to_vec();
+    let tit2 = b"TIT2\x00\x00\x00\x0B\x00\x00\x00ZZ-TEST-mp3";
+    inner_id3.extend_from_slice(&encode_synchsafe(tit2.len()));
+    inner_id3.extend_from_slice(tit2);
+    let mut nested_id3 = b"ID3\x04\x00\x00".to_vec();
+    nested_id3.extend_from_slice(&encode_synchsafe(inner_id3.len()));
+    nested_id3.extend_from_slice(&inner_id3);
+    nested_id3.extend_from_slice(&frame);
+
+    // 3. ID3v2.4 avec drapeaux étendu + désynchronisation et faux syncword dans le corps du tag.
+    let mut complex_id3 = b"ID3\x04\x00\xC0".to_vec();
+    let body = b"\x00\x00\x00\x06\x01\x00\xFF\xFB\x90\x00\xFF\x00\xE0\x00";
+    complex_id3.extend_from_slice(&encode_synchsafe(body.len()));
+    complex_id3.extend_from_slice(body);
+    complex_id3.extend_from_slice(&frame);
+
+    // 4. Faux en-têtes de trame MP3 (syncwords corrompus / bitrate interdit / tronqué).
+    let fake_headers = vec![
+        0xFF, 0xFB, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFA, 0x90, 0x00, 0xFF, 0xF3, 0xF0, 0x00, 0xFF, 0xE0, 0x00, 0x00,
+    ];
+
+    // 5. Tag ID3v2.4 à taille synchsafe maximale suivi d'un faux en-tête de trame.
+    let giant_id3 = b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F\xFF\xFB\x90\x00".to_vec();
+
+    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3]
+}
+
+pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
+    let mut session = match AudioDecoderSession::open_bytes(bytes.to_vec(), Some("mp3")) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    let format = PcmFormat::new(session.sample_rate(), session.channels())
+        .map_err(|e| format!("format PCM hors contrat accepté par decode_mp3 : {e}"))?;
+    let mut block = Vec::new();
+    for _ in 0..16 {
+        match session.next_block(&mut block) {
+            Ok(Some((_frames, _pts_us))) => {
+                ValidatedPcmBlock::validate(format, &block)
+                    .map_err(|e| format!("bloc PCM invalide émis par decode_mp3 : {e}"))?;
+            }
+            Ok(None) | Err(_) => break,
         }
     }
     Ok(())
@@ -257,9 +332,36 @@ mod tests {
             assert_eq!(probe_check(input), Ok(()));
             assert_eq!(demux_mov_check(input), Ok(()));
             assert_eq!(demux_mkv_check(input), Ok(()));
+            assert_eq!(decode_mp3_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));
             assert_eq!(recent_check(input), Ok(()));
+        }
+    }
+
+    #[test]
+    fn given_graine_mp3_valide_when_ouverte_then_symphonia_mp3_decode_reellement() {
+        let seeds = decode_mp3_seeds();
+        let mut session = AudioDecoderSession::open_bytes(seeds[0].clone(), Some("mp3"))
+            .expect("la graine MP3 de départ doit passer par le décodeur MP3 Symphonia");
+        assert_eq!(session.decoder_name(), "symphonia-mp3");
+        let mut block = Vec::new();
+        let got = session.next_block(&mut block).expect("décodage premier bloc MP3");
+        assert!(got.is_some() && !block.is_empty());
+    }
+
+    #[test]
+    fn given_graines_mp3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = decode_mp3_seeds();
+        let names =
+            ["01-valid.bin", "02-nested-id3.bin", "03-complex-id3.bin", "04-fake-headers.bin", "05-giant-id3.bin"];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
         }
     }
 }

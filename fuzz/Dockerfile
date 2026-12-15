@@ -23,6 +23,8 @@ COPY --chown=fuzzer:fuzzer crates/utsushi-fuzz/Cargo.toml ./crates/utsushi-fuzz/
 COPY --chown=fuzzer:fuzzer crates/utsushi-fuzz/src ./crates/utsushi-fuzz/src
 COPY --chown=fuzzer:fuzzer crates/utsushi-analyze/Cargo.toml ./crates/utsushi-analyze/
 COPY --chown=fuzzer:fuzzer crates/utsushi-analyze/src ./crates/utsushi-analyze/src
+COPY --chown=fuzzer:fuzzer crates/utsushi-audio/Cargo.toml ./crates/utsushi-audio/
+COPY --chown=fuzzer:fuzzer crates/utsushi-audio/src ./crates/utsushi-audio/src
 COPY --chown=fuzzer:fuzzer crates/utsushi-ipc/Cargo.toml ./crates/utsushi-ipc/
 COPY --chown=fuzzer:fuzzer crates/utsushi-ipc/src ./crates/utsushi-ipc/src
 COPY --chown=fuzzer:fuzzer crates/utsushi-store/Cargo.toml ./crates/utsushi-store/
@@ -32,6 +34,7 @@ COPY --chown=fuzzer:fuzzer crates/utsushi-process/src ./crates/utsushi-process/s
 COPY --chown=fuzzer:fuzzer crates/utsushi-process/examples ./crates/utsushi-process/examples
 COPY --chown=fuzzer:fuzzer fuzz/Cargo.toml fuzz/Cargo.lock fuzz/run.sh ./fuzz/
 COPY --chown=fuzzer:fuzzer fuzz/fuzz_targets ./fuzz/fuzz_targets
+COPY --chown=fuzzer:fuzzer fuzz/seeds ./fuzz/seeds
 
 RUN sed -i 's/\r$//' /work/fuzz/run.sh && chmod 0755 /work/fuzz/run.sh
 

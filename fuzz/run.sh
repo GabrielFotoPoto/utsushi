@@ -3,11 +3,12 @@ set -eu
 
 MAX_SECONDS=86400
 OUT_DIR="${FUZZ_OUT_DIR:-/out}"
+SEED_ROOT="${FUZZ_SEED_DIR:-/work/fuzz/seeds}"
 
 usage() {
     echo "Usage : run.sh SECONDES [CIBLE...]" >&2
     echo "  SECONDES : entier entre 1 et $MAX_SECONDS par cible (obligatoire)" >&2
-    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, demux_mkv, ipc, preferences, recent (defaut : toutes)" >&2
+    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, demux_mkv, decode_mp3, ipc, preferences, recent (defaut : toutes)" >&2
 }
 
 if [ "$#" -lt 1 ]; then
@@ -34,13 +35,13 @@ if [ "${#SECONDS_PER_TARGET}" -gt 5 ] || [ "$SECONDS_PER_TARGET" -gt "$MAX_SECON
 fi
 
 if [ "$#" -eq 0 ]; then
-    set -- probe demux_mov demux_mkv ipc preferences recent
+    set -- probe demux_mov demux_mkv decode_mp3 ipc preferences recent
 else
     for target in "$@"; do
         case "$target" in
-            probe|demux_mov|demux_mkv|ipc|preferences|recent) ;;
+            probe|demux_mov|demux_mkv|decode_mp3|ipc|preferences|recent) ;;
             *)
-                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, demux_mkv, ipc, preferences, recent)." >&2
+                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, demux_mkv, decode_mp3, ipc, preferences, recent)." >&2
                 usage
                 exit 2
                 ;;
@@ -52,6 +53,11 @@ for target in "$@"; do
     corpus_dir="$OUT_DIR/corpus/$target"
     artifacts_dir="$OUT_DIR/artifacts/$target"
     mkdir -p "$corpus_dir" "$artifacts_dir"
+    if [ -d "$SEED_ROOT/$target" ]; then
+        for seed in "$SEED_ROOT/$target"/*; do
+            [ -f "$seed" ] && cp "$seed" "$corpus_dir/"
+        done
+    fi
     echo "==> Fuzzing guide : $target (${SECONDS_PER_TARGET}s)"
     cargo fuzz run --fuzz-dir /work/fuzz "$target" "$corpus_dir" -- \
         -max_total_time="$SECONDS_PER_TARGET" \

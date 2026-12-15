@@ -1,0 +1,494 @@
+//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3 + MFT AAC <= 2 ch).
+//!
+//! Exécuté exclusivement dans le processus fils confiné AppContainer `utsushi.audio` (D10, 0 capacité).
+//! - Aucun accès par chemin : lit uniquement la poignée RO reçue dans `Open` (C14).
+//! - Refus typé et explicite (`UnsupportedFormat` / `CorruptMedia`), jamais de silence trompeur (CS5, Q2).
+//! - Retrait propre du délai d'amorçage codec (`delay`), streaming borné en mémoire (<= 32 Mo, CS6).
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
+    CODEC_ID_OPUS, CODEC_ID_VORBIS,
+};
+use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Time;
+use utsushi_ipc::ErrorCode;
+use utsushi_ipc::limits::{
+    MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US, MIN_AUDIO_SAMPLE_RATE,
+};
+
+#[cfg(windows)]
+use crate::mft_aac::MftAacDecoder;
+
+/// Taille maximale acceptée pour un paquet audio individuel (2 Mio, CS6).
+const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
+
+/// Taille maximale de la file PCM interne en échantillons f32 (<= 1 Mio, CS6).
+const MAX_PENDING_SAMPLES: usize = 262_144;
+
+/// Nombre maximal de paquets corrompus consécutifs tolérés avant d'échouer en `CorruptMedia`.
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+
+/// Nombre de trames par bloc PCM livré au tampon circulaire (~20 ms à 48 kHz).
+pub const STREAM_BLOCK_FRAMES: u32 = 960;
+
+enum Backend {
+    Symphonia(Box<dyn AudioDecoder>),
+    #[cfg(windows)]
+    MftAac(MftAacDecoder),
+}
+
+/// Session de décodage audio streaming dans le processus fils confiné.
+pub struct AudioDecoderSession {
+    format: Box<dyn FormatReader>,
+    track_id: u32,
+    backend: Backend,
+    decoder_name: String,
+    sample_rate: u32,
+    channels: u8,
+    /// Trames d'amorçage restantes à écarter en début de flux (priming codec).
+    priming_remaining: u64,
+    /// Tampon FIFO d'échantillons f32 entrelacés prêts à être découpés en blocs fixes.
+    pending: VecDeque<f32>,
+    /// Nombre total de trames déjà émises sur l'époque courante (après retrait de l'amorçage).
+    emitted_frames: u64,
+    /// Instant de départ de l'époque courante en microsecondes.
+    epoch_start_us: i64,
+    /// Indique si au moins un échantillon valide a été produit (interdit le silence trompeur CS5).
+    produced_any: bool,
+    /// Fin du démultiplexage atteinte (plus qu'à vider `pending`).
+    eof: bool,
+    /// Débit estimé (bits/s) sur les paquets lus, 0 si inconnu.
+    bitrate_bps: u32,
+    bytes_read: u64,
+}
+
+/// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
+/// afin de renvoyer `UnsupportedFormat` (jamais `CorruptMedia` ni silence, CS5 / Q2).
+pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 4 {
+        // AC-3 / E-AC-3 syncword 0x0B77 (big-endian) ou 0x770B (little-endian).
+        if (head[0] == 0x0B && head[1] == 0x77) || (head[0] == 0x77 && head[1] == 0x0B) {
+            return Some("ac3-raw");
+        }
+        // DTS core syncword (big-endian 16-bit / 14-bit / little-endian).
+        if head.starts_with(&[0x7F, 0xFE, 0x80, 0x01])
+            || head.starts_with(&[0xFE, 0x7F, 0x01, 0x80])
+            || head.starts_with(&[0x1F, 0xFF, 0xE8, 0x00])
+        {
+            return Some("dts-raw");
+        }
+    }
+    // TrueHD / MLP major sync (0xF8726FBA ou 0xF8726FBB à l'offset 4).
+    if head.len() >= 8 && (head[4..8] == [0xF8, 0x72, 0x6F, 0xBA] || head[4..8] == [0xF8, 0x72, 0x6F, 0xBB]) {
+        return Some("truehd-raw");
+    }
+    None
+}
+
+impl AudioDecoderSession {
+    /// Ouvre et sonde le flux audio depuis une poignée de fichier en lecture seule (C14, sans chemin).
+    pub fn open(mut file: File, start_us: i64) -> Result<Self, ErrorCode> {
+        let file_len = file.metadata().map_err(|_| ErrorCode::OpenFailed)?.len();
+        if file_len == 0 {
+            return Err(ErrorCode::CorruptMedia);
+        }
+
+        // Inspection rapide de l'en-tête pour identifier les flux bruts refusés (AC-3, DTS, TrueHD).
+        let mut head = [0u8; 32];
+        let n = file.read(&mut head).map_err(|_| ErrorCode::OpenFailed)?;
+        if let Some(raw_kind) = detect_unsupported_raw_header(&head[..n]) {
+            return Err(map_unsupported_raw_error(raw_kind));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+
+        Self::open_source(Box::new(file), Hint::new(), start_us)
+    }
+
+    /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
+    pub fn open_bytes(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        if bytes.is_empty() {
+            return Err(ErrorCode::CorruptMedia);
+        }
+        let n = bytes.len().min(32);
+        if let Some(raw_kind) = detect_unsupported_raw_header(&bytes[..n]) {
+            return Err(map_unsupported_raw_error(raw_kind));
+        }
+        let mut hint = Hint::new();
+        if let Some(ext) = hint_ext {
+            hint.with_extension(ext);
+        }
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0)
+    }
+
+    fn open_source(source: Box<dyn MediaSource>, hint: Hint, start_us: i64) -> Result<Self, ErrorCode> {
+        let mss = MediaSourceStream::new(source, Default::default());
+        let format = symphonia::default::get_probe()
+            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+            .map_err(|e| map_probe_error(&e))?;
+
+        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?;
+        let track_id = track.id;
+        let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
+
+        let codec = params.codec;
+        // Refus typé et explicite des codecs hors périmètre S.2 (CS5, Q2 : jamais de silence).
+        if codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3 {
+            return Err(ErrorCode::UnsupportedAudioAc3);
+        }
+        if codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+
+        let sample_rate = params.sample_rate.ok_or(ErrorCode::CorruptMedia)?;
+        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        let channels_usize = if let Some(ch) = params.channels.as_ref() {
+            ch.count()
+        } else if codec == CODEC_ID_AAC {
+            match aac_channels_from_asc(params.extra_data.as_deref().unwrap_or(&[])) {
+                Some(c) => usize::from(c),
+                None => return Err(ErrorCode::UnsupportedAudio),
+            }
+        } else {
+            return Err(ErrorCode::CorruptMedia);
+        };
+        if channels_usize == 0 || channels_usize > usize::from(MAX_AUDIO_CHANNELS) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        let channels = channels_usize as u8;
+
+        // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
+        // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
+        let priming_remaining = 0u64;
+
+        let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
+            #[cfg(windows)]
+            {
+                if channels > 2 {
+                    // AAC > 2 canaux (5.1 / 7.1) : refus typé jusqu'à F.5 (CS5).
+                    return Err(ErrorCode::UnsupportedAudio);
+                }
+                let asc = params.extra_data.as_deref().unwrap_or(&[]);
+                let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
+                let r = mft.sample_rate();
+                let c = mft.channels();
+                (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(ErrorCode::UnsupportedAudio);
+            }
+        } else {
+            let dec = symphonia::default::get_codecs()
+                .make_audio_decoder(params, &AudioDecoderOptions::default())
+                .map_err(|e| match e {
+                    SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
+                    _ => ErrorCode::CorruptMedia,
+                })?;
+            let name = symphonia_decoder_name(codec);
+            (Backend::Symphonia(dec), name, sample_rate, channels)
+        };
+
+        let mut session = Self {
+            format,
+            track_id,
+            backend,
+            decoder_name,
+            sample_rate: actual_rate,
+            channels: actual_channels,
+            priming_remaining,
+            pending: VecDeque::with_capacity((STREAM_BLOCK_FRAMES as usize) * usize::from(actual_channels) * 2),
+            emitted_frames: 0,
+            epoch_start_us: start_us.clamp(0, MAX_POSITION_US),
+            produced_any: false,
+            eof: false,
+            bitrate_bps: 0,
+            bytes_read: 0,
+        };
+
+        if start_us > 0 {
+            session.seek(start_us)?;
+        }
+
+        // Décode au moins un premier paquet avant d'annoncer AudioRingInit : garantit qu'un flux
+        // tronqué ou corrompu (CS5) échoue immédiatement en `CorruptMedia` sans jamais émettre de silence.
+        session.fill_until((STREAM_BLOCK_FRAMES as usize) * usize::from(session.channels))?;
+        if !session.produced_any {
+            return Err(ErrorCode::CorruptMedia);
+        }
+
+        Ok(session)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    pub fn decoder_name(&self) -> &str {
+        &self.decoder_name
+    }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
+    pub fn seek(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        let clamped = target_us.clamp(0, MAX_POSITION_US);
+        let time = Time::try_new(clamped / 1_000_000, ((clamped % 1_000_000) * 1_000) as u32)
+            .ok_or(ErrorCode::LimitExceeded)?;
+        let _ = self
+            .format
+            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
+            .map_err(|_| ErrorCode::CorruptMedia)?;
+        match &mut self.backend {
+            Backend::Symphonia(dec) => dec.reset(),
+            #[cfg(windows)]
+            Backend::MftAac(mft) => mft.reset()?,
+        }
+        self.pending.clear();
+        self.emitted_frames = 0;
+        self.epoch_start_us = clamped;
+        self.eof = false;
+        self.priming_remaining = 0;
+        Ok(())
+    }
+
+    /// Produit le prochain bloc PCM f32 entrelacé (`Some((frames, pts_us))`) dans `out`, ou `None` à `Eos`.
+    pub fn next_block(&mut self, out: &mut Vec<f32>) -> Result<Option<(u32, i64)>, ErrorCode> {
+        let ch = usize::from(self.channels);
+        let target_frames = STREAM_BLOCK_FRAMES.min(MAX_AUDIO_BLOCK_FRAMES) as usize;
+        let target_samples = target_frames * ch;
+
+        self.fill_until(target_samples)?;
+
+        let avail_frames = self.pending.len() / ch;
+        if avail_frames == 0 {
+            if !self.produced_any {
+                return Err(ErrorCode::CorruptMedia);
+            }
+            return Ok(None);
+        }
+
+        let take_frames = avail_frames.min(target_frames);
+        let take_samples = take_frames * ch;
+        out.clear();
+        out.reserve(take_samples);
+        for _ in 0..take_samples {
+            if let Some(s) = self.pending.pop_front() {
+                out.push(s);
+            }
+        }
+
+        let offset_us = ((self.emitted_frames as i128) * 1_000_000i128 / i128::from(self.sample_rate)) as i64;
+        let pts_us = self.epoch_start_us.saturating_add(offset_us).clamp(-MAX_POSITION_US, MAX_POSITION_US);
+        self.emitted_frames = self.emitted_frames.saturating_add(take_frames as u64);
+
+        Ok(Some((take_frames as u32, pts_us)))
+    }
+
+    fn fill_until(&mut self, wanted_samples: usize) -> Result<(), ErrorCode> {
+        let ch = usize::from(self.channels);
+        let mut tmp = Vec::<f32>::new();
+        let mut consecutive_errors = 0u32;
+
+        while !self.eof && self.pending.len() < wanted_samples {
+            match self.format.next_packet() {
+                Ok(Some(packet)) => {
+                    if packet.track_id != self.track_id {
+                        continue;
+                    }
+                    if packet.data.len() > MAX_PACKET_BYTES {
+                        return Err(ErrorCode::LimitExceeded);
+                    }
+                    self.bytes_read = self.bytes_read.saturating_add(packet.data.len() as u64);
+
+                    tmp.clear();
+                    match &mut self.backend {
+                        Backend::Symphonia(dec) => match dec.decode(&packet) {
+                            Ok(buf) => {
+                                consecutive_errors = 0;
+                                if buf.spec().channels().count() != ch {
+                                    return Err(ErrorCode::CorruptMedia);
+                                }
+                                buf.copy_to_vec_interleaved(&mut tmp);
+                            }
+                            Err(SymphoniaError::DecodeError(_)) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                    return Err(ErrorCode::CorruptMedia);
+                                }
+                                continue;
+                            }
+                            Err(_) => return Err(ErrorCode::CorruptMedia),
+                        },
+                        #[cfg(windows)]
+                        Backend::MftAac(mft) => {
+                            mft.decode_packet(&packet.data, &mut tmp)?;
+                            consecutive_errors = 0;
+                        }
+                    }
+
+                    self.push_decoded_samples(&tmp, packet.trim_start.get(), packet.trim_end.get())?;
+                }
+                Ok(None) => {
+                    self.eof = true;
+                    #[cfg(windows)]
+                    if let Backend::MftAac(mft) = &mut self.backend {
+                        tmp.clear();
+                        mft.finish(&mut tmp)?;
+                        self.push_decoded_samples(&tmp, 0, 0)?;
+                    }
+                    break;
+                }
+                Err(SymphoniaError::IoError(ref io_err)) if io_err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    // Fichier tronqué avant tout échantillon produit -> CorruptMedia (CS5).
+                    if !self.produced_any {
+                        return Err(ErrorCode::CorruptMedia);
+                    }
+                    self.eof = true;
+                    break;
+                }
+                Err(_) => return Err(ErrorCode::CorruptMedia),
+            }
+        }
+        Ok(())
+    }
+
+    fn push_decoded_samples(&mut self, samples: &[f32], trim_start: u64, trim_end: u64) -> Result<(), ErrorCode> {
+        let ch = usize::from(self.channels);
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !samples.len().is_multiple_of(ch) {
+            return Err(ErrorCode::CorruptMedia);
+        }
+        let total_frames = samples.len() / ch;
+        let mut start_frame = usize::try_from(trim_start).unwrap_or(total_frames).min(total_frames);
+        let end_trim = usize::try_from(trim_end).unwrap_or(0).min(total_frames.saturating_sub(start_frame));
+        let end_frame = total_frames.saturating_sub(end_trim);
+
+        // Retire le délai d'amorçage restant (priming codec) en début de flux.
+        if self.priming_remaining > 0 && start_frame < end_frame {
+            let avail = (end_frame - start_frame) as u64;
+            let drop_frames = self.priming_remaining.min(avail);
+            self.priming_remaining -= drop_frames;
+            start_frame += drop_frames as usize;
+        }
+
+        if start_frame >= end_frame {
+            return Ok(());
+        }
+
+        let slice = &samples[(start_frame * ch)..(end_frame * ch)];
+        if self.pending.len().saturating_add(slice.len()) > MAX_PENDING_SAMPLES {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        for &s in slice {
+            if !s.is_finite() {
+                return Err(ErrorCode::CorruptMedia);
+            }
+            self.pending.push_back(s);
+        }
+        self.produced_any = true;
+
+        // Mise à jour simple du débit estimé (bits/s) pour `StatsReply`.
+        let total_decoded_frames = self.emitted_frames.saturating_add((self.pending.len() / ch) as u64);
+        if total_decoded_frames > 0 {
+            let bps =
+                (u128::from(self.bytes_read) * 8 * u128::from(self.sample_rate)) / u128::from(total_decoded_frames);
+            self.bitrate_bps = u32::try_from(bps).unwrap_or(u32::MAX);
+        }
+        Ok(())
+    }
+}
+
+/// Extrait le nombre de canaux depuis un `AudioSpecificConfig` MPEG-4 (ISO/IEC 14496-3).
+/// Renvoie `None` si l'en-tête est absent, étendu ou PCE (`channelConfiguration == 0`).
+pub fn aac_channels_from_asc(asc: &[u8]) -> Option<u8> {
+    if asc.len() < 2 {
+        return None;
+    }
+    let aot = asc[0] >> 3;
+    if aot == 31 {
+        return None;
+    }
+    let freq_idx = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
+    let ch_cfg = if freq_idx == 0x0F {
+        if asc.len() < 5 {
+            return None;
+        }
+        (asc[4] >> 3) & 0x0F
+    } else {
+        (asc[1] >> 3) & 0x0F
+    };
+    match ch_cfg {
+        1..=6 => Some(ch_cfg),
+        7 => Some(8), // 7.1
+        _ => None,
+    }
+}
+
+fn map_unsupported_raw_error(raw_kind: &str) -> ErrorCode {
+    if raw_kind == "ac3-raw" { ErrorCode::UnsupportedAudioAc3 } else { ErrorCode::UnsupportedAudio }
+}
+
+fn map_probe_error(err: &SymphoniaError) -> ErrorCode {
+    match err {
+        SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
+        _ => ErrorCode::CorruptMedia,
+    }
+}
+
+fn symphonia_decoder_name(codec: AudioCodecId) -> String {
+    if codec == CODEC_ID_FLAC {
+        "symphonia-flac".to_string()
+    } else if codec == CODEC_ID_VORBIS {
+        "symphonia-vorbis".to_string()
+    } else if codec == CODEC_ID_MP3 || codec == CODEC_ID_MP2 || codec == CODEC_ID_MP1 {
+        "symphonia-mp3".to_string()
+    } else {
+        "symphonia-pcm".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aac_channels_from_asc, detect_unsupported_raw_header};
+
+    #[test]
+    fn detecte_les_entetes_bruts_ac3_dts_truehd() {
+        assert_eq!(detect_unsupported_raw_header(&[0x0B, 0x77, 0x00, 0x00]), Some("ac3-raw"));
+        assert_eq!(detect_unsupported_raw_header(&[0x7F, 0xFE, 0x80, 0x01]), Some("dts-raw"));
+        assert_eq!(
+            detect_unsupported_raw_header(&[0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA]),
+            Some("truehd-raw")
+        );
+        assert_eq!(detect_unsupported_raw_header(b"RIFF\x24\x00\x00\x00WAVE"), None);
+        assert_eq!(detect_unsupported_raw_header(b"fLaC\x00\x00\x00\x22"), None);
+    }
+
+    #[test]
+    fn extrait_canaux_aac_depuis_asc() {
+        // AAC-LC (2), 48 kHz (idx=3), stéréo (ch=2) -> 00010_001 1_0010_000 = 0x11, 0x90
+        assert_eq!(aac_channels_from_asc(&[0x11, 0x90]), Some(2));
+        // AAC-LC (2), 48 kHz (idx=3), 7.1 (ch=7) -> 00010_001 1_0111_000 = 0x11, 0xB8
+        assert_eq!(aac_channels_from_asc(&[0x11, 0xB8]), Some(8));
+        assert_eq!(aac_channels_from_asc(&[]), None);
+    }
+}

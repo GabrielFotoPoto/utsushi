@@ -23,7 +23,7 @@ use utsushi_ipc::{IpcError, Kind, Message, Peer, Role, SeekMode, Session, State,
 use crate::appcontainer::{AppContainerProfile, TokenInfo};
 use crate::failure::Failure;
 use crate::job::Job;
-use crate::launch::{self, ChildSpec, Confinement, Policies, SpawnError};
+use crate::launch::{self, ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
 use crate::pipe::DuplexPipeEnd;
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
@@ -37,6 +37,9 @@ const INBOX_LEN: usize = 128;
 const KILL_WAIT_MS: u32 = 5_000;
 /// Attente du code de sortie d'un fils dont le tube vient de se fermer.
 const EXIT_WAIT_MS: u32 = 500;
+
+/// Plafond mémoire (commit) imposé par Job Object au processus fils audio confiné (CS6, `docs/LOT-SON.md:103,160`).
+pub const AUDIO_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Le principal : son job object (C34) et les fils qu'il lance.
 #[derive(Debug)]
@@ -62,8 +65,12 @@ impl Supervisor {
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
-        let launched = launch::launch(&self.job, spec)?;
-        Self::finish_spawn(launched, peer, timeouts)
+        let memory_job = Self::maybe_audio_memory_job(peer)?;
+        let launched = match &memory_job {
+            Some(audio_job) => launch::launch(audio_job, spec)?,
+            None => launch::launch(&self.job, spec)?,
+        };
+        Self::finish_spawn(launched, memory_job, peer, timeouts)
     }
 
     /// Lance un fils avec une section mémoire partagée anonyme créée par le principal, dupliquée avec
@@ -77,13 +84,30 @@ impl Supervisor {
         capacity_bytes: u32,
         timeouts: Timeouts,
     ) -> Result<(Child, u64), SpawnError> {
-        let launched = launch::launch_with_section(&self.job, spec, section, capacity_bytes)?;
+        let memory_job = Self::maybe_audio_memory_job(peer)?;
+        let job = memory_job.as_ref().unwrap_or(&self.job);
+        let launched = launch::launch_with_section(job, spec, section, capacity_bytes)?;
         let handle_value = launched.extra_handle_value.ok_or(SpawnError::HandshakeFailed)?;
-        let child = Self::finish_spawn(launched, peer, timeouts)?;
+        let child = Self::finish_spawn(launched, memory_job, peer, timeouts)?;
         Ok((child, handle_value))
     }
 
-    fn finish_spawn(launched: launch::Launched, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
+    fn maybe_audio_memory_job(peer: Peer) -> Result<Option<Job>, SpawnError> {
+        if peer == Peer::Audio {
+            let job = Job::with_memory_limit(AUDIO_MEMORY_LIMIT_BYTES)
+                .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
+            Ok(Some(job))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn finish_spawn(
+        launched: launch::Launched,
+        memory_job: Option<Job>,
+        peer: Peer,
+        timeouts: Timeouts,
+    ) -> Result<Child, SpawnError> {
         let (events_tx, events) = mpsc::sync_channel(INBOX_LEN);
         let inbox_overflow = Arc::new(AtomicBool::new(false));
         let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
@@ -94,6 +118,7 @@ impl Supervisor {
         let mut child = Child {
             process: launched.process,
             pid: launched.pid,
+            memory_job,
             session: Session::new(peer),
             watchdog: Watchdog::new(peer, timeouts),
             events,
@@ -513,6 +538,8 @@ enum ReaderEvent {
 pub struct Child {
     process: OwnedHandle,
     pid: u32,
+    /// Job Object dédié imposant le plafond mémoire du fils audio (CS6), absent pour les profils vidéo.
+    memory_job: Option<Job>,
     session: Session,
     watchdog: Watchdog,
     events: Receiver<ReaderEvent>,
@@ -527,6 +554,16 @@ pub struct Child {
 impl Child {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Pic mémoire (commit) enregistré par le noyau Windows sur le Job Object dédié au fils
+    /// (`PeakProcessMemoryUsed` / `PeakJobMemoryUsed`, via `QueryInformationJobObject`).
+    pub fn peak_memory_bytes(&self) -> io::Result<usize> {
+        let job = self
+            .memory_job
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "aucun Job Object mémoire dédié sur ce fils"))?;
+        job.peak_memory_bytes()
     }
 
     /// Inspecte le jeton Windows du fils (CD1 : AppContainer, nombre de capacités, niveau d'intégrité).

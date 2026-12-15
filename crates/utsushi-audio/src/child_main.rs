@@ -4,6 +4,7 @@
 //! 4 confinement AppContainer `utsushi.audio` ou politiques STRICT absents (aucun repli, CS3).
 #![allow(unsafe_code)]
 
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
@@ -16,13 +17,20 @@ use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHER
 use windows::Win32::Storage::FileSystem::GetFileSizeEx;
 use windows::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
 
+use crate::decode::AudioDecoderSession;
 use crate::ring::PcmRingWriter;
 
+#[cfg(feature = "test-hooks")]
 const SAMPLE_RATE: u32 = 48_000;
+#[cfg(feature = "test-hooks")]
 const CHANNELS: u8 = 2;
+#[cfg(feature = "test-hooks")]
 const BLOCK_FRAMES: u32 = 960; // 20 ms à 48 kHz
+#[cfg(feature = "test-hooks")]
 const BLOCK_DURATION_US: i64 = 20_000;
+#[cfg(feature = "test-hooks")]
 const BLOCK_BYTES: u32 = BLOCK_FRAMES * (CHANNELS as u32) * 4;
+#[cfg(feature = "test-hooks")]
 const SYNTH_BLOCKS: u32 = 4;
 
 fn parse_ring_args_from<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(u64, u32)> {
@@ -116,7 +124,7 @@ pub fn run() -> ExitCode {
     }
 
     // 2. Réception de Open (poignée de fichier en lecture seule uniquement, C14).
-    let (mut epoch, file_handle, mut start_us) = match read_message(&mut stdin) {
+    let (mut epoch, file_handle, start_us) = match read_message(&mut stdin) {
         Ok(Some(Message::Open { epoch, file_handle, start_us })) => (epoch, file_handle, start_us),
         _ => return ExitCode::from(2),
     };
@@ -127,6 +135,161 @@ pub fn run() -> ExitCode {
     }
 
     // 3. Mappage en écriture de la section PCM anonyme créée et accordée par le principal.
+    let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
+        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
+        return ExitCode::from(3);
+    };
+    let Ok(mut ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
+        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
+        return ExitCode::from(3);
+    };
+
+    // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou MFT AAC <= 2 ch) sur la poignée RO.
+    // SAFETY : `file_handle` est une poignée de fichier RO dupliquée pour ce processus dans `Open`,
+    // validée par `is_readable_file_handle` ci-dessus ; `File` en prend possession une seule fois.
+    let file = unsafe { File::from_raw_handle(file_handle as usize as *mut _) };
+    let mut session = match AudioDecoderSession::open(file, start_us) {
+        Ok(s) => s,
+        Err(code) => {
+            let _ = write_message(&mut stdout, &Message::Error { code });
+            return ExitCode::from(3);
+        }
+    };
+
+    let init = Message::AudioRingInit(AudioRingInit {
+        epoch,
+        handle: ring.raw_handle(),
+        capacity_bytes: ring.capacity_bytes(),
+        sample_rate: session.sample_rate(),
+        channels: session.channels(),
+        decoder: session.decoder_name().to_string(),
+    });
+    if write_message(&mut stdout, &init).is_err() {
+        return ExitCode::from(2);
+    }
+
+    // 5. Production des blocs PCM décodés jusqu'à Eos, avec gestion de Seek/Stats/SelectAudioTrack.
+    loop {
+        match stream_decoded_epoch(&mut stdin, &mut stdout, &mut ring, &mut session, epoch) {
+            StreamOutcome::Eos => {
+                if write_message(&mut stdout, &Message::Eos { epoch }).is_err() {
+                    return ExitCode::from(2);
+                }
+                match wait_after_eos(&mut stdin, &mut stdout, epoch, session.bitrate_bps()) {
+                    AfterEos::Seek { new_epoch, target_us } => {
+                        if let Err(code) = session.seek(target_us) {
+                            let _ = write_message(&mut stdout, &Message::Error { code });
+                            return ExitCode::from(3);
+                        }
+                        epoch = new_epoch;
+                    }
+                    AfterEos::Done => return ExitCode::SUCCESS,
+                    AfterEos::Error => return ExitCode::from(2),
+                }
+            }
+            StreamOutcome::Seek { new_epoch, target_us } => {
+                if let Err(code) = session.seek(target_us) {
+                    let _ = write_message(&mut stdout, &Message::Error { code });
+                    return ExitCode::from(3);
+                }
+                epoch = new_epoch;
+            }
+            StreamOutcome::DecodeError(code) => {
+                let _ = write_message(&mut stdout, &Message::Error { code });
+                return ExitCode::from(3);
+            }
+            StreamOutcome::Error => return ExitCode::from(2),
+        }
+    }
+}
+
+enum StreamOutcome {
+    Eos,
+    Seek { new_epoch: u32, target_us: i64 },
+    DecodeError(ErrorCode),
+    Error,
+}
+
+enum AfterEos {
+    Seek { new_epoch: u32, target_us: i64 },
+    Done,
+    Error,
+}
+
+fn stream_decoded_epoch(
+    stdin: &mut impl io::Read,
+    stdout: &mut impl Write,
+    ring: &mut PcmRingWriter,
+    session: &mut AudioDecoderSession,
+    epoch: u32,
+) -> StreamOutcome {
+    let mut samples = Vec::new();
+    let mut write_cursor: u32 = 0;
+
+    loop {
+        let next = match session.next_block(&mut samples) {
+            Ok(Some(b)) => b,
+            Ok(None) => return StreamOutcome::Eos,
+            Err(code) => return StreamOutcome::DecodeError(code),
+        };
+        let (frames, pts_us) = next;
+        let block_bytes = match u32::try_from(samples.len().saturating_mul(4)) {
+            Ok(b) if b <= ring.capacity_bytes() => b,
+            _ => return StreamOutcome::DecodeError(ErrorCode::LimitExceeded),
+        };
+        if write_cursor.saturating_add(block_bytes) > ring.capacity_bytes() {
+            write_cursor = 0;
+        }
+        let offset_bytes = write_cursor;
+        write_cursor = write_cursor.saturating_add(block_bytes) % ring.capacity_bytes();
+
+        if ring.write_block(offset_bytes, &samples).is_err() {
+            return StreamOutcome::Error;
+        }
+        if write_message(stdout, &Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us }).is_err() {
+            return StreamOutcome::Error;
+        }
+
+        // Attend la libération du bloc (tout en répondant à Stats / SelectAudioTrack / Seek).
+        loop {
+            match read_message(stdin) {
+                Ok(Some(Message::AudioBlockRelease { epoch: rel_ep, .. })) if rel_ep == epoch => break,
+                Ok(Some(Message::Stats { epoch: st_ep })) if st_ep == epoch => {
+                    let reply =
+                        Message::StatsReply { epoch, video_bitrate_bps: 0, audio_bitrate_bps: session.bitrate_bps() };
+                    if write_message(stdout, &reply).is_err() {
+                        return StreamOutcome::Error;
+                    }
+                }
+                Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep == epoch => {}
+                Ok(Some(Message::Seek { epoch: new_epoch, target_us, .. })) => {
+                    return StreamOutcome::Seek { new_epoch, target_us };
+                }
+                _ => return StreamOutcome::Error,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn run_synth_hook() -> ExitCode {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+
+    let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
+        return ExitCode::from(2);
+    };
+    if write_message(&mut stdout, &Message::Hello { role: Role::Audio }).is_err() {
+        return ExitCode::from(2);
+    }
+    let (mut epoch, file_handle, mut start_us) = match read_message(&mut stdin) {
+        Ok(Some(Message::Open { epoch, file_handle, start_us })) => (epoch, file_handle, start_us),
+        _ => return ExitCode::from(2),
+    };
+    if !is_readable_file_handle(file_handle) {
+        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::OpenFailed });
+        return ExitCode::from(3);
+    }
     let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
@@ -146,16 +309,13 @@ pub fn run() -> ExitCode {
     if write_message(&mut stdout, &init).is_err() {
         return ExitCode::from(2);
     }
-
-    // 4. Production de blocs PCM synthétiques jusqu'à Eos, avec gestion de Seek/Stats/SelectAudioTrack.
     loop {
         match stream_synth_epoch(&mut stdin, &mut stdout, &mut ring, epoch, start_us) {
             StreamOutcome::Eos => {
                 if write_message(&mut stdout, &Message::Eos { epoch }).is_err() {
                     return ExitCode::from(2);
                 }
-                // Attend un éventuel Seek ou la fermeture du tube par le principal.
-                match wait_after_eos(&mut stdin, &mut stdout, epoch) {
+                match wait_after_eos(&mut stdin, &mut stdout, epoch, 1_536_000) {
                     AfterEos::Seek { new_epoch, target_us } => {
                         epoch = new_epoch;
                         start_us = target_us;
@@ -168,23 +328,12 @@ pub fn run() -> ExitCode {
                 epoch = new_epoch;
                 start_us = target_us;
             }
-            StreamOutcome::Error => return ExitCode::from(2),
+            StreamOutcome::DecodeError(_) | StreamOutcome::Error => return ExitCode::from(2),
         }
     }
 }
 
-enum StreamOutcome {
-    Eos,
-    Seek { new_epoch: u32, target_us: i64 },
-    Error,
-}
-
-enum AfterEos {
-    Seek { new_epoch: u32, target_us: i64 },
-    Done,
-    Error,
-}
-
+#[cfg(feature = "test-hooks")]
 fn stream_synth_epoch(
     stdin: &mut impl io::Read,
     stdout: &mut impl Write,
@@ -205,7 +354,6 @@ fn stream_synth_epoch(
         {
             return StreamOutcome::Error;
         }
-        // Attend la libération du bloc (tout en répondant à Stats / SelectAudioTrack / Seek).
         loop {
             match read_message(stdin) {
                 Ok(Some(Message::AudioBlockRelease { epoch: rel_ep, .. })) if rel_ep == epoch => break,
@@ -226,7 +374,7 @@ fn stream_synth_epoch(
     StreamOutcome::Eos
 }
 
-fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32) -> AfterEos {
+fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32, bitrate_bps: u32) -> AfterEos {
     loop {
         match read_message(stdin) {
             Ok(None) => return AfterEos::Done,
@@ -234,7 +382,7 @@ fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32
                 return AfterEos::Seek { new_epoch, target_us };
             }
             Ok(Some(Message::Stats { epoch: st_ep })) if st_ep == epoch => {
-                let reply = Message::StatsReply { epoch, video_bitrate_bps: 0, audio_bitrate_bps: 1_536_000 };
+                let reply = Message::StatsReply { epoch, video_bitrate_bps: 0, audio_bitrate_bps: bitrate_bps };
                 if write_message(stdout, &reply).is_err() {
                     return AfterEos::Error;
                 }
@@ -245,6 +393,7 @@ fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32
     }
 }
 
+#[cfg(feature = "test-hooks")]
 fn fill_sine_440(buf: &mut [f32], block_idx: u32) {
     let base_frame = block_idx * BLOCK_FRAMES;
     for frame in 0..BLOCK_FRAMES {
@@ -265,6 +414,9 @@ fn is_readable_file_handle(raw: u64) -> bool {
 #[cfg(feature = "test-hooks")]
 fn maybe_run_test_hook() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--test-synth") {
+        return Some(run_synth_hook());
+    }
     if args.len() >= 3 && args[1] == "--test-fault" {
         return Some(run_fault_hook(&args[2]));
     }

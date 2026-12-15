@@ -72,6 +72,8 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::SystemExtensionMissing => "Une extension système requise pour ce format n'est pas installée.",
         ErrorCode::UnsupportedProfile => "Ce profil vidéo n'est pas pris en charge par la carte graphique.",
         ErrorCode::DecoderFailed => "Le décodeur système n'a pas pu traiter ce flux.",
+        ErrorCode::UnsupportedAudioAc3 => "Cette version ne décode pas encore les pistes audio AC-3 et E-AC-3.",
+        ErrorCode::UnsupportedAudio => "Ce format audio n'est pas pris en charge par cette version.",
     }
 }
 

@@ -119,6 +119,10 @@ wire_enum! {
         UnsupportedProfile = 10,
         /// Échec du décodeur système / MFT, distinct d'une extension absente ou d'un média corrompu.
         DecoderFailed = 11,
+        /// Piste ou fichier audio AC-3 ou E-AC-3 (repoussé en S.2b par Q2, jamais de silence, CS5).
+        UnsupportedAudioAc3 = 12,
+        /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, ALAC, AAC > 2 canaux ; CS5).
+        UnsupportedAudio = 13,
     }
 }
 

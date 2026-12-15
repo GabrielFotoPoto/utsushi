@@ -1,0 +1,63 @@
+﻿# Génère les fixtures audio synthétiques (signaux fictifs, sans donnée réelle)
+# utilisées par crates/utsushi-audio/tests/son_s2.rs (CS4 et CS5).
+#
+# Prérequis : ffmpeg dans le PATH (testé avec ffmpeg 9.1-full_build-www.gyan.dev).
+# Usage : powershell -NoProfile -ExecutionPolicy Bypass -File crates/utsushi-audio/tests/fixtures/generate.ps1
+
+$ErrorActionPreference = "Stop"
+
+$Dir = $PSScriptRoot
+$TempWav = Join-Path $Dir "ZZ-TEST-s2-tmp.wav"
+
+function Invoke-Ffmpeg {
+    param([string[]]$Arguments)
+    & ffmpeg -hide_banner -loglevel error -y @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "ffmpeg a echoue avec le code $LASTEXITCODE : $($Arguments -join ' ')"
+    }
+}
+
+try {
+    # Signal de référence : sinus pur 440 Hz, amplitude 0.5, stéréo 48 kHz, 0.25 s (12 000 trames, 99 périodes exactes sur 90 %).
+    # Le WAV n'est pas versionné : il est généré en Rust pur dans son_s2.rs.
+    Invoke-Ffmpeg @(
+        "-f", "lavfi",
+        "-i", "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=0.25:c=stereo",
+        "-c:a", "pcm_s16le",
+        "-map_metadata", "-1",
+        $TempWav
+    )
+
+    # CS4 : formats décodés (FLAC, Vorbis, MP3 sur 0.25 s ; MP4 AAC sur 0.5 s pour dépasser le priming MDCT de 1024 trames).
+    Invoke-Ffmpeg @("-i", $TempWav, "-map_metadata", "-1", "-c:a", "flac", "-compression_level", "8", (Join-Path $Dir "ZZ-TEST-s2-sine.flac"))
+    Invoke-Ffmpeg @("-i", $TempWav, "-map_metadata", "-1", "-c:a", "libvorbis", "-q:a", "5", (Join-Path $Dir "ZZ-TEST-s2-sine.ogg"))
+    Invoke-Ffmpeg @("-i", $TempWav, "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "128k", (Join-Path $Dir "ZZ-TEST-s2-sine.mp3"))
+    Invoke-Ffmpeg @(
+        "-f", "lavfi",
+        "-i", "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=0.5:c=stereo",
+        "-map_metadata", "-1",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        (Join-Path $Dir "ZZ-TEST-s2-sine-aac.mp4")
+    )
+
+    # CS5 : formats refusés (courts, 0.1 s, signal synthétique 440 Hz).
+    $ShortSrc = "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=0.1:c=stereo"
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $ShortSrc, "-map_metadata", "-1", "-c:a", "ac3", "-b:a", "96k", "-movflags", "+faststart", (Join-Path $Dir "ZZ-TEST-s2-ac3.mp4"))
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $ShortSrc, "-map_metadata", "-1", "-c:a", "eac3", "-b:a", "96k", "-movflags", "+faststart", (Join-Path $Dir "ZZ-TEST-s2-eac3.mp4"))
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $ShortSrc, "-map_metadata", "-1", "-c:a", "libopus", "-b:a", "32k", (Join-Path $Dir "ZZ-TEST-s2-opus.ogg"))
+    Invoke-Ffmpeg @(
+        "-f", "lavfi",
+        "-i", "sine=frequency=440:sample_rate=48000:duration=0.1",
+        "-af", "pan=7.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0",
+        "-map_metadata", "-1",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        (Join-Path $Dir "ZZ-TEST-s2-aac71.mp4")
+    )
+}
+finally {
+    if (Test-Path $TempWav) {
+        Remove-Item -Force $TempWav
+    }
+}
+
+Get-ChildItem -Path $Dir -Filter "ZZ-TEST-s2-*" | Select-Object Name, Length | Format-Table -AutoSize

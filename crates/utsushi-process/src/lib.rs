@@ -43,7 +43,7 @@ pub use appx::{
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
     query_verified_appx_package, query_verified_appx_package_with_entry_hook, query_verified_hevc_appx_package,
 };
-pub use child::{Child, DemuxChild, Event, PacketChild, SendError, Supervisor};
+pub use child::{AUDIO_MEMORY_LIMIT_BYTES, Child, DemuxChild, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]

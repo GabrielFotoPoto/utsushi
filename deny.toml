@@ -31,6 +31,8 @@ allow = [
   "BSL-1.0",
   "GPL-3.0-only",
   "GPL-3.0-or-later",
+  # Symphonia (decodage audio Rust pur, acceptee le 2026-12-14 en Q1, docs/LOT-SON.md:299).
+  "MPL-2.0",
 ]
 
 # Exception stricte pour le fuzzing guide (fuzz/, hors binaire livre) : libfuzzer-sys est sous "(MIT OR Apache-2.0) AND NCSA" (LLVM).
