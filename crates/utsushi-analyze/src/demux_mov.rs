@@ -16,7 +16,8 @@ use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
-use utsushi_ipc::{Codec, ErrorCode};
+use utsushi_ipc::packet::{StreamInit, VideoPacket};
+use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
 
 use crate::isobmff::{BoxHeader, Fields, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
@@ -141,6 +142,23 @@ pub struct DemuxTrackInfo {
     pub codec_private: Vec<u8>,
 }
 
+impl DemuxTrackInfo {
+    /// Convertit la piste en message `StreamInit` du canal de paquets v1 (F.2a).
+    pub fn to_stream_init(&self, epoch: u32) -> StreamInit {
+        StreamInit {
+            epoch,
+            codec: self.codec,
+            width: self.width,
+            height: self.height,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: self.codec_private.clone(),
+        }
+    }
+}
+
 /// Paquet vidéo élémentaire produit par le démultiplexeur (aligné sur `VideoPacket` du canal F.2a).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemuxPacket {
@@ -149,6 +167,20 @@ pub struct DemuxPacket {
     pub keyframe: bool,
     pub discontinuity: bool,
     pub data: Vec<u8>,
+}
+
+impl DemuxPacket {
+    /// Convertit le paquet en `VideoPacket` du canal de paquets v1 (F.2a).
+    pub fn to_video_packet(self, epoch: u32) -> VideoPacket {
+        VideoPacket {
+            epoch,
+            pts_us: self.pts_us,
+            dts_us: Some(self.dts_us),
+            is_keyframe: self.keyframe,
+            discontinuity: self.discontinuity,
+            data: self.data,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
