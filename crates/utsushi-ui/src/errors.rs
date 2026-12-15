@@ -11,7 +11,7 @@ pub enum ErrorKind {
     Corrupt,
     /// GPU qui ne partage pas ses textures, ou autre GPU que celui du décodeur (C12, D2).
     GpuUnsuitable,
-    /// Autre conteneur ou codec : MKV, HEVC... (C11).
+    /// Autre conteneur ou codec : WebM, AVI, AV1... (C11).
     Unsupported,
     /// Fichier déplacé, renommé ou supprimé (C11).
     Missing,
@@ -109,7 +109,7 @@ impl ErrorKind {
             ),
             ErrorKind::Unsupported => (
                 "Format non pris en charge",
-                "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC).",
+                "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1).",
             ),
             ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
             ErrorKind::Denied => (

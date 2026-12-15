@@ -215,7 +215,7 @@ mod tests {
     fn given_other_files_and_folders_when_listed_then_only_supported_files_count() {
         let folder = Folder::new("filtre");
         let a = folder.file("ZZ-TEST-a.mp4");
-        folder.file("ZZ-TEST-b.mkv");
+        folder.file("ZZ-TEST-b.webm");
         folder.file("ZZ-TEST-c.txt");
         folder.file("ZZ-TEST-sans-extension");
         fs::create_dir(folder.path("ZZ-TEST-d.mp4")).expect("sous-dossier nommé comme une vidéo");
@@ -298,10 +298,12 @@ mod tests {
 
     #[test]
     fn given_untrusted_names_when_checked_then_control_characters_and_other_extensions_are_refused() {
-        for name in ["a.mp4", "A.MP4", "a b & c.Mp4", "é.mp4"] {
+        for name in ["a.mp4", "A.MP4", "a b & c.Mp4", "é.mp4", "a.mov", "A.MOV", "a.mkv", "A.MKV"] {
             assert!(is_playable_name(std::ffi::OsStr::new(name)), "{name}");
         }
-        for name in ["a.mkv", "a", "a.mp4.txt", ".mp4x", "", "a\u{85}.mp4", "a\u{7}.mp4", "a\n.mp4", "a\u{0}.mp4"] {
+        for name in
+            ["a.webm", "a.avi", "a", "a.mp4.txt", ".mp4x", "", "a\u{85}.mp4", "a\u{7}.mp4", "a\n.mp4", "a\u{0}.mp4"]
+        {
             assert!(!is_playable_name(std::ffi::OsStr::new(name)), "{name:?}");
         }
     }

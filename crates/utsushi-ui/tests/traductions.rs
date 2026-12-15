@@ -241,3 +241,43 @@ fn given_the_slint_sources_when_scanned_then_a_speed_is_never_formatted_outside_
         assert!(!source.contains("/ 100.0"), "{name} : une vitesse se met en forme par `Texts.speed-*`");
     }
 }
+
+#[test]
+fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are_announced() {
+    let french = po(Language::French);
+    let english = po(Language::English);
+
+    let dialog_fr = "Vidéos (*.mp4;*.mov;*.mkv)";
+    assert_eq!(french.get(dialog_fr).map(String::as_str), Some(dialog_fr));
+    let dialog_en = english.get(dialog_fr).expect("traduction EN du filtre dialogue");
+    assert!(dialog_en.contains("*.mp4;*.mov;*.mkv"), "filtre dialogue EN inattendu : {dialog_en}");
+
+    let hint_fr = "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC).";
+    assert_eq!(french.get(hint_fr).map(String::as_str), Some(hint_fr));
+    let hint_en = english.get(hint_fr).expect("traduction EN de empty-hint");
+    assert!(
+        hint_en.contains("MP4") && hint_en.contains("MKV") && hint_en.contains("MOV") && hint_en.contains("HEVC"),
+        "empty-hint EN inattendu : {hint_en}"
+    );
+
+    let (_, unsupported_detail) = ErrorKind::Unsupported.texts();
+    assert!(
+        unsupported_detail.contains("MP4")
+            && unsupported_detail.contains("MKV")
+            && unsupported_detail.contains("MOV")
+            && unsupported_detail.contains("HEVC"),
+        "ErrorKind::Unsupported FR inattendu : {unsupported_detail}"
+    );
+    assert!(
+        !unsupported_detail.contains("par exemple MKV"),
+        "MKV ne doit plus être cité comme exemple refusé : {unsupported_detail}"
+    );
+    let unsupported_en = english.get(unsupported_detail).expect("traduction EN de ErrorKind::Unsupported");
+    assert!(
+        unsupported_en.contains("MP4")
+            && unsupported_en.contains("MKV")
+            && unsupported_en.contains("MOV")
+            && unsupported_en.contains("HEVC"),
+        "ErrorKind::Unsupported EN inattendu : {unsupported_en}"
+    );
+}

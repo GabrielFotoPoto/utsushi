@@ -10,8 +10,8 @@ msgstr ""
 msgid "Aucun fichier ouvert"
 msgstr "Aucun fichier ouvert"
 
-msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264)."
-msgstr "Glissez un fichier vidéo ici, ou ouvrez-en un. Format lu : MP4 (H.264)."
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC)."
+msgstr "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC)."
 
 msgid "Raccourci : Ctrl+O"
 msgstr "Raccourci : Ctrl+O"
@@ -73,8 +73,8 @@ msgstr "« {} » n'est pas un temps. Saisissez mm:ss (par exemple 01:30) ou h:mm
 msgid "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}."
 msgstr "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}."
 
-msgid "Vidéos MP4 (*.mp4)"
-msgstr "Vidéos MP4 (*.mp4)"
+msgid "Vidéos (*.mp4;*.mov;*.mkv)"
+msgstr "Vidéos (*.mp4;*.mov;*.mkv)"
 
 msgid "Tous les fichiers (*.*)"
 msgstr "Tous les fichiers (*.*)"
@@ -163,8 +163,8 @@ msgstr "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de 
 msgid "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
 msgstr "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
 
-msgid "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."
-msgstr "Cette version lit les fichiers MP4 en H.264. Ce fichier est dans un autre format (par exemple MKV ou HEVC)."
+msgid "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."
+msgstr "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."
 
 msgid "Le fichier a été déplacé, renommé ou supprimé."
 msgstr "Le fichier a été déplacé, renommé ou supprimé."
