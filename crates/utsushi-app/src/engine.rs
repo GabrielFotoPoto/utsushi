@@ -166,7 +166,7 @@ pub struct Engine {
 impl Engine {
     /// Lance le fil du moteur. `sink` est appelé **depuis ce fil** pour chaque événement.
     pub fn start(config: EngineConfig, sink: impl Fn(Event) + Send + 'static) -> std::io::Result<Engine> {
-        let supervisor = Supervisor::new()?;
+        let supervisor = std::sync::Arc::new(Supervisor::new()?);
         let (commands, inbox) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("utsushi-engine".into())
@@ -441,7 +441,7 @@ type Sink = Box<dyn Fn(Event) + Send>;
 struct Worker {
     config: EngineConfig,
     sink: Sink,
-    supervisor: Supervisor,
+    supervisor: std::sync::Arc<Supervisor>,
     renderer: Option<Renderer>,
     size: (u32, u32),
     phase: Phase,
@@ -450,7 +450,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(config: EngineConfig, sink: Sink, supervisor: Supervisor) -> Worker {
+    fn new(config: EngineConfig, sink: Sink, supervisor: std::sync::Arc<Supervisor>) -> Worker {
         let size = config.window.map_or((1280, 720), |w| (w.width, w.height));
         Worker { config, sink, supervisor, renderer: None, size, phase: Phase::Idle, serial: 0, origin: Instant::now() }
     }
@@ -624,7 +624,7 @@ impl Worker {
         let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
         let audio = if has_audio_track {
             match AudioThread::spawn(
-                &self.supervisor,
+                std::sync::Arc::clone(&self.supervisor),
                 self.config.audio_exe.clone(),
                 self.config.timeouts,
                 &analysis.file,

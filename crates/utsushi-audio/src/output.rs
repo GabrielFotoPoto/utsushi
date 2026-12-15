@@ -53,6 +53,8 @@ struct SpscPcmQueue {
     /// Demande de vidage posée par le producteur et appliquée exclusivement par le consommateur.
     clear_pending: AtomicBool,
     clear_target: AtomicUsize,
+    /// Signal d'arrêt prioritaire partagé (levé dès `Drop` pour couper le son immédiatement sans verrou).
+    stopped: Arc<AtomicBool>,
     frames_played: AtomicU64,
     underruns: AtomicU64,
 }
@@ -64,7 +66,7 @@ unsafe impl Sync for SpscPcmQueue {}
 unsafe impl Send for SpscPcmQueue {}
 
 impl SpscPcmQueue {
-    fn new() -> Self {
+    fn new_with_stop(stopped: Arc<AtomicBool>) -> Self {
         let mut v = Vec::with_capacity(QUEUE_CAPACITY_SAMPLES);
         for _ in 0..QUEUE_CAPACITY_SAMPLES {
             v.push(UnsafeCell::new(0.0f32));
@@ -75,6 +77,7 @@ impl SpscPcmQueue {
             write_idx: AtomicUsize::new(0),
             clear_pending: AtomicBool::new(false),
             clear_target: AtomicUsize::new(0),
+            stopped,
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
@@ -103,6 +106,10 @@ impl SpscPcmQueue {
     /// # Safety
     /// Doit être appelé exclusivement par l'unique consommateur (`SpscConsumer`).
     unsafe fn pop_into_unchecked(&self, out: &mut [f32], channels: usize) {
+        if self.stopped.load(Ordering::Acquire) {
+            out.fill(0.0);
+            return;
+        }
         let mut read = self.read_idx.load(Ordering::Relaxed);
         let clear_target = if self.clear_pending.swap(false, Ordering::Acquire) {
             Some(self.clear_target.load(Ordering::Acquire))
@@ -155,8 +162,13 @@ pub(crate) struct SpscConsumer {
     _not_sync: PhantomData<Cell<()>>,
 }
 
+#[cfg(test)]
 pub(crate) fn spsc_channel() -> (SpscProducer, SpscConsumer) {
-    let queue = Arc::new(SpscPcmQueue::new());
+    spsc_channel_with_stop(Arc::new(AtomicBool::new(false)))
+}
+
+pub(crate) fn spsc_channel_with_stop(stopped: Arc<AtomicBool>) -> (SpscProducer, SpscConsumer) {
+    let queue = Arc::new(SpscPcmQueue::new_with_stop(stopped));
     let consumer = SpscConsumer { queue: Arc::clone(&queue), _not_sync: PhantomData };
     let producer = SpscProducer { queue, _not_sync: PhantomData };
     (producer, consumer)
@@ -190,6 +202,10 @@ impl SpscProducer {
     pub(crate) fn reattach_consumer(&mut self) -> SpscConsumer {
         assert_eq!(Arc::strong_count(&self.queue), 1, "un seul SpscConsumer autorisé à la fois");
         SpscConsumer { queue: Arc::clone(&self.queue), _not_sync: PhantomData }
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.queue.stopped.store(true, Ordering::Release);
     }
 
     pub(crate) fn queued_samples(&self) -> usize {
@@ -284,7 +300,13 @@ pub struct WasapiOutput {
 impl WasapiOutput {
     /// Ouvre le périphérique de sortie WASAPI par défaut en mode partagé (f32 stéréo à la fréquence native).
     pub fn open_default() -> Result<Self, AudioOutputError> {
-        let (producer, consumer) = spsc_channel();
+        Self::open_default_with_stop(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Comme [`Self::open_default`], mais associe un signal d'arrêt prioritaire qui coupe le son immédiatement
+    /// dans le rappel WASAPI dès qu'il passe à `true`.
+    pub fn open_default_with_stop(stop_flag: Arc<AtomicBool>) -> Result<Self, AudioOutputError> {
+        let (producer, consumer) = spsc_channel_with_stop(stop_flag);
         let device_lost = Arc::new(AtomicBool::new(false));
         let (stream, format) = build_default_stream(consumer, Arc::clone(&device_lost))?;
         Ok(Self { state: OutputState { stream: Some(stream), producer, device_lost, format, playing: false } })
@@ -346,6 +368,7 @@ impl WasapiOutput {
     }
 
     pub fn stop(&mut self) {
+        self.state.producer.mark_stopped();
         self.state.playing = false;
         self.state.stream = None;
         self.state.producer.clear();
@@ -572,5 +595,19 @@ mod tests {
         let again =
             state.check_and_recover_with(|_c, _lost| panic!("ne doit pas tenter de rouvrir")).expect("pas de perte");
         assert!(!again);
+    }
+
+    #[test]
+    fn given_stop_flag_set_when_consumer_pops_then_output_is_immediately_muted() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (mut producer, mut consumer) = spsc_channel_with_stop(Arc::clone(&stop_flag));
+        let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let block = ValidatedPcmBlock::validate(fmt, &[0.5, -0.5, 0.25, -0.25]).expect("bloc valide");
+        assert_eq!(producer.push(block), 4);
+
+        stop_flag.store(true, Ordering::Release);
+        let mut out = [1.0f32; 4];
+        consumer.pop_into(&mut out, 2);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "la sortie doit être coupée immédiatement dès le signal d'arrêt");
     }
 }

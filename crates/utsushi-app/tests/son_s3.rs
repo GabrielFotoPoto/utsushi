@@ -14,10 +14,10 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use utsushi_app::audio::AudioPipeline;
+use utsushi_app::audio::{AudioControl, AudioPipeline, AudioThread};
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
 use windows::Win32::Foundation::CloseHandle;
@@ -35,9 +35,9 @@ fn handle_measure_lock() -> &'static RwLock<()> {
     LOCK.get_or_init(|| RwLock::new(()))
 }
 
-fn supervisor() -> &'static Supervisor {
-    static SUP: OnceLock<Supervisor> = OnceLock::new();
-    SUP.get_or_init(|| Supervisor::new().expect("création Supervisor"))
+fn supervisor() -> &'static Arc<Supervisor> {
+    static SUP: OnceLock<Arc<Supervisor>> = OnceLock::new();
+    SUP.get_or_init(|| Arc::new(Supervisor::new().expect("création Supervisor")))
 }
 
 fn target_dir() -> PathBuf {
@@ -338,4 +338,107 @@ fn given_pause_longer_than_watchdog_when_resumed_then_audio_continues_playing() 
 
     drop(pipeline);
     assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+}
+
+/// Point 1 (#150) : GIVEN un fils audio qui ne répond jamais au `Hello`
+/// WHEN on ouvre via `AudioThread::spawn`
+/// THEN l'ouverture rend la main vite (< 150 ms), le fil remonte `AudioStopped` à l'échéance et aucun processus ne survit.
+#[test]
+fn given_audio_child_unresponsive_to_hello_when_opened_then_open_returns_fast_and_cleans_up() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    // Copie d'un binaire système valide (cmd.exe) qui ne parle pas le protocole IPC et ne répond jamais au Hello.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let silent_src = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    assert!(silent_src.is_file(), "cmd.exe introuvable : {}", silent_src.display());
+
+    ensure_appcontainer_profile(&AppContainerProfile::AUDIO).expect("profil AppContainer utsushi.audio");
+    let ac_dir = profile_ac_dir(&AppContainerProfile::AUDIO).expect("dossier AC utsushi.audio");
+    let file_name = format!("ZZ-TEST-s3-nohello-{}.exe", std::process::id());
+    let staged_path = ac_dir.join(&file_name);
+    fs::copy(&silent_src, &staged_path).expect("copie binaire silencieux dans dossier AC");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(staged_path.clone());
+
+    let file = File::open(audio_fixture("ZZ-TEST-s2-sine-aac.mp4")).expect("ouverture fixture AAC");
+    let timeouts = Timeouts { handshake: Duration::from_millis(300), ..Timeouts::default() };
+
+    let start = Instant::now();
+    let mut driver = AudioThread::spawn(Arc::clone(supervisor()), staged_path, timeouts, &file, 0, false)
+        .expect("AudioThread::spawn doit réussir vite");
+    assert!(
+        start.elapsed() < Duration::from_millis(150),
+        "l'ouverture avec un fils silencieux au Hello doit rendre la main vite : {:?}",
+        start.elapsed()
+    );
+
+    let deadline = Instant::now() + WAIT;
+    let mut reported = None;
+    while Instant::now() < deadline {
+        match driver.poll(&file) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(kind) => {
+                reported = Some(kind);
+                break;
+            }
+        }
+    }
+    assert_eq!(reported, Some(ErrorKind::AudioStopped));
+    drop(driver);
+    assert!(wait_no_process(&file_name, Duration::from_secs(5)), "processus silencieux survivant");
+}
+
+/// Point 2 (#150) : GIVEN 10 ouvertures et fermetures rapides en rafale de `AudioThread`
+/// WHEN des commandes sont empilées avant chaque fermeture
+/// THEN après un délai borné, plus aucun processus audio ne tourne et le nombre de poignées revient au niveau de départ.
+#[test]
+fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_returns_to_baseline() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    let staged = StagedAudioExe::stage("burst-open-close");
+    let path = audio_fixture("ZZ-TEST-s2-sine-aac.mp4");
+
+    // Chauffe COM/WASAPI/threads système + stabilisation complète avant mesure de référence.
+    {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let mut warmup =
+            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                .expect("chauffe AudioThread");
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = warmup.poll(&file);
+        drop(warmup);
+        assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus de chauffe survivant");
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let baseline = current_handle_count();
+
+    // 10 ouvertures / fermetures rapides en rafale avec commandes en file avant drop.
+    for i in 0..10 {
+        let file = File::open(&path).expect("ouverture fixture AAC");
+        let mut driver =
+            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                .expect("lancement AudioThread en rafale");
+        driver.set_paused(i % 2 == 0);
+        let _ = driver.seek(i * 50_000);
+        let _ = driver.seek((i + 1) * 50_000);
+        drop(driver);
+    }
+
+    assert!(wait_no_process(&staged.file_name, Duration::from_secs(10)), "processus audio survivant après rafale");
+
+    // Attente bornée que les fils détachés finissent de fermer leurs poignées.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = current_handle_count();
+    while after > baseline && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        after = current_handle_count();
+    }
+    let delta = i64::from(after) - i64::from(baseline);
+    assert!(
+        after <= baseline,
+        "fuite de poignées après rafale d'ouvertures/fermetures (avant={baseline}, après={after}, delta={delta})"
+    );
 }
