@@ -12,8 +12,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE,
+    HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -22,8 +22,9 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_TYPE_PIPE, GetFileType,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_NONE, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -35,6 +36,10 @@ use windows::core::{PCWSTR, PWSTR};
 
 /// Taille du tampon noyau par sens pour le canal de paquets v1 (64 Kio).
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+/// Masque minimal lecture/écriture duplex sur le tube nommé, sans `FILE_CREATE_PIPE_INSTANCE`
+/// (empêche la création d'une seconde instance même par l'utilisateur courant).
+const PIPE_CLIENT_ACCESS: u32 = (FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0) & !FILE_CREATE_PIPE_INSTANCE.0;
 
 /// Extrémité d'un tube OS duplex (`FILE_TYPE_PIPE`, `FILE_FLAG_OVERLAPPED`).
 #[derive(Debug)]
@@ -227,7 +232,7 @@ fn current_user_sid_string() -> io::Result<String> {
 /// `Authenticated Users`, ni `ALL APPLICATION PACKAGES`, ni un autre AppContainer) n'a de droit.
 fn build_current_user_only_sd() -> io::Result<(PSECURITY_DESCRIPTOR, LocalMemGuard)> {
     let user_sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;;GA;;;{user_sid})");
+    let sddl = format!("D:P(A;;0x{PIPE_CLIENT_ACCESS:08x};;;{user_sid})");
     let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY : `wide` est UTF-16 terminé par zéro ; le descripteur retourné est libéré par `LocalMemGuard`.
@@ -303,15 +308,18 @@ fn create_pipe_server(name: &str) -> io::Result<OwnedHandle> {
 
 fn open_pipe_client(name: &str) -> io::Result<OwnedHandle> {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY : ouvre l'unique instance qui vient d'être créée, en duplex overlapped.
+    // SAFETY : ouvre l'unique instance qui vient d'être créée, en duplex overlapped, avec droits
+    // minimaux (sans `FILE_CREATE_PIPE_INSTANCE`) et niveau d'emprunt d'identité limité à
+    // `SECURITY_IDENTIFICATION` (le fils AppContainer qui reçoit le serveur ne peut pas emprunter
+    // le jeton du principal pour accéder à une ressource).
     let client_raw = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
+            PIPE_CLIENT_ACCESS,
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     }
@@ -428,7 +436,7 @@ mod tests {
         use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
         use windows::Win32::Security::Authorization::{
             ConvertStringSidToSidW, GetEffectiveRightsFromAclW, GetSecurityInfo, SE_KERNEL_OBJECT, TRUSTEE_IS_SID,
-            TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+            TRUSTEE_IS_UNKNOWN, TRUSTEE_IS_USER, TRUSTEE_W,
         };
         use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, ImpersonateAnonymousToken, PSID, RevertToSelf};
         use windows::Win32::System::Threading::GetCurrentThread;
@@ -472,7 +480,32 @@ mod tests {
             assert_eq!(access, 0, "SID tiers {forbidden_sid} ne doit avoir aucun droit sur le tube (reçu {access:#x})");
         }
 
-        // 2. Tentative réelle d'ouverture par un client tiers (jeton anonyme sur thread dédié) : refus noyau.
+        // 2. Contrôle DACL pour l'utilisateur courant : pas de GA ni de FILE_CREATE_PIPE_INSTANCE.
+        {
+            use windows::Win32::Storage::FileSystem::{DELETE, FILE_CREATE_PIPE_INSTANCE, WRITE_DAC, WRITE_OWNER};
+            let current_sid_str = current_user_sid_string().expect("current_user_sid_string");
+            let wide: Vec<u16> = current_sid_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sid = PSID::default();
+            unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut sid) }.expect("ConvertStringSidToSidW(user)");
+            let _sid_guard = LocalMemGuard(HLOCAL(sid.0));
+            let trustee = TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: PWSTR(sid.0.cast()),
+                ..Default::default()
+            };
+            let mut access = 0u32;
+            let err = unsafe { GetEffectiveRightsFromAclW(dacl, &trustee, &mut access) };
+            assert_eq!(err.0, 0, "GetEffectiveRightsFromAclW(current_user)");
+            let forbidden_bits = FILE_CREATE_PIPE_INSTANCE.0 | DELETE.0 | WRITE_DAC.0 | WRITE_OWNER.0;
+            assert_eq!(
+                access & forbidden_bits,
+                0,
+                "la DACL ne doit accorder ni FILE_CREATE_PIPE_INSTANCE ni les droits GA superflus (reçu {access:#x})"
+            );
+        }
+
+        // 3. Tentative réelle d'ouverture par un client tiers (jeton anonyme sur thread dédié) : refus noyau.
         let name_clone = name.clone();
         let client_err = thread::spawn(move || {
             unsafe { ImpersonateAnonymousToken(GetCurrentThread()) }.expect("ImpersonateAnonymousToken");
@@ -535,5 +568,81 @@ mod tests {
                 "ERROR_FILE_NOT_FOUND attendu, reçu {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn duplex_pipe_limits_server_impersonation_to_identification() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BAD_IMPERSONATION_LEVEL};
+        use windows::Win32::Security::{
+            RevertToSelf, SECURITY_IMPERSONATION_LEVEL, SecurityAnonymous, SecurityIdentification,
+            TokenImpersonationLevel,
+        };
+        use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        struct RevertGuard;
+        impl Drop for RevertGuard {
+            fn drop(&mut self) {
+                let _ = unsafe { RevertToSelf() };
+            }
+        }
+
+        let (server, client) = create_duplex_pipe().expect("duplex pipe");
+        let (mut srv_r, _srv_w) = server.split().expect("split server");
+        let (_cli_r, mut cli_w) = client.split().expect("split client");
+
+        // Windows exige au moins une lecture depuis le client avant `ImpersonateNamedPipeClient`.
+        cli_w.write_all(&[0x42]).expect("client write");
+        let mut byte = [0u8; 1];
+        srv_r.read_exact(&mut byte).expect("server read");
+        assert_eq!(byte, [0x42]);
+
+        let exe_path = std::env::current_exe().expect("current_exe");
+        let srv_handle_raw = srv_r.handle.as_raw_handle() as usize;
+
+        // Exécute l'emprunt d'identité sur un thread dédié pour ne jamais contaminer le thread de test.
+        let (level, open_err) = thread::spawn(move || {
+            let _keep_client = cli_w;
+            let _keep_srv = srv_r;
+            unsafe { ImpersonateNamedPipeClient(HANDLE(srv_handle_raw as *mut _)) }
+                .expect("ImpersonateNamedPipeClient");
+            let _revert = RevertGuard;
+
+            let mut token_raw = HANDLE::default();
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token_raw) }.expect("OpenThreadToken");
+            let token = unsafe { OwnedHandle::from_raw_handle(token_raw.0) };
+
+            let mut level = SECURITY_IMPERSONATION_LEVEL::default();
+            let mut returned = 0u32;
+            unsafe {
+                GetTokenInformation(
+                    HANDLE(token.as_raw_handle()),
+                    TokenImpersonationLevel,
+                    Some((&mut level as *mut SECURITY_IMPERSONATION_LEVEL).cast()),
+                    size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                    &mut returned,
+                )
+            }
+            .expect("GetTokenInformation(TokenImpersonationLevel)");
+
+            // Un jeton de niveau Identification ne permet pas d'ouvrir une ressource locale.
+            let open_res = std::fs::File::open(&exe_path);
+            (level, open_res.err())
+        })
+        .join()
+        .expect("thread impersonation");
+
+        assert!(
+            level == SecurityIdentification || level == SecurityAnonymous,
+            "ImpersonateNamedPipeClient doit donner au plus SecurityIdentification, reçu {level:?}"
+        );
+        let err = open_err.expect("l'ouverture d'une ressource sous jeton Identification doit échouer");
+        assert!(
+            matches!(
+                err.raw_os_error(),
+                Some(code) if code == ERROR_BAD_IMPERSONATION_LEVEL.0 as i32 || code == ERROR_ACCESS_DENIED.0 as i32
+            ),
+            "ERROR_BAD_IMPERSONATION_LEVEL ou ERROR_ACCESS_DENIED attendu, reçu {err:?}"
+        );
     }
 }

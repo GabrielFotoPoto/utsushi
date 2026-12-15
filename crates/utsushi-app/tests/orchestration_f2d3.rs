@@ -338,10 +338,10 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_res
 
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
-    let delta = final_handles.saturating_sub(baseline_handles);
+    let delta = i64::from(final_handles) - i64::from(baseline_handles);
     assert_eq!(
         delta, 0,
-        "CF2d.3-1 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles})"
+        "CF2d.3-1 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
 }
 
@@ -439,10 +439,10 @@ fn cf2d3_2_given_mkv_over_handle_recycle_threshold_when_paused_then_recycles_dec
     assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close post-recyclage");
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
-    let delta = final_handles.saturating_sub(baseline_handles);
-    assert_eq!(
-        delta, 0,
-        "CF2d.3-2 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles})"
+    let delta = i64::from(final_handles) - i64::from(baseline_handles);
+    assert!(
+        delta <= 0,
+        "CF2d.3-2 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
 }
 
@@ -507,10 +507,10 @@ fn cf2d3_3_given_analyze_or_decode_killed_mid_playback_then_other_child_cleaned_
 
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
-    let delta = final_handles.saturating_sub(baseline_handles);
-    assert_eq!(
-        delta, 0,
-        "CF2d.3-3 : fuite de poignées après crashes (avant={baseline_handles}, après={final_handles})"
+    let delta = i64::from(final_handles) - i64::from(baseline_handles);
+    assert!(
+        delta <= 0,
+        "CF2d.3-3 : fuite de poignées après crashes (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
 }
 
@@ -561,10 +561,10 @@ fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zer
     assert!(wait_for_zero_children(Duration::from_secs(5)), "démultiplexeur survivant après refus decode");
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
-    let delta = final_handles.saturating_sub(baseline_handles);
+    let delta = i64::from(final_handles) - i64::from(baseline_handles);
     assert_eq!(
         delta, 0,
-        "CF2d.3-3 : fuite de poignées après refus decode post-demux (avant={baseline_handles}, après={final_handles})"
+        "CF2d.3-3 : fuite de poignées après refus decode post-demux (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
     engine.shutdown();
 }

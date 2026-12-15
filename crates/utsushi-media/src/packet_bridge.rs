@@ -49,6 +49,21 @@ struct QueuedPacket {
     received_at: Instant,
 }
 
+/// Indique si une erreur du lecteur de paquets correspond à la fermeture ou la rupture du canal
+/// par le pair (sans trame invalide reçue), distincte d'une corruption du média (CF2d.3-3).
+fn is_peer_channel_closed(err: &PacketError) -> bool {
+    matches!(
+        err,
+        PacketError::Closed
+            | PacketError::Io(
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
 fn is_counted_packet(msg: &PacketMessage) -> bool {
     matches!(msg, PacketMessage::StreamInit(_) | PacketMessage::VideoPacket(_))
 }
@@ -445,15 +460,19 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 NextAction::RetryPacket => self.retry_pending_packet()?,
                 NextAction::Packet(queued) => self.handle_packet(queued)?,
                 NextAction::PacketErr(err) => {
+                    if is_peer_channel_closed(&err) {
+                        return Err(Exit::PrincipalGone);
+                    }
                     let code = err.to_error_code();
                     self.send_packet_back(&PacketMessage::Error { code });
                     return Err(Fail::new(code, "packet read").into());
                 }
                 NextAction::PacketEof => {
-                    // Si le flux paquets se ferme avant Eos sur une époque active, on signale une erreur.
+                    // Fermeture prématurée du canal paquets sans Eos ni Cancel (pair mort / tube
+                    // fermé par l'OS avant la fin de processus) : ne pas attribuer au média (CF2d.3-3).
                     let need_eos = self.active.as_ref().is_some_and(|a| !a.eos_received);
                     if need_eos {
-                        return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before eos").into());
+                        return Err(Exit::PrincipalGone);
                     }
                 }
                 NextAction::PacketTimeout => {
@@ -521,12 +540,16 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     return Err(Fail::new(ErrorCode::Internal, "control before pool init").into());
                 }
                 NextAction::PacketErr(err) => {
+                    if is_peer_channel_closed(&err) {
+                        return Err(Exit::PrincipalGone);
+                    }
                     let code = err.to_error_code();
                     self.send_packet_back(&PacketMessage::Error { code });
                     return Err(Fail::new(code, "packet init read").into());
                 }
                 NextAction::PacketEof => {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before init").into());
+                    // Fermeture prématurée du canal paquets avant StreamInit : pair parti, pas CorruptMedia.
+                    return Err(Exit::PrincipalGone);
                 }
                 NextAction::PacketTimeout => {
                     self.send_packet_back(&PacketMessage::Error { code: ErrorCode::CorruptMedia });

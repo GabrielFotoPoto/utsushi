@@ -892,27 +892,19 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     }
 
     /// Attribue une défaillance remontée par le décodeur en mode paire confinée : si le démultiplexeur
-    /// est mort entre `poll_demux()` et la lecture de contrôle du décodeur, le décodeur a pu lire
-    /// l'EOF du tube v1 et remonter `CorruptMedia` avant que le principal ne consomme la mort du
-    /// démultiplexeur. CF2d.3-3 impose `DecoderStopped` (jamais `Corrupt`), quel que soit l'ordre.
+    /// a déjà remonté une erreur ou s'est terminé, on lui attribue l'arrêt (`DecoderStopped` en cas de
+    /// crash) sans aucune fenêtre d'attente arbitraire. La fermeture prématurée du tube v1 sans `Eos`
+    /// ni `Cancel` fait sortir le pont `utsushi-decode` sans `CorruptMedia` (`Failure::Exited`/`Lost` ->
+    /// `DecoderStopped`), même si l'EOF arrive avant que Windows ne signale la fin du processus (CF2d.3-3).
     fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
         let Some(pair) = self.packet_channel.as_mut() else {
             return Stop::Kind(map::kind_of_failure(decode_failure));
         };
-        let is_corrupt_report =
-            matches!(decode_failure, utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia));
-        let probe_wait = if is_corrupt_report { Duration::from_millis(50) } else { Duration::ZERO };
-        let deadline = Instant::now() + probe_wait;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match pair.demux.next_event(remaining) {
-                Some(ChildEvent::Failed(demux_failure)) => return Stop::Kind(map::kind_of_failure(&demux_failure)),
-                Some(ChildEvent::Message(Message::Probe(_))) => {}
-                Some(ChildEvent::Message(_)) => return Stop::Kind(ErrorKind::DecoderFault),
-                None => break,
-            }
-            if Instant::now() >= deadline {
-                break;
+        while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
+            match ev {
+                ChildEvent::Failed(demux_failure) => return Stop::Kind(map::kind_of_failure(&demux_failure)),
+                ChildEvent::Message(Message::Probe(_)) => {}
+                ChildEvent::Message(_) => return Stop::Kind(ErrorKind::DecoderFault),
             }
         }
         if pair.demux.has_exited() {
@@ -1909,10 +1901,12 @@ mod recyclage_fils_tests {
         /// Séquence d'événements retournés par `next_event` (`None` simule l'absence d'événement au 1er poll).
         responses: VecDeque<Option<ChildEvent>>,
         exited: bool,
+        waits: Vec<Duration>,
     }
 
     impl DemuxPeer for FakeDemux {
-        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+        fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+            self.waits.push(wait);
             self.responses.pop_front().flatten()
         }
 
@@ -1971,39 +1965,68 @@ mod recyclage_fils_tests {
         let mut renderer = FakeRenderer::new([], false);
         let origin = Instant::now();
 
-        // Cas A : `poll_demux()` ne voit rien (None), puis le décodeur remonte `CorruptMedia` (EOF du tube),
+        // Cas A : EOF sur le tube paquets AVANT que la fin du processus démultiplexeur ne soit visible
+        // côté OS (`exited: false`, aucun événement demux encore reçu). Le pont ferme proprement sans
+        // `CorruptMedia` (`Failure::Exited(0)` / `Failure::Lost`) -> `DecoderStopped`, sans attente arbitraire.
+        let mut play_eof_first = test_play_with_demux(
+            [ChildEvent::Failed(utsushi_process::Failure::Exited(0))],
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+        );
+        let err_eof_first = play_eof_first
+            .step_once(&mut renderer, &sink, 1, origin, Duration::ZERO)
+            .expect_err("EOF avant fin processus demux doit échouer");
+        assert_eq!(err_eof_first.kind(), ErrorKind::DecoderStopped);
+        assert!(
+            play_eof_first.packet_channel.as_ref().expect("pair").demux.waits.iter().all(|w| w.is_zero()),
+            "aucune fenêtre d'attente arbitraire autorisée"
+        );
+
+        // Cas B : `poll_demux()` ne voit rien (None), puis le décodeur remonte `CorruptMedia`,
         // et le démultiplexeur livre `Failure::Lost` juste après.
         let mut play_a = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
             FakeDemux {
                 responses: VecDeque::from([None, Some(ChildEvent::Failed(utsushi_process::Failure::Lost))]),
                 exited: true,
+                waits: Vec::new(),
             },
         );
         let err_a =
-            play_a.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("crash analyze doit échouer");
+            play_a.step_once(&mut renderer, &sink, 2, origin, Duration::ZERO).expect_err("crash analyze doit échouer");
         assert_eq!(err_a.kind(), ErrorKind::DecoderStopped);
+        assert!(
+            play_a.packet_channel.as_ref().expect("pair").demux.waits.iter().all(|w| w.is_zero()),
+            "aucune fenêtre d'attente arbitraire autorisée"
+        );
 
-        // Cas B : `poll_demux()` ne voit rien, le décodeur remonte `CorruptMedia`, et le thread lecteur
+        // Cas C : `poll_demux()` ne voit rien, le décodeur remonte `CorruptMedia`, et le thread lecteur
         // du démultiplexeur n'a même pas encore poussé son événement, mais le processus OS est déjà mort.
         let mut play_b = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: true },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: true, waits: Vec::new() },
         );
         let err_b = play_b
-            .step_once(&mut renderer, &sink, 2, origin, Duration::ZERO)
+            .step_once(&mut renderer, &sink, 3, origin, Duration::ZERO)
             .expect_err("crash analyze (processus mort sans event) doit échouer");
         assert_eq!(err_b.kind(), ErrorKind::DecoderStopped);
+        assert!(
+            play_b.packet_channel.as_ref().expect("pair").demux.waits.iter().all(|w| w.is_zero()),
+            "aucune fenêtre d'attente arbitraire autorisée"
+        );
 
-        // Cas C (contrôle négatif) : le démultiplexeur est bien vivant ; une vraie erreur `CorruptMedia`
-        // du décodeur reste bien `ErrorKind::Corrupt`.
+        // Cas D (contrôle négatif) : le démultiplexeur est bien vivant ; une vraie erreur `CorruptMedia`
+        // (trame invalide reçue) du décodeur reste bien `ErrorKind::Corrupt`, sans attente arbitraire.
         let mut play_c = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: false },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
         );
         let err_c = play_c
-            .step_once(&mut renderer, &sink, 3, origin, Duration::ZERO)
+            .step_once(&mut renderer, &sink, 4, origin, Duration::ZERO)
             .expect_err("vrai média corrompu doit échouer");
         assert_eq!(err_c.kind(), ErrorKind::Corrupt);
+        assert!(
+            play_c.packet_channel.as_ref().expect("pair").demux.waits.iter().all(|w| w.is_zero()),
+            "aucune fenêtre d'attente arbitraire autorisée"
+        );
     }
 }

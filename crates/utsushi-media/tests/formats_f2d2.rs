@@ -2267,3 +2267,130 @@ fn cf2d3_4_packet_ipc_emits_hello_and_credits_over_duplex_pipe() {
     );
     assert!(epoch2_frames > 0, "CF2d.3-4 : au moins une image attendue après Seek(2)");
 }
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d3_3_given_packet_pipe_eof_without_eos_then_bridge_exits_without_corrupt_media() {
+    use utsushi_media::decoder::Exit;
+
+    let luid = default_luid();
+
+    // Cas 1 : EOF prématuré avant StreamInit (le pair ferme le tube avant que l'OS ne signale sa fin).
+    {
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+        // Ferme le canal paquets sans Hello/StreamInit ni Eos/Cancel.
+        drop(pkt_w);
+
+        let reply = read_message(&mut reply_r).unwrap();
+        assert_eq!(reply, None, "EOF prématuré avant init ne doit pas émettre Message::Error (reçu {reply:?})");
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu avant init, reçu {res:?}");
+    }
+
+    // Cas 2 : EOF prématuré en cours de lecture après StreamInit, sans Eos ni Cancel.
+    {
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        write_packet_message(&mut pkt_w, &PacketMessage::VideoPacket(track.samples[0].clone())).unwrap();
+        let _ = pkt_w.flush();
+
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+        // Ferme le canal paquets sans Eos ni Cancel.
+        drop(pkt_w);
+
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            assert!(
+                !matches!(msg, Message::Error { .. }),
+                "EOF prématuré après StreamInit ne doit pas émettre Message::Error (reçu {msg:?})"
+            );
+        }
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu après StreamInit, reçu {res:?}");
+    }
+
+    // Cas 3 : tube cassé (`BrokenPipe`) sur le lecteur de paquets -> Exit::PrincipalGone, pas Error.
+    {
+        struct BrokenPipeReader;
+        impl std::io::Read for BrokenPipeReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+        }
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                BrokenPipeReader,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        let reply = read_message(&mut reply_r).unwrap();
+        assert_eq!(reply, None, "BrokenPipe ne doit pas émettre Message::Error (reçu {reply:?})");
+        let res = bridge.join().expect("bridge join");
+        assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu sur BrokenPipe, reçu {res:?}");
+    }
+}
