@@ -932,8 +932,11 @@ pub struct DecodedFrame {
 }
 
 /// Texture GPU NV12 décodée par la MFT, pas encore copiée dans le pool partagé (F.2d.2).
+/// Conserve `IMFSample` vivant jusqu'à la fin de la copie (`Drop` après `texture`) pour empêcher
+/// la MFT DXVA (`IMFTrackedSample`) de réutiliser la surface avant `CopySubresourceRegion`.
 pub struct RawGpuFrame {
     texture: ID3D11Texture2D,
+    _sample: IMFSample,
     subresource: u32,
     width: u32,
     height: u32,
@@ -1159,53 +1162,11 @@ impl MftDecoder {
         Ok(())
     }
 
-    /// Envoie un paquet Annex B à la MFT et collecte les textures GPU NV12 sans les copier dans le pool (F.2d.2).
-    pub fn push_packet_raw(&mut self, gpu: &Gpu, annexb: &[u8], pts_us: i64) -> Result<Vec<RawGpuFrame>, Fail> {
-        self.push_packet_inner(gpu, annexb, pts_us, false)
-    }
-
-    /// Draine les dernières textures GPU NV12 en fin de flux sans les copier dans le pool (F.2d.2).
-    pub fn drain_raw(&mut self, gpu: &Gpu) -> Result<Vec<RawGpuFrame>, Fail> {
-        self.drain_inner(gpu, false)
-    }
-
-    /// Envoie un paquet Annex B à la MFT et collecte toutes les images GPU NV12 disponibles.
-    pub fn push_packet(&mut self, gpu: &Gpu, annexb: &[u8], pts_us: i64) -> Result<Vec<DecodedFrame>, Fail> {
-        let raw_frames = self.push_packet_inner(gpu, annexb, pts_us, true)?;
-        self.copy_raw_frames_round_robin(gpu, &raw_frames)
-    }
-
-    /// Draine les dernières images en attente en fin de flux (`Eos`).
-    pub fn drain(&mut self, gpu: &Gpu) -> Result<Vec<DecodedFrame>, Fail> {
-        let raw_frames = self.drain_inner(gpu, true)?;
-        self.copy_raw_frames_round_robin(gpu, &raw_frames)
-    }
-
-    fn copy_raw_frames_round_robin(
-        &mut self,
-        gpu: &Gpu,
-        raw_frames: &[RawGpuFrame],
-    ) -> Result<Vec<DecodedFrame>, Fail> {
-        let mut frames = Vec::with_capacity(raw_frames.len());
-        for raw in raw_frames {
-            self.fence_val = self.fence_val.saturating_add(1);
-            let slot = self.slot % self.pool.len();
-            self.slot = self.slot.saturating_add(1);
-            let fence_val = self.fence_val;
-            self.copy_raw_frame(gpu, raw, slot, fence_val)?;
-            frames.push(DecodedFrame { slot, fence_val, pts_us: raw.pts_us });
-        }
-        Ok(frames)
-    }
-
-    fn push_packet_inner(
-        &mut self,
-        gpu: &Gpu,
-        annexb: &[u8],
-        pts_us: i64,
-        allow_resize: bool,
-    ) -> Result<Vec<RawGpuFrame>, Fail> {
-        let mut frames = Vec::new();
+    /// Tente d'injecter un paquet Annex B dans la MFT sans collecter les sorties (F.2d.2).
+    /// Retourne `Ok(true)` si le paquet est accepté, `Ok(false)` sur `MF_E_NOTACCEPTING`
+    /// (l'appelant doit alors extraire, copier et libérer une sortie via [`Self::pull_one_output_raw`]
+    /// avant de réessayer ce paquet).
+    pub fn try_push_input(&mut self, annexb: &[u8], pts_us: i64) -> Result<bool, Fail> {
         let len_u32 = u32::try_from(annexb.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
 
         // SAFETY : COM / Media Foundation ; la mémoire est copiée dans l'IMFMediaBuffer puis libérée avec IMFSample.
@@ -1248,59 +1209,79 @@ impl MftDecoder {
                 hresult: Some(e.code().0),
             })?;
 
-            loop {
-                let res = {
-                    let mft = self
-                        .instance
-                        .as_ref()
-                        .ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft missing"))?
-                        .mft()?;
-                    mft.ProcessInput(0, &sample, 0)
-                };
-                match res {
-                    Ok(()) => break,
-                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
-                    }
-                    Err(e) => {
-                        return Err(Fail {
-                            code: ErrorCode::DecoderFailed,
-                            at: "ProcessInput",
-                            hresult: Some(e.code().0),
-                        });
-                    }
-                }
+            let mft =
+                self.instance.as_ref().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft missing"))?.mft()?;
+            match mft.ProcessInput(0, &sample, 0) {
+                Ok(()) => Ok(true),
+                Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),
+                Err(e) => Err(Fail { code: ErrorCode::DecoderFailed, at: "ProcessInput", hresult: Some(e.code().0) }),
             }
-            self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
         }
-        Ok(frames)
     }
 
-    fn drain_inner(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Vec<RawGpuFrame>, Fail> {
-        let mut frames = Vec::new();
+    /// Signale la fin du flux et demande le drainage à la MFT (F.2d.2) ; les images restantes
+    /// s'extraient une par une via [`Self::pull_one_output_raw`].
+    pub fn begin_drain(&mut self) -> Result<(), Fail> {
         // SAFETY : COM / Media Foundation sur instance active.
         unsafe {
-            {
-                let mft =
-                    self.instance.as_ref().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft missing"))?.mft()?;
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).map_err(|e| Fail {
-                    code: ErrorCode::DecoderFailed,
-                    at: "COMMAND_DRAIN",
-                    hresult: Some(e.code().0),
-                })?;
-            }
-            self.collect_outputs_raw(gpu, &mut frames, allow_resize)?;
+            let mft =
+                self.instance.as_ref().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft missing"))?.mft()?;
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).map_err(|e| Fail {
+                code: ErrorCode::DecoderFailed,
+                at: "COMMAND_DRAIN",
+                hresult: Some(e.code().0),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Extrait au plus UNE [`RawGpuFrame`] disponible depuis la MFT (F.2d.2).
+    /// Retourne `Ok(None)` sur `MF_E_TRANSFORM_NEED_MORE_INPUT`.
+    /// L'appelant doit copier et libérer la `RawGpuFrame` (et son `IMFSample`) avant tout nouvel appel
+    /// à `ProcessOutput` ou `ProcessInput` pour ne jamais bloquer le pool DXVA (`IMFTrackedSample`).
+    pub fn pull_one_output_raw(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Option<RawGpuFrame>, Fail> {
+        // SAFETY : COM / Media Foundation sur instance active.
+        unsafe { self.pull_one_output_inner(gpu, allow_resize) }
+    }
+
+    /// Envoie un paquet Annex B à la MFT et collecte toutes les images GPU NV12 disponibles.
+    pub fn push_packet(&mut self, gpu: &Gpu, annexb: &[u8], pts_us: i64) -> Result<Vec<DecodedFrame>, Fail> {
+        let mut frames = Vec::new();
+        while !self.try_push_input(annexb, pts_us)? {
+            let Some(raw) = self.pull_one_output_raw(gpu, true)? else {
+                return Err(Fail::new(ErrorCode::DecoderFailed, "mft not accepting without output"));
+            };
+            frames.push(self.copy_one_round_robin(gpu, raw)?);
+        }
+        while let Some(raw) = self.pull_one_output_raw(gpu, true)? {
+            frames.push(self.copy_one_round_robin(gpu, raw)?);
         }
         Ok(frames)
     }
 
-    unsafe fn collect_outputs_raw(
-        &mut self,
-        gpu: &Gpu,
-        out: &mut Vec<RawGpuFrame>,
-        allow_resize: bool,
-    ) -> Result<(), Fail> {
+    /// Draine les dernières images en attente en fin de flux (`Eos`).
+    pub fn drain(&mut self, gpu: &Gpu) -> Result<Vec<DecodedFrame>, Fail> {
+        self.begin_drain()?;
+        let mut frames = Vec::new();
+        while let Some(raw) = self.pull_one_output_raw(gpu, true)? {
+            frames.push(self.copy_one_round_robin(gpu, raw)?);
+        }
+        Ok(frames)
+    }
+
+    fn copy_one_round_robin(&mut self, gpu: &Gpu, raw: RawGpuFrame) -> Result<DecodedFrame, Fail> {
+        self.fence_val = self.fence_val.saturating_add(1);
+        let slot = self.slot % self.pool.len();
+        self.slot = self.slot.saturating_add(1);
+        let fence_val = self.fence_val;
+        self.copy_raw_frame(gpu, &raw, slot, fence_val)?;
+        let pts_us = raw.pts_us;
+        // `raw` (et son `IMFSample`) est libéré ici dès la copie GPU soumise.
+        Ok(DecodedFrame { slot, fence_val, pts_us })
+    }
+
+    unsafe fn pull_one_output_inner(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Option<RawGpuFrame>, Fail> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -1322,11 +1303,11 @@ impl MftDecoder {
             match res {
                 Ok(()) => {
                     if let Some(sample) = sample {
-                        let frame = unsafe { self.verify_gpu_sample(&sample)? };
-                        out.push(frame);
+                        let frame = unsafe { self.verify_gpu_sample(sample)? };
+                        return Ok(Some(frame));
                     }
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     let (new_w, new_h) = {
                         let mft = self
@@ -1357,53 +1338,57 @@ impl MftDecoder {
                 }
             }
         }
-        Ok(())
     }
 
-    /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2).
-    unsafe fn verify_gpu_sample(&self, sample: &IMFSample) -> Result<RawGpuFrame, Fail> {
-        let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
-        let pts_us = pts_hns / 10;
+    /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2)
+    /// et conserve `IMFSample` vivant dans `RawGpuFrame` jusqu'après la copie.
+    unsafe fn verify_gpu_sample(&self, sample: IMFSample) -> Result<RawGpuFrame, Fail> {
+        unsafe { verify_gpu_sample_dims(sample, self.width, self.height) }
+    }
+}
 
-        let buffer = unsafe {
-            sample.GetBufferByIndex(0).map_err(|e| Fail {
-                code: ErrorCode::DecoderFailed,
-                at: "GetBufferByIndex",
-                hresult: Some(e.code().0),
-            })?
-        };
-        let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|e| Fail {
+unsafe fn verify_gpu_sample_dims(sample: IMFSample, max_w: u32, max_h: u32) -> Result<RawGpuFrame, Fail> {
+    let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
+    let pts_us = pts_hns / 10;
+
+    let buffer = unsafe {
+        sample.GetBufferByIndex(0).map_err(|e| Fail {
+            code: ErrorCode::DecoderFailed,
+            at: "GetBufferByIndex",
+            hresult: Some(e.code().0),
+        })?
+    };
+    let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|e| Fail {
+        code: ErrorCode::UnsupportedProfile,
+        at: "no IMFDXGIBuffer (D2)",
+        hresult: Some(e.code().0),
+    })?;
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).map_err(|e| Fail {
             code: ErrorCode::UnsupportedProfile,
-            at: "no IMFDXGIBuffer (D2)",
+            at: "GetResource",
             hresult: Some(e.code().0),
         })?;
-        let mut raw = std::ptr::null_mut();
-        unsafe {
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).map_err(|e| Fail {
-                code: ErrorCode::UnsupportedProfile,
-                at: "GetResource",
-                hresult: Some(e.code().0),
-            })?;
-        }
-        let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
-        let subresource = unsafe {
-            dxgi.GetSubresourceIndex().map_err(|e| Fail {
-                code: ErrorCode::DecoderFailed,
-                at: "GetSubresourceIndex",
-                hresult: Some(e.code().0),
-            })?
-        };
-
-        let mut desc = Default::default();
-        unsafe { texture.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_NV12 {
-            return Err(Fail::new(ErrorCode::UnsupportedProfile, "non-NV12 output"));
-        }
-
-        let copy_w = self.width.min(desc.Width);
-        let copy_h = self.height.min(desc.Height);
-        Ok(RawGpuFrame { texture, subresource, width: copy_w, height: copy_h, pts_us })
     }
+    let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+    let subresource = unsafe {
+        dxgi.GetSubresourceIndex().map_err(|e| Fail {
+            code: ErrorCode::DecoderFailed,
+            at: "GetSubresourceIndex",
+            hresult: Some(e.code().0),
+        })?
+    };
+
+    let mut desc = Default::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    if desc.Format != DXGI_FORMAT_NV12 {
+        return Err(Fail::new(ErrorCode::UnsupportedProfile, "non-NV12 output"));
+    }
+
+    let copy_w = max_w.min(desc.Width);
+    let copy_h = max_h.min(desc.Height);
+    Ok(RawGpuFrame { texture, _sample: sample, subresource, width: copy_w, height: copy_h, pts_us })
 }
 
 fn wide_null_terminated(path: &Path) -> Vec<u16> {
@@ -2139,5 +2124,83 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_gpu_frame_keeps_mf_sample_alive_until_drop() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Media::MediaFoundation::MFCreateDXGISurfaceBuffer;
+        use windows::core::IUnknown;
+
+        let _rt = crate::Runtime::start().expect("MF runtime");
+        // SAFETY : création d'un périphérique D3D11 WARP + texture NV12 16x16 + IMFSample de test.
+        unsafe {
+            let mut dev: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .expect("D3D11 WARP device");
+            let dev = dev.expect("device");
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 16,
+                Height: 16,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut tex)).expect("NV12 texture");
+            let tex = tex.expect("tex");
+
+            let tex_unk: IUnknown = tex.cast().expect("IUnknown");
+            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex_unk, 0, false)
+                .expect("MFCreateDXGISurfaceBuffer");
+            let sample = MFCreateSample().expect("MFCreateSample");
+            sample.AddBuffer(&buf).expect("AddBuffer");
+            sample.SetSampleTime(123_450).expect("SetSampleTime");
+
+            let sample_probe: IUnknown = sample.cast().expect("sample IUnknown");
+            let refcount = |u: &IUnknown| -> u32 {
+                // AddRef + Release sur un pointeur COM valide renvoie le compteur courant.
+                let vtbl = u.vtable();
+                let raw = u.as_raw();
+                let _ = (vtbl.AddRef)(raw);
+                (vtbl.Release)(raw)
+            };
+
+            let before = refcount(&sample_probe);
+            let frame = verify_gpu_sample_dims(sample, 16, 16).expect("verify_gpu_sample_dims");
+            assert_eq!(frame.pts_us, 12_345);
+            let during = refcount(&sample_probe);
+            assert!(
+                during >= before,
+                "RawGpuFrame doit conserver la référence IMFSample (avant={before}, pendant={during})"
+            );
+            drop(frame);
+            let after = refcount(&sample_probe);
+            assert_eq!(
+                after,
+                during - 1,
+                "le Drop de RawGpuFrame doit libérer exactement sa référence IMFSample (pendant={during}, après={after})"
+            );
+        }
     }
 }

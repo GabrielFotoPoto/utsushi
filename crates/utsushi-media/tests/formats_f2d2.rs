@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use commun::{WAIT, default_luid, video};
 use utsushi_ipc::packet::{
-    PACKET_MAGIC, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message, write_packet_message,
+    MAX_PACKET_QUEUE_ITEMS, PACKET_MAGIC, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message,
+    write_packet_message,
 };
 use utsushi_ipc::{
     Codec, ColorMatrix, ErrorCode, Message, PixelFormat, Role, Rotation, SeekMode, read_message, write_message,
@@ -328,7 +329,93 @@ fn find_box(data: &[u8], fourcc: &[u8; 4]) -> Option<(usize, usize)> {
     None
 }
 
-fn extract_mp4_video_track(path: &PathBuf, codec: Codec, epoch: u32) -> ExtractedTrack {
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn generate_ffmpeg_mp4(codec: Codec, label: &str) -> TempFileGuard {
+    let path = std::env::temp_dir().join(format!("ZZ-TEST-f2d2-{label}-{}.mp4", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=30:duration=6",
+    ]);
+    match codec {
+        Codec::H264 => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-profile:v",
+                "main",
+                "-bf",
+                "2",
+                "-g",
+                "30",
+                "-keyint_min",
+                "30",
+                "-sc_threshold",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        Codec::Hevc => {
+            cmd.args([
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "open-gop=1:keyint=30:min-keyint=30:bframes=2:scenecut=0:log-level=error",
+                "-tag:v",
+                "hvc1",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        _ => unreachable!(),
+    }
+    cmd.args(["-f", "mp4"]).arg(&path);
+    let status = cmd.status().expect("ffmpeg requis pour générer le flux synthétique F.2d.2");
+    assert!(status.success(), "échec génération ffmpeg {label}");
+    TempFileGuard(path)
+}
+
+fn packet_contains_hevc_nal(data: &[u8], nal_length_size: usize, target_nal_type: u8) -> bool {
+    let mut pos = 0usize;
+    while pos + nal_length_size <= data.len() {
+        let nal_len = match nal_length_size {
+            1 => usize::from(data[pos]),
+            2 => usize::from(u16::from_be_bytes([data[pos], data[pos + 1]])),
+            4 => u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize,
+            _ => return false,
+        };
+        pos += nal_length_size;
+        if pos + nal_len > data.len() {
+            return false;
+        }
+        if nal_len >= 2 && hevc_nal_unit_type(&data[pos..pos + nal_len]) == Some(target_nal_type) {
+            return true;
+        }
+        pos += nal_len;
+    }
+    false
+}
+
+fn extract_mp4_video_track(path: &PathBuf, codec: Codec, epoch: u32, require_ctts: bool) -> ExtractedTrack {
     let data = fs::read(path).expect("lecture mp4 synthétique");
     let (moov_s, moov_e) = find_box(&data, b"moov").expect("moov");
     let moov = &data[moov_s..moov_e];
@@ -378,9 +465,14 @@ fn extract_mp4_video_track(path: &PathBuf, codec: Codec, epoch: u32) -> Extracte
         }
     }
 
-    // ctts (optionnel, B-frames)
+    // ctts (obligatoire pour les tests H.264 avec B-frames, optionnel pour les vidéos synthétiques MF)
     let mut cts_offsets: Vec<i64> = vec![0; deltas.len()];
-    if let Some((ctts_s, ctts_e)) = find_box(stbl, b"ctts") {
+    let ctts_box = if require_ctts {
+        Some(find_box(stbl, b"ctts").expect("ctts obligatoire dans le test H.264 (B-frames)"))
+    } else {
+        find_box(stbl, b"ctts")
+    };
+    if let Some((ctts_s, ctts_e)) = ctts_box {
         let ctts = &stbl[ctts_s..ctts_e];
         let version = ctts[0];
         let count = u32::from_be_bytes(ctts[4..8].try_into().unwrap()) as usize;
@@ -397,6 +489,9 @@ fn extract_mp4_video_track(path: &PathBuf, codec: Codec, epoch: u32) -> Extracte
                 idx += 1;
             }
         }
+    }
+    if require_ctts {
+        assert!(cts_offsets.iter().any(|&o| o != 0), "ctts présent mais aucun décalage non nul (B-frames attendues)");
     }
 
     // stsz
@@ -559,11 +654,14 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
     ensure_mf_runtime();
     let luid = default_luid();
 
-    // Vidéo synthétique H.264 de 6 secondes (180 images à 30 ips) pour tester Seek Precise à 5 s.
-    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 180);
-    let path = video(spec);
-    let track = extract_mp4_video_track(&path, Codec::H264, 1);
+    // Vidéo synthétique H.264 de 6 secondes avec vraies B-frames (ctts obligatoire, PTS != DTS).
+    let mp4 = generate_ffmpeg_mp4(Codec::H264, "h264-bframes");
+    let track = extract_mp4_video_track(&mp4.0, Codec::H264, 1, true);
     assert!(track.samples.len() >= 150);
+    assert!(
+        track.samples.iter().any(|p| p.dts_us.is_some_and(|d| d != p.pts_us)),
+        "le flux H.264 doit contenir des B-frames (PTS != DTS)"
+    );
 
     let staged = StagedDecodeBin::stage("h264-bridge");
     // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
@@ -582,15 +680,10 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
         drop(pipe_read_file);
 
         // Producteur de paquets v1 dans un thread dédié :
-        // - Époque 1 : premières 20 images puis attente de l'étape suivante
+        // - Époque 1 : 20 premières images, puis 20 suivantes sur signal 1 pour Step 2
         // - Époque 2 (Seek Precise à 5 s) : depuis la keyframe <= 5 s jusqu'à la fin
         // - Époque 3 (Seek Keyframe à 2 s) : depuis la keyframe <= 2 s jusqu'à Eos
         let (sig_tx, sig_rx) = std::sync::mpsc::channel::<u32>();
-        let (pace_tx, pace_rx) = std::sync::mpsc::sync_channel::<()>(32);
-        // Crédit initial de 32 paquets (<= MAX_PACKET_QUEUE_ITEMS = 64).
-        for _ in 0..32 {
-            let _ = pace_tx.try_send(());
-        }
         let track_clone_priv = track.codec_private.clone();
         let samples = track.samples.clone();
         let (w, h) = (track.width, track.height);
@@ -609,10 +702,15 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
                     codec_private: track_clone_priv.clone(),
                 })
             };
-            // Époque 1 : envoie 30 paquets
+            // Époque 1 : envoie 20 paquets initiaux puis 20 paquets pour Step 2 (déterministe, sans course).
             write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
-            for pkt in samples.iter().take(30) {
-                let _ = pace_rx.recv();
+            for pkt in samples.iter().take(20) {
+                write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+            }
+            pipe_writer.flush().unwrap();
+
+            assert_eq!(sig_rx.recv().unwrap(), 1);
+            for pkt in samples.iter().skip(20).take(20) {
                 write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
             }
             pipe_writer.flush().unwrap();
@@ -646,7 +744,6 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
             write_packet_message(&mut pipe_writer, &PacketMessage::Eos { epoch: 3 }).unwrap();
             pipe_writer.flush().unwrap();
         });
-        let _ = pace_tx;
 
         // 1. PoolInit NV12 valide
         let pool_init = match next_message(&mut child) {
@@ -704,6 +801,7 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
                 other => panic!("FrameReady en transit attendu, reçu {other:?}"),
             }
         }
+        sig_tx.send(1).unwrap();
         child.send(Message::Step { epoch: 1 }).expect("Step 2");
         let step_pts = match next_message(&mut child) {
             Message::FrameReady { epoch: 1, slot, fence_val, pts_us } => {
@@ -793,12 +891,28 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
         return;
     };
 
-    let spec = Spec::new(VideoCodec::Hevc, 320, 240, 30, 180);
-    let path = video(spec);
-    let track = extract_mp4_video_track(&path, Codec::Hevc, 1);
+    let mp4 = generate_ffmpeg_mp4(Codec::Hevc, "hevc-open-gop");
+    let track = extract_mp4_video_track(&mp4.0, Codec::Hevc, 1, false);
+    let hevc_cfg = CodecConfig::parse(Codec::Hevc, &track.codec_private).expect("hvcC");
+    let cra_5s = track
+        .samples
+        .iter()
+        .rposition(|p| {
+            p.pts_us <= 5_000_000 && packet_contains_hevc_nal(&p.data, hevc_cfg.nal_length_size, HEVC_NAL_CRA_NUT)
+        })
+        .expect("le flux HEVC open-GOP doit contenir un CRA (NAL 21) à <= 5 s");
+    assert!(
+        packet_contains_hevc_nal(&track.samples[cra_5s].data, hevc_cfg.nal_length_size, HEVC_NAL_CRA_NUT),
+        "l'image clé sélectionnée pour le seek HEVC doit être un CRA (NAL 21)"
+    );
 
     let staged = StagedDecodeBin::stage("hevc-open-gop");
-    let _ = shared_supervisor();
+    // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
+    {
+        let mut warmup = spawn_confined_bridge(&staged, luid, Some(&hevc_pkg.install_dir));
+        warmup.stop();
+        thread::sleep(Duration::from_millis(50));
+    }
     let handles_before = current_handle_count();
 
     {
@@ -835,20 +949,19 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
             }
             pipe_writer.flush().unwrap();
 
-            // Époque 2 : Seek Precise à 5 s avec trames RASL_N / RASL_R injectées après discontinuité
+            // Époque 2 : Seek Precise à 5 s sur un vrai CRA (NAL 21) suivi de trames RASL_N / RASL_R
             // (filtrées avant la MFT par HevcOpenGopFilter sans inversion PTS ni faux CorruptMedia).
             assert_eq!(sig_rx.recv().unwrap(), 2);
             write_packet_message(&mut pipe_writer, &make_init(2)).unwrap();
-            let kf_5s = samples.iter().rposition(|p| p.is_keyframe && p.pts_us <= 5_000_000).unwrap_or(0);
-            let mut first = samples[kf_5s].clone();
+            let mut first = samples[cra_5s].clone();
             first.epoch = 2;
+            first.is_keyframe = true;
             first.discontinuity = true;
             let kf_pts = first.pts_us;
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(first)).unwrap();
 
-            // Deux trames RASL (NAL 8 et 9) à PTS antérieurs à `kf_pts` juste après discontinuité.
-            for (idx, (nal_t, dt)) in
-                [(HEVC_NAL_RASL_N, -66_666i64), (HEVC_NAL_RASL_R, -33_333i64)].into_iter().enumerate()
-            {
+            // Deux trames RASL (NAL 8 et 9) à PTS antérieurs à `kf_pts` juste après le CRA.
+            for (nal_t, dt) in [(HEVC_NAL_RASL_N, -66_666i64), (HEVC_NAL_RASL_R, -33_333i64)] {
                 write_packet_message(
                     &mut pipe_writer,
                     &PacketMessage::VideoPacket(VideoPacket {
@@ -856,18 +969,15 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
                         pts_us: (kf_pts + dt).max(0),
                         dts_us: Some(kf_pts),
                         is_keyframe: false,
-                        discontinuity: idx == 0,
+                        discontinuity: false,
                         data: make_hevc_nalu(nal_t, &[0xDE, 0xAD, 0xBE, 0xEF]),
                     }),
                 )
                 .unwrap();
             }
 
-            first.discontinuity = false;
-            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(first)).unwrap();
-
             // Suite du flux jusqu'à Eos (rythmé pour rester sous MAX_PACKET_QUEUE_ITEMS = 64 sans canal crédit)
-            for (i, pkt) in samples[kf_5s + 1..].iter().enumerate() {
+            for (i, pkt) in samples[cra_5s + 1..].iter().enumerate() {
                 if i % 8 == 0 {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -939,8 +1049,8 @@ fn cf2d2_1_given_bridge_with_credit_pipe_when_streaming_then_emits_valid_v1_cred
     ensure_mf_runtime();
     let luid = default_luid();
 
-    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 15);
-    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1);
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
 
     let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
     let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
@@ -1159,4 +1269,393 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
         handles_after <= handles_before,
         "fuite de poignées sur canal hostile : avant={handles_before}, après={handles_after}"
     );
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_1_given_confined_packet_ipc_in_step_pause_when_queue_saturates_then_immediate_limit_exceeded() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+    let staged = StagedDecodeBin::stage("step-saturation");
+    let _ = shared_supervisor();
+
+    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 saturation");
+    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+    let mut child = spawn_confined_bridge(&staged, luid, None);
+    child.open(&pipe_read_file, 1, 0).expect("Open");
+    drop(pipe_read_file);
+
+    let (flood_tx, flood_rx) = std::sync::mpsc::channel::<()>();
+    let priv_bytes = track.codec_private.clone();
+    let samples = track.samples.clone();
+    let (w, h) = (track.width, track.height);
+    let producer = thread::spawn(move || {
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pipe_writer,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: priv_bytes,
+            }),
+        )
+        .unwrap();
+        // Envoie assez de paquets pour remplir la latence MFT et obtenir PoolInit + 1 image.
+        for pkt in samples.iter().take(20) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        // Attend que le principal passe en Step (budget = 0, lecture suspendue), puis sature la file.
+        if flood_rx.recv().is_err() {
+            return;
+        }
+        let template = samples[0].clone();
+        for i in 0..(MAX_PACKET_QUEUE_ITEMS + 16) {
+            let mut pkt = template.clone();
+            pkt.pts_us = (i as i64 + 10) * 33_333;
+            pkt.dts_us = Some(pkt.pts_us);
+            pkt.is_keyframe = false;
+            pkt.discontinuity = false;
+            if write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt)).is_err() {
+                break;
+            }
+        }
+        let _ = pipe_writer.flush();
+    });
+
+    match next_message(&mut child) {
+        Message::PoolInit(_) => {}
+        other => panic!("PoolInit attendu, reçu {other:?}"),
+    }
+
+    // Passe en mode Step : consomme 1 image puis budget = Some(0) (lecture suspendue).
+    child.send(Message::Step { epoch: 1 }).expect("Step");
+    match next_message(&mut child) {
+        Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
+            child.fence_signaled(fence_val);
+            child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+        }
+        other => panic!("FrameReady attendu après Step, reçu {other:?}"),
+    }
+
+    // Sature la file pendant la pause Step : erreur LimitExceeded attendue immédiatement (< 3 s).
+    flood_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_limit = false;
+    while Instant::now() < deadline {
+        if let Some(ev) = child.next_event(Duration::from_millis(200)) {
+            match ev {
+                Event::Failed(Failure::Reported(ErrorCode::LimitExceeded)) => {
+                    got_limit = true;
+                    break;
+                }
+                Event::Message(Message::FrameReady { .. }) => {
+                    // Une image déjà en vol avant le Step peut arriver ; on continue jusqu'à la faute.
+                }
+                other => panic!("Failure::Reported(LimitExceeded) attendu, reçu {other:?}"),
+            }
+        }
+    }
+    assert!(got_limit, "saturation pendant Step doit produire immédiatement ErrorCode::LimitExceeded");
+    child.stop();
+    let _ = producer.join();
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_1_given_stream_init_before_seek_v3_when_bridged_then_buffered_and_resumes_cleanly() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 180);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+    let staged = StagedDecodeBin::stage("stream-init-before-seek");
+    let _ = shared_supervisor();
+
+    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 order");
+    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+    let mut child = spawn_confined_bridge(&staged, luid, None);
+    child.open(&pipe_read_file, 1, 0).expect("Open");
+    drop(pipe_read_file);
+
+    let (send_e2_tx, send_e2_rx) = std::sync::mpsc::channel::<()>();
+    let (e2_sent_tx, e2_sent_rx) = std::sync::mpsc::channel::<()>();
+    let priv_bytes = track.codec_private.clone();
+    let samples = track.samples.clone();
+    let (w, h) = (track.width, track.height);
+    let producer = thread::spawn(move || {
+        let make_init = |epoch| {
+            PacketMessage::StreamInit(StreamInit {
+                epoch,
+                codec: Codec::H264,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: priv_bytes.clone(),
+            })
+        };
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+        for pkt in samples.iter().take(20) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        // Attend que l'époque 1 ait consommé et libéré ses images, puis envoie StreamInit(2) AVANT Seek(2) v3.
+        send_e2_rx.recv().unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(2)).unwrap();
+        pipe_writer.flush().unwrap();
+        e2_sent_tx.send(()).unwrap();
+
+        // Attend que Seek(2) soit émis, puis envoie les paquets époque 2 jusqu'à Eos.
+        send_e2_rx.recv().unwrap();
+        let kf_5s = samples.iter().rposition(|p| p.is_keyframe && p.pts_us <= 5_000_000).unwrap_or(0);
+        for (i, pkt) in samples[kf_5s..].iter().enumerate() {
+            if i % 8 == 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut p = pkt.clone();
+            p.epoch = 2;
+            p.discontinuity = i == 0;
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(p)).unwrap();
+        }
+        write_packet_message(&mut pipe_writer, &PacketMessage::Eos { epoch: 2 }).unwrap();
+        pipe_writer.flush().unwrap();
+    });
+
+    match next_message(&mut child) {
+        Message::PoolInit(_) => {}
+        other => panic!("PoolInit attendu, reçu {other:?}"),
+    }
+    // Consomme et libère toutes les images prêtes en époque 1 pour que can_pull_packet() soit vrai.
+    let mut got_e1 = false;
+    loop {
+        match child.next_event(Duration::from_millis(100)) {
+            Some(Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. })) => {
+                got_e1 = true;
+                child.fence_signaled(fence_val);
+                child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+            }
+            None if got_e1 => break,
+            None => continue,
+            Some(other) => panic!("FrameReady époque 1 attendu, reçu {other:?}"),
+        }
+    }
+
+    // Impose l'arrivée de StreamInit(2) sur v1 AVANT l'envoi de Seek(2) sur v3.
+    send_e2_tx.send(()).unwrap();
+    e2_sent_rx.recv().unwrap();
+    thread::sleep(Duration::from_millis(150));
+
+    child.seek(2, SeekMode::Precise, 5_000_000).expect("Seek 2");
+    send_e2_tx.send(()).unwrap();
+    let mut got_frame_e2 = false;
+    loop {
+        match next_message(&mut child) {
+            Message::FrameReady { epoch: 2, slot, fence_val, pts_us } => {
+                assert!(pts_us >= 5_000_000, "pts >= 5 s attendu, eu {pts_us}");
+                got_frame_e2 = true;
+                child.fence_signaled(fence_val);
+                child.send(Message::FrameRelease { epoch: 2, slot, fence_val }).expect("FrameRelease");
+            }
+            Message::Eos { epoch: 2 } => break,
+            other => panic!("FrameReady ou Eos époque 2 attendu, reçu {other:?}"),
+        }
+    }
+    assert!(got_frame_e2, "au moins une image époque 2 doit être livrée après StreamInit avant Seek");
+    child.stop();
+    producer.join().expect("producer join");
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_2_given_hostile_future_epoch_without_seek_when_bridged_then_corrupt_media() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+    let staged = StagedDecodeBin::stage("hostile-future-epoch");
+    let _ = shared_supervisor();
+
+    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 future epoch");
+    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+    let mut child = spawn_confined_bridge(&staged, luid, None);
+    child.open(&pipe_read_file, 1, 0).expect("Open");
+    drop(pipe_read_file);
+
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<()>();
+    let priv_bytes = track.codec_private.clone();
+    let samples = track.samples.clone();
+    let (w, h) = (track.width, track.height);
+    let producer = thread::spawn(move || {
+        let make_init = |epoch| {
+            PacketMessage::StreamInit(StreamInit {
+                epoch,
+                codec: Codec::H264,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: priv_bytes.clone(),
+            })
+        };
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+        for pkt in samples.iter().take(20) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        // Envoie StreamInit(99) alors qu'aucun Seek(99) ne viendra jamais, et garde le tube ouvert.
+        send_rx.recv().unwrap();
+        let _ = write_packet_message(&mut pipe_writer, &make_init(99));
+        let _ = pipe_writer.flush();
+        let _ = send_rx.recv();
+    });
+
+    match next_message(&mut child) {
+        Message::PoolInit(_) => {}
+        other => panic!("PoolInit attendu, reçu {other:?}"),
+    }
+    match next_message(&mut child) {
+        Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
+            child.fence_signaled(fence_val);
+            child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+        }
+        other => panic!("FrameReady époque 1 attendu, reçu {other:?}"),
+    }
+
+    send_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_corrupt = false;
+    while Instant::now() < deadline {
+        if let Some(ev) = child.next_event(Duration::from_millis(250)) {
+            match ev {
+                Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                    got_corrupt = true;
+                    break;
+                }
+                Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
+                    child.fence_signaled(fence_val);
+                    let _ = child.send(Message::FrameRelease { epoch: 1, slot, fence_val });
+                }
+                other => panic!("Failure::Reported(CorruptMedia) attendu, reçu {other:?}"),
+            }
+        }
+    }
+    assert!(got_corrupt, "une époque future sans Seek correspondant doit échouer en CorruptMedia");
+    child.stop();
+    drop(send_tx);
+    let _ = producer.join();
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_2_given_wrong_fence_val_in_frame_release_when_bridged_then_rejected() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+    // Cas 1 : FrameRelease avec mauvaise fence_val -> Error(Internal).
+    // Cas 2 : FrameRelease sur un slot non tenu -> Error(Internal).
+    for wrong_slot in [false, true] {
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        for pkt in track.samples.iter().take(20) {
+            write_packet_message(&mut pkt_w, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        let _ = pkt_w.flush();
+
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+        let (slot, fence_val) = match read_message(&mut reply_r).unwrap() {
+            Some(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => (slot, fence_val),
+            other => panic!("FrameReady attendu, reçu {other:?}"),
+        };
+
+        let bad_release = if wrong_slot {
+            Message::FrameRelease { epoch: 1, slot: (slot + 1) % 5, fence_val }
+        } else {
+            Message::FrameRelease { epoch: 1, slot, fence_val: fence_val.saturating_add(999) }
+        };
+        write_message(&mut ctrl_w, &bad_release).unwrap();
+        let _ = ctrl_w.flush();
+        drop(ctrl_w);
+
+        // Peut recevoir des FrameReady déjà en vol avant l'erreur, mais doit finir en Error(Internal).
+        let mut got_internal_err = false;
+        while let Ok(Some(msg)) = read_message(&mut reply_r) {
+            match msg {
+                Message::FrameReady { .. } => {}
+                Message::Error { code: ErrorCode::Internal } => {
+                    got_internal_err = true;
+                    break;
+                }
+                other => panic!("Error(Internal) attendu sur mauvais FrameRelease, reçu {other:?}"),
+            }
+        }
+        drop(pkt_w);
+        let res = bridge.join().expect("bridge join");
+        assert!(
+            got_internal_err && res.is_err(),
+            "FrameRelease invalide (wrong_slot={wrong_slot}) doit être refusé avec Error(Internal)"
+        );
+    }
 }

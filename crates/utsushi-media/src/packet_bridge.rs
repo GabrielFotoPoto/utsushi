@@ -15,10 +15,11 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use utsushi_ipc::packet::{
     MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PacketError, PacketMessage, PacketSession,
-    nal_length_size_from_codec_private, read_packet_message_with_scratch_budget, write_packet_message,
+    StreamInit, nal_length_size_from_codec_private, read_packet_message_with_scratch_budget, write_packet_message,
 };
 use utsushi_ipc::{Codec, ErrorCode, Message, PixelFormat, PoolInit, Role, read_message, write_message};
 
@@ -27,7 +28,7 @@ use crate::decoder::{Exit, POOL_SLOTS, discard_threshold};
 use crate::error::Fail;
 use crate::gpu::Gpu;
 use crate::handle_stream::take_handed_pipe;
-use crate::mft::{MftDecoder, RawGpuFrame};
+use crate::mft::MftDecoder;
 
 /// Configuration du pont v1 <-> v3.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,10 +207,19 @@ where
     result
 }
 
+/// Délai borné d'attente du `Seek` v3 correspondant lorsqu'un `StreamInit` d'époque future
+/// arrive avant lui sur le tube de paquets v1 (les deux tubes OS sont indépendants).
+const FUTURE_EPOCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct DeferredStreamInit {
+    init: StreamInit,
+    bytes: usize,
+    received_at: Instant,
+}
+
 /// État actif après `Open` et `PoolInit`. L'ordre des champs garantit la libération :
-/// textures en attente -> MFT (et son pool) -> GPU.
+/// MFT (et son pool) -> GPU.
 struct ActiveBridge {
-    pending_frames: VecDeque<RawGpuFrame>,
     mft: MftDecoder,
     gpu: Gpu,
     codec: Codec,
@@ -220,10 +230,14 @@ struct ActiveBridge {
     hevc_filter: HevcOpenGopFilter,
     epoch: u32,
     discard_before_us: i64,
-    free: [bool; POOL_SLOTS],
+    slot_fences: [Option<u64>; POOL_SLOTS],
     fence_value: u64,
     budget: Option<u32>,
     awaiting_epoch_init: bool,
+    deferred_init: Option<DeferredStreamInit>,
+    retry_packet: Option<(Vec<u8>, i64)>,
+    has_mft_output: bool,
+    draining: bool,
     eos_received: bool,
     eos_sent: bool,
     need_params: bool,
@@ -232,47 +246,77 @@ struct ActiveBridge {
 
 impl ActiveBridge {
     fn first_free_slot(&self) -> Option<usize> {
-        self.free.iter().position(|free| *free)
+        self.slot_fences.iter().position(Option::is_none)
     }
 
-    fn can_emit_frame(&self) -> bool {
-        !self.pending_frames.is_empty() && self.first_free_slot().is_some() && self.budget != Some(0)
+    fn can_pull_output(&self) -> bool {
+        (self.has_mft_output || self.draining) && self.first_free_slot().is_some() && self.budget != Some(0)
     }
 
     fn can_emit_eos(&self) -> bool {
-        self.eos_received && !self.eos_sent && self.pending_frames.is_empty() && self.budget != Some(0)
+        self.eos_received && !self.eos_sent && !self.has_mft_output && !self.draining && self.budget != Some(0)
     }
 
-    fn can_pull_packet(&self) -> bool {
-        if self.awaiting_epoch_init {
-            return true;
-        }
-        !self.eos_received
-            && self.pending_frames.is_empty()
+    fn can_retry_packet(&self) -> bool {
+        self.retry_packet.is_some()
+            && !self.has_mft_output
+            && !self.draining
             && self.first_free_slot().is_some()
             && self.budget != Some(0)
     }
 
-    fn check_monotonic_pts(&mut self, frames: &[RawGpuFrame]) -> Result<(), Fail> {
-        for frame in frames {
-            if let Some(prev) = self.last_pts_us
-                && frame.pts_us < prev
-            {
-                return Err(Fail::new(ErrorCode::CorruptMedia, "pts inversion"));
-            }
-            self.last_pts_us = Some(frame.pts_us);
+    fn can_pull_packet(&self) -> bool {
+        if self.deferred_init.is_some() {
+            return false;
         }
+        if self.awaiting_epoch_init {
+            return true;
+        }
+        !self.eos_received
+            && !self.draining
+            && !self.has_mft_output
+            && self.retry_packet.is_none()
+            && self.first_free_slot().is_some()
+            && self.budget != Some(0)
+    }
+
+    fn apply_stream_init(&mut self, init: StreamInit) -> Result<(), Exit> {
+        if init.codec != self.codec || init.width != self.width || init.height != self.height {
+            return Err(Fail::new(ErrorCode::UnsupportedFormat, "stream parameters changed").into());
+        }
+        let codec_config = CodecConfig::parse(init.codec, &init.codec_private)?;
+        self.mft.reset_for_seek_fixed_pool(&self.gpu)?;
+        self.codec_config = codec_config;
+        self.awaiting_epoch_init = false;
+        self.retry_packet = None;
+        self.has_mft_output = false;
+        self.draining = false;
+        self.need_params = true;
+        self.last_pts_us = None;
+        self.hevc_filter.on_discontinuity();
+        Ok(())
+    }
+
+    fn check_monotonic_pts(&mut self, pts_us: i64) -> Result<(), Fail> {
+        if let Some(prev) = self.last_pts_us
+            && pts_us < prev
+        {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "pts inversion"));
+        }
+        self.last_pts_us = Some(pts_us);
         Ok(())
     }
 }
 
 enum NextAction {
     Control(ControlInput),
-    EmitFrame,
+    PullOutput,
     EmitEos,
+    RetryPacket,
     Packet(PacketMessage, usize),
     PacketErr(PacketError),
     PacketEof,
+    FutureEpochTimeout,
 }
 
 struct Bridge<'a, W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> {
@@ -333,7 +377,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             match action {
                 NextAction::Control(ControlInput::Closed) => return Err(Exit::PrincipalGone),
                 NextAction::Control(ControlInput::Message(msg)) => self.handle_control(msg)?,
-                NextAction::EmitFrame => self.emit_one_frame()?,
+                NextAction::PullOutput => self.pull_and_emit_one_frame()?,
                 NextAction::EmitEos => {
                     let epoch = self.active.as_ref().map(|a| a.epoch).unwrap_or(0);
                     if let Some(active) = self.active.as_mut() {
@@ -342,6 +386,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     }
                     self.send_control(&Message::Eos { epoch })?;
                 }
+                NextAction::RetryPacket => self.retry_pending_packet()?,
                 NextAction::Packet(msg, bytes) => self.handle_packet(msg, bytes)?,
                 NextAction::PacketErr(err) => {
                     let code = err.to_error_code();
@@ -354,6 +399,9 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     if need_eos {
                         return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before eos").into());
                     }
+                }
+                NextAction::FutureEpochTimeout => {
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "future stream init without seek").into());
                 }
             }
         }
@@ -434,7 +482,10 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         _ => return Err(Fail::new(ErrorCode::CorruptMedia, "unexpected packet before init").into()),
                     }
                 }
-                NextAction::EmitFrame | NextAction::EmitEos => unreachable!(),
+                NextAction::PullOutput
+                | NextAction::EmitEos
+                | NextAction::RetryPacket
+                | NextAction::FutureEpochTimeout => unreachable!(),
             }
         };
 
@@ -465,7 +516,6 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         self.send_control(&message)?;
 
         self.active = Some(ActiveBridge {
-            pending_frames: VecDeque::new(),
             mft,
             gpu,
             codec: init.codec,
@@ -476,10 +526,14 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             hevc_filter: HevcOpenGopFilter::new(),
             epoch,
             discard_before_us: start_us,
-            free: [true; POOL_SLOTS],
+            slot_fences: [None; POOL_SLOTS],
             fence_value: 0,
             budget: None,
             awaiting_epoch_init: false,
+            deferred_init: None,
+            retry_packet: None,
+            has_mft_output: false,
+            draining: false,
             eos_received: false,
             eos_sent: false,
             need_params: true,
@@ -494,17 +548,20 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             if let Some(ctrl) = st.control_queue.pop_front() {
                 return NextAction::Control(ctrl);
             }
+            if let Some(err) = st.packet_err.take() {
+                return NextAction::PacketErr(err);
+            }
             if let Some(active) = self.active.as_ref() {
-                if active.can_emit_frame() {
-                    return NextAction::EmitFrame;
+                if active.can_pull_output() {
+                    return NextAction::PullOutput;
                 }
                 if active.can_emit_eos() {
                     return NextAction::EmitEos;
                 }
+                if active.can_retry_packet() {
+                    return NextAction::RetryPacket;
+                }
                 if active.can_pull_packet() {
-                    if let Some(err) = st.packet_err.take() {
-                        return NextAction::PacketErr(err);
-                    }
                     if let Some(msg) = st.packet_queue.pop_front() {
                         let bytes = msg.queued_bytes();
                         st.queued_items = st.queued_items.saturating_sub(1);
@@ -516,7 +573,17 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     }
                 }
             }
-            st = self.shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            if let Some(deferred) = self.active.as_ref().and_then(|a| a.deferred_init.as_ref()) {
+                let elapsed = deferred.received_at.elapsed();
+                if elapsed >= FUTURE_EPOCH_TIMEOUT {
+                    return NextAction::FutureEpochTimeout;
+                }
+                let remaining = FUTURE_EPOCH_TIMEOUT.saturating_sub(elapsed);
+                let (guard, _) = self.shared.1.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
+                st = guard;
+            } else {
+                st = self.shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 
@@ -525,23 +592,46 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             Message::Open { .. } => Err(Fail::new(ErrorCode::Internal, "open after the first open").into()),
             Message::Rate { .. } => Err(Fail::new(ErrorCode::NotSupported, "reserved message").into()),
             Message::Seek { epoch, mode, target_us } => {
-                let Some(active) = self.active.as_mut() else {
-                    return Err(Fail::new(ErrorCode::Internal, "seek before open").into());
+                let credit_to_send = {
+                    let Some(active) = self.active.as_mut() else {
+                        return Err(Fail::new(ErrorCode::Internal, "seek before open").into());
+                    };
+                    if epoch <= active.epoch {
+                        return Err(Fail::new(ErrorCode::Internal, "seek epoch does not increase").into());
+                    }
+                    active.retry_packet = None;
+                    active.has_mft_output = false;
+                    active.draining = false;
+                    active.slot_fences = [None; POOL_SLOTS];
+                    active.epoch = epoch;
+                    active.discard_before_us = discard_threshold(mode, target_us);
+                    active.budget = None;
+                    active.eos_received = false;
+                    active.eos_sent = false;
+                    active.need_params = true;
+                    active.last_pts_us = None;
+                    active.hevc_filter.on_discontinuity();
+
+                    match active.deferred_init.as_ref().map(|d| d.init.epoch) {
+                        Some(dep) if dep == epoch => {
+                            let deferred = active.deferred_init.take().unwrap();
+                            active.apply_stream_init(deferred.init)?;
+                            (deferred.bytes > 0).then_some((epoch, deferred.bytes))
+                        }
+                        Some(dep) if dep < epoch => {
+                            let deferred = active.deferred_init.take().unwrap();
+                            active.awaiting_epoch_init = true;
+                            (deferred.bytes > 0).then_some((dep, deferred.bytes))
+                        }
+                        _ => {
+                            active.awaiting_epoch_init = true;
+                            None
+                        }
+                    }
                 };
-                if epoch <= active.epoch {
-                    return Err(Fail::new(ErrorCode::Internal, "seek epoch does not increase").into());
+                if let Some((ep, bytes)) = credit_to_send {
+                    self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
                 }
-                active.pending_frames.clear();
-                active.free = [true; POOL_SLOTS];
-                active.epoch = epoch;
-                active.discard_before_us = discard_threshold(mode, target_us);
-                active.budget = None;
-                active.awaiting_epoch_init = true;
-                active.eos_received = false;
-                active.eos_sent = false;
-                active.need_params = true;
-                active.last_pts_us = None;
-                active.hevc_filter.on_discontinuity();
                 Ok(())
             }
             Message::Step { epoch } => {
@@ -566,13 +656,25 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 // C75 / décision Q2 du 2026-12-15 : débit inconnu sur MKV/MOV = 0.
                 self.send_control(&Message::StatsReply { epoch, video_bitrate_bps: 0 })
             }
-            Message::FrameRelease { epoch, slot, .. } => {
-                if let Some(active) = self.active.as_mut().filter(|a| a.epoch == epoch) {
-                    let free = active
-                        .free
+            Message::FrameRelease { epoch, slot, fence_val } => {
+                let Some(active) = self.active.as_mut() else {
+                    return Err(Fail::new(ErrorCode::Internal, "frame release before open").into());
+                };
+                if epoch > active.epoch {
+                    return Err(Fail::new(ErrorCode::Internal, "frame release future epoch").into());
+                }
+                if epoch == active.epoch {
+                    let held = active
+                        .slot_fences
                         .get_mut(slot as usize)
                         .ok_or_else(|| Fail::new(ErrorCode::Internal, "release outside the pool"))?;
-                    *free = true;
+                    match *held {
+                        Some(expected) if expected == fence_val => *held = None,
+                        Some(_) => {
+                            return Err(Fail::new(ErrorCode::Internal, "frame release fence mismatch").into());
+                        }
+                        None => return Err(Fail::new(ErrorCode::Internal, "frame release slot not held").into()),
+                    }
                 }
                 Ok(())
             }
@@ -580,119 +682,138 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         }
     }
 
-    fn emit_one_frame(&mut self) -> Result<(), Exit> {
+    fn pull_and_emit_one_frame(&mut self) -> Result<(), Exit> {
         let message = {
             let Some(active) = self.active.as_mut() else {
                 return Ok(());
             };
-            let Some(frame) = active.pending_frames.pop_front() else {
+            let Some(frame) = active.mft.pull_one_output_raw(&active.gpu, false)? else {
+                active.has_mft_output = false;
+                if active.draining {
+                    active.draining = false;
+                    active.eos_received = true;
+                }
                 return Ok(());
             };
+            active.check_monotonic_pts(frame.pts_us)?;
             if frame.pts_us < active.discard_before_us {
+                // `frame` (et son `IMFSample`) est libéré immédiatement.
                 return Ok(());
             }
             let slot = active.first_free_slot().ok_or_else(|| Fail::new(ErrorCode::Internal, "no free slot"))?;
             active.fence_value = active.fence_value.saturating_add(1);
             let fence_val = active.fence_value;
             active.mft.copy_raw_frame(&active.gpu, &frame, slot, fence_val)?;
-            active.free[slot] = false;
+            let pts_us = frame.pts_us;
+            // Libère `frame` (et son `IMFSample`) dès la copie GPU soumise, avant tout autre appel MFT.
+            drop(frame);
+            active.slot_fences[slot] = Some(fence_val);
             if let Some(remaining) = active.budget.as_mut() {
                 *remaining = remaining.saturating_sub(1);
             }
-            Message::FrameReady { epoch: active.epoch, slot: slot as u32, fence_val, pts_us: frame.pts_us }
+            Message::FrameReady { epoch: active.epoch, slot: slot as u32, fence_val, pts_us }
         };
         self.send_control(&message)
     }
 
+    fn retry_pending_packet(&mut self) -> Result<(), Exit> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let Some((annexb, pts_us)) = active.retry_packet.take() else {
+            return Ok(());
+        };
+        if active.mft.try_push_input(&annexb, pts_us)? {
+            active.has_mft_output = true;
+            Ok(())
+        } else {
+            Err(Fail::new(ErrorCode::DecoderFailed, "mft not accepting without output").into())
+        }
+    }
+
     fn handle_packet(&mut self, msg: PacketMessage, bytes: usize) -> Result<(), Exit> {
-        let credit_epoch = match &msg {
-            PacketMessage::StreamInit(i) => Some(i.epoch),
+        let mut credit_epoch = match &msg {
             PacketMessage::VideoPacket(p) => Some(p.epoch),
             _ => None,
         };
+
+        let result = {
+            let Some(active) = self.active.as_mut() else {
+                return Err(Fail::new(ErrorCode::Internal, "packet without active session").into());
+            };
+
+            active.packet_session.receive(&msg).map_err(|e| Fail::new(e.to_error_code(), "packet session"))?;
+
+            match msg {
+                PacketMessage::StreamInit(init) => {
+                    if init.epoch < active.epoch {
+                        credit_epoch = Some(init.epoch);
+                        Ok(())
+                    } else if init.epoch > active.epoch {
+                        // Les deux tubes OS sont indépendants : on met en attente bornée (1 époque max,
+                        // file sous-jacente bornée à 64 trames / 32 Mio, délai FUTURE_EPOCH_TIMEOUT).
+                        active.deferred_init = Some(DeferredStreamInit { init, bytes, received_at: Instant::now() });
+                        Ok(())
+                    } else {
+                        credit_epoch = Some(init.epoch);
+                        active.apply_stream_init(init)
+                    }
+                }
+                PacketMessage::VideoPacket(pkt) => {
+                    if pkt.epoch < active.epoch || active.awaiting_epoch_init {
+                        Ok(())
+                    } else if pkt.epoch > active.epoch {
+                        Err(Fail::new(ErrorCode::CorruptMedia, "packet future epoch").into())
+                    } else {
+                        if pkt.discontinuity {
+                            active.hevc_filter.on_discontinuity();
+                        }
+                        let prepend = active.need_params || pkt.is_keyframe || pkt.discontinuity;
+                        let Some(annexb) =
+                            active.hevc_filter.filter_packet_to_annexb(&active.codec_config, &pkt.data, prepend)?
+                        else {
+                            return Ok(());
+                        };
+                        if active.mft.try_push_input(&annexb, pkt.pts_us)? {
+                            active.need_params = false;
+                            active.has_mft_output = true;
+                        } else {
+                            active.retry_packet = Some((annexb, pkt.pts_us));
+                            active.has_mft_output = true;
+                        }
+                        Ok(())
+                    }
+                }
+                PacketMessage::Eos { epoch } => {
+                    if epoch < active.epoch || active.awaiting_epoch_init {
+                        Ok(())
+                    } else if epoch > active.epoch {
+                        Err(Fail::new(ErrorCode::CorruptMedia, "eos future epoch").into())
+                    } else {
+                        active.mft.begin_drain()?;
+                        active.draining = true;
+                        active.has_mft_output = true;
+                        Ok(())
+                    }
+                }
+                PacketMessage::Cancel { .. } => {
+                    active.retry_packet = None;
+                    active.has_mft_output = false;
+                    active.draining = false;
+                    Err(Exit::PrincipalGone)
+                }
+                PacketMessage::Error { code } => Err(Fail::new(code, "packet peer error").into()),
+                PacketMessage::Hello { .. } | PacketMessage::Credit { .. } => {
+                    Err(Fail::new(ErrorCode::CorruptMedia, "unexpected packet message").into())
+                }
+            }
+        };
+
         if let Some(ep) = credit_epoch
             && bytes > 0
         {
             self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
         }
-
-        let Some(active) = self.active.as_mut() else {
-            return Err(Fail::new(ErrorCode::Internal, "packet without active session").into());
-        };
-
-        active.packet_session.receive(&msg).map_err(|e| Fail::new(e.to_error_code(), "packet session"))?;
-
-        match msg {
-            PacketMessage::StreamInit(init) => {
-                if init.epoch < active.epoch {
-                    return Ok(());
-                }
-                if init.epoch > active.epoch {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "stream init future epoch").into());
-                }
-                if init.codec != active.codec || init.width != active.width || init.height != active.height {
-                    return Err(Fail::new(ErrorCode::UnsupportedFormat, "stream parameters changed").into());
-                }
-                let codec_config = CodecConfig::parse(init.codec, &init.codec_private)?;
-                active.mft.reset_for_seek_fixed_pool(&active.gpu)?;
-                active.codec_config = codec_config;
-                active.awaiting_epoch_init = false;
-                active.need_params = true;
-                active.last_pts_us = None;
-                active.hevc_filter.on_discontinuity();
-                Ok(())
-            }
-            PacketMessage::VideoPacket(pkt) => {
-                if pkt.epoch < active.epoch || active.awaiting_epoch_init {
-                    return Ok(());
-                }
-                if pkt.epoch > active.epoch {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "packet future epoch").into());
-                }
-                if pkt.discontinuity {
-                    active.hevc_filter.on_discontinuity();
-                }
-                let prepend = active.need_params || pkt.is_keyframe || pkt.discontinuity;
-                let Some(annexb) =
-                    active.hevc_filter.filter_packet_to_annexb(&active.codec_config, &pkt.data, prepend)?
-                else {
-                    return Ok(());
-                };
-                let frames = active.mft.push_packet_raw(&active.gpu, &annexb, pkt.pts_us)?;
-                active.need_params = false;
-                active.check_monotonic_pts(&frames)?;
-                for f in frames {
-                    if f.pts_us >= active.discard_before_us {
-                        active.pending_frames.push_back(f);
-                    }
-                }
-                Ok(())
-            }
-            PacketMessage::Eos { epoch } => {
-                if epoch < active.epoch || active.awaiting_epoch_init {
-                    return Ok(());
-                }
-                if epoch > active.epoch {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "eos future epoch").into());
-                }
-                let frames = active.mft.drain_raw(&active.gpu)?;
-                active.check_monotonic_pts(&frames)?;
-                for f in frames {
-                    if f.pts_us >= active.discard_before_us {
-                        active.pending_frames.push_back(f);
-                    }
-                }
-                active.eos_received = true;
-                Ok(())
-            }
-            PacketMessage::Cancel { .. } => {
-                active.pending_frames.clear();
-                Err(Exit::PrincipalGone)
-            }
-            PacketMessage::Error { code } => Err(Fail::new(code, "packet peer error").into()),
-            PacketMessage::Hello { .. } | PacketMessage::Credit { .. } => {
-                Err(Fail::new(ErrorCode::CorruptMedia, "unexpected packet message").into())
-            }
-        }
+        result
     }
 }
