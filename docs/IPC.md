@@ -20,7 +20,7 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), **format de pixel u8, SAR (u16, u16), rotation u8**, nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 52 à 235 |
 | 5 | `FrameReady { epoch, slot, fence_val, pts_us }` | décodage vers principal | u32, u32, u64, i64 | 29 |
 | 6 | `FrameRelease { epoch, slot, fence_val }` | principal vers décodage | u32, u32, u64 | 21 |
-| 7 | `Eos { epoch }` | décodage vers principal | u32 | 9 |
+| 7 | `Eos { epoch }` | décodage ou audio vers principal | u32 | 9 |
 | 8 | `Error { code }` | fils vers principal | code u8 | 6 |
 | 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage ou audio | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
 | 10 | `Step { epoch }` (2.9) | principal vers décodage | u32 | 9 |

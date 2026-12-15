@@ -533,7 +533,6 @@ enum AudioCmd {
 pub struct AudioThread {
     cmd_tx: mpsc::Sender<AudioCmd>,
     notice_rx: mpsc::Receiver<ErrorKind>,
-    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl AudioThread {
@@ -572,14 +571,14 @@ impl AudioThread {
     {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
-        let handle = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("utsushi-audio-driver".into())
             .spawn(move || {
                 let pipeline = AudioPipeline::from_parts(child, ring, expected_handle, open_output, start_us, paused);
                 run_audio_thread(pipeline, &file, &cmd_rx, &notice_tx);
             })
             .map_err(|_| ErrorKind::AudioStopped)?;
-        Ok(Self { cmd_tx, notice_rx, handle: Some(handle) })
+        Ok(Self { cmd_tx, notice_rx })
     }
 }
 
@@ -645,10 +644,10 @@ impl AudioControl for AudioThread {
 
 impl Drop for AudioThread {
     fn drop(&mut self) {
+        // Ne pas joindre le fil depuis le moteur : `Child::stop` peut attendre jusqu'à 5 s.
+        // Le fil détaché exécute `AudioPipeline::drop` (`output.stop()` + `child.stop()`) en arrière-plan,
+        // et le Job Object (`KILL_ON_JOB_CLOSE`) garantit l'absence d'orphelin si le principal quitte avant.
         let _ = self.cmd_tx.send(AudioCmd::Stop);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -938,5 +937,77 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(got, Some(ErrorKind::AudioStopped));
+    }
+
+    /// GIVEN un fils audio qui ne répond pas à `Stop` (`child.stop()` bloque)
+    /// WHEN le moteur ferme ce média puis en ouvre un autre
+    /// THEN la fermeture et l'ouverture du nouveau média rendent la main vite sans bloquer le moteur,
+    ///      et l'arrêt du premier fils reste déclenché en arrière-plan.
+    #[test]
+    fn given_unresponsive_audio_stop_when_closed_and_replaced_then_engine_returns_fast_and_stops_child() {
+        struct HangingStopPeer {
+            stop_started: mpsc::Sender<()>,
+            release_stop: mpsc::Receiver<()>,
+        }
+        impl AudioPeer for HangingStopPeer {
+            fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+                None
+            }
+            fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn seek(&mut self, _epoch: u32, _mode: SeekMode, _target_us: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn send(&mut self, _message: Message) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn stop(&mut self) {
+                let _ = self.stop_started.send(());
+                let _ = self.release_stop.recv_timeout(Duration::from_secs(2));
+            }
+        }
+
+        let file = dummy_file();
+        let (stop_started_tx, stop_started_rx) = mpsc::channel();
+        let (release_stop_tx, release_stop_rx) = mpsc::channel();
+
+        let mut first = AudioThread::spawn_from_parts(
+            HangingStopPeer { stop_started: stop_started_tx, release_stop: release_stop_rx },
+            MockRing::new(),
+            42,
+            open_mock_output,
+            file.try_clone().expect("clone"),
+            0,
+            false,
+        )
+        .expect("spawn premier fil audio");
+        assert_eq!(first.poll(&file), Ok(()));
+
+        let start = std::time::Instant::now();
+        drop(first);
+        let mut second = AudioThread::spawn_from_parts(
+            MockAudioPeer::new([ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1)]),
+            MockRing::new(),
+            42,
+            open_mock_output,
+            file.try_clone().expect("clone"),
+            0,
+            false,
+        )
+        .expect("spawn second fil audio");
+        assert_eq!(second.poll(&file), Ok(()));
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "fermer et remplacer le média ne doit pas bloquer le moteur : {:?}",
+            start.elapsed()
+        );
+
+        assert_eq!(
+            stop_started_rx.recv_timeout(Duration::from_millis(500)),
+            Ok(()),
+            "l'arrêt du premier fils doit rester déclenché en arrière-plan"
+        );
+        let _ = release_stop_tx.send(());
     }
 }
