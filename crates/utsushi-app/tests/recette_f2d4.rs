@@ -23,13 +23,13 @@ use utsushi_analyze::MovDemuxer;
 use utsushi_app::engine::{Command, Event};
 use utsushi_app::folder::{Direction, neighbor};
 use utsushi_app::formats::{is_playable_name, playable_dialog_spec};
-use utsushi_ipc::{Codec, Message, Peer, Role, SeekMode};
+use utsushi_ipc::{Codec, ColorMatrix, Message, Peer, PixelFormat, PoolInit, Role, Rotation, SeekMode};
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::{
     AppContainerProfile, ChildSpec, Confinement, Event as ProcEvent, Policies, Supervisor, Timeouts,
     ensure_appcontainer_profile, profile_ac_dir, query_verified_hevc_appx_package,
 };
-use utsushi_render::AdapterChoice;
+use utsushi_render::{Renderer, RendererConfig, SourceProcess};
 use utsushi_ui::{ErrorKind, Language, MainWindow, Texts};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -49,9 +49,11 @@ use windows::Win32::System::Threading::{
 
 const GPU: &str = "exige un GPU et les fils construits (scripts/verify.ps1)";
 
-/// Seuils de performance D10 (`docs/LOT-D10.md:86-91`) et seuils absolus MP4/MOV/MKV (`docs/LOT-1.md`, `recette.rs:62`).
+/// Seuils de performance D10 (`docs/LOT-D10.md:88-91`) et plafonds absolus MP4/MOV/MKV confinés bout en bout :
+/// 1re image <= 800 ms (règle C30, `docs/LOT-1.md:125`) et seek 5 s <= 100 ms (révision CF2d.4-1 du 2026-12-15,
+/// validée par l'utilisateur : en dessous du seuil de délai perceptible pour l'utilisateur).
 const FIRST_VIDEO_MAX_MS: u128 = 800;
-const SEEK_ABSOLUTE_MAX_MS: u128 = 250;
+const SEEK_ABSOLUTE_MAX_MS: u128 = 100;
 const D10_SPAWN_OVERHEAD_MAX_MS: i128 = 15;
 const D10_OPEN_OVERHEAD_MAX_MS: i128 = 20;
 const D10_SEEK_OVERHEAD_MAX_MS: i128 = 5;
@@ -302,6 +304,154 @@ fn current_handle_count() -> u32 {
     count
 }
 
+/// Inventorie les poignées noyau du processus courant par type d'objet (et module de démarrage pour les threads)
+/// afin de distinguer avec tolérance zéro toute fuite applicative (`File`, `Process`, `Job`, `Token`, `Section`,
+/// `Mutant`, threads hors `ntdll.dll`) du bruit asynchrone du ThreadPool système Windows (`Thread(ntdll.dll)`
+/// et `ALPC Port` RPC/COM qui s'ajustent vers ~30 s de vie du processus lors d'un enchaînement de tests).
+fn snapshot_handle_counts() -> std::collections::BTreeMap<String, usize> {
+    #[repr(C)]
+    struct Entry {
+        handle: usize,
+        handle_count: usize,
+        pointer_count: usize,
+        granted_access: u32,
+        object_type_index: u32,
+        handle_attributes: u32,
+        reserved: u32,
+    }
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(proc: HANDLE, class: u32, info: *mut u8, len: u32, ret_len: *mut u32) -> i32;
+        fn NtQueryObject(handle: HANDLE, class: u32, info: *mut u8, len: u32, ret_len: *mut u32) -> i32;
+        fn NtQueryInformationThread(thread: HANDLE, class: u32, info: *mut u8, len: u32, ret_len: *mut u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, name: *const u8, module: *mut usize) -> i32;
+        fn GetModuleFileNameW(module: usize, buf: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut ret = 0u32;
+    loop {
+        let status =
+            unsafe { NtQueryInformationProcess(GetCurrentProcess(), 51, buf.as_mut_ptr(), buf.len() as u32, &mut ret) };
+        if status == 0 {
+            break;
+        }
+        buf.resize((ret as usize).max(buf.len() * 2), 0);
+    }
+    let count = unsafe { *(buf.as_ptr() as *const usize) };
+    let entries = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(16) as *const Entry, count) };
+    let mut map = std::collections::BTreeMap::new();
+    let mut type_buf = vec![0u8; 512];
+    for e in entries {
+        let mut r = 0u32;
+        let st = unsafe {
+            NtQueryObject(HANDLE(e.handle as *mut _), 2, type_buf.as_mut_ptr(), type_buf.len() as u32, &mut r)
+        };
+        let mut name = if st == 0 {
+            let us = unsafe { &*(type_buf.as_ptr() as *const UnicodeString) };
+            if !us.buffer.is_null() && us.length > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize) };
+                String::from_utf16_lossy(slice)
+            } else {
+                format!("type#{}", e.object_type_index)
+            }
+        } else {
+            format!("err({st:#x})")
+        };
+        if name == "Thread" {
+            let mut start_addr: usize = 0;
+            let mut tr = 0u32;
+            let tst = unsafe {
+                NtQueryInformationThread(
+                    HANDLE(e.handle as *mut _),
+                    9,
+                    (&mut start_addr as *mut usize).cast(),
+                    size_of::<usize>() as u32,
+                    &mut tr,
+                )
+            };
+            if tst == 0 && start_addr != 0 {
+                let mut hmod: usize = 0;
+                // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2).
+                if unsafe { GetModuleHandleExW(6, start_addr as *const u8, &mut hmod) } != 0 {
+                    let mut path = [0u16; 260];
+                    let n = unsafe { GetModuleFileNameW(hmod, path.as_mut_ptr(), path.len() as u32) };
+                    if n > 0 {
+                        let s = String::from_utf16_lossy(&path[..n as usize]);
+                        let base = s.rsplit('\\').next().unwrap_or(&s);
+                        name = format!("Thread({base})");
+                    }
+                }
+            }
+        }
+        *map.entry(name).or_insert(0) += 1;
+    }
+    map
+}
+
+/// Vérifie l'absence de fuite de poignées entre deux instantanés :
+/// - tolérance zéro (`after <= before`) sur tous les types applicatifs (`File`, `Process`, `Job`, `Token`,
+///   `Section`, `Mutant`, threads hors `ntdll.dll`, etc.) ;
+/// - tolérance strictement bornée au bruit connu du ThreadPool système Windows (`<= 2` workers `Thread(ntdll.dll)`
+///   et au plus `6` primitives `Event`/`Semaphore`/`Timer` par worker `ntdll.dll` ajouté, plus au plus `1`
+///   `ALPC Port` RPC/COM système).
+fn check_handle_leak_snapshot(
+    before: &std::collections::BTreeMap<String, usize>,
+    after: &std::collections::BTreeMap<String, usize>,
+) -> Result<(), String> {
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut ntdll_workers_added: usize = 0;
+    let mut tp_sync_added: usize = 0;
+    let mut leaks = Vec::new();
+
+    for k in &keys {
+        let b = *before.get(*k).unwrap_or(&0);
+        let a = *after.get(*k).unwrap_or(&0);
+        if a <= b {
+            continue;
+        }
+        let inc = a - b;
+        match k.as_str() {
+            "Thread(ntdll.dll)" => {
+                ntdll_workers_added += inc;
+                if inc > 2 {
+                    leaks.push(format!("{k}:{b}->{a} (+{inc})"));
+                }
+            }
+            "Event" | "Semaphore" | "Timer" => {
+                tp_sync_added += inc;
+            }
+            "ALPC Port" => {
+                if inc > 1 {
+                    leaks.push(format!("{k}:{b}->{a} (+{inc})"));
+                }
+            }
+            _ => leaks.push(format!("{k}:{b}->{a} (+{inc})")),
+        }
+    }
+
+    let max_tp_sync = ntdll_workers_added.saturating_mul(6);
+    if tp_sync_added > max_tp_sync {
+        for sync_key in ["Event", "Semaphore", "Timer"] {
+            let b = *before.get(sync_key).unwrap_or(&0);
+            let a = *after.get(sync_key).unwrap_or(&0);
+            if a > b {
+                leaks.push(format!("{sync_key}:{b}->{a} (+{})", a - b));
+            }
+        }
+    }
+
+    if leaks.is_empty() { Ok(()) } else { Err(leaks.join(", ")) }
+}
+
 fn direct_children() -> Vec<(u32, String)> {
     let me = std::process::id();
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.expect("Toolhelp snapshot");
@@ -494,16 +644,55 @@ impl Drop for StagedDecodeExe {
     }
 }
 
-/// Mesure une itération MP4 H.264 sur la voie historique (`utsushi-decode --luid`, avec ou sans AppContainer) :
-/// renvoie `(spawn_hello_ms, open_first_frame_ms, seek_5s_ms)`.
+/// Attend `PoolInit` puis le premier `FrameReady` de l'époque 1 en exécutant dans la fenêtre chronométrée
+/// l'import du pool GPU (`OpenSharedHandle`) et la présentation/attente fence de la première image
+/// (`docs/LOT-D10.md:90`). Refuse tout `FrameReady` sans `PoolInit` préalable ou tout échec d'import.
+fn await_d10_open_first_frame<Ctx, Gpu, FNext, FImport, FShow>(
+    ctx: &mut Ctx,
+    gpu: &mut Gpu,
+    mut next_event: FNext,
+    mut import_pool: FImport,
+    mut show_frame: FShow,
+) -> Result<(u32, u64), String>
+where
+    FNext: FnMut(&mut Ctx) -> Option<ProcEvent>,
+    FImport: FnMut(&mut Gpu, &Ctx, &PoolInit) -> Result<(), String>,
+    FShow: FnMut(&mut Gpu, u32, u64) -> Result<(), String>,
+{
+    let mut pool_imported = false;
+    loop {
+        match next_event(ctx) {
+            Some(ProcEvent::Message(Message::PoolInit(pool))) => {
+                if pool_imported {
+                    return Err("PoolInit dupliqué avant la 1re image".into());
+                }
+                import_pool(gpu, ctx, &pool)?;
+                pool_imported = true;
+            }
+            Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. })) => {
+                if !pool_imported {
+                    return Err("FrameReady reçu sans PoolInit / import GPU préalable".into());
+                }
+                show_frame(gpu, slot, fence_val)?;
+                return Ok((slot, fence_val));
+            }
+            other => return Err(format!("événement inattendu pendant l'ouverture D10 : {other:?}")),
+        }
+    }
+}
+
+/// Mesure une itération MP4 H.264 sur la voie historique (`utsushi-decode --luid`, avec ou sans AppContainer)
+/// en incluant `PoolInit`, l'import GPU par `OpenSharedHandle` et la synchronisation fence de la première image
+/// (`docs/LOT-D10.md:90`) : renvoie `(spawn_hello_ms, open_first_frame_ms, seek_5s_ms)`.
 fn measure_mp4_historical_iter(
     sup: &Supervisor,
+    renderer: &mut Renderer,
     decode_exe: &Path,
-    luid: u64,
     mp4_path: &Path,
     confinement: Confinement,
     target_us: i64,
 ) -> (u128, u128, u128) {
+    let luid = renderer.luid();
     let spec = ChildSpec {
         exe: decode_exe.to_path_buf(),
         args: vec!["--luid".into(), format!("{luid:x}")],
@@ -522,69 +711,70 @@ fn measure_mp4_historical_iter(
     let file = std::fs::File::open(mp4_path).expect("ouverture MP4");
     let open_t0 = Instant::now();
     child.open(&file, 1, 0).expect("Open epoch 1");
-    let open_ms = loop {
-        match child.next_event(WAIT) {
-            Some(ProcEvent::Message(Message::PoolInit(_))) => {}
-            Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. })) => {
-                let elapsed = open_t0.elapsed().as_millis();
-                child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease open");
-                break elapsed;
-            }
-            other => panic!("1re image attendue sur voie historique ({confinement:?}) : {other:?}"),
-        }
-    };
+    let (slot, fence_val) = await_d10_open_first_frame(
+        &mut child,
+        renderer,
+        |c| c.next_event(WAIT),
+        |r, c, pool| {
+            r.import_pool(pool, SourceProcess::Child(c))
+                .map(|_| ())
+                .map_err(|e| format!("import_pool OpenSharedHandle ({confinement:?}) : {e}"))
+        },
+        |r, slot, fence_val| {
+            r.show(slot, fence_val).map(|_| ()).map_err(|e| format!("show 1re image GPU ({confinement:?}) : {e}"))
+        },
+    )
+    .expect("ouverture D10 (Open -> PoolInit + OpenSharedHandle + 1er FrameReady)");
+    let open_ms = open_t0.elapsed().as_millis();
+    renderer.quiesce_for_seek().expect("quiesce_for_seek après 1re image");
+    child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease open");
 
     let seek_t0 = Instant::now();
     child.seek(2, SeekMode::Precise, target_us).expect("Seek epoch 2");
     let seek_ms = loop {
         match child.next_event(WAIT) {
-            Some(ProcEvent::Message(Message::PoolInit(_))) => {}
+            Some(ProcEvent::Message(Message::PoolInit(pool))) => {
+                renderer.release_pool().expect("release_pool avant PoolInit seek");
+                renderer.import_pool(&pool, SourceProcess::Child(&child)).expect("import_pool seek");
+            }
             Some(ProcEvent::Message(Message::FrameReady { epoch, pts_us, slot, fence_val, .. })) => {
-                child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease seek");
                 if epoch == 2 && pts_us >= target_us {
-                    break seek_t0.elapsed().as_millis();
+                    renderer.show(slot, fence_val).expect("show seek GPU");
+                    let elapsed = seek_t0.elapsed().as_millis();
+                    renderer.quiesce_for_seek().expect("quiesce_for_seek fin seek");
+                    child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease seek");
+                    break elapsed;
                 }
+                child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease seek");
             }
             other => panic!("FrameReady seek >= {target_us} attendu ({confinement:?}) : {other:?}"),
         }
     };
 
+    renderer.release_pool().expect("release_pool fin itération D10");
     child.stop();
     (spawn_ms, open_ms, seek_ms)
 }
 
 /// Option 2b : compare en alternance (`Unconfined`, `AppContainer(DECODE)`, ...) la même vidéo MP4 H.264
 /// sur la voie historique et vérifie les seuils D10 (`docs/LOT-D10.md:88-91` : +15 ms spawn, +20 ms ouverture, +5 ms seek).
-fn assert_d10_mp4_alternated_overhead(mp4_path: &Path, luid: u64) {
+fn assert_d10_mp4_alternated_overhead(sup: &Supervisor, renderer: &mut Renderer, decode_exe: &Path, mp4_path: &Path) {
     let target_us: i64 = 5_000_000;
-    let staged = StagedDecodeExe::new();
-    let sup = Supervisor::new().expect("Supervisor D10");
-
-    // Chauffe hors AppContainer et en AppContainer avant les mesures alternées.
-    let _ = measure_mp4_historical_iter(&sup, &staged.exe, luid, mp4_path, Confinement::Unconfined, target_us);
-    let _ = measure_mp4_historical_iter(
-        &sup,
-        &staged.exe,
-        luid,
-        mp4_path,
-        Confinement::AppContainer(AppContainerProfile::DECODE),
-        target_us,
-    );
 
     let (mut unconf_spawn, mut unconf_open, mut unconf_seek) = (Vec::new(), Vec::new(), Vec::new());
     let (mut conf_spawn, mut conf_open, mut conf_seek) = (Vec::new(), Vec::new(), Vec::new());
 
     for _ in 0..PERF_ITERS {
         let (us, uo, uk) =
-            measure_mp4_historical_iter(&sup, &staged.exe, luid, mp4_path, Confinement::Unconfined, target_us);
+            measure_mp4_historical_iter(sup, renderer, decode_exe, mp4_path, Confinement::Unconfined, target_us);
         unconf_spawn.push(us);
         unconf_open.push(uo);
         unconf_seek.push(uk);
 
         let (cs, co, ck) = measure_mp4_historical_iter(
-            &sup,
-            &staged.exe,
-            luid,
+            sup,
+            renderer,
+            decode_exe,
             mp4_path,
             Confinement::AppContainer(AppContainerProfile::DECODE),
             target_us,
@@ -759,6 +949,112 @@ fn cf2d4_2_given_unaligned_or_short_token_capabilities_buffer_when_parsed_then_c
 }
 
 #[test]
+fn cf2d4_1_given_d10_open_sequence_when_measuring_then_pool_init_and_gpu_import_are_required_and_ordered() {
+    let sample_pool = || PoolInit {
+        epoch: 1,
+        luid: 0x1234,
+        width: 640,
+        height: 360,
+        matrix: ColorMatrix::Bt709,
+        full_range: false,
+        pixel_format: PixelFormat::Nv12,
+        sar: None,
+        rotation: Rotation::Deg0,
+        handles: vec![0x10, 0x20],
+        fence: 0x30,
+        decoder: "test".into(),
+    };
+
+    // 1. Cas nominal : PoolInit puis FrameReady -> import_pool puis show_frame dans cet ordre exact.
+    let mut events = std::collections::VecDeque::from([
+        Some(ProcEvent::Message(Message::PoolInit(sample_pool()))),
+        Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot: 2, fence_val: 7, pts_us: 0 })),
+    ]);
+    let mut order = Vec::new();
+    let res = await_d10_open_first_frame(
+        &mut events,
+        &mut order,
+        |q| q.pop_front().flatten(),
+        |log, _, pool| {
+            log.push(format!("import:{}x{}", pool.width, pool.height));
+            Ok(())
+        },
+        |log, slot, fence_val| {
+            log.push(format!("show:{slot}:{fence_val}"));
+            Ok(())
+        },
+    );
+    assert_eq!(res, Ok((2, 7)));
+    assert_eq!(order, vec!["import:640x360", "show:2:7"]);
+
+    // 2. Cas d'erreur : FrameReady sans PoolInit préalable doit être refusé.
+    let mut no_pool = std::collections::VecDeque::from([Some(ProcEvent::Message(Message::FrameReady {
+        epoch: 1,
+        slot: 0,
+        fence_val: 1,
+        pts_us: 0,
+    }))]);
+    assert!(
+        await_d10_open_first_frame(
+            &mut no_pool,
+            &mut (),
+            |q| q.pop_front().flatten(),
+            |_, _, _| Ok(()),
+            |_, _, _| Ok(()),
+        )
+        .is_err(),
+        "FrameReady sans PoolInit préalable doit échouer"
+    );
+
+    // 3. Cas d'erreur : échec d'import_pool (OpenSharedHandle) propagé immédiatement.
+    let mut import_fail = std::collections::VecDeque::from([
+        Some(ProcEvent::Message(Message::PoolInit(sample_pool()))),
+        Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 })),
+    ]);
+    let err = await_d10_open_first_frame(
+        &mut import_fail,
+        &mut (),
+        |q| q.pop_front().flatten(),
+        |_, _, _| Err("OpenSharedHandle refusé".into()),
+        |_, _, _| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.contains("OpenSharedHandle"), "erreur d'import attendue : {err}");
+
+    // 4. Cas d'erreur : échec de show_frame (wait_fence) propagé.
+    let mut show_fail = std::collections::VecDeque::from([
+        Some(ProcEvent::Message(Message::PoolInit(sample_pool()))),
+        Some(ProcEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 9, pts_us: 0 })),
+    ]);
+    let err = await_d10_open_first_frame(
+        &mut show_fail,
+        &mut (),
+        |q| q.pop_front().flatten(),
+        |_, _, _| Ok(()),
+        |_, _, _| Err("wait_fence expiré".into()),
+    )
+    .unwrap_err();
+    assert!(err.contains("wait_fence"), "erreur wait_fence attendue : {err}");
+
+    // 5. Cas d'erreur : PoolInit dupliqué avant FrameReady refusé.
+    let mut dup_pool = std::collections::VecDeque::from([
+        Some(ProcEvent::Message(Message::PoolInit(sample_pool()))),
+        Some(ProcEvent::Message(Message::PoolInit(sample_pool()))),
+    ]);
+    assert!(
+        await_d10_open_first_frame(
+            &mut dup_pool,
+            &mut (),
+            |q| q.pop_front().flatten(),
+            |_, _, _| Ok(()),
+            |_, _, _| Ok(()),
+        )
+        .is_err(),
+        "PoolInit dupliqué avant la 1re image doit échouer"
+    );
+}
+
+#[test]
 fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_leak_no_path() {
     let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let main = headless_main_window();
@@ -783,6 +1079,49 @@ fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_l
     }
 }
 
+#[test]
+fn cf2d4_2_given_handle_snapshots_when_checking_leaks_then_app_handles_are_strict_and_ntdll_threadpool_noise_is_bounded()
+ {
+    use std::collections::BTreeMap;
+    let map = |pairs: &[(&str, usize)]| -> BTreeMap<String, usize> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
+    };
+
+    let base = map(&[("File", 12), ("Process", 0), ("Event", 109), ("Semaphore", 24), ("Timer", 10), ("ALPC Port", 7)]);
+    assert_eq!(check_handle_leak_snapshot(&base, &base), Ok(()));
+
+    // Bruit observé du ThreadPool Windows (`ntdll.dll`) : 1 worker + 5 primitives + ALPC Port.
+    let tp_noise = map(&[
+        ("File", 12),
+        ("Process", 0),
+        ("Event", 110),
+        ("Semaphore", 26),
+        ("Timer", 12),
+        ("Thread(ntdll.dll)", 1),
+        ("ALPC Port", 7),
+    ]);
+    assert_eq!(check_handle_leak_snapshot(&base, &tp_noise), Ok(()));
+
+    // Toute fuite applicative (+1 File, +1 Process, +1 Thread hors ntdll.dll) est rejetée avec 0 tolérance.
+    let file_leak =
+        map(&[("File", 13), ("Process", 0), ("Event", 109), ("Semaphore", 24), ("Timer", 10), ("ALPC Port", 7)]);
+    assert!(check_handle_leak_snapshot(&base, &file_leak).unwrap_err().contains("File:12->13"));
+
+    let app_thread_leak = map(&[
+        ("File", 12),
+        ("Thread(recette_f2d4.exe)", 1),
+        ("Event", 109),
+        ("Semaphore", 24),
+        ("Timer", 10),
+        ("ALPC Port", 7),
+    ]);
+    assert!(check_handle_leak_snapshot(&base, &app_thread_leak).unwrap_err().contains("Thread(recette_f2d4.exe)"));
+
+    // Une fuite d'Event/Semaphore sans nouveau worker `ntdll.dll` est également rejetée.
+    let event_leak = map(&[("File", 12), ("Event", 110), ("Semaphore", 24), ("Timer", 10), ("ALPC Port", 7)]);
+    assert!(check_handle_leak_snapshot(&base, &event_leak).unwrap_err().contains("Event:109->110"));
+}
+
 // --- Tests GPU bout en bout (D10, D2, C3, C18, C29) ---
 
 #[test]
@@ -801,9 +1140,7 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
     let f3_mkv = scratch.write("ZZ-TEST-03.mkv", &remux_mp4_to_mkv(&mp4_bytes));
 
     let has_hevc = query_verified_hevc_appx_package().is_some();
-    let luid = utsushi_render::gpu::Gpu::open(utsushi_render::gpu::new_instance(), AdapterChoice::Auto)
-        .expect("GPU D3D12")
-        .luid;
+    let mut d10_renderer = Renderer::new(RendererConfig::default(), None).expect("Renderer D3D12 D10");
     let mut playlist: Vec<PathBuf> = vec![f1_mp4.clone(), f2_mov.clone(), f3_mkv.clone()];
     let mut hevc_paths: Option<(PathBuf, PathBuf)> = None;
     if has_hevc {
@@ -839,15 +1176,35 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
         harness.engine.send(Command::Close);
         assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe");
     }
+    let d10_staged = StagedDecodeExe::new();
+    let d10_sup = Supervisor::new().expect("Supervisor D10");
+    // Chauffe D10 (`OpenSharedHandle` + `wait_fence` + événement interne du `Renderer`) avant la référence de poignées.
+    let _ = measure_mp4_historical_iter(
+        &d10_sup,
+        &mut d10_renderer,
+        &d10_staged.exe,
+        &f1_mp4,
+        Confinement::Unconfined,
+        5_000_000,
+    );
+    let _ = measure_mp4_historical_iter(
+        &d10_sup,
+        &mut d10_renderer,
+        &d10_staged.exe,
+        &f1_mp4,
+        Confinement::AppContainer(AppContainerProfile::DECODE),
+        5_000_000,
+    );
     // Chauffe la lecture des tables iphlpapi/NSI avant la référence de poignées.
     assert_zero_sockets_for_pids(&[std::process::id()], "chauffe CF2d.4-1");
     thread::sleep(Duration::from_millis(100));
     let baseline_handles = current_handle_count();
+    let baseline_snapshot = snapshot_handle_counts();
 
     // Option 2b :
     // 1) Comparaison avec et sans AppContainer sur MP4 H.264 par la voie historique (mesures alternées,
     //    seuils D10 de `docs/LOT-D10.md:88-91` : +15 ms spawn, +20 ms ouverture, +5 ms seek).
-    assert_d10_mp4_alternated_overhead(&f1_mp4, luid);
+    assert_d10_mp4_alternated_overhead(&d10_sup, &mut d10_renderer, &d10_staged.exe, &f1_mp4);
 
     // 2) Recette bout en bout confinée sur MP4 (référence non-régression), MOV et MKV (H.264 et HEVC)
     //    mesurés en alternance (et non par blocs), avec seuils absolus sur ouverture et seek 5 s.
@@ -878,9 +1235,11 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
 
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
+    let final_snapshot = snapshot_handle_counts();
     let delta = i64::from(final_handles) - i64::from(baseline_handles);
     assert_eq!(
-        delta, 0,
+        check_handle_leak_snapshot(&baseline_snapshot, &final_snapshot),
+        Ok(()),
         "CF2d.4-1 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
 }
@@ -908,7 +1267,7 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
 
     let mut harness = Harness::new();
     // Chauffe D3D11/D3D12 (chemin erreur et chemin nominal jusqu'à Eos), tables sockets et catalogues FR/EN
-    // avant la mesure stricte de poignées (delta == 0).
+    // avant la mesure stricte de poignées.
     harness.open(&corrupt_mkv);
     let warm_err = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
     assert_eq!(failure_kind(&warm_err), Some(ErrorKind::Corrupt), "chauffe erreur MKV : {warm_err:?}");
@@ -926,6 +1285,7 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
     assert_zero_sockets_for_pids(&[std::process::id()], "chauffe CF2d.4-2");
     thread::sleep(Duration::from_millis(150));
     let baseline_handles = current_handle_count();
+    let baseline_snapshot = snapshot_handle_counts();
 
     for (label, bad_path, expected_kind) in [
         ("MKV tronqué", &corrupt_mkv, ErrorKind::Corrupt),
@@ -959,9 +1319,11 @@ fn cf2d4_2_given_corrupt_mkv_renamed_mp4_and_truncated_mov_when_opened_then_type
 
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
+    let final_snapshot = snapshot_handle_counts();
     let delta = i64::from(final_handles) - i64::from(baseline_handles);
     assert_eq!(
-        delta, 0,
+        check_handle_leak_snapshot(&baseline_snapshot, &final_snapshot),
+        Ok(()),
         "CF2d.4-2 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
 }
