@@ -68,6 +68,7 @@ pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
     match error {
         SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
         SpawnError::InvalidExecutable
+        | SpawnError::ReservedArgument
         | SpawnError::InvalidProfile
         | SpawnError::AppContainerProfileFailed { .. }
         | SpawnError::ExecutableAccessCheckFailed { .. }

@@ -112,6 +112,8 @@ pub enum LaunchStage {
 pub enum SpawnError {
     /// Chemin d'exécutable non absolu.
     InvalidExecutable,
+    /// Argument réservé au lanceur (`--ring-handle`, `--ring-bytes`, `--packet-pipe`) fourni dans `ChildSpec::args`.
+    ReservedArgument,
     /// Nom de profil AppContainer invalide.
     InvalidProfile,
     /// Échec d'initialisation du profil AppContainer ou de résolution du dossier `AC`.
@@ -134,6 +136,7 @@ impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SpawnError::InvalidExecutable => write!(f, "chemin de l'exécutable invalide"),
+            SpawnError::ReservedArgument => write!(f, "argument réservé au lanceur interdit dans spec.args"),
             SpawnError::InvalidProfile => write!(f, "nom de profil AppContainer invalide"),
             SpawnError::AppContainerProfileFailed { .. } => {
                 write!(f, "échec d'initialisation du confinement AppContainer")
@@ -259,6 +262,14 @@ fn launch_inner(
 ) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
+    }
+    if spec.args.iter().any(|arg| {
+        matches!(arg.as_str(), "--ring-handle" | "--ring-bytes" | "--packet-pipe")
+            || arg.starts_with("--ring-handle=")
+            || arg.starts_with("--ring-bytes=")
+            || arg.starts_with("--packet-pipe=")
+    }) {
+        return Err(SpawnError::ReservedArgument);
     }
     let _guard = LAUNCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 

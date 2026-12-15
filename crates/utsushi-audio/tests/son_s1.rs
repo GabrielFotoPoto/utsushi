@@ -23,7 +23,7 @@ use std::time::Duration;
 use utsushi_audio::{PcmRingReader, RingError};
 use utsushi_ipc::{IpcError, Message, Peer, Role, SeekMode};
 use utsushi_process::{
-    AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, SendError, Supervisor, Timeouts,
+    AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, SendError, SpawnError, Supervisor, Timeouts,
     ensure_appcontainer_profile, profile_ac_dir,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
@@ -101,9 +101,45 @@ fn spawn_audio(exe: &Path, args: &[&str]) -> (utsushi_process::Child, PcmRingRea
     (child, reader, expected_handle)
 }
 
+mod sealed {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID,
+    };
+
+    /// Trait scellé restreignant la lecture d'octets bruts aux quatre lignes POD des tables réseau Windows.
+    /// Chacune ne contient que des entiers / tableaux d'octets sans invariant de validité.
+    pub trait NetworkTableRow: Copy {
+        fn owning_pid(&self) -> u32;
+    }
+
+    impl NetworkTableRow for MIB_TCPROW_OWNER_PID {
+        fn owning_pid(&self) -> u32 {
+            self.dwOwningPid
+        }
+    }
+
+    impl NetworkTableRow for MIB_TCP6ROW_OWNER_PID {
+        fn owning_pid(&self) -> u32 {
+            self.dwOwningPid
+        }
+    }
+
+    impl NetworkTableRow for MIB_UDPROW_OWNER_PID {
+        fn owning_pid(&self) -> u32 {
+            self.dwOwningPid
+        }
+    }
+
+    impl NetworkTableRow for MIB_UDP6ROW_OWNER_PID {
+        fn owning_pid(&self) -> u32 {
+            self.dwOwningPid
+        }
+    }
+}
+
 /// Parcourt une table réseau Windows brute sans exiger d'alignement et en bornant `dwNumEntries`
 /// à la taille réellement présente dans `buf`.
-fn count_rows_for_pid<Row>(buf: &[u8], rows_offset: usize, pid: u32, owning_pid: impl Fn(&Row) -> u32) -> usize {
+fn count_rows_for_pid<Row: sealed::NetworkTableRow>(buf: &[u8], rows_offset: usize, pid: u32) -> usize {
     if buf.len() < std::mem::size_of::<u32>() || buf.len() < rows_offset {
         return 0;
     }
@@ -115,9 +151,10 @@ fn count_rows_for_pid<Row>(buf: &[u8], rows_offset: usize, pid: u32, owning_pid:
     for i in 0..count {
         let offset = rows_offset + i * row_size;
         // SAFETY : `offset + row_size <= buf.len()` garanti par `i < count <= max_rows`,
-        // et `read_unaligned` n'exige aucun alignement du tampon `buf`.
+        // `read_unaligned` n'exige aucun alignement du tampon `buf`, et `Row: sealed::NetworkTableRow`
+        // limite ce helper aux quatre structures C POD Windows où toute séquence d'octets est valide.
         let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<Row>()) };
-        if owning_pid(&row) == pid {
+        if row.owning_pid() == pid {
             matches += 1;
         }
     }
@@ -156,17 +193,13 @@ fn count_pid_sockets(pid: u32) -> (usize, usize) {
     let tcp6 = query_table(|ptr, len| unsafe {
         GetExtendedTcpTable(ptr, len, false, u32::from(AF_INET6.0), TCP_TABLE_OWNER_PID_ALL, 0)
     });
-    let tcp_count = count_rows_for_pid::<MIB_TCPROW_OWNER_PID>(
-        &tcp4,
-        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
-        pid,
-        |r| r.dwOwningPid,
-    ) + count_rows_for_pid::<MIB_TCP6ROW_OWNER_PID>(
-        &tcp6,
-        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
-        pid,
-        |r| r.dwOwningPid,
-    );
+    let tcp_count =
+        count_rows_for_pid::<MIB_TCPROW_OWNER_PID>(&tcp4, std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table), pid)
+            + count_rows_for_pid::<MIB_TCP6ROW_OWNER_PID>(
+                &tcp6,
+                std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+                pid,
+            );
 
     let udp4 = query_table(|ptr, len| unsafe {
         GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET.0), UDP_TABLE_OWNER_PID, 0)
@@ -174,17 +207,13 @@ fn count_pid_sockets(pid: u32) -> (usize, usize) {
     let udp6 = query_table(|ptr, len| unsafe {
         GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET6.0), UDP_TABLE_OWNER_PID, 0)
     });
-    let udp_count = count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(
-        &udp4,
-        std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table),
-        pid,
-        |r| r.dwOwningPid,
-    ) + count_rows_for_pid::<MIB_UDP6ROW_OWNER_PID>(
-        &udp6,
-        std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
-        pid,
-        |r| r.dwOwningPid,
-    );
+    let udp_count =
+        count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(&udp4, std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table), pid)
+            + count_rows_for_pid::<MIB_UDP6ROW_OWNER_PID>(
+                &udp6,
+                std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
+                pid,
+            );
 
     (tcp_count, udp_count)
 }
@@ -563,13 +592,40 @@ fn parseur_table_reseau_non_aligne_et_borne() {
         std::ptr::write_unaligned(slice.as_mut_ptr().add(rows_offset).cast::<MIB_UDPROW_OWNER_PID>(), row);
     }
 
-    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 4242, |r| r.dwOwningPid), 1);
-    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 9999, |r| r.dwOwningPid), 0);
+    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 4242), 1);
+    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 9999), 0);
     // Tampon trop court pour contenir la ligne : borné à 0 sans lecture hors limites.
-    assert_eq!(
-        count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(&slice[..rows_offset + row_size - 1], rows_offset, 4242, |r| {
-            r.dwOwningPid
-        }),
-        0
-    );
+    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(&slice[..rows_offset + row_size - 1], rows_offset, 4242), 0);
+}
+
+#[test]
+fn lanceur_refuse_ring_handle_dans_spec_args() {
+    let staged = StagedExe::stage_audio("dup-args");
+    let reader = PcmRingReader::create(RING_CAPACITY_BYTES).expect("création section PCM");
+    for bad_args in [
+        vec!["--ring-handle".to_string(), "42".to_string()],
+        vec!["--ring-bytes".to_string(), "65536".to_string()],
+        vec!["--ring-handle=42".to_string()],
+        vec!["--ring-bytes=65536".to_string()],
+    ] {
+        let spec = ChildSpec {
+            exe: staged.path().to_path_buf(),
+            args: bad_args.clone(),
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
+        };
+        let res = supervisor().spawn_with_section(
+            &spec,
+            Peer::Audio,
+            reader.section_handle(),
+            reader.capacity_bytes(),
+            Timeouts::default(),
+        );
+        assert_eq!(
+            res.err(),
+            Some(SpawnError::ReservedArgument),
+            "le lanceur doit refuser {bad_args:?} dans spec.args"
+        );
+    }
 }

@@ -9,10 +9,12 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use utsushi_ipc::limits::MAX_AUDIO_RING_BYTES;
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Role, read_message, write_message};
 use utsushi_process::{AppContainerProfile, Policies, child_side};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::Storage::FileSystem::GetFileSizeEx;
+use windows::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
 
 use crate::ring::PcmRingWriter;
 
@@ -23,24 +25,66 @@ const BLOCK_DURATION_US: i64 = 20_000;
 const BLOCK_BYTES: u32 = BLOCK_FRAMES * (CHANNELS as u32) * 4;
 const SYNTH_BLOCKS: u32 = 4;
 
+fn parse_ring_args_from<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(u64, u32)> {
+    let mut ring_handle: Option<u64> = None;
+    let mut ring_bytes: Option<u32> = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--ring-handle" {
+            if ring_handle.is_some() {
+                return None;
+            }
+            ring_handle = Some(it.next()?.parse().ok()?);
+        } else if arg.starts_with("--ring-handle=") {
+            return None;
+        } else if arg == "--ring-bytes" {
+            if ring_bytes.is_some() {
+                return None;
+            }
+            ring_bytes = Some(it.next()?.parse().ok()?);
+        } else if arg.starts_with("--ring-bytes=") {
+            return None;
+        }
+    }
+    Some((ring_handle?, ring_bytes?))
+}
+
 fn parse_ring_args() -> Option<(u64, u32)> {
-    let args: Vec<String> = std::env::args().collect();
-    let handle = args.iter().position(|a| a == "--ring-handle").and_then(|i| args.get(i + 1))?.parse().ok()?;
-    let bytes = args.iter().position(|a| a == "--ring-bytes").and_then(|i| args.get(i + 1))?.parse().ok()?;
-    Some((handle, bytes))
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_ring_args_from(args.iter().map(String::as_str))
 }
 
 fn take_inherited_ring_args() -> Option<(OwnedHandle, u32)> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     let (raw, bytes) = parse_ring_args()?;
-    if raw == 0 || raw > 0xFFFF_FFFE {
+    if raw == 0 || raw > 0xFFFF_FFFE || bytes == 0 || bytes > MAX_AUDIO_RING_BYTES || !bytes.is_multiple_of(4) {
         return None;
+    }
+    let handle = HANDLE(raw as usize as *mut _);
+    // Vérifie avant toute prise de possession que la poignée est ouverte, héritée (`HANDLE_FLAG_INHERIT`,
+    // donc issue de la `HANDLE_LIST` du principal qui ne contient que stdin, stdout et cette section)
+    // et qu'il s'agit bien d'un objet Section mappable en `FILE_MAP_WRITE` de la taille attendue.
+    let mut flags = 0u32;
+    // SAFETY : lecture des drapeaux sans transférer la propriété ni fermer la poignée.
+    if unsafe { GetHandleInformation(handle, &mut flags) }.is_err() || (flags & HANDLE_FLAG_INHERIT.0) == 0 {
+        return None;
+    }
+    // SAFETY : teste le mappage en écriture sur une poignée ouverte ; échoue sur tout objet non-Section
+    // (ex. tube stdin/stdout, fichier, événement) sans jamais fermer la poignée.
+    let probe_view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, bytes as usize) };
+    if probe_view.Value.is_null() {
+        return None;
+    }
+    // SAFETY : `probe_view` provient du `MapViewOfFile` réussi ci-dessus.
+    unsafe {
+        let _ = UnmapViewOfFile(probe_view);
     }
     if TAKEN.swap(true, Ordering::AcqRel) {
         return None;
     }
-    // SAFETY : `--ring-handle` est dupliqué exclusivement pour ce processus fils par `Supervisor::spawn_with_section`
-    // et `TAKEN` garantit qu'un seul `OwnedHandle` en prend possession dans le processus.
+    // SAFETY : la poignée est ouverte, héritée via la `HANDLE_LIST` du principal (`Supervisor::spawn_with_section`),
+    // vérifiée comme objet Section mappable en écriture, unique (doublons `--ring-handle` refusés côté lanceur
+    // et côté fils), et `TAKEN` garantit qu'un seul `OwnedHandle` en prend possession dans le processus.
     let owned = unsafe { OwnedHandle::from_raw_handle(raw as usize as *mut _) };
     Some((owned, bytes))
 }
@@ -479,4 +523,29 @@ fn run_confinement_probe(secret_path: &str, tcp_port: u16, udp_port: u16, parent
     let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::NotSupported });
     let _ = epoch;
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ring_args_from;
+
+    #[test]
+    fn parse_ring_args_accepte_une_paire_unique() {
+        assert_eq!(parse_ring_args_from(["--ring-handle", "128", "--ring-bytes", "65536"]), Some((128, 65536)));
+    }
+
+    #[test]
+    fn parse_ring_args_refuse_les_doublons_et_formes_collees() {
+        assert_eq!(
+            parse_ring_args_from(["--ring-handle", "42", "--ring-handle", "128", "--ring-bytes", "65536"]),
+            None
+        );
+        assert_eq!(
+            parse_ring_args_from(["--ring-handle", "128", "--ring-bytes", "4096", "--ring-bytes", "65536"]),
+            None
+        );
+        assert_eq!(parse_ring_args_from(["--ring-handle=42", "--ring-bytes", "65536"]), None);
+        assert_eq!(parse_ring_args_from(["--ring-handle", "128", "--ring-bytes=65536"]), None);
+        assert_eq!(parse_ring_args_from(["--ring-handle", "128"]), None);
+    }
 }
