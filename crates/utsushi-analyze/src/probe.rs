@@ -24,8 +24,11 @@ use utsushi_ipc::{
 use crate::error::ProbeError;
 use crate::limits::{
     MAX_BOXES, MAX_BYTES_READ, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS, MAX_EBML_HEADER_SIZE,
-    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
+    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE, MAX_SEEKHEAD_ENTRIES,
 };
+
+/// Nombre maximal de `Cluster` consécutifs sautés linéairement sans `SeekHead` avant d'arrêter la sonde EBML.
+const MAX_EBML_CLUSTER_SKIPS: u32 = 16;
 
 type Result<T> = std::result::Result<T, ProbeError>;
 
@@ -478,11 +481,17 @@ impl<R: Read + Seek> Prober<R> {
         }
         let container = container.ok_or(ProbeError::UnsupportedContainer)?;
 
-        // Parcours itératif borné des éléments suivants (Segment, Tracks, Cluster sauté, Cues...).
+        // Parcours itératif borné des éléments suivants (Segment, SeekHead, Tracks, Cluster, Cues...).
         let mut stack = [0u64; MAX_EBML_DEPTH];
         let mut depth: usize = 0;
         let mut cue_entries: u32 = 0;
         let mut cues_bytes: u64 = 0;
+        let mut segment_data_start: Option<u64> = None;
+        let mut segment_end: u64 = self.len;
+        let mut seek_cues_pos: Option<u64> = None;
+        let mut seek_secondary_head: Option<u64> = None;
+        let mut cues_scanned = false;
+        let mut cluster_skips: u32 = 0;
         while pos < self.len {
             while depth > 0 {
                 let top = stack.get(depth.saturating_sub(1)).copied().unwrap_or(0);
@@ -512,6 +521,7 @@ impl<R: Read + Seek> Prober<R> {
                             return Err(ProbeError::BoxOverflow);
                         }
                         self.scan_ebml_cues(pos, elem_end, &mut cue_entries)?;
+                        cues_scanned = true;
                         pos = elem_end;
                         continue;
                     }
@@ -522,9 +532,74 @@ impl<R: Read + Seek> Prober<R> {
                     if elem_end > limit {
                         return Err(ProbeError::BoxOverflow);
                     }
+                    if id == 0x114D_9B74
+                        && depth == 1
+                        && let Some(seg_start) = segment_data_start
+                    {
+                        self.scan_ebml_seek_head(
+                            pos,
+                            elem_end,
+                            seg_start,
+                            segment_end,
+                            &mut seek_cues_pos,
+                            &mut seek_secondary_head,
+                        )?;
+                        pos = elem_end;
+                        continue;
+                    }
+                    if id == 0x1F43_B675 && depth == 1 {
+                        if cues_scanned {
+                            break;
+                        }
+                        if let Some(seg_start) = segment_data_start {
+                            if seek_cues_pos.is_none()
+                                && let Some(sh_pos) = seek_secondary_head.take()
+                                && sh_pos >= elem_end
+                                && sh_pos < segment_end
+                            {
+                                let mut sh_cur = sh_pos;
+                                let sh_id = self
+                                    .read_ebml_vint(&mut sh_cur, segment_end, false)?
+                                    .ok_or(ProbeError::InvalidBoxSize)?;
+                                let sh_sz = self.read_ebml_vint(&mut sh_cur, segment_end, true)?;
+                                if sh_id == 0x114D_9B74
+                                    && let Some(sh_len) = sh_sz
+                                    && let Some(sh_end) = sh_cur.checked_add(sh_len)
+                                    && sh_end <= segment_end
+                                {
+                                    let mut no_chain = None;
+                                    self.scan_ebml_seek_head(
+                                        sh_cur,
+                                        sh_end,
+                                        seg_start,
+                                        segment_end,
+                                        &mut seek_cues_pos,
+                                        &mut no_chain,
+                                    )?;
+                                }
+                            }
+                            if let Some(cues_pos) = seek_cues_pos.take()
+                                && cues_pos >= elem_end
+                                && cues_pos < segment_end
+                            {
+                                self.validate_ebml_cues_at(cues_pos, segment_end, &mut cues_bytes, &mut cue_entries)?;
+                                break;
+                            }
+                        }
+                        cluster_skips = cluster_skips.saturating_add(1);
+                        if cluster_skips >= MAX_EBML_CLUSTER_SKIPS {
+                            break;
+                        }
+                        pos = elem_end;
+                        continue;
+                    }
                     if is_ebml_master(id) {
                         if depth >= MAX_EBML_DEPTH {
                             return Err(ProbeError::NestingTooDeep);
+                        }
+                        if id == 0x1853_8067 && depth == 0 && segment_data_start.is_none() {
+                            segment_data_start = Some(pos);
+                            segment_end = elem_end;
                         }
                         if let Some(slot) = stack.get_mut(depth) {
                             *slot = elem_end;
@@ -542,6 +617,10 @@ impl<R: Read + Seek> Prober<R> {
                         if depth >= MAX_EBML_DEPTH {
                             return Err(ProbeError::NestingTooDeep);
                         }
+                        if id == 0x1853_8067 && depth == 0 && segment_data_start.is_none() {
+                            segment_data_start = Some(pos);
+                            segment_end = limit;
+                        }
                         if let Some(slot) = stack.get_mut(depth) {
                             *slot = limit;
                         }
@@ -553,6 +632,109 @@ impl<R: Read + Seek> Prober<R> {
             }
         }
         Ok(container_only(container))
+    }
+
+    /// Lit un entier non signé EBML gros-boutiste de 0 à 8 octets.
+    fn read_ebml_uint(&mut self, start: u64, size: u64) -> Result<u64> {
+        if size > 8 {
+            return Err(ProbeError::InvalidBoxSize);
+        }
+        let mut value = 0u64;
+        let mut i = 0u64;
+        while i < size {
+            let off = start.checked_add(i).ok_or(ProbeError::BoxOverflow)?;
+            let [b] = self.read_at::<1>(off)?;
+            value = (value << 8) | u64::from(b);
+            i = i.saturating_add(1);
+        }
+        Ok(value)
+    }
+
+    /// Parcourt un `SeekHead` borné (`MAX_SEEKHEAD_ENTRIES`) pour repérer `Cues` et un éventuel `SeekHead` secondaire.
+    fn scan_ebml_seek_head(
+        &mut self,
+        start: u64,
+        end: u64,
+        seg_data_start: u64,
+        seg_end: u64,
+        seek_cues: &mut Option<u64>,
+        seek_next_head: &mut Option<u64>,
+    ) -> Result<()> {
+        let mut cur = start;
+        let mut entries: u32 = 0;
+        while cur < end && entries < MAX_SEEKHEAD_ENTRIES {
+            self.boxes = self.boxes.saturating_add(1);
+            if self.boxes > MAX_EBML_ELEMENTS {
+                return Err(ProbeError::TooManyBoxes);
+            }
+            let id = self.read_ebml_vint(&mut cur, end, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let sz = self.read_ebml_vint(&mut cur, end, true)?.ok_or(ProbeError::InvalidBoxSize)?;
+            let elem_end = cur.checked_add(sz).ok_or(ProbeError::BoxOverflow)?;
+            if elem_end > end {
+                return Err(ProbeError::BoxOverflow);
+            }
+            if id == 0x4DBB {
+                entries = entries.saturating_add(1);
+                let mut seek_id = None;
+                let mut seek_pos = None;
+                let mut inner = cur;
+                while inner < elem_end {
+                    self.boxes = self.boxes.saturating_add(1);
+                    if self.boxes > MAX_EBML_ELEMENTS {
+                        return Err(ProbeError::TooManyBoxes);
+                    }
+                    let cid = self.read_ebml_vint(&mut inner, elem_end, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+                    let csz = self.read_ebml_vint(&mut inner, elem_end, true)?.ok_or(ProbeError::InvalidBoxSize)?;
+                    let cend = inner.checked_add(csz).ok_or(ProbeError::BoxOverflow)?;
+                    if cend > elem_end {
+                        return Err(ProbeError::BoxOverflow);
+                    }
+                    if cid == 0x53AB && (1..=4).contains(&csz) {
+                        seek_id = Some(self.read_ebml_uint(inner, csz)?);
+                    } else if cid == 0x53AC && csz <= 8 {
+                        seek_pos = Some(self.read_ebml_uint(inner, csz)?);
+                    }
+                    inner = cend;
+                }
+                if let (Some(target_id), Some(rel)) = (seek_id, seek_pos)
+                    && let Some(abs) = seg_data_start.checked_add(rel)
+                    && abs < seg_end
+                {
+                    if target_id == 0x1C53_BB6B && seek_cues.is_none() {
+                        *seek_cues = Some(abs);
+                    } else if target_id == 0x114D_9B74 && seek_next_head.is_none() && abs >= end {
+                        *seek_next_head = Some(abs);
+                    }
+                }
+            }
+            cur = elem_end;
+        }
+        Ok(())
+    }
+
+    /// Vérifie un bloc `Cues` atteint directement par `SeekHead` contre `MAX_INDEX_BYTES` et `MAX_INDEX_ENTRIES`.
+    fn validate_ebml_cues_at(
+        &mut self,
+        cues_pos: u64,
+        seg_end: u64,
+        cues_bytes: &mut u64,
+        cue_entries: &mut u32,
+    ) -> Result<()> {
+        let mut cur = cues_pos;
+        let id = self.read_ebml_vint(&mut cur, seg_end, false)?.ok_or(ProbeError::InvalidBoxSize)?;
+        if id != 0x1C53_BB6B {
+            return Ok(());
+        }
+        let sz = self.read_ebml_vint(&mut cur, seg_end, true)?.ok_or(ProbeError::InvalidBoxSize)?;
+        *cues_bytes = cues_bytes.saturating_add(sz);
+        if *cues_bytes > MAX_INDEX_BYTES {
+            return Err(ProbeError::IndexTooLarge);
+        }
+        let elem_end = cur.checked_add(sz).ok_or(ProbeError::ElementTooLarge)?;
+        if elem_end > seg_end {
+            return Err(ProbeError::BoxOverflow);
+        }
+        self.scan_ebml_cues(cur, elem_end, cue_entries)
     }
 
     /// Parcourt un bloc `Cues` borné (`end - start <= MAX_INDEX_BYTES`) dans un tampon fixe de 8 Kio
