@@ -137,6 +137,7 @@ struct SharedState {
     packet_closed: bool,
     outbox: VecDeque<PacketMessage>,
     outbox_bytes: usize,
+    hello_enqueued: bool,
     writer_stop: bool,
     writer_done: bool,
 }
@@ -157,6 +158,7 @@ impl SharedState {
             packet_closed: false,
             outbox: VecDeque::new(),
             outbox_bytes: 0,
+            hello_enqueued: false,
             writer_stop: false,
             writer_done: false,
         }
@@ -194,8 +196,7 @@ impl SharedState {
         self.credit_packets = 0;
         self.credit_bytes = 0;
         // `Hello` v1 ouvre la session paquets et ne doit jamais être purgé par un `Seek`.
-        self.outbox.retain(|msg| matches!(msg, PacketMessage::Hello { .. }));
-        self.outbox_bytes = self.outbox.iter().fold(0usize, |acc, msg| acc.saturating_add(msg.queued_bytes()));
+        self.purge_non_hello_outbox();
         if let Some((pending_ep, p, b)) = self.pending_epoch_credit {
             if pending_ep == new_epoch {
                 self.credit_packets = p.min(self.max_packets);
@@ -230,6 +231,11 @@ impl SharedState {
     fn clear_outbox(&mut self) {
         self.outbox.clear();
         self.outbox_bytes = 0;
+    }
+
+    fn purge_non_hello_outbox(&mut self) {
+        self.outbox.retain(|msg| matches!(msg, PacketMessage::Hello { .. }));
+        self.outbox_bytes = self.outbox.iter().fold(0usize, |acc, msg| acc.saturating_add(msg.queued_bytes()));
     }
 
     fn consume_credit(&mut self, packets: usize, bytes: usize) {
@@ -515,8 +521,13 @@ fn spawn_writer<W: Write + Send + 'static>(
 
 fn finish_with_terminal(shared: &Arc<(Mutex<SharedState>, Condvar)>, msg: PacketMessage) {
     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-    st.clear_outbox();
+    // Préserve `Hello` v1 s'il est encore en file : il doit toujours sortir en premier, y compris sur le chemin terminal.
+    st.purge_non_hello_outbox();
     if !st.packet_closed {
+        if !st.hello_enqueued {
+            st.push_outbox(PacketMessage::Hello { role: Role::Analyze });
+            st.hello_enqueued = true;
+        }
         st.push_outbox(msg);
     }
     st.writer_stop = true;
@@ -774,6 +785,7 @@ fn enqueue_hello(shared: &Arc<(Mutex<SharedState>, Condvar)>) -> WaitOutcome {
         if st.has_credit(1, 0) && st.has_outbox_capacity(1, 0) {
             st.consume_credit(1, 0);
             st.push_outbox(PacketMessage::Hello { role: Role::Analyze });
+            st.hello_enqueued = true;
             shared.1.notify_all();
             return WaitOutcome::Granted;
         }
@@ -931,5 +943,114 @@ mod tests {
         assert!(st_bytes.has_credit(1, 1));
         assert!(!st_bytes.has_outbox_capacity(1, 1), "outbox doit refuser tout octet au-dela de 32 Mio");
         assert_eq!(st_bytes.outbox_bytes, MAX_PACKET_QUEUE_BYTES);
+    }
+
+    struct FailOnSeekReader<R> {
+        inner: R,
+        fail_seek: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl<R: Read> Read for FailOnSeekReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R: Seek> Seek for FailOnSeekReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.fail_seek.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "seek failed"));
+            }
+            self.inner.seek(pos)
+        }
+    }
+
+    fn run_early_seek_with_held_writer<R: Read + Seek + Send + 'static>(
+        demux: ActiveDemuxer<R>,
+        pending_seek: (u32, i64),
+    ) -> (Result<(), ServeError>, Vec<PacketMessage>) {
+        let shared = Arc::new((Mutex::new(SharedState::new(DemuxStreamConfig::default(), 1)), Condvar::new()));
+        {
+            let mut st = shared.0.lock().expect("lock");
+            st.pending_seek = Some(pending_seek);
+        }
+
+        let shared_loop = Arc::clone(&shared);
+        let loop_handle = thread::spawn(move || run_demux_loop(demux, 1, 0, &shared_loop));
+
+        // Retient le thread d'ecriture jusqu'a ce que finish_with_terminal ait tourne.
+        {
+            let st = shared.0.lock().expect("lock");
+            let (st, _) =
+                shared.1.wait_timeout_while(st, Duration::from_secs(3), |s| !s.writer_stop).expect("wait writer_stop");
+            assert!(st.writer_stop, "finish_with_terminal n'a pas ete atteint avant l'echeance");
+        }
+
+        let (mut pkt_r, pkt_w) = io::pipe().expect("pipe pkt");
+        let writer_handle = spawn_writer(pkt_w, Arc::clone(&shared));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_handle = thread::spawn(move || {
+            while let Ok(Some(msg)) = read_packet_message(&mut pkt_r) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let loop_res = loop_handle.join().expect("join loop");
+        writer_handle.join().expect("join writer");
+        reader_handle.join().expect("join reader");
+
+        let frames: Vec<PacketMessage> = rx.try_iter().collect();
+        (loop_res, frames)
+    }
+
+    #[test]
+    fn early_seek_rejected_or_failed_with_held_writer_still_emits_hello_first() {
+        // 1) Seek precoce refuse (epoch <= current_epoch) : Hello puis Cancel.
+        {
+            let mkv = crate::corpus_mkv::reference_mkv_h264();
+            let demux = ActiveDemuxer::open(Container::Mkv, Cursor::new(mkv)).expect("open mkv");
+            let (res, frames) = run_early_seek_with_held_writer(demux, (1, 0));
+
+            assert!(matches!(res, Err(ServeError::Unexpected(Kind::Seek))), "res inattendu: {res:?}");
+            assert_eq!(
+                frames,
+                vec![PacketMessage::Hello { role: Role::Analyze }, PacketMessage::Cancel { epoch: 1 }],
+                "Hello doit sortir avant Cancel meme si le writer est retenu"
+            );
+            let mut session = PacketSession::new();
+            for msg in &frames {
+                session.receive(msg).unwrap_or_else(|e| panic!("sequence invalide ({e:?}): {frames:?}"));
+            }
+        }
+
+        // 2) Seek precoce en echec (erreur I/O sur seek) : Hello puis Error.
+        {
+            let mkv = crate::corpus_mkv::reference_mkv_h264();
+            let fail_seek = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = FailOnSeekReader { inner: Cursor::new(mkv), fail_seek: Arc::clone(&fail_seek) };
+            let demux = ActiveDemuxer::open(Container::Mkv, reader).expect("open mkv");
+            fail_seek.store(true, std::sync::atomic::Ordering::SeqCst);
+
+            let (res, frames) = run_early_seek_with_held_writer(demux, (2, 5_000_000));
+
+            assert!(res.is_ok(), "res inattendu: {res:?}");
+            assert_eq!(frames.len(), 2, "Hello puis Error attendus, recu: {frames:?}");
+            assert_eq!(
+                frames.first(),
+                Some(&PacketMessage::Hello { role: Role::Analyze }),
+                "Hello doit sortir avant Error meme si le writer est retenu: {frames:?}"
+            );
+            assert!(
+                matches!(frames.get(1), Some(PacketMessage::Error { .. })),
+                "Error attendu en 2e trame: {frames:?}"
+            );
+            let mut session = PacketSession::new();
+            for msg in &frames {
+                session.receive(msg).unwrap_or_else(|e| panic!("sequence invalide ({e:?}): {frames:?}"));
+            }
+        }
     }
 }

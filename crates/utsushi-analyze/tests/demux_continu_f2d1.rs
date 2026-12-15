@@ -7,7 +7,6 @@
 //! Données fictives uniquement (`ZZ-TEST-*`).
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -734,15 +733,47 @@ fn cf2d1_1_serve_demux_stdio_multiplexes_credit_and_seek() {
     let _ = handle.join().expect("thread stdio");
 }
 
+struct ReadTracker {
+    bytes: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ReadTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { bytes: Mutex::new(0), cv: Condvar::new() })
+    }
+
+    fn record(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut bytes = self.bytes.lock().expect("lock read bytes");
+        *bytes = bytes.saturating_add(n);
+        self.cv.notify_all();
+    }
+
+    fn wait_at_least(&self, min_bytes: usize, timeout: Duration) -> (bool, usize) {
+        let guard = self.bytes.lock().expect("lock read bytes");
+        let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |b| *b < min_bytes).expect("wait min bytes");
+        (*guard >= min_bytes, *guard)
+    }
+
+    fn wait_exceeds(&self, max_bytes: usize, window: Duration) -> (bool, usize) {
+        let guard = self.bytes.lock().expect("lock read bytes");
+        let (guard, _) = self.cv.wait_timeout_while(guard, window, |b| *b <= max_bytes).expect("wait max bytes");
+        (*guard > max_bytes, *guard)
+    }
+}
+
 struct CountingReader<R> {
     inner: R,
-    bytes_read: Arc<AtomicUsize>,
+    tracker: Arc<ReadTracker>,
 }
 
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.bytes_read.fetch_add(n, Ordering::SeqCst);
+        self.tracker.record(n);
         Ok(n)
     }
 }
@@ -753,26 +784,30 @@ impl<R: Seek> Seek for CountingReader<R> {
     }
 }
 
+struct WriteGateState {
+    blocked: bool,
+    entered: bool,
+}
+
 struct WriteGate {
-    blocked: Mutex<bool>,
-    entered: Mutex<bool>,
+    state: Mutex<WriteGateState>,
     cv: Condvar,
 }
 
 impl WriteGate {
     fn new_blocked() -> Arc<Self> {
-        Arc::new(Self { blocked: Mutex::new(true), entered: Mutex::new(false), cv: Condvar::new() })
+        Arc::new(Self { state: Mutex::new(WriteGateState { blocked: true, entered: false }), cv: Condvar::new() })
     }
 
     fn wait_until_blocked(&self, timeout: Duration) -> bool {
-        let guard = self.entered.lock().expect("lock entered");
-        let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |entered| !*entered).expect("wait entered");
-        *guard
+        let guard = self.state.lock().expect("lock gate");
+        let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |s| !s.entered).expect("wait entered");
+        guard.entered
     }
 
     fn release(&self) {
-        let mut blocked = self.blocked.lock().expect("lock blocked");
-        *blocked = false;
+        let mut state = self.state.lock().expect("lock gate");
+        state.blocked = false;
         self.cv.notify_all();
     }
 }
@@ -785,15 +820,12 @@ struct GatedWriter<W> {
 impl<W: Write> Write for GatedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         {
-            let mut entered = self.gate.entered.lock().expect("lock entered");
-            if !*entered {
-                *entered = true;
+            let mut state = self.gate.state.lock().expect("lock gate");
+            if !state.entered {
+                state.entered = true;
                 self.gate.cv.notify_all();
             }
-        }
-        {
-            let guard = self.gate.blocked.lock().expect("lock blocked");
-            drop(self.gate.cv.wait_while(guard, |blocked| *blocked).expect("wait gate"));
+            drop(self.gate.cv.wait_while(state, |s| s.blocked).expect("wait gate"));
         }
         self.inner.write(buf)
     }
@@ -808,8 +840,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
     // 1) Limite 64 trames : 180 trames de 4 Kio, ecriture bloquee, credits en exces.
     {
         let mkv = synthetic_mkv_with_frames(180, 4 * 1024);
-        let bytes_read = Arc::new(AtomicUsize::new(0));
-        let bytes_read_srv = Arc::clone(&bytes_read);
+        let tracker = ReadTracker::new();
+        let tracker_srv = Arc::clone(&tracker);
         let gate = WriteGate::new_blocked();
         let gate_srv = Arc::clone(&gate);
 
@@ -821,7 +853,7 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let handle = thread::spawn(move || {
             let gated_out = GatedWriter { inner: pkt_out_w, gate: gate_srv };
             serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, gated_out, DemuxStreamConfig::default(), |_| {
-                Ok(CountingReader { inner: Cursor::new(mkv), bytes_read: bytes_read_srv })
+                Ok(CountingReader { inner: Cursor::new(mkv), tracker: tracker_srv })
             })
         });
 
@@ -834,10 +866,10 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
 
         assert!(gate.wait_until_blocked(WAIT), "le writer doit atteindre le point de blocage");
 
-        // Envoie des credits massifs en plusieurs salves pendant que l'ecriture est bloquee :
+        // Envoie des credits massifs pendant que l'ecriture est bloquee :
         // chaque salve recharge credit_packets/credit_bytes apres consommation, ce qui ferait
         // deborder outbox au-dela de 64 trames si outbox n'appliquait pas ses propres limites.
-        for _ in 0..6 {
+        for _ in 0..3 {
             write_packet_message(
                 &mut pkt_in_w,
                 &PacketMessage::Credit {
@@ -847,16 +879,37 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
                 },
             )
             .expect("excess credit");
-            pkt_in_w.flush().expect("flush");
-            thread::sleep(Duration::from_millis(30));
         }
+        pkt_in_w.flush().expect("flush");
+
+        // Attend sur condition que le producteur ait effectivement rempli l'outbox (sinon echec du test).
+        let min_expected_bytes = 63 * 4 * 1024;
+        let (reached, read_so_far) = tracker.wait_at_least(min_expected_bytes, WAIT);
+        assert!(
+            reached,
+            "producteur trop lent ou bloque avant le remplissage de l'outbox : {read_so_far} octets lus (< {min_expected_bytes})"
+        );
+
+        // Envoie des credits supplementaires une fois l'outbox pleine pour verifier qu'elle ne deborde pas.
+        for _ in 0..3 {
+            write_packet_message(
+                &mut pkt_in_w,
+                &PacketMessage::Credit {
+                    epoch: 1,
+                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
+                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
+                },
+            )
+            .expect("excess credit");
+        }
+        pkt_in_w.flush().expect("flush");
 
         // 1 trame en vol dans le writer + <= 64 dans outbox + 1 lue en attente d'enfilement <= ~66 trames (~270 Kio + en-tetes),
         // jamais les 180 trames (~740 Kio) du fichier.
-        let read_while_blocked = bytes_read.load(Ordering::SeqCst);
         let max_expected_bytes = 70 * 4 * 1024 + 64 * 1024;
+        let (exceeded, read_while_blocked) = tracker.wait_exceeds(max_expected_bytes, Duration::from_millis(150));
         assert!(
-            read_while_blocked <= max_expected_bytes,
+            !exceeded,
             "outbox a depasse la limite de 64 trames malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"
         );
 
@@ -906,8 +959,8 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
     {
         let frame_size = 8 * 1024 * 1024;
         let mkv = synthetic_mkv_with_frames(10, frame_size);
-        let bytes_read = Arc::new(AtomicUsize::new(0));
-        let bytes_read_srv = Arc::clone(&bytes_read);
+        let tracker = ReadTracker::new();
+        let tracker_srv = Arc::clone(&tracker);
         let gate = WriteGate::new_blocked();
         let gate_srv = Arc::clone(&gate);
 
@@ -919,7 +972,7 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
         let handle = thread::spawn(move || {
             let gated_out = GatedWriter { inner: pkt_out_w, gate: gate_srv };
             serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, gated_out, DemuxStreamConfig::default(), |_| {
-                Ok(CountingReader { inner: Cursor::new(mkv), bytes_read: bytes_read_srv })
+                Ok(CountingReader { inner: Cursor::new(mkv), tracker: tracker_srv })
             })
         });
 
@@ -932,7 +985,7 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
 
         assert!(gate.wait_until_blocked(WAIT), "le writer doit atteindre le point de blocage");
 
-        for _ in 0..6 {
+        for _ in 0..3 {
             write_packet_message(
                 &mut pkt_in_w,
                 &PacketMessage::Credit {
@@ -942,16 +995,36 @@ fn cf2d1_1_outbox_enforces_frame_and_byte_limits_under_excess_credits_and_blocke
                 },
             )
             .expect("excess credit");
-            pkt_in_w.flush().expect("flush");
-            thread::sleep(Duration::from_millis(30));
         }
+        pkt_in_w.flush().expect("flush");
+
+        // Attend sur condition que le producteur ait effectivement rempli l'outbox jusqu'au plafond octets.
+        let min_expected_bytes = 3 * frame_size;
+        let (reached, read_so_far) = tracker.wait_at_least(min_expected_bytes, WAIT);
+        assert!(
+            reached,
+            "producteur trop lent ou bloque avant le remplissage de l'outbox 32 Mio : {read_so_far} octets lus (< {min_expected_bytes})"
+        );
+
+        for _ in 0..3 {
+            write_packet_message(
+                &mut pkt_in_w,
+                &PacketMessage::Credit {
+                    epoch: 1,
+                    packets: MAX_PACKET_QUEUE_ITEMS as u32,
+                    bytes: MAX_PACKET_QUEUE_BYTES as u32,
+                },
+            )
+            .expect("excess credit");
+        }
+        pkt_in_w.flush().expect("flush");
 
         // Au plus 3 trames de 8 Mio dans outbox (24 Mio + StreamInit <= 32 Mio) + 1 trame lue en attente (8 Mio) = ~32 Mio,
         // jamais les 10 trames (80 Mio).
-        let read_while_blocked = bytes_read.load(Ordering::SeqCst);
         let max_expected_bytes = MAX_PACKET_QUEUE_BYTES + frame_size + 2 * 1024 * 1024;
+        let (exceeded, read_while_blocked) = tracker.wait_exceeds(max_expected_bytes, Duration::from_millis(150));
         assert!(
-            read_while_blocked <= max_expected_bytes,
+            !exceeded,
             "outbox a depasse la limite de 32 Mio malgre l'ecriture bloquee : {read_while_blocked} octets lus (> {max_expected_bytes})"
         );
 
@@ -997,10 +1070,19 @@ fn cf2d1_1_early_seek_after_probe_preserves_hello_and_continues_session() {
         assert!(matches!(read_message(&mut ctrl_out_r).expect("Probe"), Some(Message::Probe(_))));
 
         // Le canal paquets v1 doit commencer par Hello (jamais purge), sans Cancel, puis basculer sur l'epoque 2.
+        let (tx, rx) = mpsc::channel();
+        let reader_handle = thread::spawn(move || {
+            while let Ok(Some(msg)) = read_packet_message(&mut pkt_out_r) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut session = PacketSession::new();
-        let first = read_packet_message(&mut pkt_out_r)
-            .expect("lecture 1er message paquets")
-            .unwrap_or_else(|| panic!("iter {iter}: canal paquets ferme avant Hello"));
+        let first = rx
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|e| panic!("iter {iter}: aucun 1er message paquets avant echeance ({e:?})"));
         assert_eq!(
             first,
             PacketMessage::Hello { role: Role::Analyze },
@@ -1009,8 +1091,10 @@ fn cf2d1_1_early_seek_after_probe_preserves_hello_and_continues_session() {
         session.receive(&first).expect("session Hello");
 
         let mut saw_epoch2_init = false;
-        let mut saw_epoch2_pkt = false;
-        while let Ok(Some(msg)) = read_packet_message(&mut pkt_out_r) {
+        loop {
+            let msg = rx
+                .recv_timeout(WAIT)
+                .unwrap_or_else(|e| panic!("iter {iter}: attente paquet epoque 2 expiree ({e:?})"));
             assert!(
                 !matches!(msg, PacketMessage::Cancel { .. }),
                 "iter {iter}: un Seek tot ne doit pas annuler la session ({msg:?})"
@@ -1022,22 +1106,19 @@ fn cf2d1_1_early_seek_after_probe_preserves_hello_and_continues_session() {
                 PacketMessage::StreamInit(s) if s.epoch == 2 => saw_epoch2_init = true,
                 PacketMessage::VideoPacket(p) if p.epoch == 2 => {
                     assert!(p.is_keyframe && p.discontinuity);
-                    saw_epoch2_pkt = true;
                     break;
                 }
                 _ => {}
             }
         }
-        assert!(
-            saw_epoch2_init && saw_epoch2_pkt,
-            "iter {iter}: Seek tot doit produire StreamInit + VideoPacket d'epoque 2"
-        );
+        assert!(saw_epoch2_init, "iter {iter}: Seek tot doit produire StreamInit d'epoque 2 avant VideoPacket");
 
         drop(ctrl_in_w);
         drop(pkt_in_w);
-        drop(pkt_out_r);
+        drop(rx);
         drop(ctrl_out_r);
         assert!(handle.join().expect("thread demux").is_ok());
+        let _ = reader_handle.join();
     }
 }
 
