@@ -618,8 +618,10 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
     {
         let file = File::open(&path).expect("ouverture fixture AAC");
         let starter_entered = Arc::new(AtomicBool::new(false));
+        let starter_timed_out = Arc::new(AtomicBool::new(false));
         let release_starter = Arc::new((Mutex::new(false), Condvar::new()));
         let entered_for_starter = Arc::clone(&starter_entered);
+        let timed_out_for_starter = Arc::clone(&starter_timed_out);
         let release_for_starter = Arc::clone(&release_starter);
         let driver = AudioThread::spawn_with_starter_hook(
             Arc::clone(supervisor()),
@@ -632,12 +634,14 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
                 entered_for_starter.store(true, Ordering::Release);
                 let (lock, cvar) = &*release_for_starter;
                 let mut released = lock.lock().expect("verrou release_starter");
+                let wait_deadline = Instant::now() + Duration::from_secs(10);
                 while !*released {
-                    let (guard, timeout) =
-                        cvar.wait_timeout(released, Duration::from_secs(10)).expect("attente release_starter");
+                    let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = cvar.wait_timeout(released, remaining).expect("attente release_starter");
                     released = guard;
-                    if timeout.timed_out() {
-                        break;
+                    if !*released && (timeout.timed_out() || Instant::now() >= wait_deadline) {
+                        timed_out_for_starter.store(true, Ordering::Release);
+                        panic!("le crochet starter() a expiré après 10 s avant le relâchement post-Drop");
                     }
                 }
                 real_starter()
@@ -681,6 +685,10 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(finished.load(Ordering::Acquire), "le fil de pilotage de la phase starter doit se terminer");
+        assert!(
+            !starter_timed_out.load(Ordering::Acquire),
+            "le crochet starter() a expiré après 10 s avant le relâchement post-Drop"
+        );
         assert!(
             wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
             "processus audio orphelin après Drop pendant starter()"

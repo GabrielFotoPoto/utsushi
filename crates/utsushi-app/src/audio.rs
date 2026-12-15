@@ -252,6 +252,7 @@ impl AudioOutput for WasapiOutput {
 type OpenOutputFn<O> = Box<dyn FnMut() -> Result<O, AudioOutputError> + Send>;
 
 /// Fermeture de démarrage du fils audio réel (`utsushi-audio.exe` + anneau PCM), utilisée par le crochet de test.
+#[cfg(feature = "test-hooks")]
 pub type RealAudioStarter = Box<dyn FnOnce() -> Result<(Child, PcmRingReader, u64), ErrorKind> + Send>;
 
 /// État d'ouverture de la sortie audio (WASAPI) sur le pipeline (crochet d'observation de test).
@@ -760,10 +761,34 @@ impl AudioThread {
         start_us: i64,
         paused: bool,
     ) -> Result<Self, ErrorKind> {
-        Self::spawn_with_starter_hook(supervisor, audio_exe, timeouts, file, start_us, paused, |starter| starter())
+        let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
+        let stop_gate = Arc::new(StopGate::new());
+        let output_stop = Arc::clone(&stop_gate);
+        Self::spawn_inner(
+            cloned_file,
+            start_us,
+            paused,
+            stop_gate,
+            Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
+            move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+        )
     }
 
-    /// Comme [`Self::spawn`], en permettant d'envelopper le `starter` réel (crochet de test).
+    fn start_real_child(
+        supervisor: &Supervisor,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+    ) -> Result<(Child, PcmRingReader, u64), ErrorKind> {
+        let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
+        let spec = audio_child_spec(audio_exe);
+        let (child, expected_handle) = supervisor
+            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
+            .map_err(|e| audio_spawn_error_kind(&e))?;
+        Ok((child, ring, expected_handle))
+    }
+
+    /// Comme [`Self::spawn`], en permettant d'envelopper le `starter` réel (crochet réservé aux tests).
+    #[cfg(feature = "test-hooks")]
     pub fn spawn_with_starter_hook<W>(
         supervisor: Arc<Supervisor>,
         audio_exe: PathBuf,
@@ -779,14 +804,7 @@ impl AudioThread {
         let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
         let stop_gate = Arc::new(StopGate::new());
         let output_stop = Arc::clone(&stop_gate);
-        let real_starter: RealAudioStarter = Box::new(move || {
-            let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
-            let spec = audio_child_spec(audio_exe);
-            let (child, expected_handle) = supervisor
-                .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-                .map_err(|e| audio_spawn_error_kind(&e))?;
-            Ok((child, ring, expected_handle))
-        });
+        let real_starter: RealAudioStarter = Box::new(move || Self::start_real_child(&supervisor, audio_exe, timeouts));
         Self::spawn_inner(
             cloned_file,
             start_us,
