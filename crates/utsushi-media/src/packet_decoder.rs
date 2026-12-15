@@ -15,7 +15,7 @@ use utsushi_ipc::packet::{
     nal_length_size_from_codec_private, read_packet_message_with_scratch_budget,
 };
 
-use crate::annexb::{CodecConfig, packet_to_annexb};
+use crate::annexb::{CodecConfig, HevcOpenGopFilter};
 use crate::error::Fail;
 use crate::gpu::Gpu;
 use crate::mft::{DecodedFrame, MftDecoder};
@@ -28,6 +28,7 @@ pub struct PacketDecoder<'a> {
     mft: Option<MftDecoder>,
     need_params: bool,
     last_pts_us: Option<i64>,
+    hevc_filter: HevcOpenGopFilter,
     hevc_store_dir: Option<PathBuf>,
 }
 
@@ -44,6 +45,7 @@ impl<'a> PacketDecoder<'a> {
             mft: None,
             need_params: true,
             last_pts_us: None,
+            hevc_filter: HevcOpenGopFilter::new(),
             hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         }
     }
@@ -80,12 +82,18 @@ impl<'a> PacketDecoder<'a> {
                 self.config = Some(config);
                 self.need_params = true;
                 self.last_pts_us = None;
+                self.hevc_filter.on_discontinuity();
                 Ok(Vec::new())
             }
             PacketMessage::VideoPacket(pkt) => {
                 let config = self.config.as_ref().ok_or_else(|| Fail::new(ErrorCode::Internal, "missing config"))?;
+                if pkt.discontinuity {
+                    self.hevc_filter.on_discontinuity();
+                }
                 let prepend = self.need_params || pkt.is_keyframe || pkt.discontinuity;
-                let annexb = packet_to_annexb(config, &pkt.data, prepend)?;
+                let Some(annexb) = self.hevc_filter.filter_packet_to_annexb(config, &pkt.data, prepend)? else {
+                    return Ok(Vec::new());
+                };
                 let mft = self.mft.as_mut().ok_or_else(|| Fail::new(ErrorCode::Internal, "missing mft"))?;
                 let frames = mft.push_packet(self.gpu, &annexb, pkt.pts_us)?;
                 self.need_params = false;

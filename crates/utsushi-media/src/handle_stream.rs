@@ -6,8 +6,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref, reason = "signatures imposées par les traits COM de windows-core")]
 
 use std::ffi::c_void;
-use std::os::windows::io::IntoRawHandle;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::File;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, RawHandle};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use utsushi_ipc::ErrorCode;
@@ -15,7 +17,7 @@ use utsushi_process::child_side;
 use windows::Win32::Foundation::{
     CloseHandle, E_NOTIMPL, E_POINTER, ERROR_HANDLE_EOF, HANDLE, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
 };
-use windows::Win32::Storage::FileSystem::{GetFileSizeEx, ReadFile};
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileSizeEx, GetFileType, ReadFile};
 use windows::Win32::System::Com::{
     ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK,
     STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
@@ -83,6 +85,33 @@ impl Drop for OwnedFile {
         // SAFETY : la poignée nous appartient et n'est fermée qu'ici.
         unsafe { CloseHandle(self.0).ok() };
     }
+}
+
+/// Une poignée de tube du canal de paquets v1 ne s'adopte qu'une seule fois par processus.
+static PIPE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Adopte la poignée de tube du canal de paquets v1 dupliquée par le principal dans `Open` (`--packet-ipc`).
+/// Mêmes gardes que `utsushi_process::child_side::take_handed_file` : refuse 0, `usize::MAX`, les flux
+/// standard (`stdin`/`stdout`/`stderr`), toute poignée qui n'est pas un tube (`FILE_TYPE_PIPE`), et toute
+/// seconde adoption (`OpenFailed`).
+pub fn take_handed_pipe(value: u64) -> Result<File, Fail> {
+    let refused = || Fail::new(ErrorCode::OpenFailed, "pipe handle refused");
+    let raw = usize::try_from(value).map_err(|_| refused())?;
+    let handle = raw as RawHandle;
+    let standard = [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()];
+    if raw == 0 || raw == usize::MAX || standard.contains(&handle) {
+        return Err(refused());
+    }
+    // SAFETY : `GetFileType` n'a pas d'effet de bord et renvoie `FILE_TYPE_UNKNOWN` si la poignée n'est pas ouverte.
+    if unsafe { GetFileType(HANDLE(handle)) } != FILE_TYPE_PIPE {
+        return Err(refused());
+    }
+    if PIPE_TAKEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(refused());
+    }
+    // SAFETY : poignée de tube valide de ce processus, dupliquée pour nous seuls par le principal ; le garde
+    // `PIPE_TAKEN` garantit une prise de possession unique, fermée au `Drop` de `File`.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Flux vivants : révèle une fuite de références COM de notre côté (après fermeture du lecteur, doit valoir 0).
