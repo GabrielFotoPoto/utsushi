@@ -5,7 +5,9 @@
 #![allow(unsafe_code)]
 
 use std::io::{self, Write};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Role, read_message, write_message};
 use utsushi_process::{AppContainerProfile, Policies, child_side};
@@ -26,6 +28,21 @@ fn parse_ring_args() -> Option<(u64, u32)> {
     let handle = args.iter().position(|a| a == "--ring-handle").and_then(|i| args.get(i + 1))?.parse().ok()?;
     let bytes = args.iter().position(|a| a == "--ring-bytes").and_then(|i| args.get(i + 1))?.parse().ok()?;
     Some((handle, bytes))
+}
+
+fn take_inherited_ring_args() -> Option<(OwnedHandle, u32)> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let (raw, bytes) = parse_ring_args()?;
+    if raw == 0 || raw > 0xFFFF_FFFE {
+        return None;
+    }
+    if TAKEN.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    // SAFETY : `--ring-handle` est dupliqué exclusivement pour ce processus fils par `Supervisor::spawn_with_section`
+    // et `TAKEN` garantit qu'un seul `OwnedHandle` en prend possession dans le processus.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw as usize as *mut _) };
+    Some((owned, bytes))
 }
 
 pub fn run() -> ExitCode {
@@ -66,7 +83,7 @@ pub fn run() -> ExitCode {
     }
 
     // 3. Mappage en écriture de la section PCM anonyme créée et accordée par le principal.
-    let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+    let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
     };
@@ -310,7 +327,7 @@ fn run_fault_hook(mode: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         "flood-blocks" => {
-            let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+            let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
                 return ExitCode::from(3);
             };
             let Ok(ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
@@ -344,7 +361,7 @@ fn run_fault_hook(mode: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         "nan" | "inf" => {
-            let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+            let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
                 return ExitCode::from(3);
             };
             let Ok(mut ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {

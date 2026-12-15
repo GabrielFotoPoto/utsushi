@@ -11,11 +11,13 @@
 #![allow(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use utsushi_audio::{PcmRingReader, RingError};
@@ -26,7 +28,8 @@ use utsushi_process::{
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
     MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -98,6 +101,29 @@ fn spawn_audio(exe: &Path, args: &[&str]) -> (utsushi_process::Child, PcmRingRea
     (child, reader, expected_handle)
 }
 
+/// Parcourt une table réseau Windows brute sans exiger d'alignement et en bornant `dwNumEntries`
+/// à la taille réellement présente dans `buf`.
+fn count_rows_for_pid<Row>(buf: &[u8], rows_offset: usize, pid: u32, owning_pid: impl Fn(&Row) -> u32) -> usize {
+    if buf.len() < std::mem::size_of::<u32>() || buf.len() < rows_offset {
+        return 0;
+    }
+    let declared = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<Row>();
+    let max_rows = (buf.len() - rows_offset) / row_size;
+    let count = declared.min(max_rows);
+    let mut matches = 0;
+    for i in 0..count {
+        let offset = rows_offset + i * row_size;
+        // SAFETY : `offset + row_size <= buf.len()` garanti par `i < count <= max_rows`,
+        // et `read_unaligned` n'exige aucun alignement du tampon `buf`.
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<Row>()) };
+        if owning_pid(&row) == pid {
+            matches += 1;
+        }
+    }
+    matches
+}
+
 /// Compte les sockets TCP (IPv4 + IPv6) et UDP (IPv4 + IPv6) ouverts par `pid` (C18).
 fn count_pid_sockets(pid: u32) -> (usize, usize) {
     fn query_table(fetch: impl Fn(Option<*mut std::ffi::c_void>, *mut u32) -> u32) -> Vec<u8> {
@@ -109,57 +135,100 @@ fn count_pid_sockets(pid: u32) -> (usize, usize) {
         if size == 0 {
             return Vec::new();
         }
-        // Marge pour absorber une variation concurrente entre les deux appels.
-        let mut buf = vec![0u8; (size as usize) + 4096];
-        let mut len = buf.len() as u32;
-        let res = fetch(Some(buf.as_mut_ptr().cast()), &mut len);
-        assert_eq!(res, NO_ERROR.0, "échec lecture table réseau Windows : code {res}");
-        buf
+        let mut cap = (size as usize) + 4096;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let mut len = buf.len() as u32;
+            let res = fetch(Some(buf.as_mut_ptr().cast()), &mut len);
+            if res == ERROR_INSUFFICIENT_BUFFER.0 {
+                cap = (len as usize).max(cap * 2);
+                continue;
+            }
+            assert_eq!(res, NO_ERROR.0, "échec lecture table réseau Windows : code {res}");
+            buf.truncate((len as usize).min(buf.len()));
+            return buf;
+        }
     }
 
-    let mut tcp_count = 0usize;
     let tcp4 = query_table(|ptr, len| unsafe {
         GetExtendedTcpTable(ptr, len, false, u32::from(AF_INET.0), TCP_TABLE_OWNER_PID_ALL, 0)
     });
-    if tcp4.len() >= std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
-        // SAFETY : tampon rempli par `GetExtendedTcpTable(AF_INET, TCP_TABLE_OWNER_PID_ALL)`.
-        let table = unsafe { &*tcp4.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
-        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
-        tcp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
-    }
-
     let tcp6 = query_table(|ptr, len| unsafe {
         GetExtendedTcpTable(ptr, len, false, u32::from(AF_INET6.0), TCP_TABLE_OWNER_PID_ALL, 0)
     });
-    if tcp6.len() >= std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
-        // SAFETY : tampon rempli par `GetExtendedTcpTable(AF_INET6, TCP_TABLE_OWNER_PID_ALL)`.
-        let table = unsafe { &*tcp6.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>() };
-        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
-        tcp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
-    }
+    let tcp_count = count_rows_for_pid::<MIB_TCPROW_OWNER_PID>(
+        &tcp4,
+        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        pid,
+        |r| r.dwOwningPid,
+    ) + count_rows_for_pid::<MIB_TCP6ROW_OWNER_PID>(
+        &tcp6,
+        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+        pid,
+        |r| r.dwOwningPid,
+    );
 
-    let mut udp_count = 0usize;
     let udp4 = query_table(|ptr, len| unsafe {
         GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET.0), UDP_TABLE_OWNER_PID, 0)
     });
-    if udp4.len() >= std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
-        // SAFETY : tampon rempli par `GetExtendedUdpTable(AF_INET, UDP_TABLE_OWNER_PID)`.
-        let table = unsafe { &*udp4.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>() };
-        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
-        udp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
-    }
-
     let udp6 = query_table(|ptr, len| unsafe {
         GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET6.0), UDP_TABLE_OWNER_PID, 0)
     });
-    if udp6.len() >= std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
-        // SAFETY : tampon rempli par `GetExtendedUdpTable(AF_INET6, UDP_TABLE_OWNER_PID)`.
-        let table = unsafe { &*udp6.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>() };
-        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
-        udp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
-    }
+    let udp_count = count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(
+        &udp4,
+        std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table),
+        pid,
+        |r| r.dwOwningPid,
+    ) + count_rows_for_pid::<MIB_UDP6ROW_OWNER_PID>(
+        &udp6,
+        std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
+        pid,
+        |r| r.dwOwningPid,
+    );
 
     (tcp_count, udp_count)
+}
+
+/// Sonde continue C18 : relève les tables TCP/UDP Windows en arrière-plan pendant toute la durée du flux
+/// afin de détecter un socket ouvert puis refermé entre deux points de contrôle.
+struct SocketWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<(usize, usize, usize)>>,
+}
+
+impl SocketWatcher {
+    fn start(pid: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut max_tcp = 0usize;
+            let mut max_udp = 0usize;
+            let mut samples = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let (tcp, udp) = count_pid_sockets(pid);
+                max_tcp = max_tcp.max(tcp);
+                max_udp = max_udp.max(udp);
+                samples += 1;
+                thread::sleep(Duration::from_millis(2));
+            }
+            (max_tcp, max_udp, samples)
+        });
+        Self { stop, handle: Some(handle) }
+    }
+
+    fn finish(mut self) -> (usize, usize, usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.take().expect("join SocketWatcher").join().expect("panique SocketWatcher")
+    }
+}
+
+impl Drop for SocketWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[test]
@@ -174,6 +243,11 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
     let media = TempFile::create("son-s1", b"ZZ-TEST-AUDIO-SYNTH");
 
     let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &[]);
+    // C18 : preuve structurelle (AppContainer sans aucune capacité réseau, 0 capability)
+    // combinée à une surveillance continue des tables TCP/UDP pendant toute la lecture.
+    let token = child.inspect_token().expect("inspect_token cs1");
+    assert!(token.is_app_container && token.capability_count == 0, "C18 : AppContainer sans capacité réseau requis");
+    let socket_watcher = SocketWatcher::start(child.pid());
     assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
 
     let ro = File::open(&media.path).expect("ouverture RO");
@@ -202,6 +276,7 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
         match child.next_event(WAIT) {
             Some(Event::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us })) => {
                 assert_eq!(epoch, 1);
+                assert_eq!(count_pid_sockets(child.pid()), (0, 0), "C18 : 0 socket pendant la lecture (époque 1)");
                 reader.read_validated_block(offset_bytes, frames, pts_us, &mut pcm).expect("bloc PCM valide");
                 assert_eq!(pcm.len(), (frames as usize) * usize::from(ring_init.channels));
                 assert!(pcm.iter().all(|s| s.is_finite()));
@@ -237,6 +312,7 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
     loop {
         match child.next_event(WAIT) {
             Some(Event::Message(Message::AudioBlockReady { epoch: 2, offset_bytes, frames, pts_us })) => {
+                assert_eq!(count_pid_sockets(child.pid()), (0, 0), "C18 : 0 socket pendant la lecture (époque 2)");
                 reader.read_validated_block(offset_bytes, frames, pts_us, &mut pcm).expect("bloc après seek");
                 pts_after_seek.push(pts_us);
                 child.send(Message::AudioBlockRelease { epoch: 2, offset_bytes, frames }).expect("release");
@@ -248,6 +324,9 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
     assert_eq!(pts_after_seek, vec![100_000, 120_000, 140_000, 160_000]);
     let handles_after_seek = child.handle_count().expect("handle_count après seek");
     assert_eq!(handles_after_seek, handles_before_seek, "aucune fuite de poignée dans le fils après seek");
+    let (max_tcp, max_udp, samples) = socket_watcher.finish();
+    assert!(samples >= 1, "la sonde continue C18 doit avoir effectué au moins un relevé");
+    assert_eq!((max_tcp, max_udp), (0, 0), "C18 : aucun socket TCP/UDP observé sur {samples} relevés continus");
 
     // Libération propre du tampon et arrêt du fils.
     drop(reader);
@@ -450,11 +529,47 @@ fn cs3_confinement_appcontainer_strict_et_refus_sans_repli() {
     child.stop();
 
     // Confirme qu'aucune connexion TCP ni aucun datagramme UDP n'est parvenu au principal.
-    assert!(tcp.accept().is_err(), "le fils confiné ne doit pas pouvoir ouvrir de connexion TCP locale");
+    let tcp_err = tcp.accept().expect_err("le fils confiné ne doit pas pouvoir ouvrir de connexion TCP locale");
+    assert_eq!(
+        tcp_err.kind(),
+        ErrorKind::WouldBlock,
+        "tcp.accept() non bloquant doit expirer avec WouldBlock, reçu {tcp_err:?}"
+    );
     let mut udp_buf = [0u8; 32];
-    assert!(udp.recv_from(&mut udp_buf).is_err(), "le fils confiné ne doit pas pouvoir envoyer d'UDP local");
+    let udp_err = udp.recv_from(&mut udp_buf).expect_err("le fils confiné ne doit pas pouvoir envoyer d'UDP local");
+    assert!(
+        matches!(udp_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "udp.recv_from() doit expirer avec WouldBlock ou TimedOut, reçu {udp_err:?}"
+    );
 
     // Confirme qu'aucun repli hors AppContainer n'est toléré : un lancement direct échoue avec code 4.
     let status = Command::new(env!("CARGO_BIN_EXE_utsushi-audio")).status().expect("lancement direct");
     assert_eq!(status.code(), Some(4), "lancement hors AppContainer doit refuser avec code 4 (aucun repli)");
+}
+
+#[test]
+fn parseur_table_reseau_non_aligne_et_borne() {
+    use windows::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID;
+
+    let rows_offset = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+    let row_size = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+    // Préfixe d'1 octet pour forcer un pointeur non aligné sur u32, et dwNumEntries volontairement surdimensionné.
+    let mut raw = vec![0u8; 1 + rows_offset + row_size];
+    let slice = &mut raw[1..];
+    slice[..4].copy_from_slice(&999u32.to_ne_bytes());
+    let row = MIB_UDPROW_OWNER_PID { dwLocalAddr: 0, dwLocalPort: 0, dwOwningPid: 4242 };
+    // SAFETY : écriture non alignée d'une ligne valide dans `slice[rows_offset..rows_offset + row_size]`.
+    unsafe {
+        std::ptr::write_unaligned(slice.as_mut_ptr().add(rows_offset).cast::<MIB_UDPROW_OWNER_PID>(), row);
+    }
+
+    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 4242, |r| r.dwOwningPid), 1);
+    assert_eq!(count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(slice, rows_offset, 9999, |r| r.dwOwningPid), 0);
+    // Tampon trop court pour contenir la ligne : borné à 0 sans lecture hors limites.
+    assert_eq!(
+        count_rows_for_pid::<MIB_UDPROW_OWNER_PID>(&slice[..rows_offset + row_size - 1], rows_offset, 4242, |r| {
+            r.dwOwningPid
+        }),
+        0
+    );
 }

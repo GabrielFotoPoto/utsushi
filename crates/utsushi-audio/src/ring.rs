@@ -88,32 +88,30 @@ impl Drop for MappedSection {
 /// Côté fils audio : mappe en écriture la section anonyme créée et accordée par le principal.
 pub struct PcmRingWriter {
     section: MappedSection,
-    raw_handle: u64,
 }
 
 impl PcmRingWriter {
-    /// Ouvre en écriture (`FILE_MAP_WRITE`) la poignée de section héritée du principal.
-    pub fn from_inherited(raw_handle: u64, capacity_bytes: u32) -> Result<Self, RingError> {
+    /// Ouvre en écriture (`FILE_MAP_WRITE`) la poignée de section détenue exclusivement par l'appelant.
+    pub fn from_inherited(handle: OwnedHandle, capacity_bytes: u32) -> Result<Self, RingError> {
+        let raw_handle = handle.as_raw_handle() as u64;
         if raw_handle == 0 || raw_handle > MAX_WIN_HANDLE {
             return Err(RingError::InvalidParam("handle"));
         }
         if capacity_bytes == 0 || capacity_bytes > MAX_AUDIO_RING_BYTES || !capacity_bytes.is_multiple_of(4) {
             return Err(RingError::InvalidParam("capacity_bytes"));
         }
-        // SAFETY : `raw_handle` est la poignée de section héritée du principal (droit `FILE_MAP_WRITE`).
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as usize as *mut _) };
-        // SAFETY : mappage en écriture de la section accordée par le principal.
+        // SAFETY : `handle` est une poignée propriétaire (`OwnedHandle`) de section mappable en `FILE_MAP_WRITE`.
         let view =
-            unsafe { MapViewOfFile(HANDLE(owned.as_raw_handle()), FILE_MAP_WRITE, 0, 0, capacity_bytes as usize) };
+            unsafe { MapViewOfFile(HANDLE(handle.as_raw_handle()), FILE_MAP_WRITE, 0, 0, capacity_bytes as usize) };
         if view.Value.is_null() {
             return Err(RingError::Io(io::Error::last_os_error()));
         }
-        Ok(Self { section: MappedSection { view, len: capacity_bytes as usize, handle: owned }, raw_handle })
+        Ok(Self { section: MappedSection { view, len: capacity_bytes as usize, handle } })
     }
 
     /// Valeur numérique de la poignée héritée à confirmer dans `AudioRingInit::handle`.
     pub fn raw_handle(&self) -> u64 {
-        self.raw_handle
+        self.section.handle.as_raw_handle() as u64
     }
 
     /// Capacité en octets du tampon circulaire.
@@ -335,5 +333,30 @@ mod tests {
             decoder: "rogue".to_string(),
         };
         assert!(matches!(reader.accept_init(&rogue, 0x1234), Err(RingError::UntrustedHandle)));
+    }
+
+    #[test]
+    fn ecrivain_prend_owned_handle_exclusif_et_ecrit_bloc() {
+        let mut reader = PcmRingReader::create(64 * 1024).expect("création section principale");
+        let dup = reader.section_handle().try_clone_to_owned().expect("duplication OwnedHandle");
+        let bad_dup = reader.section_handle().try_clone_to_owned().expect("duplication OwnedHandle");
+        assert!(matches!(PcmRingWriter::from_inherited(bad_dup, 0), Err(RingError::InvalidParam("capacity_bytes"))));
+
+        let mut writer = PcmRingWriter::from_inherited(dup, 64 * 1024).expect("ouverture écrivain OwnedHandle");
+        let expected_handle = writer.raw_handle();
+        let init = AudioRingInit {
+            epoch: 1,
+            handle: expected_handle,
+            capacity_bytes: 64 * 1024,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "test".to_string(),
+        };
+        reader.accept_init(&init, expected_handle).expect("accept_init");
+        writer.write_block(0, &[0.25, -0.25, 0.5, -0.5]).expect("write_block");
+
+        let mut out = Vec::new();
+        reader.read_validated_block(0, 2, 0, &mut out).expect("read_validated_block");
+        assert_eq!(out, vec![0.25, -0.25, 0.5, -0.5]);
     }
 }
