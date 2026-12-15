@@ -44,9 +44,27 @@ enum ControlInput {
     Closed,
 }
 
+struct QueuedPacket {
+    msg: PacketMessage,
+    bytes: usize,
+    received_at: Instant,
+}
+
+fn packet_message_epoch(msg: &PacketMessage) -> Option<u32> {
+    match msg {
+        PacketMessage::StreamInit(init) => Some(init.epoch),
+        PacketMessage::VideoPacket(pkt) => Some(pkt.epoch),
+        PacketMessage::Eos { epoch } => Some(*epoch),
+        PacketMessage::Hello { .. }
+        | PacketMessage::Credit { .. }
+        | PacketMessage::Cancel { .. }
+        | PacketMessage::Error { .. } => None,
+    }
+}
+
 struct BridgeShared {
     control_queue: VecDeque<ControlInput>,
-    packet_queue: VecDeque<PacketMessage>,
+    packet_queue: VecDeque<QueuedPacket>,
     queued_items: usize,
     queued_bytes: usize,
     packet_err: Option<PacketError>,
@@ -119,7 +137,7 @@ fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<Bri
                     }
                     st.queued_items = st.queued_items.saturating_add(1);
                     st.queued_bytes = st.queued_bytes.saturating_add(bytes);
-                    st.packet_queue.push_back(msg);
+                    st.packet_queue.push_back(QueuedPacket { msg, bytes, received_at: Instant::now() });
                     shared.1.notify_one();
                 }
                 Ok(None) => {
@@ -211,6 +229,10 @@ where
 /// arrive avant lui sur le tube de paquets v1 (les deux tubes OS sont indépendants).
 const FUTURE_EPOCH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Délai borné de silence sur le canal de paquets v1 lorsque le pont attend activement
+/// l'initialisation ou le paquet suivant (inférieur au garde-fou `NoFrame` de 20 s du principal).
+const PACKET_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
 struct DeferredStreamInit {
     init: StreamInit,
     bytes: usize,
@@ -235,6 +257,7 @@ struct ActiveBridge {
     budget: Option<u32>,
     awaiting_epoch_init: bool,
     deferred_init: Option<DeferredStreamInit>,
+    packet_wait_since: Option<Instant>,
     retry_packet: Option<(Vec<u8>, i64)>,
     has_mft_output: bool,
     draining: bool,
@@ -313,9 +336,10 @@ enum NextAction {
     PullOutput,
     EmitEos,
     RetryPacket,
-    Packet(PacketMessage, usize),
+    Packet(QueuedPacket),
     PacketErr(PacketError),
     PacketEof,
+    PacketTimeout,
     FutureEpochTimeout,
 }
 
@@ -387,7 +411,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     self.send_control(&Message::Eos { epoch })?;
                 }
                 NextAction::RetryPacket => self.retry_pending_packet()?,
-                NextAction::Packet(msg, bytes) => self.handle_packet(msg, bytes)?,
+                NextAction::Packet(queued) => self.handle_packet(queued)?,
                 NextAction::PacketErr(err) => {
                     let code = err.to_error_code();
                     self.send_packet_back(&PacketMessage::Error { code });
@@ -399,6 +423,10 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     if need_eos {
                         return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before eos").into());
                     }
+                }
+                NextAction::PacketTimeout => {
+                    self.send_packet_back(&PacketMessage::Error { code: ErrorCode::CorruptMedia });
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel idle timeout").into());
                 }
                 NextAction::FutureEpochTimeout => {
                     return Err(Fail::new(ErrorCode::CorruptMedia, "future stream init without seek").into());
@@ -420,6 +448,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
 
         let mut packet_session = PacketSession::new();
         // Attend Hello(Analyze) puis StreamInit(epoch) sur le canal v1 tout en surveillant le contrôle v3.
+        let mut init_idle_since = Instant::now();
         let init = loop {
             let ev = {
                 let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,16 +459,21 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     if let Some(err) = st.packet_err.take() {
                         break NextAction::PacketErr(err);
                     }
-                    if let Some(pkt) = st.packet_queue.pop_front() {
-                        let bytes = pkt.queued_bytes();
+                    if let Some(queued) = st.packet_queue.pop_front() {
                         st.queued_items = st.queued_items.saturating_sub(1);
-                        st.queued_bytes = st.queued_bytes.saturating_sub(bytes);
-                        break NextAction::Packet(pkt, bytes);
+                        st.queued_bytes = st.queued_bytes.saturating_sub(queued.bytes);
+                        break NextAction::Packet(queued);
                     }
                     if st.packet_eof {
                         break NextAction::PacketEof;
                     }
-                    st = self.shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                    let elapsed = init_idle_since.elapsed();
+                    if elapsed >= PACKET_IDLE_TIMEOUT {
+                        break NextAction::PacketTimeout;
+                    }
+                    let remaining = PACKET_IDLE_TIMEOUT.saturating_sub(elapsed);
+                    let (guard, _) = self.shared.1.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
                 }
             };
             match ev {
@@ -458,7 +492,13 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 NextAction::PacketEof => {
                     return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel closed before init").into());
                 }
-                NextAction::Packet(msg, bytes) => {
+                NextAction::PacketTimeout => {
+                    self.send_packet_back(&PacketMessage::Error { code: ErrorCode::CorruptMedia });
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "packet channel idle before init").into());
+                }
+                NextAction::Packet(queued) => {
+                    init_idle_since = Instant::now();
+                    let (msg, bytes) = (queued.msg, queued.bytes);
                     packet_session.receive(&msg).map_err(|e| Fail::new(e.to_error_code(), "packet init session"))?;
                     match msg {
                         PacketMessage::Hello { .. } => {}
@@ -531,6 +571,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             budget: None,
             awaiting_epoch_init: false,
             deferred_init: None,
+            packet_wait_since: None,
             retry_packet: None,
             has_mft_output: false,
             draining: false,
@@ -542,7 +583,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         Ok(())
     }
 
-    fn next_action(&self) -> NextAction {
+    fn next_action(&mut self) -> NextAction {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(ctrl) = st.control_queue.pop_front() {
@@ -551,34 +592,82 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             if let Some(err) = st.packet_err.take() {
                 return NextAction::PacketErr(err);
             }
-            if let Some(active) = self.active.as_ref() {
+
+            let mut future_since: Option<Instant> = None;
+            let mut idle_since: Option<Instant> = None;
+
+            if let Some(active) = self.active.as_mut() {
+                // Démarre le délai d'époque future dès l'arrivée du message en file, quel que soit
+                // l'état du pool (slots retenus, pause Step, après EOS ou `deferred_init`).
+                let earliest_future = active
+                    .deferred_init
+                    .as_ref()
+                    .map(|d| d.received_at)
+                    .into_iter()
+                    .chain(
+                        st.packet_queue
+                            .iter()
+                            .filter(|q| packet_message_epoch(&q.msg).is_some_and(|ep| ep > active.epoch))
+                            .map(|q| q.received_at),
+                    )
+                    .min();
+                if let Some(since) = earliest_future {
+                    if since.elapsed() >= FUTURE_EPOCH_TIMEOUT {
+                        return NextAction::FutureEpochTimeout;
+                    }
+                    future_since = Some(since);
+                }
+
                 if active.can_pull_output() {
+                    active.packet_wait_since = None;
                     return NextAction::PullOutput;
                 }
                 if active.can_emit_eos() {
+                    active.packet_wait_since = None;
                     return NextAction::EmitEos;
                 }
                 if active.can_retry_packet() {
+                    active.packet_wait_since = None;
                     return NextAction::RetryPacket;
                 }
                 if active.can_pull_packet() {
-                    if let Some(msg) = st.packet_queue.pop_front() {
-                        let bytes = msg.queued_bytes();
-                        st.queued_items = st.queued_items.saturating_sub(1);
-                        st.queued_bytes = st.queued_bytes.saturating_sub(bytes);
-                        return NextAction::Packet(msg, bytes);
+                    if let Some(queued) = st.packet_queue.pop_front() {
+                        active.packet_wait_since = None;
+                        // Un StreamInit d'époque future reste retenu dans `deferred_init` : on garde
+                        // son comptage dans la borne de file (64 trames / 32 Mio) jusqu'au `Seek`.
+                        let defer = matches!(&queued.msg, PacketMessage::StreamInit(init) if init.epoch > active.epoch);
+                        if !defer {
+                            st.queued_items = st.queued_items.saturating_sub(1);
+                            st.queued_bytes = st.queued_bytes.saturating_sub(queued.bytes);
+                        }
+                        return NextAction::Packet(queued);
                     }
                     if st.packet_eof {
+                        active.packet_wait_since = None;
                         return NextAction::PacketEof;
                     }
+                    let since = *active.packet_wait_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= PACKET_IDLE_TIMEOUT {
+                        return NextAction::PacketTimeout;
+                    }
+                    idle_since = Some(since);
+                } else {
+                    active.packet_wait_since = None;
                 }
             }
-            if let Some(deferred) = self.active.as_ref().and_then(|a| a.deferred_init.as_ref()) {
-                let elapsed = deferred.received_at.elapsed();
-                if elapsed >= FUTURE_EPOCH_TIMEOUT {
-                    return NextAction::FutureEpochTimeout;
+
+            let wait_for = [
+                future_since.map(|s| FUTURE_EPOCH_TIMEOUT.saturating_sub(s.elapsed())),
+                idle_since.map(|s| PACKET_IDLE_TIMEOUT.saturating_sub(s.elapsed())),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+
+            if let Some(remaining) = wait_for {
+                if remaining.is_zero() {
+                    continue;
                 }
-                let remaining = FUTURE_EPOCH_TIMEOUT.saturating_sub(elapsed);
                 let (guard, _) = self.shared.1.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
                 st = guard;
             } else {
@@ -592,7 +681,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             Message::Open { .. } => Err(Fail::new(ErrorCode::Internal, "open after the first open").into()),
             Message::Rate { .. } => Err(Fail::new(ErrorCode::NotSupported, "reserved message").into()),
             Message::Seek { epoch, mode, target_us } => {
-                let credit_to_send = {
+                let (credit_to_send, released_deferred_bytes) = {
                     let Some(active) = self.active.as_mut() else {
                         return Err(Fail::new(ErrorCode::Internal, "seek before open").into());
                     };
@@ -606,6 +695,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     active.epoch = epoch;
                     active.discard_before_us = discard_threshold(mode, target_us);
                     active.budget = None;
+                    active.packet_wait_since = None;
                     active.eos_received = false;
                     active.eos_sent = false;
                     active.need_params = true;
@@ -616,19 +706,24 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         Some(dep) if dep == epoch => {
                             let deferred = active.deferred_init.take().unwrap();
                             active.apply_stream_init(deferred.init)?;
-                            (deferred.bytes > 0).then_some((epoch, deferred.bytes))
+                            ((deferred.bytes > 0).then_some((epoch, deferred.bytes)), Some(deferred.bytes))
                         }
                         Some(dep) if dep < epoch => {
                             let deferred = active.deferred_init.take().unwrap();
                             active.awaiting_epoch_init = true;
-                            (deferred.bytes > 0).then_some((dep, deferred.bytes))
+                            ((deferred.bytes > 0).then_some((dep, deferred.bytes)), Some(deferred.bytes))
                         }
                         _ => {
                             active.awaiting_epoch_init = true;
-                            None
+                            (None, None)
                         }
                     }
                 };
+                if let Some(released_bytes) = released_deferred_bytes {
+                    let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.queued_items = st.queued_items.saturating_sub(1);
+                    st.queued_bytes = st.queued_bytes.saturating_sub(released_bytes);
+                }
                 if let Some((ep, bytes)) = credit_to_send {
                     self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
                 }
@@ -731,7 +826,8 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         }
     }
 
-    fn handle_packet(&mut self, msg: PacketMessage, bytes: usize) -> Result<(), Exit> {
+    fn handle_packet(&mut self, queued: QueuedPacket) -> Result<(), Exit> {
+        let QueuedPacket { msg, bytes, received_at } = queued;
         let mut credit_epoch = match &msg {
             PacketMessage::VideoPacket(p) => Some(p.epoch),
             _ => None,
@@ -751,8 +847,8 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         Ok(())
                     } else if init.epoch > active.epoch {
                         // Les deux tubes OS sont indépendants : on met en attente bornée (1 époque max,
-                        // file sous-jacente bornée à 64 trames / 32 Mio, délai FUTURE_EPOCH_TIMEOUT).
-                        active.deferred_init = Some(DeferredStreamInit { init, bytes, received_at: Instant::now() });
+                        // comptée dans la file <= 64 trames / <= 32 Mio, délai FUTURE_EPOCH_TIMEOUT dès l'arrivée).
+                        active.deferred_init = Some(DeferredStreamInit { init, bytes, received_at });
                         Ok(())
                     } else {
                         credit_epoch = Some(init.epoch);

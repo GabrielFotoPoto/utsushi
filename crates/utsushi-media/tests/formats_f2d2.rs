@@ -1659,3 +1659,389 @@ fn cf2d2_2_given_wrong_fence_val_in_frame_release_when_bridged_then_rejected() {
         );
     }
 }
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_2_given_silent_v1_producer_in_confined_packet_ipc_when_awaiting_packets_then_closes_with_error_in_bounded_time()
+ {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+    let staged = StagedDecodeBin::stage("silent-v1-producer");
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+    // Cas 1 : le producteur envoie Hello + StreamInit + 5 trames puis reste muet (attente de crédit)
+    // sans remplir la file ni fermer le tube. Le pont doit clore en erreur dans un délai borné (< 10 s,
+    // bien avant le watchdog NoFrame de 20 s du principal) et fermer le tube côté producteur.
+    {
+        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 silent mid-stream");
+        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+        let mut child = spawn_confined_bridge(&staged, luid, None);
+        child.open(&pipe_read_file, 1, 0).expect("Open");
+        drop(pipe_read_file);
+
+        let priv_bytes = track.codec_private.clone();
+        let samples = track.samples.clone();
+        let (w, h) = (track.width, track.height);
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pipe_writer,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: priv_bytes,
+            }),
+        )
+        .unwrap();
+        for pkt in samples.iter().take(10) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        match next_message(&mut child) {
+            Message::PoolInit(_) => {}
+            other => panic!("PoolInit attendu, reçu {other:?}"),
+        }
+
+        // Consomme les trames produites et libère chaque slot ; le pont attend alors la suite sur v1.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got_reported_err = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = child.next_event(Duration::from_millis(250)) {
+                match ev {
+                    Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
+                        child.fence_signaled(fence_val);
+                        let _ = child.send(Message::FrameRelease { epoch: 1, slot, fence_val });
+                    }
+                    Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                        got_reported_err = true;
+                        break;
+                    }
+                    other => panic!("Failure::Reported(CorruptMedia) attendu sur silence v1, reçu {other:?}"),
+                }
+            }
+        }
+        assert!(
+            got_reported_err,
+            "le pont --packet-ipc doit signaler CorruptMedia dans un délai borné quand le canal v1 reste muet"
+        );
+
+        // Le processus pont s'est fermé : le producteur voit la fermeture du tube v1.
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        let mut producer_saw_close = false;
+        while Instant::now() < close_deadline {
+            if write_packet_message(&mut pipe_writer, &PacketMessage::Eos { epoch: 1 }).is_err() {
+                producer_saw_close = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(producer_saw_close, "le producteur doit voir la fermeture du tube v1 une fois le pont arrêté");
+        child.stop();
+    }
+
+    // Cas 2 : le producteur ouvre le tube v1 et n'envoie rien (silence avant init).
+    {
+        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 silent before init");
+        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+        let mut child = spawn_confined_bridge(&staged, luid, None);
+        child.open(&pipe_read_file, 1, 0).expect("Open");
+        drop(pipe_read_file);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got_reported_err = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = child.next_event(Duration::from_millis(250)) {
+                match ev {
+                    Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                        got_reported_err = true;
+                        break;
+                    }
+                    other => panic!("Failure::Reported(CorruptMedia) attendu sur silence avant init, reçu {other:?}"),
+                }
+            }
+        }
+        assert!(got_reported_err, "silence v1 avant init doit échouer en CorruptMedia dans un délai borné");
+
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        let mut producer_saw_close = false;
+        while Instant::now() < close_deadline {
+            if write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).is_err() {
+                producer_saw_close = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(producer_saw_close, "le producteur doit voir la fermeture du tube v1 après timeout d'init");
+        child.stop();
+    }
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridged_then_corrupt_media() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+    let staged = StagedDecodeBin::stage("future-epoch-hostile-states");
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+    let make_init = |epoch| {
+        PacketMessage::StreamInit(StreamInit {
+            epoch,
+            codec: Codec::H264,
+            width: track.width,
+            height: track.height,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: Rotation::Deg0,
+            codec_private: track.codec_private.clone(),
+        })
+    };
+
+    // Sous-cas 1 : tous les slots GPU sont retenus (aucun FrameRelease).
+    {
+        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 held slots");
+        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+        let mut child = spawn_confined_bridge(&staged, luid, None);
+        child.open(&pipe_read_file, 1, 0).expect("Open");
+        drop(pipe_read_file);
+
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+        for pkt in track.samples.iter().take(20) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
+        // Retient les 5 slots sans envoyer FrameRelease (signalisation fence pour éviter FenceTimeout).
+        for _ in 0..5 {
+            match next_message(&mut child) {
+                Message::FrameReady { epoch: 1, fence_val, .. } => child.fence_signaled(fence_val),
+                other => panic!("FrameReady attendu pour remplir le pool, reçu {other:?}"),
+            }
+        }
+
+        // Envoie StreamInit(99) alors que le pool est plein ; aucun Seek(99) ne viendra.
+        write_packet_message(&mut pipe_writer, &make_init(99)).unwrap();
+        pipe_writer.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_corrupt = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = child.next_event(Duration::from_millis(200)) {
+                match ev {
+                    Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                        got_corrupt = true;
+                        break;
+                    }
+                    other => panic!("CorruptMedia attendu avec slots retenus, reçu {other:?}"),
+                }
+            }
+        }
+        assert!(got_corrupt, "StreamInit d'époque future avec slots retenus doit expirer en CorruptMedia");
+        child.stop();
+        drop(pipe_writer);
+    }
+
+    // Sous-cas 2 : en pause Step (budget == 0).
+    {
+        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 step pause");
+        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+        let mut child = spawn_confined_bridge(&staged, luid, None);
+        child.open(&pipe_read_file, 1, 0).expect("Open");
+        drop(pipe_read_file);
+
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+        for pkt in track.samples.iter().take(20) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        pipe_writer.flush().unwrap();
+
+        assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
+        child.send(Message::Step { epoch: 1 }).expect("Step");
+        // Consomme l'unique image autorisée par Step puis reste en pause Step.
+        match next_message(&mut child) {
+            Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
+                child.fence_signaled(fence_val);
+                child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+            }
+            other => panic!("FrameReady attendu après Step, reçu {other:?}"),
+        }
+
+        // Envoie StreamInit(99) en pause Step ; aucun Seek(99) ne viendra.
+        write_packet_message(&mut pipe_writer, &make_init(99)).unwrap();
+        pipe_writer.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_corrupt = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = child.next_event(Duration::from_millis(200)) {
+                match ev {
+                    Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                        got_corrupt = true;
+                        break;
+                    }
+                    Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
+                        child.fence_signaled(fence_val);
+                        let _ = child.send(Message::FrameRelease { epoch: 1, slot, fence_val });
+                    }
+                    other => panic!("CorruptMedia attendu en pause Step, reçu {other:?}"),
+                }
+            }
+        }
+        assert!(got_corrupt, "StreamInit d'époque future en pause Step doit expirer en CorruptMedia");
+        child.stop();
+        drop(pipe_writer);
+    }
+
+    // Sous-cas 3 : après EOS.
+    {
+        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 after eos");
+        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+        let mut child = spawn_confined_bridge(&staged, luid, None);
+        child.open(&pipe_read_file, 1, 0).expect("Open");
+        drop(pipe_read_file);
+
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+        for pkt in track.samples.iter().take(6) {
+            write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+        }
+        write_packet_message(&mut pipe_writer, &PacketMessage::Eos { epoch: 1 }).unwrap();
+        pipe_writer.flush().unwrap();
+
+        assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
+        loop {
+            match next_message(&mut child) {
+                Message::FrameReady { epoch: 1, slot, fence_val, .. } => {
+                    child.fence_signaled(fence_val);
+                    child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+                }
+                Message::Eos { epoch: 1 } => break,
+                other => panic!("FrameReady ou Eos attendu, reçu {other:?}"),
+            }
+        }
+
+        // Envoie StreamInit(99) après EOS ; aucun Seek(99) ne viendra.
+        write_packet_message(&mut pipe_writer, &make_init(99)).unwrap();
+        pipe_writer.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_corrupt = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = child.next_event(Duration::from_millis(200)) {
+                match ev {
+                    Event::Failed(Failure::Reported(ErrorCode::CorruptMedia)) => {
+                        got_corrupt = true;
+                        break;
+                    }
+                    other => panic!("CorruptMedia attendu après EOS, reçu {other:?}"),
+                }
+            }
+        }
+        assert!(got_corrupt, "StreamInit d'époque future après EOS doit expirer en CorruptMedia");
+        child.stop();
+        drop(pipe_writer);
+    }
+}
+
+#[test]
+#[ignore = "GPU D3D11 requis ; lancer en local"]
+fn cf2d2_2_given_deferred_stream_init_when_64_more_packets_sent_then_limit_exceeded() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_mf_runtime();
+    let luid = default_luid();
+    let staged = StagedDecodeBin::stage("deferred-init-accounting");
+
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 30);
+    let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+    let make_init = |epoch| {
+        PacketMessage::StreamInit(StreamInit {
+            epoch,
+            codec: Codec::H264,
+            width: track.width,
+            height: track.height,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: Rotation::Deg0,
+            codec_private: track.codec_private.clone(),
+        })
+    };
+
+    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 deferred accounting");
+    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
+    let mut child = spawn_confined_bridge(&staged, luid, None);
+    child.open(&pipe_read_file, 1, 0).expect("Open");
+    drop(pipe_read_file);
+
+    write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+    write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
+    for pkt in track.samples.iter().take(20) {
+        write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt.clone())).unwrap();
+    }
+    write_packet_message(&mut pipe_writer, &make_init(2)).unwrap();
+    pipe_writer.flush().unwrap();
+
+    assert!(matches!(next_message(&mut child), Message::PoolInit(_)));
+    // Consomme et libère toutes les trames de l'époque 1 pour que la file v1 soit vide et que
+    // `StreamInit(2)` soit dépilé dans `deferred_init` avant l'envoi des 64 paquets suivants.
+    let settle_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < settle_deadline {
+        if let Some(ev) = child.next_event(Duration::from_millis(100)) {
+            match ev {
+                Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
+                    child.fence_signaled(fence_val);
+                    child.send(Message::FrameRelease { epoch: 1, slot, fence_val }).expect("FrameRelease");
+                }
+                other => panic!("FrameReady époque 1 attendu avant saturation, reçu {other:?}"),
+            }
+        }
+    }
+
+    // Envoie exactement 64 paquets derrière `deferred_init` (total retenu = 1 + 64 = 65 > 64).
+    let mut pkt2 = track.samples[0].clone();
+    pkt2.epoch = 2;
+    for i in 0..MAX_PACKET_QUEUE_ITEMS {
+        pkt2.pts_us = (i as i64) * 33_333;
+        pkt2.dts_us = Some(pkt2.pts_us);
+        if write_packet_message(&mut pipe_writer, &PacketMessage::VideoPacket(pkt2.clone())).is_err() {
+            break;
+        }
+    }
+    let _ = pipe_writer.flush();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_limit = false;
+    while Instant::now() < deadline {
+        if let Some(ev) = child.next_event(Duration::from_millis(200)) {
+            match ev {
+                Event::Message(Message::FrameReady { epoch: 1, slot, fence_val, .. }) => {
+                    child.fence_signaled(fence_val);
+                    let _ = child.send(Message::FrameRelease { epoch: 1, slot, fence_val });
+                }
+                Event::Failed(Failure::Reported(ErrorCode::LimitExceeded)) => {
+                    got_limit = true;
+                    break;
+                }
+                other => panic!("LimitExceeded attendu (1 deferred_init + 64 paquets > 64), reçu {other:?}"),
+            }
+        }
+    }
+    assert!(got_limit, "le StreamInit différé doit être compté dans la borne de 64 trames");
+    child.stop();
+    drop(pipe_writer);
+}
