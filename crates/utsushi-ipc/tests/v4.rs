@@ -204,3 +204,86 @@ fn session_peer_audio_cycle_complet() {
         Kind::AudioBlockReady
     );
 }
+
+fn open_audio_session() -> Session {
+    let mut s = Session::new(Peer::Audio);
+    s.send(&Message::Hello { role: Role::Main }).unwrap();
+    s.receive(&Message::Hello { role: Role::Audio }).unwrap();
+    s.send(&Message::Open { epoch: 1, file_handle: 0x10, start_us: 0 }).unwrap();
+    s.receive(&Message::AudioRingInit(AudioRingInit {
+        epoch: 1,
+        handle: 0x20,
+        capacity_bytes: 65_536,
+        sample_rate: 48_000,
+        channels: 2,
+        decoder: "synth-pcm".to_string(),
+    }))
+    .unwrap();
+    s
+}
+
+#[test]
+fn session_audio_rafale_au_dela_de_la_borne() {
+    let mut s = open_audio_session();
+    for i in 0..MAX_AUDIO_PENDING_BLOCKS {
+        let offset = ((i as u32) * 1024) % 65_536;
+        assert_eq!(
+            s.receive(&Message::AudioBlockReady {
+                epoch: 1,
+                offset_bytes: offset,
+                frames: 128,
+                pts_us: (i as i64) * 10_000,
+            }),
+            Ok(Verdict::Deliver)
+        );
+    }
+    assert_eq!(s.audio_pending_count(), MAX_AUDIO_PENDING_BLOCKS);
+    // Un bloc supplémentaire sans AudioBlockRelease dépasse la borne et ferme la session.
+    let err = s.receive(&Message::AudioBlockReady {
+        epoch: 1,
+        offset_bytes: 0,
+        frames: 128,
+        pts_us: (MAX_AUDIO_PENDING_BLOCKS as i64) * 10_000,
+    });
+    assert_eq!(err, Err(IpcError::AudioQueueFull));
+    assert_eq!(s.state(), State::Closed);
+}
+
+#[test]
+fn session_audio_liberation_bloc_inconnu_ou_deja_libere() {
+    let mut s = open_audio_session();
+
+    // Libération d'un bloc jamais annoncé -> refusée, la session reste active.
+    assert_eq!(
+        s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }),
+        Err(IpcError::AudioBlockNotPending { offset_bytes: 0, frames: 960 })
+    );
+    assert_eq!(s.state(), State::Streaming);
+
+    // Annonce d'un bloc puis libération valide.
+    assert_eq!(
+        s.receive(&Message::AudioBlockReady { epoch: 1, offset_bytes: 1024, frames: 960, pts_us: 0 }),
+        Ok(Verdict::Deliver)
+    );
+    assert_eq!(s.audio_pending_count(), 1);
+    // Libération avec mauvais offset ou mauvais frames -> refusée.
+    assert_eq!(
+        s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }),
+        Err(IpcError::AudioBlockNotPending { offset_bytes: 0, frames: 960 })
+    );
+    assert_eq!(
+        s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 1024, frames: 480 }),
+        Err(IpcError::AudioBlockNotPending { offset_bytes: 1024, frames: 480 })
+    );
+    assert_eq!(s.audio_pending_count(), 1);
+
+    // Libération exacte -> acceptée.
+    assert_eq!(s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 1024, frames: 960 }), Ok(()));
+    assert_eq!(s.audio_pending_count(), 0);
+
+    // Seconde libération du même bloc (déjà libéré) -> refusée.
+    assert_eq!(
+        s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 1024, frames: 960 }),
+        Err(IpcError::AudioBlockNotPending { offset_bytes: 1024, frames: 960 })
+    );
+}

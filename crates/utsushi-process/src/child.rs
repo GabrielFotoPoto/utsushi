@@ -10,8 +10,10 @@
 
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +30,9 @@ use crate::watchdog::{Timeouts, Trigger, Watchdog};
 /// Messages en attente d'écriture vers un fils. Les commandes sont rares (un `FrameRelease` par image) :
 /// 256 en retard signifie un fils bloqué.
 const OUTBOX_LEN: usize = 256;
+/// Messages en attente de validation reçus d'un fils. Borne la mémoire du principal avant `Session::receive` :
+/// un fils qui envoie une rafale sans attendre est coupé immédiatement.
+const INBOX_LEN: usize = 128;
 /// Attente de l'arrêt effectif d'un processus tué.
 const KILL_WAIT_MS: u32 = 5_000;
 /// Attente du code de sortie d'un fils dont le tube vient de se fermer.
@@ -58,9 +63,32 @@ impl Supervisor {
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
         let launched = launch::launch(&self.job, spec)?;
-        let (events_tx, events) = mpsc::channel();
+        Self::finish_spawn(launched, peer, timeouts)
+    }
+
+    /// Lance un fils avec une section mémoire partagée anonyme créée par le principal, dupliquée avec
+    /// le seul droit minimal `FILE_MAP_WRITE` (`--ring-handle` / `--ring-bytes`).
+    /// Retourne le fils supervisé et la valeur numérique exacte de la poignée héritée attendue.
+    pub fn spawn_with_section(
+        &self,
+        spec: &ChildSpec,
+        peer: Peer,
+        section: BorrowedHandle<'_>,
+        capacity_bytes: u32,
+        timeouts: Timeouts,
+    ) -> Result<(Child, u64), SpawnError> {
+        let launched = launch::launch_with_section(&self.job, spec, section, capacity_bytes)?;
+        let handle_value = launched.extra_handle_value.ok_or(SpawnError::HandshakeFailed)?;
+        let child = Self::finish_spawn(launched, peer, timeouts)?;
+        Ok((child, handle_value))
+    }
+
+    fn finish_spawn(launched: launch::Launched, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
+        let (events_tx, events) = mpsc::sync_channel(INBOX_LEN);
+        let inbox_overflow = Arc::new(AtomicBool::new(false));
         let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
-        thread::spawn(move || read_loop(launched.from_child, events_tx));
+        let overflow_reader = Arc::clone(&inbox_overflow);
+        thread::spawn(move || read_loop(launched.from_child, events_tx, overflow_reader));
         thread::spawn(move || write_loop(launched.to_child, outbox_rx));
 
         let mut child = Child {
@@ -69,6 +97,7 @@ impl Supervisor {
             session: Session::new(peer),
             watchdog: Watchdog::new(peer, timeouts),
             events,
+            inbox_overflow,
             outbox,
             remote_file: None,
             failure: None,
@@ -137,9 +166,11 @@ impl Supervisor {
             confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
         };
         let launched = launch::launch_with_extra_pipe(&self.job, &spec, Some(packet_pipe))?;
-        let (events_tx, events) = mpsc::channel();
+        let (events_tx, events) = mpsc::sync_channel(INBOX_LEN);
+        let inbox_overflow = Arc::new(AtomicBool::new(false));
         let (outbox, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
-        thread::spawn(move || read_loop(launched.from_child, events_tx));
+        let overflow_reader = Arc::clone(&inbox_overflow);
+        thread::spawn(move || read_loop(launched.from_child, events_tx, overflow_reader));
         thread::spawn(move || write_loop(launched.to_child, outbox_rx));
 
         let mut child = DemuxChild {
@@ -150,6 +181,7 @@ impl Supervisor {
             deadline: Some((Instant::now() + timeouts.handshake, Failure::HandshakeTimeout)),
             timeouts,
             events,
+            inbox_overflow,
             outbox,
             remote_file: None,
             failure: None,
@@ -186,6 +218,7 @@ pub struct DemuxChild {
     deadline: Option<(Instant, Failure)>,
     timeouts: Timeouts,
     events: Receiver<ReaderEvent>,
+    inbox_overflow: Arc<AtomicBool>,
     outbox: SyncSender<Vec<u8>>,
     remote_file: Option<u64>,
     failure: Option<Failure>,
@@ -260,6 +293,9 @@ impl DemuxChild {
             if !self.is_running() {
                 return None;
             }
+            if self.inbox_overflow.load(Ordering::Acquire) {
+                return Some(Event::Failed(self.fail(Failure::Ipc(IpcError::ReceiveQueueFull))));
+            }
             let now = Instant::now();
             if let Some((at, ref failure)) = self.deadline
                 && now >= at
@@ -269,10 +305,15 @@ impl DemuxChild {
             }
             let until = self.deadline.as_ref().map_or(limit, |(at, _)| (*at).min(limit));
             match self.events.recv_timeout(until.saturating_duration_since(now)) {
-                Ok(ReaderEvent::Message(msg, _)) => match self.handle_message(msg) {
-                    Ok(ev) => return Some(ev),
-                    Err(failure) => return Some(Event::Failed(self.fail(failure))),
-                },
+                Ok(ReaderEvent::Message(msg, _)) => {
+                    if self.inbox_overflow.load(Ordering::Acquire) {
+                        return Some(Event::Failed(self.fail(Failure::Ipc(IpcError::ReceiveQueueFull))));
+                    }
+                    match self.handle_message(msg) {
+                        Ok(ev) => return Some(ev),
+                        Err(failure) => return Some(Event::Failed(self.fail(failure))),
+                    }
+                }
                 Ok(ReaderEvent::Broken(error)) if !matches!(error, IpcError::Io(_)) => {
                     return Some(Event::Failed(self.fail(Failure::Ipc(error))));
                 }
@@ -475,6 +516,7 @@ pub struct Child {
     session: Session,
     watchdog: Watchdog,
     events: Receiver<ReaderEvent>,
+    inbox_overflow: Arc<AtomicBool>,
     outbox: SyncSender<Vec<u8>>,
     /// Valeur, dans le fils, de la poignée du fichier, donnée par l'unique `Open` de la session.
     remote_file: Option<u64>,
@@ -620,23 +662,31 @@ impl Child {
             if !self.is_running() {
                 return None;
             }
+            if self.inbox_overflow.load(Ordering::Acquire) {
+                return Some(Event::Failed(self.fail(Failure::Ipc(IpcError::ReceiveQueueFull))));
+            }
             let now = Instant::now();
             if let Some(failure) = self.watchdog.expired(now) {
                 return Some(Event::Failed(self.fail(failure)));
             }
             let until = self.watchdog.next_deadline().map_or(limit, |deadline| deadline.min(limit));
             match self.events.recv_timeout(until.saturating_duration_since(now)) {
-                Ok(ReaderEvent::Message(msg, at)) => match self.session.receive(&msg) {
-                    Err(error) => return Some(Event::Failed(self.fail(Failure::Ipc(error)))),
-                    Ok(Verdict::Stale) => {}
-                    Ok(Verdict::Deliver) => {
-                        self.watchdog.observe(Trigger::Received(&msg), &self.session, at);
-                        if let Message::Error { code } = msg {
-                            return Some(Event::Failed(self.fail(Failure::Reported(code))));
-                        }
-                        return Some(Event::Message(msg));
+                Ok(ReaderEvent::Message(msg, at)) => {
+                    if self.inbox_overflow.load(Ordering::Acquire) {
+                        return Some(Event::Failed(self.fail(Failure::Ipc(IpcError::ReceiveQueueFull))));
                     }
-                },
+                    match self.session.receive(&msg) {
+                        Err(error) => return Some(Event::Failed(self.fail(Failure::Ipc(error)))),
+                        Ok(Verdict::Stale) => {}
+                        Ok(Verdict::Deliver) => {
+                            self.watchdog.observe(Trigger::Received(&msg), &self.session, at);
+                            if let Message::Error { code } = msg {
+                                return Some(Event::Failed(self.fail(Failure::Reported(code))));
+                            }
+                            return Some(Event::Message(msg));
+                        }
+                    }
+                }
                 Ok(ReaderEvent::Broken(error)) if !matches!(error, IpcError::Io(_)) => {
                     // Trame illisible : la session n'a rien vu, on la ferme (C15).
                     return Some(Event::Failed(self.fail(Failure::Ipc(error))));
@@ -701,7 +751,7 @@ impl Drop for Child {
     }
 }
 
-fn read_loop(pipe: File, events: mpsc::Sender<ReaderEvent>) {
+fn read_loop(pipe: File, events: SyncSender<ReaderEvent>, overflow: Arc<AtomicBool>) {
     let mut reader = BufReader::new(pipe);
     loop {
         let event = match read_message(&mut reader) {
@@ -710,8 +760,13 @@ fn read_loop(pipe: File, events: mpsc::Sender<ReaderEvent>) {
             Err(error) => ReaderEvent::Broken(error),
         };
         let last = !matches!(event, ReaderEvent::Message(..));
-        if events.send(event).is_err() || last {
-            return;
+        match events.try_send(event) {
+            Ok(()) if !last => {}
+            Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+            Err(TrySendError::Full(_)) => {
+                overflow.store(true, Ordering::Release);
+                return;
+            }
         }
     }
 }

@@ -19,8 +19,14 @@ const CHANNELS: u8 = 2;
 const BLOCK_FRAMES: u32 = 960; // 20 ms à 48 kHz
 const BLOCK_DURATION_US: i64 = 20_000;
 const BLOCK_BYTES: u32 = BLOCK_FRAMES * (CHANNELS as u32) * 4;
-const RING_CAPACITY_BYTES: u32 = 64 * 1024;
 const SYNTH_BLOCKS: u32 = 4;
+
+fn parse_ring_args() -> Option<(u64, u32)> {
+    let args: Vec<String> = std::env::args().collect();
+    let handle = args.iter().position(|a| a == "--ring-handle").and_then(|i| args.get(i + 1))?.parse().ok()?;
+    let bytes = args.iter().position(|a| a == "--ring-bytes").and_then(|i| args.get(i + 1))?.parse().ok()?;
+    Some((handle, bytes))
+}
 
 pub fn run() -> ExitCode {
     // C17 + D10 : restriction DLL, profil AppContainer exact `utsushi.audio` et politiques STRICT.
@@ -59,8 +65,12 @@ pub fn run() -> ExitCode {
         return ExitCode::from(3);
     }
 
-    // 3. Création du tampon circulaire PCM f32 anonyme.
-    let Ok(mut ring) = PcmRingWriter::create(RING_CAPACITY_BYTES) else {
+    // 3. Mappage en écriture de la section PCM anonyme créée et accordée par le principal.
+    let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
+        return ExitCode::from(3);
+    };
+    let Ok(mut ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
     };
@@ -239,16 +249,17 @@ fn run_fault_hook(mode: &str) -> ExitCode {
 
     match mode {
         "bad-rate" | "bad-channels" | "bad-ring-size" => {
+            let (ring_handle, ring_bytes) = parse_ring_args().unwrap_or((0x1234, 64 * 1024));
             let (cap, rate, ch) = match mode {
-                "bad-rate" => (RING_CAPACITY_BYTES, 1_000_000u32, 2u8),
-                "bad-channels" => (RING_CAPACITY_BYTES, SAMPLE_RATE, 9u8),
+                "bad-rate" => (ring_bytes, 1_000_000u32, 2u8),
+                "bad-channels" => (ring_bytes, SAMPLE_RATE, 9u8),
                 _ => (5 * 1024 * 1024, SAMPLE_RATE, 2u8),
             };
             // Forge une trame AudioRingInit brute qui contourne la validation côté émetteur.
             let mut body = Vec::new();
             body.push(14); // Kind::AudioRingInit
             body.extend_from_slice(&epoch.to_le_bytes());
-            body.extend_from_slice(&0x1234u64.to_le_bytes());
+            body.extend_from_slice(&ring_handle.to_le_bytes());
             body.extend_from_slice(&cap.to_le_bytes());
             body.extend_from_slice(&rate.to_le_bytes());
             body.push(ch);
@@ -261,8 +272,82 @@ fn run_fault_hook(mode: &str) -> ExitCode {
             let _ = stdout.flush();
             ExitCode::SUCCESS
         }
+        "rogue-section" => {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows::Win32::System::Memory::{
+                CreateFileMappingW, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_RESERVE,
+            };
+            use windows::core::PCWSTR;
+
+            // Le fils tente d'imposer sa propre section réservée mais non engagée (SEC_RESERVE).
+            let cap = parse_ring_args().map_or(64 * 1024, |(_, b)| b);
+            // SAFETY : section anonyme locale réservée (non engagée) créée par le fils hostile.
+            let Ok(h) = (unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_PROTECTION_FLAGS(PAGE_READWRITE.0 | SEC_RESERVE.0),
+                    0,
+                    cap,
+                    PCWSTR::null(),
+                )
+            }) else {
+                return ExitCode::from(3);
+            };
+            // SAFETY : poignée créée ci-dessus, gardée vivante le temps de l'envoi.
+            let owned = unsafe { OwnedHandle::from_raw_handle(h.0) };
+            let init = Message::AudioRingInit(AudioRingInit {
+                epoch,
+                handle: owned.as_raw_handle() as u64,
+                capacity_bytes: cap,
+                sample_rate: SAMPLE_RATE,
+                channels: CHANNELS,
+                decoder: "rogue-reserve".to_string(),
+            });
+            let _ = write_message(&mut stdout, &init);
+            let _ = read_message(&mut stdin);
+            ExitCode::SUCCESS
+        }
+        "flood-blocks" => {
+            let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+                return ExitCode::from(3);
+            };
+            let Ok(ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
+                return ExitCode::from(3);
+            };
+            let init = Message::AudioRingInit(AudioRingInit {
+                epoch,
+                handle: ring.raw_handle(),
+                capacity_bytes: ring.capacity_bytes(),
+                sample_rate: SAMPLE_RATE,
+                channels: CHANNELS,
+                decoder: "flood-pcm".to_string(),
+            });
+            if write_message(&mut stdout, &init).is_err() {
+                return ExitCode::from(2);
+            }
+            // Envoie une rafale de 256 blocs sans attendre aucun AudioBlockRelease.
+            for idx in 0..256u32 {
+                let offset_bytes = (idx * BLOCK_BYTES) % ring.capacity_bytes();
+                let msg = Message::AudioBlockReady {
+                    epoch,
+                    offset_bytes,
+                    frames: BLOCK_FRAMES,
+                    pts_us: i64::from(idx) * BLOCK_DURATION_US,
+                };
+                if write_message(&mut stdout, &msg).is_err() {
+                    break;
+                }
+            }
+            let _ = read_message(&mut stdin);
+            ExitCode::SUCCESS
+        }
         "nan" | "inf" => {
-            let Ok(mut ring) = PcmRingWriter::create(RING_CAPACITY_BYTES) else {
+            let Some((ring_handle, ring_bytes)) = parse_ring_args() else {
+                return ExitCode::from(3);
+            };
+            let Ok(mut ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
                 return ExitCode::from(3);
             };
             let init = Message::AudioRingInit(AudioRingInit {
@@ -295,7 +380,7 @@ fn run_fault_hook(mode: &str) -> ExitCode {
 fn run_confinement_probe(secret_path: &str, tcp_port: u16, udp_port: u16, parent_pid: u32) -> ExitCode {
     use std::net::{TcpStream, UdpSocket};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
-    use windows::Win32::Networking::WinSock::{WSAEACCES, WSAEHOSTUNREACH, WSAENETUNREACH};
+    use windows::Win32::Networking::WinSock::WSAEACCES;
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -329,25 +414,35 @@ fn run_confinement_probe(secret_path: &str, tcp_port: u16, udp_port: u16, parent
         Err(_) => {}
     }
 
-    // 3. Connexion TCP locale refusée (WSAEACCES / WSAENETUNREACH / WSAEHOSTUNREACH ou blocage pare-feu).
-    let net_denied = |e: &io::Error| {
-        matches!(e.raw_os_error(), Some(c) if c == WSAEACCES.0 || c == WSAENETUNREACH.0 || c == WSAEHOSTUNREACH.0)
-            || e.kind() == io::ErrorKind::TimedOut
-    };
-    let tcp_addr = std::net::SocketAddr::from(([127, 0, 0, 1], tcp_port));
-    match TcpStream::connect_timeout(&tcp_addr, std::time::Duration::from_millis(800)) {
+    // 3. Connexion TCP externe (`192.0.2.1:80`, RFC 5737 TEST-NET-1) explicitement refusée par Windows
+    //    (`WSAEACCES` / `ERROR_ACCESS_DENIED`, jamais un timeout).
+    let net_denied =
+        |e: &io::Error| matches!(e.raw_os_error(), Some(c) if c == WSAEACCES.0 || c == ERROR_ACCESS_DENIED.0 as i32);
+    let ext_tcp = std::net::SocketAddr::from(([192, 0, 2, 1], 80));
+    match TcpStream::connect_timeout(&ext_tcp, std::time::Duration::from_millis(800)) {
         Ok(_) => return ExitCode::from(24),
         Err(e) if !net_denied(&e) => return ExitCode::from(25),
         Err(_) => {}
     }
+    // Boucle locale TCP : ne doit jamais réussir (pas d'exemption loopback ; vérifié côté parent).
+    let local_tcp = std::net::SocketAddr::from(([127, 0, 0, 1], tcp_port));
+    if TcpStream::connect_timeout(&local_tcp, std::time::Duration::from_millis(200)).is_ok() {
+        return ExitCode::from(24);
+    }
 
-    // 4. Envoi UDP local : soit refusé immédiatement (WSAEACCES), soit droppé silencieusement par WFP
-    // (vérifié côté parent via le témoin `udp.recv_from` qui ne doit rien recevoir).
-    if let Ok(sock) = UdpSocket::bind("127.0.0.1:0")
-        && let Err(e) = sock.send_to(b"probe", ("127.0.0.1", udp_port))
-        && !net_denied(&e)
-    {
-        return ExitCode::from(27);
+    // 4. UDP local : si `bind` ou `send_to` échoue, seul `WSAEACCES` / `ERROR_ACCESS_DENIED` est accepté
+    //    (jamais une erreur arbitraire de bind). Si Winsock retourne `Ok` (filtrage WFP asynchrone sur
+    //    datagramme), le parent attend 200 ms sur son témoin vérifié et prouve 0 datagramme reçu.
+    match UdpSocket::bind("127.0.0.1:0") {
+        Err(e) if net_denied(&e) => {}
+        Err(_) => return ExitCode::from(26),
+        Ok(sock) => {
+            if let Err(e) = sock.send_to(b"probe", ("127.0.0.1", udp_port))
+                && !net_denied(&e)
+            {
+                return ExitCode::from(27);
+            }
+        }
     }
 
     // 5. Accès au processus principal refusé (ERROR_ACCESS_DENIED).

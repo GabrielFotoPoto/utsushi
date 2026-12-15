@@ -1,9 +1,14 @@
 //! Tests d'intégration du sous-lot S.1 (`docs/LOT-SON.md`) :
-//! - CS1 : poignée de main IPC v4, tampon circulaire PCM f32 anonyme, PTS monotones jusqu'à Eos, 0 fuite.
-//! - CS2 : rejet version != 4, sample_rate hors [8000, 384000], channels > 8, tampon > 4 Mio, NaN/Inf.
+//! - CS1 : poignée de main IPC v4, tampon circulaire PCM f32 anonyme créé par le principal (`SEC_COMMIT`),
+//!   PTS monotones jusqu'à Eos, 0 fuite de poignée, 0 socket ouvert par le fils audio (C18).
+//! - CS2 : rejet version != 4, sample_rate hors [8000, 384000], channels > 8, tampon > 4 Mio, NaN/Inf,
+//!   rejet de toute section fournie par le fils, coupure sur rafale de blocs au-delà de la borne,
+//!   refus de libération d'un bloc inconnu ou déjà libéré.
 //! - CS3 : confinement AppContainer `utsushi.audio` (TokenIsAppContainer == 1, CapabilityCount == 0),
-//!   refus fichier par chemin, écriture poignée RO, TCP/UDP local, OpenProcess principal, 0 repli.
+//!   refus Windows précis (fichier par chemin, écriture poignée RO, TCP/UDP local avec `WSAEACCES` /
+//!   `ERROR_ACCESS_DENIED`, `OpenProcess` principal), 0 repli.
 #![cfg(windows)]
+#![allow(unsafe_code)]
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -14,13 +19,20 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use utsushi_audio::{PcmRingReader, RingError};
-use utsushi_ipc::{Message, Peer, Role, SeekMode};
+use utsushi_ipc::{IpcError, Message, Peer, Role, SeekMode};
 use utsushi_process::{
-    AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts,
+    AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, SendError, Supervisor, Timeouts,
     ensure_appcontainer_profile, profile_ac_dir,
 };
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 const WAIT: Duration = Duration::from_secs(15);
+const RING_CAPACITY_BYTES: u32 = 64 * 1024;
 
 fn supervisor() -> &'static Supervisor {
     static SUP: OnceLock<Supervisor> = OnceLock::new();
@@ -71,7 +83,8 @@ impl Drop for TempFile {
     }
 }
 
-fn spawn_audio(exe: &Path, args: &[&str]) -> utsushi_process::Child {
+fn spawn_audio(exe: &Path, args: &[&str]) -> (utsushi_process::Child, PcmRingReader, u64) {
+    let reader = PcmRingReader::create(RING_CAPACITY_BYTES).expect("création section PCM côté principal");
     let spec = ChildSpec {
         exe: exe.to_path_buf(),
         args: args.iter().map(|s| (*s).into()).collect(),
@@ -79,15 +92,88 @@ fn spawn_audio(exe: &Path, args: &[&str]) -> utsushi_process::Child {
         policies: Policies::STRICT,
         confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
     };
-    supervisor().spawn(&spec, Peer::Audio, Timeouts::default()).expect("spawn utsushi-audio")
+    let (child, expected_handle) = supervisor()
+        .spawn_with_section(&spec, Peer::Audio, reader.section_handle(), reader.capacity_bytes(), Timeouts::default())
+        .expect("spawn_with_section utsushi-audio");
+    (child, reader, expected_handle)
+}
+
+/// Compte les sockets TCP (IPv4 + IPv6) et UDP (IPv4 + IPv6) ouverts par `pid` (C18).
+fn count_pid_sockets(pid: u32) -> (usize, usize) {
+    fn query_table(fetch: impl Fn(Option<*mut std::ffi::c_void>, *mut u32) -> u32) -> Vec<u8> {
+        let mut size = 0u32;
+        let first = fetch(None, &mut size);
+        if first != ERROR_INSUFFICIENT_BUFFER.0 && first != NO_ERROR.0 {
+            panic!("échec interrogation table réseau Windows : code {first}");
+        }
+        if size == 0 {
+            return Vec::new();
+        }
+        // Marge pour absorber une variation concurrente entre les deux appels.
+        let mut buf = vec![0u8; (size as usize) + 4096];
+        let mut len = buf.len() as u32;
+        let res = fetch(Some(buf.as_mut_ptr().cast()), &mut len);
+        assert_eq!(res, NO_ERROR.0, "échec lecture table réseau Windows : code {res}");
+        buf
+    }
+
+    let mut tcp_count = 0usize;
+    let tcp4 = query_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, false, u32::from(AF_INET.0), TCP_TABLE_OWNER_PID_ALL, 0)
+    });
+    if tcp4.len() >= std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
+        // SAFETY : tampon rempli par `GetExtendedTcpTable(AF_INET, TCP_TABLE_OWNER_PID_ALL)`.
+        let table = unsafe { &*tcp4.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+        tcp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
+    }
+
+    let tcp6 = query_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, false, u32::from(AF_INET6.0), TCP_TABLE_OWNER_PID_ALL, 0)
+    });
+    if tcp6.len() >= std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
+        // SAFETY : tampon rempli par `GetExtendedTcpTable(AF_INET6, TCP_TABLE_OWNER_PID_ALL)`.
+        let table = unsafe { &*tcp6.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>() };
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+        tcp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
+    }
+
+    let mut udp_count = 0usize;
+    let udp4 = query_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET.0), UDP_TABLE_OWNER_PID, 0)
+    });
+    if udp4.len() >= std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
+        // SAFETY : tampon rempli par `GetExtendedUdpTable(AF_INET, UDP_TABLE_OWNER_PID)`.
+        let table = unsafe { &*udp4.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>() };
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+        udp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
+    }
+
+    let udp6 = query_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, false, u32::from(AF_INET6.0), UDP_TABLE_OWNER_PID, 0)
+    });
+    if udp6.len() >= std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
+        // SAFETY : tampon rempli par `GetExtendedUdpTable(AF_INET6, UDP_TABLE_OWNER_PID)`.
+        let table = unsafe { &*udp6.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>() };
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+        udp_count += rows.iter().filter(|r| r.dwOwningPid == pid).count();
+    }
+
+    (tcp_count, udp_count)
 }
 
 #[test]
 fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
+    // Auto-vérification du détecteur C18 : deux sockets ouverts dans le principal doivent être vus.
+    let _probe_tcp = TcpListener::bind("127.0.0.1:0").expect("témoin TCP C18");
+    let _probe_udp = UdpSocket::bind("127.0.0.1:0").expect("témoin UDP C18");
+    let (self_tcp, self_udp) = count_pid_sockets(std::process::id());
+    assert!(self_tcp >= 1 && self_udp >= 1, "le détecteur C18 doit voir nos sockets témoins ({self_tcp}, {self_udp})");
+
     let staged = StagedExe::stage_audio("cs1");
     let media = TempFile::create("son-s1", b"ZZ-TEST-AUDIO-SYNTH");
 
-    let mut child = spawn_audio(staged.path(), &[]);
+    let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &[]);
     assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
 
     let ro = File::open(&media.path).expect("ouverture RO");
@@ -100,7 +186,14 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
     assert_eq!(ring_init.sample_rate, 48_000);
     assert_eq!(ring_init.channels, 2);
 
-    let mut reader = PcmRingReader::from_child(&child, &ring_init).expect("import tampon PCM RO");
+    reader.accept_init(&ring_init, expected_handle).expect("validation AudioRingInit");
+    // C18 : aucun socket TCP ni UDP ouvert par le fils audio en fonctionnement normal.
+    assert_eq!(
+        count_pid_sockets(child.pid()),
+        (0, 0),
+        "C18 : le fils audio ne doit ouvrir aucun socket TCP/UDP en fonctionnement normal"
+    );
+
     let mut pcm = Vec::new();
     let mut pts_seen = Vec::new();
     let mut eos = false;
@@ -124,6 +217,8 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
         }
     }
     assert_eq!(pts_seen, vec![0, 20_000, 40_000, 60_000], "PTS monotones attendus");
+    // Vérifie à nouveau C18 après le flux complet.
+    assert_eq!(count_pid_sockets(child.pid()), (0, 0), "C18 : toujours 0 socket après streaming");
     let handles_before_seek = child.handle_count().expect("handle_count avant seek");
 
     // Vérifie Stats et SelectAudioTrack et Seek (époque 2).
@@ -166,7 +261,7 @@ fn cs2_rejet_version_bornes_et_nan_inf() {
 
     // 1. Version IPC != 4 -> rejet au Hello.
     {
-        let mut child = spawn_audio(staged.path(), &["--test-fault", "bad-version"]);
+        let (mut child, _reader, _expected) = spawn_audio(staged.path(), &["--test-fault", "bad-version"]);
         match child.next_event(WAIT) {
             Some(Event::Failed(Failure::Ipc(_))) => {}
             other => panic!("Failure::Ipc attendu pour bad-version, reçu {other:?}"),
@@ -176,7 +271,7 @@ fn cs2_rejet_version_bornes_et_nan_inf() {
 
     // 2. sample_rate hors bornes, channels > 8, taille tampon > 4 Mio -> rejet sur AudioRingInit.
     for fault in ["bad-rate", "bad-channels", "bad-ring-size"] {
-        let mut child = spawn_audio(staged.path(), &["--test-fault", fault]);
+        let (mut child, _reader, _expected) = spawn_audio(staged.path(), &["--test-fault", fault]);
         assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
         let ro = File::open(&media.path).expect("RO");
         child.open(&ro, 1, 0).expect("Open");
@@ -187,9 +282,29 @@ fn cs2_rejet_version_bornes_et_nan_inf() {
         assert!(!child.is_running(), "fils fautif {fault} doit être arrêté");
     }
 
-    // 3. NaN et Inf dans le tampon PCM -> rejeté, jamais propagé, fils arrêté.
+    // 3. Section fournie par le fils (SEC_RESERVE non engagée) -> rejetée par `accept_init` (jamais mappée).
+    {
+        let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &["--test-fault", "rogue-section"]);
+        assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
+        let ro = File::open(&media.path).expect("RO");
+        child.open(&ro, 1, 0).expect("Open");
+        let ring_init = match child.next_event(WAIT) {
+            Some(Event::Message(Message::AudioRingInit(r))) => r,
+            other => panic!("AudioRingInit attendu pour rogue-section, reçu {other:?}"),
+        };
+        let err = reader.accept_init(&ring_init, expected_handle);
+        assert!(
+            matches!(err, Err(RingError::UntrustedHandle)),
+            "une section créée par le fils doit être refusée avec UntrustedHandle, reçu {err:?}"
+        );
+        drop(reader);
+        child.stop();
+        assert!(!child.is_running());
+    }
+
+    // 4. NaN et Inf dans le tampon PCM -> rejeté, jamais propagé, fils arrêté.
     for fault in ["nan", "inf"] {
-        let mut child = spawn_audio(staged.path(), &["--test-fault", fault]);
+        let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &["--test-fault", fault]);
         assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
         let ro = File::open(&media.path).expect("RO");
         child.open(&ro, 1, 0).expect("Open");
@@ -197,7 +312,7 @@ fn cs2_rejet_version_bornes_et_nan_inf() {
             Some(Event::Message(Message::AudioRingInit(r))) => r,
             other => panic!("AudioRingInit attendu pour {fault}, reçu {other:?}"),
         };
-        let mut reader = PcmRingReader::from_child(&child, &ring_init).expect("import RO");
+        reader.accept_init(&ring_init, expected_handle).expect("accept_init");
         let (offset_bytes, frames, pts_us) = match child.next_event(WAIT) {
             Some(Event::Message(Message::AudioBlockReady { offset_bytes, frames, pts_us, .. })) => {
                 (offset_bytes, frames, pts_us)
@@ -213,10 +328,75 @@ fn cs2_rejet_version_bornes_et_nan_inf() {
         assert!(!child.is_running());
     }
 
-    // 4. Le principal reste utilisable : un fils sain fonctionne juste après.
-    let mut healthy = spawn_audio(staged.path(), &[]);
+    // 5. Le principal reste utilisable : un fils sain fonctionne juste après.
+    let (mut healthy, _reader, _expected) = spawn_audio(staged.path(), &[]);
     assert_eq!(healthy.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
     healthy.stop();
+}
+
+#[test]
+fn cs2_rafale_blocs_audio_coupee_et_liberation_inconnue_refusee() {
+    let staged = StagedExe::stage_audio("cs2-flood");
+    let media = TempFile::create("son-cs2-flood", b"ZZ-TEST-FLOOD");
+
+    // 1. Rafale de 256 AudioBlockReady sans attendre AudioBlockRelease : la file de réception bornée
+    //    coupe le fils avant épuisement mémoire (ou Session::receive coupe au-delà de MAX_AUDIO_PENDING_BLOCKS).
+    {
+        let (mut child, _reader, _expected) = spawn_audio(staged.path(), &["--test-fault", "flood-blocks"]);
+        assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
+        let ro = File::open(&media.path).expect("RO");
+        child.open(&ro, 1, 0).expect("Open");
+        // Laisse le temps à la rafale d'atteindre la borne de réception avant la validation de séquence.
+        std::thread::sleep(Duration::from_millis(150));
+        let mut failure = None;
+        for _ in 0..32 {
+            match child.next_event(WAIT) {
+                Some(Event::Failed(f)) => {
+                    failure = Some(f);
+                    break;
+                }
+                Some(Event::Message(_)) => {}
+                None => break,
+            }
+        }
+        assert!(
+            matches!(failure, Some(Failure::Ipc(IpcError::ReceiveQueueFull | IpcError::AudioQueueFull))),
+            "coupure ReceiveQueueFull ou AudioQueueFull attendue, reçu {failure:?}"
+        );
+        assert!(!child.is_running(), "le fils auteur de la rafale doit être arrêté");
+    }
+
+    // 2. Libération d'un bloc inconnu ou déjà libéré via `Child::send` -> refusée côté principal.
+    {
+        let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &[]);
+        assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
+        let ro = File::open(&media.path).expect("RO");
+        child.open(&ro, 1, 0).expect("Open");
+        let ring_init = match child.next_event(WAIT) {
+            Some(Event::Message(Message::AudioRingInit(r))) => r,
+            other => panic!("AudioRingInit attendu, reçu {other:?}"),
+        };
+        reader.accept_init(&ring_init, expected_handle).expect("accept_init");
+
+        // Bloc inconnu avant même le premier AudioBlockReady.
+        let unknown = child.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 });
+        assert!(
+            matches!(unknown, Err(SendError::Refused(IpcError::AudioBlockNotPending { offset_bytes: 0, frames: 960 }))),
+            "libération inconnue doit être refusée, reçu {unknown:?}"
+        );
+
+        let (offset_bytes, frames) = match child.next_event(WAIT) {
+            Some(Event::Message(Message::AudioBlockReady { offset_bytes, frames, .. })) => (offset_bytes, frames),
+            other => panic!("AudioBlockReady attendu, reçu {other:?}"),
+        };
+        child.send(Message::AudioBlockRelease { epoch: 1, offset_bytes, frames }).expect("première libération");
+        let dup = child.send(Message::AudioBlockRelease { epoch: 1, offset_bytes, frames });
+        assert!(
+            matches!(dup, Err(SendError::Refused(IpcError::AudioBlockNotPending { .. }))),
+            "double libération doit être refusée, reçu {dup:?}"
+        );
+        child.stop();
+    }
 }
 
 #[test]
@@ -231,15 +411,24 @@ fn cs3_confinement_appcontainer_strict_et_refus_sans_repli() {
     let tcp_port = tcp.local_addr().unwrap().port();
 
     let udp = UdpSocket::bind("127.0.0.1:0").expect("UDP bind");
-    udp.set_nonblocking(true).expect("UDP nonblocking");
     let udp_port = udp.local_addr().unwrap().port();
+    // Témoin positif UDP : prouve que le socket témoin reçoit bien un datagramme hors AppContainer.
+    {
+        udp.set_read_timeout(Some(Duration::from_millis(500))).expect("UDP timeout");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("UDP sender");
+        sender.send_to(b"ctrl", ("127.0.0.1", udp_port)).expect("UDP ctrl send");
+        let mut ctrl = [0u8; 16];
+        let (n, _) = udp.recv_from(&mut ctrl).expect("le témoin UDP doit recevoir le datagramme contrôle");
+        assert_eq!(&ctrl[..n], b"ctrl");
+    }
+    udp.set_read_timeout(Some(Duration::from_millis(200))).expect("UDP read timeout");
 
     let secret_str = secret.path.to_str().unwrap().to_string();
     let tcp_str = tcp_port.to_string();
     let udp_str = udp_port.to_string();
     let pid_str = std::process::id().to_string();
 
-    let mut child =
+    let (mut child, _reader, _expected) =
         spawn_audio(staged.path(), &["--test-probe-confinement", &secret_str, &tcp_str, &udp_str, &pid_str]);
 
     // Vérification noyau du jeton AppContainer (CS3).
@@ -252,7 +441,8 @@ fn cs3_confinement_appcontainer_strict_et_refus_sans_repli() {
     let ro = File::open(&media.path).expect("ouverture RO");
     child.open(&ro, 1, 0).expect("Open RO");
 
-    // Si toutes les opérations hostiles ont été refusées par Windows, le fils envoie Error::NotSupported (Failure::Reported).
+    // Si toutes les opérations hostiles ont été refusées par Windows avec les codes précis attendus,
+    // le fils envoie Error::NotSupported (Failure::Reported).
     match child.next_event(WAIT) {
         Some(Event::Failed(Failure::Reported(utsushi_ipc::ErrorCode::NotSupported))) => {}
         other => panic!("sonde confinement CS3 échouée : reçu {other:?}"),

@@ -10,7 +10,7 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
+use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
 use crate::message::{Kind, Message, Role};
 
 /// Le fils que la session surveille.
@@ -74,6 +74,8 @@ pub struct Session {
     stale: u32,
     audio_ring_bytes: u32,
     audio_channels: u8,
+    /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
+    audio_pending: Vec<(u32, u32)>,
 }
 
 impl Session {
@@ -88,6 +90,7 @@ impl Session {
             stale: 0,
             audio_ring_bytes: 0,
             audio_channels: 0,
+            audio_pending: Vec::new(),
         }
     }
 
@@ -107,6 +110,11 @@ impl Session {
     /// Nombre d'emplacements que le principal tient (images reçues et pas encore rendues).
     pub fn held_count(&self) -> usize {
         self.held.iter().flatten().count()
+    }
+
+    /// Nombre de blocs PCM audio actuellement en attente de `AudioBlockRelease`.
+    pub fn audio_pending_count(&self) -> usize {
+        self.audio_pending.len()
     }
 
     /// Ferme la session. À appeler quand `read_message` échoue (longueur, étiquette, troncature, rupture
@@ -214,11 +222,7 @@ impl Session {
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
-                if self.state == State::EndOfStream {
-                    return Err(IpcError::OutOfSequence { message: Kind::AudioBlockReady, state: self.state });
-                }
-                self.check_audio_block(*offset_bytes, *frames)?;
-                Ok(Verdict::Deliver)
+                self.accept_audio_block(*offset_bytes, *frames)
             }
             Message::Eos { epoch } if self.is_streaming() => {
                 if self.is_stale(*epoch)? {
@@ -319,6 +323,7 @@ impl Session {
         // Les emplacements sont rendus sans `FrameRelease` : le principal doit avoir cessé de lire
         // les textures tenues avant d'émettre ce `Seek` (à respecter par le rendu, sous-lot 1.6).
         self.held = [None; MAX_POOL_SLOTS];
+        self.audio_pending.clear();
         self.stale = 0;
         self.state = State::Streaming;
         Ok(())
@@ -358,7 +363,19 @@ impl Session {
         }
     }
 
-    fn send_audio_release(&self, epoch: u32, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {
+    fn accept_audio_block(&mut self, offset_bytes: u32, frames: u32) -> Result<Verdict, IpcError> {
+        if self.state == State::EndOfStream {
+            return Err(IpcError::OutOfSequence { message: Kind::AudioBlockReady, state: self.state });
+        }
+        self.check_audio_block(offset_bytes, frames)?;
+        if self.audio_pending.len() >= MAX_AUDIO_PENDING_BLOCKS {
+            return Err(IpcError::AudioQueueFull);
+        }
+        self.audio_pending.push((offset_bytes, frames));
+        Ok(Verdict::Deliver)
+    }
+
+    fn send_audio_release(&mut self, epoch: u32, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {
         if !self.is_streaming() {
             return Err(IpcError::OutOfSequence { message: Kind::AudioBlockRelease, state: self.state });
         }
@@ -366,7 +383,12 @@ impl Session {
         if epoch != current {
             return Err(IpcError::EpochMismatch { expected: current, got: epoch });
         }
-        self.check_audio_block(offset_bytes, frames)
+        self.check_audio_block(offset_bytes, frames)?;
+        let Some(pos) = self.audio_pending.iter().position(|&b| b == (offset_bytes, frames)) else {
+            return Err(IpcError::AudioBlockNotPending { offset_bytes, frames });
+        };
+        self.audio_pending.remove(pos);
+        Ok(())
     }
 
     fn check_audio_block(&self, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {

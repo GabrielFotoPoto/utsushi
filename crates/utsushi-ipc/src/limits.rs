@@ -52,3 +52,5 @@ pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 pub const MAX_AUDIO_RING_BYTES: u32 = 4 * 1024 * 1024;
 /// Nombre maximal d'échantillons par canal dans un seul bloc PCM annoncé.
 pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
+/// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
+pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
