@@ -15,7 +15,6 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_audio::{PcmRingReader, WasapiOutput};
 use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, TrackKind};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
@@ -28,7 +27,7 @@ use utsushi_render::{
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
-use crate::audio::{AudioOutput, AudioPeer, AudioPipeline, AudioRing};
+use crate::audio::{AudioControl, AudioThread};
 use crate::map;
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
@@ -384,16 +383,10 @@ struct PacketPair<D = DemuxChild> {
     hevc_store_dir: Option<PathBuf>,
 }
 
-struct Play<
-    C = Child,
-    D = DemuxChild,
-    A: AudioPeer = Child,
-    R: AudioRing = PcmRingReader,
-    O: AudioOutput = WasapiOutput,
-> {
+struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
     packet_channel: Option<PacketPair<D>>,
-    audio: Option<AudioPipeline<A, R, O>>,
+    audio: Option<S>,
     pending_audio_notice: Option<ErrorKind>,
     /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
     demux_finished: bool,
@@ -630,9 +623,15 @@ impl Worker {
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
         let audio = if has_audio_track {
-            match AudioPipeline::spawn(&self.supervisor, self.config.audio_exe.clone(), self.config.timeouts, 0, false)
-            {
-                Ok(pipeline) => Some(pipeline),
+            match AudioThread::spawn(
+                &self.supervisor,
+                self.config.audio_exe.clone(),
+                self.config.timeouts,
+                &analysis.file,
+                0,
+                false,
+            ) {
+                Ok(driver) => Some(driver),
                 Err(kind) => {
                     (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial });
                     None
@@ -736,10 +735,7 @@ impl Worker {
     fn request_pause(&mut self) -> Result<(), ErrorKind> {
         let should_recycle = {
             let Phase::Playing(play) = &mut self.phase else { return Ok(()) };
-            play.paused = true;
-            if let Some(audio) = play.audio.as_mut() {
-                audio.set_paused(true);
-            }
+            play.request_pause();
             let seek_in_progress = play.seek_in_progress();
             play.child
                 .handle_count()
@@ -919,7 +915,7 @@ impl From<utsushi_process::SendError> for Stop {
     }
 }
 
-impl<C: DecodeChild, D: DemuxPeer, A: AudioPeer, R: AudioRing, O: AudioOutput> Play<C, D, A, R, O> {
+impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     fn step_once(
         &mut self,
         renderer: &mut impl VideoRenderer,
@@ -1120,6 +1116,14 @@ impl<C: DecodeChild, D: DemuxPeer, A: AudioPeer, R: AudioRing, O: AudioOutput> P
             return self.begin_seek(target, renderer);
         }
         Ok(())
+    }
+
+    /// Met la lecture en pause et suspend immédiatement la sortie audio.
+    fn request_pause(&mut self) {
+        self.paused = true;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(true);
+        }
     }
 
     /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
@@ -2355,7 +2359,7 @@ mod son_s3_tests {
     struct FakeAudioChild {
         events: VecDeque<ChildEvent>,
         opened: Vec<(u32, i64)>,
-        seeks: Vec<(u32, SeekMode, i64)>,
+        seeks: Arc<Mutex<Vec<(u32, SeekMode, i64)>>>,
         sent: Vec<Message>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -2367,7 +2371,7 @@ mod son_s3_tests {
                 Self {
                     events: events.into_iter().collect(),
                     opened: Vec::new(),
-                    seeks: Vec::new(),
+                    seeks: Arc::new(Mutex::new(Vec::new())),
                     sent: Vec::new(),
                     stopped: Arc::clone(&stopped),
                 },
@@ -2387,7 +2391,7 @@ mod son_s3_tests {
         }
 
         fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
-            self.seeks.push((epoch, mode, target_us));
+            self.seeks.lock().expect("seeks").push((epoch, mode, target_us));
             Ok(())
         }
 
@@ -2591,7 +2595,7 @@ mod son_s3_tests {
     fn make_play_with_audio(
         video_events: impl IntoIterator<Item = ChildEvent>,
         audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
-    ) -> Play<SimpleVideoChild, DemuxChild, FakeAudioChild, FakeRing, FakeOutput> {
+    ) -> Play<SimpleVideoChild, DemuxChild, AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>> {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         let mut seek = SeekState::new();
         let _ = seek.on_pool_ready();
@@ -2717,13 +2721,14 @@ mod son_s3_tests {
                 decoder: "mft-aac".to_string(),
             })),
         ]);
+        let seeks = Arc::clone(&child.seeks);
         let audio = AudioPipeline::from_parts(child, FakeRing::new(false), 42, open_fake_output, 0, false);
         let mut play = make_play_with_audio([], audio);
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let sink: Sink = Box::new(|_| {});
 
         play.step_once(&mut renderer, &sink, 1, Instant::now(), Duration::ZERO).expect("init");
-        play.audio.as_mut().expect("audio").set_paused(true);
+        play.request_pause();
         play.request_resume(&mut renderer).expect("resume");
         play.request_seek(2_500_000, &mut renderer).expect("seek");
 
@@ -2733,6 +2738,11 @@ mod son_s3_tests {
             assert!(guard.plays >= 2, "play initial + reprise propagés à la sortie");
             assert_eq!(guard.clears, 1, "clear propagé à la sortie lors du seek");
         }
+        assert_eq!(
+            *seeks.lock().expect("seeks"),
+            vec![(2, SeekMode::Precise, 2_500_000)],
+            "Seek doit être envoyé au fils audio avec l'époque incrémentée"
+        );
 
         drop(play);
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "fils audio arrêté à la fermeture");

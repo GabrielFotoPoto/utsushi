@@ -755,6 +755,7 @@ impl App {
     /// Ouvre un fichier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin. Le chemin va au
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_path(&self, path: PathBuf) {
+        self.main.set_audio_notice_id("".into());
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
@@ -771,7 +772,6 @@ impl App {
             (effects, model.seek_serial())
         };
         self.opening.borrow_mut().begin(path.clone(), serial);
-        self.main.set_audio_notice_id("".into());
         self.send(EngineCommand::Open { path, serial });
         self.apply(effects);
     }

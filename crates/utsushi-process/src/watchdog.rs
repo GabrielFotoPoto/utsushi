@@ -96,7 +96,15 @@ impl Watchdog {
                 self.rearm_for_frames(session, now);
             }
             Trigger::Received(Message::PoolInit(_)) => self.rearm_for_frames(session, now),
-            Trigger::Received(Message::AudioRingInit(_) | Message::AudioBlockReady { .. }) => {
+            Trigger::Received(Message::AudioRingInit(_)) => {
+                if session.state() == State::Streaming {
+                    self.arm(now, self.timeouts.frame, Failure::NoFrame);
+                }
+            }
+            // Le principal tient le bloc : le fils n'a rien à livrer avant qu'il soit rendu (pause, sortie pleine).
+            Trigger::Received(Message::AudioBlockReady { .. }) => self.phase = None,
+            // Bloc rendu : le fils doit livrer le suivant (ou la fin du flux, qui lève le délai).
+            Trigger::Sent(Message::AudioBlockRelease { .. }) => {
                 if session.state() == State::Streaming {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
@@ -455,5 +463,51 @@ mod tests {
         let mut rig = Rig::decoder_streaming();
         rig.frame(0, 1, secs(5));
         assert_eq!(rig.dog.next_deadline(), Some(rig.at(secs(7))));
+    }
+
+    /// Fils audio ouvert, `AudioRingInit` reçu à t = 1 s : le fils doit livrer un premier bloc.
+    fn audio_streaming() -> Rig {
+        let mut rig = Rig::new(Peer::Audio);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Audio }, secs(0));
+        rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(0));
+        let init = Message::AudioRingInit(utsushi_ipc::AudioRingInit {
+            epoch: 1,
+            handle: 5,
+            capacity_bytes: 65_536,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "Test".into(),
+        });
+        rig.receive(init, secs(1));
+        rig
+    }
+
+    // GIVEN un bloc PCM tenu par le principal pendant une pause WHEN plus de 20 s passent THEN aucun NoFrame.
+    #[test]
+    fn audio_block_held_by_the_main_process_during_a_pause_never_expires() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN un bloc PCM rendu WHEN le fils ne livre rien pendant 20 s THEN NoFrame.
+    #[test]
+    fn audio_child_silent_after_a_release_expires() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3000));
+        assert_eq!(rig.failure_at(secs(3019)), None);
+        assert_eq!(rig.failure_at(secs(3020)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN un bloc PCM rendu puis la fin du flux WHEN une heure passe THEN aucun NoFrame.
+    #[test]
+    fn audio_end_of_stream_after_a_release_clears_the_delay() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3));
+        rig.receive(Message::Eos { epoch: 1 }, secs(4));
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 }

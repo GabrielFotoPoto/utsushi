@@ -92,6 +92,12 @@ impl Drop for StagedAudioExe {
     }
 }
 
+fn video_audio_fixture(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
+    assert!(path.is_file(), "fixture vidéo+audio manquante : {}", path.display());
+    path
+}
+
 fn audio_fixture(name: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -151,19 +157,19 @@ fn wait_no_process(target_exe: &str, timeout: Duration) -> bool {
     find_pids_by_name(target_exe).is_empty()
 }
 
-/// Critère 1 : GIVEN une vidéo/conteneur MP4 avec piste AAC fictive WHEN on la lit THEN le fil audio confiné
-/// est lancé et reçoit les blocs PCM validés.
+/// Critère 1 : GIVEN une vraie vidéo H.264 avec piste AAC fictive (`ZZ-TEST-s3-h264-aac.mp4`)
+/// WHEN on la lit THEN le fil audio confiné est lancé et reçoit les blocs PCM validés.
 #[test]
 fn critere_1_given_aac_fixture_when_played_then_confined_audio_child_receives_blocks() {
     let _shared = handle_measure_lock().read().expect("verrou");
     let staged = StagedAudioExe::stage("c1-aac");
-    let file = File::open(audio_fixture("ZZ-TEST-s2-sine-aac.mp4")).expect("ouverture fixture AAC");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
     let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
         .expect("lancement utsushi-audio confiné");
 
     let deadline = Instant::now() + WAIT;
     while pipeline.blocks_received() == 0 && Instant::now() < deadline {
-        pipeline.poll(&file).expect("aucune erreur attendue sur AAC stéréo");
+        pipeline.poll(&file).expect("aucune erreur attendue sur H.264+AAC stéréo");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(pipeline.blocks_received() > 0, "le fil audio confiné doit recevoir et valider des blocs PCM AAC");
@@ -171,13 +177,13 @@ fn critere_1_given_aac_fixture_when_played_then_confined_audio_child_receives_bl
     assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
 }
 
-/// Critère 2 : GIVEN une piste AC-3 WHEN on l'ouvre THEN le fil audio renvoie `UnsupportedAudioAc3`
-/// avec un message clair traduit, sans plantage.
+/// Critère 2 : GIVEN une vraie vidéo H.264 avec piste AC-3 fictive (`ZZ-TEST-s3-h264-ac3.mkv`)
+/// WHEN on l'ouvre THEN le fil audio renvoie `UnsupportedAudioAc3` avec un message clair traduit, sans plantage.
 #[test]
 fn critere_2_given_ac3_fixture_when_opened_then_unsupported_audio_message_without_crash() {
     let _shared = handle_measure_lock().read().expect("verrou");
     let staged = StagedAudioExe::stage("c2-ac3");
-    let file = File::open(audio_fixture("ZZ-TEST-s2-ac3.mp4")).expect("ouverture fixture AC-3");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-ac3.mkv")).expect("ouverture fixture H.264+AC-3");
     let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
         .expect("lancement utsushi-audio confiné");
 
@@ -285,6 +291,51 @@ fn critere_4_given_killed_audio_child_when_polled_then_fault_is_attributed_to_au
         }
     }
     assert_eq!(reported, Some(ErrorKind::AudioStopped), "la panne doit être attribuée au son");
+    drop(pipeline);
+    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+}
+
+/// GIVEN une lecture audio en cours et un délai de garde court (300 ms)
+/// WHEN la lecture est mise en pause pendant 600 ms (> délai de garde) puis reprise
+/// THEN le fils audio n'est pas tué pendant la pause et livre de nouveaux blocs PCM à la reprise.
+#[test]
+fn given_pause_longer_than_watchdog_when_resumed_then_audio_continues_playing() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    let staged = StagedAudioExe::stage("pause-watchdog");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
+    let timeouts = Timeouts { frame: Duration::from_millis(300), ..Timeouts::default() };
+    let mut pipeline =
+        AudioPipeline::spawn(supervisor(), staged.path.clone(), timeouts, 0, false).expect("lancement utsushi-audio");
+
+    // Attend au moins un bloc PCM puis met en pause.
+    let deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+        pipeline.poll(&file).expect("poll initial");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.blocks_received() > 0);
+
+    pipeline.set_paused(true);
+    // Pause volontairement plus longue que `timeouts.frame` (600 ms > 300 ms) tout en continuant de sonder l'IPC.
+    let pause_until = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < pause_until {
+        pipeline.poll(&file).expect("la pause ne doit pas déclencher le chien de garde");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Reprise : de nouveaux blocs doivent arriver après la pause.
+    let before_resume = pipeline.blocks_received();
+    pipeline.set_paused(false);
+    let resume_deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == before_resume && !pipeline.is_eos() && Instant::now() < resume_deadline {
+        pipeline.poll(&file).expect("poll après reprise");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        pipeline.blocks_received() > before_resume,
+        "le son doit reprendre après une pause plus longue que le délai de garde"
+    );
+
     drop(pipeline);
     assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
 }

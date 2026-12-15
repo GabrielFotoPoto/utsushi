@@ -10,6 +10,8 @@
 
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use utsushi_audio::{
@@ -27,6 +29,16 @@ pub const AUDIO_RING_CAPACITY_BYTES: u32 = 256 * 1024;
 
 /// Nombre maximal de messages audio drainés par tour du moteur pour ne jamais affamer la vidéo.
 const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
+
+/// Cadence d'attente du fil audio dédié quand aucune commande n'arrive.
+const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
+
+/// Pilotage du son depuis le moteur de lecture (`AudioThread` en production, `AudioPipeline` dans les tests synchrones).
+pub trait AudioControl {
+    fn set_paused(&mut self, paused: bool);
+    fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
+    fn poll(&mut self, file: &File) -> Result<(), ErrorKind>;
+}
 
 /// Descripteur de lancement du fils audio : profil AppContainer dédié `utsushi.audio`, `Policies::STRICT`,
 /// sans capacité ni élargissement de droits (D10, CS3).
@@ -370,9 +382,6 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
 
         for _ in 0..MAX_AUDIO_EVENTS_PER_POLL {
-            if self.pending_release.is_some() {
-                break;
-            }
             let Some(event) = self.child.next_event(Duration::ZERO) else {
                 break;
             };
@@ -383,11 +392,19 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 ChildEvent::Message(Message::AudioRingInit(init)) => {
                     self.on_ring_init(&init)?;
                 }
-                ChildEvent::Message(Message::AudioBlockReady { offset_bytes, frames, pts_us, .. }) => {
+                ChildEvent::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us }) => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
+                    if self.pending_release.is_some() {
+                        return Err(ErrorKind::AudioStopped);
+                    }
                     self.on_block_ready(offset_bytes, frames, pts_us)?;
                 }
-                ChildEvent::Message(Message::Eos { .. }) => {
-                    self.eos = true;
+                ChildEvent::Message(Message::Eos { epoch }) => {
+                    if epoch == self.epoch {
+                        self.eos = true;
+                    }
                 }
                 ChildEvent::Message(Message::StatsReply { .. }) => {}
                 ChildEvent::Message(_) => return Err(ErrorKind::AudioStopped),
@@ -482,11 +499,444 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 }
 
+impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<A, R, O> {
+    fn set_paused(&mut self, paused: bool) {
+        AudioPipeline::set_paused(self, paused);
+    }
+
+    fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+        AudioPipeline::seek(self, target_us)
+    }
+
+    fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
+        AudioPipeline::poll(self, file)
+    }
+}
+
 impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O> {
     fn drop(&mut self) {
         if let Some(output) = &mut self.output {
             output.stop();
         }
         self.child.stop();
+    }
+}
+
+enum AudioCmd {
+    SetPaused(bool),
+    Seek(i64),
+    Stop,
+}
+
+/// Exécute [`AudioPipeline`] sur un fil dédié afin que le moteur vidéo ne soit jamais bloqué par l'IPC,
+/// le rééchantillonnage, WASAPI ou l'attente de fin du fils en cas d'erreur (`Child::fail`).
+pub struct AudioThread {
+    cmd_tx: mpsc::Sender<AudioCmd>,
+    notice_rx: mpsc::Receiver<ErrorKind>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioThread {
+    /// Lance `utsushi-audio.exe` confiné en AppContainer et confie son pilotage au fil audio dédié.
+    pub fn spawn(
+        supervisor: &Supervisor,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+    ) -> Result<Self, ErrorKind> {
+        let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
+        let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
+        let spec = audio_child_spec(audio_exe);
+        let (child, expected_handle) = supervisor
+            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
+            .map_err(|e| audio_spawn_error_kind(&e))?;
+        Self::spawn_from_parts(child, ring, expected_handle, WasapiOutput::open_default, cloned_file, start_us, paused)
+    }
+
+    /// Lance le fil audio dédié à partir de composants déjà construits (utile aux tests).
+    pub fn spawn_from_parts<A, R, O>(
+        child: A,
+        ring: R,
+        expected_handle: u64,
+        open_output: fn() -> Result<O, AudioOutputError>,
+        file: File,
+        start_us: i64,
+        paused: bool,
+    ) -> Result<Self, ErrorKind>
+    where
+        A: AudioPeer + Send + 'static,
+        R: AudioRing + Send + 'static,
+        O: AudioOutput + 'static,
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (notice_tx, notice_rx) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("utsushi-audio-driver".into())
+            .spawn(move || {
+                let pipeline = AudioPipeline::from_parts(child, ring, expected_handle, open_output, start_us, paused);
+                run_audio_thread(pipeline, &file, &cmd_rx, &notice_tx);
+            })
+            .map_err(|_| ErrorKind::AudioStopped)?;
+        Ok(Self { cmd_tx, notice_rx, handle: Some(handle) })
+    }
+}
+
+fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
+    mut pipeline: AudioPipeline<A, R, O>,
+    file: &File,
+    cmd_rx: &mpsc::Receiver<AudioCmd>,
+    notice_tx: &mpsc::Sender<ErrorKind>,
+) {
+    loop {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(AudioCmd::SetPaused(p)) => pipeline.set_paused(p),
+                Ok(AudioCmd::Seek(target_us)) => {
+                    if let Err(kind) = pipeline.seek(target_us) {
+                        drop(pipeline);
+                        let _ = notice_tx.send(kind);
+                        return;
+                    }
+                }
+                Ok(AudioCmd::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if let Err(kind) = pipeline.poll(file) {
+            drop(pipeline);
+            let _ = notice_tx.send(kind);
+            return;
+        }
+        match cmd_rx.recv_timeout(AUDIO_THREAD_POLL) {
+            Ok(AudioCmd::SetPaused(p)) => pipeline.set_paused(p),
+            Ok(AudioCmd::Seek(target_us)) => {
+                if let Err(kind) = pipeline.seek(target_us) {
+                    drop(pipeline);
+                    let _ = notice_tx.send(kind);
+                    return;
+                }
+            }
+            Ok(AudioCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+impl AudioControl for AudioThread {
+    fn set_paused(&mut self, paused: bool) {
+        let _ = self.cmd_tx.send(AudioCmd::SetPaused(paused));
+    }
+
+    fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+        let _ = self.cmd_tx.send(AudioCmd::Seek(target_us));
+        Ok(())
+    }
+
+    fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
+        match self.notice_rx.try_recv() {
+            Ok(kind) => Err(kind),
+            Err(mpsc::TryRecvError::Empty) => Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(ErrorKind::AudioStopped),
+        }
+    }
+}
+
+impl Drop for AudioThread {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(AudioCmd::Stop);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use utsushi_ipc::Role;
+
+    use super::*;
+
+    struct MockAudioPeer {
+        events: VecDeque<ChildEvent>,
+        sent: Arc<Mutex<Vec<Message>>>,
+        seeks: Arc<Mutex<Vec<(u32, SeekMode, i64)>>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl MockAudioPeer {
+        fn new(events: impl IntoIterator<Item = ChildEvent>) -> Self {
+            Self {
+                events: events.into_iter().collect(),
+                sent: Arc::new(Mutex::new(Vec::new())),
+                seeks: Arc::new(Mutex::new(Vec::new())),
+                stopped: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl AudioPeer for MockAudioPeer {
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            self.events.pop_front()
+        }
+
+        fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), SendError> {
+            Ok(())
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+            self.seeks.lock().expect("seeks").push((epoch, mode, target_us));
+            Ok(())
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), SendError> {
+            self.sent.lock().expect("sent").push(message);
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct MockRing {
+        format: Option<PcmFormat>,
+    }
+
+    impl MockRing {
+        fn new() -> Self {
+            Self { format: None }
+        }
+    }
+
+    impl AudioRing for MockRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+            let fmt = PcmFormat::new(ring.sample_rate, ring.channels).expect("format");
+            self.format = Some(fmt);
+            Ok(fmt)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            let fmt = self.format.expect("init");
+            out.clear();
+            out.resize(usize::try_from(frames).expect("frames") * usize::from(fmt.channels()), 0.25);
+            let _ = pts_us;
+            ValidatedPcmBlock::validate(fmt, out.as_slice()).map_err(|_| RingError::OutOfBounds)
+        }
+
+        fn reset_pts(&mut self) {}
+    }
+
+    struct MockOutput {
+        saturated: bool,
+        pushed: Arc<Mutex<usize>>,
+    }
+
+    thread_local! {
+        static MOCK_SATURATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static MOCK_PUSHED: std::cell::RefCell<Arc<Mutex<usize>>> = std::cell::RefCell::new(Arc::new(Mutex::new(0)));
+    }
+
+    fn open_mock_output() -> Result<MockOutput, AudioOutputError> {
+        let saturated = MOCK_SATURATED.with(std::cell::Cell::get);
+        let pushed = MOCK_PUSHED.with(|c| Arc::clone(&c.borrow()));
+        Ok(MockOutput { saturated, pushed })
+    }
+
+    impl AudioOutput for MockOutput {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u8 {
+            2
+        }
+
+        fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+            if self.saturated {
+                return Ok(0);
+            }
+            *self.pushed.lock().expect("pushed") += samples.len();
+            Ok(samples.len())
+        }
+
+        fn play(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+
+        fn clear(&mut self) {}
+        fn stop(&mut self) {}
+
+        fn is_device_lost(&self) -> bool {
+            false
+        }
+
+        fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+            Ok(false)
+        }
+    }
+
+    fn dummy_file() -> File {
+        File::open(std::env::current_exe().expect("exe")).expect("open exe")
+    }
+
+    fn ring_init(epoch: u32) -> ChildEvent {
+        ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "test".to_string(),
+        }))
+    }
+
+    /// GIVEN le pipeline audio en pause qui retient un bloc PCM
+    /// WHEN le fils audio plante (`Failed`)
+    /// THEN `poll` lit tout de suite l'événement IPC et retourne `AudioStopped` sans attendre la reprise.
+    #[test]
+    fn given_paused_audio_holding_block_when_child_crashes_then_poll_reports_audio_stopped_immediately() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ring_init(1),
+            ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }),
+            ChildEvent::Failed(Failure::Exited(9)),
+        ]);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, true);
+        let res = pipeline.poll(&file);
+        assert_eq!(res, Err(ErrorKind::AudioStopped));
+    }
+
+    /// GIVEN une sortie WASAPI saturée (`push_interleaved` == 0) qui retient un bloc PCM
+    /// WHEN le fils audio plante (`Failed`)
+    /// THEN `poll` lit tout de suite l'événement IPC et retourne `AudioStopped`.
+    #[test]
+    fn given_saturated_output_when_child_crashes_then_poll_reports_audio_stopped_immediately() {
+        MOCK_SATURATED.with(|c| c.set(true));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ring_init(1),
+            ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }),
+            ChildEvent::Failed(Failure::Exited(9)),
+        ]);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        let res = pipeline.poll(&file);
+        assert_eq!(res, Err(ErrorKind::AudioStopped));
+    }
+
+    /// GIVEN un saut vers l'époque 2
+    /// WHEN un bloc `AudioBlockReady` de l'ancienne époque 1 arrive avant celui de l'époque 2
+    /// THEN le bloc périmé est écarté (jamais joué ni libéré) et seul le bloc d'époque 2 est joué et libéré.
+    #[test]
+    fn given_seek_to_new_epoch_when_stale_block_arrives_then_it_is_discarded_and_not_released() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        let pushed = Arc::new(Mutex::new(0usize));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::clone(&pushed));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1)]);
+        let sent = Arc::clone(&peer.sent);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.poll(&file).expect("init");
+        pipeline.seek(500_000).expect("seek vers époque 2");
+
+        pipeline.child.events.push_back(ChildEvent::Message(Message::AudioBlockReady {
+            epoch: 1,
+            offset_bytes: 0,
+            frames: 960,
+            pts_us: 0,
+        }));
+        pipeline.child.events.push_back(ChildEvent::Message(Message::AudioBlockReady {
+            epoch: 2,
+            offset_bytes: 7680,
+            frames: 960,
+            pts_us: 500_000,
+        }));
+
+        pipeline.poll(&file).expect("poll après seek");
+        assert_eq!(pipeline.blocks_received(), 1, "seul le bloc de l'époque 2 doit être accepté");
+        assert_eq!(*pushed.lock().expect("pushed"), 960 * 2, "le bloc périmé ne doit pas être poussé");
+        let sent_msgs = sent.lock().expect("sent");
+        assert_eq!(
+            *sent_msgs,
+            vec![Message::AudioBlockRelease { epoch: 2, offset_bytes: 7680, frames: 960 }],
+            "seul le bloc d'époque 2 doit être libéré"
+        );
+    }
+
+    /// GIVEN un fils audio dont l'arrêt après erreur IPC bloque 250 ms
+    /// WHEN le moteur sonde `AudioThread::poll`
+    /// THEN l'appel revient immédiatement (< 50 ms) sans bloquer le fil moteur, puis remonte `AudioStopped`.
+    #[test]
+    fn given_slow_audio_failure_when_polled_via_audio_thread_then_engine_thread_is_not_blocked() {
+        struct SlowFailPeer {
+            sent_fail: bool,
+        }
+        impl AudioPeer for SlowFailPeer {
+            fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+                if self.sent_fail {
+                    return None;
+                }
+                self.sent_fail = true;
+                thread::sleep(Duration::from_millis(250));
+                Some(ChildEvent::Failed(Failure::Lost))
+            }
+            fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn seek(&mut self, _epoch: u32, _mode: SeekMode, _target_us: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn send(&mut self, _message: Message) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        let file = dummy_file();
+        let mut driver = AudioThread::spawn_from_parts(
+            SlowFailPeer { sent_fail: false },
+            MockRing::new(),
+            42,
+            open_mock_output,
+            file.try_clone().expect("clone"),
+            0,
+            false,
+        )
+        .expect("spawn audio thread");
+
+        let start = std::time::Instant::now();
+        assert_eq!(driver.poll(&file), Ok(()));
+        assert!(start.elapsed() < Duration::from_millis(50), "poll ne doit pas bloquer : {:?}", start.elapsed());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Err(kind) = driver.poll(&file) {
+                got = Some(kind);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, Some(ErrorKind::AudioStopped));
     }
 }
