@@ -633,7 +633,7 @@ fn expect_stats_reply(player: &mut Player, epoch: u32) -> (u32, usize) {
     let mut skipped = 0;
     while Instant::now() < end {
         match player.child.next_event(Duration::from_millis(200)) {
-            Some(Event::Message(Message::StatsReply { epoch: got, video_bitrate_bps })) => {
+            Some(Event::Message(Message::StatsReply { epoch: got, video_bitrate_bps, .. })) => {
                 assert_eq!(got, epoch, "époque de la réponse");
                 return (video_bitrate_bps, skipped);
             }

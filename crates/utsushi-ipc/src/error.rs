@@ -68,6 +68,15 @@ pub enum IpcError {
         last: u64,
         got: u64,
     },
+    /// Trop de messages en attente dans la file de réception du fils avant validation.
+    ReceiveQueueFull,
+    /// Trop de blocs PCM audio annoncés sans `AudioBlockRelease` (dépassement de `MAX_AUDIO_PENDING_BLOCKS`).
+    AudioQueueFull,
+    /// `AudioBlockRelease` pour un bloc qui n'est pas (ou plus) en attente de libération.
+    AudioBlockNotPending {
+        offset_bytes: u32,
+        frames: u32,
+    },
 }
 
 impl fmt::Display for IpcError {
@@ -98,6 +107,11 @@ impl fmt::Display for IpcError {
             IpcError::SlotNotHeld(slot) => write!(f, "emplacement {slot} non tenu"),
             IpcError::FenceMismatch { slot } => write!(f, "fence inattendue pour l'emplacement {slot}"),
             IpcError::FenceRegression { last, got } => write!(f, "fence {got} non supérieure à {last}"),
+            IpcError::ReceiveQueueFull => f.write_str("file de réception du fils saturée"),
+            IpcError::AudioQueueFull => f.write_str("trop de blocs audio en attente de libération"),
+            IpcError::AudioBlockNotPending { offset_bytes, frames } => {
+                write!(f, "bloc audio non en attente de libération (offset={offset_bytes}, frames={frames})")
+            }
         }
     }
 }

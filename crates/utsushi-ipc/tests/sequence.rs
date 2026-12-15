@@ -183,7 +183,7 @@ fn given_chaque_etat_when_chaque_message_est_envoye_ou_recu_then_seules_les_tran
             }
         }
     }
-    assert_eq!(transitions, 2 * 13 * (7 + 6));
+    assert_eq!(transitions, 2 * Kind::ALL.len() * (7 + 6));
 }
 
 // ---- Déroulement nominal ----------------------------------------------------------------------
@@ -491,7 +491,10 @@ fn given_un_message_reserve_venu_du_fils_when_recu_then_refuse_par_direction() {
 #[test]
 fn given_une_reponse_de_stats_when_la_lecture_est_en_cours_sous_l_epoque_courante_then_livree() {
     let mut s = decodeur();
-    assert_eq!(s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000 }), Ok(Verdict::Deliver));
+    assert_eq!(
+        s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 2_500_000, audio_bitrate_bps: 0 }),
+        Ok(Verdict::Deliver)
+    );
     assert_eq!(s.state(), State::Streaming, "ne change pas l'état");
 }
 
@@ -499,14 +502,17 @@ fn given_une_reponse_de_stats_when_la_lecture_est_en_cours_sous_l_epoque_courant
 fn given_une_reponse_de_stats_when_l_epoque_est_perimee_then_jetee_sans_fermer_la_session() {
     let mut s = decodeur();
     s.send(&seek(2)).unwrap();
-    assert_eq!(s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 0 }), Ok(Verdict::Stale));
+    assert_eq!(
+        s.receive(&Message::StatsReply { epoch: 1, video_bitrate_bps: 0, audio_bitrate_bps: 0 }),
+        Ok(Verdict::Stale)
+    );
     assert_eq!(s.state(), State::Streaming);
 }
 
 #[test]
 fn given_une_reponse_de_stats_when_envoyee_par_le_principal_then_refusee_par_direction() {
     let mut s = decodeur();
-    let msg = Message::StatsReply { epoch: 1, video_bitrate_bps: 0 };
+    let msg = Message::StatsReply { epoch: 1, video_bitrate_bps: 0, audio_bitrate_bps: 0 };
     assert_eq!(s.send(&msg), Err(IpcError::WrongDirection(msg.kind())));
 }
 

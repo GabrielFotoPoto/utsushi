@@ -9,7 +9,7 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{ErrorCode, Message, Role, SeekMode, read_message, write_message};
+use utsushi_ipc::{ErrorCode, Message, PROTOCOL_VERSION, Role, SeekMode, read_message, write_message};
 
 fn decoder() -> Command {
     Command::new(env!("CARGO_BIN_EXE_utsushi-decode"))
@@ -193,11 +193,12 @@ fn given_an_unreadable_v2_frame_when_read_then_the_decoder_stops_quietly() {
 /// THEN le décodeur s'arrête sans répondre : aucune négociation, la version est exacte.
 #[test]
 fn given_a_main_of_another_protocol_version_when_the_handshake_is_read_then_the_decoder_stops_without_answering() {
-    for version in [1u8, 2, 4] {
+    for version in [1u16, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let mut child = start("1");
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
-        input.write_all(&[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, 1]).unwrap();
+        let [lo, hi] = version.to_le_bytes();
+        input.write_all(&[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', lo, hi, 1]).unwrap();
         drop(input);
         assert_eq!(read_message(&mut output).unwrap(), None, "version {version}");
         assert_eq!(exit_code(child), 0);

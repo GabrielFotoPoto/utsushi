@@ -10,7 +10,7 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
+use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
 use crate::message::{Kind, Message, Role};
 
 /// Le fils que la session surveille.
@@ -18,6 +18,7 @@ use crate::message::{Kind, Message, Role};
 pub enum Peer {
     Analyze,
     Decode,
+    Audio,
 }
 
 impl Peer {
@@ -25,6 +26,7 @@ impl Peer {
         match self {
             Peer::Analyze => Role::Analyze,
             Peer::Decode => Role::Decode,
+            Peer::Audio => Role::Audio,
         }
     }
 }
@@ -42,6 +44,8 @@ pub enum State {
     Done,
     /// Décodage : `Open` envoyé, le pool est attendu.
     AwaitPoolInit,
+    /// Décodage audio : `Open` envoyé, l'annonce du tampon circulaire PCM est attendue.
+    AwaitAudioRingInit,
     Streaming,
     /// Décodage : `Eos` reçu pour l'époque courante (le principal peut encore rendre des emplacements).
     EndOfStream,
@@ -68,6 +72,10 @@ pub struct Session {
     held: [Option<u64>; MAX_POOL_SLOTS],
     last_fence: u64,
     stale: u32,
+    audio_ring_bytes: u32,
+    audio_channels: u8,
+    /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
+    audio_pending: Vec<(u32, u32)>,
 }
 
 impl Session {
@@ -80,6 +88,9 @@ impl Session {
             held: [None; MAX_POOL_SLOTS],
             last_fence: 0,
             stale: 0,
+            audio_ring_bytes: 0,
+            audio_channels: 0,
+            audio_pending: Vec::new(),
         }
     }
 
@@ -101,6 +112,11 @@ impl Session {
         self.held.iter().flatten().count()
     }
 
+    /// Nombre de blocs PCM audio actuellement en attente de `AudioBlockRelease`.
+    pub fn audio_pending_count(&self) -> usize {
+        self.audio_pending.len()
+    }
+
     /// Ferme la session. À appeler quand `read_message` échoue (longueur, étiquette, troncature, rupture
     /// du tube) : toute erreur de décodage arrête le fils (C15), comme un refus de `receive`.
     pub fn close(&mut self) {
@@ -120,10 +136,19 @@ impl Session {
             }
             Message::Open { epoch, .. } => self.send_open(*epoch),
             Message::Seek { epoch, .. } => self.send_seek(*epoch),
-            Message::Step { epoch } | Message::Stats { epoch } | Message::Rate { epoch, .. } => {
-                self.send_in_epoch(msg, *epoch)
+            Message::Step { epoch } if self.peer == Peer::Decode => self.send_in_epoch(msg, *epoch),
+            Message::Step { .. } => Err(self.out_of_sequence(msg)),
+            Message::Stats { epoch } | Message::Rate { epoch, .. } => self.send_in_epoch(msg, *epoch),
+            Message::SelectAudioTrack { epoch, .. } if self.peer == Peer::Audio => self.send_in_epoch(msg, *epoch),
+            Message::SelectAudioTrack { .. } => Err(self.out_of_sequence(msg)),
+            Message::AudioBlockRelease { epoch, offset_bytes, frames } if self.peer == Peer::Audio => {
+                self.send_audio_release(*epoch, *offset_bytes, *frames)
             }
-            Message::FrameRelease { epoch, slot, fence_val } => self.send_release(*epoch, *slot, *fence_val),
+            Message::AudioBlockRelease { .. } => Err(self.out_of_sequence(msg)),
+            Message::FrameRelease { epoch, slot, fence_val } if self.peer == Peer::Decode => {
+                self.send_release(*epoch, *slot, *fence_val)
+            }
+            Message::FrameRelease { .. } => Err(self.out_of_sequence(msg)),
             Message::Hello { role: Role::Main } => Err(self.out_of_sequence(msg)),
             Message::Hello { .. }
             | Message::Probe(_)
@@ -131,7 +156,9 @@ impl Session {
             | Message::FrameReady { .. }
             | Message::Eos { .. }
             | Message::Error { .. }
-            | Message::StatsReply { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::StatsReply { .. }
+            | Message::AudioRingInit(_)
+            | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -173,11 +200,29 @@ impl Session {
                 self.state = State::Streaming;
                 Ok(Verdict::Deliver)
             }
-            Message::FrameReady { epoch, slot, fence_val, .. } if self.is_streaming() => {
+            Message::AudioRingInit(ring) if self.peer == Peer::Audio && self.state == State::AwaitAudioRingInit => {
+                let current = self.epoch.unwrap_or_default();
+                if ring.epoch != current {
+                    return Err(IpcError::EpochMismatch { expected: current, got: ring.epoch });
+                }
+                self.audio_ring_bytes = ring.capacity_bytes;
+                self.audio_channels = ring.channels;
+                self.state = State::Streaming;
+                Ok(Verdict::Deliver)
+            }
+            Message::FrameReady { epoch, slot, fence_val, .. } if self.peer == Peer::Decode && self.is_streaming() => {
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
                 self.accept_frame(*slot, *fence_val)
+            }
+            Message::AudioBlockReady { epoch, offset_bytes, frames, .. }
+                if self.peer == Peer::Audio && self.is_streaming() =>
+            {
+                if self.is_stale(*epoch)? {
+                    return self.count_stale();
+                }
+                self.accept_audio_block(*offset_bytes, *frames)
             }
             Message::Eos { epoch } if self.is_streaming() => {
                 if self.is_stale(*epoch)? {
@@ -200,7 +245,9 @@ impl Session {
             | Message::Seek { .. }
             | Message::Step { .. }
             | Message::Rate { .. }
-            | Message::Stats { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::Stats { .. }
+            | Message::SelectAudioTrack { .. }
+            | Message::AudioBlockRelease { .. } => Err(IpcError::WrongDirection(msg.kind())),
             _ => Err(self.out_of_sequence(msg)),
         }
     }
@@ -252,7 +299,11 @@ impl Session {
         match self.state {
             State::Idle => {
                 self.epoch = Some(epoch);
-                self.state = if self.peer == Peer::Analyze { State::AwaitProbe } else { State::AwaitPoolInit };
+                self.state = match self.peer {
+                    Peer::Analyze => State::AwaitProbe,
+                    Peer::Decode => State::AwaitPoolInit,
+                    Peer::Audio => State::AwaitAudioRingInit,
+                };
                 Ok(())
             }
             state => Err(IpcError::OutOfSequence { message: Kind::Open, state }),
@@ -272,6 +323,7 @@ impl Session {
         // Les emplacements sont rendus sans `FrameRelease` : le principal doit avoir cessé de lire
         // les textures tenues avant d'émettre ce `Seek` (à respecter par le rendu, sous-lot 1.6).
         self.held = [None; MAX_POOL_SLOTS];
+        self.audio_pending.clear();
         self.stale = 0;
         self.state = State::Streaming;
         Ok(())
@@ -308,6 +360,43 @@ impl Session {
                 self.held[slot as usize] = None;
                 Ok(())
             }
+        }
+    }
+
+    fn accept_audio_block(&mut self, offset_bytes: u32, frames: u32) -> Result<Verdict, IpcError> {
+        if self.state == State::EndOfStream {
+            return Err(IpcError::OutOfSequence { message: Kind::AudioBlockReady, state: self.state });
+        }
+        self.check_audio_block(offset_bytes, frames)?;
+        if self.audio_pending.len() >= MAX_AUDIO_PENDING_BLOCKS {
+            return Err(IpcError::AudioQueueFull);
+        }
+        self.audio_pending.push((offset_bytes, frames));
+        Ok(Verdict::Deliver)
+    }
+
+    fn send_audio_release(&mut self, epoch: u32, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {
+        if !self.is_streaming() {
+            return Err(IpcError::OutOfSequence { message: Kind::AudioBlockRelease, state: self.state });
+        }
+        let current = self.epoch.unwrap_or_default();
+        if epoch != current {
+            return Err(IpcError::EpochMismatch { expected: current, got: epoch });
+        }
+        self.check_audio_block(offset_bytes, frames)?;
+        let Some(pos) = self.audio_pending.iter().position(|&b| b == (offset_bytes, frames)) else {
+            return Err(IpcError::AudioBlockNotPending { offset_bytes, frames });
+        };
+        self.audio_pending.remove(pos);
+        Ok(())
+    }
+
+    fn check_audio_block(&self, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {
+        let bytes = u64::from(frames).checked_mul(u64::from(self.audio_channels)).and_then(|n| n.checked_mul(4));
+        let end = bytes.and_then(|n| u64::from(offset_bytes).checked_add(n));
+        match end {
+            Some(end) if end <= u64::from(self.audio_ring_bytes) => Ok(()),
+            _ => Err(IpcError::InvalidField("audio_block")),
         }
     }
 

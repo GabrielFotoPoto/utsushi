@@ -74,7 +74,7 @@ fn given_une_longueur_nulle_when_lue_then_refusee() {
 
 #[test]
 fn given_une_etiquette_inconnue_when_lue_then_refusee() {
-    for tag in [0u8, 14, 15, 100, 255] {
+    for tag in [0u8, 18, 19, 100, 255] {
         assert_eq!(lire(&trame_brute(tag, &[0, 0, 0, 0])), Err(IpcError::UnknownTag(tag)));
     }
 }
@@ -103,7 +103,7 @@ fn given_un_marqueur_faux_when_la_poignee_de_main_est_lue_then_refusee() {
 #[test]
 fn given_un_role_un_code_un_codec_ou_une_matrice_inconnus_when_decodes_then_refuses() {
     assert_eq!(lire(&trame_brute(1, &charge_hello(PROTOCOL_VERSION, 0))), Err(IpcError::InvalidField("role")));
-    assert_eq!(lire(&trame_brute(1, &charge_hello(PROTOCOL_VERSION, 4))), Err(IpcError::InvalidField("role")));
+    assert_eq!(lire(&trame_brute(1, &charge_hello(PROTOCOL_VERSION, 5))), Err(IpcError::InvalidField("role")));
     assert_eq!(lire(&trame_brute(8, &[0])), Err(IpcError::InvalidField("code")));
     assert_eq!(lire(&trame_brute(8, &[200])), Err(IpcError::InvalidField("code")));
 

@@ -1,0 +1,38 @@
+[package]
+name = "utsushi-audio"
+description = "Processus de décodage audio confiné AppContainer D10 et tampon circulaire PCM f32 borné (lot son S.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Injection de fautes et sondes de confinement pour les tests CS2/CS3 uniquement : interdit en release.
+test-hooks = []
+
+[[bin]]
+name = "utsushi-audio"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+utsushi-ipc = { version = "0.0.0", path = "../utsushi-ipc" }
+utsushi-process = { version = "0.0.0", path = "../utsushi-process" }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+utsushi-audio = { path = ".", version = "0.0.0", features = ["test-hooks"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_System_SystemServices",
+] }

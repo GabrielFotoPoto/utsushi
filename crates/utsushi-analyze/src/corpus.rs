@@ -320,7 +320,7 @@ pub fn reference_file() -> Vec<u8> {
 
 /// La sonde du film de référence : le nom des pistes est celui du handler de la fabrication (`ZZ`).
 pub fn reference_info() -> ProbeInfo {
-    let track = |kind| TrackInfo { kind, language: None, title: Title::sanitized("ZZ") };
+    let track = |kind| TrackInfo::basic(kind, None, Title::sanitized("ZZ"));
     ProbeInfo {
         container: Container::Mp4,
         duration_ms: 12_000,

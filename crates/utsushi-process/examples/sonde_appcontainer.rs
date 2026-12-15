@@ -32,10 +32,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn send_report(output: &mut impl Write, entries: Vec<String>) {
-    let tracks: Vec<TrackInfo> = entries
-        .into_iter()
-        .map(|line| TrackInfo { kind: TrackKind::Video, language: None, title: Title::sanitized(&line) })
-        .collect();
+    let tracks: Vec<TrackInfo> =
+        entries.into_iter().map(|line| TrackInfo::basic(TrackKind::Video, None, Title::sanitized(&line))).collect();
     let probe = ProbeInfo {
         container: Container::Mp4,
         duration_ms: 1000,

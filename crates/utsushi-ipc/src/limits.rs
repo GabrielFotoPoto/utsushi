@@ -43,3 +43,14 @@ pub const MAX_SAR_RATIO: u32 = 16;
 /// Vitesse de lecture réservée pour `Rate`, en millièmes (0,25x à 4x, `docs/LOT-2.md` 2.11).
 pub const MIN_RATE_PERMILLE: u16 = 250;
 pub const MAX_RATE_PERMILLE: u16 = 4000;
+
+/// Bornes audio du contrat IPC v4 (`docs/LOT-SON.md` S.1).
+pub const MAX_AUDIO_CHANNELS: u8 = 8;
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
+/// Taille maximale du tampon circulaire PCM anonyme en mémoire partagée (4 Mio).
+pub const MAX_AUDIO_RING_BYTES: u32 = 4 * 1024 * 1024;
+/// Nombre maximal d'échantillons par canal dans un seul bloc PCM annoncé.
+pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
+/// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
+pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;

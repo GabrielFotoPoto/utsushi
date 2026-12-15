@@ -12,7 +12,7 @@ use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -58,6 +58,8 @@ const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const SYNCHRONIZE: u32 = 0x0010_0000;
+/// Droit minimal d'écriture sur une section mémoire partagée (`FILE_MAP_WRITE` / `SECTION_MAP_WRITE`).
+const SECTION_MAP_WRITE: u32 = 0x0002;
 
 /// Les politiques posées à la création (C36). Tout est actif par défaut ; une politique n'est retirée
 /// que par une décision écrite (une mesure avec un composant du système qui refuse de fonctionner).
@@ -110,6 +112,8 @@ pub enum LaunchStage {
 pub enum SpawnError {
     /// Chemin d'exécutable non absolu.
     InvalidExecutable,
+    /// Argument réservé au lanceur (`--ring-handle`, `--ring-bytes`, `--packet-pipe`) fourni dans `ChildSpec::args`.
+    ReservedArgument,
     /// Nom de profil AppContainer invalide.
     InvalidProfile,
     /// Échec d'initialisation du profil AppContainer ou de résolution du dossier `AC`.
@@ -132,6 +136,7 @@ impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SpawnError::InvalidExecutable => write!(f, "chemin de l'exécutable invalide"),
+            SpawnError::ReservedArgument => write!(f, "argument réservé au lanceur interdit dans spec.args"),
             SpawnError::InvalidProfile => write!(f, "nom de profil AppContainer invalide"),
             SpawnError::AppContainerProfileFailed { .. } => {
                 write!(f, "échec d'initialisation du confinement AppContainer")
@@ -174,6 +179,13 @@ pub(crate) struct Launched {
     pub to_child: File,
     /// Fils vers principal (sortie standard du fils).
     pub from_child: File,
+    /// Valeur numérique de la poignée supplémentaire héritée dans le fils, s'il y en a une.
+    pub extra_handle_value: Option<u64>,
+}
+
+pub(crate) enum ExtraHandle<'a> {
+    Pipe(&'a DuplexPipeEnd),
+    Section { handle: BorrowedHandle<'a>, capacity_bytes: u32 },
 }
 
 /// Les poignées héritables n'existent que le temps de la création : un verrou évite qu'un autre lancement
@@ -210,7 +222,7 @@ pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R)
 }
 
 pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
-    launch_with_extra_pipe(job, spec, None)
+    launch_with_extra(job, spec, None)
 }
 
 pub(crate) fn launch_with_extra_pipe(
@@ -218,25 +230,46 @@ pub(crate) fn launch_with_extra_pipe(
     spec: &ChildSpec,
     extra_pipe: Option<&DuplexPipeEnd>,
 ) -> Result<Launched, SpawnError> {
+    launch_with_extra(job, spec, extra_pipe.map(ExtraHandle::Pipe))
+}
+
+pub(crate) fn launch_with_section(
+    job: &Job,
+    spec: &ChildSpec,
+    handle: BorrowedHandle<'_>,
+    capacity_bytes: u32,
+) -> Result<Launched, SpawnError> {
+    launch_with_extra(job, spec, Some(ExtraHandle::Section { handle, capacity_bytes }))
+}
+
+fn launch_with_extra(job: &Job, spec: &ChildSpec, extra: Option<ExtraHandle<'_>>) -> Result<Launched, SpawnError> {
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     {
         let fault = INJECTED_FAULT.with(std::cell::Cell::get);
-        launch_inner(job, spec, extra_pipe, fault)
+        launch_inner(job, spec, extra, fault)
     }
     #[cfg(not(any(test, all(feature = "test-faults", debug_assertions))))]
     {
-        launch_inner(job, spec, extra_pipe)
+        launch_inner(job, spec, extra)
     }
 }
 
 fn launch_inner(
     job: &Job,
     spec: &ChildSpec,
-    extra_pipe: Option<&DuplexPipeEnd>,
+    extra: Option<ExtraHandle<'_>>,
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))] fault: ConfinementFault,
 ) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
+    }
+    if spec.args.iter().any(|arg| {
+        matches!(arg.as_str(), "--ring-handle" | "--ring-bytes" | "--packet-pipe")
+            || arg.starts_with("--ring-handle=")
+            || arg.starts_with("--ring-bytes=")
+            || arg.starts_with("--packet-pipe=")
+    }) {
+        return Err(SpawnError::ReservedArgument);
     }
     let _guard = LAUNCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -251,40 +284,72 @@ fn launch_inner(
         .keep_private(Side::Read)
         .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: e.raw_os_error() })?;
 
-    let inherited_extra_pipe = if let Some(pipe) = extra_pipe {
-        if !pipe.is_pipe() {
-            return Err(SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: None });
+    let (inherited_extra, extra_args) = match extra {
+        Some(ExtraHandle::Pipe(pipe)) => {
+            if !pipe.is_pipe() {
+                return Err(SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: None });
+            }
+            let mut dup = HANDLE::default();
+            // SAFETY : duplique le tube duplex en copie héritable temporaire dans le processus courant ;
+            // fermé dès la fin de `launch_inner` après `CreateProcessW`.
+            unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    pipe.raw_handle(),
+                    GetCurrentProcess(),
+                    &mut dup,
+                    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    true,
+                    DUPLICATE_HANDLE_OPTIONS(0),
+                )
+            }
+            .map_err(|e| SpawnError::LaunchFailed {
+                stage: LaunchStage::Pipes,
+                code: io::Error::from(e).raw_os_error(),
+            })?;
+            // SAFETY : `DuplicateHandle` a réussi ; propriété transférée à `OwnedHandle`.
+            let owned = unsafe { OwnedHandle::from_raw_handle(dup.0) };
+            let raw_val = owned.as_raw_handle() as usize as u64;
+            (Some((owned, raw_val)), vec!["--packet-pipe".into(), raw_val.to_string()])
         }
-        let mut dup = HANDLE::default();
-        // SAFETY : duplique le tube duplex en copie héritable temporaire dans le processus courant ;
-        // fermé dès la fin de `launch_inner` après `CreateProcessW`.
-        unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                pipe.raw_handle(),
-                GetCurrentProcess(),
-                &mut dup,
-                FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                true,
-                DUPLICATE_HANDLE_OPTIONS(0),
+        Some(ExtraHandle::Section { handle, capacity_bytes }) => {
+            let mut dup = HANDLE::default();
+            // SAFETY : duplique la section anonyme créée par le principal avec le seul droit minimal
+            // `SECTION_MAP_WRITE` (`FILE_MAP_WRITE`), héritable le temps de `CreateProcessW` puis fermée.
+            unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    HANDLE(handle.as_raw_handle()),
+                    GetCurrentProcess(),
+                    &mut dup,
+                    SECTION_MAP_WRITE,
+                    true,
+                    DUPLICATE_HANDLE_OPTIONS(0),
+                )
+            }
+            .map_err(|e| SpawnError::LaunchFailed {
+                stage: LaunchStage::Pipes,
+                code: io::Error::from(e).raw_os_error(),
+            })?;
+            // SAFETY : `DuplicateHandle` a réussi ; propriété transférée à `OwnedHandle`.
+            let owned = unsafe { OwnedHandle::from_raw_handle(dup.0) };
+            let raw_val = owned.as_raw_handle() as usize as u64;
+            (
+                Some((owned, raw_val)),
+                vec!["--ring-handle".into(), raw_val.to_string(), "--ring-bytes".into(), capacity_bytes.to_string()],
             )
         }
-        .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Pipes, code: io::Error::from(e).raw_os_error() })?;
-        // SAFETY : `DuplicateHandle` a réussi ; propriété transférée à `OwnedHandle`.
-        Some(unsafe { OwnedHandle::from_raw_handle(dup.0) })
-    } else {
-        None
+        None => (None, Vec::new()),
     };
 
     let app = wide(spec.exe.as_os_str());
     let mut full_args = spec.args.clone();
-    // Les seules poignées héritées par le fils (C35) : `stdin`, `stdout`, et éventuellement le tube duplex v1.
+    // Les seules poignées héritées par le fils (C35) : `stdin`, `stdout`, et éventuellement une poignée dédiée.
     let mut inherited = vec![to_child.read.as_handle(), from_child.write.as_handle()];
-    if let Some(extra) = &inherited_extra_pipe {
-        let raw_val = extra.as_raw_handle() as usize;
-        full_args.push("--packet-pipe".into());
-        full_args.push(raw_val.to_string());
-        inherited.push(HANDLE(extra.as_raw_handle()));
+    let extra_handle_value = inherited_extra.as_ref().map(|(_, v)| *v);
+    if let Some((extra_owned, _)) = &inherited_extra {
+        full_args.extend(extra_args);
+        inherited.push(HANDLE(extra_owned.as_raw_handle()));
     }
     let mut command_line = wide_string(&command_line(&spec.exe, &full_args));
     let job_handle = job.raw();
@@ -432,12 +497,13 @@ fn launch_inner(
     let (process, _thread) =
         unsafe { (OwnedHandle::from_raw_handle(info.hProcess.0), OwnedHandle::from_raw_handle(info.hThread.0)) };
     // Les extrémités du fils sont fermées chez le principal : un fils qui meurt ferme alors le tube.
-    drop((to_child.read, from_child.write, inherited_extra_pipe));
+    drop((to_child.read, from_child.write, inherited_extra));
     Ok(Launched {
         process,
         pid: info.dwProcessId,
         to_child: File::from(to_child.write.into_owned()),
         from_child: File::from(from_child.read.into_owned()),
+        extra_handle_value,
     })
 }
 

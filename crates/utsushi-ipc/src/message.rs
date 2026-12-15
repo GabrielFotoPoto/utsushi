@@ -45,12 +45,16 @@ wire_enum! {
         Rate = 11,
         Stats = 12,
         StatsReply = 13,
+        AudioRingInit = 14,
+        SelectAudioTrack = 15,
+        AudioBlockReady = 16,
+        AudioBlockRelease = 17,
     }
 }
 
 wire_enum! {
     /// Processus qui parle, annoncé dans la poignée de main.
-    Role { Main = 1, Analyze = 2, Decode = 3 }
+    Role { Main = 1, Analyze = 2, Decode = 3, Audio = 4 }
 }
 
 wire_enum! {
@@ -237,6 +241,21 @@ pub struct TrackInfo {
     /// Code de langue ISO 639-2 en trois lettres minuscules ; `None` si le fichier ne le dit pas.
     pub language: Option<[u8; 3]>,
     pub title: Title,
+    /// Codec de la piste (`Codec::Unknown` si non renseigné par la sonde).
+    pub codec: Codec,
+    /// Nombre de canaux audio (`0` = inconnu ou piste non audio ; sinon `1..=MAX_AUDIO_CHANNELS`).
+    pub channels: u8,
+    /// Fréquence d'échantillonnage audio en Hz (`0` = inconnu ou piste non audio ; sinon `8000..=384000`).
+    pub sample_rate: u32,
+    /// Piste marquée par défaut dans le conteneur.
+    pub default: bool,
+}
+
+impl TrackInfo {
+    /// Construit une piste sans métadonnées audio détaillées (utilisé par les pistes vidéo/autres).
+    pub fn basic(kind: TrackKind, language: Option<[u8; 3]>, title: Title) -> Self {
+        Self { kind, language, title, codec: Codec::Unknown, channels: 0, sample_rate: 0, default: false }
+    }
 }
 
 /// Un chapitre du fichier : un repère nommé, en millisecondes depuis le début.
@@ -288,6 +307,22 @@ pub struct PoolInit {
     pub handles: Vec<u64>,
     pub fence: u64,
     /// Nom du décodeur, pour le diagnostic seulement.
+    pub decoder: String,
+}
+
+/// Annonce du tampon circulaire PCM f32 anonyme par le processus de décodage audio (lot son S.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRingInit {
+    pub epoch: u32,
+    /// Poignée de section mémoire partagée anonyme du fils (importée en lecture seule par le principal).
+    pub handle: u64,
+    /// Capacité totale du tampon circulaire en octets (`1..=MAX_AUDIO_RING_BYTES`).
+    pub capacity_bytes: u32,
+    /// Fréquence d'échantillonnage en Hz (`MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE`).
+    pub sample_rate: u32,
+    /// Nombre de canaux PCM entrelacés (`1..=MAX_AUDIO_CHANNELS`).
+    pub channels: u8,
+    /// Nom du décodeur audio, pour le diagnostic seulement.
     pub decoder: String,
 }
 
@@ -348,11 +383,32 @@ pub enum Message {
     Stats {
         epoch: u32,
     },
-    /// Décodage vers principal (2.16) : réponse à [`Message::Stats`]. `video_bitrate_bps` est le débit vidéo en
-    /// bits par seconde, `0` pour « inconnu » (C75 : flux sans débit déclaré).
+    /// Décodage vers principal (2.16, S.1/S.5) : réponse à [`Message::Stats`]. `video_bitrate_bps` et
+    /// `audio_bitrate_bps` sont les débits en bits par seconde (`0` pour « inconnu », C75).
     StatsReply {
         epoch: u32,
         video_bitrate_bps: u32,
+        audio_bitrate_bps: u32,
+    },
+    /// Audio vers principal (S.1) : annonce du tampon circulaire PCM f32 anonyme.
+    AudioRingInit(AudioRingInit),
+    /// Principal vers audio (S.1/S.5) : sélection d'une piste audio par son indice dans `ProbeInfo::tracks`.
+    SelectAudioTrack {
+        epoch: u32,
+        track_index: u8,
+    },
+    /// Audio vers principal (S.1) : un bloc PCM f32 est disponible dans le tampon circulaire partagé.
+    AudioBlockReady {
+        epoch: u32,
+        offset_bytes: u32,
+        frames: u32,
+        pts_us: i64,
+    },
+    /// Principal vers audio (S.1) : le bloc PCM a été consommé et sa plage peut être réutilisée.
+    AudioBlockRelease {
+        epoch: u32,
+        offset_bytes: u32,
+        frames: u32,
     },
 }
 
@@ -372,6 +428,10 @@ impl Message {
             Message::Rate { .. } => Kind::Rate,
             Message::Stats { .. } => Kind::Stats,
             Message::StatsReply { .. } => Kind::StatsReply,
+            Message::AudioRingInit(_) => Kind::AudioRingInit,
+            Message::SelectAudioTrack { .. } => Kind::SelectAudioTrack,
+            Message::AudioBlockReady { .. } => Kind::AudioBlockReady,
+            Message::AudioBlockRelease { .. } => Kind::AudioBlockRelease,
         }
     }
 
@@ -403,6 +463,17 @@ impl Message {
                 check((*slot as usize) < MAX_POOL_SLOTS, "slot")?;
                 check(*fence_val != 0, "fence_val")
             }
+            Message::AudioRingInit(r) => validate_audio_ring(r),
+            Message::SelectAudioTrack { track_index, .. } => check(*track_index < MAX_TRACKS, "track_index"),
+            Message::AudioBlockReady { offset_bytes, frames, pts_us, .. } => {
+                check(*offset_bytes < MAX_AUDIO_RING_BYTES && offset_bytes.is_multiple_of(4), "offset_bytes")?;
+                check((1..=MAX_AUDIO_BLOCK_FRAMES).contains(frames), "frames")?;
+                check((-MAX_POSITION_US..=MAX_POSITION_US).contains(pts_us), "pts_us")
+            }
+            Message::AudioBlockRelease { offset_bytes, frames, .. } => {
+                check(*offset_bytes < MAX_AUDIO_RING_BYTES && offset_bytes.is_multiple_of(4), "offset_bytes")?;
+                check((1..=MAX_AUDIO_BLOCK_FRAMES).contains(frames), "frames")
+            }
         }
     }
 }
@@ -415,7 +486,14 @@ fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
         check(video.sar.is_none_or(|sar| sar.is_valid()), "sar")?;
     }
     check(p.tracks.len() <= usize::from(MAX_TRACKS), "tracks")?;
-    check(p.tracks.iter().all(|t| t.language.is_none_or(is_language)), "language")?;
+    for t in &p.tracks {
+        check(t.language.is_none_or(is_language), "language")?;
+        check(t.channels <= MAX_AUDIO_CHANNELS, "channels")?;
+        check(
+            t.sample_rate == 0 || (MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&t.sample_rate),
+            "sample_rate",
+        )?;
+    }
     check(p.chapters.len() <= MAX_CHAPTERS, "chapters")?;
     // Les titres sont valides par construction (`Title`) ; l'ordre et la position des chapitres ne le sont pas.
     check(p.chapters.windows(2).all(|pair| pair[0].start_ms <= pair[1].start_ms), "chapters")?;
@@ -441,6 +519,17 @@ fn validate_pool(p: &PoolInit) -> Result<(), IpcError> {
     }
     check(!p.handles.contains(&p.fence), "fence")?;
     check(is_decoder_name(&p.decoder), "decoder")
+}
+
+fn validate_audio_ring(r: &AudioRingInit) -> Result<(), IpcError> {
+    check(is_handle(r.handle), "handle")?;
+    check(
+        (1..=MAX_AUDIO_RING_BYTES).contains(&r.capacity_bytes) && r.capacity_bytes.is_multiple_of(4),
+        "capacity_bytes",
+    )?;
+    check((MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&r.sample_rate), "sample_rate")?;
+    check((1..=MAX_AUDIO_CHANNELS).contains(&r.channels), "channels")?;
+    check(is_decoder_name(&r.decoder), "decoder")
 }
 
 fn check(ok: bool, field: &'static str) -> Result<(), IpcError> {

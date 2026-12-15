@@ -68,6 +68,7 @@ pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
     match error {
         SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
         SpawnError::InvalidExecutable
+        | SpawnError::ReservedArgument
         | SpawnError::InvalidProfile
         | SpawnError::AppContainerProfileFailed { .. }
         | SpawnError::ExecutableAccessCheckFailed { .. }
@@ -134,7 +135,7 @@ mod tests {
             sar: None,
             rotation: Rotation::Deg0,
         });
-        let track = TrackInfo { kind: TrackKind::Video, language: None, title: Title::default() };
+        let track = TrackInfo::basic(TrackKind::Video, None, Title::default());
         ProbeInfo {
             container: Container::Mp4,
             duration_ms: 10_000,

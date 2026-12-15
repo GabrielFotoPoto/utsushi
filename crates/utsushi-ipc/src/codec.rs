@@ -9,8 +9,8 @@ use crate::PROTOCOL_VERSION;
 use crate::error::IpcError;
 use crate::limits::*;
 use crate::message::{
-    ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit, ProbeInfo, Role,
-    Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
 };
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
@@ -85,9 +85,34 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&epoch.to_le_bytes());
             out.extend_from_slice(&rate_permille.to_le_bytes());
         }
-        Message::StatsReply { epoch, video_bitrate_bps } => {
+        Message::StatsReply { epoch, video_bitrate_bps, audio_bitrate_bps } => {
             out.extend_from_slice(&epoch.to_le_bytes());
             out.extend_from_slice(&video_bitrate_bps.to_le_bytes());
+            out.extend_from_slice(&audio_bitrate_bps.to_le_bytes());
+        }
+        Message::AudioRingInit(r) => {
+            out.extend_from_slice(&r.epoch.to_le_bytes());
+            out.extend_from_slice(&r.handle.to_le_bytes());
+            out.extend_from_slice(&r.capacity_bytes.to_le_bytes());
+            out.extend_from_slice(&r.sample_rate.to_le_bytes());
+            out.push(r.channels);
+            out.push(r.decoder.len() as u8);
+            out.extend_from_slice(r.decoder.as_bytes());
+        }
+        Message::SelectAudioTrack { epoch, track_index } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.push(*track_index);
+        }
+        Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&offset_bytes.to_le_bytes());
+            out.extend_from_slice(&frames.to_le_bytes());
+            out.extend_from_slice(&pts_us.to_le_bytes());
+        }
+        Message::AudioBlockRelease { epoch, offset_bytes, frames } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&offset_bytes.to_le_bytes());
+            out.extend_from_slice(&frames.to_le_bytes());
         }
     }
     let len = out.len() - start - 4;
@@ -115,6 +140,10 @@ fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
         out.push(track.kind.to_wire());
         out.extend_from_slice(&track.language.unwrap_or([0; 3]));
         encode_title(&track.title, out);
+        out.push(track.codec.to_wire());
+        out.push(track.channels);
+        out.extend_from_slice(&track.sample_rate.to_le_bytes());
+        out.push(track.default as u8);
     }
     out.push(p.chapters.len() as u8);
     for chapter in &p.chapters {
@@ -177,7 +206,17 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
         Kind::Step => Message::Step { epoch: r.u32()? },
         Kind::Rate => Message::Rate { epoch: r.u32()?, rate_permille: r.u16()? },
         Kind::Stats => Message::Stats { epoch: r.u32()? },
-        Kind::StatsReply => Message::StatsReply { epoch: r.u32()?, video_bitrate_bps: r.u32()? },
+        Kind::StatsReply => {
+            Message::StatsReply { epoch: r.u32()?, video_bitrate_bps: r.u32()?, audio_bitrate_bps: r.u32()? }
+        }
+        Kind::AudioRingInit => Message::AudioRingInit(decode_audio_ring(&mut r)?),
+        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: r.u32()?, track_index: r.u8()? },
+        Kind::AudioBlockReady => {
+            Message::AudioBlockReady { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()?, pts_us: r.i64()? }
+        }
+        Kind::AudioBlockRelease => {
+            Message::AudioBlockRelease { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()? }
+        }
     };
     r.finish(kind)?;
     msg.validate()?;
@@ -211,7 +250,16 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
             [0, 0, 0] => None,
             code => Some(code),
         };
-        tracks.push(TrackInfo { kind, language, title: decode_title(r)? });
+        let title = decode_title(r)?;
+        let codec = Codec::from_wire(r.u8()?).ok_or(IpcError::InvalidField("codec"))?;
+        let channels = r.u8()?;
+        let sample_rate = r.u32()?;
+        let default = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(IpcError::InvalidField("default")),
+        };
+        tracks.push(TrackInfo { kind, language, title, codec, channels, sample_rate, default });
     }
     let chapter_count = usize::from(r.u8()?);
     if chapter_count > MAX_CHAPTERS {
@@ -280,6 +328,20 @@ fn decode_pool(r: &mut Cursor) -> Result<PoolInit, IpcError> {
         fence,
         decoder,
     })
+}
+
+fn decode_audio_ring(r: &mut Cursor) -> Result<AudioRingInit, IpcError> {
+    let epoch = r.u32()?;
+    let handle = r.u64()?;
+    let capacity_bytes = r.u32()?;
+    let sample_rate = r.u32()?;
+    let channels = r.u8()?;
+    let name_len = r.u8()? as usize;
+    if name_len > MAX_DECODER_NAME {
+        return Err(IpcError::InvalidField("decoder"));
+    }
+    let decoder = String::from_utf8(r.take(name_len)?.to_vec()).map_err(|_| IpcError::InvalidField("decoder"))?;
+    Ok(AudioRingInit { epoch, handle, capacity_bytes, sample_rate, channels, decoder })
 }
 
 /// Écrit la trame d'un message ; retourne le nombre d'octets écrits (préfixe compris).

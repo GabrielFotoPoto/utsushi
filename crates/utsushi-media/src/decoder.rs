@@ -268,7 +268,7 @@ impl<W: Write> Decoder<'_, W> {
             return Err(Fail::new(ErrorCode::Internal, "stats epoch mismatch").into());
         }
         let video_bitrate_bps = active.source.as_ref().map_or(0, |source| source.info().video_bitrate_bps);
-        self.send(&Message::StatsReply { epoch, video_bitrate_bps })
+        self.send(&Message::StatsReply { epoch, video_bitrate_bps, audio_bitrate_bps: 0 })
     }
 
     fn first_open(&mut self, epoch: u32, file_handle: u64, start_us: i64) -> Result<(), Exit> {

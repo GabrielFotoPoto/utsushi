@@ -856,10 +856,10 @@ impl<R: Read + Seek> Prober<R> {
             }
         }
         let Some(media) = media else {
-            let info = TrackInfo { kind: TrackKind::Other, language: None, title: Title::default() };
+            let info = TrackInfo::basic(TrackKind::Other, None, Title::default());
             return Ok(ParsedTrack { info, video: None });
         };
-        let info = TrackInfo { kind: media.kind, language: media.language, title: media.title };
+        let info = TrackInfo::basic(media.kind, media.language, media.title);
         if media.kind != TrackKind::Video || !want_video {
             return Ok(ParsedTrack { info, video: None });
         }
