@@ -136,6 +136,7 @@ struct SharedState {
     control_error: Option<ServeError>,
     packet_closed: bool,
     outbox: VecDeque<PacketMessage>,
+    outbox_bytes: usize,
     writer_stop: bool,
     writer_done: bool,
 }
@@ -155,6 +156,7 @@ impl SharedState {
             control_error: None,
             packet_closed: false,
             outbox: VecDeque::new(),
+            outbox_bytes: 0,
             writer_stop: false,
             writer_done: false,
         }
@@ -191,7 +193,9 @@ impl SharedState {
         self.current_epoch = new_epoch;
         self.credit_packets = 0;
         self.credit_bytes = 0;
-        self.outbox.clear();
+        // `Hello` v1 ouvre la session paquets et ne doit jamais être purgé par un `Seek`.
+        self.outbox.retain(|msg| matches!(msg, PacketMessage::Hello { .. }));
+        self.outbox_bytes = self.outbox.iter().fold(0usize, |acc, msg| acc.saturating_add(msg.queued_bytes()));
         if let Some((pending_ep, p, b)) = self.pending_epoch_credit {
             if pending_ep == new_epoch {
                 self.credit_packets = p.min(self.max_packets);
@@ -205,6 +209,27 @@ impl SharedState {
 
     fn has_credit(&self, packets: usize, bytes: usize) -> bool {
         self.credit_packets >= packets && self.credit_bytes >= bytes
+    }
+
+    fn has_outbox_capacity(&self, packets: usize, bytes: usize) -> bool {
+        self.outbox.len().saturating_add(packets) <= self.max_packets
+            && self.outbox_bytes.saturating_add(bytes) <= self.max_bytes
+    }
+
+    fn push_outbox(&mut self, msg: PacketMessage) {
+        self.outbox_bytes = self.outbox_bytes.saturating_add(msg.queued_bytes());
+        self.outbox.push_back(msg);
+    }
+
+    fn pop_outbox(&mut self) -> Option<PacketMessage> {
+        let msg = self.outbox.pop_front()?;
+        self.outbox_bytes = self.outbox_bytes.saturating_sub(msg.queued_bytes());
+        Some(msg)
+    }
+
+    fn clear_outbox(&mut self) {
+        self.outbox.clear();
+        self.outbox_bytes = 0;
     }
 
     fn consume_credit(&mut self, packets: usize, bytes: usize) {
@@ -461,7 +486,8 @@ fn spawn_writer<W: Write + Send + 'static>(
             let next = {
                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(msg) = st.outbox.pop_front() {
+                    if let Some(msg) = st.pop_outbox() {
+                        shared.1.notify_all();
                         break Some(msg);
                     }
                     if st.writer_stop || st.packet_closed {
@@ -478,7 +504,7 @@ fn spawn_writer<W: Write + Send + 'static>(
             if write_packet_message(&mut packet_out, &msg).is_err() || packet_out.flush().is_err() {
                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.packet_closed = true;
-                st.outbox.clear();
+                st.clear_outbox();
                 st.writer_done = true;
                 shared.1.notify_all();
                 return;
@@ -489,9 +515,9 @@ fn spawn_writer<W: Write + Send + 'static>(
 
 fn finish_with_terminal(shared: &Arc<(Mutex<SharedState>, Condvar)>, msg: PacketMessage) {
     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-    st.outbox.clear();
+    st.clear_outbox();
     if !st.packet_closed {
-        st.outbox.push_back(msg);
+        st.push_outbox(msg);
     }
     st.writer_stop = true;
     shared.1.notify_all();
@@ -525,8 +551,10 @@ fn run_demux_loop<R: Read + Seek>(
     start_us: i64,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
 ) -> Result<(), ServeError> {
-    // Envoie la poignée de main du canal de paquets v1 (consomme 1 crédit item, 0 octet).
-    match wait_credit_and_enqueue(shared, 1, PacketMessage::Hello { role: Role::Analyze }) {
+    // Envoie la poignée de main du canal de paquets v1 (consomme 1 crédit item, 0 octet) sans
+    // jamais être annulé par un `Seek` arrivé tôt : un `Seek` éventuel reste en attente et sera
+    // traité immédiatement après dans la boucle.
+    match enqueue_hello(shared) {
         WaitOutcome::Granted => {}
         WaitOutcome::Stop | WaitOutcome::Seek(_, _) => {
             finish_with_terminal(shared, PacketMessage::Cancel { epoch: open_epoch });
@@ -539,7 +567,12 @@ fn run_demux_loop<R: Read + Seek>(
     }
 
     let mut current_epoch = open_epoch;
+    let has_pending_seek = {
+        let st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_seek.is_some()
+    };
     if start_us > 0
+        && !has_pending_seek
         && let Err(code) = demux.seek(start_us)
     {
         finish_with_terminal(shared, PacketMessage::Error { code });
@@ -729,6 +762,25 @@ fn wait_for_control(shared: &Arc<(Mutex<SharedState>, Condvar)>) -> WaitOutcome 
     }
 }
 
+fn enqueue_hello(shared: &Arc<(Mutex<SharedState>, Condvar)>) -> WaitOutcome {
+    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(err) = st.control_error.take() {
+            return WaitOutcome::Error(err);
+        }
+        if st.control_closed || st.packet_closed {
+            return WaitOutcome::Stop;
+        }
+        if st.has_credit(1, 0) && st.has_outbox_capacity(1, 0) {
+            st.consume_credit(1, 0);
+            st.push_outbox(PacketMessage::Hello { role: Role::Analyze });
+            shared.1.notify_all();
+            return WaitOutcome::Granted;
+        }
+        st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 fn wait_credit_and_enqueue(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     packets: usize,
@@ -746,9 +798,9 @@ fn wait_credit_and_enqueue(
         if let Some((epoch, target_us)) = st.pending_seek.take() {
             return WaitOutcome::Seek(epoch, target_us);
         }
-        if st.has_credit(packets, bytes) {
+        if st.has_credit(packets, bytes) && st.has_outbox_capacity(packets, bytes) {
             st.consume_credit(packets, bytes);
-            st.outbox.push_back(msg);
+            st.push_outbox(msg);
             shared.1.notify_all();
             return WaitOutcome::Granted;
         }
@@ -763,4 +815,121 @@ fn receive_ctrl(input: &mut impl Read) -> Result<Message, ServeError> {
 fn send_ctrl(output: &mut impl Write, message: &Message) -> Result<(), ServeError> {
     write_message(output, message).map(drop).map_err(ServeError::Ipc)?;
     output.flush().map_err(|e| ServeError::Ipc(IpcError::Io(e.kind())))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use utsushi_ipc::packet::PacketSession;
+
+    #[test]
+    fn reset_epoch_preserves_queued_hello_and_purges_old_epoch() {
+        let mut st = SharedState::new(DemuxStreamConfig::default(), 1);
+        st.outbox.push_back(PacketMessage::Hello { role: Role::Analyze });
+        st.outbox.push_back(PacketMessage::Eos { epoch: 1 });
+
+        st.reset_epoch(2);
+
+        assert_eq!(st.outbox.len(), 1, "Hello v1 ne doit jamais etre purge par un Seek");
+        assert_eq!(st.outbox.front(), Some(&PacketMessage::Hello { role: Role::Analyze }));
+    }
+
+    #[test]
+    fn early_seek_already_pending_before_loop_preserves_hello_and_runs_epoch_2() {
+        let mkv = crate::corpus_mkv::reference_mkv_h264();
+        let demux = ActiveDemuxer::open(Container::Mkv, Cursor::new(mkv)).expect("open mkv");
+
+        let shared = Arc::new((Mutex::new(SharedState::new(DemuxStreamConfig::default(), 1)), Condvar::new()));
+        {
+            let mut st = shared.0.lock().expect("lock");
+            // Simule un Seek recu juste apres Probe, avant meme que run_demux_loop n'enfile Hello,
+            // avec le credit associe pour l'epoque 2.
+            st.pending_seek = Some((2, 0));
+            st.add_credit(2, 16, 1024 * 1024);
+        }
+
+        let shared_loop = Arc::clone(&shared);
+        let loop_handle = thread::spawn(move || run_demux_loop(demux, 1, 0, &shared_loop));
+
+        // Attend que la boucle ait enfile Hello, traite le Seek (epoque 2) et produit jusqu'a Eos.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let drained: Vec<PacketMessage> = loop {
+            let mut st = shared.0.lock().expect("lock");
+            let has_eos = st.outbox.iter().any(|m| matches!(m, PacketMessage::Eos { epoch: 2 }));
+            let done_early = st.writer_stop;
+            if has_eos || done_early || std::time::Instant::now() >= deadline {
+                let items: Vec<PacketMessage> = st.outbox.drain(..).collect();
+                st.control_closed = true;
+                shared.1.notify_all();
+                break items;
+            }
+            let (guard, _) = shared.1.wait_timeout(st, Duration::from_millis(20)).expect("wait");
+            drop(guard);
+        };
+
+        let res = loop_handle.join().expect("join loop");
+        assert!(res.is_ok(), "{res:?}");
+
+        assert!(!drained.is_empty(), "aucun message produit dans outbox");
+        assert_eq!(
+            drained.first(),
+            Some(&PacketMessage::Hello { role: Role::Analyze }),
+            "Hello v1 doit etre le 1er message et jamais purge par un Seek tot : {drained:?}"
+        );
+
+        let mut session = PacketSession::new();
+        let mut saw_epoch2_init = false;
+        let mut saw_epoch2_pkt = false;
+        for msg in &drained {
+            assert!(
+                !matches!(msg, PacketMessage::Cancel { .. }),
+                "Seek tot ne doit pas annuler la session : {drained:?}"
+            );
+            session.receive(msg).unwrap_or_else(|e| panic!("invalide pour le decodeur ({e:?}): {msg:?}"));
+            match msg {
+                PacketMessage::StreamInit(s) if s.epoch == 2 => saw_epoch2_init = true,
+                PacketMessage::VideoPacket(p) if p.epoch == 2 => saw_epoch2_pkt = true,
+                _ => {}
+            }
+        }
+        assert!(saw_epoch2_init && saw_epoch2_pkt, "epoque 2 attendue apres Hello : {drained:?}");
+    }
+
+    #[test]
+    fn outbox_enforces_packet_and_byte_limits_despite_excess_credits() {
+        // Limite trames (64)
+        let mut st = SharedState::new(DemuxStreamConfig::default(), 1);
+        for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+            assert!(st.has_credit(1, 0) && st.has_outbox_capacity(1, 0));
+            st.consume_credit(1, 0);
+            st.push_outbox(PacketMessage::Eos { epoch: 1 });
+        }
+        st.add_credit(1, MAX_PACKET_QUEUE_ITEMS as u32, MAX_PACKET_QUEUE_BYTES as u32);
+        assert!(st.has_credit(1, 0));
+        assert!(!st.has_outbox_capacity(1, 0), "outbox doit refuser la 65e trame malgre les credits");
+        assert_eq!(st.outbox.len(), MAX_PACKET_QUEUE_ITEMS);
+
+        // Limite octets (32 Mio)
+        let mut st_bytes = SharedState::new(DemuxStreamConfig::default(), 1);
+        let chunk_len = 8 * 1024 * 1024;
+        for i in 0..4 {
+            let pkt = PacketMessage::VideoPacket(VideoPacket {
+                epoch: 1,
+                pts_us: i,
+                dts_us: Some(i),
+                is_keyframe: true,
+                discontinuity: i == 0,
+                data: vec![0u8; chunk_len],
+            });
+            assert!(st_bytes.has_credit(1, chunk_len) && st_bytes.has_outbox_capacity(1, chunk_len));
+            st_bytes.consume_credit(1, chunk_len);
+            st_bytes.push_outbox(pkt);
+        }
+        st_bytes.add_credit(1, MAX_PACKET_QUEUE_ITEMS as u32, MAX_PACKET_QUEUE_BYTES as u32);
+        assert!(st_bytes.has_credit(1, 1));
+        assert!(!st_bytes.has_outbox_capacity(1, 1), "outbox doit refuser tout octet au-dela de 32 Mio");
+        assert_eq!(st_bytes.outbox_bytes, MAX_PACKET_QUEUE_BYTES);
+    }
 }

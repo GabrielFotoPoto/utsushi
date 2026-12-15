@@ -146,10 +146,11 @@ fn main() -> std::process::ExitCode {
             {
                 return ExitCode::from(4);
             }
-            // Vérifie que l'OS bloque l'accès disque par chemin (CD2) et la connexion réseau (C18 / CD4, WSAEACCES=10013)
+            // Vérifie que l'OS bloque l'accès disque par chemin (CD2, PermissionDenied) et la connexion réseau (C18 / CD4, WSAEACCES=10013)
             // dans l'AppContainer `utsushi.analyze`, avant de servir le flux continu par poignée seule.
-            if File::open(&disk_path).is_ok() {
-                return ExitCode::from(5);
+            match File::open(&disk_path) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                _ => return ExitCode::from(5),
             }
             match std::net::TcpStream::connect("192.0.2.1:80") {
                 Err(err) if err.raw_os_error() == Some(10013) => {}
