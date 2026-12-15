@@ -34,8 +34,8 @@ pub const FORMATS: &[FormatEntry] = &[
     // Vidéo
     FormatEntry { extension: "mp4", container: Container::Mp4, kind: MediaKind::Video, playable: true },
     FormatEntry { extension: "m4v", container: Container::Mp4, kind: MediaKind::Video, playable: false },
-    FormatEntry { extension: "mov", container: Container::Mov, kind: MediaKind::Video, playable: false },
-    FormatEntry { extension: "mkv", container: Container::Mkv, kind: MediaKind::Video, playable: false },
+    FormatEntry { extension: "mov", container: Container::Mov, kind: MediaKind::Video, playable: true },
+    FormatEntry { extension: "mkv", container: Container::Mkv, kind: MediaKind::Video, playable: true },
     FormatEntry { extension: "webm", container: Container::WebM, kind: MediaKind::Video, playable: false },
     FormatEntry { extension: "ogv", container: Container::Ogg, kind: MediaKind::Video, playable: false },
     FormatEntry { extension: "avi", container: Container::Avi, kind: MediaKind::Video, playable: false },
@@ -117,10 +117,14 @@ mod tests {
     fn given_known_and_unknown_extensions_when_checked_then_only_playable_passes_folder_filter() {
         assert!(is_playable_name(OsStr::new("ZZ-TEST-film.mp4")));
         assert!(is_playable_name(OsStr::new("ZZ-TEST-film.MP4")));
-        // MKV et FLAC sont dans la table mais pas encore lisibles (suivant/précédent).
-        assert!(!is_playable_name(OsStr::new("ZZ-TEST-clip.mkv")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.mov")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.MOV")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.mkv")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.MKV")));
+        // WebM et FLAC sont dans la table mais pas encore lisibles (suivant/précédent).
+        assert!(!is_playable_name(OsStr::new("ZZ-TEST-clip.webm")));
         assert!(!is_playable_name(OsStr::new("ZZ-TEST-son.flac")));
-        assert!(find_extension("mkv").is_some());
+        assert!(find_extension("webm").is_some());
         assert!(find_extension("FLAC").is_some());
         for bad in ["ZZ-TEST.txt", "ZZ-TEST.exe", "ZZ-TEST", "", "ZZ-TEST\n.mp4", "ZZ-TEST\u{0}.mkv"] {
             assert!(!is_playable_name(OsStr::new(bad)), "{bad:?}");
@@ -129,10 +133,12 @@ mod tests {
 
     #[test]
     fn given_the_dialog_specs_when_built_then_they_come_from_the_single_table() {
-        assert_eq!(playable_dialog_spec(), "*.mp4");
+        assert_eq!(playable_dialog_spec(), "*.mp4;*.mov;*.mkv");
         let video = dialog_spec_for(MediaKind::Video);
         let audio = dialog_spec_for(MediaKind::Audio);
-        assert!(video.contains("*.mp4") && video.contains("*.mkv") && video.contains("*.webm"));
+        assert!(
+            video.contains("*.mp4") && video.contains("*.mov") && video.contains("*.mkv") && video.contains("*.webm")
+        );
         assert!(audio.contains("*.flac") && audio.contains("*.wav") && audio.contains("*.mp3"));
         assert!(!video.contains("*.flac") && !audio.contains("*.mkv"));
     }
