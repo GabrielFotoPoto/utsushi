@@ -271,7 +271,7 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
     let staged = StagedExe::stage_audio("cs1");
     let media = TempFile::create("son-s1", b"ZZ-TEST-AUDIO-SYNTH");
 
-    let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &[]);
+    let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &["--test-synth"]);
     // C18 : preuve structurelle (AppContainer sans aucune capacité réseau, 0 capability)
     // combinée à une surveillance continue des tables TCP/UDP pendant toute la lecture.
     let token = child.inspect_token().expect("inspect_token cs1");
@@ -476,7 +476,7 @@ fn cs2_rafale_blocs_audio_coupee_et_liberation_inconnue_refusee() {
 
     // 2. Libération d'un bloc inconnu ou déjà libéré via `Child::send` -> refusée côté principal.
     {
-        let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &[]);
+        let (mut child, mut reader, expected_handle) = spawn_audio(staged.path(), &["--test-synth"]);
         assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
         let ro = File::open(&media.path).expect("RO");
         child.open(&ro, 1, 0).expect("Open");

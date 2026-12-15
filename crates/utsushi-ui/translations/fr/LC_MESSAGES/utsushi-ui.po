@@ -556,3 +556,15 @@ msgstr "Confinement impossible depuis ce dossier"
 
 msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
 msgstr "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
+
+msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
+msgstr "Format audio non pris en charge (AC-3 et E-AC-3)"
+
+msgid "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."
+msgstr "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."
+
+msgid "Format audio non pris en charge"
+msgstr "Format audio non pris en charge"
+
+msgid "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."
+msgstr "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."

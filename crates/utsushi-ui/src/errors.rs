@@ -45,10 +45,14 @@ pub enum ErrorKind {
     DecoderFailed,
     /// Dossier portable de l'application non lisible par le confinement Windows AppContainer (D10, CD11).
     SandboxFolderUnreadable,
+    /// Piste ou fichier audio AC-3 ou E-AC-3 (repoussé en S.2b par Q2, jamais de silence, CS5).
+    UnsupportedAudioAc3,
+    /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, AAC > 2 canaux ; CS5).
+    UnsupportedAudio,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 19] = [
+    pub const ALL: [ErrorKind; 21] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -68,6 +72,8 @@ impl ErrorKind {
         ErrorKind::UnsupportedProfile,
         ErrorKind::DecoderFailed,
         ErrorKind::SandboxFolderUnreadable,
+        ErrorKind::UnsupportedAudioAc3,
+        ErrorKind::UnsupportedAudio,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -93,6 +99,8 @@ impl ErrorKind {
             ErrorKind::UnsupportedProfile => "unsupported-profile",
             ErrorKind::DecoderFailed => "decoder-failed",
             ErrorKind::SandboxFolderUnreadable => "sandbox-folder-unreadable",
+            ErrorKind::UnsupportedAudioAc3 => "unsupported-audio-dolby",
+            ErrorKind::UnsupportedAudio => "unsupported-audio",
         }
     }
 
@@ -172,6 +180,14 @@ impl ErrorKind {
                 "Confinement impossible depuis ce dossier",
                 "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier.",
             ),
+            ErrorKind::UnsupportedAudioAc3 => (
+                "Format audio non pris en charge (AC-3 et E-AC-3)",
+                "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo.",
+            ),
+            ErrorKind::UnsupportedAudio => (
+                "Format audio non pris en charge",
+                "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo.",
+            ),
         }
     }
 }
@@ -249,6 +265,9 @@ mod tests {
                     .replace("MP4", "")
                     .replace("AV1", "")
                     .replace("VP9", "")
+                    .replace("E-AC-3", "")
+                    .replace("AC-3", "")
+                    .replace("MP3", "")
                     .chars()
                     .any(|c| c.is_ascii_digit()),
                 "{text}"
