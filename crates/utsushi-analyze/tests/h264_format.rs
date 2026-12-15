@@ -1,0 +1,88 @@
+//! Sonde H.264 : profondeur de bits et chrominance lues dans le SPS (MKV, MP4, MOV). Fichiers fictifs fabriqués par
+//! du code (ZZ-TEST-*), aucun média réel.
+
+use std::io::Cursor;
+
+use utsushi_analyze::corpus::*;
+use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, build_reference_mkv};
+use utsushi_analyze::{ProbeError, probe};
+use utsushi_ipc::{ErrorCode, PixelFormat};
+
+fn mkv(avcc: &[u8]) -> Vec<u8> {
+    build_reference_mkv("V_MPEG4/ISO/AVC", avcc, None, &[], None)
+}
+
+fn mp4_or_mov(brand: &[u8; 4], avcc: &[u8]) -> Vec<u8> {
+    let stsd = stsd_video_with(b"avc1", 640, 480, &[&boxed(b"avcC", avcc)]);
+    let trak = trak_described(None, &mdhd_language(None), &hdlr(b"vide"), Some(&stsd));
+    let mvhd = mvhd_v0(1000, 60_000);
+    let ftyp = boxed(b"ftyp", &[brand.as_slice(), &[0; 4], brand.as_slice()].concat());
+    concat(&[&ftyp, &container(b"moov", &[&mvhd, &trak])])
+}
+
+fn pixel_format(bytes: Vec<u8>) -> Result<PixelFormat, ProbeError> {
+    probe(Cursor::new(bytes)).map(|info| info.video.expect("vidéo").pixel_format)
+}
+
+#[test]
+fn given_un_mkv_h264_high_10_bits_when_on_sonde_then_p010() {
+    assert_eq!(pixel_format(mkv(&avcc_synthetic(110, 1, 2, 2))), Ok(PixelFormat::P010));
+}
+
+#[test]
+fn given_un_mp4_et_un_mov_h264_10_bits_when_on_sonde_then_p010() {
+    for brand in [b"isom", b"qt  "] {
+        assert_eq!(pixel_format(mp4_or_mov(brand, &avcc_synthetic(110, 1, 2, 2))), Ok(PixelFormat::P010), "{brand:?}");
+    }
+}
+
+#[test]
+fn given_un_high_10_qui_contient_du_8_bits_when_on_sonde_then_il_n_est_pas_refuse() {
+    assert_eq!(pixel_format(mkv(&avcc_synthetic(110, 1, 0, 0))), Ok(PixelFormat::Unknown));
+    assert_eq!(pixel_format(mp4_or_mov(b"isom", &avcc_synthetic(110, 1, 0, 0))), Ok(PixelFormat::Unknown));
+}
+
+#[test]
+fn given_un_h264_high_8_bits_4_2_0_when_on_sonde_then_non_regression() {
+    assert_eq!(pixel_format(mkv(&avcc_high_8_bit())), Ok(PixelFormat::Unknown));
+    assert_eq!(pixel_format(mp4_or_mov(b"qt  ", &avcc_high_8_bit())), Ok(PixelFormat::Unknown));
+}
+
+#[test]
+fn given_un_h264_4_2_2_8_bits_when_on_sonde_then_erreur_typee_de_chrominance() {
+    let avcc = avcc_synthetic(122, 2, 0, 0);
+    for bytes in [mkv(&avcc), mp4_or_mov(b"isom", &avcc), mp4_or_mov(b"qt  ", &avcc)] {
+        let erreur = pixel_format(bytes).unwrap_err();
+        assert_eq!(erreur, ProbeError::UnsupportedChroma);
+        assert_eq!(erreur.code(), ErrorCode::UnsupportedChroma);
+    }
+}
+
+#[test]
+fn given_un_h264_4_2_2_10_bits_when_on_sonde_then_refuse_comme_10_bits() {
+    assert_eq!(pixel_format(mkv(&avcc_synthetic(122, 2, 2, 2))), Ok(PixelFormat::P010));
+}
+
+#[test]
+fn given_un_avcc_tronque_ou_un_sps_illisible_when_on_sonde_then_corrompu_sans_panique() {
+    let bon = avcc_synthetic(110, 1, 2, 2);
+    // SPS annoncé plus long que le bloc, puis bloc tronqué à chaque longueur.
+    let mut sps_trop_long = bon.clone();
+    sps_trop_long[6] = 0xFF;
+    let mut incoherents = vec![sps_trop_long, vec![0x01, 0x6E, 0x00], vec![0x02; 20]];
+    // SPS High dont le Exp-Golomb n'a aucun bit à 1.
+    incoherents.push([&bon[..8], &[0x67, 0x6E, 0x00, 0x28, 0, 0, 0, 0, 0, 0]].concat());
+    for avcc in incoherents {
+        for bytes in [mkv(&avcc), mp4_or_mov(b"isom", &avcc)] {
+            match probe(Cursor::new(bytes)) {
+                Ok(_) => {}
+                Err(erreur) => assert_eq!(erreur.code(), ErrorCode::CorruptMedia, "{erreur:?}"),
+            }
+        }
+    }
+    for cut in 0..bon.len() {
+        let _ = probe(Cursor::new(mkv(&bon[..cut])));
+        let _ = probe(Cursor::new(mp4_or_mov(b"isom", &bon[..cut])));
+    }
+    assert_eq!(pixel_format(mp4_or_mov(b"isom", &[0x02; 20])).unwrap_err().code(), ErrorCode::CorruptMedia);
+}

@@ -12,6 +12,7 @@
 
 mod codec;
 mod error;
+pub mod h264;
 pub mod limits;
 mod message;
 pub mod packet;

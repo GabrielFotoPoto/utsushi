@@ -55,6 +55,10 @@ pub enum ProbeError {
     DimensionOutOfRange,
     /// Une seule des deux dimensions est nulle.
     InvalidDimensions,
+    /// Bloc `avcC` ou SPS H.264 incohérent, tronqué ou illisible.
+    InvalidCodecConfig,
+    /// H.264 dont la chrominance n'est pas du 4:2:0 en 8 bits (4:2:2, 4:4:4, monochrome) : non décodable.
+    UnsupportedChroma,
 }
 
 impl ProbeError {
@@ -83,7 +87,9 @@ impl ProbeError {
             | ProbeError::DuplicateBox
             | ProbeError::ZeroTimescale
             | ProbeError::MissingSampleEntry
+            | ProbeError::InvalidCodecConfig
             | ProbeError::InvalidDimensions => ErrorCode::CorruptMedia,
+            ProbeError::UnsupportedChroma => ErrorCode::UnsupportedChroma,
         }
     }
 }
@@ -113,7 +119,9 @@ impl fmt::Display for ProbeError {
             | ProbeError::DuplicateBox
             | ProbeError::ZeroTimescale
             | ProbeError::MissingSampleEntry
+            | ProbeError::InvalidCodecConfig
             | ProbeError::InvalidDimensions => "ce fichier est abîmé ou incomplet",
+            ProbeError::UnsupportedChroma => "cette chrominance vidéo n'est pas prise en charge",
         };
         f.write_str(text)
     }

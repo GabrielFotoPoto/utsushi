@@ -280,7 +280,24 @@ pub fn parse_avcc(data: &[u8]) -> Result<CodecConfig, Fail> {
     if annexb.is_empty() {
         return Err(Fail::new(ErrorCode::CorruptMedia, "avcC no parameter sets"));
     }
+    reject_undecodable_h264(data)?;
     Ok(CodecConfig { codec: Codec::H264, nal_length_size, parameter_sets_annexb: annexb })
+}
+
+/// Le décodeur H.264 système ne sort que du NV12 (8 bits, 4:2:0) : tout autre flux est refusé avant la création du
+/// décodeur et du pool, d'après le SPS (pas d'après le profil seul). Un SPS illisible est un média corrompu.
+fn reject_undecodable_h264(avcc: &[u8]) -> Result<(), Fail> {
+    let format = utsushi_ipc::h264::avcc_sps_format(avcc)
+        .map_err(|_| Fail::new(ErrorCode::CorruptMedia, "avcC sps unreadable"))?;
+    match format {
+        Some(format) if format.is_high_bit_depth() => {
+            Err(Fail::new(ErrorCode::UnsupportedBitDepth, "avcC bit depth above 8"))
+        }
+        Some(format) if format.chroma_format_idc != 1 => {
+            Err(Fail::new(ErrorCode::UnsupportedChroma, "avcC chroma not 4:2:0"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Analyse un bloc `hvcC` (ISO/IEC 14496-15) et produit les VPS/SPS/PPS en Annex B.

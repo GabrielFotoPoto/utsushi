@@ -49,10 +49,14 @@ pub enum ErrorKind {
     UnsupportedAudioAc3,
     /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, AAC > 2 canaux ; CS5).
     UnsupportedAudio,
+    /// Vidéo de plus de 8 bits (10 bits) : le décodage système ne sort que du NV12 8 bits.
+    UnsupportedBitDepth,
+    /// Vidéo dont la chrominance n'est pas du 4:2:0 (4:2:2, 4:4:4) : même cause.
+    UnsupportedChroma,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 21] = [
+    pub const ALL: [ErrorKind; 23] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -74,6 +78,8 @@ impl ErrorKind {
         ErrorKind::SandboxFolderUnreadable,
         ErrorKind::UnsupportedAudioAc3,
         ErrorKind::UnsupportedAudio,
+        ErrorKind::UnsupportedBitDepth,
+        ErrorKind::UnsupportedChroma,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -101,6 +107,8 @@ impl ErrorKind {
             ErrorKind::SandboxFolderUnreadable => "sandbox-folder-unreadable",
             ErrorKind::UnsupportedAudioAc3 => "unsupported-audio-dolby",
             ErrorKind::UnsupportedAudio => "unsupported-audio",
+            ErrorKind::UnsupportedBitDepth => "unsupported-bit-depth",
+            ErrorKind::UnsupportedChroma => "unsupported-chroma",
         }
     }
 
@@ -188,6 +196,14 @@ impl ErrorKind {
                 "Format audio non pris en charge",
                 "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo.",
             ),
+            ErrorKind::UnsupportedBitDepth => (
+                "Vidéo 10 bits non prise en charge",
+                "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre.",
+            ),
+            ErrorKind::UnsupportedChroma => (
+                "Chrominance vidéo non prise en charge",
+                "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre.",
+            ),
         }
     }
 }
@@ -268,6 +284,11 @@ mod tests {
                     .replace("E-AC-3", "")
                     .replace("AC-3", "")
                     .replace("MP3", "")
+                    .replace("10 bits", "")
+                    .replace("8 bits", "")
+                    .replace("4:2:0", "")
+                    .replace("4:2:2", "")
+                    .replace("4:4:4", "")
                     .chars()
                     .any(|c| c.is_ascii_digit()),
                 "{text}"

@@ -74,6 +74,12 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::DecoderFailed => "Le décodeur système n'a pas pu traiter ce flux.",
         ErrorCode::UnsupportedAudioAc3 => "Cette version ne décode pas encore les pistes audio AC-3 et E-AC-3.",
         ErrorCode::UnsupportedAudio => "Ce format audio n'est pas pris en charge par cette version.",
+        ErrorCode::UnsupportedBitDepth => {
+            "Les vidéos de plus de 8 bits ne sont pas prises en charge par cette version."
+        }
+        ErrorCode::UnsupportedChroma => {
+            "Cette chrominance vidéo (hors 4:2:0) n'est pas prise en charge par cette version."
+        }
     }
 }
 

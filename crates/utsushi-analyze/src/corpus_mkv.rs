@@ -275,10 +275,57 @@ pub fn build_reference_mkv(
     out
 }
 
+/// `avcC` fictif d'un H.264 High 8 bits en 4:2:0 : un vrai SPS (que la sonde lit), un PPS minimal.
+pub fn avcc_high_8_bit() -> Vec<u8> {
+    let sps: [u8; 27] = [
+        0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04,
+        0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C, 0x60, 0xC6, 0x58,
+    ];
+    let mut avcc = vec![0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, sps.len() as u8];
+    avcc.extend_from_slice(&sps);
+    avcc.extend_from_slice(&[0x01, 0x00, 0x02, 0x68, 0xEE]);
+    avcc
+}
+
+/// `avcC` fictif dont le SPS annonce `profile_idc`, `chroma_format_idc` et les profondeurs de bits (moins 8) :
+/// de quoi fabriquer des H.264 High 10 ou 4:2:2 sans média réel. Les profils sans champs de chrominance les ignorent.
+pub fn avcc_synthetic(profile_idc: u8, chroma_format_idc: u32, luma_minus8: u32, chroma_minus8: u32) -> Vec<u8> {
+    let mut bits: Vec<bool> = Vec::new();
+    let mut put = |value: u32, count: u32| (0..count).rev().for_each(|i| bits.push((value >> i) & 1 == 1));
+    let put_ue = |put: &mut dyn FnMut(u32, u32), value: u32| {
+        let v = value + 1;
+        let len = 32 - v.leading_zeros();
+        put(0, len - 1);
+        put(v, len);
+    };
+    put(u32::from(profile_idc), 8);
+    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        put(0x0028, 16);
+        put_ue(&mut put, 0);
+        put_ue(&mut put, chroma_format_idc);
+        if chroma_format_idc == 3 {
+            put(0, 1);
+        }
+        put_ue(&mut put, luma_minus8);
+        put_ue(&mut put, chroma_minus8);
+        put_ue(&mut put, 4);
+    }
+    put(1, 1);
+    while !bits.len().is_multiple_of(8) {
+        bits.push(false);
+    }
+    let mut sps = vec![0x67];
+    sps.extend(bits.chunks(8).map(|c| c.iter().fold(0u8, |acc, b| (acc << 1) | u8::from(*b))));
+    let mut avcc = vec![0x01, profile_idc, 0x00, 0x28, 0xFF, 0xE1];
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.extend_from_slice(&[0x01, 0x00, 0x02, 0x68, 0xEE]);
+    avcc
+}
+
 /// Fichier de référence `ZZ-TEST-1080p.mkv` en H.264.
 pub fn reference_mkv_h264() -> Vec<u8> {
-    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x02, 0x68, 0xEE];
-    build_reference_mkv("V_MPEG4/ISO/AVC", &avcc, None, &[], None)
+    build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[], None)
 }
 
 /// Fichier de référence `ZZ-TEST-1080p-hevc.mkv` en HEVC.
@@ -289,14 +336,14 @@ pub fn reference_mkv_hevc() -> Vec<u8> {
 
 /// Fichier de référence avec `header stripping` de 4 octets (`00 00 00 01`).
 pub fn reference_mkv_header_strip() -> Vec<u8> {
-    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF];
+    let avcc = avcc_high_8_bit();
     build_reference_mkv("V_MPEG4/ISO/AVC", &avcc, Some(&[0x00, 0x00, 0x00, 0x01]), &[], None)
 }
 
 /// Fichier de référence avec pièces jointes (`Attachments`, police factice) et piste sous-titres ASS (CF2c-3).
 /// Renvoie `(octets_mkv, plage_corps_attachments)`.
 pub fn reference_mkv_with_attachments_and_ass() -> (Vec<u8>, std::ops::Range<u64>) {
-    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF];
+    let avcc = avcc_high_8_bit();
     // Piste sous-titres ASS (track 2)
     let mut ass_body = Vec::new();
     ass_body.extend_from_slice(&ebml_uint(0xD7, 2));
