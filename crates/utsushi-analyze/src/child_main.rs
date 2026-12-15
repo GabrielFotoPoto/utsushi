@@ -23,11 +23,22 @@ fn main() -> std::process::ExitCode {
     if child_side::restrict_dll_search().is_err() {
         return ExitCode::from(4);
     }
-    if std::env::args_os().nth(1).is_some() {
-        return ExitCode::from(2);
-    }
-    let served =
-        utsushi_analyze::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), child_side::take_handed_file);
+    let mut args = std::env::args_os().skip(1);
+    let demux_stream = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--demux-stream" => true,
+        _ => return ExitCode::from(2),
+    };
+    let served = if demux_stream {
+        utsushi_analyze::serve_demux_stdio(
+            io::stdin(),
+            io::stdout().lock(),
+            utsushi_analyze::DemuxStreamConfig::default(),
+            child_side::take_handed_file,
+        )
+    } else {
+        utsushi_analyze::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), child_side::take_handed_file)
+    };
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(3),

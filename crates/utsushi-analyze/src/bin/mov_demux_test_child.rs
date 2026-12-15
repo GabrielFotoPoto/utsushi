@@ -80,15 +80,19 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let mut args = std::env::args().skip(1);
-    let (Some(mode), None) = (args.next(), args.next()) else {
+    let Some(mode) = args.next() else {
         return ExitCode::from(2);
     };
+    let extra = args.next();
+    if args.next().is_some() {
+        return ExitCode::from(2);
+    }
 
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
     match mode.as_str() {
-        "--block-in-serve" => {
+        "--block-in-serve" if extra.is_none() => {
             let served = serve(&mut stdin, &mut stdout, |handle| {
                 let file = child_side::take_handed_file(handle)?;
                 Ok(BlockAfterRewind { inner: file, rewound: false })
@@ -98,7 +102,7 @@ fn main() -> std::process::ExitCode {
                 Err(_) => ExitCode::from(3),
             }
         }
-        "--signal-and-block" => {
+        "--signal-and-block" if extra.is_none() => {
             let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
                 return ExitCode::from(3);
             };
@@ -132,6 +136,25 @@ fn main() -> std::process::ExitCode {
             // Entre dans le 3e paquet : ArmedBlockingReader::read() émet Probe puis bloque jusqu'à stop().
             let _ = demux.next_packet();
             ExitCode::from(3)
+        }
+        "--check-confinement" => {
+            let Some(disk_path) = extra else {
+                return ExitCode::from(2);
+            };
+            // Vérifie que l'OS bloque l'accès disque par chemin (CD2) et la connexion réseau (C18 / CD4, WSAEACCES=10013)
+            // dans l'AppContainer `utsushi.analyze`, avant de servir la sonde par poignée seule.
+            if File::open(&disk_path).is_ok() {
+                return ExitCode::from(5);
+            }
+            match std::net::TcpStream::connect("192.0.2.1:80") {
+                Err(err) if err.raw_os_error() == Some(10013) => {}
+                _ => return ExitCode::from(6),
+            }
+            let served = serve(&mut stdin, &mut stdout, child_side::take_handed_file);
+            match served {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(3),
+            }
         }
         _ => ExitCode::from(2),
     }

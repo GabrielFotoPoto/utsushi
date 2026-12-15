@@ -1,0 +1,646 @@
+//! Tests d'acceptation du sous-lot F.2d.1 (CF2d.1-1 et CF2d.1-2) :
+//! - sonde MKV complète (`ProbeInfo` avec `video`, `duration_ms`, `tracks`) ;
+//! - mode démultiplexage continu MOV et MKV sur le canal de paquets v1 (`StreamInit`, `VideoPacket`,
+//!   `Eos`, `Cancel`) avec contre-pression `Credit` (<= 64 trames / <= 32 Mio) et `Seek` à 5 s ;
+//! - fichiers hostiles (`ZZ-TEST-hostile.mkv`, `ZZ-TEST-frag.mov`) et confinement AppContainer `utsushi.analyze`.
+//!
+//! Données fictives uniquement (`ZZ-TEST-*`).
+
+use std::io::{self, Cursor, Write};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use utsushi_analyze::corpus_mkv::{
+    SynthVideoTrack, ebml_elem, ebml_elem_declared_size, ebml_header, ebml_uint, make_block_payload, make_info,
+    make_video_track_entry, reference_mkv_h264, reference_mkv_hevc, reference_mkv_with_attachments_and_ass,
+};
+use utsushi_analyze::corpus_mov::{fragmented_mov_moof, reference_mov_h264, reference_mov_hevc};
+use utsushi_analyze::{DemuxStreamConfig, probe, serve_demux_stdio, serve_demux_stream};
+use utsushi_ipc::packet::{
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketMessage, PacketSession, read_packet_message,
+    write_packet_message,
+};
+use utsushi_ipc::{Codec, Container, ErrorCode, Message, Role, SeekMode, TrackKind, read_message, write_message};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Construit un MKV hostile dont le premier bloc vidéo est normal mais le deuxième bloc utilise du lacing vidéo.
+fn hostile_mkv_mid_stream_lacing() -> Vec<u8> {
+    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x02, 0x68, 0xEE];
+    let info = make_info(1_000_000, 4_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &avcc,
+            width: 1920,
+            height: 1080,
+            content_encodings: None,
+        }),
+    );
+    let mut cbody = Vec::new();
+    cbody.extend_from_slice(&ebml_uint(0xE7, 0));
+    // Bloc 1 : image clé valide sans lacing.
+    cbody.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0x01, 0x02, 0x03])));
+    // Bloc 2 : lacing Xiph (bits 1..2 = 0x02) sur piste vidéo -> doit être refusé en cours de flux.
+    cbody.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 40, 0x02, &[0x01, 0x02, 0x41, 0x01, 0x41, 0x02])));
+    let cluster = ebml_elem(0x1F43_B675, &cbody);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    seg_body.extend_from_slice(&cluster);
+
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &seg_body));
+    out
+}
+
+/// Construit un MKV hostile avec une taille d'élément EBML falsifiée (10 Gio).
+fn hostile_mkv_forged_ebml_size() -> Vec<u8> {
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem_declared_size(0x1853_8067, 10 * 1024 * 1024 * 1024, &[0u8; 16]));
+    out
+}
+
+/// Construit un MKV hostile avec un `Cluster` de taille inconnue suivi de données.
+fn hostile_mkv_unknown_cluster_with_trailing_data() -> Vec<u8> {
+    let mut seg_body = Vec::new();
+    // Cluster (0x1F43B675) de taille inconnue (0xFF) suivi de données dans le Segment.
+    seg_body.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00]);
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &seg_body));
+    out
+}
+
+// --- CF2d.1-1 : Sonde MKV complète ------------------------------------------------------------------
+
+#[test]
+fn cf2d1_1_probe_mkv_h264_and_hevc_returns_complete_probe_info() {
+    for (name, bytes, expected_codec) in [
+        ("ZZ-TEST-1080p.mkv", reference_mkv_h264(), Codec::H264),
+        ("ZZ-TEST-1080p-hevc.mkv", reference_mkv_hevc(), Codec::Hevc),
+    ] {
+        let info = probe(Cursor::new(bytes)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(info.container, Container::Mkv, "{name}");
+        assert_eq!(info.duration_ms, 8_000, "{name}");
+        let video = info.video.as_ref().expect("video info presente pour MKV");
+        assert_eq!(video.codec, expected_codec, "{name}");
+        assert_eq!(video.width, 1920, "{name}");
+        assert_eq!(video.height, 1080, "{name}");
+        assert!(!info.tracks.is_empty(), "{name}: pistes renseignees");
+        assert_eq!(info.tracks[0].kind, TrackKind::Video, "{name}");
+        Message::Probe(info).validate().expect("ProbeInfo valide au contrat IPC");
+    }
+
+    // MKV multi-pistes (vidéo H.264 + sous-titres ASS) : les 2 pistes apparaissent dans `tracks`.
+    let (mkv_multi, _) = reference_mkv_with_attachments_and_ass();
+    let info = probe(Cursor::new(mkv_multi)).expect("probe MKV multi-pistes");
+    assert_eq!(info.container, Container::Mkv);
+    assert_eq!(info.tracks.len(), 2);
+    assert_eq!(info.tracks[0].kind, TrackKind::Video);
+    assert_eq!(info.tracks[1].kind, TrackKind::Subtitle);
+}
+
+// --- CF2d.1-1 : Démultiplexage continu MOV et MKV sur le canal de paquets v1 ------------------------
+
+fn run_continuous_demux_and_seek(
+    name: &str,
+    file_bytes: Vec<u8>,
+    expected_container: Container,
+    expected_codec: Codec,
+) {
+    let (ctrl_in_r, mut ctrl_in_w) = io::pipe().expect("pipe ctrl_in");
+    let (mut ctrl_out_r, ctrl_out_w) = io::pipe().expect("pipe ctrl_out");
+    let (pkt_in_r, mut pkt_in_w) = io::pipe().expect("pipe pkt_in");
+    let (mut pkt_out_r, pkt_out_w) = io::pipe().expect("pipe pkt_out");
+
+    let handle = thread::spawn(move || {
+        serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, pkt_out_w, DemuxStreamConfig::default(), |_| {
+            Ok(Cursor::new(file_bytes))
+        })
+    });
+
+    // Poignée de main contrôle v3 + Open.
+    write_message(&mut ctrl_in_w, &Message::Hello { role: Role::Main }).expect("Hello main");
+    ctrl_in_w.flush().expect("flush");
+    assert_eq!(read_message(&mut ctrl_out_r).expect("Hello analyze"), Some(Message::Hello { role: Role::Analyze }));
+
+    write_message(&mut ctrl_in_w, &Message::Open { epoch: 1, file_handle: 42, start_us: 0 }).expect("Open");
+    ctrl_in_w.flush().expect("flush");
+    let probe_msg = read_message(&mut ctrl_out_r).expect("Probe").expect("Some Probe");
+    let Message::Probe(info) = probe_msg else {
+        panic!("{name}: attendu Probe, recu {probe_msg:?}");
+    };
+    assert_eq!(info.container, expected_container, "{name}");
+    assert_eq!(info.video.as_ref().map(|v| v.codec), Some(expected_codec), "{name}");
+    assert!(info.duration_ms >= 8_000, "{name}: duree {}", info.duration_ms);
+
+    // Lecture du canal de paquets v1 : époque 1 jusqu'à Eos, en rendant des crédits.
+    let mut session = PacketSession::new();
+    let hello = read_packet_message(&mut pkt_out_r).expect("pkt hello").expect("Some hello");
+    session.receive(&hello).expect("session hello");
+    assert_eq!(hello, PacketMessage::Hello { role: Role::Analyze }, "{name}");
+
+    let init1 = read_packet_message(&mut pkt_out_r).expect("StreamInit 1").expect("Some init1");
+    session.receive(&init1).expect("session init1");
+    let init1_bytes = init1.queued_bytes();
+    assert!(
+        matches!(&init1, PacketMessage::StreamInit(s) if s.epoch == 1 && s.codec == expected_codec && s.width == 1920 && s.height == 1080),
+        "{name}: {init1:?}"
+    );
+    // Rend le crédit de Hello + StreamInit.
+    write_packet_message(
+        &mut pkt_in_w,
+        &PacketMessage::Credit { epoch: 1, packets: 2, bytes: init1_bytes.max(1) as u32 },
+    )
+    .expect("credit init1");
+    pkt_in_w.flush().expect("flush credit");
+
+    let mut epoch1_packets = 0usize;
+    loop {
+        let msg = read_packet_message(&mut pkt_out_r).expect("pkt epoch1").expect("Some pkt");
+        session.receive(&msg).expect("session epoch1");
+        let bytes = msg.queued_bytes();
+        match msg {
+            PacketMessage::VideoPacket(pkt) => {
+                assert_eq!(pkt.epoch, 1, "{name}");
+                epoch1_packets += 1;
+                write_packet_message(
+                    &mut pkt_in_w,
+                    &PacketMessage::Credit { epoch: 1, packets: 1, bytes: bytes.max(1) as u32 },
+                )
+                .expect("credit pkt");
+                pkt_in_w.flush().expect("flush credit");
+            }
+            PacketMessage::Eos { epoch } => {
+                assert_eq!(epoch, 1, "{name}");
+                write_packet_message(&mut pkt_in_w, &PacketMessage::Credit { epoch: 1, packets: 1, bytes: 1 })
+                    .expect("credit eos");
+                pkt_in_w.flush().expect("flush credit");
+                break;
+            }
+            other => panic!("{name}: message inattendu en epoque 1: {other:?}"),
+        }
+    }
+    assert!(epoch1_packets >= 12, "{name}: attendu >= 12 paquets en epoque 1, eu {epoch1_packets}");
+
+    // Seek à 5 s -> époque 2.
+    write_message(&mut ctrl_in_w, &Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 5_000_000 })
+        .expect("Seek 5s");
+    ctrl_in_w.flush().expect("flush seek");
+
+    let init2 = read_packet_message(&mut pkt_out_r).expect("StreamInit 2").expect("Some init2");
+    session.receive(&init2).expect("session init2");
+    let init2_bytes = init2.queued_bytes();
+    assert!(matches!(&init2, PacketMessage::StreamInit(s) if s.epoch == 2), "{name}: {init2:?}");
+    write_packet_message(
+        &mut pkt_in_w,
+        &PacketMessage::Credit { epoch: 2, packets: 1, bytes: init2_bytes.max(1) as u32 },
+    )
+    .expect("credit init2");
+    pkt_in_w.flush().expect("flush credit");
+
+    let mut epoch2_packets = 0usize;
+    loop {
+        let msg = read_packet_message(&mut pkt_out_r).expect("pkt epoch2").expect("Some pkt");
+        session.receive(&msg).expect("session epoch2");
+        let bytes = msg.queued_bytes();
+        match msg {
+            PacketMessage::VideoPacket(pkt) => {
+                assert_eq!(pkt.epoch, 2, "{name}");
+                if epoch2_packets == 0 {
+                    assert!(pkt.discontinuity, "{name}: premier paquet apres Seek doit avoir discontinuity=true");
+                    assert!(pkt.is_keyframe, "{name}: premier paquet apres Seek doit avoir is_keyframe=true");
+                    assert!(pkt.pts_us <= 5_000_000, "{name}: keyframe <= 5s, eu {}", pkt.pts_us);
+                }
+                epoch2_packets += 1;
+                write_packet_message(
+                    &mut pkt_in_w,
+                    &PacketMessage::Credit { epoch: 2, packets: 1, bytes: bytes.max(1) as u32 },
+                )
+                .expect("credit pkt2");
+                pkt_in_w.flush().expect("flush credit");
+            }
+            PacketMessage::Eos { epoch } => {
+                assert_eq!(epoch, 2, "{name}");
+                break;
+            }
+            other => panic!("{name}: message inattendu en epoque 2: {other:?}"),
+        }
+    }
+    assert!(epoch2_packets > 0 && epoch2_packets < epoch1_packets, "{name}: seek doit sauter des paquets");
+
+    // Arrêt propre par fermeture du tube de contrôle -> Cancel { epoch: 2 }.
+    drop(ctrl_in_w);
+    let cancel = read_packet_message(&mut pkt_out_r).expect("Cancel").expect("Some Cancel");
+    session.receive(&cancel).expect("session cancel");
+    assert_eq!(cancel, PacketMessage::Cancel { epoch: 2 }, "{name}");
+
+    drop(pkt_in_w);
+    drop(pkt_out_r);
+    drop(ctrl_out_r);
+    let res = handle.join().expect("thread demux");
+    assert!(res.is_ok(), "{name}: {res:?}");
+}
+
+#[test]
+fn cf2d1_1_continuous_demux_mkv_and_mov_h264_hevc_with_seek() {
+    run_continuous_demux_and_seek("ZZ-TEST-1080p.mkv", reference_mkv_h264(), Container::Mkv, Codec::H264);
+    run_continuous_demux_and_seek("ZZ-TEST-1080p-hevc.mkv", reference_mkv_hevc(), Container::Mkv, Codec::Hevc);
+    run_continuous_demux_and_seek("ZZ-TEST-1080p.mov", reference_mov_h264(), Container::Mov, Codec::H264);
+    run_continuous_demux_and_seek("ZZ-TEST-1080p-hevc.mov", reference_mov_hevc(), Container::Mov, Codec::Hevc);
+}
+
+#[test]
+fn cf2d1_1_credit_backpressure_blocks_at_window_limit_and_resumes_on_credit() {
+    // Flux MOV de 300 paquets (> MAX_PACKET_QUEUE_ITEMS = 64) sans aucun Credit au départ :
+    // le producteur ne doit jamais dépasser 64 trames ni 32 Mio en vol, puis reprendre dès qu'un Credit arrive.
+    let (ctrl_in_r, mut ctrl_in_w) = io::pipe().expect("pipe ctrl_in");
+    let (mut ctrl_out_r, ctrl_out_w) = io::pipe().expect("pipe ctrl_out");
+    let (pkt_in_r, mut pkt_in_w) = io::pipe().expect("pipe pkt_in");
+    let (mut pkt_out_r, pkt_out_w) = io::pipe().expect("pipe pkt_out");
+
+    let handle = thread::spawn(move || {
+        serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, pkt_out_w, DemuxStreamConfig::default(), |_| {
+            Ok(Cursor::new(reference_mov_h264()))
+        })
+    });
+
+    write_message(&mut ctrl_in_w, &Message::Hello { role: Role::Main }).expect("Hello");
+    ctrl_in_w.flush().expect("flush");
+    assert_eq!(read_message(&mut ctrl_out_r).expect("Hello analyze"), Some(Message::Hello { role: Role::Analyze }));
+    write_message(&mut ctrl_in_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect("Open");
+    ctrl_in_w.flush().expect("flush");
+    assert!(matches!(read_message(&mut ctrl_out_r).expect("Probe"), Some(Message::Probe(_))));
+
+    // Thread lecteur des paquets pour mesurer exactement combien de trames arrivent sans Credit.
+    let (tx, rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        while let Ok(Some(msg)) = read_packet_message(&mut pkt_out_r) {
+            if tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut received = 0usize;
+    let mut queued_bytes = 0usize;
+    for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+        let msg = rx.recv_timeout(WAIT).expect("trame dans la fenetre initiale");
+        received += 1;
+        queued_bytes += msg.queued_bytes();
+    }
+    assert_eq!(received, MAX_PACKET_QUEUE_ITEMS);
+    assert!(queued_bytes <= MAX_PACKET_QUEUE_BYTES);
+
+    // Sans Credit, aucune 65e trame ne doit arriver.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "le producteur doit bloquer une fois le budget de 64 trames atteint"
+    );
+
+    // Envoie un Credit de 1 paquet : exactement 1 paquet supplémentaire doit arriver.
+    write_packet_message(&mut pkt_in_w, &PacketMessage::Credit { epoch: 1, packets: 1, bytes: 1024 * 1024 })
+        .expect("credit");
+    pkt_in_w.flush().expect("flush");
+    let extra = rx.recv_timeout(WAIT).expect("paquet debloque apres Credit");
+    assert!(matches!(extra, PacketMessage::VideoPacket(_)));
+
+    // Un Seek pendant l'attente de Credit ne doit pas provoquer d'interblocage.
+    write_message(&mut ctrl_in_w, &Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 5_000_000 })
+        .expect("Seek");
+    ctrl_in_w.flush().expect("flush");
+    // Rendre du crédit pour laisser passer le StreamInit de l'époque 2.
+    write_packet_message(&mut pkt_in_w, &PacketMessage::Credit { epoch: 2, packets: 4, bytes: 1024 * 1024 })
+        .expect("credit epoch 2");
+    pkt_in_w.flush().expect("flush");
+    let mut saw_epoch2 = false;
+    while let Ok(msg) = rx.recv_timeout(WAIT) {
+        if matches!(&msg, PacketMessage::StreamInit(s) if s.epoch == 2) {
+            saw_epoch2 = true;
+            break;
+        }
+    }
+    assert!(saw_epoch2, "Seek doit reveiller le producteur bloque sur Credit");
+
+    drop(ctrl_in_w);
+    drop(pkt_in_w);
+    drop(rx);
+    let _ = reader_handle.join();
+    let res = handle.join().expect("thread demux");
+    assert!(res.is_ok(), "{res:?}");
+}
+
+#[test]
+fn cf2d1_1_serve_demux_stdio_multiplexes_credit_and_seek() {
+    let (in_r, mut in_w) = io::pipe().expect("pipe in");
+    let (mut out_r, out_w) = io::pipe().expect("pipe out");
+
+    let handle = thread::spawn(move || {
+        serve_demux_stdio(in_r, out_w, DemuxStreamConfig::default(), |_| Ok(Cursor::new(reference_mkv_h264())))
+    });
+
+    write_message(&mut in_w, &Message::Hello { role: Role::Main }).expect("Hello");
+    in_w.flush().expect("flush");
+    assert_eq!(read_message(&mut out_r).expect("Hello analyze"), Some(Message::Hello { role: Role::Analyze }));
+
+    write_message(&mut in_w, &Message::Open { epoch: 1, file_handle: 9, start_us: 0 }).expect("Open");
+    in_w.flush().expect("flush");
+    let probe_msg = read_message(&mut out_r).expect("Probe").expect("Some Probe");
+    assert!(matches!(probe_msg, Message::Probe(ref p) if p.container == Container::Mkv));
+
+    // La suite sur stdout est du pur PacketMessage v1.
+    let mut session = PacketSession::new();
+    let hello = read_packet_message(&mut out_r).expect("pkt hello").expect("Some");
+    session.receive(&hello).expect("session hello");
+    let init1 = read_packet_message(&mut out_r).expect("init1").expect("Some");
+    session.receive(&init1).expect("session init1");
+    loop {
+        let msg = read_packet_message(&mut out_r).expect("pkt").expect("Some");
+        session.receive(&msg).expect("session");
+        if matches!(msg, PacketMessage::Eos { epoch: 1 }) {
+            break;
+        }
+        write_packet_message(&mut in_w, &PacketMessage::Credit { epoch: 1, packets: 1, bytes: 64 * 1024 })
+            .expect("credit");
+        in_w.flush().expect("flush");
+    }
+
+    // Envoie un Seek v3 sur le même stdin.
+    write_message(&mut in_w, &Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 5_000_000 }).expect("Seek");
+    in_w.flush().expect("flush");
+    let init2 = read_packet_message(&mut out_r).expect("init2").expect("Some");
+    session.receive(&init2).expect("session init2");
+    assert!(matches!(init2, PacketMessage::StreamInit(ref s) if s.epoch == 2));
+    let first_after_seek = read_packet_message(&mut out_r).expect("pkt2").expect("Some");
+    session.receive(&first_after_seek).expect("session pkt2");
+    assert!(matches!(
+        first_after_seek,
+        PacketMessage::VideoPacket(ref p) if p.epoch == 2 && p.discontinuity && p.is_keyframe
+    ));
+
+    drop(in_w);
+    drop(out_r);
+    let _ = handle.join().expect("thread stdio");
+}
+
+// --- CF2d.1-2 : Fichiers hostiles (lacing en cours de flux, EBML falsifié, Cluster inconnu, MOV fragmenté) ---
+
+#[test]
+fn cf2d1_2_hostile_mkv_mid_stream_lacing_emits_typed_error_without_panic() {
+    let (ctrl_in_r, mut ctrl_in_w) = io::pipe().expect("pipe ctrl_in");
+    let (mut ctrl_out_r, ctrl_out_w) = io::pipe().expect("pipe ctrl_out");
+    let (pkt_in_r, _pkt_in_w) = io::pipe().expect("pipe pkt_in");
+    let (mut pkt_out_r, pkt_out_w) = io::pipe().expect("pipe pkt_out");
+
+    let handle = thread::spawn(move || {
+        serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, pkt_out_w, DemuxStreamConfig::default(), |_| {
+            Ok(Cursor::new(hostile_mkv_mid_stream_lacing()))
+        })
+    });
+
+    write_message(&mut ctrl_in_w, &Message::Hello { role: Role::Main }).expect("Hello");
+    ctrl_in_w.flush().expect("flush");
+    assert_eq!(read_message(&mut ctrl_out_r).expect("Hello analyze"), Some(Message::Hello { role: Role::Analyze }));
+    write_message(&mut ctrl_in_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect("Open");
+    ctrl_in_w.flush().expect("flush");
+    assert!(matches!(read_message(&mut ctrl_out_r).expect("Probe"), Some(Message::Probe(_))));
+
+    let mut saw_error = None;
+    while let Ok(Some(msg)) = read_packet_message(&mut pkt_out_r) {
+        if let PacketMessage::Error { code } = msg {
+            saw_error = Some(code);
+            break;
+        }
+    }
+    assert_eq!(saw_error, Some(ErrorCode::UnsupportedFormat));
+
+    drop(ctrl_in_w);
+    drop(pkt_out_r);
+    drop(ctrl_out_r);
+    let res = handle.join().expect("thread hostile");
+    assert!(res.is_ok(), "{res:?}");
+}
+
+#[test]
+fn cf2d1_2_hostile_mkv_and_frag_mov_rejected_with_typed_error_at_probe_or_open() {
+    for (name, bytes, expected_codes) in [
+        (
+            "ZZ-TEST-hostile-ebml-size.mkv",
+            hostile_mkv_forged_ebml_size(),
+            &[ErrorCode::LimitExceeded, ErrorCode::CorruptMedia][..],
+        ),
+        (
+            "ZZ-TEST-hostile-unknown-cluster.mkv",
+            hostile_mkv_unknown_cluster_with_trailing_data(),
+            &[ErrorCode::CorruptMedia][..],
+        ),
+        ("ZZ-TEST-frag.mov", fragmented_mov_moof(), &[ErrorCode::UnsupportedFormat][..]),
+    ] {
+        let (ctrl_in_r, mut ctrl_in_w) = io::pipe().expect("pipe ctrl_in");
+        let (mut ctrl_out_r, ctrl_out_w) = io::pipe().expect("pipe ctrl_out");
+        let (pkt_in_r, _pkt_in_w) = io::pipe().expect("pipe pkt_in");
+        let (_pkt_out_r, pkt_out_w) = io::pipe().expect("pipe pkt_out");
+
+        let handle = thread::spawn(move || {
+            serve_demux_stream(ctrl_in_r, ctrl_out_w, pkt_in_r, pkt_out_w, DemuxStreamConfig::default(), |_| {
+                Ok(Cursor::new(bytes))
+            })
+        });
+
+        write_message(&mut ctrl_in_w, &Message::Hello { role: Role::Main }).expect("Hello");
+        ctrl_in_w.flush().expect("flush");
+        assert_eq!(read_message(&mut ctrl_out_r).expect("Hello analyze"), Some(Message::Hello { role: Role::Analyze }));
+        write_message(&mut ctrl_in_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect("Open");
+        ctrl_in_w.flush().expect("flush");
+
+        let resp = read_message(&mut ctrl_out_r).expect("Error").expect("Some Error");
+        match resp {
+            Message::Error { code } => {
+                assert!(expected_codes.contains(&code), "{name}: code inattendu {code:?}");
+            }
+            other => panic!("{name}: attendu Message::Error, recu {other:?}"),
+        }
+        drop(ctrl_in_w);
+        drop(ctrl_out_r);
+        let res = handle.join().expect("thread");
+        assert!(res.is_ok(), "{name}: {res:?}");
+    }
+}
+
+// --- CF2d.1-1 & CF2d.1-2 : Confinement AppContainer `utsushi.analyze` sur vrai binaire Windows -----
+
+#[cfg(windows)]
+mod windows_appcontainer {
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use utsushi_analyze::corpus_mkv::{reference_mkv_h264, reference_mkv_hevc};
+    use utsushi_analyze::corpus_mov::{fragmented_mov_moof, reference_mov_h264, reference_mov_hevc};
+    use utsushi_ipc::{Codec, Container, ErrorCode, Message, Peer, Role};
+    use utsushi_process::{
+        AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts,
+        ensure_appcontainer_profile, profile_ac_dir,
+    };
+
+    use super::{hostile_mkv_forged_ebml_size, hostile_mkv_unknown_cluster_with_trailing_data};
+
+    const PROC_WAIT: Duration = Duration::from_secs(15);
+
+    fn supervisor() -> &'static Supervisor {
+        static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
+        SUPERVISOR.get_or_init(|| Supervisor::new().expect("job object"))
+    }
+
+    struct StagedBin(PathBuf);
+
+    impl StagedBin {
+        fn stage(tag: &str, src: &str, name: &str) -> Self {
+            let profile = AppContainerProfile::ANALYZE;
+            ensure_appcontainer_profile(&profile).expect("profil analyze");
+            let dir = profile_ac_dir(&profile).expect("AC").join(format!("ZZ-TEST-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("dossier stage");
+            fs::copy(src, dir.join(name)).expect("copie binaire");
+            Self(dir)
+        }
+
+        fn exe(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for StagedBin {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cf2d1_1_and_2_confined_analyze_child_probes_mkv_mov_and_rejects_hostiles() {
+        let staged =
+            StagedBin::stage("f2d1-analyze", env!("CARGO_BIN_EXE_utsushi-analyze-child"), "utsushi-analyze-child.exe");
+        let temp_dir = std::env::temp_dir().join(format!("ZZ-TEST-f2d1-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("temp_dir");
+
+        // 1) Fichiers valides MKV et MOV (H.264 et HEVC) sous AppContainer `utsushi.analyze`.
+        for (fname, bytes, expected_container, expected_codec) in [
+            ("ZZ-TEST-1080p.mkv", reference_mkv_h264(), Container::Mkv, Codec::H264),
+            ("ZZ-TEST-1080p-hevc.mkv", reference_mkv_hevc(), Container::Mkv, Codec::Hevc),
+            ("ZZ-TEST-1080p.mov", reference_mov_h264(), Container::Mov, Codec::H264),
+            ("ZZ-TEST-1080p-hevc.mov", reference_mov_hevc(), Container::Mov, Codec::Hevc),
+        ] {
+            let path = temp_dir.join(fname);
+            fs::write(&path, bytes).expect("write");
+            let file = File::open(&path).expect("open");
+
+            let spec = ChildSpec {
+                exe: staged.exe("utsushi-analyze-child.exe"),
+                args: Vec::new(),
+                work_dir: None,
+                policies: Policies::STRICT,
+                confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+            };
+            let mut child = supervisor().spawn(&spec, Peer::Analyze, Timeouts::default()).expect("spawn");
+            let tok = child.inspect_token().expect("inspect_token");
+            assert!(tok.is_app_container && tok.capability_count == 0 && tok.integrity_rid == 0x1000);
+            assert!(child.matches_profile(&AppContainerProfile::ANALYZE).expect("matches_profile"));
+
+            assert_eq!(child.next_event(PROC_WAIT), Some(Event::Message(Message::Hello { role: Role::Analyze })));
+            child.open(&file, 1, 0).expect("open");
+            match child.next_event(PROC_WAIT) {
+                Some(Event::Message(Message::Probe(info))) => {
+                    assert_eq!(info.container, expected_container, "{fname}");
+                    let v = info.video.expect("video info");
+                    assert_eq!(v.codec, expected_codec, "{fname}");
+                    assert_eq!((v.width, v.height), (1920, 1080), "{fname}");
+                    assert!(info.duration_ms >= 8_000, "{fname}");
+                }
+                other => panic!("{fname}: attendu Probe, recu {other:?}"),
+            }
+            assert_eq!(child.next_event(PROC_WAIT), Some(Event::Failed(Failure::Exited(0))));
+            drop(file);
+        }
+
+        // 2) Fichiers hostiles MKV et MOV sous AppContainer `utsushi.analyze`.
+        for (fname, bytes, allowed_codes) in [
+            ("ZZ-TEST-frag.mov", fragmented_mov_moof(), &[ErrorCode::UnsupportedFormat][..]),
+            (
+                "ZZ-TEST-hostile-ebml.mkv",
+                hostile_mkv_forged_ebml_size(),
+                &[ErrorCode::LimitExceeded, ErrorCode::CorruptMedia][..],
+            ),
+            (
+                "ZZ-TEST-hostile-cluster.mkv",
+                hostile_mkv_unknown_cluster_with_trailing_data(),
+                &[ErrorCode::CorruptMedia][..],
+            ),
+        ] {
+            let path = temp_dir.join(fname);
+            fs::write(&path, bytes).expect("write hostile");
+            let file = File::open(&path).expect("open hostile");
+
+            let spec = ChildSpec {
+                exe: staged.exe("utsushi-analyze-child.exe"),
+                args: Vec::new(),
+                work_dir: None,
+                policies: Policies::STRICT,
+                confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+            };
+            let mut child = supervisor().spawn(&spec, Peer::Analyze, Timeouts::default()).expect("spawn hostile");
+            assert_eq!(child.next_event(PROC_WAIT), Some(Event::Message(Message::Hello { role: Role::Analyze })));
+            child.open(&file, 1, 0).expect("open hostile");
+            match child.next_event(PROC_WAIT) {
+                Some(Event::Failed(Failure::Reported(code))) => {
+                    assert!(allowed_codes.contains(&code), "{fname}: code inattendu {code:?}");
+                }
+                other => panic!("{fname}: attendu Failure::Reported, recu {other:?}"),
+            }
+            drop(file);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn cf2d1_2_appcontainer_analyze_blocks_disk_path_and_network_socket() {
+        // Utilise le binaire de test dédié `mov-demux-test-child` (--probe-confinement) sous AppContainer
+        // `utsushi.analyze` : tente un accès disque par chemin et un socket réseau (C18), et vérifie que
+        // l'OS les bloque tous les deux avant de répondre `Probe`.
+        let staged = StagedBin::stage(
+            "f2d1-confinement",
+            env!("CARGO_BIN_EXE_mov-demux-test-child"),
+            "mov-demux-test-child.exe",
+        );
+        let temp = std::env::temp_dir().join(format!("ZZ-TEST-f2d1-disk-blocked-{}.mkv", std::process::id()));
+        fs::write(&temp, reference_mkv_h264()).expect("write");
+        let file = File::open(&temp).expect("open");
+
+        let spec = ChildSpec {
+            exe: staged.exe("mov-demux-test-child.exe"),
+            args: vec!["--check-confinement".to_owned(), temp.to_string_lossy().into_owned()],
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+        };
+        let mut child = supervisor().spawn(&spec, Peer::Analyze, Timeouts::default()).expect("spawn confinement");
+        assert!(child.matches_profile(&AppContainerProfile::ANALYZE).expect("matches_profile"));
+        assert_eq!(child.next_event(PROC_WAIT), Some(Event::Message(Message::Hello { role: Role::Analyze })));
+        child.open(&file, 1, 0).expect("open");
+        match child.next_event(PROC_WAIT) {
+            Some(Event::Message(Message::Probe(info))) => {
+                assert_eq!(info.container, Container::Mkv);
+            }
+            other => panic!("le confinement OS doit bloquer disque+reseau et laisser passer Probe, recu {other:?}"),
+        }
+        assert_eq!(child.next_event(PROC_WAIT), Some(Event::Failed(Failure::Exited(0))));
+        drop(file);
+        let _ = fs::remove_file(&temp);
+    }
+}
