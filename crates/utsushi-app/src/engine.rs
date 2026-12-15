@@ -2028,5 +2028,61 @@ mod recyclage_fils_tests {
             play_c.packet_channel.as_ref().expect("pair").demux.waits.iter().all(|w| w.is_zero()),
             "aucune fenêtre d'attente arbitraire autorisée"
         );
+
+        // Cas E (CF2d.3-3) : EOF de transport en cours de trame (en-tête ou corps coupé) pendant que
+        // `has_exited()` vaut encore `false` -> `PacketError::Io(UnexpectedEof)` -> sortie sans
+        // `CorruptMedia` -> `ErrorKind::DecoderStopped` ; alors qu'une vraie trame reçue en entier mais
+        // invalide (`PacketError::Truncated`) reste `ErrorKind::Corrupt`.
+        let mut wire = Vec::new();
+        utsushi_ipc::packet::write_packet_message(
+            &mut wire,
+            &utsushi_ipc::packet::PacketMessage::VideoPacket(utsushi_ipc::packet::VideoPacket {
+                epoch: 1,
+                pts_us: 33_333,
+                dts_us: Some(33_333),
+                is_keyframe: true,
+                discontinuity: false,
+                data: vec![0xAA; 32],
+            }),
+        )
+        .expect("encode video packet");
+        let bridge_outcome = |bytes: &[u8]| -> utsushi_process::Failure {
+            match utsushi_ipc::packet::read_packet_message(&mut std::io::Cursor::new(bytes)) {
+                Err(utsushi_ipc::packet::PacketError::Io(
+                    std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof,
+                ))
+                | Err(utsushi_ipc::packet::PacketError::Closed)
+                | Ok(None) => utsushi_process::Failure::Exited(0),
+                Err(err) => utsushi_process::Failure::Reported(err.to_error_code()),
+                Ok(Some(_)) => panic!("trame attendue en erreur"),
+            }
+        };
+        for cut in [2usize, wire.len() / 2] {
+            let mut play_mid_eof = test_play_with_demux(
+                [ChildEvent::Failed(bridge_outcome(&wire[..cut]))],
+                FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+            );
+            let err_mid = play_mid_eof
+                .step_once(&mut renderer, &sink, 5, origin, Duration::ZERO)
+                .expect_err("EOF en cours de trame doit arrêter le lecteur");
+            assert_eq!(
+                err_mid.kind(),
+                ErrorKind::DecoderStopped,
+                "EOF en cours de trame (cut={cut}) avec has_exited()==false doit rendre DecoderStopped"
+            );
+        }
+        let mut invalid_complete = wire.clone();
+        invalid_complete[26..30].copy_from_slice(&64u32.to_le_bytes());
+        let mut play_invalid = test_play_with_demux(
+            [ChildEvent::Failed(bridge_outcome(&invalid_complete))],
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+        );
+        let err_invalid = play_invalid
+            .step_once(&mut renderer, &sink, 6, origin, Duration::ZERO)
+            .expect_err("trame invalide complète doit échouer");
+        assert_eq!(err_invalid.kind(), ErrorKind::Corrupt);
     }
 }

@@ -2393,4 +2393,136 @@ fn cf2d3_3_given_packet_pipe_eof_without_eos_then_bridge_exits_without_corrupt_m
         let res = bridge.join().expect("bridge join");
         assert!(matches!(res, Err(Exit::PrincipalGone)), "Exit::PrincipalGone attendu sur BrokenPipe, reçu {res:?}");
     }
+
+    // Cas 4 : EOF de transport au milieu d'une trame VideoPacket après StreamInit (fermeture du tube
+    // en cours d'écriture par le démultiplexeur tué) -> Exit::PrincipalGone, pas Message::Error.
+    {
+        use std::io::Write as _;
+
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        let _ = pkt_w.flush();
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+
+        // Écrit seulement la moitié d'une trame VideoPacket puis coupe le tube.
+        let mut partial_wire = Vec::new();
+        write_packet_message(&mut partial_wire, &PacketMessage::VideoPacket(track.samples[0].clone())).unwrap();
+        pkt_w.write_all(&partial_wire[..partial_wire.len() / 2]).unwrap();
+        let _ = pkt_w.flush();
+        drop(pkt_w);
+
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            assert!(
+                !matches!(msg, Message::Error { .. }),
+                "EOF au milieu d'une trame ne doit pas émettre Message::Error (reçu {msg:?})"
+            );
+        }
+        let res = bridge.join().expect("bridge join");
+        assert!(
+            matches!(res, Err(Exit::PrincipalGone)),
+            "Exit::PrincipalGone attendu sur EOF en cours de trame, reçu {res:?}"
+        );
+    }
+
+    // Cas 5 (contrôle négatif) : trame complète mais structurellement invalide après StreamInit
+    // -> le pont doit bien émettre Message::Error { code: CorruptMedia }.
+    {
+        use std::io::Write as _;
+
+        let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 10);
+        let track = extract_mp4_video_track(&video(spec), Codec::H264, 1, false);
+
+        let (ctrl_r, mut ctrl_w) = std::io::pipe().expect("ctrl pipe");
+        let (mut reply_r, mut reply_w) = std::io::pipe().expect("reply pipe");
+        let (pkt_r, mut pkt_w) = std::io::pipe().expect("pkt pipe");
+
+        let bridge = thread::spawn(move || {
+            run_bridge_with_channel::<_, std::io::Sink>(
+                BridgeConfig { luid, hevc_store_dir: None },
+                None,
+                ctrl_r,
+                &mut reply_w,
+                pkt_r,
+                None,
+            )
+        });
+
+        write_message(&mut ctrl_w, &Message::Hello { role: Role::Main }).unwrap();
+        assert_eq!(read_message(&mut reply_r).unwrap(), Some(Message::Hello { role: Role::Decode }));
+        write_message(&mut ctrl_w, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).unwrap();
+
+        write_packet_message(&mut pkt_w, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        write_packet_message(
+            &mut pkt_w,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::H264,
+                width: track.width,
+                height: track.height,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: None,
+                rotation: Rotation::Deg0,
+                codec_private: track.codec_private.clone(),
+            }),
+        )
+        .unwrap();
+        let _ = pkt_w.flush();
+        assert!(matches!(read_message(&mut reply_r).unwrap(), Some(Message::PoolInit(_))));
+
+        // Trame complète sur le fil, mais trop courte pour contenir un en-tête VideoPacket.
+        let invalid_payload = [PacketKind::VideoPacket.to_wire(), 0, 0, 0, 1];
+        pkt_w.write_all(&(invalid_payload.len() as u32).to_le_bytes()).unwrap();
+        pkt_w.write_all(&invalid_payload).unwrap();
+        let _ = pkt_w.flush();
+
+        let mut saw_corrupt = false;
+        while let Some(msg) = read_message(&mut reply_r).unwrap() {
+            if matches!(msg, Message::Error { code: ErrorCode::CorruptMedia }) {
+                saw_corrupt = true;
+            }
+        }
+        assert!(saw_corrupt, "une vraie trame invalide complète doit remonter ErrorCode::CorruptMedia");
+        let res = bridge.join().expect("bridge join");
+        assert!(
+            matches!(res, Err(Exit::Failed(ref fail)) if fail.code == ErrorCode::CorruptMedia),
+            "Exit::Failed(CorruptMedia) attendu sur trame invalide, reçu {res:?}"
+        );
+    }
 }

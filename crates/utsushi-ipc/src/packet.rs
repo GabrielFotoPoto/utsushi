@@ -578,7 +578,8 @@ fn read_packet_message_inner(
     while got < header.len() {
         match r.read(&mut header[got..]) {
             Ok(0) if got == 0 => return Ok(None),
-            Ok(0) => return Err(PacketError::Truncated),
+            // EOF de transport en cours de lecture d'en-tête (pair fermé / tué), distinct d'une trame invalide.
+            Ok(0) => return Err(PacketError::Io(io::ErrorKind::UnexpectedEof)),
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(io_error(e)),
@@ -1205,8 +1206,9 @@ impl PacketReceiver {
 }
 
 fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), PacketError> {
-    r.read_exact(buf)
-        .map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { PacketError::Truncated } else { io_error(e) })
+    // Préserve `UnexpectedEof` comme erreur de transport (pair fermé au milieu d'une trame),
+    // sans la confondre avec `PacketError::Truncated` (trame reçue en entier mais incohérente).
+    r.read_exact(buf).map_err(io_error)
 }
 
 fn io_error(e: io::Error) -> PacketError {
