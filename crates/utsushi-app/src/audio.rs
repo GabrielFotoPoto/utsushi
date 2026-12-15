@@ -10,7 +10,7 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -251,6 +251,31 @@ impl AudioOutput for WasapiOutput {
 
 type OpenOutputFn<O> = Box<dyn FnMut() -> Result<O, AudioOutputError> + Send>;
 
+/// Fermeture de démarrage du fils audio réel (`utsushi-audio.exe` + anneau PCM), utilisée par le crochet de test.
+pub type RealAudioStarter = Box<dyn FnOnce() -> Result<(Child, PcmRingReader, u64), ErrorKind> + Send>;
+
+/// État d'ouverture de la sortie audio (WASAPI) sur le pipeline (crochet d'observation de test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioOutputState {
+    /// Ouverture de la sortie audio pas encore tentée.
+    Pending = 0,
+    /// Sortie audio (WASAPI) ouverte et active.
+    Active = 1,
+    /// Aucun périphérique de sortie audio disponible ou ouverture échouée.
+    Unavailable = 2,
+}
+
+impl AudioOutputState {
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Active,
+            2 => Self::Unavailable,
+            _ => Self::Pending,
+        }
+    }
+}
+
 /// Pipeline audio complet attaché à une lecture vidéo (`Play`).
 ///
 /// Son `Drop` arrête systématiquement la sortie WASAPI et le fils `utsushi-audio.exe`
@@ -276,6 +301,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     pending_pos: usize,
     scratch: Vec<f32>,
     blocks_received: u64,
+    output_state: AudioOutputState,
 }
 
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
@@ -348,6 +374,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             pending_pos: 0,
             scratch: Vec::new(),
             blocks_received: 0,
+            output_state: AudioOutputState::Pending,
         }
     }
 
@@ -357,6 +384,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn has_output(&self) -> bool {
         self.output.is_some()
+    }
+
+    pub fn output_state(&self) -> AudioOutputState {
+        self.output_state
     }
 
     pub fn output_frames_played(&self) -> u64 {
@@ -550,12 +581,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     }
                     self.resampler = Some(resampler);
                     self.output = Some(output);
+                    self.output_state = AudioOutputState::Active;
                 }
                 Err(AudioOutputError::DeviceUnavailable) => {
                     // Aucun périphérique de sortie audio disponible (ex. machine sans carte son) :
                     // on laisse le fils audio fonctionner sans crasher ni bloquer la vidéo.
+                    self.output_state = AudioOutputState::Unavailable;
                 }
-                Err(_) => return Err(ErrorKind::AudioStopped),
+                Err(_) => {
+                    self.output_state = AudioOutputState::Unavailable;
+                    return Err(ErrorKind::AudioStopped);
+                }
             }
         }
 
@@ -668,37 +704,37 @@ impl Drop for FinishedGuard {
 }
 
 struct AudioThreadTelemetry {
-    starter_entered: Arc<AtomicBool>,
     blocks_received: Arc<AtomicU64>,
-    output_active: Arc<AtomicBool>,
+    output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
 }
 
 impl AudioThreadTelemetry {
-    fn new(starter_entered: bool) -> Self {
+    fn new() -> Self {
         Self {
-            starter_entered: Arc::new(AtomicBool::new(starter_entered)),
             blocks_received: Arc::new(AtomicU64::new(0)),
-            output_active: Arc::new(AtomicBool::new(false)),
+            output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn clone_handles(&self) -> Self {
         Self {
-            starter_entered: Arc::clone(&self.starter_entered),
             blocks_received: Arc::clone(&self.blocks_received),
-            output_active: Arc::clone(&self.output_active),
+            output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
         }
     }
 
     fn record_pipeline<A: AudioPeer, R: AudioRing, O: AudioOutput>(&self, pipeline: &AudioPipeline<A, R, O>) {
-        self.blocks_received.store(pipeline.blocks_received(), Ordering::Release);
-        if pipeline.has_output() {
-            self.output_active.store(true, Ordering::Release);
+        let state = pipeline.output_state();
+        if state == AudioOutputState::Active {
             self.output_frames_played.store(pipeline.output_frames_played(), Ordering::Release);
         }
+        // Publier `output_state` avant `blocks_received` garantit que tout observateur qui voit
+        // un bloc reçu dispose aussi de l'état résolu de la sortie WASAPI.
+        self.output_state.store(state as u8, Ordering::Release);
+        self.blocks_received.store(pipeline.blocks_received(), Ordering::Release);
     }
 }
 
@@ -724,23 +760,40 @@ impl AudioThread {
         start_us: i64,
         paused: bool,
     ) -> Result<Self, ErrorKind> {
+        Self::spawn_with_starter_hook(supervisor, audio_exe, timeouts, file, start_us, paused, |starter| starter())
+    }
+
+    /// Comme [`Self::spawn`], en permettant d'envelopper le `starter` réel (crochet de test).
+    pub fn spawn_with_starter_hook<W>(
+        supervisor: Arc<Supervisor>,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+        wrap_starter: W,
+    ) -> Result<Self, ErrorKind>
+    where
+        W: FnOnce(RealAudioStarter) -> Result<(Child, PcmRingReader, u64), ErrorKind> + Send + 'static,
+    {
         let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
         let stop_gate = Arc::new(StopGate::new());
         let output_stop = Arc::clone(&stop_gate);
+        let real_starter: RealAudioStarter = Box::new(move || {
+            let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
+            let spec = audio_child_spec(audio_exe);
+            let (child, expected_handle) = supervisor
+                .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
+                .map_err(|e| audio_spawn_error_kind(&e))?;
+            Ok((child, ring, expected_handle))
+        });
         Self::spawn_inner(
             cloned_file,
             start_us,
             paused,
             stop_gate,
             Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
-            move || {
-                let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
-                let spec = audio_child_spec(audio_exe);
-                let (child, expected_handle) = supervisor
-                    .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-                    .map_err(|e| audio_spawn_error_kind(&e))?;
-                Ok((child, ring, expected_handle))
-            },
+            move || wrap_starter(real_starter),
         )
     }
 
@@ -761,7 +814,7 @@ impl AudioThread {
     {
         let stop_gate = Arc::new(StopGate::new());
         let finished_flag = Arc::new(AtomicBool::new(false));
-        let telemetry = AudioThreadTelemetry::new(true);
+        let telemetry = AudioThreadTelemetry::new();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
         let thread_stop = Arc::clone(&stop_gate);
@@ -824,7 +877,7 @@ impl AudioThread {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
         let finished_flag = Arc::new(AtomicBool::new(false));
-        let telemetry = AudioThreadTelemetry::new(false);
+        let telemetry = AudioThreadTelemetry::new();
         let thread_stop = Arc::clone(&stop_gate);
         let thread_finished = Arc::clone(&finished_flag);
         let thread_telemetry = telemetry.clone_handles();
@@ -842,7 +895,6 @@ impl AudioThread {
                     if thread_stop.is_stopped() {
                         return;
                     }
-                    thread_telemetry.starter_entered.store(true, Ordering::Release);
                     let (mut child, ring, expected_handle) = match starter() {
                         Ok(parts) => parts,
                         Err(kind) => {
@@ -883,19 +935,14 @@ impl AudioThread {
         Arc::clone(&self.finished_flag)
     }
 
-    /// Signal passant à `true` juste avant l'appel effectif à `starter()` dans le fil de pilotage.
-    pub fn starter_entered(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.telemetry.starter_entered)
-    }
-
     /// Nombre de blocs PCM validés reçus par le pipeline dans le fil de pilotage.
     pub fn blocks_received(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.telemetry.blocks_received)
     }
 
-    /// Signal passant à `true` dès qu'une sortie audio (WASAPI) est ouverte sur le pipeline.
-    pub fn output_active(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.telemetry.output_active)
+    /// État d'ouverture de la sortie audio (WASAPI) encodé en [`AudioOutputState`].
+    pub fn output_state(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.telemetry.output_state)
     }
 
     /// Nombre de trames consommées par la sortie audio (WASAPI) observé par le fil de pilotage.
@@ -947,6 +994,7 @@ fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             return;
         }
         if let Err(kind) = pipeline.poll(file) {
+            telemetry.record_pipeline(&pipeline);
             drop(pipeline);
             if !stop_gate.is_stopped() {
                 let _ = notice_tx.send(kind);
