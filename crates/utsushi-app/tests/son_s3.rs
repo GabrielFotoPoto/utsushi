@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use utsushi_app::audio::{AudioControl, AudioPipeline, AudioThread};
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -115,48 +115,65 @@ fn audio_fixture(name: &str) -> PathBuf {
 fn current_handle_count() -> u32 {
     let mut count = 0u32;
     // SAFETY : lecture du compteur de poignées du processus courant.
-    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.is_ok();
-    assert!(ok, "GetProcessHandleCount a échoué");
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.expect("GetProcessHandleCount a échoué");
     count
 }
 
-fn find_pids_by_name(target_exe: &str) -> Vec<u32> {
-    let mut pids = Vec::new();
-    // SAFETY : instantané ToolHelp des processus système, fermé avant retour.
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(h) => h,
-        Err(_) => return pids,
-    };
-    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    // SAFETY : `entry.dwSize` initialisé, `snap` valide.
-    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
-        loop {
-            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-            if name.eq_ignore_ascii_case(target_exe) {
-                pids.push(entry.th32ProcessID);
-            }
-            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
-                break;
+fn find_pids_by_name(target_exe: &str) -> Result<Vec<u32>, windows::core::Error> {
+    struct SnapshotGuard(HANDLE);
+    impl Drop for SnapshotGuard {
+        fn drop(&mut self) {
+            // SAFETY : poignée ouverte par `CreateToolhelp32Snapshot`.
+            unsafe {
+                let _ = CloseHandle(self.0);
             }
         }
     }
-    // SAFETY : poignée ouverte par `CreateToolhelp32Snapshot`.
-    unsafe {
-        let _ = CloseHandle(snap);
+
+    // SAFETY : instantané ToolHelp des processus système, fermé avant retour via `SnapshotGuard`.
+    let snap = SnapshotGuard(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
+    let mut pids = Vec::new();
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY : `entry.dwSize` initialisé, `snap.0` valide.
+    unsafe { Process32FirstW(snap.0, &mut entry) }?;
+    loop {
+        let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        if name.eq_ignore_ascii_case(target_exe) {
+            pids.push(entry.th32ProcessID);
+        }
+        // SAFETY : `entry.dwSize` initialisé, `snap.0` valide.
+        match unsafe { Process32NextW(snap.0, &mut entry) } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+            Err(err) => return Err(err),
+        }
     }
-    pids
+    Ok(pids)
 }
 
-fn wait_no_process(target_exe: &str, timeout: Duration) -> bool {
+fn wait_no_process_with<E, F>(mut enumerate: F, timeout: Duration) -> Result<bool, E>
+where
+    F: FnMut() -> Result<Vec<u32>, E>,
+{
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if find_pids_by_name(target_exe).is_empty() {
-            return true;
+        if enumerate()?.is_empty() {
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    find_pids_by_name(target_exe).is_empty()
+    Ok(enumerate()?.is_empty())
+}
+
+fn wait_no_process(target_exe: &str, timeout: Duration) -> Result<bool, windows::core::Error> {
+    wait_no_process_with(|| find_pids_by_name(target_exe), timeout)
+}
+
+#[test]
+fn given_process_enumeration_error_when_waiting_no_process_then_returns_err() {
+    let res = wait_no_process_with(|| Err("échec ToolHelp simulé"), Duration::from_millis(50));
+    assert!(res.is_err(), "une erreur d'énumération Windows ne doit pas être traitée comme une liste vide");
 }
 
 /// Critère 1 : GIVEN une vraie vidéo H.264 avec piste AAC fictive (`ZZ-TEST-s3-h264-aac.mp4`)
@@ -176,7 +193,10 @@ fn critere_1_given_aac_fixture_when_played_then_confined_audio_child_receives_bl
     }
     assert!(pipeline.blocks_received() > 0, "le fil audio confiné doit recevoir et valider des blocs PCM AAC");
     drop(pipeline);
-    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+        "processus audio survivant"
+    );
 }
 
 /// Critère 2 : GIVEN une vraie vidéo H.264 avec piste AC-3 fictive (`ZZ-TEST-s3-h264-ac3.mkv`)
@@ -204,7 +224,10 @@ fn critere_2_given_ac3_fixture_when_opened_then_unsupported_audio_message_withou
     let err = UserError::new(ErrorKind::UnsupportedAudioAc3);
     assert!(err.title().contains("non pris en charge"), "titre inattendu : {}", err.title());
     drop(pipeline);
-    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+        "processus audio survivant"
+    );
 }
 
 /// Critère 3 : GIVEN la lecture en cours WHEN pause, saut et fermeture THEN le fil audio suit,
@@ -236,7 +259,10 @@ fn critere_3_given_playing_audio_when_pause_seek_close_then_zero_orphans_and_zer
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(pipeline);
-        assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio orphelin");
+        assert!(
+            wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+            "processus audio orphelin"
+        );
     };
 
     // Chauffe (initialisation COM/WASAPI/threads système) avant mesure stricte des poignées.
@@ -269,7 +295,7 @@ fn critere_4_given_killed_audio_child_when_polled_then_fault_is_attributed_to_au
     }
 
     // Tue le processus fils audio de l'extérieur pour simuler un crash.
-    let pids = find_pids_by_name(&staged.file_name);
+    let pids = find_pids_by_name(&staged.file_name).expect("énumération des processus");
     assert!(!pids.is_empty(), "processus {} introuvable", staged.file_name);
     for pid in pids {
         // SAFETY : terminaison volontaire du processus fils de test dédié à ce test.
@@ -294,7 +320,10 @@ fn critere_4_given_killed_audio_child_when_polled_then_fault_is_attributed_to_au
     }
     assert_eq!(reported, Some(ErrorKind::AudioStopped), "la panne doit être attribuée au son");
     drop(pipeline);
-    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+        "processus audio survivant"
+    );
 }
 
 /// GIVEN une lecture audio en cours et un délai de garde court (300 ms)
@@ -339,7 +368,10 @@ fn given_pause_longer_than_watchdog_when_resumed_then_audio_continues_playing() 
     );
 
     drop(pipeline);
-    assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus audio survivant");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+        "processus audio survivant"
+    );
 }
 
 /// Point 1 (#150) : GIVEN un fils audio qui ne répond jamais au `Hello`
@@ -391,7 +423,10 @@ fn given_audio_child_unresponsive_to_hello_when_opened_then_open_returns_fast_an
     }
     assert_eq!(reported, Some(ErrorKind::AudioStopped));
     drop(driver);
-    assert!(wait_no_process(&file_name, Duration::from_secs(5)), "processus silencieux survivant");
+    assert!(
+        wait_no_process(&file_name, Duration::from_secs(5)).expect("énumération des processus"),
+        "processus silencieux survivant"
+    );
 }
 
 /// Point 2 (#150) : GIVEN 10 ouvertures et fermetures rapides en rafale de `AudioThread`
@@ -413,10 +448,15 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
                 .expect("chauffe AudioThread");
         let warmup_finished = warmup.finished_flag();
         let start_deadline = Instant::now() + WAIT;
-        while find_pids_by_name(&staged.file_name).is_empty() && Instant::now() < start_deadline {
+        while find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty()
+            && Instant::now() < start_deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!find_pids_by_name(&staged.file_name).is_empty(), "processus de chauffe non démarré");
+        assert!(
+            !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty(),
+            "processus de chauffe non démarré"
+        );
         let _ = warmup.poll(&file);
         drop(warmup);
         let finish_deadline = Instant::now() + Duration::from_secs(10);
@@ -424,7 +464,10 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(warmup_finished.load(Ordering::Acquire), "fil de pilotage de chauffe toujours actif");
-        assert!(wait_no_process(&staged.file_name, Duration::from_secs(5)), "processus de chauffe survivant");
+        assert!(
+            wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
+            "processus de chauffe survivant"
+        );
     }
     std::thread::sleep(Duration::from_millis(250));
     let baseline = current_handle_count();
@@ -443,7 +486,7 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
         let spawn_deadline = Instant::now() + WAIT;
         let mut saw_new_pid = false;
         while Instant::now() < spawn_deadline {
-            for pid in find_pids_by_name(&staged.file_name) {
+            for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
                 if seen_pids.insert(pid) {
                     saw_new_pid = true;
                 }
@@ -474,7 +517,10 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
     let still_running = finished_flags.iter().filter(|f| !f.load(Ordering::Acquire)).count();
     assert_eq!(still_running, 0, "des fils de pilotage audio ne se sont pas terminés avant le relevé final");
 
-    assert!(wait_no_process(&staged.file_name, Duration::from_secs(10)), "processus audio survivant après rafale");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
+        "processus audio survivant après rafale"
+    );
 
     // Attente bornée que les poignées système finissent de retomber au niveau de départ.
     let deadline = Instant::now() + Duration::from_secs(5);
