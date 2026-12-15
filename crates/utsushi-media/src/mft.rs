@@ -1769,26 +1769,30 @@ mod tests {
     #[test]
     fn query_verified_appx_package_survives_concurrent_runtime_drop() {
         // Non-régression : un thread qui ouvre/ferme `Runtime` (CoInitializeEx/CoUninitialize MTA)
-        // en parallèle de `query_verified_appx_package` ne doit pas détruire le MTA sous `PackageManager`.
-        // Barrière double à chaque itération pour garantir le chevauchement réel des deux threads.
-        let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let drop_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let sb1 = std::sync::Arc::clone(&start_barrier);
-        let db1 = std::sync::Arc::clone(&drop_barrier);
+        // pendant que `query_verified_appx_package` est déjà entré dans `ComMtaGuard` + `PackageManager`
+        // ne doit pas détruire le MTA sous les pieds de l'énumération WinRT.
+        let entered_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let eb1 = std::sync::Arc::clone(&entered_barrier);
+        let db1 = std::sync::Arc::clone(&done_barrier);
         let t1 = std::thread::spawn(move || {
             for _ in 0..8 {
                 let rt = crate::Runtime::start().expect("MF runtime");
-                sb1.wait();
+                // Attend que `t2` soit effectivement entré dans `query_verified_appx_package` avant `drop(rt)`.
+                eb1.wait();
                 drop(rt);
                 db1.wait();
             }
         });
-        let sb2 = std::sync::Arc::clone(&start_barrier);
-        let db2 = std::sync::Arc::clone(&drop_barrier);
+        let eb2 = std::sync::Arc::clone(&entered_barrier);
+        let db2 = std::sync::Arc::clone(&done_barrier);
         let t2 = std::thread::spawn(move || {
+            let fam = ALLOWED_HEVC_APPX_FAMILIES[0];
             for _ in 0..8 {
-                sb2.wait();
-                let _ = ALLOWED_HEVC_APPX_FAMILIES.iter().find_map(|fam| query_verified_appx_package(fam));
+                let eb = std::sync::Arc::clone(&eb2);
+                let _ = utsushi_process::query_verified_appx_package_with_entry_hook(fam, move || {
+                    eb.wait();
+                });
                 db2.wait();
             }
         });

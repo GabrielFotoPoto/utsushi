@@ -255,6 +255,7 @@ impl SeekState {
 
 trait DecodeChild {
     fn source_process(&self) -> SourceProcess<'_>;
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent>;
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError>;
     fn open_pipe_duplex(
         &mut self,
@@ -270,6 +271,10 @@ trait DecodeChild {
 impl DecodeChild for Child {
     fn source_process(&self) -> SourceProcess<'_> {
         SourceProcess::Child(self)
+    }
+
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+        Child::next_event(self, wait)
     }
 
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
@@ -295,6 +300,31 @@ impl DecodeChild for Child {
 
     fn fence_signaled(&mut self, value: u64) {
         Child::fence_signaled(self, value);
+    }
+}
+
+trait DemuxPeer {
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent>;
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError>;
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError>;
+    fn has_exited(&self) -> bool;
+}
+
+impl DemuxPeer for DemuxChild {
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+        DemuxChild::next_event(self, wait)
+    }
+
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
+        DemuxChild::open(self, file, epoch, start_us)
+    }
+
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+        DemuxChild::seek(self, epoch, mode, target_us)
+    }
+
+    fn has_exited(&self) -> bool {
+        DemuxChild::has_exited(self)
     }
 }
 
@@ -335,17 +365,17 @@ impl VideoRenderer for Renderer {
 
 /// Paire confinée (`utsushi-analyze-child --demux-stream` + tube OS duplex direct vers
 /// `utsushi-decode --packet-ipc`) utilisée pour les conteneurs MOV et MKV (F.2d.3, #16).
-struct PacketPair {
-    demux: DemuxChild,
+struct PacketPair<D = DemuxChild> {
+    demux: D,
     /// Extrémité duplex remise à `utsushi-decode` lors de son `Hello`, puis fermée côté principal.
     decode_pipe: Option<DuplexPipeEnd>,
     /// Dossier d'installation AppX HEVC pré-vérifié hors AppContainer (conservé pour le recyclage).
     hevc_store_dir: Option<PathBuf>,
 }
 
-struct Play<C = Child> {
+struct Play<C = Child, D = DemuxChild> {
     child: C,
-    packet_channel: Option<PacketPair>,
+    packet_channel: Option<PacketPair<D>>,
     _file: File,
     /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
     open_start_us: i64,
@@ -661,17 +691,7 @@ impl Worker {
         let (Phase::Playing(play), Some(renderer)) = (phase, renderer.as_mut()) else { return };
         let ready = !play.paused && !play.queue.is_empty();
         let wait = if ready { Duration::from_millis(1) } else { POLL };
-        let result = play
-            .poll_demux()
-            .and_then(|()| match play.child.next_event(wait) {
-                None => Ok(()),
-                Some(ChildEvent::Failed(failure)) => Err(Stop::Kind(map::kind_of_failure(&failure))),
-                Some(ChildEvent::Message(message)) => play.on_message(message, renderer, sink, *serial),
-            })
-            .map(|()| play.confirm_fences(renderer))
-            .and_then(|()| play.present(renderer, sink, *serial, *origin))
-            .and_then(|()| play.release_done(renderer));
-        if let Err(stop) = result {
+        if let Err(stop) = play.step_once(renderer, sink, *serial, *origin, wait) {
             self.fail_play(stop);
         }
     }
@@ -851,7 +871,56 @@ impl From<utsushi_process::SendError> for Stop {
     }
 }
 
-impl<C: DecodeChild> Play<C> {
+impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
+    fn step_once(
+        &mut self,
+        renderer: &mut impl VideoRenderer,
+        sink: &Sink,
+        serial: u32,
+        origin: Instant,
+        wait: Duration,
+    ) -> Result<(), Stop> {
+        self.poll_demux()?;
+        match self.child.next_event(wait) {
+            None => {}
+            Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
+            Some(ChildEvent::Message(message)) => self.on_message(message, renderer, sink, serial)?,
+        }
+        self.confirm_fences(renderer);
+        self.present(renderer, sink, serial, origin)?;
+        self.release_done(renderer)
+    }
+
+    /// Attribue une défaillance remontée par le décodeur en mode paire confinée : si le démultiplexeur
+    /// est mort entre `poll_demux()` et la lecture de contrôle du décodeur, le décodeur a pu lire
+    /// l'EOF du tube v1 et remonter `CorruptMedia` avant que le principal ne consomme la mort du
+    /// démultiplexeur. CF2d.3-3 impose `DecoderStopped` (jamais `Corrupt`), quel que soit l'ordre.
+    fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
+        let Some(pair) = self.packet_channel.as_mut() else {
+            return Stop::Kind(map::kind_of_failure(decode_failure));
+        };
+        let is_corrupt_report =
+            matches!(decode_failure, utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia));
+        let probe_wait = if is_corrupt_report { Duration::from_millis(50) } else { Duration::ZERO };
+        let deadline = Instant::now() + probe_wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match pair.demux.next_event(remaining) {
+                Some(ChildEvent::Failed(demux_failure)) => return Stop::Kind(map::kind_of_failure(&demux_failure)),
+                Some(ChildEvent::Message(Message::Probe(_))) => {}
+                Some(ChildEvent::Message(_)) => return Stop::Kind(ErrorKind::DecoderFault),
+                None => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if pair.demux.has_exited() {
+            return Stop::Kind(ErrorKind::DecoderStopped);
+        }
+        Stop::Kind(map::kind_of_failure(decode_failure))
+    }
+
     /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
     /// envoie `Open` après `Hello`, accepte `Probe`, et remonte immédiatement tout crash/erreur.
     fn poll_demux(&mut self) -> Result<(), Stop> {
@@ -1447,11 +1516,16 @@ mod recyclage_fils_tests {
     #[derive(Default)]
     struct FakeChild {
         sent: Vec<Message>,
+        events: VecDeque<ChildEvent>,
     }
 
     impl DecodeChild for FakeChild {
         fn source_process(&self) -> SourceProcess<'_> {
             SourceProcess::Current
+        }
+
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            self.events.pop_front()
         }
 
         fn open(&mut self, _file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError> {
@@ -1829,5 +1903,107 @@ mod recyclage_fils_tests {
         assert_eq!(spec.args, vec!["--luid", "185cd"]);
         assert_eq!(spec.policies, Policies::STRICT);
         assert_eq!(spec.confinement, Confinement::AppContainer(AppContainerProfile::DECODE));
+    }
+
+    struct FakeDemux {
+        /// Séquence d'événements retournés par `next_event` (`None` simule l'absence d'événement au 1er poll).
+        responses: VecDeque<Option<ChildEvent>>,
+        exited: bool,
+    }
+
+    impl DemuxPeer for FakeDemux {
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            self.responses.pop_front().flatten()
+        }
+
+        fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn seek(&mut self, _epoch: u32, _mode: SeekMode, _target_us: i64) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn has_exited(&self) -> bool {
+            self.exited
+        }
+    }
+
+    fn test_play_with_demux(
+        decode_events: impl IntoIterator<Item = ChildEvent>,
+        demux: FakeDemux,
+    ) -> Play<FakeChild, FakeDemux> {
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        Play {
+            child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
+            packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 10_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek: SeekState::new(),
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            resume_target_us: 0,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: None,
+            sar: None,
+            aspect: (16, 9),
+        }
+    }
+
+    #[test]
+    fn given_demux_crashes_between_polls_and_decode_reports_corrupt_then_engine_attributes_decoder_stopped() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        let origin = Instant::now();
+
+        // Cas A : `poll_demux()` ne voit rien (None), puis le décodeur remonte `CorruptMedia` (EOF du tube),
+        // et le démultiplexeur livre `Failure::Lost` juste après.
+        let mut play_a = test_play_with_demux(
+            [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
+            FakeDemux {
+                responses: VecDeque::from([None, Some(ChildEvent::Failed(utsushi_process::Failure::Lost))]),
+                exited: true,
+            },
+        );
+        let err_a =
+            play_a.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("crash analyze doit échouer");
+        assert_eq!(err_a.kind(), ErrorKind::DecoderStopped);
+
+        // Cas B : `poll_demux()` ne voit rien, le décodeur remonte `CorruptMedia`, et le thread lecteur
+        // du démultiplexeur n'a même pas encore poussé son événement, mais le processus OS est déjà mort.
+        let mut play_b = test_play_with_demux(
+            [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
+            FakeDemux { responses: VecDeque::from([None, None]), exited: true },
+        );
+        let err_b = play_b
+            .step_once(&mut renderer, &sink, 2, origin, Duration::ZERO)
+            .expect_err("crash analyze (processus mort sans event) doit échouer");
+        assert_eq!(err_b.kind(), ErrorKind::DecoderStopped);
+
+        // Cas C (contrôle négatif) : le démultiplexeur est bien vivant ; une vraie erreur `CorruptMedia`
+        // du décodeur reste bien `ErrorKind::Corrupt`.
+        let mut play_c = test_play_with_demux(
+            [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false },
+        );
+        let err_c = play_c
+            .step_once(&mut renderer, &sink, 3, origin, Duration::ZERO)
+            .expect_err("vrai média corrompu doit échouer");
+        assert_eq!(err_c.kind(), ErrorKind::Corrupt);
     }
 }

@@ -339,8 +339,8 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_res
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
     let delta = final_handles.saturating_sub(baseline_handles);
-    assert!(
-        delta <= 4,
+    assert_eq!(
+        delta, 0,
         "CF2d.3-1 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles})"
     );
 }
@@ -440,8 +440,8 @@ fn cf2d3_2_given_mkv_over_handle_recycle_threshold_when_paused_then_recycles_dec
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
     let delta = final_handles.saturating_sub(baseline_handles);
-    assert!(
-        delta <= 4,
+    assert_eq!(
+        delta, 0,
         "CF2d.3-2 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles})"
     );
 }
@@ -508,7 +508,65 @@ fn cf2d3_3_given_analyze_or_decode_killed_mid_playback_then_other_child_cleaned_
     thread::sleep(Duration::from_millis(150));
     let final_handles = current_handle_count();
     let delta = final_handles.saturating_sub(baseline_handles);
-    assert!(delta <= 4, "CF2d.3-3 : fuite de poignées après crashes (avant={baseline_handles}, après={final_handles})");
+    assert_eq!(
+        delta, 0,
+        "CF2d.3-3 : fuite de poignées après crashes (avant={baseline_handles}, après={final_handles})"
+    );
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zero_leak() {
+    let _ = GPU;
+    // Le démultiplexeur (`analyze_exe`) est lisible et le MKV est valide : la sonde initiale réussit,
+    // puis `spawn_packet_pair` crée le tube duplex et lance `utsushi-analyze-child --demux-stream`.
+    // Ensuite `decode_exe` (dans un dossier privé non lisible par AppContainer) échoue au lancement :
+    // le démultiplexeur déjà démarré doit être tué, les tubes fermés, sans repli ni fuite de poignée.
+    let scratch = Scratch::new("ZZ-TEST-cf2d3-3-decode-refuse");
+    let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 60);
+    let (_mov_path, mkv_path) = make_synth_mov_and_mkv(&scratch, spec, "decode-refuse");
+    let private_decode = scratch.copy_of("utsushi-decode.exe", &child_exe("utsushi-decode"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let config = EngineConfig {
+        decode_exe: private_decode,
+        analyze_exe: child_exe("utsushi-analyze-child"),
+        timeouts: Timeouts::default(),
+        color: ColorSetting::Auto,
+        window: None,
+    };
+    let engine = Engine::start(config, move |ev| {
+        let _ = tx.send(ev);
+    })
+    .expect("démarrage moteur");
+
+    // 1er passage (chauffe du Renderer D3D11) : sonde réussit -> demux démarre -> decode refusé.
+    engine.send(Command::Open { path: mkv_path.clone(), serial: 1 });
+    let ev1 = rx.recv_timeout(WAIT).expect("événement d'échec confinement decode (chauffe)");
+    assert!(
+        matches!(ev1, Event::Failed { ref error, serial: 1 } if error.kind == ErrorKind::SandboxFolderUnreadable),
+        "CF2d.3-3 : SandboxFolderUnreadable attendu sur decode après démarrage demux (chauffe), reçu {ev1:?}"
+    );
+    assert!(wait_for_zero_children(Duration::from_secs(5)), "démultiplexeur survivant après refus decode (chauffe)");
+    thread::sleep(Duration::from_millis(150));
+    let baseline_handles = current_handle_count();
+
+    // 2e passage (mesure stricte 0 fuite) : demux démarre -> decode refusé -> demux tué, tubes fermés.
+    engine.send(Command::Open { path: mkv_path, serial: 2 });
+    let ev2 = rx.recv_timeout(WAIT).expect("événement d'échec confinement decode (mesure)");
+    assert!(
+        matches!(ev2, Event::Failed { ref error, serial: 2 } if error.kind == ErrorKind::SandboxFolderUnreadable),
+        "CF2d.3-3 : SandboxFolderUnreadable attendu sur decode après démarrage demux, reçu {ev2:?}"
+    );
+    assert!(wait_for_zero_children(Duration::from_secs(5)), "démultiplexeur survivant après refus decode");
+    thread::sleep(Duration::from_millis(150));
+    let final_handles = current_handle_count();
+    let delta = final_handles.saturating_sub(baseline_handles);
+    assert_eq!(
+        delta, 0,
+        "CF2d.3-3 : fuite de poignées après refus decode post-demux (avant={baseline_handles}, après={final_handles})"
+    );
+    engine.shutdown();
 }
 
 #[test]

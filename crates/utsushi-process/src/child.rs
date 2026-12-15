@@ -201,6 +201,12 @@ impl DemuxChild {
         self.failure.is_none() && !self.stopped
     }
 
+    /// Indique si le processus OS est déjà terminé (même si son événement `Failed` n'a pas encore
+    /// été consommé sur le canal de contrôle).
+    pub fn has_exited(&self) -> bool {
+        !self.is_running() || launch::wait_exited(&self.process, 0)
+    }
+
     pub fn inspect_token(&self) -> io::Result<TokenInfo> {
         launch::inspect_token(&self.process)
     }
@@ -507,6 +513,12 @@ impl Child {
     /// `true` tant que le fils n'a ni échoué ni été arrêté.
     pub fn is_running(&self) -> bool {
         self.failure.is_none() && !self.stopped
+    }
+
+    /// Indique si le processus OS est déjà terminé (même si son événement `Failed` n'a pas encore
+    /// été consommé sur le canal de contrôle).
+    pub fn has_exited(&self) -> bool {
+        !self.is_running() || launch::wait_exited(&self.process, 0)
     }
 
     /// `true` si la poignée OS du processus fils est signalée (fin réelle du processus) avant `wait`.

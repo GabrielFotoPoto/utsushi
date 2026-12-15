@@ -338,13 +338,26 @@ pub fn is_trusted_microsoft_appx(pkg: &VerifiedAppxPackage) -> bool {
 /// Interroge Windows (`PackageManager`) pour vérifier qu'un paquet AppX de cette famille est
 /// réellement installé, signé `Store` ou `System` et édité par Microsoft.
 pub fn query_verified_appx_package(package_family_name: &str) -> Option<VerifiedAppxPackage> {
+    query_verified_appx_package_with_entry_hook(package_family_name, || {})
+}
+
+/// Variante interne permettant aux tests de synchronisation d'observer exactement le moment où
+/// `ComMtaGuard` et `PackageManager` sont entrés avant de poursuivre l'énumération.
+#[doc(hidden)]
+pub fn query_verified_appx_package_with_entry_hook(
+    package_family_name: &str,
+    on_entered: impl FnOnce(),
+) -> Option<VerifiedAppxPackage> {
     if !ALLOWED_HEVC_APPX_FAMILIES.contains(&package_family_name) {
+        on_entered();
         return None;
     }
     // Déclaré avant tout objet WinRT afin que `PackageManager` et ses itérateurs soient libérés
     // avant `CoUninitialize()` (ordre inverse de déclaration).
     let _com = ComMtaGuard::enter();
-    let pm = PackageManager::new().ok()?;
+    let pm = PackageManager::new();
+    on_entered();
+    let pm = pm.ok()?;
     let empty_sid = HSTRING::new();
     let family = HSTRING::from(package_family_name);
     let packages = pm.FindPackagesByUserSecurityIdPackageFamilyName(&empty_sid, &family).ok()?;

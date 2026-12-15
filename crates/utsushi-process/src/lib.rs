@@ -41,7 +41,7 @@ pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profi
 pub use appx::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
-    query_verified_appx_package, query_verified_hevc_appx_package,
+    query_verified_appx_package, query_verified_appx_package_with_entry_hook, query_verified_hevc_appx_package,
 };
 pub use child::{Child, DemuxChild, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
