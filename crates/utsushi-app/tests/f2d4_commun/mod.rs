@@ -279,7 +279,8 @@ where
 }
 
 /// Parse `PROCESS_HANDLE_SNAPSHOT_INFORMATION` depuis un tampon quelconque sans hypothèse d'alignement
-/// (`from_ne_bytes` / `read_unaligned`), en bornant strictement le nombre d'entrées à `returned_len`.
+/// (`from_ne_bytes` / `read_unaligned`), et rejette tout inventaire tronqué où le nombre d'entrées
+/// déclaré dépasse ce que contient `returned_len`.
 pub fn parse_handle_snapshot_entries(buf: &[u8], returned_len: usize) -> Result<Vec<HandleTableEntry>, String> {
     let header_size = 2 * size_of::<usize>();
     if returned_len > buf.len() || returned_len < header_size {
@@ -292,10 +293,14 @@ pub fn parse_handle_snapshot_entries(buf: &[u8], returned_len: usize) -> Result<
     let declared_count = usize::from_ne_bytes(count_bytes);
     let entry_size = size_of::<HandleTableEntry>();
     let max_entries = (returned_len - header_size) / entry_size;
-    let count = declared_count.min(max_entries);
+    if declared_count > max_entries {
+        return Err(format!(
+            "inventaire PROCESS_HANDLE_SNAPSHOT_INFORMATION tronqué (declared_count={declared_count} > max_entries={max_entries}, returned_len={returned_len})"
+        ));
+    }
 
-    let mut entries = Vec::with_capacity(count);
-    for idx in 0..count {
+    let mut entries = Vec::with_capacity(declared_count);
+    for idx in 0..declared_count {
         let offset = header_size + idx * entry_size;
         // SAFETY : `offset + entry_size <= returned_len <= buf.len()` et `read_unaligned` n'exige aucun alignement.
         let entry = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<HandleTableEntry>()) };
@@ -403,31 +408,18 @@ pub fn snapshot_handles() -> Result<BTreeSet<HandleIdentity>, String> {
 }
 
 /// Vérifie l'absence de fuite de poignées entre deux instantanés par identité `(handle, kind)` :
-/// toute poignée nouvelle fait échouer le test sans tolérance, sauf :
-/// - `Thread(ntdll.dll)` : worker attribué de façon fiable au ThreadPool système Windows ;
-/// - `ALPC Port` : suivi par compte sans tolérance (`after_count <= before_count`) au lieu de
-///   l'identité, car le runtime RPC/COM Windows recycle sa connexion ALPC pendant les appels WinRT
-///   de `query_verified_hevc_appx_package` (une poignée fermée et une autre ouverte, delta 0).
-///   Une vraie fuite (ex. proxy COM jamais libéré) fait monter ce compte et reste détectée.
-///   Preuve qu'Utsushi ne crée jamais d'ALPC Port directement :
-///   `rg -n "NtAlpc|AlpcCreate|NtConnectPort|RpcBinding" .` -> 0 occurrence (code de sortie 1).
-///
-/// Tous les autres types de poignées restent suivis par identité, sans tolérance.
+/// toute poignée nouvelle fait échouer le test sans tolérance, y compris `ALPC Port`,
+/// sauf `Thread(ntdll.dll)` (worker attribué de façon fiable au ThreadPool système Windows).
 pub fn check_handle_leak_snapshot(
     before: &BTreeSet<HandleIdentity>,
     after: &BTreeSet<HandleIdentity>,
 ) -> Result<(), String> {
     let mut leaks = Vec::new();
     for h in after.difference(before) {
-        if h.kind.eq_ignore_ascii_case("Thread(ntdll.dll)") || h.kind == "ALPC Port" {
+        if h.kind.eq_ignore_ascii_case("Thread(ntdll.dll)") {
             continue;
         }
         leaks.push(format!("{:#x}:{}", h.handle, h.kind));
-    }
-    let alpc_before = before.iter().filter(|h| h.kind == "ALPC Port").count();
-    let alpc_after = after.iter().filter(|h| h.kind == "ALPC Port").count();
-    if alpc_after > alpc_before {
-        leaks.push(format!("ALPC Port(+{}, avant={alpc_before}, après={alpc_after})", alpc_after - alpc_before));
     }
     if leaks.is_empty() { Ok(()) } else { Err(leaks.join(", ")) }
 }

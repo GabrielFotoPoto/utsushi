@@ -133,12 +133,9 @@ fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_l
 }
 
 #[test]
-fn cf2d4_2_given_handle_identities_when_checking_leaks_then_only_ntdll_thread_and_alpc_rotation_are_allowed() {
-    // Preuve qu'Utsushi ne crée jamais d'ALPC Port directement :
-    // `rg -n "NtAlpc|AlpcCreate|NtConnectPort|RpcBinding" .` -> 0 occurrence (code de sortie 1).
-    // Pour `ALPC Port`, le suivi passe donc au contrôle de compte sans tolérance (`after <= before`)
-    // afin d'accepter la rotation RPC/COM Windows (ex. appels WinRT de `query_verified_hevc_appx_package`)
-    // tout en détectant une fuite réelle (compte en hausse). Tous les autres types restent suivis par identité.
+fn cf2d4_2_given_handle_identities_when_checking_leaks_then_only_ntdll_thread_is_allowed() {
+    // Suivi strict par identité pour tous les types de poignées, y compris `ALPC Port` :
+    // seule l'apparition d'un worker attribué de façon fiable à `ntdll.dll` est admise.
     let set = |pairs: &[(usize, &str)]| -> BTreeSet<HandleIdentity> {
         pairs.iter().map(|(h, k)| HandleIdentity { handle: *h, kind: (*k).to_string() }).collect()
     };
@@ -151,13 +148,15 @@ fn cf2d4_2_given_handle_identities_when_checking_leaks_then_only_ntdll_thread_an
         set(&[(0x10, "File"), (0x20, "Section"), (0x30, "Event"), (0x40, "ALPC Port"), (0x50, "Thread(ntdll.dll)")]);
     assert_eq!(check_handle_leak_snapshot(&base, &with_ntdll_worker), Ok(()));
 
-    // Une simple rotation d'un ALPC Port (0x40 fermé, 0x44 ouvert, compte inchangé 1 -> 1) est admise.
-    let rotated_alpc = set(&[(0x10, "File"), (0x20, "Section"), (0x30, "Event"), (0x44, "ALPC Port")]);
-    assert_eq!(check_handle_leak_snapshot(&base, &rotated_alpc), Ok(()));
-
-    // Une baisse du compte d'ALPC Port (1 -> 0) est admise.
+    // Une baisse du nombre de poignées (fermeture sans ouverture) est admise.
     let fewer_alpc = set(&[(0x10, "File"), (0x20, "Section"), (0x30, "Event")]);
     assert_eq!(check_handle_leak_snapshot(&base, &fewer_alpc), Ok(()));
+
+    // Une rotation d'ALPC Port (0x40 fermé, 0x44 ouvert, compte inchangé 1 -> 1) est rejetée
+    // par le contrôle strict par identité.
+    let rotated_alpc = set(&[(0x10, "File"), (0x20, "Section"), (0x30, "Event"), (0x44, "ALPC Port")]);
+    let err = check_handle_leak_snapshot(&base, &rotated_alpc).unwrap_err();
+    assert!(err.contains("0x44:ALPC Port"), "rotation ALPC Port non détectée : {err}");
 
     // Une Section fermée (0x20) pendant qu'une nouvelle Section s'ouvre (0x24) ne change pas le total,
     // mais le suivi par identité détecte la nouvelle poignée (aucune tolérance hors ALPC Port).
@@ -230,13 +229,12 @@ fn cf2d4_2_given_nt_query_handle_buffer_when_errors_or_unaligned_then_retries_on
     assert_eq!(attempts, 3);
     assert!(err.contains("3 tentatives"), "message de plafond inattendu : {err}");
 
-    // 4. Lecture sans hypothèse d'alignement (décalage d'1 octet) et bornage strict à `returned_len`.
+    // 4. Lecture sans hypothèse d'alignement (décalage d'1 octet) avec un nombre d'entrées cohérent.
     let header_size = 2 * size_of::<usize>();
     let entry_size = size_of::<HandleTableEntry>();
     let mut raw = vec![0u8; 1 + header_size + 2 * entry_size];
     let slice = &mut raw[1..];
-    // Déclare volontairement 99 entrées alors que `returned_len` n'en contient qu'une seule.
-    slice[..size_of::<usize>()].copy_from_slice(&99usize.to_ne_bytes());
+    slice[..size_of::<usize>()].copy_from_slice(&1usize.to_ne_bytes());
     let e0 = HandleTableEntry {
         handle: 0x1234,
         handle_count: 1,
@@ -250,8 +248,19 @@ fn cf2d4_2_given_nt_query_handle_buffer_when_errors_or_unaligned_then_retries_on
     slice[header_size..header_size + entry_size].copy_from_slice(&e0_bytes);
 
     let parsed = parse_handle_snapshot_entries(slice, header_size + entry_size).expect("parse non aligné");
-    assert_eq!(parsed.len(), 1, "le nombre d'entrées doit être borné à returned_len");
+    assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0], e0);
+
+    // 5. Inventaire tronqué : le nombre d'entrées déclaré dépasse ce qui est disponible dans `returned_len`.
+    slice[..size_of::<usize>()].copy_from_slice(&2usize.to_ne_bytes());
+    let err = parse_handle_snapshot_entries(slice, header_size + entry_size).unwrap_err();
+    assert!(err.contains("tronqué"), "inventaire tronqué doit être rejeté : {err}");
+
+    slice[..size_of::<usize>()].copy_from_slice(&99usize.to_ne_bytes());
+    assert!(
+        parse_handle_snapshot_entries(slice, header_size + entry_size).is_err(),
+        "declared_count largement supérieur à max_entries doit être rejeté"
+    );
 
     assert!(parse_handle_snapshot_entries(slice, header_size - 1).is_err(), "en-tête tronqué doit échouer");
     assert!(parse_handle_snapshot_entries(slice, slice.len() + 1).is_err(), "returned_len > buf.len() doit échouer");

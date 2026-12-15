@@ -6,6 +6,7 @@
 mod commun;
 mod f2d4_commun;
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -13,9 +14,8 @@ use std::time::{Duration, Instant};
 
 use commun::{Harness, Scratch, WAIT, is_failed, is_started, video};
 use f2d4_commun::{
-    GPU, RECETTE_LOCK, assert_packet_pair_confined_and_no_sockets, assert_zero_sockets_for_pids,
-    check_handle_leak_snapshot, current_handle_count, remux_mp4_to_mkv, remux_mp4_to_mov, snapshot_handles,
-    wait_for_zero_children,
+    GPU, HandleIdentity, RECETTE_LOCK, assert_packet_pair_confined_and_no_sockets, assert_zero_sockets_for_pids,
+    current_handle_count, remux_mp4_to_mkv, remux_mp4_to_mov, snapshot_handles, wait_for_zero_children,
 };
 use utsushi_app::engine::{Command, Event};
 use utsushi_app::folder::{Direction, neighbor};
@@ -31,8 +31,8 @@ use utsushi_render::{Renderer, RendererConfig, SourceProcess};
 /// Seuils de performance D10 (`docs/LOT-D10.md:88-91`) et plafonds absolus MP4/MOV/MKV confinés bout en bout :
 /// 1re image <= 800 ms (règle C30, `docs/LOT-1.md:125`) et seek 5 s <= 100 ms (révision CF2d.4-1 du 2026-12-15,
 /// validée par l'utilisateur : en dessous du seuil de délai perceptible pour l'utilisateur).
-const FIRST_VIDEO_MAX_MS: u128 = 800;
-const SEEK_ABSOLUTE_MAX_MS: u128 = 100;
+const FIRST_VIDEO_MAX: Duration = Duration::from_millis(800);
+const SEEK_ABSOLUTE_MAX: Duration = Duration::from_millis(100);
 const D10_SPAWN_OVERHEAD_MAX_MS: i128 = 15;
 const D10_OPEN_OVERHEAD_MAX_MS: i128 = 20;
 const D10_SEEK_OVERHEAD_MAX_MS: i128 = 5;
@@ -44,30 +44,62 @@ fn median_u128(values: &mut [u128]) -> u128 {
     values[values.len() / 2]
 }
 
+fn median_duration(values: &mut [Duration]) -> Duration {
+    assert!(!values.is_empty());
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
 struct PerfSample {
-    open_samples_ms: Vec<u128>,
-    seek_samples_ms: Vec<u128>,
+    open_samples: Vec<Duration>,
+    seek_samples: Vec<Duration>,
+}
+
+/// Vérifie l'absence de fuite de poignées dans CF2d.4-1 uniquement :
+/// - suivi strict par identité `(handle, kind)` pour tous les types sauf `Thread(ntdll.dll)` et `ALPC Port` ;
+/// - critère de non-croissance sans tolérance (`alpc_after <= alpc_before`) pour `ALPC Port` uniquement dans
+///   CF2d.4-1, car les appels WinRT `query_verified_hevc_appx_package()` sont exécutés en interne sur le thread
+///   moteur (`crates/utsushi-app/src/engine.rs:594`) pendant l'ouverture HEVC et ne peuvent pas être isolés par
+///   relevés avant/après dans le test sans modifier le code de production.
+///   CF2d.4-2 (`recette_f2d4_erreurs.rs`) utilise `check_handle_leak_snapshot` (identité stricte y compris ALPC).
+fn check_cf2d4_1_handle_leak_snapshot(
+    before: &BTreeSet<HandleIdentity>,
+    after: &BTreeSet<HandleIdentity>,
+) -> Result<(), String> {
+    let mut leaks = Vec::new();
+    for h in after.difference(before) {
+        if h.kind.eq_ignore_ascii_case("Thread(ntdll.dll)") || h.kind == "ALPC Port" {
+            continue;
+        }
+        leaks.push(format!("{:#x}:{}", h.handle, h.kind));
+    }
+    let alpc_before = before.iter().filter(|h| h.kind == "ALPC Port").count();
+    let alpc_after = after.iter().filter(|h| h.kind == "ALPC Port").count();
+    if alpc_after > alpc_before {
+        leaks.push(format!("ALPC Port(+{}, avant={alpc_before}, après={alpc_after})", alpc_after - alpc_before));
+    }
+    if leaks.is_empty() { Ok(()) } else { Err(leaks.join(", ")) }
 }
 
 /// Vérifie que chaque mesure individuelle d'ouverture (<= 800 ms) et de seek 5 s (<= 100 ms)
-/// respecte son plafond absolu (et pas seulement la médiane).
+/// respecte son plafond absolu (comparaison directe sur `Duration`, sans troncature `as_millis`).
 fn check_format_perf_limits(name: &str, sample: &PerfSample) -> Result<(), String> {
-    if sample.open_samples_ms.is_empty() || sample.seek_samples_ms.is_empty() {
+    if sample.open_samples.is_empty() || sample.seek_samples.is_empty() {
         return Err(format!("CF2d.4-1 {name} : aucune mesure enregistrée"));
     }
-    for (iter, &ms) in sample.open_samples_ms.iter().enumerate() {
-        if ms > FIRST_VIDEO_MAX_MS {
+    for (iter, &d) in sample.open_samples.iter().enumerate() {
+        if d > FIRST_VIDEO_MAX {
             return Err(format!(
-                "CF2d.4-1 ouverture {name} (iter {iter}) : {ms} ms > seuil absolu {FIRST_VIDEO_MAX_MS} ms (mesures={:?})",
-                sample.open_samples_ms
+                "CF2d.4-1 ouverture {name} (iter {iter}) : {d:?} > seuil absolu {FIRST_VIDEO_MAX:?} (mesures={:?})",
+                sample.open_samples
             ));
         }
     }
-    for (iter, &ms) in sample.seek_samples_ms.iter().enumerate() {
-        if ms > SEEK_ABSOLUTE_MAX_MS {
+    for (iter, &d) in sample.seek_samples.iter().enumerate() {
+        if d > SEEK_ABSOLUTE_MAX {
             return Err(format!(
-                "CF2d.4-1 seek 5s {name} (iter {iter}) : {ms} ms > seuil absolu {SEEK_ABSOLUTE_MAX_MS} ms (mesures={:?})",
-                sample.seek_samples_ms
+                "CF2d.4-1 seek 5s {name} (iter {iter}) : {d:?} > seuil absolu {SEEK_ABSOLUTE_MAX:?} (mesures={:?})",
+                sample.seek_samples
             ));
         }
     }
@@ -278,12 +310,12 @@ fn measure_confined_iter(
     check_confinement: bool,
     play_to_eos: bool,
     iter: usize,
-) -> (u128, u128) {
+) -> (Duration, Duration) {
     let label = path.file_name().unwrap().to_string_lossy().into_owned();
     let open_t0 = Instant::now();
     harness.open(path);
     let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-    let open_ms = open_t0.elapsed().as_millis();
+    let open_dur = open_t0.elapsed();
     let started = match started_ev.last() {
         Some(Event::Started(s)) => *s,
         other => panic!("lecture {label} (iter {iter}) non démarrée : {other:?}"),
@@ -305,7 +337,7 @@ fn measure_confined_iter(
             || is_failed(e)
             || matches!(e, Event::Ended)
     });
-    let seek_ms = seek_t0.elapsed().as_millis();
+    let seek_dur = seek_t0.elapsed();
     assert!(!seek_ev.iter().any(is_failed), "Seek 5 s en erreur sur {label} (iter {iter}) : {seek_ev:?}");
     assert!(
         !seek_ev.iter().any(|e| matches!(e, Event::Ended)),
@@ -332,22 +364,22 @@ fn measure_confined_iter(
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(5)), "fils survivants après Close sur {label}");
 
-    (open_ms, seek_ms)
+    (open_dur, seek_dur)
 }
 
 /// Mesure en alternance tous les formats de la recette (`MP4 H.264`, `MOV H.264`, `MKV H.264`, et HEVC si disponible)
 /// à chaque itération (et non par blocs) afin d'éliminer toute dérive thermique ou de fréquence GPU entre formats.
 fn measure_formats_alternated(harness: &mut Harness, targets: &[(&str, &Path, bool)]) -> Vec<PerfSample> {
     let target_us: i64 = 5_000_000;
-    let mut open_all: Vec<Vec<u128>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
-    let mut seek_all: Vec<Vec<u128>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
+    let mut open_all: Vec<Vec<Duration>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
+    let mut seek_all: Vec<Vec<Duration>> = (0..targets.len()).map(|_| Vec::with_capacity(PERF_ITERS)).collect();
 
     for iter in 0..PERF_ITERS {
         for (idx, &(_, path, is_packet_pair)) in targets.iter().enumerate() {
-            let (open_ms, seek_ms) =
+            let (open_dur, seek_dur) =
                 measure_confined_iter(harness, path, target_us, iter == 0 && is_packet_pair, iter == 0, iter);
-            open_all[idx].push(open_ms);
-            seek_all[idx].push(seek_ms);
+            open_all[idx].push(open_dur);
+            seek_all[idx].push(seek_dur);
         }
     }
 
@@ -355,14 +387,14 @@ fn measure_formats_alternated(harness: &mut Harness, targets: &[(&str, &Path, bo
         .iter()
         .enumerate()
         .map(|(idx, &(name, _, _))| {
-            let open_samples_ms = open_all[idx].clone();
-            let seek_samples_ms = seek_all[idx].clone();
-            let open_median_ms = median_u128(&mut open_all[idx]);
-            let seek_median_ms = median_u128(&mut seek_all[idx]);
+            let open_samples = open_all[idx].clone();
+            let seek_samples = seek_all[idx].clone();
+            let open_median = median_duration(&mut open_all[idx]);
+            let seek_median = median_duration(&mut seek_all[idx]);
             eprintln!(
-                "CF2d.4-1 {name} [alterné] : ouverture médiane={open_median_ms} ms ({open_samples_ms:?}), seek 5s médiane={seek_median_ms} ms ({seek_samples_ms:?})"
+                "CF2d.4-1 {name} [alterné] : ouverture médiane={open_median:?} ({open_samples:?}), seek 5s médiane={seek_median:?} ({seek_samples:?})"
             );
-            PerfSample { open_samples_ms, seek_samples_ms }
+            PerfSample { open_samples, seek_samples }
         })
         .collect()
 }
@@ -501,21 +533,65 @@ fn cf2d4_1_given_d10_open_sequence_when_measuring_then_pool_init_and_gpu_import_
 
 #[test]
 fn cf2d4_1_given_format_samples_with_single_outlier_above_limit_when_checked_then_rejected_even_if_median_passes() {
-    let ok = PerfSample { open_samples_ms: vec![350, 380, 400, 420, 800], seek_samples_ms: vec![40, 45, 50, 55, 100] };
+    let ms = Duration::from_millis;
+    let ok = PerfSample {
+        open_samples: vec![ms(350), ms(380), ms(400), ms(420), ms(800)],
+        seek_samples: vec![ms(40), ms(45), ms(50), ms(55), ms(100)],
+    };
     assert_eq!(check_format_perf_limits("MP4 H.264", &ok), Ok(()));
 
-    let open_outlier =
-        PerfSample { open_samples_ms: vec![350, 380, 400, 420, 801], seek_samples_ms: vec![40, 45, 50, 55, 60] };
-    let err = check_format_perf_limits("MKV H.264", &open_outlier).unwrap_err();
-    assert!(err.contains("801 ms"), "dépassement ouverture attendu : {err}");
+    // Valeurs limites sous-milliseconde : 800,9 ms et 800 ms + 1 ns dépassent 800 ms (pas de troncature as_millis).
+    for (label, over_open) in
+        [("800,9 ms", Duration::from_micros(800_900)), ("800 ms + 1 ns", ms(800) + Duration::from_nanos(1))]
+    {
+        let open_outlier = PerfSample {
+            open_samples: vec![ms(350), ms(380), ms(400), ms(420), over_open],
+            seek_samples: vec![ms(40), ms(45), ms(50), ms(55), ms(60)],
+        };
+        let err = check_format_perf_limits("MKV H.264", &open_outlier)
+            .expect_err(&format!("dépassement ouverture {label} attendu"));
+        assert!(err.contains("ouverture MKV H.264"), "message inattendu pour {label} : {err}");
+    }
 
-    let seek_outlier =
-        PerfSample { open_samples_ms: vec![350, 380, 400, 420, 450], seek_samples_ms: vec![40, 45, 50, 55, 101] };
-    let err = check_format_perf_limits("MOV H.264", &seek_outlier).unwrap_err();
-    assert!(err.contains("101 ms"), "dépassement seek attendu : {err}");
+    // Valeurs limites sous-milliseconde : 100,9 ms et 100 ms + 1 ns dépassent 100 ms.
+    for (label, over_seek) in
+        [("100,9 ms", Duration::from_micros(100_900)), ("100 ms + 1 ns", ms(100) + Duration::from_nanos(1))]
+    {
+        let seek_outlier = PerfSample {
+            open_samples: vec![ms(350), ms(380), ms(400), ms(420), ms(450)],
+            seek_samples: vec![ms(40), ms(45), ms(50), ms(55), over_seek],
+        };
+        let err = check_format_perf_limits("MOV H.264", &seek_outlier)
+            .expect_err(&format!("dépassement seek {label} attendu"));
+        assert!(err.contains("seek 5s MOV H.264"), "message inattendu pour {label} : {err}");
+    }
 
-    let empty = PerfSample { open_samples_ms: vec![], seek_samples_ms: vec![50] };
+    let empty = PerfSample { open_samples: vec![], seek_samples: vec![ms(50)] };
     assert!(check_format_perf_limits("MKV H.264", &empty).is_err());
+}
+
+#[test]
+fn cf2d4_1_given_handle_identities_when_checking_leaks_then_alpc_uses_non_increasing_count_and_others_use_identity() {
+    let set = |pairs: &[(usize, &str)]| -> BTreeSet<HandleIdentity> {
+        pairs.iter().map(|(h, k)| HandleIdentity { handle: *h, kind: (*k).to_string() }).collect()
+    };
+
+    let base = set(&[(0x10, "File"), (0x20, "Section"), (0x40, "ALPC Port")]);
+    assert_eq!(check_cf2d4_1_handle_leak_snapshot(&base, &base), Ok(()));
+
+    // Rotation ALPC Port (1 -> 1) admise dans CF2d.4-1 seulement.
+    let rotated_alpc = set(&[(0x10, "File"), (0x20, "Section"), (0x44, "ALPC Port")]);
+    assert_eq!(check_cf2d4_1_handle_leak_snapshot(&base, &rotated_alpc), Ok(()));
+
+    // Hausse ALPC Port (+1) rejetée.
+    let grew_alpc = set(&[(0x10, "File"), (0x20, "Section"), (0x40, "ALPC Port"), (0x44, "ALPC Port")]);
+    let err = check_cf2d4_1_handle_leak_snapshot(&base, &grew_alpc).unwrap_err();
+    assert!(err.contains("ALPC Port(+1"), "hausse ALPC Port attendue : {err}");
+
+    // Swap d'un autre type (Section) rejeté par identité.
+    let swapped_section = set(&[(0x10, "File"), (0x24, "Section"), (0x40, "ALPC Port")]);
+    let err = check_cf2d4_1_handle_leak_snapshot(&base, &swapped_section).unwrap_err();
+    assert!(err.contains("0x24:Section"), "nouvelle Section non détectée : {err}");
 }
 
 // --- Test GPU bout en bout CF2d.4-1 (D10, D2, C3, C18) ---
@@ -627,7 +703,7 @@ fn cf2d4_1_given_folder_mp4_mov_mkv_when_navigated_paused_seeked_5s_then_played_
     let final_snapshot = snapshot_handles().expect("snapshot_handles après CF2d.4-1");
     let delta = i64::from(final_handles) - i64::from(baseline_handles);
     assert_eq!(
-        check_handle_leak_snapshot(&baseline_snapshot, &final_snapshot),
+        check_cf2d4_1_handle_leak_snapshot(&baseline_snapshot, &final_snapshot),
         Ok(()),
         "CF2d.4-1 : fuite de poignées côté principal (avant={baseline_handles}, après={final_handles}, delta={delta})"
     );
