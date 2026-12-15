@@ -42,6 +42,31 @@ impl fmt::Display for AudioOutputError {
 
 impl std::error::Error for AudioOutputError {}
 
+/// Drapeau d'arrêt atomique sans verrou partagé entre le pilote audio, la sortie WASAPI et `AudioThread::drop`.
+///
+/// - `stop` pose `flag` en `Release` sans jamais attendre ni prendre de verrou.
+/// - `is_stopped` lit `flag` en `Acquire` (rappel WASAPI, producteur SPSC et pilote).
+#[derive(Debug, Default)]
+pub struct StopGate {
+    flag: AtomicBool,
+}
+
+impl StopGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lève le drapeau atomique sans verrou (`Release`) : ne bloque jamais.
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    /// Lecture sans verrou (`Acquire`).
+    pub fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
 /// Tampon circulaire SPSC lock-free (1 producteur unique, 1 consommateur unique dans le rappel WASAPI).
 /// Les accès aux cellules sont synchronisés par `Acquire`/`Release` sur `read_idx` et `write_idx`,
 /// et l'unicité producteur/consommateur est imposée par les types [`SpscProducer`] et [`SpscConsumer`]
@@ -53,6 +78,8 @@ struct SpscPcmQueue {
     /// Demande de vidage posée par le producteur et appliquée exclusivement par le consommateur.
     clear_pending: AtomicBool,
     clear_target: AtomicUsize,
+    /// Barrière d'arrêt prioritaire partagée (le rappel WASAPI ne lit que le drapeau atomique, sans verrou).
+    stop_gate: Arc<StopGate>,
     frames_played: AtomicU64,
     underruns: AtomicU64,
 }
@@ -64,7 +91,7 @@ unsafe impl Sync for SpscPcmQueue {}
 unsafe impl Send for SpscPcmQueue {}
 
 impl SpscPcmQueue {
-    fn new() -> Self {
+    fn new_with_stop(stop_gate: Arc<StopGate>) -> Self {
         let mut v = Vec::with_capacity(QUEUE_CAPACITY_SAMPLES);
         for _ in 0..QUEUE_CAPACITY_SAMPLES {
             v.push(UnsafeCell::new(0.0f32));
@@ -75,6 +102,7 @@ impl SpscPcmQueue {
             write_idx: AtomicUsize::new(0),
             clear_pending: AtomicBool::new(false),
             clear_target: AtomicUsize::new(0),
+            stop_gate,
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
@@ -83,6 +111,9 @@ impl SpscPcmQueue {
     /// # Safety
     /// Doit être appelé exclusivement par l'unique producteur (`SpscProducer`).
     unsafe fn push_unchecked(&self, samples: &[f32]) -> usize {
+        if self.stop_gate.is_stopped() {
+            return 0;
+        }
         let write = self.write_idx.load(Ordering::Relaxed);
         let read = self.read_idx.load(Ordering::Acquire);
         let used = write.wrapping_sub(read);
@@ -103,6 +134,10 @@ impl SpscPcmQueue {
     /// # Safety
     /// Doit être appelé exclusivement par l'unique consommateur (`SpscConsumer`).
     unsafe fn pop_into_unchecked(&self, out: &mut [f32], channels: usize) {
+        if self.stop_gate.is_stopped() {
+            out.fill(0.0);
+            return;
+        }
         let mut read = self.read_idx.load(Ordering::Relaxed);
         let clear_target = if self.clear_pending.swap(false, Ordering::Acquire) {
             Some(self.clear_target.load(Ordering::Acquire))
@@ -155,8 +190,13 @@ pub(crate) struct SpscConsumer {
     _not_sync: PhantomData<Cell<()>>,
 }
 
+#[cfg(test)]
 pub(crate) fn spsc_channel() -> (SpscProducer, SpscConsumer) {
-    let queue = Arc::new(SpscPcmQueue::new());
+    spsc_channel_with_stop(Arc::new(StopGate::new()))
+}
+
+pub(crate) fn spsc_channel_with_stop(stop_gate: Arc<StopGate>) -> (SpscProducer, SpscConsumer) {
+    let queue = Arc::new(SpscPcmQueue::new_with_stop(stop_gate));
     let consumer = SpscConsumer { queue: Arc::clone(&queue), _not_sync: PhantomData };
     let producer = SpscProducer { queue, _not_sync: PhantomData };
     (producer, consumer)
@@ -190,6 +230,14 @@ impl SpscProducer {
     pub(crate) fn reattach_consumer(&mut self) -> SpscConsumer {
         assert_eq!(Arc::strong_count(&self.queue), 1, "un seul SpscConsumer autorisé à la fois");
         SpscConsumer { queue: Arc::clone(&self.queue), _not_sync: PhantomData }
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.queue.stop_gate.stop();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.queue.stop_gate.is_stopped()
     }
 
     pub(crate) fn queued_samples(&self) -> usize {
@@ -240,6 +288,31 @@ impl<S: OutputStream> OutputState<S> {
         self.device_lost.load(Ordering::Acquire)
     }
 
+    fn play(&mut self) -> Result<(), AudioOutputError> {
+        if self.producer.is_stopped() {
+            self.stop();
+            return Ok(());
+        }
+        let Some(stream) = &self.stream else {
+            return Err(AudioOutputError::DeviceUnavailable);
+        };
+        let res = OutputStream::play(stream);
+        if self.producer.is_stopped() {
+            self.stop();
+            return Ok(());
+        }
+        res?;
+        self.playing = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.producer.mark_stopped();
+        self.playing = false;
+        self.stream = None;
+        self.producer.clear();
+    }
+
     fn check_and_recover_with<F>(&mut self, open: F) -> Result<bool, AudioOutputError>
     where
         F: FnOnce(SpscConsumer, Arc<AtomicBool>) -> Result<(S, PcmFormat), AudioOutputError>,
@@ -247,13 +320,35 @@ impl<S: OutputStream> OutputState<S> {
         if !self.is_device_lost() {
             return Ok(false);
         }
+        if self.producer.is_stopped() {
+            self.playing = false;
+            self.stream = None;
+            self.producer.clear();
+            return Ok(false);
+        }
         let was_playing = self.playing;
         self.stream = None;
         let new_device_lost = Arc::new(AtomicBool::new(false));
         let consumer = self.producer.reattach_consumer();
         let (stream, format) = open(consumer, Arc::clone(&new_device_lost))?;
+        if self.producer.is_stopped() {
+            drop(stream);
+            self.playing = false;
+            self.producer.clear();
+            return Ok(false);
+        }
         if was_playing {
-            stream.play()?;
+            let res = stream.play();
+            if self.producer.is_stopped() {
+                drop(stream);
+                self.playing = false;
+                self.producer.clear();
+                return Ok(false);
+            }
+            if let Err(e) = res {
+                drop(stream);
+                return Err(e);
+            }
         }
         self.format = format;
         self.device_lost = new_device_lost;
@@ -284,9 +379,23 @@ pub struct WasapiOutput {
 impl WasapiOutput {
     /// Ouvre le périphérique de sortie WASAPI par défaut en mode partagé (f32 stéréo à la fréquence native).
     pub fn open_default() -> Result<Self, AudioOutputError> {
-        let (producer, consumer) = spsc_channel();
+        Self::open_default_with_stop(Arc::new(StopGate::new()))
+    }
+
+    /// Comme [`Self::open_default`], mais associe un drapeau d'arrêt atomique qui coupe le son immédiatement
+    /// dans le rappel WASAPI et empêche le flux de rester actif après arrêt.
+    /// Une ouverture WASAPI déjà en cours peut se terminer en arrière-plan, mais le flux est aussitôt détruit.
+    pub fn open_default_with_stop(stop_gate: Arc<StopGate>) -> Result<Self, AudioOutputError> {
+        if stop_gate.is_stopped() {
+            return Err(AudioOutputError::DeviceUnavailable);
+        }
+        let (producer, consumer) = spsc_channel_with_stop(stop_gate);
         let device_lost = Arc::new(AtomicBool::new(false));
         let (stream, format) = build_default_stream(consumer, Arc::clone(&device_lost))?;
+        if producer.is_stopped() {
+            drop(stream);
+            return Err(AudioOutputError::DeviceUnavailable);
+        }
         Ok(Self { state: OutputState { stream: Some(stream), producer, device_lost, format, playing: false } })
     }
 
@@ -324,12 +433,7 @@ impl WasapiOutput {
     }
 
     pub fn play(&mut self) -> Result<(), AudioOutputError> {
-        let Some(stream) = &self.state.stream else {
-            return Err(AudioOutputError::DeviceUnavailable);
-        };
-        OutputStream::play(stream)?;
-        self.state.playing = true;
-        Ok(())
+        self.state.play()
     }
 
     pub fn pause(&mut self) -> Result<(), AudioOutputError> {
@@ -340,10 +444,13 @@ impl WasapiOutput {
         Ok(())
     }
 
-    pub fn stop(&mut self) {
-        self.state.playing = false;
-        self.state.stream = None;
+    /// Vide immédiatement les échantillons en attente sans détruire le flux WASAPI (ex. lors d'un `Seek`).
+    pub fn clear(&mut self) {
         self.state.producer.clear();
+    }
+
+    pub fn stop(&mut self) {
+        self.state.stop();
     }
 
     pub fn frames_played(&self) -> u64 {
@@ -397,6 +504,8 @@ fn build_default_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn assert_send<T: Send>() {}
@@ -567,5 +676,458 @@ mod tests {
         let again =
             state.check_and_recover_with(|_c, _lost| panic!("ne doit pas tenter de rouvrir")).expect("pas de perte");
         assert!(!again);
+    }
+
+    #[test]
+    fn given_stop_flag_set_when_consumer_pops_then_output_is_immediately_muted() {
+        let stop_gate = Arc::new(StopGate::new());
+        let (mut producer, mut consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+        let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let block = ValidatedPcmBlock::validate(fmt, &[0.5, -0.5, 0.25, -0.25]).expect("bloc valide");
+        assert_eq!(producer.push(block), 4);
+
+        stop_gate.stop();
+        assert_eq!(producer.push(block), 0, "aucun push ne doit passer après le signal d'arrêt");
+        let mut out = [1.0f32; 4];
+        consumer.pop_into(&mut out, 2);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "la sortie doit être coupée immédiatement dès le signal d'arrêt");
+    }
+
+    #[test]
+    fn given_stop_flag_set_during_recover_then_stream_dropped_and_not_played() {
+        let fmt_48 = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let fmt_44 = PcmFormat::new(44_100, 2).expect("44.1 kHz");
+        let stop_gate = Arc::new(StopGate::new());
+        let (producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let initial_plays = Arc::new(AtomicUsize::new(0));
+        let mut state = OutputState {
+            stream: Some(FakeStream { _consumer: consumer, play_calls: initial_plays, fail_play: false }),
+            producer,
+            device_lost: Arc::clone(&device_lost),
+            format: fmt_48,
+            playing: true,
+        };
+
+        device_lost.store(true, Ordering::Release);
+
+        let recover_plays = Arc::new(AtomicUsize::new(0));
+        let recover_plays_ref = Arc::clone(&recover_plays);
+        let stop_during_open = Arc::clone(&stop_gate);
+        let recovered = state
+            .check_and_recover_with(move |c, _lost| {
+                // `drop` s'intercale pendant la réouverture lente du flux WASAPI (hors verrou).
+                stop_during_open.stop();
+                Ok((FakeStream { _consumer: c, play_calls: recover_plays_ref, fail_play: false }, fmt_44))
+            })
+            .expect("réouverture interrompue par stop ne doit pas échouer");
+        assert!(!recovered, "aucune récupération ne doit être validée après stop");
+        assert!(state.stream.is_none(), "le flux ouvert pendant le stop doit être libéré immédiatement");
+        assert!(!state.playing, "l'état ne doit plus être en lecture après stop");
+        assert_eq!(recover_plays.load(Ordering::Relaxed), 0, "play() ne doit pas être appelé après stop");
+    }
+
+    #[test]
+    fn given_concurrent_stop_and_play_then_no_play_occurs_after_stop_returns() {
+        struct GatedStream {
+            _consumer: SpscConsumer,
+            stop_returned: Arc<AtomicBool>,
+            play_calls: Arc<AtomicUsize>,
+            play_after_stop: Arc<AtomicUsize>,
+            entered_play: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+            release_play: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+
+        impl OutputStream for GatedStream {
+            fn play(&self) -> Result<(), AudioOutputError> {
+                self.play_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(tx) = self.entered_play.lock().expect("entered").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_play.lock().expect("release").take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                }
+                if self.stop_returned.load(Ordering::Acquire) {
+                    self.play_after_stop.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+
+            fn pause(&self) -> Result<(), AudioOutputError> {
+                Ok(())
+            }
+        }
+
+        let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+
+        // Cas 1 : stop concurrent d'un play() en cours dans check_and_recover_with, suivi d'un play() après stop.
+        {
+            let stop_gate = Arc::new(StopGate::new());
+            let (producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+            let stop_returned = Arc::new(AtomicBool::new(false));
+            let play_calls = Arc::new(AtomicUsize::new(0));
+            let play_after_stop = Arc::new(AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+            let mut state = OutputState {
+                stream: Some(GatedStream {
+                    _consumer: consumer,
+                    stop_returned: Arc::clone(&stop_returned),
+                    play_calls: Arc::clone(&play_calls),
+                    play_after_stop: Arc::clone(&play_after_stop),
+                    entered_play: Arc::new(Mutex::new(None)),
+                    release_play: Arc::new(Mutex::new(None)),
+                }),
+                producer,
+                device_lost: Arc::new(AtomicBool::new(true)),
+                format: fmt,
+                playing: true,
+            };
+
+            let stop_returned_for_open = Arc::clone(&stop_returned);
+            let play_calls_for_open = Arc::clone(&play_calls);
+            let play_after_stop_for_open = Arc::clone(&play_after_stop);
+            let entered_play = Arc::new(Mutex::new(Some(entered_tx)));
+            let release_play = Arc::new(Mutex::new(Some(release_rx)));
+            let worker = std::thread::spawn(move || {
+                let _ = state.check_and_recover_with(move |c, _lost| {
+                    Ok((
+                        GatedStream {
+                            _consumer: c,
+                            stop_returned: stop_returned_for_open,
+                            play_calls: play_calls_for_open,
+                            play_after_stop: play_after_stop_for_open,
+                            entered_play,
+                            release_play,
+                        },
+                        fmt,
+                    ))
+                });
+                state
+            });
+
+            assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(()));
+            let stop_gate_stopper = Arc::clone(&stop_gate);
+            let stop_returned_stopper = Arc::clone(&stop_returned);
+            let stopper = std::thread::spawn(move || {
+                stop_gate_stopper.stop();
+                stop_returned_stopper.store(true, Ordering::Release);
+            });
+            // stop() ne bloque jamais sur un play() en cours : stopper rend la main immédiatement.
+            stopper.join().expect("stopper");
+            assert!(stop_returned.load(Ordering::Acquire), "stop() doit rendre la main sans attendre play()");
+
+            let _ = release_tx.send(());
+            let mut state = worker.join().expect("worker");
+            assert!(state.stream.is_none(), "le flux doit être détruit dès le retour de play()");
+
+            // Après le retour de stop(), aucun appel play() ne doit plus passer.
+            let before = play_calls.load(Ordering::Relaxed);
+            state.play().expect("play après stop ignoré proprement");
+            assert_eq!(play_calls.load(Ordering::Relaxed), before, "aucun play() ne doit suivre stop()");
+        }
+
+        // Cas 2 : course concurrente répétée entre OutputState::play() et StopGate::stop().
+        for _ in 0..100 {
+            let stop_gate = Arc::new(StopGate::new());
+            let (producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+            let stop_returned = Arc::new(AtomicBool::new(false));
+            let play_calls = Arc::new(AtomicUsize::new(0));
+            let play_after_stop = Arc::new(AtomicUsize::new(0));
+            let mut state = OutputState {
+                stream: Some(GatedStream {
+                    _consumer: consumer,
+                    stop_returned: Arc::clone(&stop_returned),
+                    play_calls: Arc::clone(&play_calls),
+                    play_after_stop: Arc::clone(&play_after_stop),
+                    entered_play: Arc::new(Mutex::new(None)),
+                    release_play: Arc::new(Mutex::new(None)),
+                }),
+                producer,
+                device_lost: Arc::new(AtomicBool::new(false)),
+                format: fmt,
+                playing: false,
+            };
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b_worker = Arc::clone(&barrier);
+            let worker = std::thread::spawn(move || {
+                b_worker.wait();
+                let _ = state.play();
+                state
+            });
+            barrier.wait();
+            stop_gate.stop();
+            stop_returned.store(true, Ordering::Release);
+            let mut state = worker.join().expect("worker");
+            let before = play_calls.load(Ordering::Relaxed);
+            state.play().expect("play après stop ignoré");
+            assert_eq!(play_calls.load(Ordering::Relaxed), before, "aucun nouveau play() après stop()");
+            assert!(state.stream.is_none(), "le flux doit être détruit après stop()");
+        }
+    }
+
+    /// GIVEN un play() qui bloque 500 ms et un SpscConsumer rempli de PCM non nul
+    /// WHEN Drop survient pendant play()
+    /// THEN Drop rend la main en moins de 20 ms, tout pop_into après Drop renvoie uniquement 0.0,
+    /// et le flux est détruit dès le retour de play().
+    #[test]
+    fn given_blocking_play_500ms_when_drop_occurs_then_drop_under_20ms_silence_strict_and_stream_dropped() {
+        struct BlockingPlayStream {
+            entered_play: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl OutputStream for BlockingPlayStream {
+            fn play(&self) -> Result<(), AudioOutputError> {
+                if let Some(tx) = self.entered_play.lock().expect("entered").take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(())
+            }
+
+            fn pause(&self) -> Result<(), AudioOutputError> {
+                Ok(())
+            }
+        }
+
+        impl Drop for BlockingPlayStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        struct DropGate(Arc<StopGate>);
+        impl Drop for DropGate {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+
+        let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+        let stop_gate = Arc::new(StopGate::new());
+        let (mut producer, mut consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+        let block = ValidatedPcmBlock::validate(fmt, &[0.5, -0.5, 0.25, -0.25]).expect("bloc valide");
+        assert_eq!(producer.push(block), 4);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let stream_dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OutputState {
+            stream: Some(BlockingPlayStream {
+                entered_play: Mutex::new(Some(entered_tx)),
+                dropped: Arc::clone(&stream_dropped),
+            }),
+            producer,
+            device_lost: Arc::new(AtomicBool::new(false)),
+            format: fmt,
+            playing: false,
+        };
+
+        let drop_gate = DropGate(Arc::clone(&stop_gate));
+        let worker = std::thread::spawn(move || {
+            let _ = state.play();
+            state
+        });
+
+        assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(()));
+
+        let drop_start = std::time::Instant::now();
+        drop(drop_gate);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(20),
+            "Drop doit rendre la main en < 20 ms pendant un play() bloquant, mesuré {drop_elapsed:?}"
+        );
+
+        let mut out = [1.0f32; 4];
+        consumer.pop_into(&mut out, 2);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "tout pop_into après Drop doit renvoyer 0.0");
+
+        let mut state = worker.join().expect("worker");
+        assert!(stream_dropped.load(Ordering::Acquire), "le flux doit être détruit dès le retour de play()");
+        assert!(state.stream.is_none(), "state.stream doit valoir None après arrêt");
+        assert!(!state.playing, "state.playing doit valoir false après arrêt");
+
+        let extra = ValidatedPcmBlock::validate(fmt, &[0.75, -0.75]).expect("bloc valide");
+        assert_eq!(state.producer.push(extra), 0, "push après arrêt doit retourner 0");
+        let mut out2 = [1.0f32; 4];
+        consumer.pop_into(&mut out2, 2);
+        assert_eq!(out2, [0.0, 0.0, 0.0, 0.0], "silence strict maintenu après retour de play()");
+    }
+
+    /// GIVEN check_and_recover_with avec le gate partagé
+    /// WHEN stop() arrive entre open() et play(), ou pendant play()
+    /// THEN stop() ne bloque pas, le silence suit, et stream vaut None.
+    #[test]
+    fn given_check_and_recover_when_stop_between_open_and_play_or_during_play_then_non_blocking_silence_and_none() {
+        struct RecoverStream {
+            _consumer: Option<SpscConsumer>,
+            play_calls: Arc<AtomicUsize>,
+            entered_play: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_play: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl OutputStream for RecoverStream {
+            fn play(&self) -> Result<(), AudioOutputError> {
+                self.play_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(tx) = self.entered_play.lock().expect("entered").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_play.lock().expect("release").take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                }
+                Ok(())
+            }
+
+            fn pause(&self) -> Result<(), AudioOutputError> {
+                Ok(())
+            }
+        }
+
+        impl Drop for RecoverStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let fmt = PcmFormat::new(48_000, 2).expect("48 kHz");
+
+        // Sous-cas A : stop() arrive entre open() et play().
+        {
+            let stop_gate = Arc::new(StopGate::new());
+            let (mut producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+            let block = ValidatedPcmBlock::validate(fmt, &[0.5, -0.5, 0.25, -0.25]).expect("bloc valide");
+            assert_eq!(producer.push(block), 4);
+
+            let recovered_dropped = Arc::new(AtomicBool::new(false));
+            let mut state = OutputState {
+                stream: Some(RecoverStream {
+                    _consumer: Some(consumer),
+                    play_calls: Arc::new(AtomicUsize::new(0)),
+                    entered_play: Mutex::new(None),
+                    release_play: Mutex::new(None),
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }),
+                producer,
+                device_lost: Arc::new(AtomicBool::new(true)),
+                format: fmt,
+                playing: true,
+            };
+
+            let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            let (consumer_tx, consumer_rx) = std::sync::mpsc::channel();
+            let play_calls = Arc::new(AtomicUsize::new(0));
+            let play_calls_w = Arc::clone(&play_calls);
+            let dropped_w = Arc::clone(&recovered_dropped);
+
+            let worker = std::thread::spawn(move || {
+                let res = state.check_and_recover_with(move |c, _lost| {
+                    let _ = consumer_tx.send(c);
+                    let _ = opened_tx.send(());
+                    let _ = proceed_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok((
+                        RecoverStream {
+                            _consumer: None,
+                            play_calls: play_calls_w,
+                            entered_play: Mutex::new(None),
+                            release_play: Mutex::new(None),
+                            dropped: dropped_w,
+                        },
+                        fmt,
+                    ))
+                });
+                (state, res)
+            });
+
+            let mut recovered_consumer = consumer_rx.recv_timeout(std::time::Duration::from_secs(1)).expect("consumer");
+            assert_eq!(opened_rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(()));
+
+            let t0 = std::time::Instant::now();
+            stop_gate.stop();
+            let elapsed = t0.elapsed();
+            assert!(elapsed < std::time::Duration::from_millis(20), "stop() ne doit pas bloquer, mesuré {elapsed:?}");
+
+            let mut out = [1.0f32; 4];
+            recovered_consumer.pop_into(&mut out, 2);
+            assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "silence immédiat après stop()");
+
+            let _ = proceed_tx.send(());
+            let (state, res) = worker.join().expect("worker");
+            assert!(!res.expect("pas d'erreur"));
+            assert!(state.stream.is_none(), "stream doit valoir None");
+            assert_eq!(play_calls.load(Ordering::Relaxed), 0, "play() ne doit pas être appelé");
+            assert!(recovered_dropped.load(Ordering::Acquire), "le flux ouvert doit être détruit");
+        }
+
+        // Sous-cas B : stop() arrive pendant play().
+        {
+            let stop_gate = Arc::new(StopGate::new());
+            let (mut producer, consumer) = spsc_channel_with_stop(Arc::clone(&stop_gate));
+            let block = ValidatedPcmBlock::validate(fmt, &[0.5, -0.5, 0.25, -0.25]).expect("bloc valide");
+            assert_eq!(producer.push(block), 4);
+
+            let mut state = OutputState {
+                stream: Some(RecoverStream {
+                    _consumer: Some(consumer),
+                    play_calls: Arc::new(AtomicUsize::new(0)),
+                    entered_play: Mutex::new(None),
+                    release_play: Mutex::new(None),
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }),
+                producer,
+                device_lost: Arc::new(AtomicBool::new(true)),
+                format: fmt,
+                playing: true,
+            };
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (consumer_tx, consumer_rx) = std::sync::mpsc::channel();
+            let play_calls = Arc::new(AtomicUsize::new(0));
+            let play_calls_w = Arc::clone(&play_calls);
+            let stream_dropped = Arc::new(AtomicBool::new(false));
+            let dropped_w = Arc::clone(&stream_dropped);
+
+            let worker = std::thread::spawn(move || {
+                let res = state.check_and_recover_with(move |c, _lost| {
+                    let _ = consumer_tx.send(c);
+                    Ok((
+                        RecoverStream {
+                            _consumer: None,
+                            play_calls: play_calls_w,
+                            entered_play: Mutex::new(Some(entered_tx)),
+                            release_play: Mutex::new(Some(release_rx)),
+                            dropped: dropped_w,
+                        },
+                        fmt,
+                    ))
+                });
+                (state, res)
+            });
+
+            let mut recovered_consumer = consumer_rx.recv_timeout(std::time::Duration::from_secs(1)).expect("consumer");
+            assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(()));
+
+            let t0 = std::time::Instant::now();
+            stop_gate.stop();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(20),
+                "stop() ne doit pas bloquer pendant play(), mesuré {elapsed:?}"
+            );
+
+            let mut out = [1.0f32; 4];
+            recovered_consumer.pop_into(&mut out, 2);
+            assert_eq!(out, [0.0, 0.0, 0.0, 0.0], "silence immédiat après stop() pendant play()");
+
+            let _ = release_tx.send(());
+            let (state, res) = worker.join().expect("worker");
+            assert!(!res.expect("pas d'erreur"));
+            assert!(state.stream.is_none(), "stream doit valoir None après play() interrompu par stop()");
+            assert!(stream_dropped.load(Ordering::Acquire), "le flux doit être détruit dès le retour de play()");
+        }
     }
 }

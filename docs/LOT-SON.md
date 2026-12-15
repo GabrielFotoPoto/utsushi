@@ -175,7 +175,17 @@ flowchart LR
 - **Alternatives écartées** :
   - Activer `oxideav-ac3` dès S.2 avant résolution de l'écart de 22 dB, du fuzzing et de l'avis #15 (risque juridique, qualité non maîtrisée et surface mémoire non fuzzée).
 
-### S.3 : Horloge audio maître et synchronisation audio/vidéo
+### S.3a : Branchement du processus audio confiné dans `utsushi-app` (livré)
+
+- **Résultat observable** : toute vidéo contenant une piste audio est lue avec son via le processus confiné `utsushi-audio.exe` (`utsushi.audio`, `Policies::STRICT`, job 32 Mio), piloté depuis un fil dédié (`AudioThread` dans `crates/utsushi-app/src/audio.rs`) qui ne bloque jamais le moteur vidéo ; les formats non pris en charge (AC-3, E-AC-3, DTS) ou les pannes audio affichent un avis traduit FR/EN sous la vidéo (`docs/captures/lecteur-avis-son.png`) sans jamais interrompre la vidéo.
+- **Périmètre** :
+  - Lancement du fils `utsushi-audio.exe` confiné AppContainer `utsushi.audio` avec section PCM anonyme en mémoire partagée (`PcmRingReader`), rééchantillonnage `rubato` et sortie WASAPI (`WasapiOutput`) sur un fil audio dédié (`AudioThread`).
+  - Synchronisation de cycle de vie avec le moteur : pause (sans expiration du chien de garde `NoFrame` au-delà de 20 s, tout en continuant à lire les événements IPC), reprise, saut (y compris après `Eos` sur MP4/AAC par réouverture du démultiplexeur dans `decode.rs`, et rejet des `AudioBlockReady` d'époque périmée) et fermeture propre (0 orphelin, 0 fuite de poignées).
+  - Garantie d'arrêt (`AudioThread::drop` et `StopGate`) : `Drop` n'attend jamais, sans verrou ni attente OS/COM. Après `Drop`, le silence est strict : tout `pop_into` renvoie `0.0` et aucun nouvel appel `AudioPipeline` ne démarre une fois le drapeau lu. Il n'y a aucune fuite, et `KILL_ON_JOB_CLOSE` reste en place. Est accepté et documenté : un `open` ou un `play` WASAPI, un `starter()` suivi d'un `Hello`, ou une trame déjà dans `write_loop`, qui se termine en arrière-plan vers l'instance mourante.
+  - Avis audio non bloquant (`Event::AudioNotice`, bandeau `Notice` dans `lecteur.slint`), effacé à l'ouverture d'un nouveau fichier, à la fermeture, sur erreur fatale ou par action utilisateur.
+- **Hors périmètre** : horloge audio maître fine (`Pacer` asservi sur `frames_played`, fondu <= 5 ms, mesure de dérive 30 min : reportés à S.3b), downmix BS.775 5.1/7.1 avancé (en S.3a les flux > 2 canaux sont réduits à L/R sans avis ; le downmix BS.775 et la normalisation -18 LUFS relèvent de S.4), vitesse != 1x (le son reste à 1x tant que S.8 n'est pas livré), volume/muet (S.4), choix de piste (S.5), audio seul (S.6), AC-3/E-AC-3 (S.2b).
+
+### S.3b : Horloge audio maître et synchronisation audio/vidéo
 
 - **Résultat observable** : une vidéo MP4 (ou MKV/MOV après F.2) avec piste audio se lit en synchronisation A/V mesurée sous 20 ms nominal (40 ms max), y compris après pause, reprise et 30 seeks.
 - **Périmètre** :

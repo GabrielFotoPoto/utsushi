@@ -1,6 +1,6 @@
 # Protocole IPC d'Utsushi (version 5)
 
-Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
+Contrat entre le processus principal et ses trois fils (analyse, décodage, audio). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md) ; version 4 : sous-lot S.1 de [LOT-SON.md](LOT-SON.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
 ## Trame
 
@@ -14,19 +14,23 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 
 | Étiquette | Message | Sens | Charge (après l'étiquette) | Trame |
 |---|---|---|---|---|
-| 1 | `Hello { role }` | les deux | marqueur `UTSU` (4), version u16, rôle u8 (1 principal, 2 analyse, 3 décodage) | 12 |
+| 1 | `Hello { role }` | les deux | marqueur `UTSU` (4), version u16, rôle u8 (1 principal, 2 analyse, 3 décodage, 4 audio) | 12 |
 | 2 | `Open { epoch, file_handle, start_us }` | principal vers fils, **une seule fois** | u32, u64, i64 | 25 |
 | 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 17 à 13 792 |
 | 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), **format de pixel u8, SAR (u16, u16), rotation u8**, nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 52 à 235 |
 | 5 | `FrameReady { epoch, slot, fence_val, pts_us }` | décodage vers principal | u32, u32, u64, i64 | 29 |
 | 6 | `FrameRelease { epoch, slot, fence_val }` | principal vers décodage | u32, u32, u64 | 21 |
-| 7 | `Eos { epoch }` | décodage vers principal | u32 | 9 |
+| 7 | `Eos { epoch }` | décodage ou audio vers principal | u32 | 9 |
 | 8 | `Error { code }` | fils vers principal | code u8 | 6 |
-| 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
+| 9 | **`Seek { epoch, mode, target_us }`** | principal vers décodage ou audio | u32, mode u8 (1 précis, 2 image clé), i64 | 18 |
 | 10 | `Step { epoch }` (2.9) | principal vers décodage | u32 | 9 |
 | 11 | `Rate { epoch, rate_permille }` (réservé, 2.14) | principal vers décodage | u32, u16 (250 à 4000 ; 1000 = vitesse normale) | 11 |
-| 12 | `Stats { epoch }` (2.16) | principal vers décodage | u32 | 9 |
-| 13 | `StatsReply { epoch, video_bitrate_bps }` (2.16) | décodage vers principal | u32, u32 (0 = débit inconnu, C75) | 13 |
+| 12 | `Stats { epoch }` (2.16) | principal vers décodage ou audio | u32 | 9 |
+| 13 | `StatsReply { epoch, video_bitrate_bps, audio_bitrate_bps }` (2.16, S.1) | décodage ou audio vers principal | u32, u32, u32 (0 = débit inconnu, C75) | 17 |
+| 14 | `AudioRingInit(AudioRingInit)` (S.1) | audio vers principal | époque u32, poignée u64, capacité u32, fréquence u32, canaux u8, longueur du nom u8, nom | 28 à 91 |
+| 15 | `SelectAudioTrack { epoch, track_index }` (S.1) | principal vers audio | u32, u8 (`0..MAX_TRACKS`) | 10 |
+| 16 | `AudioBlockReady { epoch, offset_bytes, frames, pts_us }` (S.1) | audio vers principal | u32, u32, u32, i64 | 25 |
+| 17 | `AudioBlockRelease { epoch, offset_bytes, frames }` (S.1) | principal vers audio | u32, u32, u32 | 17 |
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
@@ -64,6 +68,7 @@ nombre de chapitres u8, puis par chapitre : début ms u64, longueur u8, titre
 | Sonde | durée au plus 7 jours, dimensions de 1 à 16 384 (si vidéo), au plus 64 pistes, au plus 128 chapitres, titres de 64 octets au plus |
 | SAR | composantes non nulles, rapport de 1/16 à 16 |
 | `rate_permille` | 250 à 4000 |
+| Tampon PCM audio (`AudioRingInit`, `AudioBlockReady`, `AudioBlockRelease`) | capacité `1..=4 194 304` octets (multiple de 4), `sample_rate` `8 000..=384 000` Hz, `channels` `1..=8`, `frames` `1..=16 384`, au plus `16` blocs en attente (`MAX_AUDIO_PENDING_BLOCKS`) |
 | Énumérations | toute valeur inconnue est refusée (rôle, codec, matrice, code d'erreur, plage, mode de seek, format de pixel, rotation, nature de piste) |
 
 Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'émet pas de message invalide), au décodage et à l'entrée de l'automate. Le principal **revalide** donc la sonde (C19) et les champs de `PoolInit` et `FrameReady` avant tout usage (C16, côté contrat).
@@ -90,11 +95,13 @@ stateDiagram-v2
     AwaitPeerHello --> Idle: reçu Hello (rôle attendu)
     Idle --> AwaitProbe: envoi Open (analyse)
     Idle --> AwaitPoolInit: envoi Open (décodage)
+    Idle --> AwaitAudioRingInit: envoi Open (audio)
     AwaitProbe --> Done: reçu Probe
     AwaitPoolInit --> Streaming: reçu PoolInit (époque de l'Open)
-    Streaming --> Streaming: reçu FrameReady, envoi FrameRelease, envoi Seek, envoi Step, envoi Rate Stats (réservés)
+    AwaitAudioRingInit --> Streaming: reçu AudioRingInit (époque de l'Open)
+    Streaming --> Streaming: reçu FrameReady/AudioBlockReady, envoi FrameRelease/AudioBlockRelease, envoi Seek/Step/SelectAudioTrack/Stats
     Streaming --> EndOfStream: reçu Eos
-    EndOfStream --> EndOfStream: envoi FrameRelease, envoi Step, envoi Rate Stats (réservés)
+    EndOfStream --> EndOfStream: envoi FrameRelease/AudioBlockRelease, envoi Step/SelectAudioTrack/Stats
     EndOfStream --> Streaming: envoi Seek
     AwaitMainHello --> Closed: erreur du fils ou violation
     AwaitPeerHello --> Closed: erreur du fils ou violation
@@ -102,6 +109,7 @@ stateDiagram-v2
     AwaitProbe --> Closed: erreur du fils ou violation
     Done --> Closed: erreur du fils ou violation
     AwaitPoolInit --> Closed: erreur du fils ou violation
+    AwaitAudioRingInit --> Closed: erreur du fils ou violation
     Streaming --> Closed: erreur du fils ou violation
     EndOfStream --> Closed: erreur du fils ou violation
     Closed --> [*]
@@ -111,7 +119,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats` ni `FrameRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `Eos`, `Error` ni `StatsReply` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply` (`WrongDirection`).
 - **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.

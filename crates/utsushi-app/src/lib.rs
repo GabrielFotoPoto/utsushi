@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod audio;
 pub mod clock;
 pub mod current;
 pub mod data;

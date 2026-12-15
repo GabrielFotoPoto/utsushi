@@ -531,6 +531,7 @@ fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zer
     let config = EngineConfig {
         decode_exe: private_decode,
         analyze_exe: child_exe("utsushi-analyze-child"),
+        audio_exe: child_exe("utsushi-audio"),
         timeouts: Timeouts::default(),
         color: ColorSetting::Auto,
         window: None,
@@ -582,6 +583,7 @@ fn cf2d3_3_given_unreadable_appcontainer_folder_then_sandbox_error_no_fallback_a
     let config = EngineConfig {
         decode_exe: private_decode,
         analyze_exe: private_analyze,
+        audio_exe: child_exe("utsushi-audio"),
         timeouts: Timeouts::default(),
         color: ColorSetting::Auto,
         window: None,

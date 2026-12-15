@@ -18,6 +18,7 @@ Invoke-Step 'tests GPU (locaux)' { cargo test -p utsushi-media --locked -- --ign
 # Moteur de lecture (sous-lot 1.7) : vrais fils et vrai GPU ; les fils sont des binaires d'autres crates, construits avant.
 Invoke-Step 'construction des fils' { cargo build --workspace --locked }
 Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
+Invoke-Step 'tests du moteur avec son (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur_son -- --ignored --test-threads=1 }
 # Donnees locales de bout en bout (sous-lot 1.9) : le vrai utsushi.exe avec %LOCALAPPDATA% redirige, puis le dialogue d'ouverture et le dossier Recent de Windows (C26 : sort en le disant si le suivi des documents recents est coupe).
 Invoke-Step 'donnees de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test donnees -- --ignored --test-threads=1 }
 Invoke-Step 'fenetre de bout en bout (GPU, fils, fenetres reelles)' { cargo test -p utsushi-app --locked --test fenetre -- --ignored --test-threads=1 }

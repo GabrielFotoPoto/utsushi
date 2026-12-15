@@ -580,3 +580,9 @@ msgstr "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:
 
 msgid "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."
 msgstr "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."
+
+msgid "Le son s'est arrêté"
+msgstr "Le son s'est arrêté"
+
+msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
+msgstr "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."

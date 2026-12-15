@@ -188,6 +188,7 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
     let table = ActionTable::standard().map_err(|e| StartError::Table(e.to_string()))?;
     let decode_exe = sibling_exe("utsushi-decode")?;
     let analyze_exe = sibling_exe("utsushi-analyze-child")?;
+    let audio_exe = sibling_exe("utsushi-audio")?;
 
     // Moteur logiciel de Slint pour toute l'interface (D1, mesure C37).
     slint::BackendSelector::new()
@@ -211,8 +212,17 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
         main.window().set_size(slint::PhysicalSize::new(width, height));
     }
     // La fenêtre système n'existe qu'après le premier tour de la boucle d'événements : la suite s'y fait.
-    let pending =
-        Rc::new(RefCell::new(Some(Setup { main, theme, table, decode_exe, analyze_exe, command, data, channel })));
+    let pending = Rc::new(RefCell::new(Some(Setup {
+        main,
+        theme,
+        table,
+        decode_exe,
+        analyze_exe,
+        audio_exe,
+        command,
+        data,
+        channel,
+    })));
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
     finish_setup(pending, failure.clone(), 0);
     // Une fenêtre possédée qui ne peut pas se créer arrête la boucle (C103) : elle est jetée et la boucle repart.
@@ -236,6 +246,7 @@ struct Setup {
     table: ActionTable,
     decode_exe: PathBuf,
     analyze_exe: PathBuf,
+    audio_exe: PathBuf,
     command: Command,
     data: Data,
     channel: Option<Listener>,
@@ -257,7 +268,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 }
 
 fn build(setup: Setup) -> Result<(), StartError> {
-    let Setup { main, theme, table, decode_exe, analyze_exe, command, mut data, channel } = setup;
+    let Setup { main, theme, table, decode_exe, analyze_exe, audio_exe, command, mut data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
@@ -274,6 +285,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         EngineConfig {
             decode_exe,
             analyze_exe,
+            audio_exe,
             timeouts: utsushi_process::Timeouts::default(),
             color: color_setting_of(data.preferences().color_matrix),
             window: Some(VideoTarget { hwnd: video.hwnd(), width: size.width.max(1), height: size.height.max(1) }),
@@ -743,6 +755,7 @@ impl App {
     /// Ouvre un fichier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin. Le chemin va au
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_path(&self, path: PathBuf) {
+        self.main.set_audio_notice_id("".into());
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
@@ -837,6 +850,7 @@ impl App {
         };
         self.opening.borrow_mut().close(serial);
         self.set_notice(None, None);
+        self.main.set_audio_notice_id("".into());
         self.sync_data();
         self.apply(effects);
     }
@@ -905,6 +919,13 @@ impl App {
                 self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
+                self.main.set_audio_notice_id("".into());
+            }
+            // Avis audio non bloquant (AC-3, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
+            Event::AudioNotice { error, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.main.set_audio_notice_id(error.kind.id().into());
+                }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
             Event::Bitrate(value) => {
@@ -1544,6 +1565,14 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.osd_notice_hidden.set(true);
                     app.sync_osd_notice();
+                }
+            }
+        });
+        self.main.on_dismiss_audio_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.main.set_audio_notice_id("".into());
                 }
             }
         });

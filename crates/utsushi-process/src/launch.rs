@@ -623,14 +623,16 @@ pub(crate) fn import_handle(process: &OwnedHandle, value: u64, access: u32) -> i
     Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
 }
 
-/// Arrête le processus (sans effet s'il est déjà arrêté) et attend sa fin, au plus `wait_ms`.
+/// Arrête le processus (sans effet s'il est déjà arrêté) et attend sa fin, au plus `wait_ms` (`0` = sans attente).
 pub(crate) fn terminate(process: &OwnedHandle, wait_ms: u32) {
     let handle = HANDLE(process.as_raw_handle());
     // SAFETY : poignée de processus valide avec le droit de terminer (créée par nous). Une erreur
     // (processus déjà arrêté) est sans conséquence.
     unsafe {
         let _ = TerminateProcess(handle, 1);
-        WaitForSingleObject(handle, wait_ms);
+        if wait_ms > 0 {
+            WaitForSingleObject(handle, wait_ms);
+        }
     }
 }
 

@@ -478,6 +478,37 @@ fn a_deaf_child_is_killed_instead_of_blocking_the_main_process() {
     assert!(process_gone(pid));
 }
 
+// GIVEN un fils qui ne lit plus ses commandes et une file sortante saturée
+// WHEN le principal appelle `send_nowait` / `seek_nowait`
+// THEN l'appel rend la main en moins de 200 ms (aucune attente de 5 s) et le fils est tué.
+#[test]
+fn given_saturated_outbox_when_send_nowait_then_returns_under_200ms_and_kills_child() {
+    let mut child = spawn("deaf", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open_nowait(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open_nowait");
+    expect_message(&mut child, Kind::PoolInit);
+
+    let mut outcome = None;
+    let mut fail_elapsed = Duration::ZERO;
+    for epoch in 2..200_000u32 {
+        let call_start = Instant::now();
+        if let Err(error) = child.seek_nowait(epoch, SeekMode::Keyframe, 0) {
+            fail_elapsed = call_start.elapsed();
+            outcome = Some(error);
+            break;
+        }
+    }
+    assert!(
+        fail_elapsed < Duration::from_millis(200),
+        "send_nowait doit rendre la main en < 200 ms sur file saturée, mesuré {fail_elapsed:?}"
+    );
+    assert!(matches!(outcome, Some(SendError::Dead(Failure::Overloaded))), "obtenu {outcome:?}");
+    assert!(child.wait_exited(Duration::from_secs(5)), "le fils doit être tué après send_nowait");
+    drop(child);
+    assert!(process_gone(pid));
+}
+
 // GIVEN un fils actif WHEN le principal l'arrête THEN il disparaît et ses commandes sont refusées.
 #[test]
 fn stop_kills_the_child() {
