@@ -308,6 +308,8 @@ trait DemuxPeer {
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), utsushi_process::SendError>;
     fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError>;
     fn has_exited(&self) -> bool;
+    /// Code de sortie du processus s'il est terminé, même si son événement `Failed` n'est pas encore lisible.
+    fn exit_code(&self) -> Option<u32>;
 }
 
 impl DemuxPeer for DemuxChild {
@@ -325,6 +327,10 @@ impl DemuxPeer for DemuxChild {
 
     fn has_exited(&self) -> bool {
         DemuxChild::has_exited(self)
+    }
+
+    fn exit_code(&self) -> Option<u32> {
+        DemuxChild::exit_code(self)
     }
 }
 
@@ -376,6 +382,8 @@ struct PacketPair<D = DemuxChild> {
 struct Play<C = Child, D = DemuxChild> {
     child: C,
     packet_channel: Option<PacketPair<D>>,
+    /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
+    demux_finished: bool,
     _file: File,
     /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
     open_start_us: i64,
@@ -610,6 +618,7 @@ impl Worker {
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
+            demux_finished: false,
             _file: analysis.file,
             open_start_us: 0,
             epoch: 1,
@@ -884,16 +893,32 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
-            Some(ChildEvent::Message(message)) => self.on_message(message, renderer, sink, serial)?,
+            Some(ChildEvent::Message(message)) => {
+                self.on_message(message, renderer, sink, serial).map_err(|stop| self.prefer_decoder_report(stop))?;
+            }
         }
         self.confirm_fences(renderer);
         self.present(renderer, sink, serial, origin)?;
         self.release_done(renderer)
     }
 
+    /// Le rendu a échoué (typiquement : poignées d'un décodeur déjà mort, rejetées) : si le décodeur a laissé une
+    /// défaillance en attente (erreur rapportée ou crash), c'est elle la cause et elle l'emporte sur l'échec du rendu.
+    fn prefer_decoder_report(&mut self, stop: Stop) -> Stop {
+        if !matches!(stop, Stop::Render(_)) {
+            return stop;
+        }
+        match self.child.next_event(Duration::ZERO) {
+            Some(ChildEvent::Failed(failure)) => self.attribute_decode_failure(&failure),
+            _ => stop,
+        }
+    }
+
     /// Attribue une défaillance remontée par le décodeur en mode paire confinée : si le démultiplexeur
-    /// a déjà remonté une erreur ou s'est terminé, on lui attribue l'arrêt (`DecoderStopped` en cas de
-    /// crash) sans aucune fenêtre d'attente arbitraire. La fermeture prématurée du tube v1 sans `Eos`
+    /// a déjà remonté une erreur ou s'est terminé en panne, on lui attribue l'arrêt (`DecoderStopped` en cas de
+    /// crash) sans aucune fenêtre d'attente arbitraire. Une sortie du démultiplexeur avec le code 0 est sa fin
+    /// normale : elle ne l'emporte pas sur l'erreur rapportée par le décodeur (`DecoderFailed`).
+    /// La fermeture prématurée du tube v1 sans `Eos`
     /// ni `Cancel` fait sortir le pont `utsushi-decode` sans `CorruptMedia` (`Failure::Exited`/`Lost` ->
     /// `DecoderStopped`), même si l'EOF arrive avant que Windows ne signale la fin du processus (CF2d.3-3).
     fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
@@ -902,12 +927,13 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
         };
         while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
             match ev {
+                ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(demux_failure) => return Stop::Kind(map::kind_of_failure(&demux_failure)),
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Message(_) => return Stop::Kind(ErrorKind::DecoderFault),
             }
         }
-        if pair.demux.has_exited() {
+        if pair.demux.has_exited() && !self.demux_finished && pair.demux.exit_code() != Some(0) {
             return Stop::Kind(ErrorKind::DecoderStopped);
         }
         Stop::Kind(map::kind_of_failure(decode_failure))
@@ -915,6 +941,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
 
     /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
     /// envoie `Open` après `Hello`, accepte `Probe`, et remonte immédiatement tout crash/erreur.
+    /// Sa sortie avec le code 0 est une fin normale : elle est retenue, pas remontée comme une panne.
     fn poll_demux(&mut self) -> Result<(), Stop> {
         let Some(pair) = self.packet_channel.as_mut() else {
             return Ok(());
@@ -925,6 +952,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
                     pair.demux.open(&self._file, 1, self.open_start_us)?;
                 }
                 ChildEvent::Message(Message::Probe(_)) => {}
+                ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(failure) => return Err(Stop::Kind(map::kind_of_failure(&failure))),
                 ChildEvent::Message(_) => return Err(Stop::Kind(ErrorKind::DecoderFault)),
             }
@@ -939,6 +967,7 @@ impl<C: DecodeChild, D: DemuxPeer> Play<C, D> {
     fn recycle_with(&mut self, child: C) {
         let resume_at = self.resume_target_us.max(0);
         self.child = child;
+        self.demux_finished = false;
         self.open_start_us = resume_at;
         self.epoch = 1;
         self.queue.clear();
@@ -1554,6 +1583,8 @@ mod recyclage_fils_tests {
         has_current: bool,
         black_draws: usize,
         retired: Vec<Release>,
+        /// Simule un décodeur déjà mort : la duplication de ses poignées est rejetée.
+        reject_handles: bool,
     }
 
     impl FakeRenderer {
@@ -1564,12 +1595,19 @@ mod recyclage_fils_tests {
                 has_current: false,
                 black_draws: 0,
                 retired: Vec::new(),
+                reject_handles: false,
             }
         }
     }
 
     impl VideoRenderer for FakeRenderer {
         fn import_pool(&mut self, pool: &PoolInit, _source: SourceProcess<'_>) -> Result<PoolReport, RenderError> {
+            if self.reject_handles {
+                return Err(RenderError::HandleRejected {
+                    object: utsushi_render::SharedObject::Fence,
+                    detail: "duplication : processus terminé".into(),
+                });
+            }
             Ok(PoolReport {
                 width: pool.width,
                 height: pool.height,
@@ -1621,6 +1659,7 @@ mod recyclage_fils_tests {
         Play {
             child,
             packet_channel: None,
+            demux_finished: false,
             _file: file,
             open_start_us: 0,
             epoch: 1,
@@ -1901,6 +1940,8 @@ mod recyclage_fils_tests {
         /// Séquence d'événements retournés par `next_event` (`None` simule l'absence d'événement au 1er poll).
         responses: VecDeque<Option<ChildEvent>>,
         exited: bool,
+        /// Code de sortie lisible dès que le processus est terminé (`None` : vivant).
+        exit_code: Option<u32>,
         waits: Vec<Duration>,
     }
 
@@ -1921,6 +1962,10 @@ mod recyclage_fils_tests {
         fn has_exited(&self) -> bool {
             self.exited
         }
+
+        fn exit_code(&self) -> Option<u32> {
+            self.exit_code
+        }
     }
 
     fn test_play_with_demux(
@@ -1931,6 +1976,7 @@ mod recyclage_fils_tests {
         Play {
             child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
+            demux_finished: false,
             _file: file,
             open_start_us: 0,
             epoch: 1,
@@ -1959,6 +2005,139 @@ mod recyclage_fils_tests {
         }
     }
 
+    /// Critère 5 (pool refusé) : un décodeur qui a rapporté `DecoderFailed` juste après `PoolInit` est déjà mort ; la
+    /// duplication de ses poignées échoue, mais c'est son erreur que l'écran affiche, pas `DecoderFault`.
+    #[test]
+    fn given_pool_init_then_decoder_failed_when_the_handles_are_rejected_then_the_decoder_error_is_shown() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        renderer.reject_handles = true;
+        let origin = Instant::now();
+        let mut play = test_play_with_demux(
+            [
+                ChildEvent::Message(Message::PoolInit(test_pool_init())),
+                ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::DecoderFailed)),
+            ],
+            FakeDemux {
+                responses: VecDeque::from([Some(ChildEvent::Failed(utsushi_process::Failure::Exited(0))), None]),
+                exited: true,
+                exit_code: Some(1),
+                waits: Vec::new(),
+            },
+        );
+        let stop = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderFailed);
+    }
+
+    /// Correctif 2a : Windows signale la sortie du démultiplexeur (code 0) avant que son `Exited(0)` soit lisible :
+    /// ce n'est pas une panne, l'erreur rapportée par le décodeur reste affichée. Un code non nul, lui, est une panne.
+    #[test]
+    fn given_demux_exit_0_not_yet_readable_when_decoder_reports_then_decoder_error_shown_and_crash_still_stopped() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        let origin = Instant::now();
+        let reported = || ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::DecoderFailed));
+        let mut clean = test_play_with_demux(
+            [reported()],
+            FakeDemux { responses: VecDeque::new(), exited: true, exit_code: Some(0), waits: Vec::new() },
+        );
+        let stop = clean.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderFailed);
+        let mut crashed = test_play_with_demux(
+            [reported()],
+            FakeDemux { responses: VecDeque::new(), exited: true, exit_code: Some(0xC000_0005), waits: Vec::new() },
+        );
+        let stop = crashed.step_once(&mut renderer, &sink, 2, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderStopped);
+    }
+
+    /// Correctif 2b : `demux_finished` ne survit pas au recyclage et ne masque pas un crash du nouveau démultiplexeur.
+    #[test]
+    fn given_demux_finished_before_recycle_when_new_demux_crashes_then_decoder_stopped() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        let origin = Instant::now();
+        let mut play = test_play_with_demux(
+            [],
+            FakeDemux {
+                responses: VecDeque::from([Some(ChildEvent::Failed(utsushi_process::Failure::Exited(0)))]),
+                exited: true,
+                exit_code: Some(0),
+                waits: Vec::new(),
+            },
+        );
+        play.poll_demux().expect("fin normale");
+        assert!(play.demux_finished);
+        play.recycle_with(FakeChild {
+            sent: Vec::new(),
+            events: VecDeque::from([ChildEvent::Failed(utsushi_process::Failure::Reported(
+                utsushi_ipc::ErrorCode::DecoderFailed,
+            ))]),
+        });
+        play.packet_channel = Some(PacketPair {
+            demux: FakeDemux { responses: VecDeque::new(), exited: true, exit_code: Some(1), waits: Vec::new() },
+            decode_pipe: None,
+            hevc_store_dir: None,
+        });
+        let stop = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderStopped);
+    }
+
+    /// Correctif 2c : après un échec de rendu, un crash du décodeur déjà disponible l'emporte (pas seulement
+    /// une erreur rapportée) : un vrai crash est une panne, pas un `DecoderFault`.
+    #[test]
+    fn given_render_failure_when_a_decoder_crash_event_is_available_then_decoder_stopped() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        renderer.reject_handles = true;
+        let origin = Instant::now();
+        let mut play = test_play_with_demux(
+            [
+                ChildEvent::Message(Message::PoolInit(test_pool_init())),
+                ChildEvent::Failed(utsushi_process::Failure::Exited(0xC000_0005)),
+            ],
+            FakeDemux { responses: VecDeque::new(), exited: false, exit_code: None, waits: Vec::new() },
+        );
+        let stop = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderStopped);
+    }
+
+    /// Critère 5 (fin du démultiplexeur) : `Exited(0)` du démultiplexeur n'est pas une panne et ne masque pas
+    /// l'erreur rapportée par le décodeur, qu'elle soit lue avant ou après la fin du démultiplexeur.
+    #[test]
+    fn given_decoder_failed_after_pool_init_when_the_demuxer_exits_with_code_0_then_decoder_failed_is_shown() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        let origin = Instant::now();
+        let decoder_failed =
+            || ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::DecoderFailed));
+        let demux_exit_0 = || Some(ChildEvent::Failed(utsushi_process::Failure::Exited(0)));
+        // Fin du démultiplexeur vue par `poll_demux` avant l'erreur du décodeur.
+        let mut before = test_play_with_demux(
+            [decoder_failed()],
+            FakeDemux {
+                responses: VecDeque::from([demux_exit_0(), None]),
+                exited: true,
+                exit_code: Some(1),
+                waits: Vec::new(),
+            },
+        );
+        let stop = before.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderFailed);
+        // Fin du démultiplexeur vue seulement au moment d'attribuer l'erreur du décodeur.
+        let mut after = test_play_with_demux(
+            [decoder_failed()],
+            FakeDemux {
+                responses: VecDeque::from([None, demux_exit_0()]),
+                exited: true,
+                exit_code: Some(1),
+                waits: Vec::new(),
+            },
+        );
+        let stop = after.step_once(&mut renderer, &sink, 2, origin, Duration::ZERO).expect_err("échec attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderFailed);
+    }
+
     #[test]
     fn given_demux_crashes_between_polls_and_decode_reports_corrupt_then_engine_attributes_decoder_stopped() {
         let sink: Sink = Box::new(|_| {});
@@ -1966,11 +2145,11 @@ mod recyclage_fils_tests {
         let origin = Instant::now();
 
         // Cas A : EOF sur le tube paquets AVANT que la fin du processus démultiplexeur ne soit visible
-        // côté OS (`exited: false`, aucun événement demux encore reçu). Le pont ferme proprement sans
+        // côté OS (`exited: false, exit_code: None`, aucun événement demux encore reçu). Le pont ferme proprement sans
         // `CorruptMedia` (`Failure::Exited(0)` / `Failure::Lost`) -> `DecoderStopped`, sans attente arbitraire.
         let mut play_eof_first = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Exited(0))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, exit_code: None, waits: Vec::new() },
         );
         let err_eof_first = play_eof_first
             .step_once(&mut renderer, &sink, 1, origin, Duration::ZERO)
@@ -1988,6 +2167,7 @@ mod recyclage_fils_tests {
             FakeDemux {
                 responses: VecDeque::from([None, Some(ChildEvent::Failed(utsushi_process::Failure::Lost))]),
                 exited: true,
+                exit_code: Some(1),
                 waits: Vec::new(),
             },
         );
@@ -2003,7 +2183,7 @@ mod recyclage_fils_tests {
         // du démultiplexeur n'a même pas encore poussé son événement, mais le processus OS est déjà mort.
         let mut play_b = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: true, waits: Vec::new() },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: true, exit_code: Some(1), waits: Vec::new() },
         );
         let err_b = play_b
             .step_once(&mut renderer, &sink, 3, origin, Duration::ZERO)
@@ -2018,7 +2198,7 @@ mod recyclage_fils_tests {
         // (trame invalide reçue) du décodeur reste bien `ErrorKind::Corrupt`, sans attente arbitraire.
         let mut play_c = test_play_with_demux(
             [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::CorruptMedia))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, exit_code: None, waits: Vec::new() },
         );
         let err_c = play_c
             .step_once(&mut renderer, &sink, 4, origin, Duration::ZERO)
@@ -2063,7 +2243,12 @@ mod recyclage_fils_tests {
         for cut in [2usize, wire.len() / 2] {
             let mut play_mid_eof = test_play_with_demux(
                 [ChildEvent::Failed(bridge_outcome(&wire[..cut]))],
-                FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+                FakeDemux {
+                    responses: VecDeque::from([None, None]),
+                    exited: false,
+                    exit_code: None,
+                    waits: Vec::new(),
+                },
             );
             let err_mid = play_mid_eof
                 .step_once(&mut renderer, &sink, 5, origin, Duration::ZERO)
@@ -2078,7 +2263,7 @@ mod recyclage_fils_tests {
         invalid_complete[26..30].copy_from_slice(&64u32.to_le_bytes());
         let mut play_invalid = test_play_with_demux(
             [ChildEvent::Failed(bridge_outcome(&invalid_complete))],
-            FakeDemux { responses: VecDeque::from([None, None]), exited: false, waits: Vec::new() },
+            FakeDemux { responses: VecDeque::from([None, None]), exited: false, exit_code: None, waits: Vec::new() },
         );
         let err_invalid = play_invalid
             .step_once(&mut renderer, &sink, 6, origin, Duration::ZERO)

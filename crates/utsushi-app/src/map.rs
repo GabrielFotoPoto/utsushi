@@ -25,6 +25,8 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::DecoderFailed => ErrorKind::DecoderFailed,
         ErrorCode::UnsupportedAudioAc3 => ErrorKind::UnsupportedAudioAc3,
         ErrorCode::UnsupportedAudio => ErrorKind::UnsupportedAudio,
+        ErrorCode::UnsupportedBitDepth => ErrorKind::UnsupportedBitDepth,
+        ErrorCode::UnsupportedChroma => ErrorKind::UnsupportedChroma,
     }
 }
 
@@ -103,6 +105,10 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
     if info.tracks.is_empty() {
         return Err(ErrorKind::Unsupported);
     }
+    // Le décodeur système ne sort que du NV12 8 bits : plus de 8 bits est refusé ici, avant tout processus de décodage.
+    if video.pixel_format == PixelFormat::P010 {
+        return Err(ErrorKind::UnsupportedBitDepth);
+    }
     match (info.container, video.codec) {
         // MP4 reste limité à H.264 dans F.2d (MP4 HEVC est dans F.2e, arbitrage Q1 du 2026-12-15).
         (Container::Mp4, Codec::H264) => Ok(()),
@@ -162,6 +168,32 @@ mod tests {
             fence: 3,
             decoder: "Test".into(),
         }
+    }
+
+    #[test]
+    fn given_a_10_bit_probe_when_checked_then_the_bit_depth_error_replaces_the_generic_unsupported_one() {
+        for (container, codec) in
+            [(Container::Mkv, Codec::H264), (Container::Mp4, Codec::H264), (Container::Mov, Codec::H264)]
+        {
+            let mut info = probe(codec, 640, 360, 1);
+            info.container = container;
+            info.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
+            assert_eq!(check_probe(&info), Err(ErrorKind::UnsupportedBitDepth), "{container:?}");
+        }
+        let mut eight_bit = probe(Codec::H264, 640, 360, 1);
+        eight_bit.container = Container::Mkv;
+        assert_eq!(check_probe(&eight_bit), Ok(()));
+    }
+
+    #[test]
+    fn given_the_video_refusal_codes_when_mapped_then_each_has_its_own_kind() {
+        assert_eq!(kind_of_code(ErrorCode::UnsupportedBitDepth), ErrorKind::UnsupportedBitDepth);
+        assert_eq!(kind_of_code(ErrorCode::UnsupportedChroma), ErrorKind::UnsupportedChroma);
+        assert_eq!(kind_of_failure(&Failure::Reported(ErrorCode::UnsupportedBitDepth)), ErrorKind::UnsupportedBitDepth);
+        assert_eq!(
+            utsushi_ui::UserError::new(ErrorKind::UnsupportedBitDepth).title(),
+            "Vidéo 10 bits non prise en charge"
+        );
     }
 
     #[test]

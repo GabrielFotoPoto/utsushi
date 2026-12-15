@@ -101,7 +101,12 @@ fn given_des_sar_when_on_sonde_then_ils_sont_reduits_et_les_valeurs_douteuses_ig
 
 #[test]
 fn given_un_sar_en_dehors_de_la_premiere_boite_pasp_when_on_sonde_then_la_premiere_est_retenue() {
-    let stsd = stsd_video_with(b"avc1", 640, 480, &[&boxed(b"avcC", &[0; 12]), &pasp(4, 3), &pasp(1, 1)]);
+    let stsd = stsd_video_with(
+        b"avc1",
+        640,
+        480,
+        &[&boxed(b"avcC", &utsushi_analyze::corpus_mkv::avcc_high_8_bit()), &pasp(4, 3), &pasp(1, 1)],
+    );
     let info = sonde(&film_avec(&[&video_decrite(None, &stsd)], &[]));
     assert_eq!(info.video.unwrap().sar, Sar::new(4, 3));
 }

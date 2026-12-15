@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 3)
+# Protocole IPC d'Utsushi (version 5)
 
 Contrat entre le processus principal et ses deux fils (analyse, décodage). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -30,7 +30,7 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
-**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`, `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`) : le texte lisible est choisi par le principal.
+**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`, `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`, `UnsupportedAudioAc3`, `UnsupportedAudio`, `UnsupportedBitDepth`, `UnsupportedChroma`) : le texte lisible est choisi par le principal.
 
 ### Sonde (`Probe`)
 
@@ -44,7 +44,7 @@ nombre de chapitres u8, puis par chapitre : début ms u64, longueur u8, titre
 ```
 
 - **Pas de vidéo** : `video` absent. Un fichier **audio seul** est une sonde valide du contrat (préparation du futur lot son) ; le lecteur actuel la refuse avec `Unsupported` (`map::check_probe`) tant que le son n'est pas lu.
-- **Format de pixel** : `Unknown` (0) quand la sonde ne le sait pas (elle ne lit pas la configuration du codec), `Nv12` (1), `P010` (2). Le décodeur annonce toujours le format réel dans `PoolInit` (jamais `Unknown`). **P010 est déclarable mais refusé** par le principal (`map::check_pool` : `Unsupported`) tant qu'il n'est pas rendu (C49).
+- **Format de pixel** : `Unknown` (0) quand la sonde ne le sait pas (pour le H.264, elle lit le SPS de `avcC` : plus de 8 bits donne `P010`, refusé par `map::check_probe` en `UnsupportedBitDepth`, et un 4:2:2 ou 4:4:4 en 8 bits échoue avec le code `UnsupportedChroma` ; le 8 bits en 4:2:0 reste `Unknown`), `Nv12` (1), `P010` (2). Le décodeur annonce toujours le format réel dans `PoolInit` (jamais `Unknown`). **P010 est déclarable mais refusé** par le principal (`map::check_pool` : `Unsupported`) tant qu'il n'est pas rendu (C49).
 - **SAR** : deux entiers 16 bits non nuls, rapport entre 1/16 et 16 ; 0:0 sur le fil veut dire « inconnu » (`None`). Un seul des deux nul, ou un rapport hors bornes, est une trame invalide. Un producteur qui lit un SAR douteux dans un fichier l'ignore (`Sar::from_ratio`) au lieu de le transmettre.
 - **Rotation** : `Deg0` (0), `Deg90` (1), `Deg180` (2), `Deg270` (3), dans le sens horaire. Portée par le contrat, **pas appliquée à l'affichage** (lot 3, #74).
 - **Pistes** : nature (`Video` 1, `Audio` 2, `Subtitle` 3, `Other` 4), langue ISO 639-2 en trois lettres minuscules ou trois zéros (inconnue), titre.
@@ -70,7 +70,7 @@ Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'ém
 
 ## Version
 
-La version (u16, aujourd'hui **3**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **5**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -136,6 +136,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ## Historique des versions
 
+- **5** : nouveaux codes d'erreur `UnsupportedBitDepth` (14) et `UnsupportedChroma` (15) (H.264 10 bits ou hors 4:2:0). La version monte : un pair v4 les rejette (`InvalidField("code")`) et afficherait une fausse panne ; avec la v5 il est refusé dès le `Hello` (« Composant incompatible »). La v4 est celle du lot son S.1.
 - **3** : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu, sous-lot 2.16) ; champ `container` (`Container`) dans `ProbeInfo`, extension de `Codec` (VP8, MPEG-2 et codecs audio de base : AAC, FLAC, Vorbis, Opus, MP3, PCM, ALAC, AC-3, E-AC-3), nouveaux codes d'erreur distincts `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed` (sous-lot F.1).
 - **2** (sous-lot 2.1) : `Seek` distinct d'`Open` (mode précis ou image clé), un seul `Open`, format de pixel, SAR et rotation dans la sonde et le pool, sonde sans vidéo (audio seul), pistes et chapitres titrés, `MAX_FRAME_LEN` relevé à 16 Kio pour la sonde seule, messages `Step`, `Rate` et `Stats` réservés, code d'erreur `NotSupported`.
 - **1** (sous-lot 1.2) : première version.

@@ -123,6 +123,10 @@ wire_enum! {
         UnsupportedAudioAc3 = 12,
         /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, ALAC, AAC > 2 canaux ; CS5).
         UnsupportedAudio = 13,
+        /// Vidéo H.264 de plus de 8 bits : le décodeur système ne sort que du NV12 (8 bits) et le rendu ne lit que lui.
+        UnsupportedBitDepth = 14,
+        /// Vidéo H.264 dont la chrominance n'est pas du 4:2:0 (4:2:2, 4:4:4, monochrome) : refusée pour la même raison.
+        UnsupportedChroma = 15,
     }
 }
 

@@ -62,3 +62,10 @@ path = "fuzz_targets/recent.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sps"
+path = "fuzz_targets/sps.rs"
+test = false
+doc = false
+bench = false

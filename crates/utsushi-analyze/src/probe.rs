@@ -23,6 +23,8 @@ use utsushi_ipc::{
 
 use crate::demux::DemuxError as MkvDemuxError;
 use crate::demux::mkv::MkvDemuxer;
+use utsushi_ipc::h264::PrefixError;
+
 use crate::error::ProbeError;
 use crate::isobmff::{BoxHeader, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
@@ -90,6 +92,7 @@ struct SampleEntry {
     width: u16,
     height: u16,
     sar: Option<Sar>,
+    pixel_format: PixelFormat,
 }
 
 struct VideoTrack {
@@ -612,7 +615,7 @@ impl<R: Read + Seek> Prober<R> {
                                 codec: cfg.codec,
                                 width: cfg.width,
                                 height: cfg.height,
-                                pixel_format: PixelFormat::Unknown,
+                                pixel_format: pixel_format_of(cfg.codec, &cfg.codec_private)?,
                                 sar: cfg.sar,
                                 rotation: cfg.rotation,
                             }),
@@ -791,7 +794,7 @@ impl<R: Read + Seek> Prober<R> {
                     width,
                     height,
                     codec: sample.codec,
-                    pixel_format: PixelFormat::Unknown,
+                    pixel_format: sample.pixel_format,
                     sar: sample.sar,
                     rotation,
                 })
@@ -1050,22 +1053,70 @@ impl<R: Read + Seek> Prober<R> {
         }
         let entry_start = stsd.payload_start.checked_add(ENTRY_HEADER).ok_or(ProbeError::BoxOverflow)?;
         let entry_end = entry_start.checked_add(u64::from(entry_size)).ok_or(ProbeError::BoxOverflow)?;
-        let sar = self.find_sar(entry_start.saturating_add(VISUAL_FIELDS_END), entry_end)?;
-        Ok(Some(SampleEntry { codec: codec_of(&fourcc), width, height, sar }))
+        let (sar, avcc) = self.find_sar_and_avcc(entry_start.saturating_add(VISUAL_FIELDS_END), entry_end)?;
+        let codec = codec_of(&fourcc);
+        let pixel_format = match (codec, avcc) {
+            (Codec::H264, Some((prefix, total_len))) => pixel_format_from_avcc(&prefix, total_len)?,
+            _ => PixelFormat::Unknown,
+        };
+        Ok(Some(SampleEntry { codec, width, height, sar, pixel_format }))
     }
 
-    /// Cherche `pasp` parmi les boîtes enfants de l'entrée (de `from` à `end`) : espacement horizontal et vertical.
-    fn find_sar(&mut self, from: u64, end: u64) -> Result<Option<Sar>> {
+    /// Cherche `pasp` et `avcC` parmi les boîtes enfants de l'entrée (de `from` à `end`) : espacement horizontal et
+    /// vertical, puis le début du bloc `avcC` (de quoi lire le SPS) avec sa taille réelle.
+    fn find_sar_and_avcc(&mut self, from: u64, end: u64) -> Result<(Option<Sar>, Option<AvccPrefix>)> {
         let mut pos = from;
+        let mut sar = None;
+        let mut avcc = None;
         while let Some(child) = self.next_box(&mut pos, end)? {
-            if child.kind == *b"pasp" {
-                let raw = self.payload::<8>(&child, 0)?;
-                let mut f = Fields::new(&raw);
-                return Ok(Sar::from_ratio(f.u32()?, f.u32()?));
+            match &child.kind {
+                b"pasp" if sar.is_none() => {
+                    let raw = self.payload::<8>(&child, 0)?;
+                    let mut f = Fields::new(&raw);
+                    sar = Sar::from_ratio(f.u32()?, f.u32()?);
+                }
+                b"avcC" if avcc.is_none() => {
+                    let (prefix, count) = self.payload_prefix::<AVCC_PREFIX_LEN>(&child, 0, AVCC_PREFIX_LEN as u64)?;
+                    let total = usize::try_from(child.payload_len()).map_err(|_| ProbeError::BoxOverflow)?;
+                    avcc = Some((prefix.get(..count).unwrap_or_default().to_vec(), total));
+                }
+                _ => {}
             }
         }
-        Ok(None)
+        Ok((sar, avcc))
     }
+}
+
+/// Début d'un bloc `avcC` lu et sa taille réelle.
+type AvccPrefix = (Vec<u8>, usize);
+
+/// Octets de tête de `avcC` lus par la sonde : les champs de format de chaque SPS y sont (les SPS entiers ne sont pas
+/// lus). Pour un MP4 ou un MOV, un SPS plus loin que cette borne est refusé (`CodecConfigBeyondLimit`) ; pour un MKV,
+/// le bloc est déjà lu en entier sous budget : il n'est pas tronqué.
+pub(crate) const AVCC_PREFIX_LEN: usize = 4096;
+
+/// Format de pixels annoncé par la sonde : `P010` au-delà de 8 bits, sinon `Unknown` (comme avant). Un H.264 qui n'est
+/// pas en 4:2:0 est refusé ici (aucun format du contrat ne le décrit) ; un SPS illisible est un fichier abîmé.
+fn pixel_format_from_avcc(prefix: &[u8], total_len: usize) -> Result<PixelFormat> {
+    // Tous les SPS partent au décodeur : le plus exigeant décide.
+    let formats = utsushi_ipc::h264::avcc_prefix_sps_formats(prefix, total_len).map_err(|error| match error {
+        PrefixError::BeyondPrefix => ProbeError::CodecConfigBeyondLimit,
+        PrefixError::Malformed => ProbeError::InvalidCodecConfig,
+    })?;
+    if formats.iter().any(|format| format.is_high_bit_depth()) {
+        Ok(PixelFormat::P010)
+    } else if formats.iter().any(|format| format.chroma_format_idc != 1) {
+        Err(ProbeError::UnsupportedChroma)
+    } else {
+        Ok(PixelFormat::Unknown)
+    }
+}
+
+fn pixel_format_of(codec: Codec, codec_private: &[u8]) -> Result<PixelFormat> {
+    if codec != Codec::H264 {
+        return Ok(PixelFormat::Unknown);
+    }
+    pixel_format_from_avcc(codec_private, codec_private.len())
 }
 
 /// Une information facultative (langue, rotation) dont la boîte est trop courte est absente, pas une erreur ;

@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// Construit un MKV hostile dont le premier bloc vidéo est normal mais le deuxième bloc utilise du lacing vidéo.
 fn hostile_mkv_mid_stream_lacing() -> Vec<u8> {
-    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x02, 0x68, 0xEE];
+    let avcc = utsushi_analyze::corpus_mkv::avcc_high_8_bit();
     let info = make_info(1_000_000, 4_000.0);
     let tracks = ebml_elem(
         0x1654_AE6B,
@@ -77,7 +77,7 @@ fn hostile_mkv_unknown_cluster_with_trailing_data() -> Vec<u8> {
 
 /// Construit un MKV valide avec `num_frames` images clés de `frame_size` octets (une par seconde).
 fn synthetic_mkv_with_frames(num_frames: usize, frame_size: usize) -> Vec<u8> {
-    let avcc = [0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x02, 0x68, 0xEE];
+    let avcc = utsushi_analyze::corpus_mkv::avcc_high_8_bit();
     let duration_ms = (num_frames as f64) * 1_000.0;
     let info = make_info(1_000_000, duration_ms);
     let tracks = ebml_elem(

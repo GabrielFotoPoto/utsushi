@@ -62,7 +62,7 @@ fn cf2a_2_given_nalu_length_exceeding_packet_when_converted_then_rejected_as_cor
     // avcC minimal valide (nal_length_size = 4, 1 SPS de 4 octets, 1 PPS de 2 octets).
     let avcc = [
         0x01, 0x64, 0x00, 0x28, 0xFF, // version, profile, compat, level, lengthSizeMinusOne=3 (4 octets)
-        0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, // 1 SPS
+        0xE1, 0x00, 0x04, 0x67, 0x42, 0x00, 0x28, // 1 SPS (Baseline : aucun champ de chrominance)
         0x01, 0x00, 0x02, 0x68, 0xEE, // 1 PPS
     ];
     let cfg = CodecConfig::parse(Codec::H264, &avcc).expect("avcC valide");
@@ -81,6 +81,37 @@ fn cf2a_2_given_nalu_length_exceeding_packet_when_converted_then_rejected_as_cor
     let huge_priv = vec![0x01u8; MAX_CODEC_PRIVATE_LEN + 1];
     let err = CodecConfig::parse(Codec::H264, &huge_priv).unwrap_err();
     assert_eq!(err.code, ErrorCode::LimitExceeded);
+}
+
+/// Critères 3 et 7 côté décodeur : le refus a lieu dans l'analyse de `avcC`, avant tout MFT et tout pool.
+#[test]
+fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal_before_any_decoder() {
+    use utsushi_analyze::corpus_mkv::{avcc_high_8_bit, avcc_synthetic, avcc_two_sps};
+    let parse = |avcc: &[u8]| CodecConfig::parse(Codec::H264, avcc);
+    // High 10 bits 4:2:0, et 4:2:2 en 10 bits : refus de profondeur.
+    assert_eq!(parse(&avcc_synthetic(110, 1, 2, 2)).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&avcc_synthetic(122, 2, 2, 2)).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    // 4:2:2 et 4:4:4 en 8 bits : refus de chrominance.
+    assert_eq!(parse(&avcc_synthetic(122, 2, 0, 0)).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert_eq!(parse(&avcc_synthetic(244, 3, 0, 0)).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    // Non-régression : High 8 bits, et High 10 qui contient du 8 bits.
+    assert!(parse(&avcc_high_8_bit()).is_ok());
+    assert!(parse(&avcc_synthetic(110, 1, 0, 0)).is_ok());
+    // Tous les SPS sont transmis au décodeur : un second SPS en 10 bits ou en 4:2:2 est refusé aussi.
+    assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&avcc_two_sps((100, 1, 0, 0), (122, 2, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert!(parse(&avcc_two_sps((100, 1, 0, 0), (110, 1, 0, 0))).is_ok());
+    // Même priorité que la sonde : un SPS 4:2:2 en 8 bits suivi d'un SPS 10 bits est refusé pour la profondeur.
+    assert_eq!(parse(&avcc_two_sps((122, 2, 0, 0), (110, 1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    // SPS illisible ou incohérent : média corrompu, sans panique.
+    let good = avcc_synthetic(110, 1, 2, 2);
+    for cut in 0..good.len() {
+        let _ = parse(&good[..cut]);
+    }
+    let mut unreadable = good.clone();
+    let sps_end = 8 + usize::from(unreadable[7]);
+    unreadable[12..sps_end].fill(0);
+    assert_eq!(parse(&unreadable).unwrap_err().code, ErrorCode::CorruptMedia);
 }
 
 #[test]

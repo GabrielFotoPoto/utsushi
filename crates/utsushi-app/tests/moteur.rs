@@ -166,6 +166,25 @@ fn given_a_decoder_killed_during_playback_when_detected_then_a_readable_error_co
 
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_10_bit_or_422_h264_when_opened_then_a_typed_refusal_comes_and_an_8_bit_file_plays_afterwards() {
+    use utsushi_analyze::corpus_mkv::{avcc_synthetic, build_reference_mkv};
+    let scratch = Scratch::new("h264-10-bits");
+    let mut harness = Harness::new();
+    for (name, avcc, attendu) in [
+        ("ZZ-TEST-10-bits.mkv", avcc_synthetic(110, 1, 2, 2), ErrorKind::UnsupportedBitDepth),
+        ("ZZ-TEST-422-8-bits.mkv", avcc_synthetic(122, 2, 0, 0), ErrorKind::UnsupportedChroma),
+    ] {
+        let path = scratch.write(name, &build_reference_mkv("V_MPEG4/ISO/AVC", &avcc, None, &[], None));
+        harness.open(&path);
+        let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
+        assert_eq!(failure_kind(&events), Some(attendu), "{name} : {events:?}");
+    }
+    // Le lecteur reste utilisable : un fichier 8 bits se lit ensuite.
+    play(&mut harness, SHORT);
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn given_a_truncated_mp4_when_opened_then_an_error_is_shown_and_the_player_stays_alive() {
     let scratch = Scratch::new("c9");
     let bytes = std::fs::read(video(SHORT)).expect("vidéo de synthèse");
