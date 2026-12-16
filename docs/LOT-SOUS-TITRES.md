@@ -12,7 +12,7 @@ Décisions déjà prises et reprises telles quelles : sous-titres en Rust, analy
 
 ## Hors périmètre
 
-- **Choix de piste audio** : issue **#6**, cadrée en parallèle (`docs/LOT-SON.md`, sous-lot S.5). Ce lot ne touche pas à l'audio. Une **zone « Pistes » commune** (audio au-dessus, sous-titres en dessous) est proposée dans la maquette ; l'accord avec le cadrage de #6 reste à confirmer (voir « Points à trancher »).
+- **Choix de piste audio** : issue **#6**, cadrée en parallèle (`docs/LOT-SON.md`, sous-lot S.5). Ce lot ne touche pas à l'audio. Ce lot **s'aligne sur la section 8 de `docs/LOT-PISTES-AUDIO.md` (PR #157)** : voir « Alignement avec #6 ».
 - **Vitesse** : issue **#69** (`docs/LOT-2.md`).
 - Délai réglable, sous-titres forcés, double sous-titre : issues existantes (`docs/COMPARAISON-MPC-HC.md:51`).
 - Téléchargement de sous-titres et toute fonction réseau (écartés, `docs/COMPARAISON-MPC-HC.md:55`).
@@ -42,6 +42,16 @@ Décisions déjà prises et reprises telles quelles : sous-titres en Rust, analy
 | Commande de piste audio | `crates/utsushi-ipc/src/message.rs:475` (`SelectAudioTrack`) | Prépare le lot son ; pas d'équivalent pour les sous-titres. |
 
 **Non présent** : aucune bibliothèque d'analyse de sous-titres, aucun rendu de texte de sous-titre, aucun réglage de style, aucune ligne « sous-titres » dans l'interface. FFmpeg et libmpv ne sont pas embarqués (`docs/CADRAGE.md:57`) : il n'y a donc pas de moteur tiers à piloter.
+
+## Alignement avec #6 (PR #157, section 8)
+
+Repris tel quel de la proposition de Sonnet-1 (à confirmer par l'utilisateur) :
+- **Un seul bouton et un seul menu « Pistes »**, deux sections « Audio » et « Sous-titres », ouverts par le même raccourci (`Ctrl+Maj+A` proposé, aucune touche seule, D15). La section Sous-titres commence par une ligne « Désactivés ».
+- **Même présentation des lignes** que la maquette `docs/maquettes/pistes/pistes-fr.html` : indice, langue, titre assaini (C47), pastilles « Active », « Défaut », « Non prise en charge », ligne de métadonnées (format, origine). Menu ouvert **au-dessus de la barre** et lecture continue.
+- **Un seul modèle de liste de pistes** côté interface (`TrackInfo` est déjà commun, `message.rs:247`) et le composant de menu partagé (sous-lot P.3 de #6 ; T.4 le réutilise au lieu d'en écrire un second).
+- **Préférences** : une langue de sous-titres préférée est distincte de `audio_language` ; **même schéma de préférences en version 3** si les deux sont livrés ensemble (une seule incrémentation). Les réglages de style s'ajoutent à ce même schéma.
+
+Écarts : aucun sur le menu. La maquette de ce lot montre la section Audio en lecture seule, uniquement pour la composition ; son contenu relève de #6.
 
 ## Architecture retenue
 
@@ -127,7 +137,7 @@ Chaque sous-lot est petit, vérifié (build, tests, exécution réelle), puis co
 | **T.1** | Analyseur **SRT** pur (texte, minutage, assainissement, bornes) et sa cible de fuzzing, sans interface | CT11 à CT16 (partie SRT) | T.0 |
 | **T.2** | **SRT externe** affiché : choix par le sélecteur, transport IPC des cues, composant dans la superposition, désactivation | CT2, CT4, CT5, CT11, CT13, CT17, CT21 | T.1 ; superposition de 2.8 |
 | **T.3** | **Style** réglable avec aperçu, mémorisé (réglage global) | CT6, CT7, CT9, CT10, CT22 | T.2 ; maquette validée |
-| **T.4** | **Pistes intégrées** MKV (`S_TEXT/UTF8`) et menu des pistes (grisées pour PGS), détection dans le dossier proposée | CT1, CT3, CT18, CT19, CT20 | T.2 ; livraison des paquets non vidéo par le démultiplexeur ; accord avec #6 sur la zone « Pistes » |
+| **T.4** | **Pistes intégrées** MKV (`S_TEXT/UTF8`) : section Sous-titres du menu « Pistes » commun avec #6 (grisées pour PGS), détection dans le dossier proposée | CT1, CT3, CT18, CT19, CT20 | T.2 ; livraison des paquets non vidéo par le démultiplexeur ; composant de menu de #6 (P.3) |
 | **T.5** | **WebVTT** et **tx3g** (MP4) | CT1, CT12 à CT16 (WebVTT, tx3g) | T.4 |
 | **T.6** | **ASS / SSA** sous-ensemble et « Respecter le style du fichier » | CT8, CT12 à CT16 (ASS) | T.4 |
 | **T.7 (plus tard)** | PGS / VobSub (option A) | cadrage séparé | validation de la couche wgpu |
@@ -142,7 +152,7 @@ Une donnée est stockée : les **réglages de style** (taille, couleur du texte,
 4. **Combien de temps** : jusqu'à la réinitialisation ou la suppression du dossier de données.
 5. **Comment l'effacer** : bouton « Réinitialiser » du panneau, effacement des données locales existant (`docs/DONNEES-LOCALES.md`) ; rien n'est écrit en mode privé.
 
-Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie par fichier, le texte des cues. Une éventuelle **langue de sous-titres préférée** serait une valeur globale ajoutée au même titre que celle de l'audio (à décider avec #6).
+Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie par fichier, le texte des cues. Une éventuelle **langue de sous-titres préférée** serait une valeur globale ajoutée au même titre que celle de l'audio (décidée avec #6, schéma de préférences commun en version 3).
 
 ## Dépendances
 
@@ -157,7 +167,7 @@ Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie
 2. **Sous-titre du dossier** : proposé dans le menu sans activation (recommandé) ou activé d'office.
 3. **Encodages** : UTF-8, UTF-16 et Windows-1252 seulement en v1 (recommandé) ou accord pour une dépendance.
 4. **Contour du texte** : non en v1 (fond et ombre à la place, recommandé), à rouvrir quand le rendu Slint sera vérifié.
-5. **Menu commun « Pistes »** avec le choix audio (#6) : un panneau à deux sections (recommandé) ou deux boutons.
+5. **Menu commun « Pistes »** avec le choix audio (#6) : aligné sur la PR #157 (un bouton, deux sections), à confirmer.
 6. **Ordre des formats** : SRT, puis WebVTT et tx3g, puis ASS (recommandé), ou ASS plus tôt si l'usage l'exige.
 
 ## Non vérifié
@@ -167,5 +177,6 @@ Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie
 - La **livraison de paquets non vidéo** par le démultiplexeur MKV et MP4 et son effet sur le budget de pas (`crates/utsushi-analyze/src/demux/mkv.rs:573`) : non essayée.
 - Le **transport des cues** : les trames IPC autres que la sonde sont limitées à 256 octets (`docs/IPC.md`) ; une borne de trame plus grande ou un canal en bloc est à concevoir en T.2.
 - Les **valeurs de bornes** (8 Mio, 50 000 cues, etc.) sont des propositions, sans mesure sur des fichiers réels.
+- Le **menu commun** a été aligné sur la maquette de #6 par lecture de son HTML, sans essai côté code ; sa section Audio n'est qu'illustrée ici.
 - La **maquette** : syntaxe JavaScript vérifiée (`node --check`), jamais ouverte dans un navigateur par moi ni vérifiée avec un lecteur d'écran ; la composition réelle (fenêtre transparente, mise à l'échelle, plusieurs densités d'écran) reste à voir en T.2.
 - Aucun test, build ni CI n'a été exécuté : cette PR ne contient que de la documentation.

@@ -55,6 +55,9 @@ ol.choices li { margin: 8px 0; }
 .opt .meta { color: var(--muted); }
 .opt.off { color: var(--muted); cursor: not-allowed; }
 .hint { color: var(--muted); margin: 0 0 4px 34px; }
+.pill { display: inline-block; margin-left: 6px; padding: 0 8px; border: 2px solid var(--border); border-radius: var(--r); font-size: .85em; }
+.pill.ok { border-color: var(--accent); }
+.sec { font-weight: 600; margin: 8px 0 2px; }
 .hint.flat { margin-left: 0; }
 .sw { display: inline-block; width: 22px; height: 22px; border: 2px solid var(--text); border-radius: 4px; flex: none; }
 .range { display: flex; align-items: center; gap: 12px; min-height: var(--ch); }
@@ -104,14 +107,14 @@ ol.choices li { margin: 8px 0; }
 "use strict";
 const T = {
   fr: {
-    intro1: "Le bouton « Sous-titres » de la barre ouvre le panneau sous la vidéo. La lecture continue. Les titres de piste sont assainis (C47) et affichés en texte brut. Une piste dont le format n'est pas pris en charge est visible mais grisée, avec la raison. Échap ferme le panneau.",
+    intro1: "Le bouton « Pistes » de la barre (le même que celui du lot #6, raccourci proposé Ctrl+Maj+A) ouvre un menu à deux sections, Audio et Sous-titres, au-dessus de la barre. Une ligne « Désactivés » ouvre la section Sous-titres. La lecture continue. Les titres de piste sont assainis (C47) et affichés en texte brut. Une piste dont le format n'est pas pris en charge est visible mais grisée, avec la raison. Échap ferme le panneau.",
     intro2: "Chaque réglage change l'aperçu tout de suite, sans toucher à la vidéo. Le style de l'utilisateur prime ; la case « Respecter le style du fichier » n'agit que sur les fichiers ASS. Les valeurs sont globales (aucune mémorisation par fichier). Position, taille et couleurs restent lisibles dans les trois thèmes.",
     intro3: "Un fichier de sous-titres invalide, hostile ou trop gros n'interrompt jamais la lecture : un message clair, sans chemin ni extrait du fichier, et la piste précédente (ou « Désactivés ») reste en place.",
-    title: "DEMO-documentaire.mkv", open: "Ouvrir", play: "Lecture", pause: "Pause", subs: "Sous-titres", fs: "Plein écran", prefs: "Préférences",
-    panelTitle: "Sous-titres", off: "Désactivés", embedded: "intégrée", external: "externe", load: "Charger un fichier de sous-titres...",
+    title: "DEMO-documentaire.mkv", open: "Ouvrir", play: "Lecture", pause: "Pause", subs: "Pistes : FR (FLAC) / ST : FR", fs: "Plein écran", prefs: "Préférences",
+    panelTitle: "Pistes", secAudio: "Audio", secSubs: "Sous-titres", active: "Active", dflt: "Défaut", unsup: "Non prise en charge", globalNote: "Réglages valables pour tous les fichiers ; aucune piste n'est retenue par fichier. Rien n'est écrit en mode privé.", off: "Désactivés", embedded: "intégrée", external: "externe", load: "Charger un fichier de sous-titres...",
     nearby: "Trouvé dans le dossier de la vidéo", nearbyHint: "Proposé seulement, jamais activé sans votre choix.",
     unsupported: "non pris en charge dans cette version (sous-titres en images)", style: "Style...", close: "Fermer",
-    audioNote: "Les pistes audio (#6) se règlent dans la même zone « Pistes » : section audio au-dessus, sous-titres en dessous.",
+    audioNote: "Section Audio fournie par le lot #6 (maquette docs/maquettes/pistes/) : montrée ici en lecture seule pour la composition.",
     styleTitle: "Style des sous-titres", size: "Taille", sizeHint: "Part de la hauteur de l'image", colorText: "Couleur du texte", colorBg: "Fond", bgNone: "Aucun", bgSemi: "Semi-transparent", bgOpaque: "Opaque", colorBgColor: "Couleur du fond",
     pos: "Position", posBottom: "En bas", posTop: "En haut", margin: "Marge par rapport au bord", respect: "Respecter le style du fichier (ASS)", respectHint: "Désactivé par défaut : votre style s'applique partout.",
     reset: "Réinitialiser", white: "Blanc", yellow: "Jaune", cyan: "Cyan", green: "Vert", black: "Noir", contrast: "Contraste texte / fond",
@@ -125,18 +128,18 @@ const T = {
       ["Sous-titre trouvé dans le dossier (même nom que la vidéo)", "Proposé dans le menu sans activation automatique (recommandé : zéro surprise, aucun accès hors du dossier de la vidéo), ou activé d'office comme MPC-HC ?"],
       ["Encodages hors UTF-8 / UTF-16 / Windows-1252 (Shift-JIS, GBK, ISO-8859-x)", "Sans dépendance, seuls ces trois encodages sont lus en v1 (recommandé). Les autres exigent une dépendance (par exemple encoding_rs), à approuver séparément."],
       ["Contour du texte", "Non inclus en v1 (fond semi-transparent ou ombre à la place) tant que le moteur logiciel de Slint n'a pas été vérifié pour un contour (recommandé). À confirmer."],
-      ["Menu commun « Pistes » avec le choix audio (#6)", "Un seul panneau à deux sections (recommandé), ou deux boutons séparés ?"]
+      ["Menu commun « Pistes » avec le choix audio (#6)", "Aligné sur la proposition de la PR #157 : un bouton, deux sections. À confirmer."]
     ]
   },
   en: {
-    intro1: "The \"Subtitles\" bar button opens the panel below the video. Playback continues. Track titles are sanitized (C47) and shown as plain text. A track whose format is unsupported stays visible but greyed out, with the reason. Esc closes the panel.",
+    intro1: "The \"Tracks\" bar button (the same as lot #6, proposed shortcut Ctrl+Shift+A) opens a menu with two sections, Audio and Subtitles, above the bar. An \"Off\" row leads the Subtitles section. Playback continues. Track titles are sanitized (C47) and shown as plain text. A track whose format is unsupported stays visible but greyed out, with the reason. Esc closes the panel.",
     intro2: "Every setting updates the preview immediately without touching the video. The user's style wins; the \"Respect the file's style\" box only affects ASS files. Values are global (nothing is remembered per file). Position, size and colors stay readable in all three themes.",
     intro3: "An invalid, hostile or oversized subtitle file never interrupts playback: a clear message, with no path or excerpt from the file, and the previous track (or \"Off\") stays in place.",
-    title: "DEMO-documentary.mkv", open: "Open", play: "Play", pause: "Pause", subs: "Subtitles", fs: "Full screen", prefs: "Preferences",
-    panelTitle: "Subtitles", off: "Off", embedded: "embedded", external: "external", load: "Load a subtitle file...",
+    title: "DEMO-documentary.mkv", open: "Open", play: "Play", pause: "Pause", subs: "Tracks: FR (FLAC) / Subs: FR", fs: "Full screen", prefs: "Preferences",
+    panelTitle: "Tracks", secAudio: "Audio", secSubs: "Subtitles", active: "Active", dflt: "Default", unsup: "Not supported", globalNote: "Settings apply to every file; no track is remembered per file. Nothing is written in private mode.", off: "Off", embedded: "embedded", external: "external", load: "Load a subtitle file...",
     nearby: "Found in the video's folder", nearbyHint: "Offered only, never enabled without your choice.",
     unsupported: "not supported in this version (image subtitles)", style: "Style...", close: "Close",
-    audioNote: "Audio tracks (#6) live in the same \"Tracks\" area: audio section above, subtitles below.",
+    audioNote: "Audio section provided by lot #6 (mockup docs/maquettes/pistes/): shown here read-only to illustrate the layout.",
     styleTitle: "Subtitle style", size: "Size", sizeHint: "Share of the picture height", colorText: "Text color", colorBg: "Background", bgNone: "None", bgSemi: "Semi-transparent", bgOpaque: "Opaque", colorBgColor: "Background color",
     pos: "Position", posBottom: "Bottom", posTop: "Top", margin: "Margin from the edge", respect: "Respect the file's style (ASS)", respectHint: "Off by default: your style applies everywhere.",
     reset: "Reset", white: "White", yellow: "Yellow", cyan: "Cyan", green: "Green", black: "Black", contrast: "Text / background contrast",
@@ -150,7 +153,7 @@ const T = {
       ["Subtitle found in the video's folder (same name as the video)", "Offered in the menu without automatic activation (recommended: no surprise, no access outside the video's folder), or enabled automatically like MPC-HC?"],
       ["Encodings other than UTF-8 / UTF-16 / Windows-1252 (Shift-JIS, GBK, ISO-8859-x)", "Without a dependency, only these three are read in v1 (recommended). Others need a dependency (for example encoding_rs), approved separately."],
       ["Text outline", "Not in v1 (semi-transparent background or shadow instead) until Slint's software renderer is verified for outlines (recommended). To confirm."],
-      ["Shared \"Tracks\" menu with the audio choice (#6)", "One panel with two sections (recommended), or two separate buttons?"]
+      ["Shared \"Tracks\" menu with the audio choice (#6)", "Aligned with PR #157: one button, two sections. To confirm."]
     ]
   }
 };
@@ -185,14 +188,18 @@ function controls(open) {
     '<button class="btn" type="button">' + t("fs") + '</button><button class="btn" type="button">' + t("prefs") + "</button></div></div>";
 }
 function menu() {
-  const tracks = [["emb1", "Français", "SRT"], ["emb2", "English (SDH)", "ASS"]];
-  let h = '<div class="panel" role="group" aria-label="' + t("panelTitle") + '"><h3>' + t("panelTitle") + '</h3><p class="hint flat">' + t("audioNote") + "</p><fieldset><legend>" + t("panelTitle") + "</legend>";
-  h += '<label class="opt"><input type="radio" name="sub" value="off"' + (ST.sel === "off" ? " checked" : "") + "> " + t("off") + "</label>";
-  for (const [id, lang, fmt] of tracks) h += '<label class="opt"><input type="radio" name="sub" value="' + id + '"' + (ST.sel === id ? " checked" : "") + "> " + lang + ' <span class="meta">(' + fmt + ", " + t("embedded") + ")</span></label>";
-  h += '<label class="opt off"><input type="radio" name="sub" value="pgs" disabled aria-describedby="pgsd"> 日本語 <span class="meta">(PGS, ' + t("embedded") + ')</span></label><p class="hint" id="pgsd">' + t("unsupported") + "</p>";
-  h += '<label class="opt"><input type="radio" name="sub" value="ext"' + (ST.sel === "ext" ? " checked" : "") + '> DEMO-documentaire.fr.srt <span class="meta">(SRT, ' + t("external") + ")</span></label>";
+  const tracks = [["emb1", "1. Français", "SRT"], ["emb2", "2. English (SDH)", "ASS"]];
+  let h = '<div class="panel" role="group" aria-label="' + t("panelTitle") + '"><h3>' + t("panelTitle") + '</h3>';
+  h += '<p class="sec">' + t("secAudio") + '</p><p class="hint flat">' + t("audioNote") + '</p>';
+  h += '<fieldset><legend>' + t("secAudio") + '</legend><label class="opt"><input type="radio" name="aud" value="a1" checked> 1. Français - Version originale <span class="pill ok">' + t("active") + '</span><span class="pill">' + t("dflt") + '</span> <span class="meta">FLAC - 5.1</span></label></fieldset>';
+  h += '<p class="sec">' + t("secSubs") + '</p><fieldset><legend>' + t("secSubs") + "</legend>";
+  h += '<label class="opt"><input type="radio" name="sub" value="off"' + (ST.sel === "off" ? " checked" : "") + "> " + t("off") + (ST.sel === "off" ? ' <span class="pill ok">' + t("active") + "</span>" : "") + "</label>";
+  for (const [id, lang, fmt] of tracks) h += '<label class="opt"><input type="radio" name="sub" value="' + id + '"' + (ST.sel === id ? " checked" : "") + "> " + lang + (ST.sel === id ? ' <span class="pill ok">' + t("active") + "</span>" : "") + (id === "emb1" ? ' <span class="pill">' + t("dflt") + "</span>" : "") + ' <span class="meta">' + fmt + " - " + t("embedded") + "</span></label>";
+  h += '<label class="opt off"><input type="radio" name="sub" value="pgs" disabled aria-describedby="pgsd"> 3. 日本語 <span class="pill">' + t("unsup") + '</span> <span class="meta">PGS - ' + t("embedded") + '</span></label><p class="hint" id="pgsd">' + t("unsupported") + "</p>";
+  h += '<label class="opt"><input type="radio" name="sub" value="ext"' + (ST.sel === "ext" ? " checked" : "") + '> DEMO-documentaire.fr.srt' + (ST.sel === "ext" ? ' <span class="pill ok">' + t("active") + "</span>" : "") + ' <span class="meta">SRT - ' + t("external") + "</span></label>";
   h += '<p class="hint">' + t("nearby") + ". " + t("nearbyHint") + "</p></fieldset>";
-  h += '<div class="row"><button class="btn" type="button">' + t("load") + '</button><button class="btn" type="button" data-act="style">' + t("style") + '</button><span class="grow"></span><button class="btn" type="button" data-act="close">' + t("close") + "</button></div></div>";
+  h += '<div class="row"><button class="btn" type="button">' + t("load") + '</button><button class="btn" type="button" data-act="style">' + t("style") + '</button><span class="grow"></span><button class="btn" type="button" data-act="close">' + t("close") + "</button></div>";
+  h += '<p class="hint flat">' + t("globalNote") + "</p></div>";
   return h;
 }
 function swatches(name, cur) {
