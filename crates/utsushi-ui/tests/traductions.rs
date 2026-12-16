@@ -247,16 +247,20 @@ fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are
     let french = po(Language::French);
     let english = po(Language::English);
 
-    let dialog_fr = "Vidéos (*.mp4;*.mov;*.mkv)";
+    let dialog_fr = "Vidéos (*.mp4;*.mov;*.mkv;*.avi)";
     assert_eq!(french.get(dialog_fr).map(String::as_str), Some(dialog_fr));
     let dialog_en = english.get(dialog_fr).expect("traduction EN du filtre dialogue");
-    assert!(dialog_en.contains("*.mp4;*.mov;*.mkv"), "filtre dialogue EN inattendu : {dialog_en}");
+    assert!(dialog_en.contains("*.mp4;*.mov;*.mkv;*.avi"), "filtre dialogue EN inattendu : {dialog_en}");
 
-    let hint_fr = "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC).";
+    let hint_fr = "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV, AVI (H.264, HEVC).";
     assert_eq!(french.get(hint_fr).map(String::as_str), Some(hint_fr));
     let hint_en = english.get(hint_fr).expect("traduction EN de empty-hint");
     assert!(
-        hint_en.contains("MP4") && hint_en.contains("MKV") && hint_en.contains("MOV") && hint_en.contains("HEVC"),
+        hint_en.contains("MP4")
+            && hint_en.contains("MKV")
+            && hint_en.contains("MOV")
+            && hint_en.contains("AVI")
+            && hint_en.contains("HEVC"),
         "empty-hint EN inattendu : {hint_en}"
     );
 
@@ -265,6 +269,7 @@ fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are
         unsupported_detail.contains("MP4")
             && unsupported_detail.contains("MKV")
             && unsupported_detail.contains("MOV")
+            && unsupported_detail.contains("AVI")
             && unsupported_detail.contains("HEVC"),
         "ErrorKind::Unsupported FR inattendu : {unsupported_detail}"
     );

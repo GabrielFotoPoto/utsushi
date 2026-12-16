@@ -1443,7 +1443,7 @@ unsafe fn read_mft_identity_with_store_dir(
 
 /// Résout le chemin de la DLL qui implémente l'objet COM `mft` à partir du pointeur de fonction
 /// `QueryInterface` de sa vtable (`GetModuleHandleExW` + `GetModuleFileNameW`).
-unsafe fn com_object_module_path(mft: &IMFTransform) -> Option<PathBuf> {
+pub(crate) unsafe fn com_object_module_path(mft: &IMFTransform) -> Option<PathBuf> {
     let raw = mft.as_raw();
     if raw.is_null() {
         return None;

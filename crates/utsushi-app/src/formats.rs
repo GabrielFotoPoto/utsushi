@@ -38,7 +38,7 @@ pub const FORMATS: &[FormatEntry] = &[
     FormatEntry { extension: "mkv", container: Container::Mkv, kind: MediaKind::Video, playable: true },
     FormatEntry { extension: "webm", container: Container::WebM, kind: MediaKind::Video, playable: false },
     FormatEntry { extension: "ogv", container: Container::Ogg, kind: MediaKind::Video, playable: false },
-    FormatEntry { extension: "avi", container: Container::Avi, kind: MediaKind::Video, playable: false },
+    FormatEntry { extension: "avi", container: Container::Avi, kind: MediaKind::Video, playable: true },
     FormatEntry { extension: "ts", container: Container::MpegTs, kind: MediaKind::Video, playable: false },
     FormatEntry { extension: "m2ts", container: Container::MpegTs, kind: MediaKind::Video, playable: false },
     // Audio seul
@@ -121,6 +121,8 @@ mod tests {
         assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.MOV")));
         assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.mkv")));
         assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.MKV")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.avi")));
+        assert!(is_playable_name(OsStr::new("ZZ-TEST-clip.AVI")));
         // WebM et FLAC sont dans la table mais pas encore lisibles (suivant/précédent).
         assert!(!is_playable_name(OsStr::new("ZZ-TEST-clip.webm")));
         assert!(!is_playable_name(OsStr::new("ZZ-TEST-son.flac")));
@@ -133,7 +135,7 @@ mod tests {
 
     #[test]
     fn given_the_dialog_specs_when_built_then_they_come_from_the_single_table() {
-        assert_eq!(playable_dialog_spec(), "*.mp4;*.mov;*.mkv");
+        assert_eq!(playable_dialog_spec(), "*.mp4;*.mov;*.mkv;*.avi");
         let video = dialog_spec_for(MediaKind::Video);
         let audio = dialog_spec_for(MediaKind::Audio);
         assert!(
