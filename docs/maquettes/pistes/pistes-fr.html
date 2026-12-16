@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Utsushi - maquette du menu de choix de piste audio (FR, issue #6)</title>
+<link rel="stylesheet" href="../son/son.css">
+</head>
+<body>
+<header class="page">
+  <h1>Utsushi - maquette du menu de choix de piste audio (français)</h1>
+  <p class="lead">
+    <span class="tag">Issue #6</span>
+    <span class="tag">Sous-lots P.2 à P.4 de docs/LOT-PISTES-AUDIO.md</span>
+    <span class="tag">HTML statique sans script</span>
+    <span class="tag">Données fictives (DEMO-*)</span><br>
+    <strong>À valider par l'utilisateur avant tout code.</strong> Cinq écrans : fermé, ouvert, autre piste choisie, refus d'une piste au codec non pris en charge, fichier à une seule piste. Le menu s'ouvre sous la vidéo (D1 : jamais par-dessus l'image), se parcourt au clavier (Haut, Bas, Entrée, Échap) et n'a aucune touche à une seule lettre (D15). Version anglaise après validation.
+  </p>
+</header>
+<main>
+  <h2>1. Menu fermé : le bouton dit la piste active</h2>
+  <p class="lead">Le bouton « Piste » affiche la langue et le codec de la piste active. Raccourci d'ouverture proposé : <kbd>Ctrl+Maj+A</kbd> (aucune touche seule, D15).</p>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Menu fermé">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact">Piste : FR (FLAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status"><span>Lecture en cours</span><span>Piste 1/3 - FLAC 5.1 vers stéréo</span></div>
+    </section>
+  </div>
+
+  <h2>2. Menu ouvert : la lecture continue</h2>
+  <p class="lead">Chaque ligne donne l'indice, la langue, le titre assaini (C47), le codec, les canaux et la fréquence. La piste active porte « Active », la piste marquée par défaut dans le fichier porte « Défaut ». Une piste dont le codec n'est pas pris en charge est visible avec la mention « Non prise en charge » (texte et pastille, pas la couleur seule). L'action « Utiliser Français par défaut » écrit la langue préférée globale (une seule valeur) ; elle est absente en mode privé.</p>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Menu ouvert">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="popover" aria-label="Pistes audio du fichier">
+        <div class="popover-head">
+          <strong>Pistes audio (3)</strong>
+          <span class="track-meta">Langue préférée : Français</span>
+        </div>
+        <ul class="track-list">
+          <li class="track-item active">
+            <span>1. Français - Version originale <span class="pill-small ok">Active</span><span class="pill-small">Défaut</span></span>
+            <span class="track-meta">FLAC - 5.1 (downmix stéréo) - 48 kHz</span>
+          </li>
+          <li class="track-item">
+            <span>2. English - Original commentary </span>
+            <span class="track-meta">Vorbis - Stéréo - 48 kHz</span>
+          </li>
+          <li class="track-item unsupported">
+            <span>3. Français - Piste cinéma <span class="pill-small ko">Non prise en charge</span></span>
+            <span class="track-meta">AC-3 - 5.1 - 48 kHz</span>
+          </li>
+        </ul>
+        <div class="opt-row"><span class="btn compact">Utiliser Français par défaut</span></div>
+        <p class="hint">Valable pour tous les fichiers ; aucun choix n'est retenu par fichier. Absent en mode privé.</p>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact" aria-pressed="true">Piste : FR (FLAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status"><span>Lecture en cours</span><span>Piste 1/3 - FLAC 5.1 vers stéréo</span></div>
+    </section>
+  </div>
+
+  <h2>3. Après le choix de la piste 2 : bascule sans redémarrer</h2>
+  <p class="lead">La vidéo ne s'interrompt pas ; la nouvelle piste prend le relais à l'instant courant (cible 150 ms, CS15). Un simple choix ne change pas la langue préférée : seul le bouton « Utiliser ... par défaut » le fait. Le changement est annoncé aux lecteurs d'écran (zone d'état).</p>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Menu ouvert, piste 2 choisie">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="popover" aria-label="Pistes audio du fichier">
+        <div class="popover-head">
+          <strong>Pistes audio (3)</strong>
+          <span class="track-meta">Langue préférée : Français (inchangée)</span>
+        </div>
+        <ul class="track-list">
+          <li class="track-item">
+            <span>1. Français - Version originale <span class="pill-small">Défaut</span></span>
+            <span class="track-meta">FLAC - 5.1 (downmix stéréo) - 48 kHz</span>
+          </li>
+          <li class="track-item active">
+            <span>2. English - Original commentary <span class="pill-small ok">Active</span></span>
+            <span class="track-meta">Vorbis - Stéréo - 48 kHz</span>
+          </li>
+          <li class="track-item unsupported">
+            <span>3. Français - Piste cinéma <span class="pill-small ko">Non prise en charge</span></span>
+            <span class="track-meta">AC-3 - 5.1 - 48 kHz</span>
+          </li>
+        </ul>
+        <div class="opt-row"><span class="btn compact">Utiliser Français par défaut</span></div>
+        <p class="hint">Valable pour tous les fichiers ; aucun choix n'est retenu par fichier. Absent en mode privé.</p>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact" aria-pressed="true">Piste : EN (Vorbis)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status"><span>Piste audio : English - Original commentary</span><span>Piste 2/3 - Vorbis stéréo</span></div>
+    </section>
+  </div>
+
+  <h2>4. Piste au codec non pris en charge : refus clair, la piste active reste</h2>
+  <p class="lead">Si l'utilisateur active la piste 3 (AC-3) ou une piste que le décodeur refuse en cours de route, un avis traduit s'affiche sous la vidéo, sans chemin (C29). La piste 1 reste active, la vidéo continue, aucun silence (CS16).</p>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Refus piste 3">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="notice warn">
+        <p><strong>Piste 3 non prise en charge</strong> : le format audio AC-3 n'est pas encore pris en charge dans cette version. La piste 1 (Français, FLAC) reste active.</p>
+        <span class="btn compact">Fermer</span>
+      </div>
+      <div class="popover" aria-label="Pistes audio du fichier">
+        <div class="popover-head">
+          <strong>Pistes audio (3)</strong>
+          <span class="track-meta">Langue préférée : Français</span>
+        </div>
+        <ul class="track-list">
+          <li class="track-item active">
+            <span>1. Français - Version originale <span class="pill-small ok">Active</span><span class="pill-small">Défaut</span></span>
+            <span class="track-meta">FLAC - 5.1 (downmix stéréo) - 48 kHz</span>
+          </li>
+          <li class="track-item">
+            <span>2. English - Original commentary </span>
+            <span class="track-meta">Vorbis - Stéréo - 48 kHz</span>
+          </li>
+          <li class="track-item unsupported">
+            <span>3. Français - Piste cinéma <span class="pill-small ko">Non prise en charge</span></span>
+            <span class="track-meta">AC-3 - 5.1 - 48 kHz</span>
+          </li>
+        </ul>
+        <div class="opt-row"><span class="btn compact">Utiliser Français par défaut</span></div>
+        <p class="hint">Valable pour tous les fichiers ; aucun choix n'est retenu par fichier. Absent en mode privé.</p>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact" aria-pressed="true">Piste : FR (FLAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status"><span>Lecture en cours</span><span>Piste 1/3 - FLAC 5.1 vers stéréo</span></div>
+    </section>
+  </div>
+
+  <h2>5. Fichier à une seule piste audio</h2>
+  <p class="lead">Le bouton reste présent (aucun contrôle désactivé) ; le menu s'ouvre sur l'unique piste et dit qu'il n'y a pas d'autre choix.</p>
+  <div class="stagewrap">
+    <section class="win" data-theme="dark" aria-label="Une seule piste">
+      <div class="tb">
+        <span class="app">Utsushi</span>
+        <span class="ttl">DEMO-documentaire-bipiste.mkv</span>
+        <div class="wc" aria-hidden="true"><span>_</span><span>[]</span><span>X</span></div>
+      </div>
+      <div class="stage video">
+        <div class="vid">
+          <span class="wm">IMAGE FICTIVE</span>
+          <span class="tc">00:08:15</span>
+        </div>
+      </div>
+      <div class="popover" aria-label="Pistes audio du fichier">
+        <div class="popover-head"><strong>Pistes audio (1)</strong></div>
+        <ul class="track-list">
+          <li class="track-item active">
+            <span>1. Français <span class="pill-small ok">Active</span><span class="pill-small">Défaut</span></span>
+            <span class="track-meta">AAC - Stéréo - 48 kHz</span>
+          </li>
+        </ul>
+        <p class="hint">Ce fichier n'a qu'une piste audio.</p>
+      </div>
+      <div class="bar">
+        <div class="row1">
+          <span class="time">08:15</span>
+          <div class="trackbar"><div class="fill" style="width: 22%;"></div></div>
+          <span class="time">37:40</span>
+        </div>
+        <div class="row2">
+          <span class="btn primary">Pause</span>
+          <span class="btn compact">Muet</span>
+          <span class="volgroup"><span class="volslider"><span class="fill" style="width: 80%;"></span></span><span class="volval">80 %</span></span>
+          <span class="btn compact" aria-pressed="true">Piste : FR (AAC)</span>
+          <span class="btn compact">1x</span>
+          <span class="grow"></span>
+          <span class="btn compact">Plein écran</span>
+        </div>
+      </div>
+      <div class="status"><span>Lecture en cours</span><span>Piste 1/1 - AAC stéréo</span></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
