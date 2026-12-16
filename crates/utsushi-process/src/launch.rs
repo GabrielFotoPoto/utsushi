@@ -22,8 +22,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE, GetFileType,
-    ReOpenFile,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+    GetFileType, ReOpenFile,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
@@ -540,12 +540,22 @@ fn mitigation_flags(policies: Policies) -> u64 {
     flags
 }
 
+fn ensure_disk_file(file: &File) -> io::Result<()> {
+    // SAFETY : `GetFileType` n'a pas d'effet de bord sur une poignee valide.
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "poignee non disque refusee (FILE_TYPE_DISK requis)"));
+    }
+    Ok(())
+}
+
 /// Ouvre un `FILE_OBJECT` independant (sans chemin, via `ReOpenFile`) en **lecture seule** (C14),
-/// apres avoir verifie que la poignee source dispose deja des droits demandes.
+/// apres avoir verifie que la poignee source est bien un fichier disque (`FILE_TYPE_DISK`) et dispose
+/// deja des droits demandes.
 ///
 /// A appeler **avant** toute barriere courte (par exemple sur le fil pilote audio) pour preparer une
 /// poignee independante transmise ensuite sans I/O synchrone via [`crate::Child::open_nowait`].
 pub fn reopen_read_only(file: &File) -> io::Result<File> {
+    ensure_disk_file(file)?;
     const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -579,6 +589,7 @@ pub fn reopen_read_only(file: &File) -> io::Result<File> {
 /// Duplique une poignee de fichier **deja preparee** (typiquement issue de [`reopen_read_only`]) dans
 /// `process` en **lecture seule** et sans heritage, sans aucun `ReOpenFile` synchrone (C14).
 pub(crate) fn duplicate_existing_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    ensure_disk_file(file)?;
     const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let mut duplicate = HANDLE::default();
     // SAFETY : `file` et `process` (droit `PROCESS_DUP_HANDLE`, accorde par `CreateProcessW`) sont
@@ -1108,5 +1119,39 @@ mod tests {
             Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult().0),
             "ERROR_SHARING_VIOLATION attendu : {err:?}"
         );
+    }
+
+    #[test]
+    fn reopen_and_duplicate_read_only_reject_non_disk_handle() {
+        let (pipe_reader, _pipe_writer) = std::io::pipe().expect("creation tube anonyme");
+        let pipe_as_file = File::from(OwnedHandle::from(pipe_reader));
+
+        let mut self_proc = HANDLE::default();
+        // SAFETY : duplication de la pseudo-poignee du processus courant pour tester duplicate_*_read_only.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                &mut self_proc,
+                0,
+                false,
+                windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+            .expect("dup self");
+        }
+        // SAFETY : poignee valide obtenue ci-dessus.
+        let proc_owned = unsafe { OwnedHandle::from_raw_handle(self_proc.0) };
+
+        let err = reopen_read_only(&pipe_as_file).expect_err("reopen_read_only doit refuser un tube");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "InvalidInput attendu : {err:?}");
+
+        let err =
+            duplicate_read_only(&pipe_as_file, &proc_owned).expect_err("duplicate_read_only doit refuser un tube");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "InvalidInput attendu : {err:?}");
+
+        let err = duplicate_existing_read_only(&pipe_as_file, &proc_owned)
+            .expect_err("duplicate_existing_read_only doit refuser un tube");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "InvalidInput attendu : {err:?}");
     }
 }
