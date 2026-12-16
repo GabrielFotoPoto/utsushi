@@ -12,7 +12,9 @@ $Generique = @{ Read = 0x80000000L; Execute = 0x20000000L; All = 0x10000000L }
 
 function Mesurer([string]$Libelle, [string]$Chemin) {
     $res = [ordered]@{ libelle = $Libelle }
-    if (-not $Chemin -or -not (Test-Path -LiteralPath $Chemin -PathType Container)) { $res.erreur = 'dossier introuvable'; return $res }
+    # Entree invalide (vide, NUL, caracteres interdits) : meme erreur generique que pour un dossier absent, le rapport continue.
+    try { $existe = [bool]$Chemin -and (Test-Path -LiteralPath $Chemin -PathType Container) } catch { $existe = $false }
+    if (-not $existe) { $res.erreur = 'dossier introuvable'; return $res }
     try { $acl = Get-Acl -LiteralPath $Chemin } catch { $res.erreur = 'droits illisibles (' + $_.Exception.GetType().Name + ')'; return $res }
     try {
         # SDDL puis RawSecurityDescriptor : le nom localise du SID (francais, anglais) ne se traduit pas toujours, le masque brut est fiable.
