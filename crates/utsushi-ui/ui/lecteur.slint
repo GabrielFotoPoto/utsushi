@@ -128,8 +128,8 @@ export component MainWindow inherits Window {
     callback replace-faulty();
     callback dismiss-fault();
 
-    // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj) ; vrai : l'evenement est traite.
-    callback key-event(string, bool, bool, bool) -> bool;
+    // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj, repetition) ; vrai : l'evenement est traite.
+    callback key-event(string, bool, bool, bool, bool) -> bool;
     // Un bouton demande l'action de ce nom (ActionId::name).
     callback action(string);
     // Geste de la souris sur la zone video : "click", "double-click".
@@ -162,7 +162,7 @@ export component MainWindow inherits Window {
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
         key-pressed(event) => {
-            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat)) {
                 return accept;
             }
             reject
@@ -580,7 +580,7 @@ export component BarWindow inherits Window {
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
 
-    callback key-event(string, bool, bool, bool) -> bool;
+    callback key-event(string, bool, bool, bool, bool) -> bool;
     callback action(string);
     callback seek-to(float);
     // La souris bouge sur la barre : elle ne doit pas se masquer sous le pointeur.
@@ -592,7 +592,7 @@ export component BarWindow inherits Window {
 
     root-focus := FocusScope {
         key-pressed(event) => {
-            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat)) {
                 return accept;
             }
             reject

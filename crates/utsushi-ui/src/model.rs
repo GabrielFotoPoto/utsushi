@@ -456,6 +456,12 @@ impl Model {
     /// Une touche ou un geste. La table seule le traduit en action ; une entrée non liée ne fait rien. `now` est
     /// la durée écoulée depuis l'origine de l'horloge de l'appelant (double clic).
     pub fn handle(&mut self, input: Input, now: Duration) -> Vec<Effect> {
+        self.handle_key(input, false, now)
+    }
+
+    /// Comme [`Model::handle`], avec l'indicateur de répétition clavier (`event.repeat` de Slint) :
+    /// une répétition ignore `ToggleMute` afin qu'un appui maintenu sur `M` n'alterne pas le son.
+    pub fn handle_key(&mut self, input: Input, repeat: bool, now: Duration) -> Vec<Effect> {
         if let Input::Gesture(gesture, _) = input {
             // C40 : la souris sur la zone n'agit que sur une vidéo ouverte, sans panneau par-dessus.
             if !self.video_interactive() {
@@ -464,6 +470,9 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
+        if repeat && action == ActionId::ToggleMute {
+            return Vec::new();
+        }
         let before_double_click = match input {
             Input::Gesture(Gesture::DoubleClick, _) => self.click.take().map(|click| click.was_playing),
             _ => None,
@@ -2148,18 +2157,32 @@ mod tests {
     }
 
     #[test]
-    fn given_video_without_audio_track_when_m_is_pressed_then_no_crash_and_state_matches_osd() {
-        // Le modele ignore les pistes audio : le moteur ne lance aucun processus son sans piste audio.
+    fn given_playing_video_when_m_is_held_down_then_repeats_are_ignored() {
         let mut m = playing_model();
-        let on = m.handle(key(KeyCode::Char('m')), t(0));
-        assert_eq!(on, [Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]);
-        assert!(m.is_muted());
-        assert!(m.error().is_none());
+        for _ in 0..4 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        }
+        assert_eq!(m.volume(), 80);
 
-        let off = m.handle(key(KeyCode::Char('m')), t(1));
-        assert_eq!(off, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        let muted = m.handle_key(key(KeyCode::Char('m')), false, t(1));
+        assert_eq!(muted, [Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]);
+        assert!(m.is_muted());
+
+        // Appui maintenu : les repetitions ne doivent pas faire alterner muet/son.
+        assert_eq!(m.handle_key(key(KeyCode::Char('m')), true, t(2)), []);
+        assert_eq!(m.handle_key(key(KeyCode::Char('m')), true, t(3)), []);
+        assert!(m.is_muted());
+
+        // Nouvel appui franc : retablit le volume, puis une repetition suivante est aussi ignoree.
+        let restored = m.handle_key(key(KeyCode::Char('m')), false, t(4));
+        assert_eq!(restored, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
         assert!(!m.is_muted());
-        assert!(m.error().is_none());
+        assert_eq!(m.handle_key(key(KeyCode::Char('m')), true, t(5)), []);
+        assert!(!m.is_muted());
+
+        // Les autres touches (ex. Ctrl+Bas pour le volume) continuent d'accepter la repetition.
+        let vol_repeat = m.handle_key(Input::Key(KeyCode::Down, Modifiers::CTRL), true, t(6));
+        assert_eq!(vol_repeat, [Effect::Volume(75), Effect::Osd(OsdMessage::Volume { percent: 75 })]);
     }
 
     #[test]
@@ -2173,10 +2196,12 @@ mod tests {
         assert!(m.is_muted());
 
         let seek_wheel = m.handle(Input::Gesture(Gesture::WheelForward, shift_modifiers()), t(2));
+        assert_eq!(seeks(&seek_wheel), [5_000_000], "Maj+molette doit emettre un Seek");
         assert!(seek_wheel.iter().all(|e| !matches!(e, Effect::Volume(_))));
         assert!(m.is_muted());
 
         let seek_key = m.handle(key(KeyCode::Right), t(3));
+        assert_eq!(seeks(&seek_key), [10_000_000], "Droite doit emettre un Seek");
         assert!(seek_key.iter().all(|e| !matches!(e, Effect::Volume(_))));
         assert!(m.is_muted());
 

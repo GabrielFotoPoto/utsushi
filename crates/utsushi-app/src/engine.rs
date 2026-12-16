@@ -2883,4 +2883,91 @@ mod son_s3_tests {
         assert!(!emitted.iter().any(|e| matches!(e, Event::AudioNotice { .. })), "0 AudioNotice attendu : {emitted:?}");
         assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })), "0 Failed attendu : {emitted:?}");
     }
+
+    /// Critere 3 (#70) : GIVEN une video sans piste son (`audio: None`) WHEN M est presse
+    /// THEN pas de plantage, aucun processus son lance et l'etat reste coherent avec l'OSD.
+    #[test]
+    fn given_video_without_audio_track_when_m_is_pressed_then_no_audio_is_spawned_and_osd_stays_coherent() {
+        use utsushi_ui::actions::{ActionTable, Input, KeyCode, Modifiers};
+        use utsushi_ui::model::{Effect, Model};
+        use utsushi_ui::osd::OsdMessage;
+
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        let mut seek = SeekState::new();
+        let _ = seek.on_pool_ready();
+        let mut play: Play<SimpleVideoChild, DemuxChild, AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>> = Play {
+            child: SimpleVideoChild {
+                events: VecDeque::from([
+                    ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 }),
+                    ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 33_333 }),
+                ]),
+            },
+            packet_channel: None,
+            audio: None,
+            pending_audio_notice: None,
+            demux_finished: false,
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 10_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek,
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            resume_target_us: 0,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
+        };
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |ev| events.lock().expect("ev").push(ev))
+        };
+
+        let mut model = Model::new(ActionTable::standard().expect("table"));
+        model.opening();
+        model.started(10_000_000);
+
+        let mute_key = Input::Key(KeyCode::Char('m'), Modifiers::NONE);
+        let on = model.handle_key(mute_key, false, Duration::ZERO);
+        assert_eq!(on, [Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]);
+        assert!(model.is_muted());
+        for effect in on {
+            if let Effect::Volume(percent) = effect {
+                play.set_volume(percent);
+            }
+        }
+        assert!(play.audio.is_none(), "M sur video sans piste son ne lance aucun pipeline audio");
+        play.step_once(&mut renderer, &sink, 3, Instant::now(), Duration::ZERO).expect("image 1 sans audio");
+
+        let off = model.handle_key(mute_key, false, Duration::from_millis(100));
+        assert_eq!(off, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        assert!(!model.is_muted());
+        for effect in off {
+            if let Effect::Volume(percent) = effect {
+                play.set_volume(percent);
+            }
+        }
+        assert!(play.audio.is_none(), "retablir le son sans piste audio ne lance rien");
+        play.step_once(&mut renderer, &sink, 3, Instant::now(), Duration::from_millis(40)).expect("image 2 sans audio");
+
+        let emitted = events.lock().expect("ev");
+        assert!(!emitted.iter().any(|e| matches!(e, Event::AudioNotice { .. })), "0 AudioNotice attendu : {emitted:?}");
+        assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })), "0 Failed attendu : {emitted:?}");
+    }
 }
