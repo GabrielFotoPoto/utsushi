@@ -228,16 +228,29 @@ impl<W: Write> Decoder<'_, W> {
         if epoch <= active.epoch {
             return Err(Fail::new(ErrorCode::Internal, "seek epoch does not increase").into());
         }
-        // Libérer le lecteur avant d'en ouvrir un autre : un seul décodeur vivant à la fois.
-        active.source = None;
         active.free = [true; POOL_SLOTS];
         active.epoch = epoch;
         active.discard_before_us = discard_threshold(mode, target_us);
-        let source = Source::open(&active.file, &active.gpu, target_us)?;
-        if !source.is_past_end() && source.info().display != active.region {
-            return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
+        let reused = match active.source.as_mut() {
+            Some(source) => source.seek_in_place(&active.gpu, target_us)?,
+            None => false,
+        };
+        if reused {
+            if let Some(source) = active.source.as_ref()
+                && !source.is_past_end()
+                && source.info().display != active.region
+            {
+                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
+            }
+        } else {
+            // Libérer le lecteur avant d'en ouvrir un autre : un seul décodeur vivant à la fois.
+            active.source = None;
+            let source = Source::open(&active.file, &active.gpu, target_us)?;
+            if !source.is_past_end() && source.info().display != active.region {
+                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
+            }
+            active.source = Some(source);
         }
-        active.source = Some(source);
         active.budget = None;
         Ok(())
     }
@@ -314,7 +327,7 @@ impl<W: Write> Decoder<'_, W> {
     fn step(&mut self) -> Result<(), Exit> {
         let Some(active) = self.active.as_mut() else { return Ok(()) };
         let Some(source) = active.source.as_mut() else { return Ok(()) };
-        match source.read_next()? {
+        match source.read_next(&active.gpu)? {
             Next::Gap => Ok(()),
             Next::EndOfStream => {
                 let epoch = active.epoch;

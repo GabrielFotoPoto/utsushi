@@ -345,40 +345,6 @@ pub fn is_allowed_hevc_store_dll(module_path: &Path) -> bool {
     is_module_in_package_dir(module_path, &official_dir)
 }
 
-/// Verifie avant activation (`SetCurrentMediaType`) que le decodeur video prioritaire retourne par
-/// `MFTEnumEx` (`MFT_ENUM_FLAG_SORTANDFILTER`) appartient a la liste blanche Microsoft (CF6-5, menace 6).
-pub fn verify_pre_activation_descriptors(codec: Codec, descriptors: &[MftDescriptor]) -> Result<(), Fail> {
-    let Some(first) = descriptors.first() else {
-        let code = if codec == Codec::Hevc { ErrorCode::SystemExtensionMissing } else { ErrorCode::UnsupportedFormat };
-        return Err(Fail::new(code, "no video decoder mft enumerated"));
-    };
-    let allowed = match codec {
-        Codec::H264 => is_allowed_mft(Codec::H264, &first.identity, &first.friendly_name),
-        Codec::Hevc => {
-            is_allowed_mft(Codec::Hevc, &first.identity, &first.friendly_name)
-                || (first.friendly_name == ALLOWED_HEVC_MFT
-                    && first.identity.clsid.is_none()
-                    && first
-                        .identity
-                        .package_family_name
-                        .as_deref()
-                        .is_some_and(|f| ALLOWED_HEVC_APPX_FAMILIES.contains(&f))
-                    && first.identity.activatable_class_id.as_deref() == Some(ALLOWED_HEVC_ACTIVATABLE_CLASS))
-        }
-        _ => false,
-    };
-    if !allowed {
-        return Err(Fail::new(ErrorCode::UnsupportedFormat, "unwhitelisted mft has highest priority"));
-    }
-    Ok(())
-}
-
-/// Enumere sans activer les MFT du codec et refuse si le candidat prioritaire n'est pas autorise (CF6-5).
-pub fn verify_pre_activation_source_decoder(codec: Codec) -> Result<(), Fail> {
-    let descriptors = enumerate_mft_descriptors(codec)?;
-    verify_pre_activation_descriptors(codec, &descriptors)
-}
-
 /// Retourne les composants normalisés de la vraie racine système `WindowsApps` via
 /// `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` (sans lire aucune variable d'environnement).
 fn system_windows_apps_components() -> Option<Vec<String>> {
@@ -693,6 +659,26 @@ pub struct RawGpuFrame {
     width: u32,
     height: u32,
     pub pts_us: i64,
+}
+
+impl RawGpuFrame {
+    /// Retourne la texture GPU NV12 et l'indice de sous-ressource apres verification des bornes
+    /// contre `region` (aucune lecture hors texture).
+    pub(crate) fn texture_checked(&self, region: Region) -> Result<(ID3D11Texture2D, u32), Fail> {
+        let mut desc = Default::default();
+        // SAFETY : COM ; `desc` est local et `self.texture` est une texture D3D11 valide.
+        unsafe { self.texture.GetDesc(&mut desc) };
+        let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
+            && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
+        let subresource_ok = u64::from(self.subresource) < u64::from(desc.ArraySize) * u64::from(desc.MipLevels.max(1));
+        if desc.Format != DXGI_FORMAT_NV12 || !inside {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
+        }
+        if !subresource_ok {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
+        }
+        Ok((self.texture.clone(), self.subresource))
+    }
 }
 
 /// Module DLL d'un paquet AppX Microsoft vérifié et chargé directement via `LoadLibraryExW`.
@@ -1365,6 +1351,17 @@ fn open_mft_instance(
                     at: "ActivateObject",
                     hresult: Some(e.code().0),
                 })?;
+                if codec == Codec::H264 {
+                    let mod_ok = com_object_module_path(&mft).as_deref().is_some_and(is_allowed_system_h264_dll);
+                    if !mod_ok {
+                        let _discard = MftInstance {
+                            mft: Some(mft),
+                            source: MftActivationSource::ComActivate(act),
+                            friendly_name: friendly_name.to_owned(),
+                        };
+                        return Err(Fail::new(ErrorCode::DecoderFailed, "h264 com module mismatch"));
+                    }
+                }
                 (mft, MftActivationSource::ComActivate(act))
             };
 
