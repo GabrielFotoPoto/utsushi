@@ -1,0 +1,332 @@
+# Lot macOS : cadrage du portage sur macOS (Apple Silicon)
+
+Statut : **proposition de cadrage, documentation seule, aucun code**. Rédigé le 2026-12-16 à partir de `main` (`7e0b191`), compilé sur un Mac Apple Silicon. Document vivant, mis à jour par pull request ; rien n'est codé avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
+
+Ordre des systèmes : Windows d'abord, puis macOS, puis Linux (décision #14 du 2026-12-10, `docs/CADRAGE.md:68`). Méthode (`docs/METHODE.md`) : intention, hors périmètre, critères GIVEN / WHEN / THEN (au moins un cas d'erreur ou de droits par brique, chacun deviendra un test), alternatives écartées en une ligne, petits sous-lots vérifiés, précédés de spikes pour lever les inconnues bloquantes.
+
+## 1. Ce qui existe
+
+### 1.1 Compilation de `main` sur macOS (mesurée le 2026-12-16)
+
+Poste : Mac Apple Silicon (`arm64`), macOS 27.2.1, Rust 1.100.1 (Homebrew), Command Line Tools (pas de Xcode complet). Clone propre, branche `main`.
+
+**`cargo build --workspace` échoue avec 3 erreurs** (les crates téléchargées passent, pas de blocage réseau) :
+
+| # | Erreur | Cause | Où |
+|---|---|---|---|
+| E1 | `windows-future 0.3.2` : 16 erreurs `E0425` (`IMarshal`, `marshaler`, `windows_threading::submit` introuvables hors Windows) | la dépendance `windows` de `utsushi-render` **n'est pas conditionnée** à `cfg(windows)` (`cargo tree -i windows-future` : seul chemin) | `crates/utsushi-render/Cargo.toml:15` |
+| E2 | `E0601` : pas de `main` dans `utsushi-decode` | le binaire est entièrement `#![cfg(windows)]` | `crates/utsushi-media/src/main.rs:7` |
+| E3 | `E0601` : pas de `main` dans `utsushi-audio` | idem | `crates/utsushi-audio/src/main.rs:2` |
+
+**Crate par crate** (`cargo build -p`, puis `cargo test -p`) : « compile » ne veut pas dire « fonctionne ». Plusieurs crates compilent parce que leur contenu est retiré hors Windows.
+
+| Crate | Compile ? | Ce qui tourne réellement sur macOS | Où |
+|---|---|---|---|
+| `utsushi-ipc` | oui | **tout** : contrats, codec, session, paquets ; **152 tests verts** | aucun `cfg(windows)` |
+| `utsushi-analyze` | oui | bibliothèque : sonde MP4, démultiplexeurs MP4, MKV, MOV, boucle `serve` en mémoire ; **81 tests verts**. Le binaire `utsushi-analyze-child` compile mais sort avec le code 1 hors Windows ; les tests de processus et de confinement sont `#![cfg(windows)]` | `src/child_main.rs:81-85`, `tests/confinement.rs:2`, `tests/processus.rs:6` |
+| `utsushi-ui` | oui | logique de l'interface (actions, ligne de commande, langues, thèmes, molette, OSD) et compilation des `.slint` ; **287 tests verts**. L'anti-veille est Windows seulement | `src/power.rs:59-66`, `src/cmdline.rs:102-111` |
+| `utsushi-fuzz` | oui | harnais des cibles ; **8 tests verts** | - |
+| `utsushi-store` | oui (partiel) | seuls `prefs`, `recent` et `error` existent hors Windows (0 test unitaire exécuté) ; **5 cibles de test ne compilent pas** (`crypto`, `fenetre`, `preferences`, `donnees`, `exclusions` : `Store`, `resume`, `exclusions`, `std::os::windows`, `Command::raw_arg` absents) | `src/lib.rs:19-37` |
+| `utsushi-audio` | bibliothèque oui, binaire non (E3) | `decode` (Symphonia) et `pcm` ; l'AAC est refusé hors Windows | `src/lib.rs:14-33`, `src/decode.rs:197-200` |
+| `utsushi-process` | oui, **vide** | rien : `#![cfg(windows)]` ; 3 exemples ne compilent pas (`fils_factice`, `principal_factice`, `sonde_appcontainer`) | `src/lib.rs:18` |
+| `utsushi-media` | bibliothèque vide, binaire non (E2) | rien | `src/lib.rs:15` |
+| `utsushi-render` | **non** (E1) | rien ; même sans E1, le code est D3D12 et Win32 sans garde | `src/gpu.rs:9`, `src/d3d.rs:67`, `src/window.rs:11-13` |
+| `utsushi-app` | oui, **vide** | le binaire affiche « Windows seulement dans cette version » ; `build.rs` saute l'icône | `src/lib.rs:7`, `src/main.rs:74-77`, `build.rs:20-22` |
+
+Total : **528 tests verts sur macOS**, tous sur du code sans appel système (IPC, sonde et démultiplexeurs, logique d'interface, fuzzing). `cargo clippy -p utsushi-ipc -p utsushi-analyze -p utsushi-ui -p utsushi-fuzz --all-targets -- -D warnings` : propre. `cargo fmt --all -- --check` : propre.
+
+### 1.2 Ce qui est propre à Windows, par brique, et l'équivalent macOS à vérifier
+
+Toutes les lignes « macOS » sont des **pistes à vérifier**, pas des faits mesurés, sauf mention.
+
+#### A. Lancement, confinement et supervision des fils (`utsushi-process`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| `CreateProcessW` avec 5 attributs (`HANDLE_LIST`, `JOB_LIST`, `CHILD_PROCESS_POLICY`, `MITIGATION_POLICY`, `SECURITY_CAPABILITIES`) | `launch.rs:437-451`, `launch.rs:480` | `posix_spawn` avec `POSIX_SPAWN_CLOEXEC_DEFAULT` (attribut propre à Apple : seuls les descripteurs listés par `posix_spawn_file_actions_adddup2` sont hérités, équivalent direct de `HANDLE_LIST`) |
+| Poignée du fichier dupliquée **après** le lancement, en lecture seule ; contrôle « fichier sur disque » côté fils | `launch.rs:618`, `child_side.rs:11`, `child_side.rs:42` | descripteur ouvert `O_RDONLY` par le principal, **hérité au lancement** sur un numéro fixe ; côté fils `fstat` (`S_ISREG`) et refus d'une seconde prise. Chaque fils ne reçoit qu'un fichier (`engine.rs:600`, `engine.rs:1079`) : pas besoin de passer un descripteur après coup, donc **pas de socket** |
+| Tube nommé duplex entre analyse et décodage, tubes de contrôle | `pipe.rs:32`, `engine.rs:21` | paires `pipe()` anonymes héritées au lancement |
+| Job object : `KILL_ON_JOB_CLOSE`, `UILIMIT_HANDLES`, plafond mémoire (32 Mio pour l'audio) | `job.rs:9-45`, `child.rs:42`, `child.rs:97` | **pas d'équivalent direct**. Fin du fils sur fermeture du tube (déjà le protocole, `docs/DECODAGE.md`) et `kqueue` `EVFILT_PROC`/`NOTE_EXIT` sur le principal ; plafond mémoire : `RLIMIT_AS` n'est pas appliqué de façon fiable par macOS (à vérifier), donc surveillance par le superviseur (`proc_pid_rusage`, `ri_phys_footprint`) et arrêt au dépassement ; aucun accès au serveur de fenêtres par le profil de confinement |
+| AppContainer sans capacité, un profil par fils (`utsushi.analyze`, `utsushi.decode`, `utsushi.audio`), environnement minimal, refus par défaut sans repli | `appcontainer.rs:31`, `appcontainer.rs:45-49`, `appcontainer.rs:80-112`, `appcontainer.rs:231`, `engine.rs:584`, `engine.rs:884`, `audio.rs:120` | un **profil de confinement par fils** en refus par défaut : Seatbelt (`sandbox_init`, profil SBPL `(deny default)`) appliqué en première instruction, ou App Sandbox par exécutable (entitlement `com.apple.security.app-sandbox`, appliqué avant `main`) ; environnement passé explicitement à `posix_spawn` ; échec du confinement = fils jamais lancé. Choix à faire au spike M.1 (section 7) |
+| `SetDefaultDllDirectories(SYSTEM32)` en première instruction | `child_side.rs:29`, `media/src/main.rs:20` | Hardened Runtime avec validation des bibliothèques (refus des bibliothèques non signées par Apple ou par l'équipe), variables `DYLD_*` absentes de l'environnement, aucun `dlopen` |
+| CFG à la compilation et à la création, `IMAGE_LOAD_NO_REMOTE` | `.cargo/config.toml`, `launch.rs:446` | **pas d'équivalent** pour du code `arm64` tiers (l'authentification de pointeurs `arm64e` n'est pas ouverte aux applications tierces distribuées : à vérifier). Écart à trancher (question 2) |
+| Vérification du paquet AppX de l'extension HEVC du Store | `appx.rs:1-15` | **sans objet** : HEVC est décodé par le matériel des puces Apple Silicon (à confirmer par `VTIsHardwareDecodeSupported`) |
+
+#### B. Décodage vidéo (`utsushi-media`, binaire `utsushi-decode`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| Media Foundation : énumération des MFT sous liste blanche, décodeur MFT D3D11 alimenté par paquets | `mft.rs:30-34`, `mft.rs:74`, `packet_decoder.rs:21` | **VideoToolbox** : `VTDecompressionSession` alimentée par les paquets du démultiplexeur Rust (le contrat `VideoPacket` transporte déjà des NALU préfixées par leur longueur, le format attendu par VideoToolbox) ; description par `CMVideoFormatDescriptionCreateFromH264ParameterSets` et `...FromHEVCParameterSets` |
+| Lecteur de fichier MF sur `IStream` construit sur la poignée | `source.rs:14-18`, `handle_stream.rs:1-22` | **rien à porter** : le chemin par paquets suffit (AVFoundation écarté, section 6) |
+| Périphérique D3D11, pool de 5 textures NV12 partagées, copie GPU, fence | `gpu.rs:105`, `gpu.rs:172`, `gpu.rs:197`, `gpu.rs:208` | sortie `CVPixelBuffer` NV12 (`420YpCbCr8BiPlanar`) adossée à une **IOSurface** ; matériel exigé (`RequireHardwareAcceleratedVideoDecoder`), aucun repli logiciel (D2) ; le fils n'a peut-être **besoin d'aucun périphérique Metal** si l'image décodée est transmise telle quelle (à vérifier) |
+| Codecs à brevets | décision #15 | H.264 et HEVC fournis par le système ; **aucun décodeur embarqué** |
+
+#### C. Partage des images entre processus (décodage vers rendu)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| `CreateSharedHandle` (lecture seule pour les textures), `Child::import_handle` avec accès explicite, `ID3D12Device::OpenSharedHandle`, revalidation de la description réelle | `media/src/gpu.rs:197`, `process/src/child.rs:593`, `render/src/d3d.rs:67-96`, `docs/RENDU.md` | IOSurface transmise par **port Mach** (`IOSurfaceCreateMachPort` puis `IOSurfaceLookupFromMachPort`), ce qui exige un canal Mach entre principal et fils (rendez-vous par port spécial au lancement, ou XPC avec `IOSurfaceCreateXPCObject`) ; revalidation par `IOSurfaceGetWidth`, `GetHeight`, `GetPixelFormat`, `GetPlaneCount` (équivalent de `TextureMismatch`) |
+| Fence D3D12 surveillée 2 s | `docs/PROCESSUS.md` (C13) | image complète au rappel de VideoToolbox (pas de travail GPU côté fils) ; sinon `MTLSharedEvent`. À trancher au spike M.2 |
+
+#### D. Rendu (`utsushi-render`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| wgpu 30.0.2 avec la seule fonctionnalité `dx12`, `Backends::DX12`, accès `as_hal::<Dx12>` | `render/Cargo.toml:13`, `gpu.rs:9`, `gpu.rs:100-102` | fonctionnalité `metal` de la même crate, `Backends::METAL` |
+| LUID DXGI de l'adaptateur | `gpu.rs:62-65` | `registryID` du `MTLDevice` (un seul GPU sur Apple Silicon) |
+| Fenêtre fille Win32 `STATIC`, surface `Win32WindowHandle` | `window.rs:1-13`, `renderer.rs:706-716` | `NSView` fille portant un `CAMetalLayer`, surface `AppKitWindowHandle` |
+| Import NV12 en une texture à deux plans | `d3d.rs`, `shader.wgsl:1-4` | **NV12 n'est pas pris en charge par wgpu-hal Metal** (vérifié : `wgpu-hal-30.0.2/src/metal/adapter.rs:332` rend des capacités vides) : deux textures Metal par plan (`newTextureWithDescriptor:iosurface:plane:`), importées par `wgpu_hal::metal::Device::texture_from_raw` (`wgpu-hal-30.0.2/src/metal/device.rs:415`). Le shader lit **déjà** deux textures séparées R8 et Rg8 (`shader.wgsl:1-4`) |
+
+#### E. Interface et fenêtres (`utsushi-ui`, `utsushi-app`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| Slint 1.19.1, `backend-winit`, `renderer-software` | `ui/Cargo.toml:14`, `app/Cargo.toml:38` | **compile déjà** sur macOS ; menu natif possible (Slint tire `muda` sur macOS : `i-slint-backend-winit-1.19.1/Cargo.toml:291`) ; coût du rendu logiciel sur écran Retina à mesurer |
+| OSD et barre du plein écran en fenêtres possédées transparentes | `docs/SUPERPOSITION.md`, `spikes/c37-fenetre-possedee`, `spikes/s73-superposition-transparente` | `NSWindow` enfant (`addChildWindow:ordered:`) transparente ; ordre entre la `NSView` vidéo et la vue Slint à éprouver |
+| Dialogue `IFileOpenDialog` avec `FOS_DONTADDTORECENT` | `dialog.rs:1-14` | `NSOpenPanel` ; effet sur les « Éléments récents » et la date de dernière utilisation Spotlight à vérifier |
+| « Ouvrir l'emplacement » (`SHOpenFolderAndSelectItems`) | `location.rs:16` | `NSWorkspace activateFileViewerSelectingURLs:` |
+| Contrôles système (SMTC) | `smtc.rs:14-15` | `MPNowPlayingInfoCenter` et `MPRemoteCommandCenter` |
+| Écrans et placement (`EnumDisplayMonitors`, `GetMonitorInfoW`) | `placement.rs:15`, `placement.rs:113` | `NSScreen visibleFrame` ou les écrans de winit |
+| Ratio au redimensionnement (`WM_SIZING`, `GetKeyState`) | `sizing.rs:1-14` | `NSWindow contentAspectRatio`, état de Maj par `NSEvent modifierFlags` |
+| Langue du système (`GetUserDefaultUILanguage`) | `app.rs:35`, `app.rs:152` | `sys-locale` (déjà dans l'arbre, 0.3.2) ou `NSLocale preferredLanguages` |
+| Sous-système fenêtré, `MessageBoxW` | `main.rs:9`, `main.rs:60` | sortie d'erreur ou `NSAlert` ; paquet `.app` avec `Info.plist` |
+| Anti-veille `SetThreadExecutionState` | `ui/src/power.rs:59-66` | `IOPMAssertionCreateWithName` (`PreventUserIdleDisplaySleep`) |
+| Icône par `rc.exe` | `app/build.rs:1-22` | `.icns` par `iconutil` (présent : `/usr/bin/iconutil`), dans le paquet `.app` |
+| Raccourcis avec `Ctrl`, `F11`, `Alt+Entrée`, `Début`/`Fin` | `docs/INTERFACE.md` | convention macOS : `Cmd` à la place de `Ctrl`, `Ctrl+Cmd+F` pour le plein écran, `Cmd+,` pour les préférences ; touches `Début`/`Fin` absentes des claviers de portables. **Visible : maquette à valider avant de coder** |
+| Instance unique : tube nommé, DACL, identité du serveur | `single/server.rs:92`, `single/client.rs:135`, `single/client.rs:171` | une application `.app` lancée par LaunchServices est **déjà** à instance unique ; les fichiers arrivent par l'événement « open documents ». **winit 0.30.13 ne le relaie pas** (vérifié : aucun `openURLs` ni `openFiles` dans `winit-0.30.13/src/platform_impl/macos/`) |
+
+#### F. Son (`utsushi-audio`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| Sortie WASAPI partagée par `cpal` | `output.rs:1-13`, `output.rs:381-388`, `audio/Cargo.toml:31-32` | **même crate** `cpal` 0.18.2, hôte CoreAudio (`coreaudio-rs` 0.14.2, déjà dans `Cargo.lock`) ; retrait du `cfg(windows)` ; reprise après changement de périphérique à vérifier |
+| Tampon PCM en section partagée (`CreateFileMappingW`, `MapViewOfFile`) | `ring.rs:3`, `ring.rs:22-23`, `ring.rs:154` | `shm_open` sous un nom aléatoire, `shm_unlink` immédiat, descripteur hérité au lancement (`spawn_with_section` est déjà un passage au lancement), `mmap` en lecture seule côté principal ; à vérifier sous confinement |
+| AAC par la MFT système Microsoft sous liste blanche | `mft_aac.rs:4`, `mft_aac.rs:30` | AudioToolbox `AudioConverter` (`kAudioFormatMPEG4AAC`), codec système ; composants audio tiers bloqués par la validation des bibliothèques et le confinement (à vérifier) |
+| Plafond mémoire du fils audio (job, 32 Mio) | `child.rs:42`, `child.rs:97` | voir brique A |
+
+#### G. Données locales (`utsushi-store`)
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| `%LOCALAPPDATA%\Utsushi\` | `store.rs:50-52` | `~/Library/Application Support/Utsushi/` |
+| Clé aléatoire et HMAC-SHA256 par CNG (`BCryptGenRandom`, `BCryptHash`), décision D5 | `cng.rs:10-30` | CommonCrypto `CCHmac` et `SecRandomCopyBytes` (ou `getentropy`), bibliothèques du système appelées par `extern "C"`, **sans crate** |
+| Écriture atomique par renommage | `fsio.rs:52` | portable (`rename(2)` atomique sur APFS) |
+| Exclusions sur chemin résolu (`canonicalize`, noms 8.3, jonctions, `\\?\`) | `exclusions.rs:127`, `exclusions.rs:175`, `exclusions.rs:182` | `canonicalize` existe, mais APFS est **insensible à la casse par défaut** et ne normalise pas l'Unicode de la même façon (NFC et NFD), `/tmp` et `/var` sont des liens vers `/private`, et les alias du Finder ne sont pas suivis : critères de la menace 15 à réécrire pour macOS |
+
+#### H. Outillage et intégration continue
+
+| Windows aujourd'hui | Où | Équivalent macOS à vérifier |
+|---|---|---|
+| `scripts/verify.ps1` (PowerShell) | `scripts/verify.ps1` | `scripts/verify.sh` (zsh/bash) appelant les mêmes contrôles |
+| CI Windows, CodeQL sur runner Windows | `.github/workflows/ci.yml`, `codeql.yml` | job `macos-15` (arm64) : construction, tests sans GPU, clippy |
+| `cargo deny` limité à `x86_64-pc-windows-msvc` | `deny.toml:6` | ajouter `aarch64-apple-darwin`, sinon les licences des crates macOS ne sont pas contrôlées |
+| Recette « zéro socket » par `GetExtendedTcpTable` | `app/tests/recette.rs`, menace 7 | `proc_pidinfo(PROC_PIDLISTFDS)` puis type de chaque descripteur (`PROX_FDTYPE_SOCKET`), plus le refus réseau du confinement |
+
+## 2. Intention
+
+Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la version Windows au moment du portage, et **au moins le même niveau de sécurité** :
+
+- un principal et trois fils (analyse, décodage vidéo, audio), chacun dans son propre confinement par le système, sans droit réseau, sans accès aux fichiers de l'utilisateur hors du descripteur reçu en lecture seule, sans processus fils, borné en temps et en mémoire, tué par le principal à la moindre faute ;
+- H.264 et HEVC décodés par VideoToolbox (matériel), aucun décodeur breveté embarqué ;
+- son par CoreAudio, rendu par wgpu sur Metal, interface Slint ;
+- aucun socket, aucune télémétrie, données locales minimales et effaçables comme sous Windows ;
+- un exécutable signé et notarisé avant toute diffusion (section 9).
+
+Le tableau ci-dessous dit, mesure par mesure, comment la parité est tenue ou pourquoi elle ne l'est pas encore.
+
+| Mesure Windows (réalisée et testée) | Mesure macOS proposée | Parité |
+|---|---|---|
+| AppContainer sans capacité, profil par fils | profil de confinement en refus par défaut, un par fils | à prouver (M.1) |
+| Refus disque par chemin, refus TCP/UDP | idem par le profil | **vérifié en principe sur ce Mac** (section 10), pas sur Utsushi |
+| Héritage limité à une liste de poignées | `POSIX_SPAWN_CLOEXEC_DEFAULT` | équivalente (à tester) |
+| Pas de processus fils | `(deny process-fork)` et `(deny process-exec*)` dans le profil | équivalente (à tester) |
+| Job `KILL_ON_JOB_CLOSE` | fin sur fermeture du tube et `NOTE_EXIT` | équivalente si testée |
+| Plafond mémoire noyau (job) | surveillance par le superviseur | **plus faible** : délai entre dépassement et arrêt (question 3) |
+| CFG | aucune | **écart** (question 2) |
+| Restriction des DLL | Hardened Runtime et validation des bibliothèques | équivalente une fois signé |
+| Environnement minimal | `envp` explicite | équivalente |
+| Partage GPU en lecture seule, revalidé | IOSurface par port Mach, revalidée | à prouver (M.2) |
+
+## 3. Hors périmètre
+
+- Macs Intel (`x86_64`) et binaire universel.
+- Mac App Store (conditions de l'App Store et GPL, App Sandbox imposé au principal).
+- App Sandbox sur le **processus principal** (le principal n'est pas en AppContainer sous Windows non plus).
+- Linux (lot suivant, décision #14).
+- Toute fonction absente de la version Windows ; AV1 et VP9 par VideoToolbox (lot formats).
+- Accessibilité VoiceOver au-delà des bases (décision du 2026-12-11, priorité basse).
+- Mise à jour automatique ; installateur autre qu'un `.dmg` ou une archive du paquet `.app`.
+- Achat du compte Apple Developer et mise en place des secrets de signature : décision et saisie par l'utilisateur seul.
+
+## 4. Critères d'acceptation (GIVEN / WHEN / THEN)
+
+Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoToolbox est nécessaire.
+
+**Construction**
+- **CM1** GIVEN un clone de `main` sur macOS arm64 WHEN `cargo build --workspace` puis `cargo test --workspace` THEN les deux réussissent, sans changer le résultat de `scripts/verify.ps1` sous Windows.
+- **CM2** *(erreur)* GIVEN une crate dont une dépendance n'est disponible que sous Windows WHEN la CI construit sur `macos-15` THEN le job échoue (aucune dépendance `windows` non conditionnée ne peut revenir sans que la CI le voie).
+
+**Processus et confinement**
+- **CM3** GIVEN un fils lancé par le superviseur WHEN il liste ses descripteurs ouverts THEN il n'a que l'entrée standard, la sortie standard, le descripteur du fichier (et le tube vers l'autre fils pour l'analyse et le décodage), rien d'autre.
+- **CM4** *(droits)* GIVEN un fils confiné qui a reçu le descripteur du fichier WHEN il tente d'ouvrir ce même fichier par son chemin (obtenu par `fcntl(F_GETPATH)`), un fichier du dossier personnel, ou d'écrire dans le fichier par le descripteur THEN chaque tentative échoue (`EPERM` ou `EBADF`) et la lecture par le descripteur reste possible.
+- **CM5** *(droits)* GIVEN un fils confiné WHEN il crée un socket TCP, UDP ou `AF_UNIX`, lance un processus (`posix_spawn`, `fork`) ou cherche un service Mach non autorisé THEN chaque appel est refusé.
+- **CM6** *(erreur)* GIVEN un échec de mise en place du confinement (profil refusé, signature invalide) WHEN le principal lance un fils THEN le fils n'exécute aucune donnée du fichier, le principal reçoit une erreur typée sans chemin et n'essaie **jamais** de relancer le fils sans confinement.
+- **CM7** GIVEN un principal qui s'arrête brutalement (`SIGKILL`) WHEN ses fils sont en cours THEN tous les fils sont terminés sous 2 s (aucun orphelin).
+- **CM8** *(erreur)* GIVEN un fils audio qui dépasse 32 Mio d'empreinte mémoire WHEN le superviseur le mesure THEN le fils est tué, `Failure` remonte et le principal reste utilisable ; le délai maximal entre dépassement et arrêt est mesuré et écrit.
+- **CM9** *(droits)* GIVEN deux fils confinés (analyse et décodage) WHEN l'un tente de signaler l'autre, de lire sa mémoire (`task_for_pid`) ou d'ouvrir le stockage du profil de l'autre THEN c'est refusé (isolation latérale, CD13).
+
+**Décodage vidéo**
+- **CM10** GIVEN un MP4 et un MKV de synthèse en H.264 puis en HEVC WHEN `utsushi-decode` les décode sous confinement THEN la première image a la même taille d'affichage et la même matrice que sous Windows et aucun décodeur logiciel n'est utilisé.
+- **CM11** *(erreur)* GIVEN un flux que VideoToolbox refuse (profil non pris en charge, paramètres corrompus, 50 fichiers corrompus générés) WHEN le fils le décode THEN un seul `Error` typé sort (`UnsupportedProfile`, `CorruptMedia`...), le fils s'arrête et le principal reste vivant.
+
+**Partage des images et rendu**
+- **CM12** GIVEN un fils de décodage confiné WHEN il annonce une image THEN le principal l'affiche par Metal sans qu'aucun pixel ne passe par le processeur (hors `Renderer::capture`).
+- **CM13** *(droits et erreur)* GIVEN un fils compromis WHEN il annonce une IOSurface de taille, de format ou de nombre de plans différents de l'annonce, ou un port qui n'est pas une IOSurface THEN le principal refuse (`TextureMismatch` ou `HandleRejected`), arrête le fils et reste utilisable.
+- **CM14** *(droits)* GIVEN une IOSurface créée par le fils WHEN un autre processus du même compte cherche à l'ouvrir par son identifiant THEN il n'y parvient pas (aucune IOSurface globale).
+
+**Interface**
+- **CM15** GIVEN la maquette macOS validée WHEN on utilise le lecteur au clavier THEN chaque raccourci de la maquette fait l'action prévue, le menu de l'application contient au moins « À propos », « Préférences » et « Quitter ».
+- **CM16** *(erreur)* GIVEN un fichier tronqué ouvert par `Cmd+O` WHEN le décodage échoue THEN le message d'erreur lisible s'affiche sans chemin, comme sous Windows, et la fenêtre répond.
+
+**Ouverture par le Finder**
+- **CM17** GIVEN Utsushi ouvert WHEN l'utilisateur ouvre un second fichier depuis le Finder THEN il est lu dans la fenêtre existante, sans second processus principal.
+- **CM18** *(droits)* GIVEN un autre processus du même compte WHEN il envoie un événement « open documents » avec un chemin THEN la seule action possible est d'ouvrir ce fichier (même pouvoir que sous Windows, menace 14), sans pilotage de la lecture.
+
+**Son**
+- **CM19** GIVEN une vidéo avec piste AAC WHEN elle est lue THEN le son sort par CoreAudio, suit pause, reprise et saut, et le fils audio est confiné.
+- **CM20** *(erreur)* GIVEN un périphérique audio débranché pendant la lecture WHEN CoreAudio le signale THEN la vidéo continue, le bandeau d'avis s'affiche et la sortie se rouvre sur le périphérique par défaut.
+
+**Données locales**
+- **CM21** GIVEN un premier lancement WHEN rien n'est à écrire THEN `~/Library/Application Support/Utsushi/` n'existe pas ; après une lecture, le fichier de reprise ne contient que des HMAC-SHA256 (vecteurs RFC 4231 rejoués sur CommonCrypto).
+- **CM22** *(droits, vie privée)* GIVEN un dossier exclu `~/Films/Privé` WHEN on ouvre `~/films/privé/a.mp4` (autre casse), une forme NFD du même nom, ou un chemin par `/private/var` THEN rien n'est enregistré.
+
+**Signature et livraison**
+- **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` et `spctl --assess` THEN la signature est valide, le Hardened Runtime est actif sur les quatre exécutables et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
+- **CM24** *(erreur)* GIVEN un exécutable de fils modifié après signature WHEN le principal le lance THEN le système refuse de l'exécuter et le principal affiche une erreur lisible.
+- **CM25** GIVEN la recette macOS WHEN le vrai `Utsushi.app` lit 10 s de vidéo THEN aucun socket n'est ouvert par le principal ni par ses fils (contrôle négatif comme sous Windows).
+
+## 5. Ce que le portage change dans le modèle de menace
+
+À reporter dans `docs/MODELE-MENACE.md` au fil des sous-lots, pas dans ce cadrage :
+
+- menace 1 : confinement macOS à la place d'AppContainer ;
+- menace 6 : Hardened Runtime et validation des bibliothèques à la place de `SetDefaultDllDirectories` ; composants audio et vidéo tiers ;
+- menace 8 : IOSurface par port Mach ; les décodeurs matériels de VideoToolbox tournent en partie dans des services du système, hors de notre confinement ;
+- menace 10 : signature Developer ID et notarisation ;
+- menace 14 : LaunchServices à la place du tube nommé ;
+- menace 15 : casse et normalisation Unicode d'APFS.
+
+## 6. Alternatives écartées
+
+- **AVFoundation pour lire et décoder** : exige un chemin ou une URL et démultiplexe en code système, à l'encontre du démultiplexeur Rust isolé (#16).
+- **FFmpeg avec VideoToolbox** : bibliothèque C, déjà écartée au cadrage (`docs/CADRAGE.md:57`).
+- **Décoder dans le principal** : supprime l'isolation du décodeur.
+- **IOSurface globales par identifiant** (`kIOSurfaceIsGlobal`) : lisibles par tout processus du compte (menace 8), et obsolètes.
+- **Copie des images par mémoire partagée** : contraire à D2 (environ 746 Mo/s en 4K à 60 images par seconde).
+- **Services XPC gérés par launchd pour les fils** (piste de `docs/CADRAGE.md:135`) : cycle de vie tenu par launchd et non par notre superviseur, contrat IPC à refaire sur XPC, crates Rust XPC non maintenues (`xpc-connection` 0.2.3, dernière version en 2020) ; à rouvrir seulement si M.2 montre qu'XPC est le seul transport des IOSurface.
+- **`sandbox-exec` en ligne de commande** : outil obsolète, ajoute un processus intermédiaire au lancement.
+- **Socket `AF_UNIX` et `SCM_RIGHTS` pour passer le fichier** : ajoute un socket alors que chaque fils reçoit un seul fichier, connu au lancement.
+- **App Sandbox sur le principal dès le portage** : signets à portée de sécurité nécessaires pour les récents et la reprise (nouvelle donnée personnelle), dialogue par powerbox.
+- **MoltenVK et Vulkan** : couche de traduction en plus, alors que wgpu parle Metal directement.
+- **Crate `metal` de gfx-rs** : remplacée par `objc2-metal`, déjà dans l'arbre.
+- **RustCrypto `hmac` et `sha2`** : deux dépendances nouvelles alors que le système fournit le HMAC (D5 : clé et HMAC par le système).
+- **Canal maison (socket Unix) pour l'instance unique** : LaunchServices le fait déjà, sans socket.
+- **Moteur de rendu Slint Skia ou femtovg** : changement sans lien avec le portage, tant que la mesure du rendu logiciel est bonne.
+
+## 7. Découpage en sous-lots
+
+Chaque sous-lot est une branche et une PR, avec un résultat observable et ses critères. Les spikes M.1 et M.2 lèvent les inconnues bloquantes **avant** tout code produit ; ils vivent dans `spikes/`, hors espace de travail.
+
+| Sous-lot | Résultat observable | Critères | Dépendance nouvelle |
+|---|---|---|---|
+| **M.0** Construction macOS sans régression | `cargo build --workspace` et `cargo test --workspace` verts sur macOS ; job CI `macos-15` ; `deny.toml` étendu à `aarch64-apple-darwin` ; `scripts/verify.sh` | CM1, CM2 | aucune |
+| **M.1** Spike confinement | rapport : Seatbelt en refus par défaut et App Sandbox par exécutable comparés sur un fils factice (descripteur hérité, chemin, réseau, `fork`, `task_for_pid`) puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; GO ou NO GO | CM4, CM5, CM9 (sur le spike) | aucune dans l'espace de travail |
+| **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, revalidée ; synchronisation choisie ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
+| **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs` | CM3 à CM9 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
+| **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout) | CM3, CM4, CM6 | aucune |
+| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
+| **M.6** Rendu Metal | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core` |
+| **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** | - | aucune |
+| **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
+| **M.9** Données locales | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
+| **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
+| **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
+| **M.12** Recette, signature et livraison | recette macOS (zéro socket, fichier tronqué, corrompus, consommation), paquet signé ad hoc ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
+
+Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
+
+## 8. Dépendances nouvelles (pour accord)
+
+Relevé le 2026-12-16 sur crates.io et dans les `Cargo.toml` téléchargés. « Dans l'arbre » veut dire déjà présente dans `Cargo.lock` par wgpu, winit, Slint ou cpal : elle deviendrait une dépendance **directe**, sans code nouveau compilé. Toutes les licences sont dans la liste autorisée de `deny.toml`.
+
+| Crate | Version | Licence | Maintenance | Usage | Statut |
+|---|---|---|---|---|---|
+| `objc2-video-toolbox` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | dépôt `madsmtm/objc2`, actif (dernier envoi le 2026-12-10), version du 2025-10-04, environ 0,47 M téléchargements sur 90 j | VideoToolbox | **nouvelle** |
+| `objc2-core-media` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem, environ 3,0 M | `CMSampleBuffer`, formats | **nouvelle** |
+| `objc2-core-video` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem, environ 9,3 M | `CVPixelBuffer` | **nouvelle** |
+| `objc2-io-kit` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem, environ 21,8 M | anti-veille (`IOPMAssertion`) | **nouvelle** |
+| `objc2-media-player` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem, environ 0,17 M (peu utilisée) | contrôles système | **nouvelle** |
+| `objc2-io-surface` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem | IOSurface | dans l'arbre |
+| `objc2-metal` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem | textures depuis IOSurface | dans l'arbre |
+| `objc2-quartz-core` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem | `CAMetalLayer` | dans l'arbre |
+| `objc2-app-kit`, `objc2-core-foundation` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem | fenêtres, dialogue, Finder | dans l'arbre |
+| `objc2`, `objc2-foundation`, `block2` | 0.6.5, 0.3.2, 0.6.2 | MIT | idem | liaison Objective-C, blocs (rappel VideoToolbox) | dans l'arbre |
+| `objc2-audio-toolbox`, `objc2-core-audio` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | idem, environ 12,6 M et 14,7 M | AAC, CoreAudio | dans l'arbre (cpal) |
+| `cpal` | 0.18.2 | Apache-2.0 | `RustAudio/cpal`, actif (envoi le 2026-12-15), version du 2026-08-16 | sortie audio | déjà utilisée sous Windows, activée sur macOS |
+| `coreaudio-rs` | 0.14.2 | MIT/Apache-2.0 | `RustAudio`, version du 2026-04-29 | hôte CoreAudio de cpal | dans l'arbre (cpal) |
+| `wgpu` (fonctionnalité `metal`) | 30.0.2 | MIT OR Apache-2.0 | `gfx-rs/wgpu`, actif | rendu Metal | même crate, nouvelle fonctionnalité |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | `rust-lang/libc` | `posix_spawn`, `kqueue`, `shm_open`, `proc_pidinfo` | dans l'arbre |
+
+Points d'attention : les crates `objc2-*` sont générées à partir des en-têtes d'Apple et tenues surtout par **un seul mainteneur** ; la série 0.3 n'a pas eu de version depuis 14 mois alors que le dépôt reste actif. Aucune crate n'est nécessaire pour XPC, Seatbelt (`sandbox_init` est déclarée par `extern "C"`) ni CommonCrypto.
+
+## 9. Signature et notarisation Apple
+
+Ce qu'elles imposent :
+
+- **Compte Apple Developer Program** au nom d'une personne ou d'une structure : 99 USD par an (prix public d'Apple, tarif en euros à vérifier). Pas d'exonération connue pour un projet open source tenu par un particulier (des exonérations existent pour certaines associations, établissements d'enseignement et administrations : à vérifier).
+- **Certificat « Developer ID Application »** : le nom du titulaire est affiché par macOS à l'ouverture. C'est une donnée d'identité publique, à décider (question 4).
+- **Hardened Runtime** sur chaque exécutable (principal et trois fils), horodatage sécurisé, chaque binaire imbriqué signé, entitlements minimaux (aucun `allow-jit`, `allow-unsigned-executable-memory` ni `disable-library-validation`).
+- **Notarisation** : envoi du paquet au service d'Apple (`notarytool`, présent sur ce Mac dans les Command Line Tools), analyse automatique, puis agrafage du ticket (`stapler`). Les binaires sont donc transmis à Apple à chaque version.
+- **Secrets** : certificat `.p12` et clé API App Store Connect, jamais dans le dépôt ; dans les secrets d'un environnement GitHub protégé, saisis par l'utilisateur lui-même.
+
+Sans notarisation : Gatekeeper bloque l'ouverture d'une application téléchargée ; depuis macOS 15, le contournement par clic droit n'existe plus et il faut passer par les réglages de confidentialité et de sécurité (à vérifier sur la version visée). Pour le développement, rien n'est nécessaire : un exécutable construit localement n'est pas mis en quarantaine, et l'éditeur de liens signe déjà en ad hoc sur `arm64` ; une signature ad hoc (`codesign -s -`) suffit pour éprouver le Hardened Runtime et les entitlements.
+
+Coût total estimé : 99 USD par an, plus le temps de mise en place (M.12) ; les runners macOS standards de GitHub sont gratuits pour un dépôt public (à vérifier au moment de M.0). La signature Windows (SignPath, issue #20) ne couvre pas macOS. Distribution par Homebrew : exigences de signature des « casks » à vérifier.
+
+## 10. Vérifié et non vérifié
+
+**Vérifié sur ce Mac (2026-12-16)** :
+
+- les résultats de compilation et de tests de la section 1.1 (commandes `cargo build --workspace`, `cargo build -p` par crate, `cargo test -p` sur les crates portables, clippy, fmt) ;
+- `windows-future` n'est tiré que par `utsushi-render` (`cargo tree -i windows-future --target aarch64-apple-darwin`) ;
+- **Seatbelt, essai hors Utsushi** (`sandbox-exec` avec un profil refusant la lecture d'un dossier et le réseau, sur un fichier fictif) : lecture par un descripteur hérité possible, réouverture par chemin refusée (`Operation not permitted`), connexion TCP locale refusée (`Operation not permitted`, contre `Connection refused` sans confinement) ;
+- wgpu-hal 30.0.2 sous Metal : NV12 sans capacité (`adapter.rs:332`), `texture_from_raw` disponible (`device.rs:415`) ; le shader d'Utsushi lit deux textures (`shader.wgsl:1-4`) ;
+- winit 0.30.13 ne relaie pas l'ouverture de fichiers par le Finder sur macOS ; Slint 1.19.1 tire `muda` sur macOS ;
+- versions, licences et dates des crates de la section 8 (API crates.io, `Cargo.toml` téléchargés, activité des dépôts par l'API GitHub) ;
+- outils présents : `codesign`, `iconutil`, `notarytool` ; **aucune identité de signature** sur ce poste ;
+- le dépôt n'a pas de fichier `AGENTS.md`.
+
+**Non vérifié** (à lever par M.1, M.2 ou en cours de lot) :
+
+- VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox **sous confinement** ; services Mach dont ils ont besoin ;
+- `sandbox_init` avec un profil personnalisé appelé depuis Rust, et App Sandbox par exécutable signé en ad hoc ;
+- transmission d'une IOSurface par port Mach entre principal et fils confiné, et besoin réel d'une synchronisation GPU ;
+- comportement de `RLIMIT_AS` sur macOS ; délai de la surveillance mémoire ;
+- absence d'équivalent à CFG pour le code `arm64` tiers ;
+- décodage HEVC matériel sur toutes les puces Apple Silicon ; profils refusés par VideoToolbox ;
+- coût du rendu logiciel de Slint sur écran Retina ; superposition de la vidéo et de l'OSD ;
+- effet de `NSOpenPanel` sur les éléments récents du système ; reprise de cpal après changement de périphérique ;
+- GPU et VideoToolbox sur les runners macOS de GitHub (probablement absents : tests GPU locaux, comme sous Windows) ;
+- prix en euros, exonérations, comportement de Gatekeeper, exigences Homebrew.
+
+## 11. Questions à trancher
+
+1. **Mécanisme de confinement** : Seatbelt en refus par défaut (le plus strict, API marquée obsolète par Apple mais utilisée par Chromium et Firefox), App Sandbox par exécutable (soutenu par Apple, appliqué avant `main`, moins fin), ou services XPC comme prévu à `docs/CADRAGE.md:135`. Recommandation : trancher sur le rapport de M.1, avec une préférence pour Seatbelt sur le fils d'analyse, qui n'a besoin de presque rien.
+2. **Écart CFG** : accepter qu'il n'y ait pas d'équivalent sur `arm64` tiers, compensé par le Hardened Runtime, la validation des bibliothèques et le confinement ?
+3. **Plafond mémoire** : accepter une surveillance par le superviseur à la place d'un plafond noyau, avec un délai mesuré (CM8) ?
+4. **Compte Apple Developer** : qui le détient, à quel nom (affiché aux utilisateurs), et à quel moment l'ouvrir (au plus tard à M.12) ?
+5. **Version minimale de macOS** : proposition macOS 14, à confirmer selon les postes visés ; Macs Intel hors périmètre ?
+6. **Raccourcis** : adopter les conventions macOS (`Cmd` à la place de `Ctrl`, `Cmd+,`, `Ctrl+Cmd+F`) dans la maquette M.7 ?
+7. **Instance unique** : s'appuyer sur LaunchServices (aucun canal maison) et ajouter la réception de l'événement « open documents » à côté de winit ?
+8. **Dépendances** : accord sur les 5 crates nouvelles et les dépendances directes de la section 8, sous-lot par sous-lot ?
+9. **M.0 tout de suite** : ouvrir le sous-lot de construction macOS (aucune dépendance, aucun changement sous Windows) avant de décider du reste ?
