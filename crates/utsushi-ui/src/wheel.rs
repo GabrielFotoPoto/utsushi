@@ -29,11 +29,13 @@ impl WheelAccumulator {
             .collect()
     }
 
-    /// Comme [`Self::push`], pour la molette horizontale : positif vers la droite, négatif vers la gauche.
+    /// Comme [`Self::push`], pour la molette horizontale. Le delta reçu de Slint est négatif quand la molette est
+    /// physiquement inclinée vers la droite : winit inverse le signe de `WM_MOUSEHWHEEL` (event_loop.rs:1751) et
+    /// Slint garde ce signe (winitwindowadapter.rs:1715) ; positif vers la gauche.
     pub fn push_horizontal(&mut self, delta: f32) -> Vec<Gesture> {
-        self.take_notches(delta)
+        self.take_notches(-delta)
             .into_iter()
-            .map(|forward| if forward { Gesture::WheelRight } else { Gesture::WheelLeft })
+            .map(|right| if right { Gesture::WheelRight } else { Gesture::WheelLeft })
             .collect()
     }
 
@@ -64,6 +66,7 @@ impl WheelAccumulator {
 /// modificateur ; l'axe vertical garde Maj pour le saut et règle le volume sans Maj.
 pub fn scroll_inputs(
     vertical: &mut WheelAccumulator,
+    vertical_shift: &mut WheelAccumulator,
     horizontal: &mut WheelAccumulator,
     delta_x: f32,
     delta_y: f32,
@@ -73,8 +76,12 @@ pub fn scroll_inputs(
     if delta_x != 0.0 && delta_x.abs() >= delta_y.abs() {
         return horizontal.push_horizontal(delta_x).into_iter().map(Input::gesture).collect();
     }
-    let modifiers = if shift { Modifiers { ctrl: false, alt: false, shift: true } } else { Modifiers::NONE };
-    vertical.push(delta_y).into_iter().map(|gesture| Input::Gesture(gesture, modifiers)).collect()
+    let (accumulator, modifiers) = if shift {
+        (vertical_shift, Modifiers { ctrl: false, alt: false, shift: true })
+    } else {
+        (vertical, Modifiers::NONE)
+    };
+    accumulator.push(delta_y).into_iter().map(|gesture| Input::Gesture(gesture, modifiers)).collect()
 }
 
 #[cfg(test)]
@@ -123,11 +130,11 @@ mod tests {
     #[test]
     fn given_a_horizontal_notch_when_pushed_horizontal_then_it_is_a_right_or_left_gesture() {
         let mut wheel = WheelAccumulator::new();
-        assert_eq!(wheel.push_horizontal(60.0), [Gesture::WheelRight]);
-        assert_eq!(wheel.push_horizontal(-60.0), [Gesture::WheelLeft]);
-        assert!(wheel.push_horizontal(20.0).is_empty());
-        assert!(wheel.push_horizontal(20.0).is_empty());
-        assert_eq!(wheel.push_horizontal(20.0), [Gesture::WheelRight], "pavé tactile accumulé");
+        assert_eq!(wheel.push_horizontal(-60.0), [Gesture::WheelRight], "inclinaison à droite : delta_x négatif");
+        assert_eq!(wheel.push_horizontal(60.0), [Gesture::WheelLeft], "inclinaison à gauche : delta_x positif");
+        assert!(wheel.push_horizontal(-20.0).is_empty());
+        assert!(wheel.push_horizontal(-20.0).is_empty());
+        assert_eq!(wheel.push_horizontal(-20.0), [Gesture::WheelRight], "pavé tactile accumulé");
     }
 
     #[test]
@@ -136,35 +143,63 @@ mod tests {
 
         let shift = Modifiers { ctrl: false, alt: false, shift: true };
         let mut vertical = WheelAccumulator::new();
+        let mut vertical_shift = WheelAccumulator::new();
         let mut horizontal = WheelAccumulator::new();
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, 0.0, 60.0, false),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 60.0, false),
             [Input::gesture(Gesture::WheelForward)]
         );
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, 0.0, -60.0, false),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, -60.0, false),
             [Input::gesture(Gesture::WheelBackward)]
         );
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, 0.0, 60.0, true),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 60.0, true),
             [Input::Gesture(Gesture::WheelForward, shift)],
             "Maj+molette verticale : même saut que l'ancienne molette"
         );
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, 60.0, 0.0, true),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, -60.0, 0.0, true),
             [Input::gesture(Gesture::WheelRight)],
-            "Windows convertit Maj+molette en défilement horizontal : le modificateur est consommé"
+            "inclinaison physique à droite (delta_x négatif reçu de Slint) : le modificateur est consommé"
         );
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, -60.0, 0.0, false),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 60.0, 0.0, false),
             [Input::gesture(Gesture::WheelLeft)],
-            "glissement latéral d'un pavé tactile : même saut"
+            "inclinaison à gauche ou glissement latéral : même saut"
         );
         assert_eq!(
-            scroll_inputs(&mut vertical, &mut horizontal, 1.0, 60.0, false),
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 1.0, 60.0, false),
             [Input::gesture(Gesture::WheelForward)],
             "bruit latéral faible : l'axe vertical reste le volume"
         );
-        assert!(scroll_inputs(&mut vertical, &mut horizontal, f32::NAN, f32::NAN, false).is_empty());
+        assert!(
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, f32::NAN, f32::NAN, false).is_empty()
+        );
+    }
+
+    #[test]
+    fn given_vertical_leftovers_when_shift_is_toggled_then_volume_and_shift_seek_do_not_share_them() {
+        use crate::actions::{Input, Modifiers};
+
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        let mut vertical = WheelAccumulator::new();
+        let mut vertical_shift = WheelAccumulator::new();
+        let mut horizontal = WheelAccumulator::new();
+        assert!(scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 40.0, false).is_empty());
+        assert!(
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 20.0, true).is_empty(),
+            "le geste Maj n'a pas atteint un cran"
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 40.0, true),
+            [Input::Gesture(Gesture::WheelForward, shift)],
+            "le geste Maj accumule ses propres crans"
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, 0.0, 20.0, false),
+            [Input::gesture(Gesture::WheelForward)],
+            "le reliquat du volume est resté à 40"
+        );
     }
 }

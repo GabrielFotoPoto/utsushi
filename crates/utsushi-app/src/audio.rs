@@ -3186,13 +3186,17 @@ mod tests {
         let mut silent = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
         silent.set_volume(-10);
         silent.poll(&file).expect("poll silencieux");
-        assert!(captured.lock().expect("samples").iter().all(|s| *s == 0.0), "borne basse à 0 %");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.0), "borne basse à 0 %");
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let mut full = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
         full.set_volume(150);
         full.poll(&file).expect("poll plein");
-        assert!(captured.lock().expect("samples").iter().all(|s| *s == 0.25), "borne haute à 100 %");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.25), "borne haute à 100 %");
     }
 
     #[test]
@@ -3226,6 +3230,7 @@ mod tests {
         assert!(drain_audio_cmds(&mut pipeline, &rx, &StopGate::new(), None).expect("drain"));
         pipeline.poll(&dummy_file()).expect("poll");
         let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
         assert!(samples.iter().all(|s| *s == 0.125), "commande SetVolume appliquée : {samples:?}");
     }
 }

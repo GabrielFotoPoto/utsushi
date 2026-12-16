@@ -348,6 +348,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
         cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
         wheel: RefCell::new(WheelAccumulator::new()),
+        wheel_shift: RefCell::new(WheelAccumulator::new()),
         wheel_horizontal: RefCell::new(WheelAccumulator::new()),
         idle_timer: Timer::default(),
         origin: Instant::now(),
@@ -472,6 +473,7 @@ struct App {
     bar_idle: RefCell<IdleTimer>,
     cursor_idle: RefCell<IdleTimer>,
     wheel: RefCell<WheelAccumulator>,
+    wheel_shift: RefCell<WheelAccumulator>,
     wheel_horizontal: RefCell<WheelAccumulator>,
     idle_timer: Timer,
     origin: Instant,
@@ -527,8 +529,9 @@ impl App {
                 if let Some(app) = with_app(&weak) {
                     let inputs = {
                         let mut vertical = app.wheel.borrow_mut();
+                        let mut vertical_shift = app.wheel_shift.borrow_mut();
                         let mut horizontal = app.wheel_horizontal.borrow_mut();
-                        scroll_inputs(&mut vertical, &mut horizontal, delta_x, delta_y, shift)
+                        scroll_inputs(&mut vertical, &mut vertical_shift, &mut horizontal, delta_x, delta_y, shift)
                     };
                     for input in inputs {
                         app.on_input(input);
