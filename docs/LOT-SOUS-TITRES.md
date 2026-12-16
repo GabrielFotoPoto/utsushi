@@ -1,8 +1,8 @@
 # Lot sous-titres : cadrage (issue #5)
 
-Statut : **cadrage à valider** (2026-12-16), **aucun code**. La maquette ci-dessous est à valider par l'utilisateur avant tout sous-lot d'interface. Document vivant, mis à jour par pull request.
+Statut : **cadrage validé par l'utilisateur le 16/12/2026** (maquette et six décisions, voir « Décisions validées le 16/12/2026 »), **aucun code** avant la fusion de ce document. Document vivant, mis à jour par pull request.
 
-Maquette : [`docs/maquettes/sous-titres/sous-titres.html`](maquettes/sous-titres/sous-titres.html) (fichier autonome, FR et EN, trois thèmes, aperçu du style en direct, données fictives).
+Maquette : [`docs/maquettes/sous-titres/sous-titres.html`](maquettes/sous-titres/sous-titres.html) (fichier autonome, FR et EN, trois thèmes, aperçu du style en direct, données fictives), **validée le 16/12/2026**.
 
 ## Intention
 
@@ -18,6 +18,7 @@ Décisions déjà prises et reprises telles quelles : sous-titres en Rust, analy
 - Téléchargement de sous-titres et toute fonction réseau (écartés, `docs/COMPARAISON-MPC-HC.md:55`).
 - Sous-titres **en images** (PGS, VobSub) en v1 : repoussés (voir « Formats »).
 - Polices embarquées, images embarquées, dessins vectoriels et animations ASS : jamais chargés ni exécutés.
+- **Contour du texte** et encodages au-delà d'UTF-8, UTF-16 et Windows-1252 en v1 (décisions 3 et 4).
 - Édition, enregistrement ou conversion de sous-titres.
 - Mémorisation d'une piste de sous-titres **par fichier** (pas de trace par fichier, cohérent avec la décision Q4 de `docs/LOT-SON.md`).
 
@@ -45,7 +46,7 @@ Décisions déjà prises et reprises telles quelles : sous-titres en Rust, analy
 
 ## Alignement avec #6 (PR #157, section 8)
 
-Repris tel quel de la proposition de Sonnet-1 (à confirmer par l'utilisateur) :
+Repris de la proposition de Sonnet-1 et **validé par l'utilisateur le 16/12/2026** (décision 5) :
 - **Un seul bouton et un seul menu « Pistes »**, deux sections « Audio » et « Sous-titres », ouverts par le même raccourci (`Ctrl+Maj+A` proposé, aucune touche seule, D15). La section Sous-titres commence par une ligne « Désactivés ».
 - **Même présentation des lignes** que la maquette `docs/maquettes/pistes/pistes-fr.html` : indice, langue, titre assaini (C47), pastilles « Active », « Défaut », « Non prise en charge », ligne de métadonnées (format, origine). Menu ouvert **au-dessus de la barre** et lecture continue.
 - **Un seul modèle de liste de pistes** côté interface (`TrackInfo` est déjà commun, `message.rs:247`) et le composant de menu partagé (sous-lot P.3 de #6 ; T.4 le réutilise au lieu d'en écrire un second).
@@ -122,7 +123,10 @@ Chaque critère devient un test. Les noms de fichiers sont fictifs (`ZZ-TEST-*`,
 - **FFmpeg, libmpv ou libass embarqués** : surface d'attaque en C et rendu de polices, contraires à `docs/CADRAGE.md:57` et à la menace 4.
 - **Rendu du texte avec `cosmic-text`** : nouvelle dépendance sans besoin démontré tant que Slint fait le texte et les langues dans la fenêtre de superposition.
 - **Analyse dans le processus principal** : le fichier vient d'un tiers ; le processus d'analyse est justement confiné pour cela (menaces 1 et 4).
-- **Détection automatique et activation d'office du sous-titre du dossier** : lit le dossier à l'insu de l'utilisateur et surprend ; remplacée par une proposition dans le menu.
+- **Détection automatique et activation d'office du sous-titre du dossier** : lit le dossier à l'insu de l'utilisateur et surprend ; remplacée par une proposition dans le menu, sans activation (décision 2).
+- **Contour du texte en v1** : rendu non vérifié dans le moteur logiciel de Slint ; un fond et une ombre le remplacent (décision 4).
+- **Dépendance `encoding_rs` pour d'autres encodages** (Shift-JIS, GBK, ISO-8859-x) : écartée en v1, UTF-8, UTF-16 et Windows-1252 suffisent sans dépendance (décision 3).
+- **ASS avant WebVTT et tx3g** : écarté, ordre SRT, puis WebVTT et tx3g, puis ASS (décision 6).
 - **Mémoriser la piste de sous-titres par fichier** : nouvelle trace de vie privée sans nécessité (réglage global seulement).
 - **Seconde fenêtre dédiée au sous-titre** : une fenêtre de superposition suffit et reste unique.
 - **Prendre en charge PGS et VobSub dès la v1** : décodage d'images et deuxième chemin de rendu ; trop gros pour un premier lot.
@@ -133,10 +137,10 @@ Chaque sous-lot est petit, vérifié (build, tests, exécution réelle), puis co
 
 | Sous-lot | Résultat observable | Critères | Dépend de |
 |---|---|---|---|
-| **T.0** | Cadrage et maquette validés | - | cette PR |
+| **T.0** | Cadrage et maquette, **validés le 16/12/2026** | - | fusion de cette PR |
 | **T.1** | Analyseur **SRT** pur (texte, minutage, assainissement, bornes) et sa cible de fuzzing, sans interface | CT11 à CT16 (partie SRT) | T.0 |
 | **T.2** | **SRT externe** affiché : choix par le sélecteur, transport IPC des cues, composant dans la superposition, désactivation | CT2, CT4, CT5, CT11, CT13, CT17, CT21 | T.1 ; superposition de 2.8 |
-| **T.3** | **Style** réglable avec aperçu, mémorisé (réglage global) | CT6, CT7, CT9, CT10, CT22 | T.2 ; maquette validée |
+| **T.3** | **Style** réglable avec aperçu, mémorisé (réglage global) | CT6, CT7, CT9, CT10, CT22 | T.2 ; maquette validée le 16/12/2026 |
 | **T.4** | **Pistes intégrées** MKV (`S_TEXT/UTF8`) : section Sous-titres du menu « Pistes » commun avec #6 (grisées pour PGS), détection dans le dossier proposée | CT1, CT3, CT18, CT19, CT20 | T.2 ; livraison des paquets non vidéo par le démultiplexeur ; composant de menu de #6 (P.3) |
 | **T.5** | **WebVTT** et **tx3g** (MP4) | CT1, CT12 à CT16 (WebVTT, tx3g) | T.4 |
 | **T.6** | **ASS / SSA** sous-ensemble et « Respecter le style du fichier » | CT8, CT12 à CT16 (ASS) | T.4 |
@@ -156,27 +160,28 @@ Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie
 
 ## Dépendances
 
-**Aucune nouvelle dépendance Cargo n'est demandée** : analyseurs SRT, WebVTT et ASS écrits en Rust dans `utsushi-analyze`, rendu par Slint. Deux candidates, **à ne proposer qu'en cas de décision** (licence et maintenance non vérifiées ici) :
+**Aucune nouvelle dépendance Cargo** : analyseurs SRT, WebVTT et ASS écrits en Rust dans `utsushi-analyze`, rendu par Slint. `encoding_rs` est **écartée en v1** (décision 3). Une candidate reste, **à ne proposer qu'en cas de décision** (licence et maintenance non vérifiées ici) :
 
-- `encoding_rs` (encodages Shift-JIS, GBK, ISO-8859-x) : à vérifier (licence, maintenance, audit) avant toute demande d'accord.
 - `cosmic-text` : seulement si le texte de la fenêtre de superposition se révèle insuffisant (option A).
 
-## Points à trancher (utilisateur)
+## Décisions validées le 16/12/2026
 
-1. **Maquette** : validation de l'écran menu et du panneau de style (avant tout code d'interface).
-2. **Sous-titre du dossier** : proposé dans le menu sans activation (recommandé) ou activé d'office.
-3. **Encodages** : UTF-8, UTF-16 et Windows-1252 seulement en v1 (recommandé) ou accord pour une dépendance.
-4. **Contour du texte** : non en v1 (fond et ombre à la place, recommandé), à rouvrir quand le rendu Slint sera vérifié.
-5. **Menu commun « Pistes »** avec le choix audio (#6) : aligné sur la PR #157 (un bouton, deux sections), à confirmer.
-6. **Ordre des formats** : SRT, puis WebVTT et tx3g, puis ASS (recommandé), ou ASS plus tôt si l'usage l'exige.
+L'utilisateur a tranché les six points :
+
+1. **Maquette** : validée (menu des sous-titres et panneau de style). Les sous-lots d'interface peuvent être codés après la fusion de ce document.
+2. **Sous-titre du dossier** : **proposé dans le menu, sans être activé** (CT18).
+3. **Encodages en v1** : UTF-8, UTF-16 et Windows-1252 seulement, **sans dépendance** (pas d'`encoding_rs`).
+4. **Contour du texte** : **pas de contour en v1** ; un fond et une ombre à la place. À rouvrir quand le rendu Slint aura été vérifié.
+5. **Menu « Pistes »** : **commun avec #6**, aligné sur la PR #157 (un bouton, deux sections).
+6. **Ordre des formats** : SRT, puis WebVTT et tx3g, puis ASS.
 
 ## Non vérifié
 
-- Le **contour du texte** et l'**ombre** dans le moteur logiciel de Slint de la fenêtre de superposition : non essayés.
+- L'**ombre** (et un éventuel contour futur, hors v1) dans le moteur logiciel de Slint de la fenêtre de superposition : non essayée.
 - La **latence d'affichage** d'un sous-titre dans la fenêtre transparente (un sous-titre peut paraître une image en retard, `docs/SUPERPOSITION.md`) : non mesurée.
 - La **livraison de paquets non vidéo** par le démultiplexeur MKV et MP4 et son effet sur le budget de pas (`crates/utsushi-analyze/src/demux/mkv.rs:573`) : non essayée.
 - Le **transport des cues** : les trames IPC autres que la sonde sont limitées à 256 octets (`docs/IPC.md`) ; une borne de trame plus grande ou un canal en bloc est à concevoir en T.2.
 - Les **valeurs de bornes** (8 Mio, 50 000 cues, etc.) sont des propositions, sans mesure sur des fichiers réels.
-- Le **menu commun** a été aligné sur la maquette de #6 par lecture de son HTML, sans essai côté code ; sa section Audio n'est qu'illustrée ici.
-- La **maquette** : syntaxe JavaScript vérifiée (`node --check`), jamais ouverte dans un navigateur par moi ni vérifiée avec un lecteur d'écran ; la composition réelle (fenêtre transparente, mise à l'échelle, plusieurs densités d'écran) reste à voir en T.2.
+- Le **menu commun** (validé le 16/12/2026) a été aligné sur la maquette de #6 par lecture de son HTML, sans essai côté code ; sa section Audio n'est qu'illustrée ici.
+- La **maquette**, validée par l'utilisateur le 16/12/2026 : syntaxe JavaScript vérifiée (`node --check`), non vérifiée avec un lecteur d'écran ; la composition réelle (fenêtre transparente, mise à l'échelle, plusieurs densités d'écran) reste à voir en T.2.
 - Aucun test, build ni CI n'a été exécuté : cette PR ne contient que de la documentation.
