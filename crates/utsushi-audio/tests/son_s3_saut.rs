@@ -52,3 +52,72 @@ fn given_audio_stream_at_eof_when_seeking_then_decoding_resumes_with_signal() {
         assert!(read_to_end(&mut session) > 0, "{name} : seconde passe incomplète");
     }
 }
+
+struct TempTestFile {
+    path: PathBuf,
+}
+
+impl TempTestFile {
+    fn copy_from(tag: &str, src: &Path) -> Self {
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-saut-{tag}-{}.mp4", std::process::id()));
+        std::fs::copy(src, &path).expect("copie fixture temporaire");
+        Self { path }
+    }
+}
+
+impl Drop for TempTestFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// GIVEN un saut au-dela de la fin de la piste audio (MP4/AAC)
+/// WHEN il est traite
+/// THEN Eos propre sans erreur `CorruptMedia`, et un saut arriere ensuite fait revenir le son.
+#[test]
+fn given_seek_past_audio_end_when_processed_then_clean_eos_and_backward_seek_resumes_sound() {
+    let tmp = TempTestFile::copy_from("oor", &fixture("ZZ-TEST-s2-sine-aac.mp4"));
+    let file = File::open(&tmp.path).expect("ouverture fixture temporaire");
+    let mut session = AudioDecoderSession::open(file, 0).expect("open AAC");
+
+    let mut out = Vec::new();
+    let (first_frames, _) = session.next_block(&mut out).expect("premier bloc").expect("bloc initial attendu");
+    assert!(first_frames > 0);
+
+    // Saut bien au-dela de la fin de la piste audio (60 s pour un fichier d'environ 1-2 s).
+    session.seek(60_000_000).expect("saut au-dela de la fin doit reussir en Eos propre");
+    assert_eq!(session.next_block(&mut out).expect("next_block apres OutOfRange"), None, "Eos propre attendu");
+
+    // Saut arriere : le son doit revenir avec des echantillons non muets.
+    session.seek(100_000).expect("saut arriere apres OutOfRange doit reussir");
+    let (frames, pts_us) =
+        session.next_block(&mut out).expect("lecture apres saut arriere").expect("bloc PCM attendu apres saut arriere");
+    assert!(frames > 0);
+    assert_eq!(pts_us, 100_000, "le bloc doit porter la cible du saut arriere");
+
+    let mut loud = out.iter().any(|s| s.abs() > 0.1);
+    for _ in 0..4 {
+        if let Ok(Some(_)) = session.next_block(&mut out) {
+            loud |= out.iter().any(|s| s.abs() > 0.1);
+        }
+    }
+    assert!(loud, "le son apres saut arriere ne doit pas etre muet");
+}
+
+/// GIVEN un vrai fichier corrompu (FLAC reel sur disque tronque apres sa signature `fLaC`)
+/// WHEN seek echoue pour une autre raison qu'`OutOfRange`
+/// THEN `CorruptMedia` reste rendu.
+#[test]
+fn given_corrupted_file_when_seek_fails_other_than_out_of_range_then_corrupt_media() {
+    let tmp = TempTestFile::copy_from("corrupt", &fixture("ZZ-TEST-s2-sine.flac"));
+    let file = File::open(&tmp.path).expect("ouverture fixture temporaire");
+    let mut session = AudioDecoderSession::open(file, 0).expect("open FLAC");
+    assert!(read_to_end(&mut session) > 0);
+
+    let writer = std::fs::OpenOptions::new().write(true).open(&tmp.path).expect("ouverture ecriture");
+    writer.set_len(20).expect("troncature fichier FLAC");
+    drop(writer);
+
+    let err = session.seek(100_000).expect_err("un vrai fichier corrompu doit rendre une erreur au seek");
+    assert_eq!(err, utsushi_ipc::ErrorCode::CorruptMedia);
+}

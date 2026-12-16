@@ -15,7 +15,7 @@ use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_OPUS, CODEC_ID_VORBIS,
 };
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -49,7 +49,7 @@ enum Backend {
 
 /// Session de décodage audio streaming dans le processus fils confiné.
 pub struct AudioDecoderSession {
-    format: Box<dyn FormatReader>,
+    format: Option<Box<dyn FormatReader>>,
     track_id: u32,
     backend: Backend,
     decoder_name: String,
@@ -210,7 +210,7 @@ impl AudioDecoderSession {
         };
 
         let mut session = Self {
-            format,
+            format: Some(format),
             track_id,
             backend,
             decoder_name,
@@ -265,10 +265,12 @@ impl AudioDecoderSession {
         }
         let time = Time::try_new(clamped / 1_000_000, ((clamped % 1_000_000) * 1_000) as u32)
             .ok_or(ErrorCode::LimitExceeded)?;
-        let _ = self
-            .format
-            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
-            .map_err(|_| ErrorCode::CorruptMedia)?;
+        let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
+        let out_of_range = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
+            Ok(_) => false,
+            Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => true,
+            Err(_) => return Err(ErrorCode::CorruptMedia),
+        };
         match &mut self.backend {
             Backend::Symphonia(dec) => dec.reset(),
             #[cfg(windows)]
@@ -277,7 +279,7 @@ impl AudioDecoderSession {
         self.pending.clear();
         self.emitted_frames = 0;
         self.epoch_start_us = clamped;
-        self.eof = false;
+        self.eof = out_of_range;
         self.priming_remaining = 0;
         Ok(())
     }
@@ -288,6 +290,8 @@ impl AudioDecoderSession {
         let Some(file) = self.reopen.as_ref() else { return Ok(()) };
         let mut file = file.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+        // Liberer l'ancien FormatReader avant probe() pour ne pas doubler la memoire sous le plafond 32 Mio.
+        self.format = None;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
@@ -296,7 +300,7 @@ impl AudioDecoderSession {
         if track.id != self.track_id {
             return Err(ErrorCode::CorruptMedia);
         }
-        self.format = format;
+        self.format = Some(format);
         Ok(())
     }
 
@@ -339,7 +343,8 @@ impl AudioDecoderSession {
         let mut consecutive_errors = 0u32;
 
         while !self.eof && self.pending.len() < wanted_samples {
-            match self.format.next_packet() {
+            let next_packet = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?.next_packet();
+            match next_packet {
                 Ok(Some(packet)) => {
                     if packet.track_id != self.track_id {
                         continue;
