@@ -22,8 +22,9 @@ try {
     Appliquer-Droits @($refus, '/grant', '*S-1-15-2-1:(OI)(CI)(RX)', '/deny', '*S-1-15-2-1:(OI)(CI)(RX)')
     $avant = @{}; foreach ($d in $sans, $avec, $refus) { $avant[$d] = Sddl $d }
 
-    $json = & $script -Dossier $sans, $avec, $refus, $absent -Json | Out-String
-    $texte = & $script -Dossier $sans, $avec, $refus, $absent | Out-String
+    $invalide = 'ZZ-TEST-nul' + [char]0 + 'fin'
+    $json = & $script -Dossier $sans, $avec, $refus, $absent, $invalide, '' -Json | Out-String
+    $texte = & $script -Dossier $sans, $avec, $refus, $absent, $invalide, '' | Out-String
     $r = $json | ConvertFrom-Json
     $parLibelle = @{}; foreach ($m in $r.dossiers) { $parLibelle[$m.libelle] = $m }
 
