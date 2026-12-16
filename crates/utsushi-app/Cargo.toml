@@ -15,6 +15,14 @@ path = "src/lib.rs"
 name = "utsushi"
 path = "src/main.rs"
 
+[[test]]
+name = "son_s3"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "moteur_son"
+required-features = ["test-hooks"]
+
 [features]
 # Crochets de test (synchro du starter audio dans `son_s3`) : absents des builds non-test et du binaire release.
 test-hooks = []
@@ -56,7 +64,6 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-app = { path = ".", version = "0.0.0", features = ["test-hooks"] }
 # Vidéos de synthèse des tests (aucun fichier personnel) : le générateur de utsushi-media, derrière sa fonctionnalité.
 utsushi-media = { path = "../utsushi-media", version = "0.0.0", features = ["synth"] }
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }

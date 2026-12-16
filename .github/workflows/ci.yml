@@ -38,25 +38,34 @@ jobs:
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p utsushi-app --all-targets --features test-hooks --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo test -p utsushi-app --features test-hooks --test son_s3 --test moteur_son --locked
       - run: cargo build --workspace --release --locked
       - name: Verifier absence des binaires dev/test en release
         run: |
           foreach ($bin in @('target/release/mov-demux-test-child.exe', 'target/release/utsushi-analyze.exe')) {
             if (Test-Path $bin) { throw "Binaire non livrable present en release : $bin" }
           }
-      - name: Refuser test-faults en release (CD8)
+      - name: Refuser test-faults et test-hooks en release (CD8)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $out = & cargo check --release --all-features -p utsushi-process --locked 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          if ($code -eq 0) {
-            throw "CD8 : cargo check --release --all-features -p utsushi-process aurait du echouer"
-          }
-          if ($out -notmatch 'test-faults') {
-            Write-Host $out
-            throw "CD8 : echec inattendu (le message attendu de compile_error! est absent)"
+          foreach ($pair in @(
+            @('utsushi-process', 'test-faults'),
+            @('utsushi-app', 'test-hooks')
+          )) {
+            $pkg = $pair[0]
+            $feat = $pair[1]
+            $out = & cargo check --release --all-features -p $pkg --locked 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            if ($code -eq 0) {
+              throw "CD8 : cargo check --release --all-features -p $pkg aurait du echouer"
+            }
+            if ($out -notmatch $feat) {
+              Write-Host $out
+              throw "CD8 : echec inattendu pour $pkg (le message attendu de compile_error! '$feat' est absent)"
+            }
           }
           exit 0
   deny:

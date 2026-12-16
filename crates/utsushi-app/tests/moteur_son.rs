@@ -154,3 +154,155 @@ fn critere_4_killed_audio_child_does_not_stop_video_in_real_engine() {
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
+
+/// Critere 2 (PR A) : GIVEN un MP4 H.264+AAC fictif de plus de 256 Kio, decode et audio actifs
+/// WHEN saut avant +30 s puis arriere -20 s
+/// THEN 0 AudioNotice, utsushi-audio vivant, video intacte et 0 orphelin a la fermeture.
+#[test]
+#[ignore = "exige un GPU, ffmpeg et les fils construits (scripts/verify.ps1)"]
+fn critere_2_mp4_over_256k_seek_forward_and_backward_keeps_audio_alive() {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("ZZ-TEST-son-saut-256k-{}.mp4", std::process::id()));
+    let _cleanup = RemoveOnDrop(path.clone());
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=10:duration=45",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.01*sin(2*PI*440*t)|0.01*sin(2*PI*440*t):s=48000:d=45:c=stereo",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-b:v",
+            "80k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            "-map_metadata",
+            "-1",
+        ])
+        .arg(&path)
+        .status()
+        .expect("execution de ffmpeg pour generer le MP4 fictif > 256 Kio");
+    assert!(status.success(), "ffmpeg a echoue : {status:?}");
+    let size = std::fs::metadata(&path).expect("metadonnees MP4 fictif").len();
+    assert!(size > 256 * 1024, "le MP4 fictif doit depasser 256 Kio, taille={size}");
+
+    utsushi_app::audio::reset_audio_block_telemetry();
+    let mut harness = Harness::new();
+    harness.open(&path);
+    let started = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(is_started(started.last().expect("evenement")), "lecture non demarree : {started:?}");
+
+    let initial = harness.collect(Duration::from_millis(800));
+    assert!(audio_notices(&initial).is_empty(), "aucun AudioNotice initial attendu : {initial:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit etre actif avant les sauts");
+    let (blocks0, epoch0, _) = utsushi_app::audio::last_audio_block_telemetry();
+    assert!(blocks0 > 0 && epoch0 >= 1, "blocs PCM initiaux attendus : blocks={blocks0}, epoch={epoch0}");
+
+    // Saut avant +30 s : exige des images video a la cible ET des blocs PCM de la nouvelle epoque proches de 30 s.
+    harness.seek(30_000_000);
+    let mut after_fwd = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        after_fwd.extend(harness.collect(Duration::from_millis(250)));
+        let (b, ep, pts) = utsushi_app::audio::last_audio_block_telemetry();
+        let video_at_target = positions(&after_fwd).iter().any(|&p| (28_000_000..=33_000_000).contains(&p));
+        let audio_at_target = b > blocks0 && ep > epoch0 && (28_000_000..=33_000_000).contains(&pts);
+        if video_at_target && audio_at_target {
+            break;
+        }
+    }
+    assert!(audio_notices(&after_fwd).is_empty(), "AudioNotice apres saut +30 s : {after_fwd:?}");
+    assert!(failure_kind(&after_fwd).is_none(), "echec video apres saut +30 s : {after_fwd:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit rester vivant apres saut +30 s");
+    let pos_fwd = positions(&after_fwd);
+    assert!(
+        pos_fwd.iter().any(|&p| (28_000_000..=33_000_000).contains(&p)),
+        "images video attendues proches de 30 s apres saut avant : {pos_fwd:?}"
+    );
+    let (blocks1, epoch1, pts1) = utsushi_app::audio::last_audio_block_telemetry();
+    assert!(
+        blocks1 > blocks0 && epoch1 > epoch0 && (28_000_000..=33_000_000).contains(&pts1),
+        "blocs PCM nouvelle epoque attendus proches de 30 s : blocks={blocks1} (avant {blocks0}), epoch={epoch1} (avant {epoch0}), pts={pts1}"
+    );
+
+    // Saut arriere -20 s (vers 10 s) : exige des images video a la cible ET des blocs PCM de la nouvelle epoque proches de 10 s.
+    harness.seek(10_000_000);
+    let mut after_back = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        after_back.extend(harness.collect(Duration::from_millis(250)));
+        let (b, ep, pts) = utsushi_app::audio::last_audio_block_telemetry();
+        let video_at_target = positions(&after_back).iter().any(|&p| (8_000_000..=13_000_000).contains(&p));
+        let audio_at_target = b > blocks1 && ep > epoch1 && (8_000_000..=13_000_000).contains(&pts);
+        if video_at_target && audio_at_target {
+            break;
+        }
+    }
+    assert!(audio_notices(&after_back).is_empty(), "AudioNotice apres saut -20 s : {after_back:?}");
+    assert!(failure_kind(&after_back).is_none(), "echec video apres saut -20 s : {after_back:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit rester vivant apres saut -20 s");
+    let pos_back = positions(&after_back);
+    assert!(
+        pos_back.iter().any(|&p| (8_000_000..=13_000_000).contains(&p)),
+        "images video attendues proches de 10 s apres saut arriere : {pos_back:?}"
+    );
+    let (blocks2, epoch2, pts2) = utsushi_app::audio::last_audio_block_telemetry();
+    assert!(
+        blocks2 > blocks1 && epoch2 > epoch1 && (8_000_000..=13_000_000).contains(&pts2),
+        "blocs PCM nouvelle epoque attendus proches de 10 s : blocks={blocks2} (avant {blocks1}), epoch={epoch2} (avant {epoch1}), pts={pts2}"
+    );
+
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(audio_children().is_empty());
+}
+
+/// Critere 4 (PR A) : GIVEN un echec de reouverture isole au seul handoff audio
+/// WHEN on ouvre une video H.264+AAC THEN un avis AudioStopped est emis, aucune panique,
+/// et des images video continuent d'arriver apres l'avis audio.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn critere_4_audio_reopen_failure_emits_notice_and_video_frames_continue() {
+    let mut harness = Harness::new();
+    utsushi_app::audio::fail_next_audio_reopen();
+    harness.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+
+    let mut all = harness.wait_for(WAIT, |e| matches!(e, Event::AudioNotice { .. }) || is_failed(e));
+    assert_eq!(audio_notices(&all), [ErrorKind::AudioStopped], "avis AudioStopped attendu : {all:?}");
+    assert!(failure_kind(&all).is_none(), "la video ne doit pas echouer : {all:?}");
+
+    // Apres l'avis audio, la video demarre et des images continuent d'arriver.
+    let after = harness.collect(Duration::from_millis(1200));
+    all.extend(after.iter().cloned());
+    assert!(all.iter().any(is_started), "premiere image video attendue : {all:?}");
+    assert!(failure_kind(&all).is_none(), "aucun echec video attendu : {all:?}");
+    assert!(!positions(&after).is_empty(), "des images video doivent arriver apres l'avis audio : {after:?}");
+
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(audio_children().is_empty());
+}

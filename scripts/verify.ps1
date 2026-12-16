@@ -11,14 +11,16 @@ function Invoke-Step([string]$Name, [scriptblock]$Command) {
 
 Invoke-Step 'cargo fmt'    { cargo fmt --all --check }
 Invoke-Step 'cargo clippy' { cargo clippy --workspace --all-targets --locked -- -D warnings }
+Invoke-Step 'cargo clippy (utsushi-app test-hooks)' { cargo clippy -p utsushi-app --all-targets --features test-hooks --locked -- -D warnings }
 Invoke-Step 'cargo test'   { cargo test --workspace --locked }
+Invoke-Step 'cargo test (utsushi-app test-hooks)' { cargo test -p utsushi-app --features test-hooks --test son_s3 --test moteur_son --locked }
 Invoke-Step 'tests GPU'    { cargo test -p utsushi-render --locked -- --ignored }
 # Tests qui exigent un GPU (decodage, sous-lot 1.4) : marques `#[ignore]` parce que le runner de la CI n'en a pas.
 Invoke-Step 'tests GPU (locaux)' { cargo test -p utsushi-media --locked -- --ignored }
 # Moteur de lecture (sous-lot 1.7) : vrais fils et vrai GPU ; les fils sont des binaires d'autres crates, construits avant.
 Invoke-Step 'construction des fils' { cargo build --workspace --locked }
 Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
-Invoke-Step 'tests du moteur avec son (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur_son -- --ignored --test-threads=1 }
+Invoke-Step 'tests du moteur avec son (GPU, fils)' { cargo test -p utsushi-app --features test-hooks --locked --test moteur_son -- --ignored --test-threads=1 }
 # Donnees locales de bout en bout (sous-lot 1.9) : le vrai utsushi.exe avec %LOCALAPPDATA% redirige, puis le dialogue d'ouverture et le dossier Recent de Windows (C26 : sort en le disant si le suivi des documents recents est coupe).
 Invoke-Step 'donnees de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test donnees -- --ignored --test-threads=1 }
 Invoke-Step 'fenetre de bout en bout (GPU, fils, fenetres reelles)' { cargo test -p utsushi-app --locked --test fenetre -- --ignored --test-threads=1 }
@@ -31,21 +33,28 @@ Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsush
 # Recette du lot 1 (sous-lot 1.10) : C1, C18 (aucun socket dans les trois processus) et C30 (consommation, seuils de docs/LOT-1.md). En release : C30 est une mesure, le profil de debug la fausse. Un test a la fois (ils se mesurent entre eux) ; vrai lecteur, vraies fenetres (une minute au repos, vingt secondes de lecture), UTSUSHI_TEST_PIPE_TAG pose par les tests. --nocapture : les mesures s'affichent.
 Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -p utsushi-app --locked --test recette -- --ignored --test-threads=1 --nocapture }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
-Invoke-Step 'refus test-faults en release (CD8)' {
+Invoke-Step 'refus test-faults et test-hooks en release (CD8)' {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & cargo check --release --all-features -p utsushi-process --locked 2>&1 | Out-String
-        $code = $LASTEXITCODE
+        foreach ($pair in @(
+            @('utsushi-process', 'test-faults'),
+            @('utsushi-app', 'test-hooks')
+        )) {
+            $pkg = $pair[0]
+            $feat = $pair[1]
+            $out = & cargo check --release --all-features -p $pkg --locked 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            if ($code -eq 0) {
+                throw "CD8 : cargo check --release --all-features -p $pkg aurait du echouer"
+            }
+            if ($out -notmatch $feat) {
+                Write-Host $out
+                throw "CD8 : echec inattendu pour $pkg (message compile_error! '$feat' absent)"
+            }
+        }
     } finally {
         $ErrorActionPreference = $prev
-    }
-    if ($code -eq 0) {
-        throw 'CD8 : cargo check --release --all-features -p utsushi-process aurait du echouer'
-    }
-    if ($out -notmatch 'test-faults') {
-        Write-Host $out
-        throw 'CD8 : echec inattendu (message compile_error! absent)'
     }
     $global:LASTEXITCODE = 0
 }

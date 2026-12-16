@@ -634,8 +634,10 @@ impl Child {
         self.open_inner(file, epoch, start_us, false)
     }
 
-    /// Variante sans attente de [`Child::open`] (utilisable sous barrière courte) : en cas d'échec
-    /// d'envoi (file pleine ou canal fermé), tue le fils avec `terminate(..., 0)` sans attendre sa fin.
+    /// Variante sans attente de [`Child::open`] (utilisable sous barriere courte) : ne fait que dupliquer
+    /// `file` vers le fils sans `ReOpenFile` synchrone (l'appelant doit avoir prepare un `FILE_OBJECT`
+    /// independant avant la barriere via [`crate::reopen_read_only`]), et en cas d'echec d'envoi tue le fils
+    /// avec `terminate(..., 0)` sans attendre sa fin.
     pub fn open_nowait(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
         self.open_inner(file, epoch, start_us, true)
     }
@@ -652,7 +654,12 @@ impl Child {
             return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state }));
         }
         Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
-        let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        let handle = if nowait {
+            launch::duplicate_existing_read_only(file, &self.process)
+        } else {
+            launch::duplicate_read_only(file, &self.process)
+        }
+        .map_err(SendError::Handoff)?;
         let msg = Message::Open { epoch, file_handle: handle, start_us };
         let sent = if nowait { self.send_nowait(msg) } else { self.send(msg) };
         if sent.is_ok() {
