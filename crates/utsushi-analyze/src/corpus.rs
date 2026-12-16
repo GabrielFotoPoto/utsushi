@@ -890,7 +890,110 @@ pub fn samples() -> Vec<Sample> {
         let bytes: Vec<u8> = ftyp().into_iter().chain((0..len).map(|_| rng.byte())).collect();
         add(&format!("octets-aleatoires-apres-ftyp-{index}"), bytes, Expected::Unchecked);
     }
+
+    // --- Echantillons AVI corrompus / hostiles (F.6a) ---
+    add("avi-riff-taille-invalide", b"RIFF\x02\x00\x00\x00AVI ".to_vec(), Expected::Error(ProbeError::InvalidBoxSize));
+    add(
+        "avi-tronque-hdrl",
+        b"RIFF\xFF\x00\x00\x00AVI LIST\x80\x00\x00\x00hdrl".to_vec(),
+        Expected::Error(ProbeError::Truncated),
+    );
+    {
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"H264");
+        let mut strl_body = riff_chunk(b"strh", &strh);
+        strl_body.extend_from_slice(&riff_chunk(b"strf", &[0u8; 16]));
+        let mut hdrl_body = riff_chunk(b"avih", &[0u8; 56]);
+        hdrl_body.extend_from_slice(&riff_list(b"strl", &strl_body));
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&riff_list(b"hdrl", &hdrl_body));
+        add("avi-strf-video-trop-court", riff_chunk(b"RIFF", &riff_payload), Expected::Error(ProbeError::BoxTooShort));
+    }
+    {
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&1u32.to_le_bytes());
+        strh[32..36].copy_from_slice(&1_000_000u32.to_le_bytes());
+        let mut hdrl_body = riff_chunk(b"avih", &[0u8; 56]);
+        hdrl_body.extend_from_slice(&riff_list(b"strl", &riff_chunk(b"strh", &strh)));
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&riff_list(b"hdrl", &hdrl_body));
+        add(
+            "avi-duree-strh-hors-bornes",
+            riff_chunk(b"RIFF", &riff_payload),
+            Expected::Error(ProbeError::DurationOutOfRange),
+        );
+    }
+    {
+        let mut nested = Vec::new();
+        for _ in 0..40 {
+            nested = riff_list(b"JUNK", &nested);
+        }
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&riff_list(b"hdrl", &nested));
+        add(
+            "avi-imbrication-profonde",
+            riff_chunk(b"RIFF", &riff_payload),
+            Expected::Error(ProbeError::NestingTooDeep),
+        );
+    }
     out
+}
+
+/// Construit un chunk RIFF minimal pour les echantillons AVI du corpus et les graines de fuzzing.
+fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len() + 1);
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if !payload.len().is_multiple_of(2) {
+        out.push(0);
+    }
+    out
+}
+
+fn riff_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + body.len());
+    payload.extend_from_slice(list_type);
+    payload.extend_from_slice(body);
+    riff_chunk(b"LIST", &payload)
+}
+
+/// Fichier RIFF/AVI H.264 minimal valide utilise comme graine de fuzzing (`probe_seeds`).
+pub fn reference_avi_file() -> Vec<u8> {
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&60u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&640u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&360u32.to_le_bytes());
+
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"H264");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&60u32.to_le_bytes());
+
+    let mut strf = [0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&640i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&360i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"H264");
+
+    let mut strl_body = riff_chunk(b"strh", &strh);
+    strl_body.extend_from_slice(&riff_chunk(b"strf", &strf));
+    let mut hdrl_body = riff_chunk(b"avih", &avih);
+    hdrl_body.extend_from_slice(&riff_list(b"strl", &strl_body));
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&riff_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&riff_list(b"movi", &[]));
+    riff_chunk(b"RIFF", &riff_payload)
 }
 
 /// Valeurs de champs de taille qui cassent les calculs : bornes, puissances de deux, 7 et 8.
