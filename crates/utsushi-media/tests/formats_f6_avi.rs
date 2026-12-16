@@ -13,9 +13,12 @@ use std::time::Duration;
 
 use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
 use utsushi_analyze::MovDemuxer;
-use utsushi_ipc::ErrorCode;
+use utsushi_ipc::{Codec, ErrorCode};
 use utsushi_media::annexb::{packet_to_annexb, parse_avcc};
-use utsushi_media::mft::{ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID};
+use utsushi_media::mft::{
+    ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, ALLOWED_HEVC_MFT, ALLOWED_HEVC_MFT_CLSID, MftDescriptor, MftIdentity,
+    verify_pre_activation_descriptors,
+};
 use utsushi_media::source::{fourcc_guid, is_allowed_source_decoder_mft, is_excluded_video_subtype};
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::Timeouts;
@@ -135,28 +138,54 @@ fn cf6_4_given_excluded_mpeg4_part2_fourccs_when_checked_then_refused() {
 #[test]
 fn cf6_5_given_mft_whitelist_when_checked_then_only_microsoft_mfts_allowed() {
     let ms_h264_dll = std::path::Path::new(r"C:\Windows\System32\msmpeg2vdec.dll");
-    let ms_hevc_dll = std::path::Path::new(
-        r"C:\Program Files\WindowsApps\Microsoft.HEVCVideoExtension_2.5.25.0_x64__8wekyb3d8bbwe\x64\hevcdecoder_store.dll",
-    );
     let rogue_dll = std::path::Path::new(r"C:\Users\Public\LAVVideo.ax");
+    let evil_suffix_sys32 = std::path::Path::new(r"C:\evil\windows\system32\msmpeg2vdec.dll");
+    let evil_suffix_apps = std::path::Path::new(
+        r"C:\evil\program files\windowsapps\microsoft.hevcvideoextension_2.5.25.0_x64__8wekyb3d8bbwe\x64\hevcdecoder_store.dll",
+    );
+    let traversal_sys32 = std::path::Path::new(r"C:\Windows\System32\..\evil\msmpeg2vdec.dll");
     let spoofed_apps_dll = std::path::Path::new(
         r"C:\Program Files\WindowsApps\Evil.HEVCVideoExtension_1.0.0.0_x64__0000000000000\evil.dll",
     );
 
     assert!(is_allowed_source_decoder_mft(ALLOWED_H264_MFT, Some(ALLOWED_H264_MFT_CLSID), Some(ms_h264_dll)));
     assert!(is_allowed_source_decoder_mft("", None, Some(ms_h264_dll)));
-    assert!(is_allowed_source_decoder_mft(ALLOWED_HEVC_MFT, Some(ALLOWED_HEVC_MFT_CLSID), Some(ms_hevc_dll)));
-    assert!(is_allowed_source_decoder_mft("", None, Some(ms_hevc_dll)));
 
-    // MFT tierces ou inconnues : refus strict (menace 6)
+    // MFT tierces, chemins malveillants par suffixe/traversee, ou chemin None (fail-closed, menace 6)
     let rogue_clsid = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
     assert!(!is_allowed_source_decoder_mft("LAV Video Decoder", None, Some(rogue_dll)));
     assert!(!is_allowed_source_decoder_mft(ALLOWED_H264_MFT, None, Some(rogue_dll)));
+    assert!(!is_allowed_source_decoder_mft(ALLOWED_H264_MFT, Some(ALLOWED_H264_MFT_CLSID), Some(evil_suffix_sys32)));
+    assert!(!is_allowed_source_decoder_mft(ALLOWED_HEVC_MFT, Some(ALLOWED_HEVC_MFT_CLSID), Some(evil_suffix_apps)));
+    assert!(!is_allowed_source_decoder_mft(ALLOWED_H264_MFT, Some(ALLOWED_H264_MFT_CLSID), Some(traversal_sys32)));
     assert!(!is_allowed_source_decoder_mft("", None, Some(spoofed_apps_dll)));
+    assert!(!is_allowed_source_decoder_mft(ALLOWED_H264_MFT, Some(ALLOWED_H264_MFT_CLSID), None));
+    assert!(!is_allowed_source_decoder_mft(ALLOWED_HEVC_MFT, Some(ALLOWED_HEVC_MFT_CLSID), None));
     assert!(!is_allowed_source_decoder_mft("ffdshow Video Decoder", None, None));
     assert!(!is_allowed_source_decoder_mft("DivX Decoder Filter", None, None));
     assert!(!is_allowed_source_decoder_mft(ALLOWED_H264_MFT, Some(rogue_clsid), Some(ms_h264_dll)));
     assert!(!is_allowed_source_decoder_mft("", None, None));
+
+    // Pre-verification avant activation (CF6-5) : si une MFT tierce est prioritaire (index 0) ou si
+    // la liste est vide, on refuse avant tout `SetCurrentMediaType`.
+    let ms_h264_desc = MftDescriptor {
+        identity: MftIdentity { clsid: Some(ALLOWED_H264_MFT_CLSID), ..Default::default() },
+        friendly_name: ALLOWED_H264_MFT.to_string(),
+    };
+    let rogue_desc = MftDescriptor {
+        identity: MftIdentity { clsid: Some(rogue_clsid), ..Default::default() },
+        friendly_name: "LAV Video Decoder".to_string(),
+    };
+    assert!(verify_pre_activation_descriptors(Codec::H264, std::slice::from_ref(&ms_h264_desc)).is_ok());
+    assert_eq!(
+        verify_pre_activation_descriptors(Codec::H264, &[rogue_desc, ms_h264_desc]).unwrap_err().code,
+        ErrorCode::UnsupportedFormat
+    );
+    assert_eq!(verify_pre_activation_descriptors(Codec::H264, &[]).unwrap_err().code, ErrorCode::UnsupportedFormat);
+    assert_eq!(
+        verify_pre_activation_descriptors(Codec::Hevc, &[]).unwrap_err().code,
+        ErrorCode::SystemExtensionMissing
+    );
 }
 
 // --- Tests locaux GPU (AppContainer D10) : CF6-1, CF6-3, CF6-4, CF6-5 -----------------------------
@@ -232,7 +261,7 @@ fn cf6_1_cf6_5_given_h264_avi_when_decoded_in_confined_child_then_gpu_frames_see
         }
         let handles_after_seeks = ProcessStats::of(child_pid).handles;
         assert!(
-            handles_after_seeks <= handles_after_first_seek + 16,
+            handles_after_seeks <= handles_after_first_seek + 4,
             "fuite de poignees dans utsushi-decode sur seeks AVI : debut={handles_after_first_seek}, fin={handles_after_seeks}"
         );
     }
@@ -261,8 +290,9 @@ fn cf6_3_given_corrupt_avi_when_opened_in_confined_child_then_typed_error_withou
 
     let outcome = run_to_outcome(&avi_path, default_luid(), quick());
     let _ = fs::remove_file(&avi_path);
-    assert!(
-        matches!(outcome, Outcome::Reported(ErrorCode::CorruptMedia | ErrorCode::UnsupportedFormat)),
-        "AVI corrompu doit renvoyer une erreur typee : {outcome:?}"
+    assert_eq!(
+        outcome,
+        Outcome::Reported(ErrorCode::CorruptMedia),
+        "AVI corrompu doit renvoyer CorruptMedia : {outcome:?}"
     );
 }

@@ -4,15 +4,40 @@
 //! Budgets stricts : profondeur <= `MAX_BOX_DEPTH` (32), chunks <= `MAX_BOXES`, octets lus <= `MAX_BYTES_READ`,
 //! pistes <= `MAX_TRACKS` (64). Un fichier minimal sans `hdrl` (ex. signature seule F.1) renvoie `container_only`.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
+
 use std::io::{Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_DURATION_MS, MAX_TRACKS};
-use utsushi_ipc::{Codec, Container, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
+use utsushi_ipc::{
+    Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo,
+};
 
 use crate::error::ProbeError;
 use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ};
 
 type Result<T> = std::result::Result<T, ProbeError>;
+
+fn four_bytes_at(buf: &[u8], offset: usize) -> Result<[u8; 4]> {
+    let end = offset.checked_add(4).ok_or(ProbeError::BoxTooShort)?;
+    let slice = buf.get(offset..end).ok_or(ProbeError::BoxTooShort)?;
+    let arr: [u8; 4] = slice.try_into().map_err(|_| ProbeError::BoxTooShort)?;
+    Ok(arr)
+}
+
+fn u32_le_at(buf: &[u8], offset: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(four_bytes_at(buf, offset)?))
+}
+
+fn i32_le_at(buf: &[u8], offset: usize) -> Result<i32> {
+    Ok(i32::from_le_bytes(four_bytes_at(buf, offset)?))
+}
 
 struct AviReader<'a, R> {
     reader: &'a mut R,
@@ -67,14 +92,14 @@ impl<R: Read + Seek> AviReader<'_, R> {
         }
         self.count_chunk()?;
         let head = self.read_at::<8>(pos)?;
-        let id = [head[0], head[1], head[2], head[3]];
-        let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+        let id = four_bytes_at(&head, 0)?;
+        let size = u64::from(u32_le_at(&head, 4)?);
         let payload_end = header_end.checked_add(size).ok_or(ProbeError::BoxOverflow)?;
         if payload_end > end {
             return Err(ProbeError::Truncated);
         }
         // Padding RIFF sur 2 octets (un octet nul si taille impaire, borne a `end`).
-        let padded_end = if size % 2 == 1 && payload_end < end {
+        let padded_end = if !size.is_multiple_of(2) && payload_end < end {
             payload_end.checked_add(1).ok_or(ProbeError::BoxOverflow)?
         } else {
             payload_end
@@ -125,7 +150,10 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
         pos = next_pos;
     }
 
-    Ok(ProbeInfo { container: Container::Avi, duration_ms: 0, video: None, tracks: Vec::new(), chapters: Vec::new() })
+    let info =
+        ProbeInfo { container: Container::Avi, duration_ms: 0, video: None, tracks: Vec::new(), chapters: Vec::new() };
+    debug_assert!(Message::Probe(info.clone()).validate().is_ok());
+    Ok(info)
 }
 
 fn parse_hdrl<R: Read + Seek>(avi: &mut AviReader<'_, R>, start: u64, end: u64) -> Result<ParsedHdrl> {
@@ -150,13 +178,16 @@ fn walk_hdrl<R: Read + Seek>(
                 return Err(ProbeError::BoxTooShort);
             }
             let buf = avi.read_at::<56>(payload_start)?;
-            let us_per_frame = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            let total_frames = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-            out.avih_width = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
-            out.avih_height = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+            let us_per_frame = u32_le_at(&buf, 0)?;
+            let total_frames = u32_le_at(&buf, 16)?;
+            out.avih_width = u32_le_at(&buf, 32)?;
+            out.avih_height = u32_le_at(&buf, 36)?;
             if us_per_frame > 0 && total_frames > 0 {
-                let total_us = u128::from(us_per_frame) * u128::from(total_frames);
-                let ms = u64::try_from(total_us / 1000).map_err(|_| ProbeError::DurationOutOfRange)?;
+                let total_us = u128::from(us_per_frame)
+                    .checked_mul(u128::from(total_frames))
+                    .ok_or(ProbeError::DurationOutOfRange)?;
+                let ms_u128 = total_us.checked_div(1000).ok_or(ProbeError::DurationOutOfRange)?;
+                let ms = u64::try_from(ms_u128).map_err(|_| ProbeError::DurationOutOfRange)?;
                 if ms > MAX_DURATION_MS {
                     return Err(ProbeError::DurationOutOfRange);
                 }
@@ -169,11 +200,12 @@ fn walk_hdrl<R: Read + Seek>(
             let list_type = avi.read_at::<4>(payload_start)?;
             let sub_start = payload_start.checked_add(4).ok_or(ProbeError::BoxOverflow)?;
             let sub_end = payload_start.checked_add(payload_len).ok_or(ProbeError::BoxOverflow)?;
+            let next_depth = depth.saturating_add(1);
             if list_type == *b"strl" {
-                parse_strl(avi, sub_start, sub_end, depth + 1, out)?;
+                parse_strl(avi, sub_start, sub_end, next_depth, out)?;
             } else {
                 // Sous-liste imbriquee dans `hdrl` : verifie la profondeur bornee (CF6-3).
-                walk_hdrl(avi, sub_start, sub_end, depth + 1, out)?;
+                walk_hdrl(avi, sub_start, sub_end, next_depth, out)?;
             }
         }
         pos = next_pos;
@@ -208,11 +240,11 @@ fn parse_strl<R: Read + Seek>(
                 return Err(ProbeError::BoxTooShort);
             }
             let buf = avi.read_at::<48>(payload_start)?;
-            let fcc_type = [buf[0], buf[1], buf[2], buf[3]];
-            handler_fourcc = [buf[4], buf[5], buf[6], buf[7]];
-            let scale = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-            let rate = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
-            let length = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+            let fcc_type = four_bytes_at(&buf, 0)?;
+            handler_fourcc = four_bytes_at(&buf, 4)?;
+            let scale = u32_le_at(&buf, 20)?;
+            let rate = u32_le_at(&buf, 24)?;
+            let length = u32_le_at(&buf, 32)?;
             kind = Some(match &fcc_type {
                 b"vids" => TrackKind::Video,
                 b"auds" => TrackKind::Audio,
@@ -220,25 +252,32 @@ fn parse_strl<R: Read + Seek>(
                 _ => TrackKind::Other,
             });
             if rate > 0 && scale > 0 && length > 0 {
-                let ms_u128 = (u128::from(length) * u128::from(scale) * 1000) / u128::from(rate);
-                if let Ok(ms) = u64::try_from(ms_u128)
-                    && ms <= MAX_DURATION_MS
-                {
-                    stream_duration_ms = ms;
+                let num = u128::from(length)
+                    .checked_mul(u128::from(scale))
+                    .and_then(|v| v.checked_mul(1000))
+                    .ok_or(ProbeError::DurationOutOfRange)?;
+                let ms_u128 = num.checked_div(u128::from(rate)).ok_or(ProbeError::DurationOutOfRange)?;
+                let ms = u64::try_from(ms_u128).map_err(|_| ProbeError::DurationOutOfRange)?;
+                if ms > MAX_DURATION_MS {
+                    return Err(ProbeError::DurationOutOfRange);
                 }
+                stream_duration_ms = ms;
             }
-        } else if id == *b"strf" && kind == Some(TrackKind::Video) && payload_len >= 40 {
+        } else if id == *b"strf" && kind == Some(TrackKind::Video) {
+            if payload_len < 40 {
+                return Err(ProbeError::BoxTooShort);
+            }
             // BITMAPINFOHEADER (40 octets)
             let buf = avi.read_at::<40>(payload_start)?;
-            let bi_w = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-            let bi_h = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+            let bi_w = i32_le_at(&buf, 4)?;
+            let bi_h = i32_le_at(&buf, 8)?;
             if bi_w > 0 {
-                width = bi_w as u32;
+                width = bi_w.unsigned_abs();
             }
             if bi_h != 0 {
                 height = bi_h.unsigned_abs();
             }
-            format_fourcc = [buf[16], buf[17], buf[18], buf[19]];
+            format_fourcc = four_bytes_at(&buf, 16)?;
         }
         pos = next_pos;
     }
@@ -281,10 +320,10 @@ fn parse_strl<R: Read + Seek>(
 
 fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
     let upper = [
-        fourcc[0].to_ascii_uppercase(),
-        fourcc[1].to_ascii_uppercase(),
-        fourcc[2].to_ascii_uppercase(),
-        fourcc[3].to_ascii_uppercase(),
+        fourcc.first().copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(1).copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(2).copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(3).copied().unwrap_or(0).to_ascii_uppercase(),
     ];
     match &upper {
         b"H264" | b"AVC1" | b"X264" | b"DAVC" | b"VSSH" => Some(Codec::H264),
@@ -295,11 +334,13 @@ fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
 }
 
 fn build_probe_info(parsed: ParsedHdrl) -> Result<ProbeInfo> {
-    Ok(ProbeInfo {
+    let info = ProbeInfo {
         container: Container::Avi,
         duration_ms: parsed.duration_ms,
         video: parsed.video,
         tracks: parsed.tracks,
         chapters: Vec::new(),
-    })
+    };
+    debug_assert!(Message::Probe(info.clone()).validate().is_ok());
+    Ok(info)
 }

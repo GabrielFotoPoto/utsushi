@@ -176,3 +176,61 @@ fn cf6_3_given_hostile_avi_nesting_or_tracks_when_probed_then_limit_exceeded_und
     let err = probe(&mut Cursor::new(&many_tracks)).expect_err("> 64 pistes");
     assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
 }
+
+/// CF6-3 : un chunk `strf` video trop court (< 40 octets) est refuse (CorruptMedia), jamais ignore.
+#[test]
+fn cf6_3_given_short_video_strf_when_probed_then_corrupt_media() {
+    let mut avih = [0u8; 56];
+    avih[32..36].copy_from_slice(&640u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&360u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"H264");
+    let mut strl_body = Vec::new();
+    push_chunk(&mut strl_body, b"strh", &strh);
+    push_chunk(&mut strl_body, b"strf", &[0u8; 16]); // < 40 octets BITMAPINFOHEADER
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl_body));
+    let mut payload = b"AVI ".to_vec();
+    payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    file.extend_from_slice(&payload);
+
+    let err = probe(&mut Cursor::new(&file)).expect_err("strf video < 40 octets doit etre refuse");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia, "{err:?}");
+}
+
+/// CF6-3 : une duree `strh` depassant `MAX_DURATION_MS` renvoie `LimitExceeded` (DurationOutOfRange).
+#[test]
+fn cf6_3_given_strh_duration_over_max_when_probed_then_duration_out_of_range() {
+    let mut avih = [0u8; 56];
+    avih[32..36].copy_from_slice(&640u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&360u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"H264");
+    strh[20..24].copy_from_slice(&1000u32.to_le_bytes()); // scale = 1000
+    strh[24..28].copy_from_slice(&1u32.to_le_bytes()); // rate = 1
+    strh[32..36].copy_from_slice(&1_000_000u32.to_le_bytes()); // 1e9 s >> MAX_DURATION_MS (7 jours)
+    let mut strf = [0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&640i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&360i32.to_le_bytes());
+    strf[16..20].copy_from_slice(b"H264");
+    let mut strl_body = Vec::new();
+    push_chunk(&mut strl_body, b"strh", &strh);
+    push_chunk(&mut strl_body, b"strf", &strf);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl_body));
+    let mut payload = b"AVI ".to_vec();
+    payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    file.extend_from_slice(&payload);
+
+    let err = probe(&mut Cursor::new(&file)).expect_err("duree strh > MAX_DURATION_MS doit etre refusee");
+    assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+}

@@ -252,7 +252,8 @@ fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are
     let dialog_en = english.get(dialog_fr).expect("traduction EN du filtre dialogue");
     assert!(dialog_en.contains("*.mp4;*.mov;*.mkv;*.avi"), "filtre dialogue EN inattendu : {dialog_en}");
 
-    let hint_fr = "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV, AVI (H.264, HEVC).";
+    let hint_fr =
+        "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC).";
     assert_eq!(french.get(hint_fr).map(String::as_str), Some(hint_fr));
     let hint_en = english.get(hint_fr).expect("traduction EN de empty-hint");
     assert!(

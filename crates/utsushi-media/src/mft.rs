@@ -41,7 +41,7 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::WinRT::IActivationFactory;
-use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
 use crate::error::Fail;
@@ -291,6 +291,92 @@ fn query_system_package_path(package_full_name: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(OsString::from_wide(&buf[..actual_len])))
+}
+
+/// Retourne les composants normalisés du vrai dossier `System32` via `SHGetKnownFolderPath(FOLDERID_System)`
+/// (sans variable d'environnement).
+fn system32_components() -> Option<Vec<String>> {
+    let _com = ComMtaGuard::enter();
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None) }.ok()?;
+    let system_dir = {
+        let slice = unsafe { raw.as_wide() };
+        let path = PathBuf::from(OsString::from_wide(slice));
+        unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+        path
+    };
+    normalize_windows_components(&system_dir)
+}
+
+/// `true` si `module_path` designe exactement le decodeur H.264/MPEG-2 Microsoft dans le vrai `System32`
+/// (comparaison canonique de composants, jamais par suffixe).
+pub fn is_allowed_system_h264_dll(module_path: &Path) -> bool {
+    let Some(mut expected) = system32_components() else {
+        return false;
+    };
+    expected.push("msmpeg2vdec.dll".to_string());
+    let Some(mod_norm) = normalize_windows_components(module_path) else {
+        return false;
+    };
+    mod_norm == expected
+}
+
+/// `true` si `module_path` appartient a un paquet Store Microsoft HEVC officiel sous la vraie racine
+/// `WindowsApps` (verifie via `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` et `GetPackagePathByFullName`).
+pub fn is_allowed_hevc_store_dll(module_path: &Path) -> bool {
+    let Some(root) = system_windows_apps_components() else {
+        return false;
+    };
+    let Some(mod_norm) = normalize_windows_components(module_path) else {
+        return false;
+    };
+    if mod_norm.len() < root.len() + 2 || mod_norm[..root.len()] != *root {
+        return false;
+    }
+    let pkg_dir = &mod_norm[root.len()];
+    if !ALLOWED_HEVC_APPX_FAMILIES.iter().any(|family| appx_dir_name_matches_family(pkg_dir, family)) {
+        return false;
+    }
+    if !mod_norm.last().is_some_and(|name| name.ends_with(".dll")) {
+        return false;
+    }
+    let Some(official_dir) = query_system_package_path(pkg_dir) else {
+        return false;
+    };
+    is_module_in_package_dir(module_path, &official_dir)
+}
+
+/// Verifie avant activation (`SetCurrentMediaType`) que le decodeur video prioritaire retourne par
+/// `MFTEnumEx` (`MFT_ENUM_FLAG_SORTANDFILTER`) appartient a la liste blanche Microsoft (CF6-5, menace 6).
+pub fn verify_pre_activation_descriptors(codec: Codec, descriptors: &[MftDescriptor]) -> Result<(), Fail> {
+    let Some(first) = descriptors.first() else {
+        let code = if codec == Codec::Hevc { ErrorCode::SystemExtensionMissing } else { ErrorCode::UnsupportedFormat };
+        return Err(Fail::new(code, "no video decoder mft enumerated"));
+    };
+    let allowed = match codec {
+        Codec::H264 => is_allowed_mft(Codec::H264, &first.identity, &first.friendly_name),
+        Codec::Hevc => {
+            is_allowed_mft(Codec::Hevc, &first.identity, &first.friendly_name)
+                || (first.friendly_name == ALLOWED_HEVC_MFT
+                    && first.identity.clsid.is_none()
+                    && first
+                        .identity
+                        .package_family_name
+                        .as_deref()
+                        .is_some_and(|f| ALLOWED_HEVC_APPX_FAMILIES.contains(&f))
+                    && first.identity.activatable_class_id.as_deref() == Some(ALLOWED_HEVC_ACTIVATABLE_CLASS))
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(Fail::new(ErrorCode::UnsupportedFormat, "unwhitelisted mft has highest priority"));
+    }
+    Ok(())
+}
+
+/// Enumere sans activer les MFT du codec et refuse si le candidat prioritaire n'est pas autorise (CF6-5).
+pub fn verify_pre_activation_source_decoder(codec: Codec) -> Result<(), Fail> {
+    let descriptors = enumerate_mft_descriptors(codec)?;
+    verify_pre_activation_descriptors(codec, &descriptors)
 }
 
 /// Retourne les composants normalisés de la vraie racine système `WindowsApps` via

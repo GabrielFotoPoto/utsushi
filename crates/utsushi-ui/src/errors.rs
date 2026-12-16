@@ -129,7 +129,7 @@ impl ErrorKind {
             ),
             ErrorKind::Unsupported => (
                 "Format non pris en charge",
-                "Cette version lit les fichiers MP4, MKV, MOV et AVI (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1).",
+                "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1).",
             ),
             ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
             ErrorKind::Denied => (

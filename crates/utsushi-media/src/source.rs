@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use utsushi_ipc::{ColorMatrix, ErrorCode, Rotation, Sar};
+use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
@@ -18,7 +18,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
     MFMediaType_Video, MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_TRANSFORM_CLSID_Attribute, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MFT_TRANSFORM_CLSID_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface, w};
@@ -129,16 +130,23 @@ impl Source {
                 .map_err(|e| Fail::from_windows(Stage::OpenReader, "byte stream", &e))?;
             // Indique le type MIME a Media Foundation d'apres les octets magiques (aucun chemin, C14/C29) :
             // l'AVI File Source exige ce type lorsque le flux provient d'un `IStream` sans nom de fichier.
-            hint_bytestream_content_type(file, &bytes);
-            let reader = MFCreateSourceReaderFromByteStream(&bytes, gpu.reader_attributes())
-                .map_err(|e| Fail::from_windows(Stage::OpenReader, "source reader", &e))?;
+            let is_avi = hint_bytestream_content_type(file, &bytes);
+            let reader = MFCreateSourceReaderFromByteStream(&bytes, gpu.reader_attributes()).map_err(|e| {
+                if is_avi {
+                    Fail { code: ErrorCode::CorruptMedia, at: "source reader avi", hresult: Some(e.code().0) }
+                } else {
+                    Fail::from_windows(Stage::OpenReader, "source reader", &e)
+                }
+            })?;
             // Vidéo seule (lot 1) : sans cela, les autres pistes s'accumulent sans être lues.
             reader
                 .SetStreamSelection(ALL_STREAMS, false)
                 .and_then(|()| reader.SetStreamSelection(FIRST_VIDEO, true))
                 .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "select video", &e))?;
-            // CF6-4 : refuser explicitement les codecs MPEG-4 Part 2 (DivX/Xvid) avant toute selection MFT.
-            reject_excluded_native_subtype(&reader)?;
+            // CF6-4 : verifier le sous-type natif (refus fail-closed si absent, exclu ou non pris en charge).
+            let codec = validate_native_video_subtype(&reader)?;
+            // CF6-5 (menace 6) : pre-verifier avant activation que la MFT prioritaire appartient a la liste blanche.
+            crate::mft::verify_pre_activation_source_decoder(codec)?;
             let wanted = MFCreateMediaType().map_err(|e| Fail::internal("media type", &e))?;
             wanted
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -147,7 +155,7 @@ impl Source {
             reader
                 .SetCurrentMediaType(FIRST_VIDEO, None, &wanted)
                 .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "nv12 output", &e))?;
-            // CF6-5 (menace 6) : verifier que le decodeur video selectionne appartient a la liste blanche MFT.
+            // CF6-5 (menace 6) : verifier apres activation que la DLL reellement chargee est autorisee (fail-closed).
             verify_source_decoder_whitelist(&reader)?;
             let info = read_info(&reader)?;
             if start_us > 0 {
@@ -340,20 +348,25 @@ pub fn display_region(frame: (u32, u32), aperture: Option<Region>) -> Result<Reg
 }
 
 /// Indique `MF_BYTESTREAM_CONTENT_TYPE` d'apres les premiers octets du fichier (sans jamais exposer de chemin).
-fn hint_bytestream_content_type(file: &Arc<OwnedFile>, bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream) {
+/// Retourne `true` si la signature `RIFF....AVI ` a ete reconnue.
+fn hint_bytestream_content_type(
+    file: &Arc<OwnedFile>,
+    bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream,
+) -> bool {
     let mut head = [0u8; 12];
     if file.read_at(0, &mut head).unwrap_or(0) < 12 {
-        return;
+        return false;
     }
-    if &head[0..4] == b"RIFF"
-        && &head[8..12] == b"AVI "
-        && let Ok(attrs) = bytes.cast::<IMFAttributes>()
-    {
-        // SAFETY : COM ; chaine constante statique `video/avi`, aucun chemin utilisateur (C14/C29).
-        unsafe {
-            let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/avi"));
+    if &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
+        if let Ok(attrs) = bytes.cast::<IMFAttributes>() {
+            // SAFETY : COM ; chaine constante statique `video/avi`, aucun chemin utilisateur (C14/C29).
+            unsafe {
+                let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/avi"));
+            }
         }
+        return true;
     }
+    false
 }
 
 /// Base GUID des sous-types video FourCC dans Media Foundation (`{XXXXXXXX-0000-0010-8000-00AA00389B71}`).
@@ -396,32 +409,22 @@ pub fn is_excluded_video_subtype(guid: &GUID) -> bool {
 }
 
 /// `true` si la DLL qui implemente une MFT de decodage video dans `IMFSourceReader` est un composant
-/// Microsoft autorise (`System32\msmpeg2vdec.dll` ou extension Store Microsoft HEVC sous `WindowsApps`, menace 6).
+/// Microsoft autorise (vrai `System32\msmpeg2vdec.dll` via `FOLDERID_System` ou extension Store Microsoft
+/// HEVC verifiee via `FOLDERID_ProgramFiles` et `GetPackagePathByFullName`, menace 6).
 pub fn is_allowed_source_decoder_module(module_path: &std::path::Path) -> bool {
-    let lower = module_path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    let trimmed = lower.strip_prefix(r"\\?\").unwrap_or(&lower);
-    // Decodeur H.264 / MPEG-2 natif Windows dans System32 (protege par TrustedInstaller).
-    if trimmed.ends_with(r"\windows\system32\msmpeg2vdec.dll") {
-        return true;
-    }
-    // Extension Store Microsoft HEVC dans WindowsApps (protege par TrustedInstaller, editeur 8wekyb3d8bbwe).
-    if let Some(after_apps) = trimmed.split(r"\program files\windowsapps\").nth(1)
-        && let Some((pkg_dir, rest)) = after_apps.split_once('\\')
-    {
-        let is_ms_hevc = (pkg_dir.starts_with("microsoft.hevcvideoextension_")
-            || pkg_dir.starts_with("microsoft.hevcvideoextensions_"))
-            && pkg_dir.ends_with("__8wekyb3d8bbwe");
-        return is_ms_hevc && rest.ends_with(".dll");
-    }
-    false
+    crate::mft::is_allowed_system_h264_dll(module_path) || crate::mft::is_allowed_hevc_store_dll(module_path)
 }
 
 /// `true` si la MFT de decodage video selectionnee par `IMFSourceReader` figure dans la liste blanche (menace 6, CF6-5).
+/// Fail-closed : un chemin de module absent (`None`) est toujours refuse.
 pub fn is_allowed_source_decoder_mft(
     friendly_name: &str,
     clsid: Option<GUID>,
     module_path: Option<&std::path::Path>,
 ) -> bool {
+    let Some(path) = module_path else {
+        return false;
+    };
     if let Some(id) = clsid
         && id != crate::mft::ALLOWED_H264_MFT_CLSID
         && id != crate::mft::ALLOWED_HEVC_MFT_CLSID
@@ -436,23 +439,44 @@ pub fn is_allowed_source_decoder_mft(
     {
         return false;
     }
-    if let Some(path) = module_path {
-        return is_allowed_source_decoder_module(path);
-    }
-    // Sans chemin de module (tests unitaires purs), exiger un nom ou CLSID explicitement autorise.
-    clsid.is_some() || !friendly_name.is_empty()
+    is_allowed_source_decoder_module(path)
 }
 
-fn reject_excluded_native_subtype(reader: &IMFSourceReader) -> Result<(), Fail> {
-    // SAFETY : COM ; lecture seule du type natif de la piste video.
-    let subtype =
-        unsafe { reader.GetNativeMediaType(FIRST_VIDEO, 0).ok().and_then(|ty| ty.GetGUID(&MF_MT_SUBTYPE).ok()) };
-    if let Some(guid) = subtype
-        && is_excluded_video_subtype(&guid)
-    {
+fn codec_from_native_subtype(guid: &GUID) -> Option<Codec> {
+    if *guid == MFVideoFormat_H264 {
+        return Some(Codec::H264);
+    }
+    if *guid == MFVideoFormat_HEVC {
+        return Some(Codec::Hevc);
+    }
+    if guid.data2 == FOURCC_GUID_DATA2 && guid.data3 == FOURCC_GUID_DATA3 && guid.data4 == FOURCC_GUID_DATA4 {
+        let raw = guid.data1.to_le_bytes();
+        let upper = [
+            raw[0].to_ascii_uppercase(),
+            raw[1].to_ascii_uppercase(),
+            raw[2].to_ascii_uppercase(),
+            raw[3].to_ascii_uppercase(),
+        ];
+        return match &upper {
+            b"H264" | b"AVC1" | b"X264" | b"DAVC" | b"VSSH" => Some(Codec::H264),
+            b"HEVC" | b"HVC1" | b"HEV1" => Some(Codec::Hevc),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn validate_native_video_subtype(reader: &IMFSourceReader) -> Result<Codec, Fail> {
+    // SAFETY : COM ; lecture seule du type natif de la piste video. Fail-closed si indisponible (CF6-4).
+    let native = unsafe { reader.GetNativeMediaType(FIRST_VIDEO, 0) }
+        .map_err(|_| Fail::new(ErrorCode::UnsupportedFormat, "native video media type unavailable"))?;
+    let guid = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }
+        .map_err(|_| Fail::new(ErrorCode::UnsupportedFormat, "native video subtype unavailable"))?;
+    if is_excluded_video_subtype(&guid) {
         return Err(Fail::new(ErrorCode::UnsupportedFormat, "excluded mpeg4 part 2 codec"));
     }
-    Ok(())
+    codec_from_native_subtype(&guid)
+        .ok_or_else(|| Fail::new(ErrorCode::UnsupportedFormat, "unsupported native video subtype"))
 }
 
 fn verify_source_decoder_whitelist(reader: &IMFSourceReader) -> Result<(), Fail> {
@@ -467,7 +491,7 @@ fn verify_source_decoder_whitelist(reader: &IMFSourceReader) -> Result<(), Fail>
         match res {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_INVALIDINDEX => break,
-            Err(_) => break,
+            Err(e) => return Err(Fail::from_windows(Stage::SelectDecoder, "get transform", &e)),
         }
         if category != MFT_CATEGORY_VIDEO_DECODER {
             continue;

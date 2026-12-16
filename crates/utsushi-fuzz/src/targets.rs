@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use utsushi_analyze::MovDemuxer;
-use utsushi_analyze::corpus::{reference_file, samples};
+use utsushi_analyze::corpus::{reference_avi_file, reference_file, samples};
 use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc};
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
@@ -75,7 +75,7 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
 
 fn probe_seeds() -> Vec<Vec<u8>> {
     const MAX_SEED_LEN: usize = 64 * 1024;
-    let mut seeds = vec![reference_file()];
+    let mut seeds = vec![reference_file(), reference_avi_file()];
     seeds.extend(samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
     seeds
 }
