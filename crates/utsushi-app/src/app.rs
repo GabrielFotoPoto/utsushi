@@ -27,7 +27,7 @@ use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
-use utsushi_ui::wheel::WheelAccumulator;
+use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
     BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
 };
@@ -348,6 +348,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
         cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
         wheel: RefCell::new(WheelAccumulator::new()),
+        wheel_horizontal: RefCell::new(WheelAccumulator::new()),
         idle_timer: Timer::default(),
         origin: Instant::now(),
         last_video_rect: Cell::new(None),
@@ -471,6 +472,7 @@ struct App {
     bar_idle: RefCell<IdleTimer>,
     cursor_idle: RefCell<IdleTimer>,
     wheel: RefCell<WheelAccumulator>,
+    wheel_horizontal: RefCell<WheelAccumulator>,
     idle_timer: Timer,
     origin: Instant,
     last_video_rect: Cell<Option<(LogicalRect, f32)>>,
@@ -521,11 +523,15 @@ impl App {
         });
         self.main.on_wheel({
             let weak = weak.clone();
-            move |delta| {
+            move |delta_x, delta_y, shift| {
                 if let Some(app) = with_app(&weak) {
-                    let notches = app.wheel.borrow_mut().push(delta);
-                    for gesture in notches {
-                        app.on_input(Input::gesture(gesture));
+                    let inputs = {
+                        let mut vertical = app.wheel.borrow_mut();
+                        let mut horizontal = app.wheel_horizontal.borrow_mut();
+                        scroll_inputs(&mut vertical, &mut horizontal, delta_x, delta_y, shift)
+                    };
+                    for input in inputs {
+                        app.on_input(input);
                     }
                 }
             }
@@ -701,6 +707,7 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
+                Effect::Volume(percent) => self.send(EngineCommand::Volume(percent)),
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),

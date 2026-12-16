@@ -48,7 +48,7 @@ La barre de commandes est fixe sous la vidéo :
 
 ![Barre de commandes : temps, position, Ouvrir, Pause, Préférences, Plein écran](docs/captures/lecteur-barre.png)
 
-De gauche à droite : le temps écoulé, la position (un curseur), la durée (en cliquant dessus ou avec `Ctrl+Maj+T`, le temps restant « -mm:ss », jamais enregistré), puis « Ouvrir », « Lecture » ou « Pause », « Préférences » et « Plein écran ». Le texte du dessous dit l'état. Un clic sur l'image met en pause puis reprend, un double clic passe en plein écran, la molette avance ou recule de 5 s par cran.
+De gauche à droite : le temps écoulé, la position (un curseur), la durée (en cliquant dessus ou avec `Ctrl+Maj+T`, le temps restant « -mm:ss », jamais enregistré), puis « Ouvrir », « Lecture » ou « Pause », « Préférences » et « Plein écran ». Le texte du dessous dit l'état. Un clic sur l'image met en pause puis reprend, un double clic passe en plein écran, la molette règle le volume de 5 % par cran (l'OSD affiche la valeur), `Maj+molette` ou la molette horizontale avance ou recule de 5 s par cran.
 
 ### Plein écran
 
@@ -72,7 +72,8 @@ Tout se fait au clavier ; aucune lettre seule n'est liée (pour ne pas déclench
 |---|---|
 | `Ctrl+O` | ouvrir un fichier |
 | `Espace`, clic sur l'image | lecture ou pause |
-| `Gauche`, `Droite`, molette | reculer, avancer de 5 s |
+| `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
+| Molette (verticale), `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre) |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |

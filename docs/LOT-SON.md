@@ -223,6 +223,8 @@ flowchart LR
   - Normalisation par estimation précoce sur les 3 ou 10 premières secondes (écart mesuré de 12,6 LU en S1 sur dialogue suivi d'action, `RAPPORT.md:45`).
   - Laisser le signal dépasser 0 dBFS et compter sur le limiteur système Windows (introduit des distorsions non maîtrisées selon le pilote).
 
+**État (2026-12-16, branche `feat/molette-volume`) - sous-partie volume seule livrée.** La molette verticale règle le volume de 5 % par cran (0 à 100 %, borné sans erreur, valeur par défaut 100 %, l'OSD existant affiche « Volume N % »), avec `Ctrl+Haut` / `Ctrl+Bas` en équivalent clavier (D15) ; `Maj+molette` et la molette horizontale (y compris `Maj+molette` converti par Windows et le glissement latéral d'un pavé tactile) gardent le saut de 5 s de l'ancienne molette C40. Le volume est appliqué au pipeline audio (`apply_gain` après rééchantillonnage et adaptation des canaux, commande `Command::Volume` acheminée jusqu'au fil audio) et conservé après un saut ou une pause ; une vidéo sans piste audio ne lance aucun processus son et montre la valeur dans l'OSD. **Hors périmètre de ce lot** (reste de S.4 et de 2.13) : `Ctrl+molette` comme réglage de volume (remplacé par la molette seule sur demande utilisateur du 2026-12-14), muet (`F8`), persistance des clés `volume` et `muted`, downmix 5.1/7.1, normalisation LUFS. Aucune dépendance nouvelle, aucune donnée écrite.
+
 ### S.5 : Choix de piste audio et indicateur de débit audio à la demande
 
 - **Résultat observable** : l'utilisateur voit la liste des pistes audio (langue, titre assaini, codec, canaux), change de piste sans redémarrer la vidéo, et l'indicateur de débit (`Ctrl+Maj+D`, 2.16) affiche le débit audio à côté du débit vidéo.

@@ -91,6 +91,9 @@ msgstr "Bit rate: {} kb/s"
 msgid "Débit : -"
 msgstr "Bit rate: -"
 
+msgid "Volume {} %"
+msgstr "Volume {}%"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "On-screen messages (+5 sec, speed, bit rate) are unavailable on this computer. Playback continues normally."
 

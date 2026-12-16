@@ -30,14 +30,16 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut, sans lettre seule :
 
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
 | Espace, clic sur la vidéo | lecture ou pause | toujours |
-| Gauche, cran de molette arrière | reculer de 5 s | toujours |
-| Droite, cran de molette avant | avancer de 5 s | toujours |
+| Gauche, Maj+cran de molette arrière, cran de molette horizontale vers la gauche | reculer de 5 s | toujours |
+| Droite, Maj+cran de molette avant, cran de molette horizontale vers la droite | avancer de 5 s | toujours |
+| Cran de molette vertical vers le bas, Ctrl+Bas | volume -5 % | toujours |
+| Cran de molette vertical vers le haut, Ctrl+Haut | volume +5 % | toujours |
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
 | Ctrl+PageSuivante, Ctrl+PagePrécédente | fichier suivant, précédent du dossier (ordre naturel, sans boucle ; au bout de la liste rien ne se passe) | toujours |
@@ -103,7 +105,7 @@ Langue source : le français. Tous les textes sont dans `ui/texts.slint` (`@tr("
 
 ## Souris (C40)
 
-Clic sur la zone vidéo : pause puis reprise. Double clic : plein écran, avec l'état lecture ou pause d'avant le premier clic de la paire (le modèle le mémorise et le rétablit). Molette : 5 s par cran (déplacements accumulés : une molette à crans livre 60, un pavé tactile de petites valeurs), bornée à `[0, durée - 100 ms]` (une cible à la durée exacte donnerait `Eos` sans image). Rafale de crans : les cibles s'additionnent dans le modèle, le moteur n'envoie qu'un seek à la fois et le dernier l'emporte (`SeekGate`). Aucun fichier, erreur affichée ou panneau des préférences ouvert : aucun effet. Un bouton ne déclenche que son action (il ne passe pas par la zone vidéo).
+Clic sur la zone vidéo : pause puis reprise. Double clic : plein écran, avec l'état lecture ou pause d'avant le premier clic de la paire (le modèle le mémorise et le rétablit). Molette verticale : volume de 5 points par cran (0 à 100 %, l'OSD affiche la valeur retenue, y compris à la borne), réglé sur le pipeline audio après le rééchantillonnage et la sortie ; le volume vaut 100 % au démarrage et n'est pas conservé entre deux lancements. `Maj+molette` (verticale ou convertie en défilement horizontal par Windows) ou molette horizontale (molette inclinée, glissement latéral d'un pavé tactile) : 5 s par cran, comme l'ancienne molette seule (déplacements accumulés, une molette à crans livre 60, un pavé tactile de petites valeurs), borné à `[0, durée - 100 ms]` (une cible à la durée exacte donnerait `Eos` sans image). Rafale de crans : les cibles s'additionnent dans le modèle, le moteur n'envoie qu'un seek à la fois et le dernier l'emporte (`SeekGate`) ; le volume, lui, s'additionne par pas de 5 % bornés. Aucun fichier, erreur affichée ou panneau des préférences ouvert : aucun effet. Une vidéo sans piste audio suit le même chemin : l'OSD affiche la valeur, aucun processus son n'est lancé (le moteur ne crée `utsushi-audio.exe` que pour une piste audio). Un bouton ne déclenche que son action (il ne passe pas par la zone vidéo).
 
 ## Lecture : le moteur
 

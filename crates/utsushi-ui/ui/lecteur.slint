@@ -134,8 +134,8 @@ export component MainWindow inherits Window {
     callback action(string);
     // Geste de la souris sur la zone video : "click", "double-click".
     callback gesture(string);
-    // Defilement de la molette sur la zone video, en pixels logiques (positif : vers l'avant).
-    callback wheel(float);
+    // Defilement de la molette sur la zone video, en pixels logiques (delta x, delta y, Maj tenu).
+    callback wheel(float, float, bool);
     callback seek-to(float);
     // Zone video en pixels logiques (placement de la fenetre fille du rendu).
     callback video-rect(length, length, length, length);
@@ -182,7 +182,7 @@ export component MainWindow inherits Window {
                         clicked => { root.gesture("click"); }
                         double-clicked => { root.gesture("double-click"); }
                         scroll-event(event) => {
-                            root.wheel(event.delta-y / 1px);
+                            root.wheel(event.delta-x / 1px, event.delta-y / 1px, event.modifiers.shift);
                             accept
                         }
                         pointer-event(event) => {

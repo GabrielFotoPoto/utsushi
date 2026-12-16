@@ -23,6 +23,8 @@ pub enum OsdMessage {
     Skip { seconds: i64 },
     /// Débit vidéo courant, en kb/s ; `None` si le flux ne le déclare pas (2.16, C75).
     Debit { kbps: Option<u32> },
+    /// Volume réglé, en pour cent de 0 à 100 (2.13).
+    Volume { percent: i32 },
 }
 
 impl OsdMessage {
@@ -47,6 +49,7 @@ impl OsdMessage {
             OsdMessage::Skip { .. } => "back",
             OsdMessage::Debit { kbps: Some(_) } => "debit",
             OsdMessage::Debit { kbps: None } => "debit-unknown",
+            Self::Volume { .. } => "volume",
         }
     }
 
@@ -56,6 +59,7 @@ impl OsdMessage {
             Self::Rate { percent, .. } | Self::Limited { percent, .. } => percent,
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
+            Self::Volume { percent } => percent,
         }
     }
 }
@@ -149,6 +153,14 @@ mod tests {
     fn given_an_unknown_bitrate_when_described_then_the_kind_says_so_without_an_amount() {
         let message = OsdMessage::debit(None);
         assert_eq!((message.kind(), message.amount()), ("debit-unknown", 0));
+    }
+
+    #[test]
+    fn given_a_volume_message_when_described_then_it_is_volume_with_its_percentage() {
+        let message = OsdMessage::Volume { percent: 95 };
+        assert_eq!((message.kind(), message.amount()), ("volume", 95));
+        let silent = OsdMessage::Volume { percent: 0 };
+        assert_eq!((silent.kind(), silent.amount()), ("volume", 0));
     }
 
     #[test]

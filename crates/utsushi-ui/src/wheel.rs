@@ -1,10 +1,11 @@
-//! Molette : transforme les déplacements bruts (en pixels logiques, par Slint) en crans entiers (C40).
+//! Molette : transforme les déplacements bruts (en pixels logiques, par Slint) en crans entiers, puis en entrées
+//! de la table d'actions : molette verticale pour le volume, Maj+molette ou molette horizontale pour le saut (2.13).
 //!
 //! Une molette à crans livre 60 par cran ; un pavé tactile livre de petites valeurs en rafale. On accumule et on
-//! ne rend un cran que lorsque le total atteint le seuil, pour que le pas reste de 5 s par cran quel que soit le
+//! ne rend un cran que lorsque le total atteint le seuil, pour que le pas reste le même quel que soit le
 //! périphérique.
 
-use crate::actions::Gesture;
+use crate::actions::{Gesture, Input, Modifiers};
 
 /// Déplacement correspondant à un cran (valeur livrée par Slint pour un cran de molette).
 pub const NOTCH: f32 = 60.0;
@@ -22,6 +23,21 @@ impl WheelAccumulator {
     /// Ajoute `delta` (positif : vers l'avant) et rend les crans atteints, dans l'ordre. Une valeur non finie est
     /// ignorée.
     pub fn push(&mut self, delta: f32) -> Vec<Gesture> {
+        self.take_notches(delta)
+            .into_iter()
+            .map(|forward| if forward { Gesture::WheelForward } else { Gesture::WheelBackward })
+            .collect()
+    }
+
+    /// Comme [`Self::push`], pour la molette horizontale : positif vers la droite, négatif vers la gauche.
+    pub fn push_horizontal(&mut self, delta: f32) -> Vec<Gesture> {
+        self.take_notches(delta)
+            .into_iter()
+            .map(|forward| if forward { Gesture::WheelRight } else { Gesture::WheelLeft })
+            .collect()
+    }
+
+    fn take_notches(&mut self, delta: f32) -> Vec<bool> {
         if !delta.is_finite() {
             return Vec::new();
         }
@@ -34,13 +50,31 @@ impl WheelAccumulator {
         while self.total.abs() >= NOTCH && notches.len() < 64 {
             let forward = self.total > 0.0;
             self.total -= if forward { NOTCH } else { -NOTCH };
-            notches.push(if forward { Gesture::WheelForward } else { Gesture::WheelBackward });
+            notches.push(forward);
         }
         if notches.len() == 64 {
             self.total = 0.0;
         }
         notches
     }
+}
+
+/// Convertit un événement de défilement Slint en entrées de la table : l'axe horizontal (molette inclinée ou
+/// glissement latéral d'un pavé tactile, y compris Maj+molette converti par Windows) saute de 5 s et consomme le
+/// modificateur ; l'axe vertical garde Maj pour le saut et règle le volume sans Maj.
+pub fn scroll_inputs(
+    vertical: &mut WheelAccumulator,
+    horizontal: &mut WheelAccumulator,
+    delta_x: f32,
+    delta_y: f32,
+    shift: bool,
+) -> Vec<Input> {
+    // Axe dominant : un léger bruit latéral d'un pavé tactile ne doit pas détourner un défilement vertical.
+    if delta_x != 0.0 && delta_x.abs() >= delta_y.abs() {
+        return horizontal.push_horizontal(delta_x).into_iter().map(Input::gesture).collect();
+    }
+    let modifiers = if shift { Modifiers { ctrl: false, alt: false, shift: true } } else { Modifiers::NONE };
+    vertical.push(delta_y).into_iter().map(|gesture| Input::Gesture(gesture, modifiers)).collect()
 }
 
 #[cfg(test)]
@@ -84,5 +118,53 @@ mod tests {
         assert!(wheel.push(f32::INFINITY).is_empty());
         assert_eq!(wheel.push(f32::MAX).len(), 64, "borné");
         assert!(wheel.push(1.0).is_empty());
+    }
+
+    #[test]
+    fn given_a_horizontal_notch_when_pushed_horizontal_then_it_is_a_right_or_left_gesture() {
+        let mut wheel = WheelAccumulator::new();
+        assert_eq!(wheel.push_horizontal(60.0), [Gesture::WheelRight]);
+        assert_eq!(wheel.push_horizontal(-60.0), [Gesture::WheelLeft]);
+        assert!(wheel.push_horizontal(20.0).is_empty());
+        assert!(wheel.push_horizontal(20.0).is_empty());
+        assert_eq!(wheel.push_horizontal(20.0), [Gesture::WheelRight], "pavé tactile accumulé");
+    }
+
+    #[test]
+    fn given_a_scroll_event_when_converted_then_vertical_moves_volume_and_shift_or_horizontal_seeks() {
+        use crate::actions::{Input, Modifiers};
+
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        let mut vertical = WheelAccumulator::new();
+        let mut horizontal = WheelAccumulator::new();
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, 0.0, 60.0, false),
+            [Input::gesture(Gesture::WheelForward)]
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, 0.0, -60.0, false),
+            [Input::gesture(Gesture::WheelBackward)]
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, 0.0, 60.0, true),
+            [Input::Gesture(Gesture::WheelForward, shift)],
+            "Maj+molette verticale : même saut que l'ancienne molette"
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, 60.0, 0.0, true),
+            [Input::gesture(Gesture::WheelRight)],
+            "Windows convertit Maj+molette en défilement horizontal : le modificateur est consommé"
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, -60.0, 0.0, false),
+            [Input::gesture(Gesture::WheelLeft)],
+            "glissement latéral d'un pavé tactile : même saut"
+        );
+        assert_eq!(
+            scroll_inputs(&mut vertical, &mut horizontal, 1.0, 60.0, false),
+            [Input::gesture(Gesture::WheelForward)],
+            "bruit latéral faible : l'axe vertical reste le volume"
+        );
+        assert!(scroll_inputs(&mut vertical, &mut horizontal, f32::NAN, f32::NAN, false).is_empty());
     }
 }

@@ -78,10 +78,14 @@ pub enum ActionId {
     CloseEndChoice,
     /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
     ToggleBitrate,
+    /// Volume +5 % : molette vers le haut, Ctrl+Haut (2.13, D15).
+    VolumeUp,
+    /// Volume -5 % : molette vers le bas, Ctrl+Bas (2.13, D15).
+    VolumeDown,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 41] = [
+    pub const ALL: [ActionId; 43] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -123,6 +127,8 @@ impl ActionId {
         ActionId::EndChoiceConfirm,
         ActionId::CloseEndChoice,
         ActionId::ToggleBitrate,
+        ActionId::VolumeUp,
+        ActionId::VolumeDown,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -169,6 +175,8 @@ impl ActionId {
             ActionId::EndChoiceConfirm => "end-choice-confirm",
             ActionId::CloseEndChoice => "close-end-choice",
             ActionId::ToggleBitrate => "toggle-bitrate",
+            ActionId::VolumeUp => "volume-up",
+            ActionId::VolumeDown => "volume-down",
         }
     }
 
@@ -226,6 +234,10 @@ pub enum Gesture {
     WheelForward,
     /// Un cran de molette vers l'arrière.
     WheelBackward,
+    /// Un cran de molette horizontale vers la droite (avance, comme Maj+molette sous Windows).
+    WheelRight,
+    /// Un cran de molette horizontale vers la gauche (recule, comme Maj+molette sous Windows).
+    WheelLeft,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,6 +287,8 @@ fn parse_gesture(name: &str) -> Option<Gesture> {
         "doubleclick" => Some(Gesture::DoubleClick),
         "wheelforward" => Some(Gesture::WheelForward),
         "wheelbackward" => Some(Gesture::WheelBackward),
+        "wheelright" => Some(Gesture::WheelRight),
+        "wheelleft" => Some(Gesture::WheelLeft),
         _ => None,
     }
 }
@@ -428,14 +442,18 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 45] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
     ("Left", Context::Always, "back"),
-    ("WheelBackward", Context::Always, "back"),
+    ("WheelBackward", Context::Always, "volume-down"),
     ("Right", Context::Always, "forward"),
-    ("WheelForward", Context::Always, "forward"),
+    ("WheelForward", Context::Always, "volume-up"),
+    ("Maj+WheelBackward", Context::Always, "back"),
+    ("Maj+WheelForward", Context::Always, "forward"),
+    ("WheelLeft", Context::Always, "back"),
+    ("WheelRight", Context::Always, "forward"),
     ("Home", Context::Always, "start"),
     ("End", Context::Always, "end"),
     ("F11", Context::Always, "toggle-fullscreen"),
@@ -449,6 +467,8 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 45] = [
     ("Ctrl+Shift+Up", Context::Always, "faster"),
     ("Ctrl+Shift+Down", Context::Always, "slower"),
     ("Ctrl+Shift+Enter", Context::Always, "normal-rate"),
+    ("Ctrl+Up", Context::Always, "volume-up"),
+    ("Ctrl+Down", Context::Always, "volume-down"),
     ("Shift+Right", Context::Always, "forward-medium"),
     ("Shift+Left", Context::Always, "back-medium"),
     ("Ctrl+Shift+Right", Context::Always, "forward-long"),
@@ -613,9 +633,9 @@ mod tests {
         assert_eq!(table.resolve(key(KeyCode::Space, Modifiers::NONE), none), Some(ActionId::PlayPause));
         assert_eq!(table.resolve(Input::gesture(Gesture::Click), none), Some(ActionId::PlayPause));
         assert_eq!(table.resolve(key(KeyCode::Left, Modifiers::NONE), none), Some(ActionId::Back));
-        assert_eq!(table.resolve(Input::gesture(Gesture::WheelBackward), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelBackward), none), Some(ActionId::VolumeDown));
         assert_eq!(table.resolve(key(KeyCode::Right, Modifiers::NONE), none), Some(ActionId::Forward));
-        assert_eq!(table.resolve(Input::gesture(Gesture::WheelForward), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelForward), none), Some(ActionId::VolumeUp));
         assert_eq!(table.resolve(key(KeyCode::Home, Modifiers::NONE), none), Some(ActionId::Start));
         assert_eq!(table.resolve(key(KeyCode::End, Modifiers::NONE), none), Some(ActionId::End));
         assert_eq!(table.resolve(key(KeyCode::F(11), Modifiers::NONE), none), Some(ActionId::ToggleFullscreen));
@@ -871,8 +891,15 @@ mod tests {
         named.into_iter().chain(functions).chain(chars).collect()
     }
 
-    fn every_gesture() -> [Gesture; 4] {
-        [Gesture::Click, Gesture::DoubleClick, Gesture::WheelForward, Gesture::WheelBackward]
+    fn every_gesture() -> [Gesture; 6] {
+        [
+            Gesture::Click,
+            Gesture::DoubleClick,
+            Gesture::WheelForward,
+            Gesture::WheelBackward,
+            Gesture::WheelRight,
+            Gesture::WheelLeft,
+        ]
     }
 
     #[test]
@@ -939,6 +966,21 @@ mod tests {
         let shift_click = Input::Gesture(Gesture::Click, Modifiers { ctrl: false, alt: false, shift: true });
         assert_eq!(table.resolve(shift_click, none), Some(ActionId::Start));
         assert_eq!(table.resolve(Input::gesture(Gesture::Click), none), None);
+    }
+
+    #[test]
+    fn given_the_wheel_when_resolved_then_plain_moves_volume_and_shift_or_horizontal_seeks_5_seconds() {
+        let table = table();
+        let none = state(false, false);
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelForward), none), Some(ActionId::VolumeUp));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelBackward), none), Some(ActionId::VolumeDown));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelForward, shift), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(Input::Gesture(Gesture::WheelBackward, shift), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelRight), none), Some(ActionId::Forward));
+        assert_eq!(table.resolve(Input::gesture(Gesture::WheelLeft), none), Some(ActionId::Back));
+        assert_eq!(table.resolve(Input::Key(KeyCode::Up, Modifiers::CTRL), none), Some(ActionId::VolumeUp));
+        assert_eq!(table.resolve(Input::Key(KeyCode::Down, Modifiers::CTRL), none), Some(ActionId::VolumeDown));
     }
 
     #[test]
