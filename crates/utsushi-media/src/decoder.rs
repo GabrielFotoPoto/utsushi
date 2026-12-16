@@ -231,25 +231,16 @@ impl<W: Write> Decoder<'_, W> {
         active.free = [true; POOL_SLOTS];
         active.epoch = epoch;
         active.discard_before_us = discard_threshold(mode, target_us);
-        let reused = match active.source.as_mut() {
+        match active.source.as_mut() {
             Some(source) => source.seek_in_place(&active.gpu, target_us)?,
-            None => false,
-        };
-        if reused {
-            if let Some(source) = active.source.as_ref()
-                && !source.is_past_end()
-                && source.info().display != active.region
-            {
-                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
-            }
-        } else {
-            // Libérer le lecteur avant d'en ouvrir un autre : un seul décodeur vivant à la fois.
-            active.source = None;
-            let source = Source::open(&active.file, &active.gpu, target_us)?;
-            if !source.is_past_end() && source.info().display != active.region {
-                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
-            }
-            active.source = Some(source);
+            // Fin de flux : la source a ete liberee, on en ouvre une neuve a la position voulue.
+            None => active.source = Some(Source::open(&active.file, &active.gpu, target_us)?),
+        }
+        if let Some(source) = active.source.as_ref()
+            && !source.is_past_end()
+            && source.info().display != active.region
+        {
+            return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
         }
         active.budget = None;
         Ok(())

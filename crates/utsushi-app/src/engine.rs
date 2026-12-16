@@ -5,7 +5,7 @@
 //! Déroulé : `Open` (le fichier est ouvert ici, par le principal) → fils d'analyse (sonde revalidée, C19) → fils de
 //! décodage (poignée en lecture seule, jamais un chemin, C14) → `PoolInit` importé par le rendu → images présentées
 //! selon leur horodatage. Toute faute (fils tué, trame invalide, fence, GPU) remonte comme **une** erreur lisible
-//! et le moteur reste prêt pour un nouveau fichier (C8). Un seek recrée le lecteur côté décodage : les demandes
+//! et le moteur reste prêt pour un nouveau fichier (C8). Un seek repositionne le décodeur côté décodage : les demandes
 //! rapprochées sont fusionnées (C40) et les textures tenues sont abandonnées avant l'`Open` (`docs/RENDU.md`).
 
 use std::collections::VecDeque;

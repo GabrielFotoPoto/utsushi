@@ -542,7 +542,7 @@ fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activate
         }
     }
     assert!(decoded >= 5, "la lecture AVI doit reussir malgre la MFT locale (decoded={decoded})");
-    assert!(source.seek_in_place(&gpu, 500_000).expect("seek_in_place AVI"));
+    source.seek_in_place(&gpu, 500_000).expect("seek_in_place AVI");
     assert_eq!(
         activations.load(Ordering::SeqCst),
         0,

@@ -171,9 +171,9 @@ struct SeekRun {
 }
 
 /// Fait `count` seeks à des positions pseudo-aléatoires (graine fixe) ; chaque seek attend, contrôle puis rend la
-/// première image de la nouvelle époque. Le fils est mesuré après un échauffement de 20 seeks (les premiers
+/// première image de la nouvelle époque. Le fils est mesuré après un échauffement de `warmup` seeks (les premiers
 /// chargent les bibliothèques du pilote), puis régulièrement.
-fn seek_many(spec: Spec, count: u32) -> SeekRun {
+fn seek_many(spec: Spec, count: u32, warmup: u32) -> SeekRun {
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
     let span = spec.frame_time_us(spec.frames) - 1_000_000;
@@ -197,14 +197,14 @@ fn seek_many(spec: Spec, count: u32) -> SeekRun {
         assert!(pts >= target, "seek {i} : image {pts} avant la cible {target}");
         player.check_frame(slot, fence, pts, &spec, matrix);
         player.release(epoch, slot, fence);
-        if i == 20 {
+        if i == warmup {
             before = Some(player.stats());
         }
-        if i > 20 && (i % 100 == 0 || i == count) {
+        if i > warmup && (i % 100 == 0 || i == count) {
             samples.push((i, player.stats()));
         }
     }
-    SeekRun { before: before.expect("au moins 20 seeks"), samples, elapsed: started.elapsed() }
+    SeekRun { before: before.expect("au moins `warmup` seeks"), samples, elapsed: started.elapsed() }
 }
 
 fn report(label: &str, run: &SeekRun) {
@@ -219,11 +219,11 @@ fn report(label: &str, run: &SeekRun) {
 /// croissance reste sous le seuil et le nombre de poignées n'augmente pas.
 ///
 /// Seuil : voir `docs/DECODAGE.md` (mesuré sur le PC fixe, marge ajoutée). S2 mesurait +18 à +25 Mio sur 100 boucles
-/// avec `SetCurrentPosition` ; le lecteur recréé à chaque seek doit rester plat.
+/// avec `SetCurrentPosition` sur un lecteur qui decodait ; le decodeur vide ou recree a chaque seek doit rester plat.
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat() {
-    let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000);
+    let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000, 20);
     report("H.264 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
     let growth_mib = last.mib() - run.before.mib();
@@ -242,7 +242,10 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
-    let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000);
+    // Echauffement de 100 seeks : depuis l'issue #165 le HEVC MP4 detruit et recree sa MFT a chaque seek (chargement
+    // direct), et ses caches DXVA se remplissent pendant la centaine de seeks suivant les 20 premiers (+19 Mio mesures,
+    // puis +2,8 Mio sur les 900 suivants : plateau, pas de fuite).
+    let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000, 100);
     report("HEVC 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
     let growth_mib = last.mib() - run.before.mib();
