@@ -102,12 +102,12 @@ Chaque sous-lot : tests écrits d'abord, PR petite, CI verte, `CHANGELOG.md`.
 
 Ordre : P.1, P.2, P.3, P.4, P.5 ; P.1 et P.2 ne changent pas l'écran.
 
-## 10. Questions à trancher par l'utilisateur
+## 10. Décisions de l'utilisateur (16/12/2026) et question restante
 
-1. **Maquette** : le menu, l'action « Utiliser ... par défaut » et le raccourci `Ctrl+Maj+A` conviennent-ils ?
-2. **Écart avec la demande « choix mémorisé »** : la décision Q4 ne mémorise **que la langue globale**, pas la piste d'un fichier précis (donc deux versions d'une même langue, par exemple original et audiodescription, ne se distinguent pas à l'ouverture). On garde Q4, ou on ajoute une mémoire par fichier (avec ses 5 questions RGPD à refaire) ?
-3. **Écriture de la préférence** : uniquement par le bouton explicite (proposé), ou aussi à chaque choix manuel ?
-4. **Menu commun audio et sous-titres** (section 8) : d'accord pour un seul menu « Pistes » ?
+1. **Mémorisation (ex-question 2) : décidé, OUI à la langue globale seulement.** Aucune mémoire de la piste par fichier (Q4 confirmée). Deux versions d'une même langue (original, audiodescription) ne se distinguent donc pas à l'ouverture : la règle de la section 5 s'applique.
+2. **Écriture de la préférence (ex-question 3) : décidé, par le bouton explicite seulement** (« Utiliser ... par défaut »). Un choix manuel de piste n'écrit jamais rien (critère P9).
+3. **Menu commun audio et sous-titres (ex-question 4)** : relayé à Sonnet-2, qui aligne le lot #5 sur un menu « Pistes » commun (section 8).
+4. **Maquette (ex-question 1) : pas encore validée** par l'utilisateur. **Aucun code tant qu'elle ne l'est pas.**
 
 ## 11. Non vérifié
 
