@@ -2784,4 +2784,68 @@ mod son_s3_tests {
         );
         assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })));
     }
+
+    /// Critere 4 : GIVEN une video sans piste audio (`audio: None`) WHEN sauts et reprise
+    /// THEN 0 `AudioNotice` et la video reprend.
+    #[test]
+    fn given_video_without_audio_track_when_seeks_and_resume_then_no_audio_notice_and_video_resumes() {
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        let mut seek = SeekState::new();
+        let _ = seek.on_pool_ready();
+        let mut play: Play<SimpleVideoChild, DemuxChild, AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>> = Play {
+            child: SimpleVideoChild {
+                events: VecDeque::from([
+                    ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 0 }),
+                    ChildEvent::Message(Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_500_000 }),
+                ]),
+            },
+            packet_channel: None,
+            audio: None,
+            pending_audio_notice: None,
+            demux_finished: false,
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 10_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek,
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            resume_target_us: 0,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
+        };
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |ev| events.lock().expect("ev").push(ev))
+        };
+
+        play.step_once(&mut renderer, &sink, 3, Instant::now(), Duration::ZERO).expect("image initiale");
+        play.request_pause();
+        play.request_seek(1_500_000, &mut renderer).expect("seek sans audio");
+        play.request_resume(&mut renderer).expect("reprise sans audio");
+        play.step_once(&mut renderer, &sink, 3, Instant::now(), Duration::ZERO).expect("image apres reprise");
+
+        assert!(play.audio.is_none(), "aucun pipeline audio ne doit exister");
+        assert_eq!(renderer.shown, vec![0, 1], "la video doit reprendre apres saut et reprise");
+        let emitted = events.lock().expect("ev");
+        assert!(!emitted.iter().any(|e| matches!(e, Event::AudioNotice { .. })), "0 AudioNotice attendu : {emitted:?}");
+        assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })), "0 Failed attendu : {emitted:?}");
+    }
 }

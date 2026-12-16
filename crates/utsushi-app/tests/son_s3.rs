@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use utsushi_app::audio::{AudioControl, AudioOutputState, AudioPipeline, AudioThread};
+use utsushi_app::audio::{
+    AudioControl, AudioOutputState, AudioPipeline, AudioThread, audio_block_telemetry_snapshot,
+    last_audio_block_telemetry, reset_audio_block_telemetry,
+};
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
@@ -825,6 +828,215 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
     assert!(
         after <= baseline,
         "les poignées doivent revenir au niveau initial (avant={baseline}, après={after}, delta={delta})"
+    );
+}
+
+/// Critere saut 1 : GIVEN une lecture H.264+AAC active (`utsushi-audio.exe` confine reel)
+/// WHEN 100 seek rapproches sont emis en rafale
+/// THEN 0 `StaleFlood`/`Overloaded`, le dernier bloc porte la derniere cible et le fils reste vivant.
+#[test]
+fn critere_saut_1_given_h264_aac_when_100_rapid_seeks_then_no_stale_flood_and_child_alive() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    reset_audio_block_telemetry();
+    let staged = StagedAudioExe::stage("saut-c1-rafale");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
+    let mut driver =
+        AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+            .expect("lancement AudioThread");
+    let blocks = driver.blocks_received();
+    let finished = driver.finished_flag();
+
+    let deadline = Instant::now() + WAIT;
+    while (blocks.load(Ordering::Acquire) == 0 || last_audio_block_telemetry().0 == 0) && Instant::now() < deadline {
+        driver.poll(&file).expect("aucune erreur attendue avant la rafale");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (blocks0, initial_epoch, _) = last_audio_block_telemetry();
+    assert!(blocks0 > 0 && initial_epoch >= 1, "le flux audio doit etre actif avant la rafale");
+
+    // 100 seeks rapproches (dernier = 500_000 us) + pause immediate pour figer le premier bloc de la derniere cible.
+    let burst_start = Instant::now();
+    for i in 1..=100i64 {
+        let target_us = if i == 100 { 500_000 } else { (i % 40) * 10_000 };
+        driver.seek(target_us).expect("seek non bloquant");
+    }
+    driver.set_paused(true);
+    assert!(burst_start.elapsed() < Duration::from_millis(100), "la rafale ne doit jamais bloquer le fil appelant");
+
+    let seek_deadline = Instant::now() + WAIT;
+    while Instant::now() < seek_deadline {
+        driver.poll(&file).expect("0 StaleFlood / Overloaded attendu sous rafale de 100 seeks");
+        let snap = audio_block_telemetry_snapshot();
+        if snap.blocks_received > blocks0
+            && snap.last_block_epoch > initial_epoch
+            && snap.last_seek_target_us == 500_000
+            && snap.last_block_epoch == snap.last_seek_epoch
+            && snap.last_block_pts_us >= 500_000
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snap = audio_block_telemetry_snapshot();
+    assert!(
+        snap.blocks_received > blocks0 && snap.last_block_epoch > initial_epoch,
+        "le bloc final doit provenir d'une nouvelle epoque apres rafale (blocks={} vs {blocks0}, epoch={} vs {initial_epoch})",
+        snap.blocks_received,
+        snap.last_block_epoch
+    );
+    assert_eq!(
+        snap.last_seek_target_us, 500_000,
+        "le seek final envoye doit porter la cible 500_000 us (observe : {})",
+        snap.last_seek_target_us
+    );
+    assert_eq!(
+        snap.last_block_epoch, snap.last_seek_epoch,
+        "le bloc recu doit appartenir a l'epoque du seek final (bloc={}, seek_final={})",
+        snap.last_block_epoch, snap.last_seek_epoch
+    );
+    assert!(
+        snap.last_block_pts_us >= 500_000,
+        "le dernier bloc de la derniere epoque doit porter la cible finale (>= 500_000 us), observe : {}",
+        snap.last_block_pts_us
+    );
+    assert_eq!(
+        find_pids_by_name(&staged.file_name).expect("enumeration processus").len(),
+        1,
+        "le fils audio confine doit rester vivant apres 100 seeks"
+    );
+
+    drop(driver);
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    while !finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(finished.load(Ordering::Acquire), "le fil pilote audio doit se terminer proprement");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
+        "processus audio survivant"
+    );
+}
+
+/// Critere saut 2 : GIVEN un saut au-dela de la fin de la piste audio (`utsushi-audio.exe` confine reel)
+/// WHEN il est traite
+/// THEN Eos propre sans tuer le fils, et un saut arriere ensuite fait revenir le son.
+#[test]
+fn critere_saut_2_given_seek_past_audio_end_when_processed_then_clean_eos_and_backward_seek_resumes() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    reset_audio_block_telemetry();
+    let staged = StagedAudioExe::stage("saut-c2-oor");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
+    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+        .expect("lancement utsushi-audio confine");
+
+    let deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+        pipeline.poll(&file).expect("lecture initiale");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.blocks_received() > 0);
+
+    // Saut bien au-dela de la fin de la piste audio (60 s).
+    pipeline.seek(60_000_000).expect("seek hors plage envoye");
+    let eos_deadline = Instant::now() + WAIT;
+    while !pipeline.is_eos() && Instant::now() < eos_deadline {
+        pipeline.poll(&file).expect("saut au-dela de la fin doit produire Eos sans tuer le fils");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.is_eos(), "Eos propre attendu apres saut au-dela de la fin");
+    assert_eq!(
+        find_pids_by_name(&staged.file_name).expect("enumeration processus").len(),
+        1,
+        "le fils audio doit rester vivant apres Eos hors plage"
+    );
+
+    // Saut arriere : le son reprend et produit de nouveaux blocs.
+    let before = pipeline.blocks_received();
+    let (_, eos_epoch, _) = last_audio_block_telemetry();
+    pipeline.seek(100_000).expect("seek arriere");
+    let resume_deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == before && Instant::now() < resume_deadline {
+        pipeline.poll(&file).expect("reprise apres saut arriere");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.blocks_received() > before, "de nouveaux blocs PCM doivent arriver apres saut arriere");
+    assert!(!pipeline.is_eos(), "eos doit etre leve apres saut arriere");
+    let (_, final_epoch, final_pts) = last_audio_block_telemetry();
+    assert!(
+        final_epoch > eos_epoch && final_pts >= 100_000,
+        "les blocs apres saut arriere doivent partir de la cible (epoch={final_epoch} vs {eos_epoch}, pts={final_pts})"
+    );
+
+    drop(pipeline);
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
+        "processus audio survivant"
+    );
+}
+
+/// Critere saut 3 : GIVEN une pause plus longue que `timeouts.frame` via `AudioThread`
+/// WHEN saut puis reprise dans le meme lot
+/// THEN 0 `NoFrame`, le son reprend sur la nouvelle epoque.
+#[test]
+fn critere_saut_3_given_pause_longer_than_frame_timeout_when_seek_and_resume_then_no_frame_timeout() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    reset_audio_block_telemetry();
+    let staged = StagedAudioExe::stage("saut-c3-pause");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
+    let timeouts = Timeouts { frame: Duration::from_millis(400), ..Timeouts::default() };
+    let mut driver = AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), timeouts, &file, 0, false)
+        .expect("lancement AudioThread confine");
+    let blocks = driver.blocks_received();
+    let finished = driver.finished_flag();
+
+    let deadline = Instant::now() + WAIT;
+    while (blocks.load(Ordering::Acquire) == 0 || last_audio_block_telemetry().0 == 0) && Instant::now() < deadline {
+        driver.poll(&file).expect("lecture initiale");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(blocks.load(Ordering::Acquire) > 0);
+
+    // Pause plus longue que `timeouts.frame` (800 ms > 400 ms).
+    driver.set_paused(true);
+    let pause_end = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < pause_end {
+        driver.poll(&file).expect("0 NoFrame attendu pendant une pause plus longue que timeouts.frame");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Saut puis reprise dans le meme lot via AudioThread : le son doit reprendre sans `NoFrame`.
+    let (before_blocks, before_epoch, _) = last_audio_block_telemetry();
+    driver.seek(150_000).expect("seek apres longue pause");
+    driver.set_paused(false);
+    let resume_deadline = Instant::now() + WAIT;
+    while Instant::now() < resume_deadline {
+        driver.poll(&file).expect("0 NoFrame attendu apres saut et reprise");
+        let (b, ep, pts) = last_audio_block_telemetry();
+        if b > before_blocks && ep > before_epoch && pts >= 150_000 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (final_blocks, final_epoch, final_pts) = last_audio_block_telemetry();
+    assert!(
+        final_blocks > before_blocks,
+        "le son doit reprendre apres longue pause + saut + reprise (blocks={final_blocks} vs {before_blocks})"
+    );
+    assert!(
+        final_epoch > before_epoch,
+        "les nouveaux blocs doivent appartenir a l'epoque du saut (epoch={final_epoch} vs {before_epoch})"
+    );
+    assert!(final_pts >= 150_000, "le PTS doit correspondre a la cible (>= 150_000 us), observe : {final_pts}");
+
+    drop(driver);
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    while !finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(finished.load(Ordering::Acquire), "le fil pilote audio doit se terminer proprement");
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
+        "processus audio survivant"
     );
 }
 
