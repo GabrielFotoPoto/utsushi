@@ -37,6 +37,7 @@ mod isobmff;
 pub mod limits;
 mod probe;
 mod serve;
+mod ts;
 
 pub use demux_mov::{DemuxError, DemuxPacket, DemuxTrackInfo, MovDemuxer};
 pub use demux_stream::{DemuxStreamConfig, serve_demux_stdio, serve_demux_stream};

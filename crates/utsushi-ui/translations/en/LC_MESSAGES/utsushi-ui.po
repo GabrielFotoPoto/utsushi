@@ -10,8 +10,8 @@ msgstr ""
 msgid "Aucun fichier ouvert"
 msgstr "No file open"
 
-msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC)."
-msgstr "Drag a video file here, or open one. Formats played: MP4, MKV, MOV (H.264, HEVC)."
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV, TS, M2TS (H.264, HEVC)."
+msgstr "Drag a video file here, or open one. Formats played: MP4, MKV, MOV, TS, M2TS (H.264, HEVC)."
 
 msgid "Raccourci : Ctrl+O"
 msgstr "Shortcut: Ctrl+O"
@@ -73,8 +73,8 @@ msgstr "“{}” is not a time. Enter mm:ss (for example 01:30) or h:mm:ss."
 msgid "« {} » dépasse la durée du fichier ({}). Saisissez un temps entre 00:00 et {}."
 msgstr "“{}” is beyond the end of the file ({}). Enter a time between 00:00 and {}."
 
-msgid "Vidéos (*.mp4;*.mov;*.mkv)"
-msgstr "Videos (*.mp4;*.mov;*.mkv)"
+msgid "Vidéos (*.mp4;*.mov;*.mkv;*.ts;*.m2ts)"
+msgstr "Videos (*.mp4;*.mov;*.mkv;*.ts;*.m2ts)"
 
 msgid "Tous les fichiers (*.*)"
 msgstr "All files (*.*)"
@@ -166,8 +166,8 @@ msgstr "It is incomplete or corrupted, so Utsushi cannot play it. Try copying or
 msgid "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
 msgstr "Utsushi must share pictures with the video decoder, which your display does not allow (remote desktop, basic display driver or two different graphics cards). Try on the computer itself, with the manufacturer's driver."
 
-msgid "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."
-msgstr "This version plays MP4, MKV, and MOV files (H.264, HEVC). This file uses another format (for example WebM, AVI, or AV1)."
+msgid "Cette version lit les fichiers MP4, MKV, MOV, TS et M2TS (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."
+msgstr "This version plays MP4, MKV, MOV, TS, and M2TS files (H.264, HEVC). This file uses another format (for example WebM, AVI, or AV1)."
 
 msgid "Le fichier a été déplacé, renommé ou supprimé."
 msgstr "The file was moved, renamed or deleted."

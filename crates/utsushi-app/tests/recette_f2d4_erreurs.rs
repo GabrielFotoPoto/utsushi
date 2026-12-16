@@ -47,7 +47,7 @@ fn expected_en_error(kind: ErrorKind) -> (&'static str, &'static str) {
         ),
         ErrorKind::Unsupported => (
             "Unsupported format",
-            "This version plays MP4, MKV, and MOV files (H.264, HEVC). This file uses another format (for example WebM, AVI, or AV1).",
+            "This version plays MP4, MKV, MOV, TS, and M2TS files (H.264, HEVC). This file uses another format (for example WebM, AVI, or AV1).",
         ),
         ErrorKind::SystemExtensionMissing => (
             "System extension required",

@@ -129,7 +129,7 @@ impl ErrorKind {
             ),
             ErrorKind::Unsupported => (
                 "Format non pris en charge",
-                "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1).",
+                "Cette version lit les fichiers MP4, MKV, MOV, TS et M2TS (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1).",
             ),
             ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
             ErrorKind::Denied => (
@@ -287,6 +287,7 @@ mod tests {
                 !text
                     .replace("H.264", "")
                     .replace("MP4", "")
+                    .replace("M2TS", "")
                     .replace("AV1", "")
                     .replace("VP9", "")
                     .replace("E-AC-3", "")

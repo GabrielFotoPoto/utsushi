@@ -403,8 +403,8 @@ fn measure_formats_alternated(harness: &mut Harness, targets: &[(&str, &Path, bo
 
 #[test]
 fn cf2d4_1_given_folder_with_mp4_mov_mkv_when_navigating_and_filtering_then_all_three_are_playable_in_order() {
-    assert_eq!(playable_dialog_spec(), "*.mp4;*.mov;*.mkv");
-    for name in ["ZZ-TEST-01.mp4", "ZZ-TEST-02.mov", "ZZ-TEST-03.mkv"] {
+    assert_eq!(playable_dialog_spec(), "*.mp4;*.mov;*.mkv;*.ts;*.m2ts");
+    for name in ["ZZ-TEST-01.mp4", "ZZ-TEST-02.mov", "ZZ-TEST-03.mkv", "ZZ-TEST-07.ts", "ZZ-TEST-08.m2ts"] {
         assert!(is_playable_name(OsStr::new(name)), "{name} doit être lisible");
     }
     for name in ["ZZ-TEST-04.webm", "ZZ-TEST-05.avi", "ZZ-TEST-06.flac"] {
