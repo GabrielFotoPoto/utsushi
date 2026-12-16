@@ -341,29 +341,8 @@ impl<R: Read + Seek> Prober<R> {
         Ok(container_only(Container::Mp3))
     }
 
-    fn probe_mpeg_ts(&mut self, head4: [u8; 4]) -> Result<Option<ProbeInfo>> {
-        // MPEG-TS : paquets de 188 octets commençant par 0x47.
-        if head4.first().copied() == Some(0x47) && self.len >= 376 {
-            let [b1] = self.read_at::<1>(188)?;
-            if b1 == 0x47 {
-                if self.len >= 564 {
-                    let [b2] = self.read_at::<1>(376)?;
-                    if b2 != 0x47 {
-                        return Ok(None);
-                    }
-                }
-                return Ok(Some(container_only(Container::MpegTs)));
-            }
-        }
-        // M2TS : paquets de 192 octets avec préfixe 4 octets puis 0x47.
-        if self.len >= 384 {
-            let [b0] = self.read_at::<1>(4)?;
-            let [b1] = self.read_at::<1>(196)?;
-            if b0 == 0x47 && b1 == 0x47 {
-                return Ok(Some(container_only(Container::MpegTs)));
-            }
-        }
-        Ok(None)
+    fn probe_mpeg_ts(&mut self, _head4: [u8; 4]) -> Result<Option<ProbeInfo>> {
+        crate::ts::probe_mpeg_ts(&mut self.reader, self.len)
     }
 
     /// Lecture d'un entier VINT EBML. Pour une taille (`mask_marker = true`), renvoie `None` si la taille est

@@ -11,16 +11,17 @@ use utsushi_ipc::{ColorMatrix, ErrorCode, Rotation, Sar};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
-    IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx, MF_E_INVALID_POSITION,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType,
-    MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute,
-    MFVideoFormat_NV12, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    IMFAttributes, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx,
+    MF_BYTESTREAM_CONTENT_TYPE, MF_E_INVALID_POSITION, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
+    MFMediaType_Video, MFNominalRange_0_255, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::core::{GUID, Interface};
+use windows::core::{GUID, HSTRING, Interface};
 
 use crate::error::{Fail, Stage};
 use crate::gpu::{Gpu, Region};
@@ -118,6 +119,18 @@ pub struct Source {
 /// Trous consécutifs tolérés avant la première image : au-delà, le flux est jugé illisible.
 const MAX_LEADING_GAPS: u32 = 10_000;
 
+/// Detecte par signature d'en-tete un flux MPEG-TS (paquets 188 octets `0x47`) ou M2TS (paquets 192 octets,
+/// prefixe 4 octets + `0x47`) pour fournir le content-type `video/mp2t` a `IMFByteStream` sans chemin de fichier.
+pub fn detect_ts_content_type(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47 && (head.len() < 564 || head[376] == 0x47) {
+        return Some("video/mp2t");
+    }
+    if head.len() >= 384 && head[4] == 0x47 && head[196] == 0x47 && (head.len() < 580 || head[388] == 0x47) {
+        return Some("video/mp2t");
+    }
+    None
+}
+
 impl Source {
     /// Ouvre un lecteur neuf sur la poignée du fichier, le positionne à `start_us` et lit le format du flux.
     pub fn open(file: &Arc<OwnedFile>, gpu: &Gpu, start_us: i64) -> Result<Source, Fail> {
@@ -126,6 +139,15 @@ impl Source {
         unsafe {
             let bytes = MFCreateMFByteStreamOnStreamEx(&HandleStream::open(file))
                 .map_err(|e| Fail::from_windows(Stage::OpenReader, "byte stream", &e))?;
+            // F.6b : sans chemin ni extension sur `IMFByteStream`, Media Foundation a besoin du content-type
+            // `video/mp2t` pour selectionner le gestionnaire MPEG-2 TS/M2TS.
+            let mut sniff = [0u8; 580];
+            if let Ok(read) = file.read_at(0, &mut sniff)
+                && let Some(content_type) = detect_ts_content_type(&sniff[..read as usize])
+                && let Ok(attrs) = bytes.cast::<IMFAttributes>()
+            {
+                let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(content_type));
+            }
             let reader = MFCreateSourceReaderFromByteStream(&bytes, gpu.reader_attributes())
                 .map_err(|e| Fail::from_windows(Stage::OpenReader, "source reader", &e))?;
             // Vidéo seule (lot 1) : sans cela, les autres pistes s'accumulent sans être lues.

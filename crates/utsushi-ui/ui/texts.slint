@@ -10,7 +10,7 @@ export global Texts {
 
     // --- Etat vide, ouverture, erreur ---
     out property <string> empty-title: @tr("" => "Aucun fichier ouvert");
-    out property <string> empty-hint: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV (H.264, HEVC).");
+    out property <string> empty-hint: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4, MKV, MOV, TS, M2TS (H.264, HEVC).");
     out property <string> empty-shortcut: @tr("" => "Raccourci : Ctrl+O");
     out property <string> open-file: @tr("" => "Ouvrir un fichier");
     out property <string> opening: @tr("" => "Ouverture du fichier...");
@@ -43,7 +43,7 @@ export global Texts {
     }
 
     // --- Dialogue d'ouverture de Windows (lu par le programme principal) ---
-    out property <string> dialog-videos: @tr("" => "Vidéos (*.mp4;*.mov;*.mkv)");
+    out property <string> dialog-videos: @tr("" => "Vidéos (*.mp4;*.mov;*.mkv;*.ts;*.m2ts)");
     out property <string> dialog-all-files: @tr("" => "Tous les fichiers (*.*)");
 
     // --- Boucle A-B, boucle du fichier, action de fin (sous-lot 2.5, C57 a C60) ---
@@ -169,7 +169,7 @@ export global Texts {
     public pure function error-detail(kind: string) -> string {
         if (kind == "corrupt") { return @tr("" => "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."); }
         if (kind == "gpu-unsuitable") { return @tr("" => "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."); }
-        if (kind == "unsupported") { return @tr("" => "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."); }
+        if (kind == "unsupported") { return @tr("" => "Cette version lit les fichiers MP4, MKV, MOV, TS et M2TS (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1)."); }
         if (kind == "missing") { return @tr("" => "Le fichier a été déplacé, renommé ou supprimé."); }
         if (kind == "denied") { return @tr("" => "Vous n'avez pas le droit de lire ce fichier. Vérifiez ses autorisations ou choisissez un autre fichier."); }
         if (kind == "open-failed") { return @tr("" => "Le fichier n'a pas pu être ouvert. Il est peut-être utilisé par un autre programme ou sur un disque indisponible."); }
