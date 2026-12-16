@@ -505,7 +505,80 @@ fn symphonia_decoder_name(codec: AudioCodecId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{aac_channels_from_asc, detect_unsupported_raw_header};
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use symphonia::core::errors::{Error as SymphoniaError, Result as SymphoniaResult, SeekErrorKind};
+    use symphonia::core::formats::{FormatInfo, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo, Track};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::Metadata;
+    use symphonia::core::packet::Packet;
+    use utsushi_ipc::ErrorCode;
+
+    use super::{AudioDecoderSession, aac_channels_from_asc, detect_unsupported_raw_header};
+
+    struct SeekInjectingFormatReader {
+        inner: Box<dyn FormatReader>,
+        injected: VecDeque<Option<SymphoniaError>>,
+        seek_calls: Arc<AtomicUsize>,
+    }
+
+    impl FormatReader for SeekInjectingFormatReader {
+        fn format_info(&self) -> &FormatInfo {
+            self.inner.format_info()
+        }
+
+        fn media_info(&self) -> &MediaInfo {
+            self.inner.media_info()
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            self.inner.metadata()
+        }
+
+        fn seek(&mut self, mode: SeekMode, to: SeekTo) -> SymphoniaResult<SeekedTo> {
+            self.seek_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(Some(err)) = self.injected.pop_front() {
+                return Err(err);
+            }
+            self.inner.seek(mode, to)
+        }
+
+        fn tracks(&self) -> &[Track] {
+            self.inner.tracks()
+        }
+
+        fn next_packet(&mut self) -> SymphoniaResult<Option<Packet>> {
+            self.inner.next_packet()
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            self.inner.into_inner()
+        }
+    }
+
+    fn open_flac_with_seek_injector(
+        injected: impl IntoIterator<Item = Option<SymphoniaError>>,
+    ) -> (AudioDecoderSession, Arc<AtomicUsize>) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-s2-sine.flac");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("lecture {} : {e}", path.display()));
+        let mut session = AudioDecoderSession::open_bytes(bytes, Some("flac")).expect("open_bytes FLAC");
+        assert!(session.reopen.is_none(), "reopen doit etre None pour isoler format.seek()");
+        assert!(!session.eof, "la session ne doit pas etre en EOF avant le test de seek");
+        let seek_calls = Arc::new(AtomicUsize::new(0));
+        let inner = session.format.take().expect("FormatReader present");
+        session.format = Some(Box::new(SeekInjectingFormatReader {
+            inner,
+            injected: injected.into_iter().collect(),
+            seek_calls: Arc::clone(&seek_calls),
+        }));
+        (session, seek_calls)
+    }
 
     #[test]
     fn detecte_les_entetes_bruts_ac3_dts_truehd() {
@@ -526,5 +599,47 @@ mod tests {
         // AAC-LC (2), 48 kHz (idx=3), 7.1 (ch=7) -> 00010_001 1_0111_000 = 0x11, 0xB8
         assert_eq!(aac_channels_from_asc(&[0x11, 0xB8]), Some(8));
         assert_eq!(aac_channels_from_asc(&[]), None);
+    }
+
+    /// GIVEN un `FormatReader::seek` qui renvoie `SeekError(OutOfRange)` sans passer par `reopen_demuxer`
+    /// WHEN on demande un saut hors plage puis un saut arriere
+    /// THEN le premier saut produit `Eos` propre (session vivante) et le saut arriere reprend le son.
+    #[test]
+    fn given_format_seek_out_of_range_when_seeking_then_clean_eos_and_backward_seek_resumes() {
+        let (mut session, seek_calls) =
+            open_flac_with_seek_injector([Some(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)), None]);
+        let mut out = Vec::new();
+
+        session.seek(60_000_000).expect("SeekError(OutOfRange) doit produire Eos propre sans erreur");
+        assert_eq!(seek_calls.load(Ordering::SeqCst), 1, "format.seek doit avoir ete appele directement");
+        assert!(session.eof, "OutOfRange doit positionner eof pour rendre Eos");
+        assert_eq!(session.next_block(&mut out).expect("next_block apres OutOfRange"), None, "Eos propre attendu");
+
+        // Saut arriere sur la meme session vivante (sans reopen_demuxer) : le son reprend.
+        session.seek(100_000).expect("saut arriere apres OutOfRange doit reussir");
+        assert_eq!(seek_calls.load(Ordering::SeqCst), 2, "second format.seek attendu");
+        assert!(!session.eof, "eof doit etre leve apres saut arriere");
+        let (frames, pts_us) =
+            session.next_block(&mut out).expect("lecture apres saut arriere").expect("bloc PCM attendu");
+        assert!(frames > 0);
+        assert_eq!(pts_us, 100_000);
+        assert!(out.iter().any(|s| s.abs() > 0.1), "le signal apres saut arriere ne doit pas etre muet");
+    }
+
+    /// GIVEN un `FormatReader::seek` qui echoue pour une autre raison qu'`OutOfRange` (sans `reopen_demuxer`)
+    /// WHEN `session.seek(...)` est appele
+    /// THEN `ErrorCode::CorruptMedia` reste rendu.
+    #[test]
+    fn given_format_seek_other_error_when_seeking_then_corrupt_media() {
+        let errors = [
+            SymphoniaError::SeekError(SeekErrorKind::Unseekable),
+            SymphoniaError::IoError(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "corrupt")),
+        ];
+        for injected_err in errors {
+            let (mut session, seek_calls) = open_flac_with_seek_injector([Some(injected_err)]);
+            let err = session.seek(100_000).expect_err("une erreur autre qu'OutOfRange doit echouer");
+            assert_eq!(seek_calls.load(Ordering::SeqCst), 1, "format.seek doit avoir ete appele directement");
+            assert_eq!(err, ErrorCode::CorruptMedia);
+        }
     }
 }

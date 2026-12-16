@@ -10,7 +10,7 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -293,6 +293,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     input_format: Option<PcmFormat>,
     /// Époque propre au fils audio : reste strictement croissante même si le décodeur vidéo est recyclé.
     epoch: u32,
+    epoch_target_us: i64,
     open_start_us: i64,
     ring_ready: bool,
     paused: bool,
@@ -304,6 +305,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     pending_pos: usize,
     scratch: Vec<f32>,
     blocks_received: u64,
+    last_block_epoch: u32,
     last_block_pts_us: Option<i64>,
     output_state: AudioOutputState,
 }
@@ -368,6 +370,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             resampler: None,
             input_format: None,
             epoch: 1,
+            epoch_target_us: start_us.max(0),
             open_start_us: start_us.max(0),
             ring_ready: false,
             paused,
@@ -379,6 +382,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             pending_pos: 0,
             scratch: Vec::new(),
             blocks_received: 0,
+            last_block_epoch: 0,
             last_block_pts_us: None,
             output_state: AudioOutputState::Pending,
         }
@@ -386,6 +390,18 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn blocks_received(&self) -> u64 {
         self.blocks_received
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn last_block_epoch(&self) -> u32 {
+        self.last_block_epoch
+    }
+
+    pub fn epoch_target_us(&self) -> i64 {
+        self.epoch_target_us
     }
 
     pub fn last_block_pts_us(&self) -> Option<i64> {
@@ -475,6 +491,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
         let next_epoch = self.epoch.wrapping_add(1);
         self.epoch = next_epoch;
+        self.epoch_target_us = target_us;
         self.child.seek(next_epoch, SeekMode::Precise, target_us).map_err(|e| audio_send_error_kind(&e))
     }
 
@@ -628,6 +645,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             .read_block(offset_bytes, frames, pts_us, &mut self.scratch)
             .map_err(|_| ErrorKind::AudioStopped)?;
         self.blocks_received = self.blocks_received.saturating_add(1);
+        self.last_block_epoch = self.epoch;
         self.last_block_pts_us = Some(pts_us);
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
@@ -727,6 +745,9 @@ impl Drop for FinishedGuard {
 
 struct AudioThreadTelemetry {
     blocks_received: Arc<AtomicU64>,
+    epoch: Arc<AtomicU32>,
+    last_block_epoch: Arc<AtomicU32>,
+    epoch_target_us: Arc<AtomicI64>,
     last_block_pts_us: Arc<AtomicI64>,
     output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
@@ -736,6 +757,9 @@ impl AudioThreadTelemetry {
     fn new() -> Self {
         Self {
             blocks_received: Arc::new(AtomicU64::new(0)),
+            epoch: Arc::new(AtomicU32::new(1)),
+            last_block_epoch: Arc::new(AtomicU32::new(0)),
+            epoch_target_us: Arc::new(AtomicI64::new(0)),
             last_block_pts_us: Arc::new(AtomicI64::new(i64::MIN)),
             output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
@@ -745,6 +769,9 @@ impl AudioThreadTelemetry {
     fn clone_handles(&self) -> Self {
         Self {
             blocks_received: Arc::clone(&self.blocks_received),
+            epoch: Arc::clone(&self.epoch),
+            last_block_epoch: Arc::clone(&self.last_block_epoch),
+            epoch_target_us: Arc::clone(&self.epoch_target_us),
             last_block_pts_us: Arc::clone(&self.last_block_pts_us),
             output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
@@ -759,6 +786,9 @@ impl AudioThreadTelemetry {
         if let Some(pts_us) = pipeline.last_block_pts_us() {
             self.last_block_pts_us.store(pts_us, Ordering::Release);
         }
+        self.epoch_target_us.store(pipeline.epoch_target_us(), Ordering::Release);
+        self.epoch.store(pipeline.epoch(), Ordering::Release);
+        self.last_block_epoch.store(pipeline.last_block_epoch(), Ordering::Release);
         // Publier `output_state` avant `blocks_received` garantit que tout observateur qui voit
         // un bloc reçu dispose aussi de l'état résolu de la sortie WASAPI.
         self.output_state.store(state as u8, Ordering::Release);
@@ -985,6 +1015,21 @@ impl AudioThread {
         Arc::clone(&self.telemetry.blocks_received)
     }
 
+    /// Époque courante du pipeline audio.
+    pub fn epoch(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.telemetry.epoch)
+    }
+
+    /// Époque du dernier bloc PCM validé reçu par le pipeline (`0` avant le premier bloc).
+    pub fn last_block_epoch(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.telemetry.last_block_epoch)
+    }
+
+    /// Cible en microsecondes associée à l'époque courante du pipeline audio.
+    pub fn epoch_target_us(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.telemetry.epoch_target_us)
+    }
+
     /// Dernier `pts_us` de bloc PCM valide livre par le pipeline (`i64::MIN` tant qu'aucun bloc n'est recu).
     pub fn last_block_pts_us(&self) -> Arc<AtomicI64> {
         Arc::clone(&self.telemetry.last_block_pts_us)
@@ -1007,7 +1052,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
     stop_gate: &StopGate,
     first: Option<AudioCmd>,
 ) -> Result<bool, ErrorKind> {
-    let mut latest_seek: Option<i64> = None;
+    let mut pending_seek: Option<i64> = None;
     let mut next = first;
     loop {
         if stop_gate.is_stopped() {
@@ -1022,15 +1067,24 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             },
         };
         match cmd {
-            AudioCmd::SetPaused(p) => pipeline.set_paused(p),
-            AudioCmd::Seek(target_us) => latest_seek = Some(target_us),
+            AudioCmd::SetPaused(p) => {
+                // Preserver l'ordre des commandes : vider le tampon et envoyer le Seek avant toute reprise.
+                if let Some(target_us) = pending_seek.take() {
+                    pipeline.seek(target_us)?;
+                    if stop_gate.is_stopped() {
+                        return Ok(false);
+                    }
+                }
+                pipeline.set_paused(p);
+            }
+            AudioCmd::Seek(target_us) => pending_seek = Some(target_us),
             AudioCmd::Stop => return Ok(false),
         }
     }
     if stop_gate.is_stopped() {
         return Ok(false);
     }
-    if let Some(target_us) = latest_seek {
+    if let Some(target_us) = pending_seek {
         pipeline.seek(target_us)?;
     }
     Ok(true)
@@ -2713,7 +2767,8 @@ mod tests {
 
         struct BurstPeer {
             events: VecDeque<ChildEvent>,
-            in_flight: usize,
+            in_flight_epochs: Vec<u32>,
+            in_flight_now: Arc<AtomicUsize>,
             max_in_flight: Arc<AtomicUsize>,
             seeks: Arc<Mutex<Vec<(u32, i64)>>>,
             last_delivered_pts: Arc<Mutex<Option<i64>>>,
@@ -2721,27 +2776,41 @@ mod tests {
 
         impl AudioPeer for BurstPeer {
             fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
-                self.events.pop_front()
+                let event = self.events.pop_front()?;
+                match &event {
+                    ChildEvent::Message(Message::AudioBlockReady { epoch, pts_us, .. }) => {
+                        if let Some(pos) = self.in_flight_epochs.iter().position(|e| e == epoch) {
+                            self.in_flight_epochs.remove(pos);
+                            self.in_flight_now.store(self.in_flight_epochs.len(), Ordering::SeqCst);
+                        }
+                        *self.last_delivered_pts.lock().expect("pts") = Some(*pts_us);
+                    }
+                    ChildEvent::Message(Message::Eos { epoch }) => {
+                        if let Some(pos) = self.in_flight_epochs.iter().position(|e| e == epoch) {
+                            self.in_flight_epochs.remove(pos);
+                            self.in_flight_now.store(self.in_flight_epochs.len(), Ordering::SeqCst);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(event)
             }
             fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), SendError> {
                 Ok(())
             }
             fn seek(&mut self, epoch: u32, _mode: SeekMode, target_us: i64) -> Result<(), SendError> {
-                self.in_flight += 1;
-                let prev = self.max_in_flight.load(Ordering::SeqCst);
-                if self.in_flight > prev {
-                    self.max_in_flight.store(self.in_flight, Ordering::SeqCst);
-                }
+                self.in_flight_epochs.push(epoch);
+                let active = self.in_flight_epochs.len();
+                self.in_flight_now.store(active, Ordering::SeqCst);
+                self.max_in_flight.fetch_max(active, Ordering::SeqCst);
                 self.seeks.lock().expect("seeks").push((epoch, target_us));
-                // Repond au seek avec un bloc portant sa cible (et leve l'etat en vol cote mock).
+                // Le seek reste en vol jusqu'a livraison de son AudioBlockReady dans next_event().
                 self.events.push_back(ChildEvent::Message(Message::AudioBlockReady {
                     epoch,
                     offset_bytes: 0,
                     frames: 64,
                     pts_us: target_us,
                 }));
-                self.in_flight -= 1;
-                *self.last_delivered_pts.lock().expect("pts") = Some(target_us);
                 Ok(())
             }
             fn send(&mut self, _message: Message) -> Result<(), SendError> {
@@ -2750,12 +2819,14 @@ mod tests {
             fn stop(&mut self) {}
         }
 
+        let in_flight_now = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let seeks = Arc::new(Mutex::new(Vec::new()));
         let last_pts = Arc::new(Mutex::new(None));
         let peer = BurstPeer {
             events: VecDeque::from([ring_init(1)]),
-            in_flight: 0,
+            in_flight_epochs: Vec::new(),
+            in_flight_now: Arc::clone(&in_flight_now),
             max_in_flight: Arc::clone(&max_in_flight),
             seeks: Arc::clone(&seeks),
             last_delivered_pts: Arc::clone(&last_pts),
@@ -2776,17 +2847,163 @@ mod tests {
             driver.poll(&file).expect("aucune erreur attendue");
             if *last_pts.lock().expect("pts") == Some(1_000_000)
                 && driver.blocks_received().load(Ordering::Acquire) >= 1
+                && in_flight_now.load(Ordering::SeqCst) == 0
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1, "au plus 1 Seek en vol");
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "exactement 1 Seek IPC en vol au maximum pendant la rafale"
+        );
+        assert_eq!(in_flight_now.load(Ordering::SeqCst), 0, "aucun Seek IPC ne doit rester en vol apres acquittement");
         assert_eq!(*last_pts.lock().expect("pts"), Some(1_000_000), "la derniere cible doit l'emporter");
         assert!(
             seeks.lock().expect("seeks").len() < 100,
             "les 100 seek empiles doivent etre fusionnes, envoyes : {}",
             seeks.lock().expect("seeks").len()
+        );
+    }
+
+    /// GIVEN un `AudioThread` en pause dont la sortie WASAPI contient deja du PCM
+    /// WHEN `Seek` puis `SetPaused(false)` arrivent dans le meme lot de commandes
+    /// THEN le vidage du tampon (`clear`) et le `Seek` IPC s'executent avant la reprise (`play`).
+    #[test]
+    fn given_paused_audio_thread_when_seek_then_resume_in_same_batch_then_clear_before_play() {
+        use std::sync::mpsc as std_mpsc;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum TraceOp {
+            Clear,
+            Play,
+            Pause,
+            Seek(i64),
+        }
+
+        struct TracingOutput {
+            log: Arc<Mutex<Vec<TraceOp>>>,
+        }
+
+        impl AudioOutput for TracingOutput {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u8 {
+                2
+            }
+            fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+                Ok(samples.len())
+            }
+            fn play(&mut self) -> Result<(), AudioOutputError> {
+                self.log.lock().expect("log").push(TraceOp::Play);
+                Ok(())
+            }
+            fn pause(&mut self) -> Result<(), AudioOutputError> {
+                self.log.lock().expect("log").push(TraceOp::Pause);
+                Ok(())
+            }
+            fn clear(&mut self) {
+                self.log.lock().expect("log").push(TraceOp::Clear);
+            }
+            fn stop(&mut self) {}
+            fn is_device_lost(&self) -> bool {
+                false
+            }
+            fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+                Ok(false)
+            }
+        }
+
+        struct GatePeer {
+            events: VecDeque<ChildEvent>,
+            log: Arc<Mutex<Vec<TraceOp>>>,
+            ring_sent: bool,
+            ready_tx: Option<std_mpsc::Sender<()>>,
+            release_rx: Option<std_mpsc::Receiver<()>>,
+        }
+
+        impl AudioPeer for GatePeer {
+            fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+                if let Some(ev) = self.events.pop_front() {
+                    self.ring_sent = true;
+                    return Some(ev);
+                }
+                if self.ring_sent {
+                    if let Some(tx) = self.ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                    }
+                }
+                None
+            }
+            fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn seek(&mut self, epoch: u32, _mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+                self.log.lock().expect("log").push(TraceOp::Seek(target_us));
+                self.events.push_back(ChildEvent::Message(Message::AudioBlockReady {
+                    epoch,
+                    offset_bytes: 0,
+                    frames: 64,
+                    pts_us: target_us,
+                }));
+                Ok(())
+            }
+            fn send(&mut self, _message: Message) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let peer = GatePeer {
+            events: VecDeque::from([ring_init(1)]),
+            log: Arc::clone(&log),
+            ring_sent: false,
+            ready_tx: Some(ready_tx),
+            release_rx: Some(release_rx),
+        };
+        let log_for_output = Arc::clone(&log);
+        let open_tracing_output: OpenOutputFn<TracingOutput> =
+            Box::new(move || Ok(TracingOutput { log: Arc::clone(&log_for_output) }));
+        let stop_gate = Arc::new(StopGate::new());
+        let mut driver = AudioThread::spawn_inner(dummy_file(), 0, true, stop_gate, open_tracing_output, move || {
+            Ok((peer, MockRing::new(), 42))
+        })
+        .expect("spawn AudioThread");
+
+        // Attend que la sortie soit ouverte (en pause) et que le fil audio soit bloque dans poll(),
+        // ce qui garantit que les deux commandes suivantes entrent dans le meme appel `drain_audio_cmds`.
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("ring_init traite");
+        driver.seek(150_000).expect("seek non bloquant");
+        driver.set_paused(false);
+        let _ = release_tx.send(());
+
+        let file = dummy_file();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            driver.poll(&file).expect("aucune erreur attendue");
+            let ops = log.lock().expect("log");
+            if ops.contains(&TraceOp::Play) && ops.contains(&TraceOp::Clear) && ops.contains(&TraceOp::Seek(150_000)) {
+                break;
+            }
+            drop(ops);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ops = log.lock().expect("log").clone();
+        let clear_idx = ops.iter().position(|op| *op == TraceOp::Clear).expect("clear attendu");
+        let seek_idx = ops.iter().position(|op| *op == TraceOp::Seek(150_000)).expect("seek attendu");
+        let play_idx = ops.iter().position(|op| *op == TraceOp::Play).expect("play attendu");
+        assert!(
+            clear_idx < play_idx && seek_idx < play_idx,
+            "clear et seek doivent preceder play dans le meme lot, ordre observe : {ops:?}"
         );
     }
 }

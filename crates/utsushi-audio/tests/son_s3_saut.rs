@@ -104,11 +104,11 @@ fn given_seek_past_audio_end_when_processed_then_clean_eos_and_backward_seek_res
     assert!(loud, "le son apres saut arriere ne doit pas etre muet");
 }
 
-/// GIVEN un vrai fichier corrompu (FLAC reel sur disque tronque apres sa signature `fLaC`)
-/// WHEN seek echoue pour une autre raison qu'`OutOfRange`
-/// THEN `CorruptMedia` reste rendu.
+/// GIVEN un fichier FLAC reel tronque sur disque apres avoir atteint EOF
+/// WHEN `session.seek(...)` tente de rouvrir le demultiplexeur (`reopen_demuxer`)
+/// THEN `CorruptMedia` reste rendu (l'isolation directe de `FormatReader::seek` est couverte par `decode::tests`).
 #[test]
-fn given_corrupted_file_when_seek_fails_other_than_out_of_range_then_corrupt_media() {
+fn given_corrupted_file_when_reopen_on_seek_fails_then_corrupt_media() {
     let tmp = TempTestFile::copy_from("corrupt", &fixture("ZZ-TEST-s2-sine.flac"));
     let file = File::open(&tmp.path).expect("ouverture fixture temporaire");
     let mut session = AudioDecoderSession::open(file, 0).expect("open FLAC");
