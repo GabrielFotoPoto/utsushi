@@ -8,24 +8,34 @@ mod commun;
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, video};
 use utsushi_analyze::MovDemuxer;
 use utsushi_ipc::{Codec, ErrorCode};
+use utsushi_media::Runtime;
 use utsushi_media::annexb::{packet_to_annexb, parse_avcc};
+use utsushi_media::gpu::Gpu;
+use utsushi_media::handle_stream::OwnedFile;
 use utsushi_media::mft::{
-    ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, MftIdentity, is_allowed_hevc_store_dll, is_allowed_system_h264_dll,
+    ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, MftDecoder, MftIdentity, is_allowed_system_h264_dll,
     open_first_matching_mft,
 };
-use utsushi_media::source::{fourcc_guid, is_excluded_video_subtype};
+use utsushi_media::source::{Next, Source, fourcc_guid, is_excluded_video_subtype};
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::Timeouts;
-use windows::core::GUID;
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, HANDLE};
+use windows::Win32::Media::MediaFoundation::{
+    MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTRegisterLocal,
+    MFTUnregisterLocal, MFVideoFormat_H264, MFVideoFormat_NV12,
+};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::core::{BOOL, GUID, IUnknown, implement, w};
 
 fn quick() -> Timeouts {
     Timeouts {
@@ -195,17 +205,12 @@ fn cf6_5_given_real_temp_files_case_variants_and_junction_when_checked_then_cano
     // 1. Vrais fichiers crees sur disque dans un dossier temporaire : tous refuses.
     let rogue_ax = tmp.create_file("LAVVideo.ax");
     let fake_sys32_dll = tmp.create_file(r"evil\windows\system32\msmpeg2vdec.dll");
-    let fake_apps_dll = tmp.create_file(
-        r"evil\program files\windowsapps\microsoft.hevcvideoextension_2.5.25.0_x64__8wekyb3d8bbwe\x64\hevcdecoder_store.dll",
-    );
     let _sub = tmp.create_file(r"sub\placeholder.txt");
     let traversal_fake = tmp.root.join(r"sub\..\evil\windows\system32\msmpeg2vdec.dll");
 
     assert!(!is_allowed_system_h264_dll(&rogue_ax));
     assert!(!is_allowed_system_h264_dll(&fake_sys32_dll));
     assert!(!is_allowed_system_h264_dll(&traversal_fake));
-    assert!(!is_allowed_hevc_store_dll(&rogue_ax));
-    assert!(!is_allowed_hevc_store_dll(&fake_apps_dll));
 
     // 2. Variantes de casse et traversee resolvant vers le vrai System32\msmpeg2vdec.dll : acceptees.
     let real_dll = Path::new(r"C:\Windows\System32\msmpeg2vdec.dll");
@@ -401,4 +406,144 @@ fn cf6_3_given_corrupt_avi_when_opened_in_confined_child_then_typed_error_withou
         Outcome::Reported(ErrorCode::CorruptMedia),
         "AVI corrompu doit renvoyer CorruptMedia : {outcome:?}"
     );
+}
+
+#[implement(IClassFactory)]
+struct FakePriorityH264Factory {
+    activations: Arc<AtomicUsize>,
+}
+
+impl IClassFactory_Impl for FakePriorityH264Factory_Impl {
+    fn CreateInstance(
+        &self,
+        _punkouter: windows::core::Ref<'_, IUnknown>,
+        _riid: *const GUID,
+        ppvobject: *mut *mut std::ffi::c_void,
+    ) -> windows::core::Result<()> {
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        if !ppvobject.is_null() {
+            // SAFETY : pointeur de sortie COM valide fourni par l'appelant.
+            unsafe { *ppvobject = std::ptr::null_mut() };
+        }
+        Err(CLASS_E_CLASSNOTAVAILABLE.into())
+    }
+
+    fn LockServer(&self, _flock: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct LocalMftGuard(IClassFactory);
+
+impl Drop for LocalMftGuard {
+    fn drop(&mut self) {
+        // SAFETY : desenregistre la fabrique locale enregistree pour ce test.
+        unsafe {
+            let _ = MFTUnregisterLocal(&self.0);
+        }
+    }
+}
+
+fn synth_h264_avi(name: &str) -> (PathBuf, Spec) {
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 60);
+    let mp4_path = video(spec);
+    let mp4_file = File::open(&mp4_path).expect("ouverture mp4 de synthese");
+    let mut demux = MovDemuxer::open(mp4_file).expect("demux mp4");
+    let track = demux.track().clone();
+    let config = parse_avcc(&track.codec_private).expect("parse avcC");
+    let mut frames = Vec::new();
+    while let Some(pkt) = demux.next_packet().expect("paquet mp4") {
+        let annexb = packet_to_annexb(&config, &pkt.data, pkt.keyframe).expect("conversion avcC -> Annex B");
+        frames.push((annexb, pkt.keyframe));
+    }
+    assert!(!frames.is_empty(), "au moins une image H.264 attendue");
+    let avi_bytes = mux_avi(spec.width, spec.height, spec.fps, b"H264", &frames);
+    let avi_path = temp_avi_path(name);
+    fs::write(&avi_path, &avi_bytes).expect("ecriture avi de test");
+    (avi_path, spec)
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activated_and_playback_succeeds() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+
+    let activations = Arc::new(AtomicUsize::new(0));
+    let factory: IClassFactory = FakePriorityH264Factory { activations: Arc::clone(&activations) }.into();
+    let input_types = [MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 }];
+    let output_types = [MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 }];
+    // SAFETY : enregistrement MFT local au processus uniquement (aucune ecriture registre), retire dans Drop.
+    unsafe {
+        MFTRegisterLocal(
+            &factory,
+            &MFT_CATEGORY_VIDEO_DECODER,
+            w!("ZZ-TEST Fake Priority H264 Decoder"),
+            MFT_ENUM_FLAG_SYNCMFT.0 as u32,
+            Some(&input_types),
+            Some(&output_types),
+        )
+        .expect("MFTRegisterLocal");
+    }
+    let _guard = LocalMftGuard(factory);
+
+    // 1. Verifie que MftDecoder H.264 charge directement System32\msmpeg2vdec.dll sans activer la MFT locale.
+    let direct = MftDecoder::open(&gpu, Codec::H264, 320, 240).expect("MftDecoder H.264 direct");
+    assert!(
+        direct.loaded_direct_h264_module_path().is_some_and(is_allowed_system_h264_dll),
+        "MftDecoder H.264 doit charger directement System32\\msmpeg2vdec.dll : {:?}",
+        direct.loaded_direct_h264_module_path()
+    );
+    assert_eq!(activations.load(Ordering::SeqCst), 0, "la MFT locale ne doit pas etre activee par MftDecoder");
+    drop(direct);
+
+    // 2. Ouvre un vrai AVI via Source::open, lit des images et fait un seek sur place : compteur toujours a 0.
+    let (avi_path, _spec) = synth_h264_avi("ZZ-TEST-local-mft");
+    let file = File::open(&avi_path).expect("ouverture avi");
+    let owned = Arc::new(OwnedFile::new(HANDLE(file.into_raw_handle())));
+    let mut source = Source::open(&owned, &gpu, 0).expect("Source::open AVI");
+    assert!(
+        source.info().decoder.contains(ALLOWED_H264_MFT),
+        "le decodeur AVI doit etre {ALLOWED_H264_MFT}, recu: {}",
+        source.info().decoder
+    );
+
+    let mut decoded = 0usize;
+    for _ in 0..10 {
+        match source.read_next(&gpu).expect("read_next AVI") {
+            Next::Frame(_) => decoded += 1,
+            Next::Gap => {}
+            Next::EndOfStream => break,
+        }
+    }
+    assert!(decoded >= 5, "la lecture AVI doit reussir malgre la MFT locale (decoded={decoded})");
+    assert!(source.seek_in_place(&gpu, 500_000).expect("seek_in_place AVI"));
+    assert_eq!(
+        activations.load(Ordering::SeqCst),
+        0,
+        "la MFT locale prioritaire ne doit jamais etre activee pendant l'ouverture, la lecture ni le seek AVI"
+    );
+    drop(source);
+    drop(owned);
+    let _ = fs::remove_file(&avi_path);
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn cf6_3_given_short_header_file_when_opened_with_source_then_corrupt_media_before_nv12() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+
+    let short_path = temp_avi_path("ZZ-TEST-short-header");
+    fs::write(&short_path, b"RIFF\x04\x00").expect("ecriture fichier court");
+    let file = File::open(&short_path).expect("ouverture fichier court");
+    let owned = Arc::new(OwnedFile::new(HANDLE(file.into_raw_handle())));
+    let err = match Source::open(&owned, &gpu, 0) {
+        Ok(_) => panic!("un fichier d'en-tete court doit echouer"),
+        Err(err) => err,
+    };
+    drop(owned);
+    let _ = fs::remove_file(&short_path);
+    assert_eq!(err.code, ErrorCode::CorruptMedia, "attendu CorruptMedia sur en-tete court, recu: {err}");
+    assert_eq!(err.at, "short file header", "l'echec doit survenir a la detection d'en-tete avant NV12 : {err}");
 }

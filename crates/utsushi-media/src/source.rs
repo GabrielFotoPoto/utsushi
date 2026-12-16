@@ -145,10 +145,12 @@ enum SourceKind {
 }
 
 pub struct Source {
+    /// Premier résultat de lecture, lu à l'ouverture (le type décodé n'est exact qu'après lui) et rendu au premier appel.
+    /// Déclaré avant `kind` pour libérer tout `IMFSample`/`RawGpuFrame` en attente avant la destruction du décodeur
+    /// et le `FreeLibrary` de sa DLL.
+    primed: Option<Next>,
     kind: SourceKind,
     info: StreamInfo,
-    /// Premier résultat de lecture, lu à l'ouverture (le type décodé n'est exact qu'après lui) et rendu au premier appel.
-    primed: Option<Next>,
     /// Le seek demandé tombe après la fin : aucune image, et `info` n'est que celle d'avant la première image.
     past_end: bool,
 }
@@ -166,7 +168,7 @@ impl Source {
                 .map_err(|e| Fail::from_windows(Stage::OpenReader, "byte stream", &e))?;
             // Indique le type MIME a Media Foundation d'apres les octets magiques (aucun chemin, C14/C29) :
             // l'AVI File Source exige ce type lorsque le flux provient d'un `IStream` sans nom de fichier.
-            if hint_bytestream_content_type(file, &bytes) {
+            if hint_bytestream_content_type(file, &bytes)? {
                 return Self::open_avi(&bytes, gpu, start_us);
             }
             let reader = MFCreateSourceReaderFromByteStream(&bytes, gpu.reader_attributes())
@@ -299,13 +301,18 @@ impl Source {
         match moved {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_INVALID_POSITION => {
+                assert_no_reader_decoder_transform(reader)?;
                 self.primed = Some(Next::EndOfStream);
                 self.past_end = true;
                 return Ok(true);
             }
             Err(e) => return Err(Fail::from_windows(Stage::ReadSample, "position", &e)),
         }
+        assert_no_reader_decoder_transform(reader)?;
         self.prime(gpu)?;
+        if let SourceKind::AviMft { reader, .. } = &self.kind {
+            assert_no_reader_decoder_transform(reader)?;
+        }
         Ok(true)
     }
 
@@ -603,25 +610,32 @@ pub fn display_region(frame: (u32, u32), aperture: Option<Region>) -> Result<Reg
 }
 
 /// Indique `MF_BYTESTREAM_CONTENT_TYPE` d'apres les premiers octets du fichier (sans jamais exposer de chemin).
-/// Retourne `true` si la signature `RIFF....AVI ` a ete reconnue.
+/// Retourne `Ok(true)` si la signature `RIFF....AVI ` a ete reconnue, `Ok(false)` pour un autre conteneur
+/// d'au moins 12 octets, ou propage une erreur typee (`OpenFailed` / `CorruptMedia`) en cas d'echec de lecture
+/// ou d'en-tete trop court (avant toute negociation NV12).
 fn hint_bytestream_content_type(
     file: &Arc<OwnedFile>,
     bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream,
-) -> bool {
+) -> Result<bool, Fail> {
     let mut head = [0u8; 12];
-    if file.read_at(0, &mut head).unwrap_or(0) < 12 {
-        return false;
+    let read =
+        file.read_at(0, &mut head).map_err(|e| Fail::from_windows(Stage::OpenReader, "read magic header", &e))?;
+    if read < 12 {
+        return Err(Fail::new(ErrorCode::CorruptMedia, "short file header"));
     }
     if &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
-        if let Ok(attrs) = bytes.cast::<IMFAttributes>() {
-            // SAFETY : COM ; chaine constante statique `video/avi`, aucun chemin utilisateur (C14/C29).
-            unsafe {
-                let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/avi"));
-            }
+        let attrs = bytes
+            .cast::<IMFAttributes>()
+            .map_err(|e| Fail::from_windows(Stage::OpenReader, "bytestream attributes", &e))?;
+        // SAFETY : COM ; chaine constante statique `video/avi`, aucun chemin utilisateur (C14/C29).
+        unsafe {
+            attrs
+                .SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/avi"))
+                .map_err(|e| Fail::from_windows(Stage::OpenReader, "bytestream content type", &e))?;
         }
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 /// Base GUID des sous-types video FourCC dans Media Foundation (`{XXXXXXXX-0000-0010-8000-00AA00389B71}`).
