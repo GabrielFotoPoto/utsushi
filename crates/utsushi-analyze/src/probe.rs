@@ -15,7 +15,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use utsushi_ipc::limits::{MAX_CHAPTERS, MAX_DIMENSION, MAX_DURATION_MS, MAX_TITLE_LEN, MAX_TRACKS};
+use utsushi_ipc::limits::{
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_CHAPTERS, MAX_DIMENSION, MAX_DURATION_MS, MAX_TITLE_LEN, MAX_TRACKS,
+    MIN_AUDIO_SAMPLE_RATE,
+};
 use utsushi_ipc::{
     ChapterInfo, Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Sar, Title, TrackInfo, TrackKind,
     VideoInfo,
@@ -112,6 +115,14 @@ struct Media {
     language: Option<[u8; 3]>,
     title: Title,
     sample: Option<SampleEntry>,
+    audio: Option<AudioEntry>,
+}
+
+/// Ce que la sonde retient d'une entrée audio de `stsd` : codec, canaux et fréquence (`0` : inconnu).
+struct AudioEntry {
+    codec: Codec,
+    channels: u8,
+    sample_rate: u32,
 }
 
 /// Le handler `hdlr` porte un nom lisible après 24 octets de champs fixes (version, drapeaux, type, réservé).
@@ -862,7 +873,15 @@ impl<R: Read + Seek> Prober<R> {
             let info = TrackInfo::basic(TrackKind::Other, None, Title::default());
             return Ok(ParsedTrack { info, video: None });
         };
-        let info = TrackInfo::basic(media.kind, media.language, media.title);
+        let mut info = TrackInfo::basic(media.kind, media.language, media.title);
+        // Comme ffmpeg : « par défaut » = piste activée (bit 0 des drapeaux de `tkhd`) ; sans `tkhd`, inconnu.
+        info.default = match &tkhd {
+            Some(tkhd) => self.tkhd_enabled(tkhd)?,
+            None => false,
+        };
+        if let Some(audio) = media.audio {
+            (info.codec, info.channels, info.sample_rate) = (audio.codec, audio.channels, audio.sample_rate);
+        }
         if media.kind != TrackKind::Video || !want_video {
             return Ok(ParsedTrack { info, video: None });
         }
@@ -908,10 +927,13 @@ impl<R: Read + Seek> Prober<R> {
         }
         // La description d'image n'a de sens que pour une piste vidéo : lue sur une piste audio, l'entrée `mp4a`
         // (36 octets de champs, pas 86) ferait chercher `pasp` au milieu de `esds`.
-        if let (TrackKind::Video, Some(minf)) = (track_kind(handler), minf) {
-            sample = self.parse_minf(&minf)?;
+        let mut audio = None;
+        match (track_kind(handler), minf) {
+            (TrackKind::Video, Some(minf)) => sample = self.parse_minf(&minf)?,
+            (TrackKind::Audio, Some(minf)) => audio = self.parse_audio_minf(&minf)?,
+            _ => {}
         }
-        Ok(Media { kind: track_kind(handler), language, title, sample })
+        Ok(Media { kind: track_kind(handler), language, title, sample, audio })
     }
 
     /// Nom du handler : texte C (terminé par un octet nul) venu du fichier, assaini (UTF-8 remplacé si invalide,
@@ -934,6 +956,67 @@ impl<R: Read + Seek> Prober<R> {
         let code = [a, b, c];
         let valid = code.iter().all(u8::is_ascii_lowercase) && code != *b"und";
         Ok(valid.then_some(code))
+    }
+
+    /// Bit 0 des drapeaux de `tkhd` : piste activée. Des drapeaux absents ou tronqués : non activée, sans erreur.
+    fn tkhd_enabled(&mut self, tkhd: &BoxHeader) -> Result<bool> {
+        let Some(raw) = lenient(self.payload::<4>(tkhd, 0))? else { return Ok(false) };
+        Ok(raw[3] & 1 == 1)
+    }
+
+    /// Première entrée audio de `minf` > `stbl` > `stsd` (mêmes règles de doublons que pour la vidéo).
+    fn parse_audio_minf(&mut self, minf: &BoxHeader) -> Result<Option<AudioEntry>> {
+        let mut entry = None;
+        let mut seen_stbl = false;
+        let mut pos = minf.payload_start;
+        while let Some(stbl) = self.next_box(&mut pos, minf.end)? {
+            if stbl.kind != *b"stbl" {
+                continue;
+            }
+            only_once(&mut seen_stbl)?;
+            let mut seen_stsd = false;
+            let mut inner = stbl.payload_start;
+            while let Some(stsd) = self.next_box(&mut inner, stbl.end)? {
+                if stsd.kind == *b"stsd" {
+                    only_once(&mut seen_stsd)?;
+                    entry = self.parse_audio_stsd(&stsd)?;
+                }
+            }
+        }
+        Ok(entry)
+    }
+
+    /// Première entrée audio de `stsd` : taille, type, 6 octets réservés, index de référence, version du son (2
+    /// octets), 6 octets de révision et fabricant, canaux (2), 6 octets d'échantillon, puis fréquence en 16.16.
+    /// Une entrée de version 2 (QuickTime) range ces valeurs ailleurs : inconnues. `None` quand l'entrée est
+    /// absente ou trop courte : ce sont des informations, jamais une raison de refuser le fichier.
+    fn parse_audio_stsd(&mut self, stsd: &BoxHeader) -> Result<Option<AudioEntry>> {
+        const ENTRY_HEADER: u64 = 8;
+        const AUDIO_ENTRY: u32 = 36;
+        let Ok(raw) = self.payload::<44>(stsd, 0) else { return Ok(None) };
+        let mut f = Fields::new(&raw);
+        f.skip(4)?;
+        let count = f.u32()?;
+        let entry_size = f.u32()?;
+        let fourcc = f.take::<4>()?;
+        f.skip(8)?;
+        let sound_version = f.u16()?;
+        f.skip(6)?;
+        let channels = f.u16()?;
+        f.skip(6)?;
+        let rate = f.u32()? >> 16;
+        let fits = u64::from(entry_size) <= stsd.payload_len().saturating_sub(ENTRY_HEADER);
+        if count == 0 || entry_size < AUDIO_ENTRY || !fits {
+            return Ok(None);
+        }
+        let known = sound_version < 2;
+        let channels = u8::try_from(channels).ok().filter(|c| known && (1..=MAX_AUDIO_CHANNELS).contains(c));
+        let rate = Some(rate).filter(|r| known && (MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(r));
+        Ok(Some(AudioEntry {
+            codec: audio_codec_of(&fourcc),
+            channels: channels.unwrap_or(0),
+            sample_rate: rate.unwrap_or(0),
+        }))
     }
 
     /// Rotation d'affichage d'après la matrice de `tkhd` (ISO 14496-12). Seuls les quarts de tour exacts sont
@@ -1133,6 +1216,22 @@ fn lenient<T>(read: Result<T>) -> Result<Option<T>> {
 fn sanitized_text(bytes: &[u8]) -> Title {
     let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
     Title::sanitized(&String::from_utf8_lossy(text))
+}
+
+/// Codec d'une entrée audio d'après son type ; DTS et tout autre : `Unknown`. `mp4a` vaut AAC : le type d'objet de
+/// `esds` (qui distinguerait un MP3 rangé sous `mp4a`) n'est pas lu.
+fn audio_codec_of(fourcc: &[u8; 4]) -> Codec {
+    match fourcc {
+        b"mp4a" => Codec::Aac,
+        b"fLaC" => Codec::Flac,
+        b"alac" => Codec::Alac,
+        b"ac-3" => Codec::Ac3,
+        b"ec-3" => Codec::Eac3,
+        b"Opus" => Codec::Opus,
+        b".mp3" => Codec::Mp3,
+        b"sowt" | b"twos" | b"lpcm" | b"in24" | b"in32" | b"fl32" | b"fl64" => Codec::Pcm,
+        _ => Codec::Unknown,
+    }
 }
 
 fn track_kind(handler: Option<[u8; 4]>) -> TrackKind {
