@@ -31,6 +31,7 @@ try {
     Verifier 'dossier avec (RX) : droit present' ($parLibelle['dossier-2'].droit_packages_present -eq $true)
     Verifier 'entree de refus : droit non present et refus signale' (($parLibelle['dossier-3'].droit_packages_present -eq $false) -and ($parLibelle['dossier-3'].refus_explicite -eq $true))
     Verifier 'dossier absent : erreur lisible, pas de plantage' ($parLibelle['dossier-4'].erreur -match 'introuvable')
+    Verifier 'entree invalide (NUL) ou vide : erreur generique, le rapport continue' (($parLibelle['dossier-5'].erreur -match 'introuvable') -and ($parLibelle['dossier-6'].erreur -match 'introuvable') -and ($r.dossiers.Count -eq 6))
     Verifier 'la sortie se presente comme un indicateur' (($r.avertissement -match 'indicateur') -and ($texte -match 'indicateur'))
     $apres = @{}; foreach ($d in $sans, $avec, $refus) { $apres[$d] = Sddl $d }
     Verifier 'la mesure ne modifie aucune liste de droits (comparaison avant et apres)' (($avant.Keys | Where-Object { $avant[$_] -ne $apres[$_] }).Count -eq 0)
