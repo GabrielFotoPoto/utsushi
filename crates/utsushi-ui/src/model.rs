@@ -230,6 +230,8 @@ pub struct Model {
     end_choice_index: usize,
     /// Volume de la session, en pour cent ; jamais enregistré d'un lancement à l'autre (2.13).
     volume: i32,
+    /// Son coupé par la touche muet ; jamais enregistré d'un lancement à l'autre (2.13, #70).
+    muted: bool,
 }
 
 impl Model {
@@ -262,6 +264,7 @@ impl Model {
             end_choice_open: false,
             end_choice_index: 0,
             volume: 100,
+            muted: false,
         }
     }
 
@@ -314,6 +317,11 @@ impl Model {
     /// Volume courant, de 0 à 100 pour cent (2.13).
     pub fn volume(&self) -> i32 {
         self.volume
+    }
+
+    /// Son coupé par la touche muet (2.13, #70).
+    pub fn is_muted(&self) -> bool {
+        self.muted
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -594,6 +602,7 @@ impl Model {
             }
             ActionId::VolumeUp => self.change_volume(VOLUME_STEP),
             ActionId::VolumeDown => self.change_volume(-VOLUME_STEP),
+            ActionId::ToggleMute => self.toggle_mute(),
             ActionId::ExitMinimal => {
                 self.minimal = false;
                 Vec::new()
@@ -932,14 +941,30 @@ impl Model {
         effects
     }
 
-    /// Volume borné à [0, 100] : l'OSD dit la valeur retenue, y compris à la borne. Sans vidéo ou sous un panneau,
-    /// rien ne change. Le modèle ignore les pistes audio : le moteur seul décide de lancer le fils son.
+    /// Volume borné à [0, 100] : l'OSD dit la valeur retenue, y compris à la borne. Si le son était coupé,
+    /// le réglage le rétablit au volume demandé. Sans vidéo ou sous un panneau, rien ne change.
+    /// Le modèle ignore les pistes audio : le moteur seul décide de lancer le fils son.
     fn change_volume(&mut self, delta: i32) -> Vec<Effect> {
         if !self.video_interactive() {
             return Vec::new();
         }
+        self.muted = false;
         self.volume = (self.volume + delta).clamp(0, 100);
         vec![Effect::Volume(self.volume), Effect::Osd(OsdMessage::Volume { percent: self.volume })]
+    }
+
+    /// Coupe le son (volume envoyé à 0, OSD « Muet ») ou rétablit le volume mémorisé (2.13, #70).
+    /// Sans vidéo ou sous un panneau, rien ne change.
+    fn toggle_mute(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        self.muted = !self.muted;
+        if self.muted {
+            vec![Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]
+        } else {
+            vec![Effect::Volume(self.volume), Effect::Osd(OsdMessage::Volume { percent: self.volume })]
+        }
     }
 
     fn seek_to(&mut self, target_us: i64) -> Vec<Effect> {
@@ -2063,5 +2088,108 @@ mod tests {
             m.handle(Input::gesture(Gesture::WheelBackward), t(4)),
             [Effect::Volume(85), Effect::Osd(OsdMessage::Volume { percent: 85 })]
         );
+    }
+
+    // --- 2.13 (#70) : touche muet M ---
+
+    #[test]
+    fn given_playing_video_when_m_is_pressed_then_mute_toggles_and_restores_previous_volume_with_osd() {
+        let mut m = playing_model();
+        for _ in 0..4 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        }
+        assert_eq!(m.volume(), 80);
+        assert!(!m.is_muted());
+
+        let muted = m.handle(key(KeyCode::Char('m')), t(1));
+        assert_eq!(muted, [Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]);
+        assert!(m.is_muted());
+        assert_eq!(m.volume(), 80);
+
+        let restored = m.handle(key(KeyCode::Char('m')), t(2));
+        assert_eq!(restored, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
+        assert!(!m.is_muted());
+        assert_eq!(m.volume(), 80);
+    }
+
+    #[test]
+    fn given_no_interactive_video_when_m_is_pressed_then_nothing_happens() {
+        let mut empty = model();
+        assert_eq!(empty.handle(key(KeyCode::Char('m')), t(0)), []);
+        assert!(!empty.is_muted());
+
+        let mut prefs = playing_model();
+        prefs.perform(ActionId::Preferences);
+        assert_eq!(prefs.handle(key(KeyCode::Char('m')), t(1)), []);
+        assert!(!prefs.is_muted());
+    }
+
+    #[test]
+    fn given_muted_video_when_wheel_raises_volume_then_sound_returns_at_requested_volume() {
+        let mut m = playing_model();
+        for _ in 0..4 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        }
+        m.handle(key(KeyCode::Char('m')), t(1));
+        assert!(m.is_muted());
+
+        let unmuted = m.handle(Input::gesture(Gesture::WheelForward), t(2));
+        assert_eq!(unmuted, [Effect::Volume(85), Effect::Osd(OsdMessage::Volume { percent: 85 })]);
+        assert!(!m.is_muted());
+        assert_eq!(m.volume(), 85);
+
+        // Aussi a la borne haute (100 %) : monter le volume coupe le muet et retablit 100 %.
+        let mut full = playing_model();
+        full.handle(key(KeyCode::Char('m')), t(3));
+        assert!(full.is_muted());
+        let back = full.handle(Input::gesture(Gesture::WheelForward), t(4));
+        assert_eq!(back, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        assert!(!full.is_muted());
+    }
+
+    #[test]
+    fn given_video_without_audio_track_when_m_is_pressed_then_no_crash_and_state_matches_osd() {
+        // Le modele ignore les pistes audio : le moteur ne lance aucun processus son sans piste audio.
+        let mut m = playing_model();
+        let on = m.handle(key(KeyCode::Char('m')), t(0));
+        assert_eq!(on, [Effect::Volume(0), Effect::Osd(OsdMessage::Muted)]);
+        assert!(m.is_muted());
+        assert!(m.error().is_none());
+
+        let off = m.handle(key(KeyCode::Char('m')), t(1));
+        assert_eq!(off, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        assert!(!m.is_muted());
+        assert!(m.error().is_none());
+    }
+
+    #[test]
+    fn given_muted_video_when_seek_or_pause_happens_then_it_stays_muted() {
+        let mut m = playing_model();
+        for _ in 0..6 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        }
+        assert_eq!(m.volume(), 70);
+        m.handle(key(KeyCode::Char('m')), t(1));
+        assert!(m.is_muted());
+
+        let seek_wheel = m.handle(Input::Gesture(Gesture::WheelForward, shift_modifiers()), t(2));
+        assert!(seek_wheel.iter().all(|e| !matches!(e, Effect::Volume(_))));
+        assert!(m.is_muted());
+
+        let seek_key = m.handle(key(KeyCode::Right), t(3));
+        assert!(seek_key.iter().all(|e| !matches!(e, Effect::Volume(_))));
+        assert!(m.is_muted());
+
+        let pause = m.perform(ActionId::PlayPause);
+        assert_eq!(pause, [Effect::Pause]);
+        assert!(m.is_muted());
+
+        let resume = m.perform(ActionId::PlayPause);
+        assert_eq!(resume, [Effect::Resume]);
+        assert!(m.is_muted());
+
+        let restored = m.handle(key(KeyCode::Char('m')), t(4));
+        assert_eq!(restored, [Effect::Volume(70), Effect::Osd(OsdMessage::Volume { percent: 70 })]);
+        assert!(!m.is_muted());
     }
 }

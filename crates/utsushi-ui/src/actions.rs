@@ -82,10 +82,12 @@ pub enum ActionId {
     VolumeUp,
     /// Volume -5 % : molette vers le bas, Ctrl+Bas (2.13, D15).
     VolumeDown,
+    /// Coupe ou rétablit le son : M (2.13, #70).
+    ToggleMute,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 43] = [
+    pub const ALL: [ActionId; 44] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -129,6 +131,7 @@ impl ActionId {
         ActionId::ToggleBitrate,
         ActionId::VolumeUp,
         ActionId::VolumeDown,
+        ActionId::ToggleMute,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -177,6 +180,7 @@ impl ActionId {
             ActionId::ToggleBitrate => "toggle-bitrate",
             ActionId::VolumeUp => "volume-up",
             ActionId::VolumeDown => "volume-down",
+            ActionId::ToggleMute => "toggle-mute",
         }
     }
 
@@ -441,8 +445,8 @@ pub struct ActionTable {
     bindings: HashMap<(Input, Context), ActionId>,
 }
 
-/// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
+/// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
+pub const DEFAULT_BINDINGS: [Entry<'static>; 52] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -469,6 +473,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
     ("Ctrl+Shift+Enter", Context::Always, "normal-rate"),
     ("Ctrl+Up", Context::Always, "volume-up"),
     ("Ctrl+Down", Context::Always, "volume-down"),
+    ("M", Context::Always, "toggle-mute"),
     ("Shift+Right", Context::Always, "forward-medium"),
     ("Shift+Left", Context::Always, "back-medium"),
     ("Ctrl+Shift+Right", Context::Always, "forward-long"),
@@ -607,12 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn given_the_standard_table_when_built_then_it_is_valid_and_has_no_single_letter_binding() {
+    fn given_the_standard_table_when_built_then_it_is_valid_and_only_m_is_a_single_letter_binding() {
         let table = table();
         assert_eq!(table.len(), DEFAULT_BINDINGS.len() + FULLSCREEN_BINDINGS.len());
         for entry in DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()) {
-            let Some(Input::Key(KeyCode::Char(_), modifiers)) = Input::parse(entry.0) else { continue };
-            assert!(modifiers != Modifiers::NONE, "lettre seule liée : {}", entry.0);
+            let Some(Input::Key(KeyCode::Char(c), modifiers)) = Input::parse(entry.0) else { continue };
+            assert!(modifiers != Modifiers::NONE || c == 'm', "lettre seule liée hors M : {}", entry.0);
         }
     }
 
@@ -981,6 +986,23 @@ mod tests {
         assert_eq!(table.resolve(Input::gesture(Gesture::WheelLeft), none), Some(ActionId::Back));
         assert_eq!(table.resolve(Input::Key(KeyCode::Up, Modifiers::CTRL), none), Some(ActionId::VolumeUp));
         assert_eq!(table.resolve(Input::Key(KeyCode::Down, Modifiers::CTRL), none), Some(ActionId::VolumeDown));
+    }
+
+    #[test]
+    fn given_the_mute_key_when_resolved_then_m_toggles_mute_with_a_stable_name() {
+        let table = table();
+        let none = state(false, false);
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('m'), Modifiers::NONE), none), Some(ActionId::ToggleMute));
+        assert_eq!(
+            input_from_slint("m", Modifiers::NONE).and_then(|input| table.resolve(input, none)),
+            Some(ActionId::ToggleMute)
+        );
+        assert_eq!(
+            input_from_slint("M", Modifiers::NONE).and_then(|input| table.resolve(input, none)),
+            Some(ActionId::ToggleMute)
+        );
+        assert_eq!(ActionId::ToggleMute.name(), "toggle-mute");
+        assert_eq!(ActionId::from_name("toggle-mute"), Some(ActionId::ToggleMute));
     }
 
     #[test]
