@@ -25,6 +25,8 @@ pub enum OsdMessage {
     Debit { kbps: Option<u32> },
     /// Volume réglé, en pour cent de 0 à 100 (2.13).
     Volume { percent: i32 },
+    /// Son coupé par la touche muet (2.13, #70).
+    Muted,
 }
 
 impl OsdMessage {
@@ -50,6 +52,7 @@ impl OsdMessage {
             OsdMessage::Debit { kbps: Some(_) } => "debit",
             OsdMessage::Debit { kbps: None } => "debit-unknown",
             Self::Volume { .. } => "volume",
+            Self::Muted => "muted",
         }
     }
 
@@ -60,6 +63,7 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => percent,
+            Self::Muted => 0,
         }
     }
 }
@@ -161,6 +165,12 @@ mod tests {
         assert_eq!((message.kind(), message.amount()), ("volume", 95));
         let silent = OsdMessage::Volume { percent: 0 };
         assert_eq!((silent.kind(), silent.amount()), ("volume", 0));
+    }
+
+    #[test]
+    fn given_a_muted_message_when_described_then_it_is_muted_without_an_amount() {
+        let message = OsdMessage::Muted;
+        assert_eq!((message.kind(), message.amount()), ("muted", 0));
     }
 
     #[test]

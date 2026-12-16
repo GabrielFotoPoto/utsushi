@@ -118,6 +118,7 @@ export global Texts {
         if (kind == "debit") { return @tr("" => "Débit : {} kb/s", amount); }
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
+        if (kind == "muted") { return @tr("" => "Muet"); }
         return "";
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.

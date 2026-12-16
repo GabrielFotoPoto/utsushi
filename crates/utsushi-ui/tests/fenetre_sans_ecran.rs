@@ -63,14 +63,14 @@ impl Wiring {
         Wiring { model: Rc::new(RefCell::new(Model::new(table))), received: Rc::default() }
     }
 
-    fn key_handler(&self) -> impl Fn(SharedString, bool, bool, bool) -> bool + 'static {
+    fn key_handler(&self) -> impl Fn(SharedString, bool, bool, bool, bool) -> bool + 'static {
         let (model, received) = (self.model.clone(), self.received.clone());
-        move |text, ctrl, alt, shift| {
+        move |text, ctrl, alt, shift, repeat| {
             received.borrow_mut().push(text.to_string());
             let Some(input) = input_from_slint(&text, Modifiers { ctrl, alt, shift }) else { return false };
             let bound = model.borrow().is_bound(input);
             if bound {
-                model.borrow_mut().handle(input, std::time::Duration::ZERO);
+                model.borrow_mut().handle_key(input, repeat, std::time::Duration::ZERO);
             }
             bound
         }
@@ -119,7 +119,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     the_excluded_folders_section_is_driven_by_keys(&main);
     the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_end_choice_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
-    the_fullscreen_bar_is_walkable_by_tab(&wiring);
+    the_fullscreen_bar_is_walkable_by_tab(&main, &wiring);
     the_minimal_view_shows_the_video_alone_and_keeps_the_error_reachable(&main);
     languages_switch_hot_and_never_show_an_empty_text(&main);
     the_goto_texts_follow_the_language(&main);
@@ -630,7 +630,7 @@ fn the_goto_texts_follow_the_language(main: &MainWindow) {
     Language::French.apply().expect("français");
 }
 
-fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
+fn the_fullscreen_bar_is_walkable_by_tab(main: &MainWindow, wiring: &Wiring) {
     // La barre du plein écran : Tab la parcourt de bout en bout (lecture, position, quitter) sans retomber sur le
     // premier contrôle, Échap quitte le plein écran. C'est la table qui décide si Tab est « lié » : dans la barre,
     // elle le laisse à Slint.
@@ -647,11 +647,11 @@ fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
     let handler = wiring.key_handler();
     let bar_weak = bar.as_weak();
     let sync = model.clone();
-    bar.on_key_event(move |text, ctrl, alt, shift| {
+    bar.on_key_event(move |text, ctrl, alt, shift, repeat| {
         if let Some(bar) = bar_weak.upgrade() {
             sync.borrow_mut().set_bar_focused(bar.get_controls_focused());
         }
-        handler(text, ctrl, alt, shift)
+        handler(text, ctrl, alt, shift, repeat)
     });
 
     bar.invoke_focus_first();
@@ -667,7 +667,21 @@ fn the_fullscreen_bar_is_walkable_by_tab(wiring: &Wiring) {
 
     press(bar.window(), Key::Escape);
     assert!(!model.borrow().is_fullscreen(), "Échap dans la barre quitte le plein écran");
+
+    // #70 : un appui maintenu sur M (KeyPressRepeated) ne doit alterner ni dans la barre ni dans la fenetre principale.
+    let mute_test = |window: &slint::Window, label: &str| {
+        let was_muted = model.borrow().is_muted();
+        window.dispatch_event(WindowEvent::KeyPressed { text: "m".into() });
+        assert_eq!(model.borrow().is_muted(), !was_muted, "{label} : premier appui bascule le muet");
+        window.dispatch_event(WindowEvent::KeyPressRepeated { text: "m".into() });
+        window.dispatch_event(WindowEvent::KeyPressRepeated { text: "m".into() });
+        assert_eq!(model.borrow().is_muted(), !was_muted, "{label} : repetition ignoree pour M");
+        window.dispatch_event(WindowEvent::KeyReleased { text: "m".into() });
+    };
+    mute_test(bar.window(), "barre plein ecran");
     bar.hide().expect("hide");
+    main.invoke_focus_window();
+    mute_test(main.window(), "fenetre principale");
     wiring.model.borrow_mut().closed();
 }
 
