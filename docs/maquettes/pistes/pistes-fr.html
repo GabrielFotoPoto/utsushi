@@ -54,7 +54,7 @@
   </div>
 
   <h2>2. Menu ouvert : la lecture continue</h2>
-  <p class="lead">Chaque ligne donne l'indice, la langue, le titre assaini (C47), le codec, les canaux et la fréquence. La piste active porte « Active », la piste marquée par défaut dans le fichier porte « Défaut ». Une piste dont le codec n'est pas pris en charge est visible avec la mention « Non prise en charge » (texte et pastille, pas la couleur seule). L'action « Utiliser Français par défaut » écrit la langue préférée globale (une seule valeur) ; elle est absente en mode privé.</p>
+  <p class="lead">Chaque ligne donne l'indice, la langue, le titre assaini (C47), le codec, les canaux et la fréquence. La piste active porte « Active », la piste marquée par défaut dans le fichier porte « Défaut ». Une piste dont le codec n'est pas pris en charge est visible avec la mention « Non prise en charge » (texte et pastille, pas la couleur seule). L'action « Utiliser Français par défaut » (la langue de la piste active) écrit la langue préférée globale, une seule valeur ; elle est absente en mode privé et si la piste active n'a pas de langue connue.</p>
   <div class="stagewrap">
     <section class="win" data-theme="dark" aria-label="Menu ouvert">
       <div class="tb">
@@ -111,7 +111,7 @@
   </div>
 
   <h2>3. Après le choix de la piste 2 : bascule sans redémarrer</h2>
-  <p class="lead">La vidéo ne s'interrompt pas ; la nouvelle piste prend le relais à l'instant courant (cible 150 ms, CS15). Un simple choix ne change pas la langue préférée : seul le bouton « Utiliser ... par défaut » le fait. Le changement est annoncé aux lecteurs d'écran (zone d'état).</p>
+  <p class="lead">La vidéo ne s'interrompt pas ; la nouvelle piste prend le relais à l'instant courant (cible 150 ms, CS15). Un simple choix ne change pas la langue préférée : seul le bouton « Utiliser English par défaut » le fait, et il mémorise la langue de la <strong>piste active</strong> (ici l'anglais). Le champ « Langue audio préférée » des préférences est l'autre geste explicite. Le changement est annoncé aux lecteurs d'écran (zone d'état).</p>
   <div class="stagewrap">
     <section class="win" data-theme="dark" aria-label="Menu ouvert, piste 2 choisie">
       <div class="tb">
@@ -144,7 +144,7 @@
             <span class="track-meta">AC-3 - 5.1 - 48 kHz</span>
           </li>
         </ul>
-        <div class="opt-row"><span class="btn compact">Utiliser Français par défaut</span></div>
+        <div class="opt-row"><span class="btn compact">Utiliser English par défaut</span></div>
         <p class="hint">Valable pour tous les fichiers ; aucun choix n'est retenu par fichier. Absent en mode privé.</p>
       </div>
       <div class="bar">
