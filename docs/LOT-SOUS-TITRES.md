@@ -50,11 +50,16 @@ Repris de la proposition de Sonnet-1 et **validé par l'utilisateur le 16/12/202
 - **Un seul bouton et un seul menu « Pistes »**, deux sections « Audio » et « Sous-titres », ouverts par le même raccourci (`Ctrl+Maj+A` proposé, aucune touche seule, D15). La section Sous-titres commence par une ligne « Désactivés ».
 - **Même présentation des lignes** que la maquette `docs/maquettes/pistes/pistes-fr.html` : indice, langue, titre assaini (C47), pastilles « Active », « Défaut », « Non prise en charge », ligne de métadonnées (format, origine). Menu ouvert **au-dessus de la barre** et lecture continue.
 - **Un seul modèle de liste de pistes** côté interface (`TrackInfo` est déjà commun, `message.rs:247`) et le composant de menu partagé (sous-lot P.3 de #6 ; T.4 le réutilise au lieu d'en écrire un second).
-- **Préférences** : une langue de sous-titres préférée est distincte de `audio_language` ; **même schéma de préférences en version 3** si les deux sont livrés ensemble (une seule incrémentation). Les réglages de style s'ajoutent à ce même schéma.
+- **Préférences** : la **langue de sous-titres préférée** (décision de l'utilisateur du 16/12/2026 : globale, jamais par fichier) est une clé `subtitle_language`, distincte de `audio_language` ; **même schéma de préférences en version 3** si les deux sont livrés ensemble (une seule incrémentation). Les réglages de style s'ajoutent à ce même schéma.
 
 **Pistes grisées** : comme P5 de #157, une piste « grisée » (PGS, codec inconnu, MKV compressé) reste **sélectionnable** ; la raison est dite par du texte (pas seulement par la couleur), le choix produit un avis traduit et la piste précédente reste active (CT19).
 
-**Langue de sous-titres préférée** : point **ouvert**, décision de l'utilisateur en attente ; ce document n'y touche pas.
+**Langue de sous-titres préférée** : **dans ce lot** (décision de l'utilisateur du 16/12/2026 : « globale, pas par fichier »), alignée sur la langue audio préférée de #157 (P3, P9, P12) :
+1. **Mémorisée** : une seule langue globale, clé `subtitle_language` des préférences v3 ; le choix de piste fichier par fichier n'est **pas** mémorisé.
+2. **Enregistrée par une action explicite seulement** : un bouton « Utiliser <langue de la piste active> par défaut » dans la section Sous-titres du menu, comme P9a de #157 ; choisir une piste dans la liste n'écrit rien.
+3. **À l'ouverture d'un fichier**, si une piste de sous-titres dans cette langue existe, elle est **proposée sans être activée** (comme le sous-titre du dossier, décision 2) : ligne mise en évidence dans le menu avec la mention « Langue préférée », aucun texte affiché tant que l'utilisateur ne l'a pas choisie.
+
+**Point à décider (conflit signalé, non tranché)** : la règle 3 donne un comportement **différent de l'audio** de #157, où la piste dans la langue préférée est **jouée d'office** à l'ouverture (P3). Pour les sous-titres, « proposée sans être activée » veut dire que la préférence ne fait **rien d'automatique** : l'utilisateur doit rouvrir le menu à chaque fichier, ce qui limite l'intérêt de mémoriser la langue. Le texte ci-dessous applique la règle 3 telle que validée (proposition, pas d'activation). Choix à faire par l'utilisateur : (a) proposition seule (état actuel du document), (b) activation d'office comme l'audio, (c) proposition par un avis discret avec un bouton « Activer » au moment de l'ouverture.
 
 Écarts : aucun sur le menu. La maquette de ce lot montre la section Audio en lecture seule, uniquement pour la composition ; son contenu relève de #6.
 
@@ -101,6 +106,12 @@ Chaque critère devient un test. Les noms de fichiers sont fictifs (`ZZ-TEST-*`,
 - **CT22** *(accessibilité)* GIVEN le menu et le panneau de style WHEN l'utilisateur navigue au clavier ou au lecteur d'écran THEN tout est atteignable, annoncé (rôle, état) et fermé par Échap, cibles d'au moins 44 px (56 px en contraste élevé), thèmes sombre, clair et contraste élevé.
 - **CT23** *(MKV : compression de piste, bornes de lecture)* GIVEN `ZZ-TEST-compresse.mkv` dont la piste de sous-titres déclare `ContentCompression` (zlib) WHEN elle est choisie THEN elle est **refusée** avec un avis traduit « piste compressée non prise en charge », sans décompression, la piste précédente reste active ; GIVEN une piste intégrée **tronquée** (fichier coupé au milieu d'un bloc) THEN les cues complètes déjà lues sont gardées, le reste est signalé « partiellement lu », sans panique ; GIVEN un bloc de sous-titres de **1 Mio** THEN il est ignoré (borne de 64 Kio par bloc dépassée), la lecture des blocs suivants continue et le total d'octets lus reste borné.
 - **CT24** *(piste intégrée corrompue)* GIVEN `ZZ-TEST-corrompu.mkv` dont la piste choisie contient des blocs aux tailles, durées ou horodatages incohérents, ou du texte invalide WHEN elle est choisie THEN une erreur typée ou une version « partiellement lue » (les blocs valides sont gardés), un message sans chemin ni extrait, la lecture continue, la piste précédente reste active, aucun plantage ; ce critère complète CT11, qui ne couvre que le fichier externe.
+
+**Langue de sous-titres préférée**
+
+- **CT25** *(enregistrement explicite)* GIVEN la piste de sous-titres active est l'anglaise (`eng`) et le mode privé inactif WHEN l'utilisateur clique « Utiliser English par défaut » THEN `preferences.toml` reçoit uniquement `subtitle_language = "eng"` (aucun autre champ modifié, ni nom, ni chemin, ni indice de piste) ; GIVEN qu'il choisit simplement une autre piste dans la liste THEN rien n'est écrit ; GIVEN le mode privé WHEN il clique THEN rien n'est écrit ; GIVEN une piste sans langue connue THEN le bouton n'est pas proposé.
+- **CT26** *(proposition à l'ouverture)* GIVEN `subtitle_language = "fra"` et `ZZ-TEST-sous-titres.mkv` avec pistes FR et EN WHEN le fichier s'ouvre THEN la piste FR est **proposée** (mention « Langue préférée » dans le menu) et **aucun sous-titre n'est affiché** tant qu'elle n'est pas choisie ; GIVEN un fichier sans piste dans cette langue THEN aucune proposition, aucun avis ; GIVEN deux pistes FR THEN seule la première est proposée. (Voir le point à décider ci-dessus.)
+- **CT27** *(erreurs : langue absente, préférence corrompue, étiquette invalide)* GIVEN `subtitle_language` dont la valeur est mal formée, inconnue ou différente de trois lettres a-z (par exemple `FR`, `fr-FR`, `"\u202e"`, 4 000 caractères) WHEN le lecteur démarre THEN la valeur « aucune préférence » s'applique, rien n'est proposé, le fichier n'est pas réécrit et aucun plantage ; GIVEN une piste dont l'étiquette de langue du conteneur est invalide ou vide (`und`, octets non ASCII) THEN elle n'est jamais proposée comme langue préférée et le bouton n'est pas offert pour elle ; GIVEN une préférence « fra » sans aucune piste FR THEN aucune proposition ni avis (CT26).
 
 ## Formats retenus (v1) et sécurité de l'analyse
 
@@ -150,6 +161,7 @@ Chaque sous-lot est petit, vérifié (build, tests, exécution réelle), puis co
 | **T.2b** | **SRT externe** affiché : choix par le sélecteur, composant dans la superposition, désactivation | CT2, CT4, CT5, CT11, CT13, CT17, CT21 | T.2a ; superposition de 2.8 |
 | **T.3** | **Style** réglable avec aperçu, mémorisé (réglage global) | CT6, CT7, CT9, CT10, CT22 | T.2b ; maquette validée le 16/12/2026 |
 | **T.4** | **Pistes intégrées** MKV (`S_TEXT/UTF8`) : section Sous-titres du menu « Pistes » commun avec #6 (grisées pour PGS), détection dans le dossier proposée | CT1, CT3, CT18, CT19, CT20, CT23, CT24 | T.2b ; livraison des paquets non vidéo par le démultiplexeur ; composant de menu de #6 (P.3) |
+| **T.4b** | **Langue de sous-titres préférée** : clé `subtitle_language` (schéma v3 commun avec #6), bouton explicite, proposition à l'ouverture (sans activation) | CT25, CT26, CT27 | T.4 ; schéma v3 de #6 (P.4) |
 | **T.5** | **WebVTT** et **tx3g** (MP4) | CT1, CT12 à CT16 (WebVTT, tx3g) | T.4 |
 | **T.6** | **ASS / SSA** sous-ensemble et « Respecter le style du fichier » | CT8, CT12 à CT16 (ASS) | T.4 |
 | **T.7 (plus tard)** | PGS / VobSub (option A) | cadrage séparé | validation de la couche wgpu |
@@ -164,7 +176,13 @@ Une donnée est stockée : les **réglages de style** (taille, couleur du texte,
 4. **Combien de temps** : jusqu'à la réinitialisation ou la suppression du dossier de données.
 5. **Comment l'effacer** : bouton « Réinitialiser » du panneau, effacement des données locales existant (`docs/DONNEES-LOCALES.md`) ; rien n'est écrit en mode privé.
 
-Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie par fichier, le texte des cues. Une éventuelle **langue de sous-titres préférée** serait une valeur globale ajoutée au même titre que celle de l'audio (décidée avec #6, schéma de préférences commun en version 3).
+Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie par fichier, le texte des cues. La **langue de sous-titres préférée** (clé `subtitle_language`, ajoutée au schéma v3 commun avec #6) est une deuxième donnée stockée par ce lot ; ses cinq questions :
+
+1. **Quelle donnée** : un code de langue ISO 639-2 en trois lettres minuscules (par exemple `fra`) ou « aucune ». Pas d'indice de piste, pas de nom ni de chemin de fichier, pas d'empreinte de fichier.
+2. **Pourquoi** : retrouver la langue voulue d'un fichier à l'autre (finalité unique : proposer la piste à l'ouverture).
+3. **Qui la voit** : l'utilisateur local. Jamais envoyée sur le réseau (C18), jamais journalisée, jamais transmise aux processus confinés.
+4. **Combien de temps** : jusqu'à la réinitialisation, un nouvel enregistrement explicite ou la suppression du dossier de données.
+5. **Comment l'effacer** : « Réinitialiser les réglages » (supprime `preferences.toml`, `docs/DONNEES-LOCALES.md`) ou suppression du fichier. Écrite uniquement hors mode privé et par le seul bouton explicite (CT25) ; valeur contrôlée (trois lettres a-z ou absente), aucun texte libre.
 
 ## Dépendances
 
@@ -196,4 +214,5 @@ L'utilisateur a tranché les six points :
 - La **vérification sur la poignée** (CT18) : comportement de `GetFinalPathNameByHandle` sur jonctions et partages réseau non essayé.
 - Les bornes **2 s, 64 Mio, 64 Kio par bloc** et le calcul de contraste contre le pire fond : propositions, non mesurées.
 - La **numérotation v6 puis v7** dépend de l'ordre de fusion réel de #157 et de ce lot.
+- La **proposition sans activation** de la langue préférée : jamais essayée ; son intérêt face à l'activation d'office de l'audio est un **point à décider** (voir « Alignement avec #6 »).
 - Aucun test, build ni CI n'a été exécuté : cette PR ne contient que de la documentation.
