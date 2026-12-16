@@ -107,7 +107,7 @@ Ordre : P.1, P.2, P.3, P.4, P.5 ; P.1 et P.2 ne changent pas l'écran.
 1. **Mémorisation (ex-question 2) : décidé, OUI à la langue globale seulement.** Aucune mémoire de la piste par fichier (Q4 confirmée). Deux versions d'une même langue (original, audiodescription) ne se distinguent donc pas à l'ouverture : la règle de la section 5 s'applique.
 2. **Écriture de la préférence (ex-question 3) : décidé, par le bouton explicite seulement** (« Utiliser ... par défaut »). Un choix manuel de piste n'écrit jamais rien (critère P9).
 3. **Menu commun audio et sous-titres (ex-question 4)** : relayé à Sonnet-2, qui aligne le lot #5 sur un menu « Pistes » commun (section 8).
-4. **Maquette (ex-question 1) : pas encore validée** par l'utilisateur. **Aucun code tant qu'elle ne l'est pas.**
+4. **Maquette (ex-question 1) : validée par l'utilisateur le 16/12/2026.** Le codage peut commencer par P.1 (sans écran), puis P.2 ; P.3 suit la maquette validée.
 
 ## 11. Non vérifié
 
