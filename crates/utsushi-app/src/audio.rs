@@ -105,6 +105,7 @@ const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
 pub trait AudioControl {
     fn set_paused(&mut self, paused: bool);
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
+    fn set_volume(&mut self, percent: i32);
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind>;
 }
 
@@ -184,6 +185,16 @@ pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>
             }
         }
         _ => {}
+    }
+}
+
+/// Applique le volume (0 à 100 pour cent) aux échantillons PCM déjà adaptés au format de sortie (2.13).
+fn apply_gain(samples: &mut [f32], volume_percent: i32) {
+    let gain = volume_percent.clamp(0, 100) as f32 / 100.0;
+    if gain != 1.0 {
+        for sample in samples {
+            *sample *= gain;
+        }
     }
 }
 
@@ -370,6 +381,8 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     scratch: Vec<f32>,
     blocks_received: u64,
     output_state: AudioOutputState,
+    /// Volume courant en pour cent, borné à [0, 100] ; conservé après un saut ou une pause (2.13).
+    volume: i32,
 }
 
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
@@ -444,6 +457,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             scratch: Vec::new(),
             blocks_received: 0,
             output_state: AudioOutputState::Pending,
+            volume: 100,
         }
     }
 
@@ -469,6 +483,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Règle le volume, borné à [0, 100] pour cent : les blocs PCM suivants sont mis à l'échelle (2.13).
+    pub fn set_volume(&mut self, percent: i32) {
+        self.volume = percent.clamp(0, 100);
     }
 
     /// Synchronise l'état pause/reprise de la sortie audio.
@@ -707,6 +726,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             let in_ch = block.format().channels();
             let out_ch = output.channels();
             adapt_channels(&resampled, in_ch, out_ch, &mut self.pending_pcm);
+            apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_release = Some((offset_bytes, frames));
             if !self.paused {
@@ -769,6 +789,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
         AudioPipeline::seek(self, target_us)
     }
 
+    fn set_volume(&mut self, percent: i32) {
+        AudioPipeline::set_volume(self, percent);
+    }
+
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         AudioPipeline::poll(self, file)
     }
@@ -786,6 +810,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O>
 enum AudioCmd {
     SetPaused(bool),
     Seek(i64),
+    SetVolume(i32),
     Stop,
 }
 
@@ -1153,6 +1178,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
                 pipeline.set_paused(p);
             }
             AudioCmd::Seek(target_us) => pending_seek = Some(target_us),
+            AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
             AudioCmd::Stop => return Ok(false),
         }
     }
@@ -1217,6 +1243,10 @@ impl AudioControl for AudioThread {
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
         let _ = self.cmd_tx.send(AudioCmd::Seek(target_us));
         Ok(())
+    }
+
+    fn set_volume(&mut self, percent: i32) {
+        let _ = self.cmd_tx.send(AudioCmd::SetVolume(percent));
     }
 
     fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
@@ -3080,5 +3110,127 @@ mod tests {
             clear_idx < play_idx && seek_idx < play_idx,
             "clear et seek doivent preceder play dans le meme lot, ordre observe : {ops:?}"
         );
+    }
+
+    struct RecordingOutput {
+        samples: Arc<Mutex<Vec<f32>>>,
+    }
+
+    impl AudioOutput for RecordingOutput {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u8 {
+            2
+        }
+
+        fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+            self.samples.lock().expect("samples").extend_from_slice(samples);
+            Ok(samples.len())
+        }
+
+        fn play(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+
+        fn clear(&mut self) {}
+        fn stop(&mut self) {}
+
+        fn is_device_lost(&self) -> bool {
+            false
+        }
+
+        fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+            Ok(false)
+        }
+    }
+
+    fn recording_pipeline(
+        events: impl IntoIterator<Item = ChildEvent>,
+        captured: &Arc<Mutex<Vec<f32>>>,
+    ) -> AudioPipeline<MockAudioPeer, MockRing, RecordingOutput> {
+        let peer = MockAudioPeer::new(events);
+        let samples = Arc::clone(captured);
+        AudioPipeline::from_parts_with_stop(
+            peer,
+            MockRing::new(),
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&samples) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+        )
+    }
+
+    fn block_ready(epoch: u32, offset_bytes: u32, frames: u32, pts_us: i64) -> ChildEvent {
+        ChildEvent::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us })
+    }
+
+    #[test]
+    fn given_volume_set_when_a_block_is_played_then_samples_are_scaled_and_bounds_hold() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
+        pipeline.set_volume(50);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.125), "50 % de 0.25 : {samples:?}");
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut silent = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
+        silent.set_volume(-10);
+        silent.poll(&file).expect("poll silencieux");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.0), "borne basse à 0 %");
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut full = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
+        full.set_volume(150);
+        full.poll(&file).expect("poll plein");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.25), "borne haute à 100 %");
+    }
+
+    #[test]
+    fn given_volume_set_when_seek_and_pause_happen_then_volume_is_kept() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
+        pipeline.set_volume(50);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("premier poll");
+        captured.lock().expect("samples").clear();
+
+        pipeline.seek(500_000).expect("seek");
+        pipeline.set_paused(true);
+        pipeline.poll(&file).expect("poll en pause");
+        assert!(captured.lock().expect("samples").is_empty(), "rien n'est poussé en pause");
+
+        pipeline.set_paused(false);
+        pipeline.child.events.push_back(block_ready(2, 0, 64, 500_000));
+        pipeline.poll(&file).expect("poll après reprise");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.125), "volume 50 % conservé après saut et pause : {samples:?}");
+    }
+
+    #[test]
+    fn given_a_volume_command_on_the_audio_thread_queue_when_drained_then_it_reaches_the_pipeline() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = recording_pipeline([ring_init(1), block_ready(1, 0, 64, 0)], &captured);
+        let (tx, rx) = mpsc::channel();
+        tx.send(AudioCmd::SetVolume(50)).expect("envoi");
+        assert!(drain_audio_cmds(&mut pipeline, &rx, &StopGate::new(), None).expect("drain"));
+        pipeline.poll(&dummy_file()).expect("poll");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| *s == 0.125), "commande SetVolume appliquée : {samples:?}");
     }
 }

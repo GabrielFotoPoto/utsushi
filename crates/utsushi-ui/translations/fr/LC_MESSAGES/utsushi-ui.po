@@ -91,6 +91,9 @@ msgstr "Débit : {} kb/s"
 msgid "Débit : -"
 msgstr "Débit : -"
 
+msgid "Volume {} %"
+msgstr "Volume {} %"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 

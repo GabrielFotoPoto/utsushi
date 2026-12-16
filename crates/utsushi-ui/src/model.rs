@@ -19,6 +19,8 @@ pub const END_GUARD_US: i64 = 100_000;
 /// Les deux sauts de plus que le pas de 5 s (D14 : fixes, sans réglage au lot 2).
 pub const MEDIUM_STEP_US: i64 = 30_000_000;
 pub const LONG_STEP_US: i64 = 300_000_000;
+/// Pas du volume à la molette et avec Ctrl+Haut / Ctrl+Bas (2.13), en points de pourcentage.
+pub const VOLUME_STEP: i32 = 5;
 /// Au plus ce nombre de caractères de la saisie refusée est recopié dans le message d'erreur.
 const GOTO_ECHO_CHARS: usize = 32;
 /// Deux clics espacés d'au plus ce délai forment un double clic (valeur courante de Windows : 500 ms).
@@ -108,6 +110,8 @@ pub enum Effect {
     /// Démarre ou arrête le sondage du débit vidéo, une fois par seconde (2.16, C74) ; `bool` est le nouvel état
     /// (montré ou non). Désactivé : aucun coût, le programme ne sonde plus.
     ToggleBitrate(bool),
+    /// Volume réglé, en pour cent de 0 à 100 (2.13) : le programme le transmet au moteur et au pipeline audio.
+    Volume(i32),
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -224,6 +228,8 @@ pub struct Model {
     /// Le choix de l'action de fin est ouvert en ligne sous la barre, avec sa sélection (maquette 3d).
     end_choice_open: bool,
     end_choice_index: usize,
+    /// Volume de la session, en pour cent ; jamais enregistré d'un lancement à l'autre (2.13).
+    volume: i32,
 }
 
 impl Model {
@@ -255,6 +261,7 @@ impl Model {
             end_action: EndAction::Nothing,
             end_choice_open: false,
             end_choice_index: 0,
+            volume: 100,
         }
     }
 
@@ -302,6 +309,11 @@ impl Model {
     /// L'indicateur de débit est montré (2.16, C74).
     pub fn is_bitrate_shown(&self) -> bool {
         self.bitrate_shown
+    }
+
+    /// Volume courant, de 0 à 100 pour cent (2.13).
+    pub fn volume(&self) -> i32 {
+        self.volume
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -580,6 +592,8 @@ impl Model {
                     Vec::new()
                 }
             }
+            ActionId::VolumeUp => self.change_volume(VOLUME_STEP),
+            ActionId::VolumeDown => self.change_volume(-VOLUME_STEP),
             ActionId::ExitMinimal => {
                 self.minimal = false;
                 Vec::new()
@@ -918,6 +932,16 @@ impl Model {
         effects
     }
 
+    /// Volume borné à [0, 100] : l'OSD dit la valeur retenue, y compris à la borne. Sans vidéo ou sous un panneau,
+    /// rien ne change. Le modèle ignore les pistes audio : le moteur seul décide de lancer le fils son.
+    fn change_volume(&mut self, delta: i32) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        self.volume = (self.volume + delta).clamp(0, 100);
+        vec![Effect::Volume(self.volume), Effect::Osd(OsdMessage::Volume { percent: self.volume })]
+    }
+
     fn seek_to(&mut self, target_us: i64) -> Vec<Effect> {
         if !self.video_interactive() {
             return Vec::new();
@@ -1107,28 +1131,31 @@ mod tests {
         for modifiers in [Modifiers::CTRL, Modifiers::ALT] {
             assert!(m.handle(Input::Gesture(Gesture::WheelForward, modifiers), t(0)).is_empty());
         }
-        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(1))), [35_000_000]);
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward, shift), t(1))), [35_000_000]);
     }
 
     #[test]
     fn given_the_wheel_when_turned_then_the_position_moves_by_5_seconds_and_stays_within_bounds() {
         let mut m = playing_model();
         m.position(30_000_000, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(0))), [35_000_000]);
-        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelBackward), t(1))), [30_000_000]);
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward, shift), t(0))), [35_000_000]);
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward, shift), t(1))), [30_000_000]);
         m.position(2_000_000, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelBackward), t(2))), [0]);
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelBackward, shift), t(2))), [0]);
         m.position(DURATION, m.seek_serial());
-        assert_eq!(seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(3))), [DURATION - END_GUARD_US]);
+        assert_eq!(seeks(&m.handle(Input::Gesture(Gesture::WheelForward, shift), t(3))), [DURATION - END_GUARD_US]);
     }
 
     #[test]
     fn given_20_notches_in_a_burst_when_turned_then_targets_accumulate_before_the_engine_answers() {
         let mut m = playing_model();
         m.position(0, m.seek_serial());
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
         let mut last = Vec::new();
         for notch in 0..20 {
-            last = seeks(&m.handle(Input::gesture(Gesture::WheelForward), t(notch * 5)));
+            last = seeks(&m.handle(Input::Gesture(Gesture::WheelForward, shift), t(notch * 5)));
         }
         assert_eq!(last, [(20 * STEP_US).min(DURATION - END_GUARD_US)]);
     }
@@ -1136,7 +1163,8 @@ mod tests {
     #[test]
     fn given_a_stale_position_when_a_seek_is_pending_then_it_is_ignored() {
         let mut m = playing_model();
-        let effects = m.handle(Input::gesture(Gesture::WheelForward), t(0));
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        let effects = m.handle(Input::Gesture(Gesture::WheelForward, shift), t(0));
         let Effect::Seek { serial, .. } = effects[0] else { panic!("seek attendu") };
         m.position(1_000_000, serial.wrapping_sub(1));
         assert_eq!(m.position_us(), STEP_US, "position d'avant le seek ignorée");
@@ -1146,7 +1174,14 @@ mod tests {
 
     #[test]
     fn given_no_file_an_error_or_the_preferences_panel_when_clicked_or_scrolled_then_nothing_happens() {
-        let gestures = [Gesture::Click, Gesture::DoubleClick, Gesture::WheelForward, Gesture::WheelBackward];
+        let gestures = [
+            Gesture::Click,
+            Gesture::DoubleClick,
+            Gesture::WheelForward,
+            Gesture::WheelBackward,
+            Gesture::WheelRight,
+            Gesture::WheelLeft,
+        ];
         let mut empty = model();
         let mut opening = model();
         opening.opening();
@@ -1845,9 +1880,10 @@ mod tests {
 
     #[test]
     fn given_a_video_when_forward_is_asked_by_key_wheel_or_button_then_the_osd_says_plus_5_seconds_after_the_seek() {
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
         for effects in [
             playing_model().handle(key(KeyCode::Right), t(0)),
-            playing_model().handle(Input::gesture(Gesture::WheelForward), t(0)),
+            playing_model().handle(Input::Gesture(Gesture::WheelForward, shift), t(0)),
             playing_model().perform(ActionId::Forward),
         ] {
             let messages = osds(&effects);
@@ -1927,5 +1963,105 @@ mod tests {
         let mut m = playing_model();
         m.perform(ActionId::Preferences);
         assert_eq!(m.perform(ActionId::StepFrame), []);
+    }
+
+    // --- 2.13 (sous-partie) : molette pour le volume, Maj+molette et molette horizontale pour le saut ---
+
+    fn shift_modifiers() -> Modifiers {
+        Modifiers { ctrl: false, alt: false, shift: true }
+    }
+
+    #[test]
+    fn given_a_playing_video_when_wheel_turns_one_notch_then_volume_moves_by_5_percent_with_osd() {
+        let mut m = playing_model();
+        assert_eq!(m.volume(), 100, "volume par défaut : 100 %");
+        for _ in 0..4 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        }
+        assert_eq!(m.volume(), 80);
+        let up = m.handle(Input::gesture(Gesture::WheelForward), t(1));
+        assert_eq!(up, [Effect::Volume(85), Effect::Osd(OsdMessage::Volume { percent: 85 })]);
+        let down = m.handle(Input::gesture(Gesture::WheelBackward), t(2));
+        assert_eq!(down, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
+    }
+
+    #[test]
+    fn given_volume_at_a_bound_when_a_notch_goes_further_then_it_stays_at_the_bound_without_error() {
+        let mut m = playing_model();
+        for _ in 0..25 {
+            assert!(m.handle(Input::gesture(Gesture::WheelForward), t(0)).contains(&Effect::Volume(100)));
+        }
+        assert_eq!(m.volume(), 100);
+        assert_eq!(
+            m.handle(Input::gesture(Gesture::WheelForward), t(1)),
+            [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })],
+            "borne haute : pas de dépassement, pas d'erreur"
+        );
+        for _ in 0..25 {
+            m.handle(Input::gesture(Gesture::WheelBackward), t(2));
+        }
+        assert_eq!(m.volume(), 0);
+        assert_eq!(
+            m.handle(Input::gesture(Gesture::WheelBackward), t(3)),
+            [Effect::Volume(0), Effect::Osd(OsdMessage::Volume { percent: 0 })],
+            "borne basse : pas de dépassement, pas d'erreur"
+        );
+        assert!(m.error().is_none());
+    }
+
+    #[test]
+    fn given_a_playing_video_when_shift_wheel_turns_then_it_seeks_5_seconds_and_keeps_volume() {
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        let forward = m.handle(Input::Gesture(Gesture::WheelForward, shift_modifiers()), t(0));
+        assert_eq!(seeks(&forward), [35_000_000]);
+        assert_eq!(osds(&forward), [OsdMessage::Skip { seconds: 5 }]);
+        let backward = m.handle(Input::Gesture(Gesture::WheelBackward, shift_modifiers()), t(1));
+        assert_eq!(seeks(&backward), [30_000_000]);
+        assert_eq!(osds(&backward), [OsdMessage::Skip { seconds: -5 }]);
+        assert_eq!(m.volume(), 100, "Maj+molette ne touche pas au volume");
+    }
+
+    #[test]
+    fn given_a_horizontal_wheel_event_when_it_arrives_then_it_seeks_5_seconds_like_shift_wheel() {
+        let mut m = playing_model();
+        m.position(30_000_000, m.seek_serial());
+        let forward = m.handle(Input::gesture(Gesture::WheelRight), t(0));
+        assert_eq!(seeks(&forward), [35_000_000]);
+        assert_eq!(osds(&forward), [OsdMessage::Skip { seconds: 5 }]);
+        let backward = m.handle(Input::gesture(Gesture::WheelLeft), t(1));
+        assert_eq!(seeks(&backward), [30_000_000]);
+        assert_eq!(osds(&backward), [OsdMessage::Skip { seconds: -5 }]);
+        assert_eq!(m.volume(), 100);
+    }
+
+    #[test]
+    fn given_a_video_model_when_wheel_turns_then_it_always_emits_volume_and_osd_without_knowing_audio_tracks() {
+        // Le modèle ne connaît pas les pistes : une vidéo sans son suit le même chemin et l'OSD montre la valeur.
+        // Aucun effet n'ouvre de processus son : seul le moteur, qui lance le fils audio sur piste audio, décide.
+        let mut m = playing_model();
+        let effects = m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        assert_eq!(effects, [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })]);
+        assert!(effects.iter().all(|e| matches!(e, Effect::Volume(_) | Effect::Osd(_))));
+    }
+
+    #[test]
+    fn given_volume_set_when_a_seek_or_a_pause_happens_then_volume_is_kept() {
+        let mut m = playing_model();
+        m.handle(Input::gesture(Gesture::WheelBackward), t(0));
+        m.handle(Input::gesture(Gesture::WheelBackward), t(1));
+        assert_eq!(m.volume(), 90);
+        m.handle(Input::Gesture(Gesture::WheelForward, shift_modifiers()), t(2));
+        assert_eq!(m.volume(), 90);
+        m.handle(Input::gesture(Gesture::WheelRight), t(3));
+        assert_eq!(m.volume(), 90);
+        m.perform(ActionId::PlayPause);
+        assert_eq!(m.volume(), 90);
+        m.perform(ActionId::PlayPause);
+        assert_eq!(m.volume(), 90);
+        assert_eq!(
+            m.handle(Input::gesture(Gesture::WheelBackward), t(4)),
+            [Effect::Volume(85), Effect::Osd(OsdMessage::Volume { percent: 85 })]
+        );
     }
 }

@@ -94,6 +94,8 @@ pub enum Command {
     /// Vitesse de lecture demandée, en pour cent (2.11). Le moteur la ramène à 25 - 400 puis, si le décodeur ne la
     /// tient pas, à la vitesse mesurée ([`Event::Limited`]).
     Rate(i32),
+    /// Volume de la sortie audio, en pour cent de 0 à 100 (2.13). Sans piste audio, la valeur est retenue sans rien lancer.
+    Volume(i32),
     /// Fermer le fichier (sans erreur).
     Close,
     /// Demande le débit vidéo courant (2.16, C74) : répond par [`Event::Bitrate`]. Sans effet hors lecture.
@@ -117,6 +119,7 @@ impl std::fmt::Debug for Command {
             }
             Self::SetColor(color) => f.debug_tuple("SetColor").field(color).finish(),
             Self::Rate(rate) => f.debug_tuple("Rate").field(rate).finish(),
+            Self::Volume(percent) => f.debug_tuple("Volume").field(percent).finish(),
             Self::Close => f.write_str("Close"),
             Self::Stats => f.write_str("Stats"),
             Self::Shutdown => f.write_str("Shutdown"),
@@ -447,12 +450,24 @@ struct Worker {
     phase: Phase,
     serial: u32,
     origin: Instant,
+    /// Volume de la session, en pour cent ; transmis au pipeline audio de chaque fichier (2.13).
+    volume: i32,
 }
 
 impl Worker {
     fn new(config: EngineConfig, sink: Sink, supervisor: std::sync::Arc<Supervisor>) -> Worker {
         let size = config.window.map_or((1280, 720), |w| (w.width, w.height));
-        Worker { config, sink, supervisor, renderer: None, size, phase: Phase::Idle, serial: 0, origin: Instant::now() }
+        Worker {
+            config,
+            sink,
+            supervisor,
+            renderer: None,
+            size,
+            phase: Phase::Idle,
+            serial: 0,
+            origin: Instant::now(),
+            volume: 100,
+        }
     }
 
     fn run(mut self, inbox: &Receiver<Command>) {
@@ -515,6 +530,13 @@ impl Worker {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.requested_rate = percent.clamp(25, 400);
                     play.pacer.set_rate_percent(play.requested_rate as u32);
+                }
+            }
+            Command::Volume(percent) => {
+                let volume = percent.clamp(0, 100);
+                self.volume = volume;
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.set_volume(volume);
                 }
             }
             Command::Seek { target_us, serial } => {
@@ -622,7 +644,7 @@ impl Worker {
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
-        let audio = if has_audio_track {
+        let mut audio = if has_audio_track {
             match AudioThread::spawn(
                 std::sync::Arc::clone(&self.supervisor),
                 self.config.audio_exe.clone(),
@@ -640,6 +662,9 @@ impl Worker {
         } else {
             None
         };
+        if let Some(driver) = audio.as_mut() {
+            driver.set_volume(self.volume);
+        }
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
@@ -1130,6 +1155,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
+    /// Applique le volume au pipeline audio s'il existe : sans piste audio, rien n'est lancé ni créé (2.13).
+    fn set_volume(&mut self, percent: i32) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_volume(percent);
+        }
+    }
+
     /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
     /// déjà l'image suivante, elle est consommée tout de suite (et un premier `Step` fige le décodeur pour qu'il ne
     /// remplisse plus le pool en pause) ; sinon un `Step` demande au décodeur de livrer l'image suivante. Jamais de
@@ -1372,6 +1404,7 @@ mod debug_tests {
         );
         assert!(shown.contains("Open") && shown.contains('7'), "le reste de la commande reste lisible : {shown}");
         assert_eq!(format!("{:?}", Command::Pause), "Pause");
+        assert_eq!(format!("{:?}", Command::Volume(50)), "Volume(50)");
     }
 
     fn resize(width: u32, height: u32) -> Command {
@@ -2836,6 +2869,8 @@ mod son_s3_tests {
             Box::new(move |ev| events.lock().expect("ev").push(ev))
         };
 
+        play.set_volume(50);
+        assert!(play.audio.is_none(), "régler le volume ne lance aucun pipeline audio sans piste son");
         play.step_once(&mut renderer, &sink, 3, Instant::now(), Duration::ZERO).expect("image initiale");
         play.request_pause();
         play.request_seek(1_500_000, &mut renderer).expect("seek sans audio");
