@@ -154,3 +154,88 @@ fn critere_4_killed_audio_child_does_not_stop_video_in_real_engine() {
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
+
+/// Critere 2 (PR A) : GIVEN un MP4 H.264+AAC fictif de plus de 256 Kio, decode et audio actifs
+/// WHEN saut avant +30 s puis arriere -20 s
+/// THEN 0 AudioNotice, utsushi-audio vivant, video intacte et 0 orphelin a la fermeture.
+#[test]
+#[ignore = "exige un GPU, ffmpeg et les fils construits (scripts/verify.ps1)"]
+fn critere_2_mp4_over_256k_seek_forward_and_backward_keeps_audio_alive() {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("ZZ-TEST-son-saut-256k-{}.mp4", std::process::id()));
+    let _cleanup = RemoveOnDrop(path.clone());
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=10:duration=45",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.01*sin(2*PI*440*t)|0.01*sin(2*PI*440*t):s=48000:d=45:c=stereo",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-b:v",
+            "80k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            "-map_metadata",
+            "-1",
+        ])
+        .arg(&path)
+        .status()
+        .expect("execution de ffmpeg pour generer le MP4 fictif > 256 Kio");
+    assert!(status.success(), "ffmpeg a echoue : {status:?}");
+    let size = std::fs::metadata(&path).expect("metadonnees MP4 fictif").len();
+    assert!(size > 256 * 1024, "le MP4 fictif doit depasser 256 Kio, taille={size}");
+
+    let mut harness = Harness::new();
+    harness.open(&path);
+    let started = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(is_started(started.last().expect("evenement")), "lecture non demarree : {started:?}");
+
+    let initial = harness.collect(Duration::from_millis(600));
+    assert!(audio_notices(&initial).is_empty(), "aucun AudioNotice initial attendu : {initial:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit etre actif avant les sauts");
+
+    // Saut avant +30 s.
+    harness.seek(30_000_000);
+    let after_fwd = harness.collect(Duration::from_millis(1200));
+    assert!(audio_notices(&after_fwd).is_empty(), "AudioNotice apres saut +30 s : {after_fwd:?}");
+    assert!(failure_kind(&after_fwd).is_none(), "echec video apres saut +30 s : {after_fwd:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit rester vivant apres saut +30 s");
+    assert!(!positions(&after_fwd).is_empty(), "video doit avancer apres saut +30 s");
+
+    // Saut arriere -20 s (vers 10 s).
+    harness.seek(10_000_000);
+    let after_back = harness.collect(Duration::from_millis(1200));
+    assert!(audio_notices(&after_back).is_empty(), "AudioNotice apres saut -20 s : {after_back:?}");
+    assert!(failure_kind(&after_back).is_none(), "echec video apres saut -20 s : {after_back:?}");
+    assert_eq!(audio_children().len(), 1, "utsushi-audio doit rester vivant apres saut -20 s");
+    assert!(!positions(&after_back).is_empty(), "video doit avancer apres saut -20 s");
+
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(audio_children().is_empty());
+}

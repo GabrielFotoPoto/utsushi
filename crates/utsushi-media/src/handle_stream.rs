@@ -32,10 +32,13 @@ use crate::error::{Fail, Stage};
 #[derive(Debug)]
 pub struct OwnedFile(HANDLE);
 
-// SAFETY : une poignée est un identifiant d'objet noyau, utilisable depuis tout fil ; on ne lit qu'avec un
-// décalage explicite (`ReadFile` + `OVERLAPPED`), donc aucun état de position partagé n'est modifié.
+// SAFETY : une poignee est un identifiant d'objet noyau, utilisable depuis tout fil ; `read_at` fournit
+// toujours un decalage explicite (`ReadFile` + `OVERLAPPED`), donc aucune lecture de `OwnedFile` ne depend
+// de `CurrentByteOffset`. En revanche `ReadFile` + `OVERLAPPED` sur poignee synchrone met quand meme a jour
+// `CurrentByteOffset` du `FILE_OBJECT` : chaque processus fils doit recevoir son propre `FILE_OBJECT`
+// independant (via `ReOpenFile` dans `utsushi-process`).
 unsafe impl Send for OwnedFile {}
-// SAFETY : voir ci-dessus, aucune lecture ne dépend d'un état partagé.
+// SAFETY : voir ci-dessus, aucune lecture de `OwnedFile` ne depend de `CurrentByteOffset`.
 unsafe impl Sync for OwnedFile {}
 
 impl OwnedFile {
@@ -63,7 +66,8 @@ impl OwnedFile {
         Ok(size as u64)
     }
 
-    /// Lit à un décalage absolu (pas de position partagée dans le noyau : plusieurs flux possibles).
+    /// Lit a un decalage absolu explicite (`ReadFile` + `OVERLAPPED` : met a jour `CurrentByteOffset` du
+    /// `FILE_OBJECT`, mais nos lectures ne s'en servent pas ; plusieurs flux sur ce `OwnedFile` restent possibles).
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> windows::core::Result<u32> {
         let mut overlapped = OVERLAPPED::default();
         overlapped.Anonymous.Anonymous.Offset = offset as u32;

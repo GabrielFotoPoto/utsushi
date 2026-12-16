@@ -629,3 +629,28 @@ fn lanceur_refuse_ring_handle_dans_spec_args() {
         );
     }
 }
+
+/// GIVEN une poignee non disque (tube OS duplex) passee au fils audio dans Open
+/// WHEN le fils audio demarre
+/// THEN il la refuse proprement (`ErrorCode::OpenFailed`) sans lire sur le tube.
+#[test]
+fn given_non_disk_handle_when_audio_child_starts_then_refused_cleanly_without_read() {
+    let staged = StagedExe::stage_audio("non-disk");
+    let (mut child, _reader, _expected_handle) = spawn_audio(staged.path(), &[]);
+    let (parent_end, child_end) = utsushi_process::create_duplex_pipe().expect("paire de tubes OS");
+
+    match child.next_event(WAIT) {
+        Some(Event::Message(Message::Hello { role: Role::Audio })) => {}
+        other => panic!("Hello(Audio) attendu, recu {other:?}"),
+    }
+
+    child.open_pipe_duplex(&child_end, 1, 0).expect("envoi Open avec poignee de tube non disque");
+    drop(child_end);
+
+    match child.next_event(WAIT) {
+        Some(Event::Failed(Failure::Reported(utsushi_ipc::ErrorCode::OpenFailed))) => {}
+        other => panic!("refus propre OpenFailed attendu, recu {other:?}"),
+    }
+    child.stop();
+    drop(parent_end);
+}

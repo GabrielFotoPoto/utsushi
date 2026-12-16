@@ -4,7 +4,6 @@
 //! 4 confinement AppContainer `utsushi.audio` ou politiques STRICT absents (aucun repli, CS3).
 #![allow(unsafe_code)]
 
-use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
@@ -14,7 +13,6 @@ use utsushi_ipc::limits::MAX_AUDIO_RING_BYTES;
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Role, read_message, write_message};
 use utsushi_process::{AppContainerProfile, Policies, child_side};
 use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
-use windows::Win32::Storage::FileSystem::GetFileSizeEx;
 use windows::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
 
 use crate::decode::AudioDecoderSession;
@@ -129,10 +127,12 @@ pub fn run() -> ExitCode {
         _ => return ExitCode::from(2),
     };
 
-    if !is_readable_file_handle(file_handle) {
+    // Adopte la poignee de fichier disque en lecture seule via le point de verite unique `take_handed_file`
+    // (refuse 0, usize::MAX, stdin/stdout/stderr, objets non disque et toute seconde prise).
+    let Ok(file) = child_side::take_handed_file(file_handle) else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::OpenFailed });
         return ExitCode::from(3);
-    }
+    };
 
     // 3. Mappage en écriture de la section PCM anonyme créée et accordée par le principal.
     let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
@@ -145,9 +145,6 @@ pub fn run() -> ExitCode {
     };
 
     // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou MFT AAC <= 2 ch) sur la poignée RO.
-    // SAFETY : `file_handle` est une poignée de fichier RO dupliquée pour ce processus dans `Open`,
-    // validée par `is_readable_file_handle` ci-dessus ; `File` en prend possession une seule fois.
-    let file = unsafe { File::from_raw_handle(file_handle as usize as *mut _) };
     let mut session = match AudioDecoderSession::open(file, start_us) {
         Ok(s) => s,
         Err(code) => {
@@ -286,10 +283,10 @@ fn run_synth_hook() -> ExitCode {
         Ok(Some(Message::Open { epoch, file_handle, start_us })) => (epoch, file_handle, start_us),
         _ => return ExitCode::from(2),
     };
-    if !is_readable_file_handle(file_handle) {
+    let Ok(_file) = child_side::take_handed_file(file_handle) else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::OpenFailed });
         return ExitCode::from(3);
-    }
+    };
     let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
@@ -403,12 +400,6 @@ fn fill_sine_440(buf: &mut [f32], block_idx: u32) {
         buf[idx] = v;
         buf[idx + 1] = v;
     }
-}
-
-fn is_readable_file_handle(raw: u64) -> bool {
-    let mut size: i64 = 0;
-    // SAFETY : `raw` provient de `Open::file_handle`, dupliqué en lecture seule dans ce fils.
-    unsafe { GetFileSizeEx(HANDLE(raw as usize as *mut _), &mut size).is_ok() }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -699,5 +690,21 @@ mod tests {
         assert_eq!(parse_ring_args_from(["--ring-handle=42", "--ring-bytes", "65536"]), None);
         assert_eq!(parse_ring_args_from(["--ring-handle", "128", "--ring-bytes=65536"]), None);
         assert_eq!(parse_ring_args_from(["--ring-handle", "128"]), None);
+    }
+
+    #[test]
+    fn take_handed_file_refuse_les_poignees_stdio_et_invalides() {
+        use std::io;
+        use std::os::windows::io::AsRawHandle;
+        use utsushi_process::child_side;
+        for raw in [
+            0u64,
+            u64::MAX,
+            io::stdin().as_raw_handle() as usize as u64,
+            io::stdout().as_raw_handle() as usize as u64,
+            io::stderr().as_raw_handle() as usize as u64,
+        ] {
+            assert!(child_side::take_handed_file(raw).is_err(), "poignee {raw:#x} doit etre refusee");
+        }
     }
 }
