@@ -11,7 +11,7 @@ mod commun;
 
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -617,6 +617,19 @@ fn spawn_confined_bridge(staged: &StagedDecodeBin, luid: u64, hevc_store_dir: Op
     child
 }
 
+fn open_confined_packet_pipe(
+    staged: &StagedDecodeBin,
+    luid: u64,
+    hevc_store_dir: Option<&PathBuf>,
+) -> (Child, utsushi_process::DuplexPipeWriter) {
+    let (producer_end, decode_end) = utsushi_process::create_duplex_pipe().expect("create_duplex_pipe");
+    let (_, pipe_writer) = producer_end.split().expect("split producer pipe");
+    let mut child = spawn_confined_bridge(staged, luid, hevc_store_dir);
+    child.open_pipe_duplex(&decode_end, 1, 0).expect("open_pipe_duplex");
+    drop(decode_end);
+    (child, pipe_writer)
+}
+
 fn next_message(child: &mut Child) -> Message {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -673,11 +686,7 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
     let handles_before = current_handle_count();
 
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         // Producteur de paquets v1 dans un thread dédié :
         // - Époque 1 : 20 premières images, puis 20 suivantes sur signal 1 pour Step 2
@@ -919,11 +928,7 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
     let handles_before = current_handle_count();
 
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 HEVC");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, Some(&hevc_pkg.install_dir));
-        child.open(&pipe_read_file, 1, 0).expect("Open HEVC");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, Some(&hevc_pkg.install_dir));
 
         let (sig_tx, sig_rx) = std::sync::mpsc::channel::<u32>();
         let priv_bytes = track.codec_private.clone();
@@ -1144,11 +1149,7 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
 
     // Cas 1 : version de canal v1 != 1 (v2) -> erreur typée et arrêt propre.
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe hostile v2");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         let mut bad_ver = Vec::new();
         bad_ver.extend_from_slice(&8u32.to_le_bytes());
@@ -1167,11 +1168,7 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
 
     // Cas 2 : longueur NALU dépassant le paquet après StreamInit -> CorruptMedia.
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe hostile nalu");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
         write_packet_message(
@@ -1226,12 +1223,8 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
 
     // Cas 3 : --hevc-store-dir pointant hors WindowsApps sur un flux HEVC -> refusé sans chargement hors WindowsApps.
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe hostile hevc dir");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
         let fake_dir = PathBuf::from(r"C:\Windows\Temp");
-        let mut child = spawn_confined_bridge(&staged, luid, Some(&fake_dir));
-        child.open(&pipe_read_file, 1, 0).expect("Open HEVC fake dir");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, Some(&fake_dir));
 
         write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
         write_packet_message(
@@ -1287,11 +1280,7 @@ fn cf2d2_1_given_confined_packet_ipc_in_step_pause_when_queue_saturates_then_imm
     let staged = StagedDecodeBin::stage("step-saturation");
     let _ = shared_supervisor();
 
-    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 saturation");
-    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-    let mut child = spawn_confined_bridge(&staged, luid, None);
-    child.open(&pipe_read_file, 1, 0).expect("Open");
-    drop(pipe_read_file);
+    let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
     let (flood_tx, flood_rx) = std::sync::mpsc::channel::<()>();
     let priv_bytes = track.codec_private.clone();
@@ -1389,11 +1378,7 @@ fn cf2d2_1_given_stream_init_before_seek_v3_when_bridged_then_buffered_and_resum
     let staged = StagedDecodeBin::stage("stream-init-before-seek");
     let _ = shared_supervisor();
 
-    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 order");
-    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-    let mut child = spawn_confined_bridge(&staged, luid, None);
-    child.open(&pipe_read_file, 1, 0).expect("Open");
-    drop(pipe_read_file);
+    let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
     let (send_e2_tx, send_e2_rx) = std::sync::mpsc::channel::<()>();
     let (e2_sent_tx, e2_sent_rx) = std::sync::mpsc::channel::<()>();
@@ -1500,11 +1485,7 @@ fn cf2d2_2_given_hostile_future_epoch_without_seek_when_bridged_then_corrupt_med
     let staged = StagedDecodeBin::stage("hostile-future-epoch");
     let _ = shared_supervisor();
 
-    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 future epoch");
-    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-    let mut child = spawn_confined_bridge(&staged, luid, None);
-    child.open(&pipe_read_file, 1, 0).expect("Open");
-    drop(pipe_read_file);
+    let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
     let (send_tx, send_rx) = std::sync::mpsc::channel::<()>();
     let priv_bytes = track.codec_private.clone();
@@ -1679,11 +1660,7 @@ fn cf2d2_2_given_silent_v1_producer_in_confined_packet_ipc_when_awaiting_packets
     // sans remplir la file ni fermer le tube. Le pont doit clore en erreur dans un délai borné (< 10 s,
     // bien avant le watchdog NoFrame de 20 s du principal) et fermer le tube côté producteur.
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 silent mid-stream");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         let priv_bytes = track.codec_private.clone();
         let samples = track.samples.clone();
@@ -1754,11 +1731,7 @@ fn cf2d2_2_given_silent_v1_producer_in_confined_packet_ipc_when_awaiting_packets
 
     // Cas 2 : le producteur ouvre le tube v1 et n'envoie rien (silence avant init).
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 silent before init");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         // Couvre `PACKET_INIT_IDLE_TIMEOUT` (12 s, > budget probe 10 s et < NoFrame 20 s).
         let deadline = Instant::now() + Duration::from_secs(16);
@@ -1816,11 +1789,7 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
 
     // Sous-cas 1 : tous les slots GPU sont retenus (aucun FrameRelease).
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 held slots");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
         write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
@@ -1862,11 +1831,7 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
 
     // Sous-cas 2 : en pause Step (budget == 0).
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 step pause");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
         write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
@@ -1931,11 +1896,7 @@ fn cf2d2_2_given_future_epoch_in_held_slots_step_pause_and_after_eos_when_bridge
 
     // Sous-cas 3 : après EOS.
     {
-        let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 after eos");
-        let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-        let mut child = spawn_confined_bridge(&staged, luid, None);
-        child.open(&pipe_read_file, 1, 0).expect("Open");
-        drop(pipe_read_file);
+        let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
         write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
         write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
@@ -2004,11 +1965,7 @@ fn cf2d2_2_given_deferred_stream_init_when_64_more_packets_sent_then_limit_excee
         })
     };
 
-    let (pipe_reader, mut pipe_writer) = std::io::pipe().expect("pipe v1 deferred accounting");
-    let pipe_read_file = File::from(OwnedHandle::from(pipe_reader));
-    let mut child = spawn_confined_bridge(&staged, luid, None);
-    child.open(&pipe_read_file, 1, 0).expect("Open");
-    drop(pipe_read_file);
+    let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
     write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
     write_packet_message(&mut pipe_writer, &make_init(1)).unwrap();
