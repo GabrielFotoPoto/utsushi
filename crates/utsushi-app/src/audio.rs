@@ -864,6 +864,31 @@ impl AudioThread {
         )
     }
 
+    /// Comme [`Self::spawn`], en injectant un echec de reouverture sur **ce pilote uniquement**
+    /// (sans etat global : sur en execution parallele, reserve aux tests sous `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn spawn_with_reopen_failure(
+        supervisor: Arc<Supervisor>,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+    ) -> Result<Self, ErrorKind> {
+        let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
+        let stop_gate = Arc::new(StopGate::new());
+        let output_stop = Arc::clone(&stop_gate);
+        Self::spawn_inner_with_reopen(
+            cloned_file,
+            start_us,
+            paused,
+            stop_gate,
+            Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
+            move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure")),
+        )
+    }
+
     /// Lance le fil audio dédié à partir de composants déjà construits (utile aux tests).
     pub fn spawn_from_parts<A, R, O>(
         child: A,
@@ -941,6 +966,25 @@ impl AudioThread {
         O: AudioOutput + 'static,
         F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
     {
+        Self::spawn_inner_with_reopen(file, start_us, paused, stop_gate, open_output, starter, reopen_audio_file)
+    }
+
+    fn spawn_inner_with_reopen<A, R, O, F, G>(
+        file: File,
+        start_us: i64,
+        paused: bool,
+        stop_gate: Arc<StopGate>,
+        open_output: OpenOutputFn<O>,
+        starter: F,
+        reopen: G,
+    ) -> Result<Self, ErrorKind>
+    where
+        A: AudioPeer + Send + 'static,
+        R: AudioRing + Send + 'static,
+        O: AudioOutput + 'static,
+        F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
+        G: FnOnce(&File) -> io::Result<File> + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
         let finished_flag = Arc::new(AtomicBool::new(false));
@@ -959,12 +1003,13 @@ impl AudioThread {
                     let notice_tx = notice_tx;
                     let open_output = open_output;
                     let starter = starter;
+                    let reopen = reopen;
                     if thread_stop.is_stopped() {
                         return;
                     }
                     // Prepare le `FILE_OBJECT` independant avant la barriere et avant la boucle `poll`,
                     // pour que `Child::open_nowait` ne fasse ensuite que `DuplicateHandle`.
-                    let file = match reopen_audio_file(&file) {
+                    let file = match reopen(&file) {
                         Ok(independent) => independent,
                         Err(_) => {
                             if !thread_stop.is_stopped() {

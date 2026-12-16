@@ -4971,7 +4971,6 @@ version = "0.0.0"
 dependencies = [
  "slint",
  "utsushi-analyze",
- "utsushi-app",
  "utsushi-audio",
  "utsushi-ipc",
  "utsushi-media",

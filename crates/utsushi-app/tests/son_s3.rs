@@ -985,10 +985,15 @@ fn given_reopen_failure_before_audio_handoff_when_polled_then_audio_stops_cleanl
     let staged = StagedAudioExe::stage("c4-reopen-fail");
     let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
 
-    utsushi_app::audio::fail_next_audio_reopen();
-    let mut driver =
-        AudioThread::spawn(supervisor().clone(), staged.path.clone(), Timeouts::default(), &file, 0, false)
-            .expect("lancement fil pilote audio");
+    let mut driver = AudioThread::spawn_with_reopen_failure(
+        supervisor().clone(),
+        staged.path.clone(),
+        Timeouts::default(),
+        &file,
+        0,
+        false,
+    )
+    .expect("lancement fil pilote audio");
 
     let deadline = Instant::now() + WAIT;
     let mut reported = None;
