@@ -500,7 +500,9 @@ impl App {
         let with_app = |weak: &Weak<App>| weak.upgrade();
         self.main.on_key_event({
             let weak = weak.clone();
-            move |text, ctrl, alt, shift| with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, false))
+            move |text, ctrl, alt, shift, repeat| {
+                with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, repeat, false))
+            }
         });
         self.main.on_action({
             let weak = weak.clone();
@@ -627,13 +629,14 @@ impl App {
 
     /// `from_bar` : la touche vient de la barre du plein écran. Tab y parcourt alors ses contrôles (le modèle ne le
     /// lie pas), au lieu de ramener au premier (C21).
-    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, from_bar: bool) -> bool {
+    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
         self.model.borrow_mut().set_bar_focused(from_bar);
         let bound = self.model.borrow().is_bound(input);
         if bound {
-            self.on_input(input);
+            let effects = self.model.borrow_mut().handle_key(input, repeat, self.now());
+            self.apply(effects);
         }
         bound
     }
@@ -1457,8 +1460,10 @@ impl App {
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         bar.on_key_event({
             let weak = weak.clone();
-            move |text, ctrl, alt, shift| {
-                weak.as_ref().and_then(Weak::upgrade).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, true))
+            move |text, ctrl, alt, shift, repeat| {
+                weak.as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|app| app.on_key(&text, ctrl, alt, shift, repeat, true))
             }
         });
         bar.on_action({

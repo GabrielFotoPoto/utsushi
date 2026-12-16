@@ -66,7 +66,7 @@ Un fichier absent, refusé, d'un autre format (MKV, HEVC), abîmé, un GPU ou un
 
 ### Raccourcis clavier
 
-Tout se fait au clavier ; aucune lettre seule n'est liée (pour ne pas déclencher une action en tapant). `Tab` et `Maj+Tab` parcourent les boutons dans l'ordre de lecture ; la zone vidéo n'est jamais un arrêt de focus.
+Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres raccourcis utilisent un modificateur pour ne pas déclencher d'action par erreur). `Tab` et `Maj+Tab` parcourent les boutons dans l'ordre de lecture ; la zone vidéo n'est jamais un arrêt de focus.
 
 | Touche | Action |
 |---|---|
@@ -74,6 +74,7 @@ Tout se fait au clavier ; aucune lettre seule n'est liée (pour ne pas déclench
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
 | Molette (verticale), `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre) |
+| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant (non conservé d'un lancement à l'autre) ; monter ou baisser le volume rétablit aussi le son |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |

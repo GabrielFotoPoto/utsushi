@@ -114,6 +114,8 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
         (Container::Mp4, Codec::H264) => Ok(()),
         // F.2d.3 : MOV et MKV en H.264 et HEVC sont orchestrés par le moteur via le canal de paquets v1.
         (Container::Mov | Container::Mkv, Codec::H264 | Codec::Hevc) => Ok(()),
+        // F.6a : AVI en H.264 via IMFSourceReader confiné (D10, liste blanche MFT).
+        (Container::Avi, Codec::H264) => Ok(()),
         _ => Err(ErrorKind::Unsupported),
     }
 }
@@ -183,6 +185,22 @@ mod tests {
         let mut eight_bit = probe(Codec::H264, 640, 360, 1);
         eight_bit.container = Container::Mkv;
         assert_eq!(check_probe(&eight_bit), Ok(()));
+    }
+
+    #[test]
+    fn given_an_avi_probe_when_checked_then_h264_is_accepted_and_divx_unknown_is_unsupported() {
+        let mut h264 = probe(Codec::H264, 640, 360, 1);
+        h264.container = Container::Avi;
+        assert_eq!(check_probe(&h264), Ok(()));
+
+        let mut divx = probe(Codec::Unknown, 640, 360, 1);
+        divx.container = Container::Avi;
+        assert_eq!(check_probe(&divx), Err(ErrorKind::Unsupported));
+
+        let mut p010 = probe(Codec::H264, 640, 360, 1);
+        p010.container = Container::Avi;
+        p010.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
+        assert_eq!(check_probe(&p010), Err(ErrorKind::UnsupportedBitDepth));
     }
 
     #[test]
