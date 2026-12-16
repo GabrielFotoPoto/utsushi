@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Utsushi - maquette des sous-titres (lot sous-titres, #5)</title>
+<style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #eef1f5; color: #14181d; font: 16px/1.5 "Segoe UI", system-ui, sans-serif; }
+header.page, main, footer.page { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+header.page { padding-top: 24px; }
+h1 { font-size: 1.6rem; margin: 0 0 4px; }
+h2 { font-size: 1.3rem; margin: 40px 0 8px; padding-top: 8px; border-top: 2px solid #c6cfd9; }
+.lead { max-width: 75ch; }
+.box { background: #fff; border: 1px solid #9aa7b4; border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+.pg { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; align-items: center; }
+.pg button { min-height: 44px; min-width: 44px; padding: 8px 14px; background: #fff; color: #14181d; border: 2px solid #5f6d7b; border-radius: 6px; font: inherit; cursor: pointer; }
+.pg button[aria-pressed="true"] { background: #0b4a8f; color: #fff; border-color: #0b4a8f; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #7a3e00; outline-offset: 2px; }
+.holder { overflow-x: auto; }
+ol.choices li { margin: 8px 0; }
+
+/* fenetre du lecteur : memes jetons de theme que docs/maquette/lecteur.html */
+.win { position: relative; width: 960px; background: var(--bg); color: var(--text); border: 1px solid var(--border); font: var(--fs)/1.4 "Segoe UI", system-ui, sans-serif; }
+.win[data-theme="dark"]  { --bg:#101418; --surface:#1c232b; --surface2:#27313b; --text:#f2f5f8; --muted:#b4bfca; --accent:#5cb8ff; --onaccent:#06121c; --focus:#ffd23f; --border:#7d8b99; --err:#ff9e9e; --fs:16px; --r:6px; --sp:12px; --ch:44px; --fw:3px; }
+.win[data-theme="light"] { --bg:#f5f7fa; --surface:#e1e7ee; --surface2:#d3dbe4; --text:#14181d; --muted:#44505c; --accent:#0b5cad; --onaccent:#fff; --focus:#7a3e00; --border:#5f6d7b; --err:#a8141a; --fs:16px; --r:6px; --sp:12px; --ch:44px; --fw:3px; }
+.win[data-theme="hc"]    { --bg:#000; --surface:#1a1a1a; --surface2:#333; --text:#fff; --muted:#e0e0e0; --accent:#0ff; --onaccent:#000; --focus:#ff0; --border:#fff; --err:#ff9a9a; --fs:20px; --r:0; --sp:16px; --ch:56px; --fw:5px; }
+.win * { box-sizing: border-box; }
+.win :focus-visible { outline: var(--fw) solid var(--focus); outline-offset: 2px; }
+.tb { display: flex; align-items: center; height: 40px; padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--border); gap: 12px; }
+.tb .ttl { color: var(--muted); flex: 1; }
+.vidwrap { background: #000; display: flex; justify-content: center; padding: 12px 0; }
+.vid { position: relative; width: 640px; aspect-ratio: 16/9; overflow: hidden;
+  background: linear-gradient(90deg,#c4c4c4 0 14.2%,#c4c400 0 28.5%,#00c4c4 0 42.8%,#00c400 0 57.1%,#c400c4 0 71.4%,#c40000 0 85.7%,#0000c4 0); }
+.vid::after { content: "IMAGE FICTIVE"; position: absolute; left: 12px; top: 10px; background: #000a; color: #fff; padding: 2px 10px; font: 600 16px "Segoe UI", sans-serif; }
+.sub { position: absolute; left: 50%; transform: translateX(-50%); max-width: 90%; text-align: center; white-space: pre-line; padding: .1em .5em; line-height: 1.25; font-family: "Segoe UI", system-ui, sans-serif; }
+.bar { padding: 8px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--bg); }
+.row { display: flex; align-items: center; gap: var(--sp); flex-wrap: wrap; }
+.row .grow { flex: 1; }
+.btn { display: inline-flex; align-items: center; gap: 8px; min-height: var(--ch); min-width: var(--ch); padding: 0 16px; background: var(--surface); color: var(--text); border: 2px solid var(--border); border-radius: var(--r); font: inherit; cursor: pointer; }
+.btn:hover { background: var(--surface2); }
+.btn.primary { background: var(--accent); color: var(--onaccent); border-color: var(--accent); font-weight: 600; }
+.btn[aria-expanded="true"] { border-color: var(--accent); box-shadow: inset 0 -4px 0 var(--accent); }
+.time { font-variant-numeric: tabular-nums; }
+.seek { flex: 1; height: 8px; background: var(--surface2); border-radius: 4px; position: relative; }
+.seek i { position: absolute; left: 0; top: 0; bottom: 0; width: 34%; background: var(--accent); border-radius: 4px; }
+.panel { margin: 0 12px 12px; padding: 12px 16px; background: var(--surface); border: 2px solid var(--border); border-radius: var(--r); }
+.panel h3 { margin: 0 0 6px; font-size: calc(var(--fs) * 1.15); }
+.panel .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.panel fieldset { border: 2px solid var(--border); border-radius: var(--r); margin: 0 0 8px; padding: 4px 12px 8px; min-width: 0; }
+.panel legend { font-weight: 600; padding: 0 6px; }
+.opt { display: flex; align-items: center; gap: 10px; min-height: var(--ch); cursor: pointer; }
+.opt input { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); flex: none; }
+.opt .meta { color: var(--muted); }
+.opt.off { color: var(--muted); cursor: not-allowed; }
+.hint { color: var(--muted); margin: 0 0 4px 34px; }
+.hint.flat { margin-left: 0; }
+.sw { display: inline-block; width: 22px; height: 22px; border: 2px solid var(--text); border-radius: 4px; flex: none; }
+.range { display: flex; align-items: center; gap: 12px; min-height: var(--ch); }
+.range input[type=range] { flex: 1; accent-color: var(--accent); min-height: var(--ch); }
+.range output { min-width: 5ch; font-variant-numeric: tabular-nums; text-align: right; }
+.notice { margin: 0 12px 12px; padding: 10px 14px; background: var(--surface); border: 2px solid var(--accent); border-radius: var(--r); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.notice.err { border-color: var(--err); }
+.notice p { margin: 0; flex: 1 1 320px; }
+</style>
+</head>
+<body>
+<header class="page">
+  <h1>Maquette des sous-titres (issue #5)</h1>
+  <p class="lead">Écrans interactifs <strong>à valider avant tout code</strong>. Fichier autonome, données fictives uniquement (noms <code>DEMO-*</code>, images et phrases inventées). Mêmes jetons de thème que <code>docs/maquette/lecteur.html</code>.</p>
+  <div class="box">
+    <strong>Contrainte de composition (D1, S73)</strong> : la vidéo est dans une fenêtre fille qui passe toujours au-dessus de Slint. Le sous-titre est donc dessiné par la <em>fenêtre de superposition transparente</em> déjà en place pour l'OSD (<code>crates/utsushi-app/src/osd.rs</code>), et le menu et le panneau de style s'ouvrent <strong>sous la zone vidéo</strong>, comme le sélecteur de piste du lot son.
+  </div>
+  <div class="pg" role="group" aria-label="Réglages de la maquette">
+    <span>Thème :</span>
+    <button type="button" data-theme-btn="dark" aria-pressed="true">Sombre</button>
+    <button type="button" data-theme-btn="light" aria-pressed="false">Clair</button>
+    <button type="button" data-theme-btn="hc" aria-pressed="false">Contraste élevé</button>
+    <span>Langue :</span>
+    <button type="button" data-lang-btn="fr" aria-pressed="true">Français</button>
+    <button type="button" data-lang-btn="en" aria-pressed="false">English</button>
+  </div>
+</header>
+<main>
+  <h2>1. Menu « Sous-titres » (pistes intégrées, fichier externe, désactivé)</h2>
+  <p class="lead" id="t-intro1"></p>
+  <div class="holder"><div id="win1"></div></div>
+
+  <h2>2. Panneau « Style » avec aperçu en direct</h2>
+  <p class="lead" id="t-intro2"></p>
+  <div class="holder"><div id="win2"></div></div>
+
+  <h2>3. Messages d'erreur (lecture jamais interrompue)</h2>
+  <p class="lead" id="t-intro3"></p>
+  <div class="holder"><div id="win3"></div></div>
+
+  <h2>4. Points à trancher</h2>
+  <ol class="choices" id="choices"></ol>
+</main>
+<footer class="page"><p>Maquette du lot sous-titres (<code>docs/maquettes/sous-titres/sous-titres.html</code>), aucune ressource externe. Le vrai produit passe tous les textes par <code>@tr</code> (FR et EN, C104).</p></footer>
+
+<script>
+"use strict";
+const T = {
+  fr: {
+    intro1: "Le bouton « Sous-titres » de la barre ouvre le panneau sous la vidéo. La lecture continue. Les titres de piste sont assainis (C47) et affichés en texte brut. Une piste dont le format n'est pas pris en charge est visible mais grisée, avec la raison. Échap ferme le panneau.",
+    intro2: "Chaque réglage change l'aperçu tout de suite, sans toucher à la vidéo. Le style de l'utilisateur prime ; la case « Respecter le style du fichier » n'agit que sur les fichiers ASS. Les valeurs sont globales (aucune mémorisation par fichier). Position, taille et couleurs restent lisibles dans les trois thèmes.",
+    intro3: "Un fichier de sous-titres invalide, hostile ou trop gros n'interrompt jamais la lecture : un message clair, sans chemin ni extrait du fichier, et la piste précédente (ou « Désactivés ») reste en place.",
+    title: "DEMO-documentaire.mkv", open: "Ouvrir", play: "Lecture", pause: "Pause", subs: "Sous-titres", fs: "Plein écran", prefs: "Préférences",
+    panelTitle: "Sous-titres", off: "Désactivés", embedded: "intégrée", external: "externe", load: "Charger un fichier de sous-titres...",
+    nearby: "Trouvé dans le dossier de la vidéo", nearbyHint: "Proposé seulement, jamais activé sans votre choix.",
+    unsupported: "non pris en charge dans cette version (sous-titres en images)", style: "Style...", close: "Fermer",
+    audioNote: "Les pistes audio (#6) se règlent dans la même zone « Pistes » : section audio au-dessus, sous-titres en dessous.",
+    styleTitle: "Style des sous-titres", size: "Taille", sizeHint: "Part de la hauteur de l'image", colorText: "Couleur du texte", colorBg: "Fond", bgNone: "Aucun", bgSemi: "Semi-transparent", bgOpaque: "Opaque", colorBgColor: "Couleur du fond",
+    pos: "Position", posBottom: "En bas", posTop: "En haut", margin: "Marge par rapport au bord", respect: "Respecter le style du fichier (ASS)", respectHint: "Désactivé par défaut : votre style s'applique partout.",
+    reset: "Réinitialiser", white: "Blanc", yellow: "Jaune", cyan: "Cyan", green: "Vert", black: "Noir", contrast: "Contraste texte / fond",
+    sample: "Voici un exemple de sous-titre\nsur deux lignes, fictif.",
+    e1t: "Fichier de sous-titres illisible", e1: "Le fichier choisi n'est pas un fichier de sous-titres valide. La lecture continue.",
+    e2t: "Fichier trop volumineux", e2: "Ce fichier de sous-titres dépasse la taille maximale (8 Mio). La lecture continue.",
+    e3t: "Piste non prise en charge", e3: "Les sous-titres en images (PGS) ne sont pas encore pris en charge. La piste précédente reste active.",
+    e4t: "Sous-titres partiellement lus", e4: "Le fichier contient trop de lignes : les 50 000 premières sont affichées. La lecture continue.",
+    ok: "Compris",
+    choices: [
+      ["Sous-titre trouvé dans le dossier (même nom que la vidéo)", "Proposé dans le menu sans activation automatique (recommandé : zéro surprise, aucun accès hors du dossier de la vidéo), ou activé d'office comme MPC-HC ?"],
+      ["Encodages hors UTF-8 / UTF-16 / Windows-1252 (Shift-JIS, GBK, ISO-8859-x)", "Sans dépendance, seuls ces trois encodages sont lus en v1 (recommandé). Les autres exigent une dépendance (par exemple encoding_rs), à approuver séparément."],
+      ["Contour du texte", "Non inclus en v1 (fond semi-transparent ou ombre à la place) tant que le moteur logiciel de Slint n'a pas été vérifié pour un contour (recommandé). À confirmer."],
+      ["Menu commun « Pistes » avec le choix audio (#6)", "Un seul panneau à deux sections (recommandé), ou deux boutons séparés ?"]
+    ]
+  },
+  en: {
+    intro1: "The \"Subtitles\" bar button opens the panel below the video. Playback continues. Track titles are sanitized (C47) and shown as plain text. A track whose format is unsupported stays visible but greyed out, with the reason. Esc closes the panel.",
+    intro2: "Every setting updates the preview immediately without touching the video. The user's style wins; the \"Respect the file's style\" box only affects ASS files. Values are global (nothing is remembered per file). Position, size and colors stay readable in all three themes.",
+    intro3: "An invalid, hostile or oversized subtitle file never interrupts playback: a clear message, with no path or excerpt from the file, and the previous track (or \"Off\") stays in place.",
+    title: "DEMO-documentary.mkv", open: "Open", play: "Play", pause: "Pause", subs: "Subtitles", fs: "Full screen", prefs: "Preferences",
+    panelTitle: "Subtitles", off: "Off", embedded: "embedded", external: "external", load: "Load a subtitle file...",
+    nearby: "Found in the video's folder", nearbyHint: "Offered only, never enabled without your choice.",
+    unsupported: "not supported in this version (image subtitles)", style: "Style...", close: "Close",
+    audioNote: "Audio tracks (#6) live in the same \"Tracks\" area: audio section above, subtitles below.",
+    styleTitle: "Subtitle style", size: "Size", sizeHint: "Share of the picture height", colorText: "Text color", colorBg: "Background", bgNone: "None", bgSemi: "Semi-transparent", bgOpaque: "Opaque", colorBgColor: "Background color",
+    pos: "Position", posBottom: "Bottom", posTop: "Top", margin: "Margin from the edge", respect: "Respect the file's style (ASS)", respectHint: "Off by default: your style applies everywhere.",
+    reset: "Reset", white: "White", yellow: "Yellow", cyan: "Cyan", green: "Green", black: "Black", contrast: "Text / background contrast",
+    sample: "This is a made-up subtitle example\non two lines.",
+    e1t: "Unreadable subtitle file", e1: "The chosen file is not a valid subtitle file. Playback continues.",
+    e2t: "File too large", e2: "This subtitle file exceeds the maximum size (8 MiB). Playback continues.",
+    e3t: "Unsupported track", e3: "Image subtitles (PGS) are not supported yet. The previous track stays active.",
+    e4t: "Subtitles partly read", e4: "The file has too many lines: the first 50,000 are shown. Playback continues.",
+    ok: "Got it",
+    choices: [
+      ["Subtitle found in the video's folder (same name as the video)", "Offered in the menu without automatic activation (recommended: no surprise, no access outside the video's folder), or enabled automatically like MPC-HC?"],
+      ["Encodings other than UTF-8 / UTF-16 / Windows-1252 (Shift-JIS, GBK, ISO-8859-x)", "Without a dependency, only these three are read in v1 (recommended). Others need a dependency (for example encoding_rs), approved separately."],
+      ["Text outline", "Not in v1 (semi-transparent background or shadow instead) until Slint's software renderer is verified for outlines (recommended). To confirm."],
+      ["Shared \"Tracks\" menu with the audio choice (#6)", "One panel with two sections (recommended), or two separate buttons?"]
+    ]
+  }
+};
+const COLORS = { white: "#ffffff", yellow: "#ffe14d", cyan: "#4de1ff", green: "#7dff7d", black: "#000000" };
+const DEFAULTS = { size: 5.5, color: "white", bg: "semi", bgColor: "black", pos: "bottom", margin: 6, respect: false };
+const ST = Object.assign({ lang: "fr", theme: "dark", sel: "emb1" }, DEFAULTS);
+let panel1 = "menu";
+
+function lum(hex) {
+  const c = [1, 3, 5].map(i => parseInt(hex.substr(i, 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+function ratio(a, b) { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+const t = k => T[ST.lang][k];
+
+function subStyle() {
+  const fg = COLORS[ST.color], bgc = COLORS[ST.bgColor];
+  const bg = ST.bg === "none" ? "transparent" : ST.bg === "semi" ? (ST.bgColor === "black" ? "rgba(0,0,0,.65)" : "rgba(255,255,255,.65)") : bgc;
+  const side = ST.pos === "bottom" ? "bottom" : "top";
+  const shadow = ST.bg === "none" ? "text-shadow: 0 0 4px #000, 0 1px 3px #000;" : "";
+  return "font-size:" + (ST.size * 640 * 9 / 16 / 100).toFixed(1) + "px;color:" + fg + ";background:" + bg + ";" + side + ":" + ST.margin + "%;" + shadow;
+}
+function video(withSub) {
+  return '<div class="vidwrap"><div class="vid">' + (withSub ? '<div class="sub" style="' + subStyle() + '">' + esc(t("sample")) + "</div>" : "") + "</div></div>";
+}
+function topbar() { return '<div class="tb"><strong>Utsushi</strong><span class="ttl">' + esc(t("title")) + "</span></div>"; }
+function controls(open) {
+  return '<div class="bar"><div class="row"><span class="time">12:34</span><div class="seek"><i></i></div><span class="time">36:10</span></div>' +
+    '<div class="row"><button class="btn" type="button">' + t("open") + '</button><button class="btn primary" type="button">' + t("pause") + '</button><span class="grow"></span>' +
+    '<button class="btn" type="button" aria-expanded="' + open + '" aria-haspopup="true" data-act="subs">' + t("subs") + '</button>' +
+    '<button class="btn" type="button">' + t("fs") + '</button><button class="btn" type="button">' + t("prefs") + "</button></div></div>";
+}
+function menu() {
+  const tracks = [["emb1", "Français", "SRT"], ["emb2", "English (SDH)", "ASS"]];
+  let h = '<div class="panel" role="group" aria-label="' + t("panelTitle") + '"><h3>' + t("panelTitle") + '</h3><p class="hint flat">' + t("audioNote") + "</p><fieldset><legend>" + t("panelTitle") + "</legend>";
+  h += '<label class="opt"><input type="radio" name="sub" value="off"' + (ST.sel === "off" ? " checked" : "") + "> " + t("off") + "</label>";
+  for (const [id, lang, fmt] of tracks) h += '<label class="opt"><input type="radio" name="sub" value="' + id + '"' + (ST.sel === id ? " checked" : "") + "> " + lang + ' <span class="meta">(' + fmt + ", " + t("embedded") + ")</span></label>";
+  h += '<label class="opt off"><input type="radio" name="sub" value="pgs" disabled aria-describedby="pgsd"> 日本語 <span class="meta">(PGS, ' + t("embedded") + ')</span></label><p class="hint" id="pgsd">' + t("unsupported") + "</p>";
+  h += '<label class="opt"><input type="radio" name="sub" value="ext"' + (ST.sel === "ext" ? " checked" : "") + '> DEMO-documentaire.fr.srt <span class="meta">(SRT, ' + t("external") + ")</span></label>";
+  h += '<p class="hint">' + t("nearby") + ". " + t("nearbyHint") + "</p></fieldset>";
+  h += '<div class="row"><button class="btn" type="button">' + t("load") + '</button><button class="btn" type="button" data-act="style">' + t("style") + '</button><span class="grow"></span><button class="btn" type="button" data-act="close">' + t("close") + "</button></div></div>";
+  return h;
+}
+function swatches(name, cur) {
+  return Object.keys(COLORS).map(k => '<label class="opt"><input type="radio" name="' + name + '" value="' + k + '"' + (cur === k ? " checked" : "") + '><span class="sw" style="background:' + COLORS[k] + '"></span>' + t(k) + "</label>").join("");
+}
+function radio(name, value, label, cur) {
+  return '<label class="opt"><input type="radio" name="' + name + '" value="' + value + '"' + (cur === value ? " checked" : "") + ">" + label + "</label>";
+}
+function stylePanel(back) {
+  const r = ratio(COLORS[ST.color], ST.bg === "none" ? "#101418" : COLORS[ST.bgColor]);
+  return '<div class="panel" role="group" aria-label="' + t("styleTitle") + '"><h3>' + t("styleTitle") + '</h3><div class="cols"><div>' +
+    "<fieldset><legend>" + t("size") + '</legend><div class="range"><input type="range" id="size" min="3" max="10" step="0.5" value="' + ST.size + '" aria-label="' + t("size") + '"><output>' + String(ST.size).replace(".", ",") + ' %</output></div><p class="hint flat">' + t("sizeHint") + "</p></fieldset>" +
+    "<fieldset><legend>" + t("colorText") + "</legend>" + swatches("color", ST.color) + "</fieldset>" +
+    "<fieldset><legend>" + t("pos") + "</legend>" + radio("pos", "bottom", t("posBottom"), ST.pos) + radio("pos", "top", t("posTop"), ST.pos) +
+    '<div class="range"><input type="range" id="margin" min="0" max="30" step="1" value="' + ST.margin + '" aria-label="' + t("margin") + '"><output>' + ST.margin + ' %</output></div><p class="hint flat">' + t("margin") + "</p></fieldset></div>" +
+    "<div><fieldset><legend>" + t("colorBg") + "</legend>" + radio("bg", "none", t("bgNone"), ST.bg) + radio("bg", "semi", t("bgSemi"), ST.bg) + radio("bg", "opaque", t("bgOpaque"), ST.bg) + "</fieldset>" +
+    "<fieldset" + (ST.bg === "none" ? " disabled" : "") + "><legend>" + t("colorBgColor") + "</legend>" + swatches("bgc", ST.bgColor) + "</fieldset>" +
+    '<p aria-live="polite">' + t("contrast") + " : <strong>" + r.toFixed(1).replace(".", ",") + " pour 1</strong>" + (r >= 4.5 ? "" : " (!)") + "</p>" +
+    '<label class="opt"><input type="checkbox" id="respect"' + (ST.respect ? " checked" : "") + ">" + t("respect") + '</label><p class="hint">' + t("respectHint") + "</p></div></div>" +
+    '<div class="row"><button class="btn" type="button" data-act="reset">' + t("reset") + '</button><span class="grow"></span>' + (back ? '<button class="btn" type="button" data-act="back">' + t("close") + "</button>" : "") + "</div></div>";
+}
+function notice(kind, titleKey, key) {
+  return '<div class="notice ' + kind + '" role="alert"><p><strong>' + t(titleKey) + "</strong> : " + t(key) + '</p><button class="btn" type="button">' + t("ok") + "</button></div>";
+}
+function win(inner, id) { return '<section class="win" data-theme="' + ST.theme + '" aria-label="' + id + '">' + inner + "</section>"; }
+function render() {
+  document.documentElement.lang = ST.lang;
+  document.getElementById("t-intro1").textContent = t("intro1");
+  document.getElementById("t-intro2").textContent = t("intro2");
+  document.getElementById("t-intro3").textContent = t("intro3");
+  document.getElementById("win1").innerHTML = win(topbar() + video(ST.sel !== "off") + controls(panel1 !== "none") + (panel1 === "menu" ? menu() : panel1 === "style" ? stylePanel(true) : ""), "1");
+  document.getElementById("win2").innerHTML = win(topbar() + video(true) + stylePanel(false), "2");
+  document.getElementById("win3").innerHTML = win(topbar() + video(false) + notice("err", "e1t", "e1") + notice("err", "e2t", "e2") + notice("", "e3t", "e3") + notice("", "e4t", "e4"), "3");
+  document.getElementById("choices").innerHTML = t("choices").map(c => "<li><strong>" + esc(c[0]) + "</strong><br>" + esc(c[1]) + "</li>").join("");
+  document.querySelectorAll("[data-theme-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.themeBtn === ST.theme)));
+  document.querySelectorAll("[data-lang-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.langBtn === ST.lang)));
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.themeBtn) { ST.theme = b.dataset.themeBtn; render(); return; }
+  if (b.dataset.langBtn) { ST.lang = b.dataset.langBtn; render(); return; }
+  const a = b.dataset.act; if (!a) return;
+  if (a === "subs") panel1 = panel1 === "none" ? "menu" : "none";
+  if (a === "style") panel1 = "style";
+  if (a === "back") panel1 = "menu";
+  if (a === "close") panel1 = "none";
+  if (a === "reset") Object.assign(ST, DEFAULTS);
+  render();
+});
+document.addEventListener("change", e => {
+  const i = e.target;
+  if (i.name === "sub") ST.sel = i.value; else if (i.name === "color") ST.color = i.value; else if (i.name === "bg") ST.bg = i.value;
+  else if (i.name === "bgc") ST.bgColor = i.value; else if (i.name === "pos") ST.pos = i.value; else if (i.id === "respect") ST.respect = i.checked; else return;
+  render();
+});
+document.addEventListener("input", e => {
+  const i = e.target; const id = i.id; const holder = i.closest("[id^=win]").id;
+  if (id === "size") ST.size = parseFloat(i.value); else if (id === "margin") ST.margin = parseInt(i.value, 10); else return;
+  render();
+  const again = document.querySelector("#" + holder + " #" + id); if (again) again.focus();
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape" && panel1 !== "none") { panel1 = "none"; render(); } });
+render();
+</script>
+</body>
+</html>
