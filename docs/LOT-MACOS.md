@@ -130,7 +130,7 @@ Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la versi
 - H.264 et HEVC décodés par VideoToolbox (matériel), aucun décodeur breveté embarqué ;
 - son par CoreAudio, rendu par wgpu sur Metal, interface Slint ;
 - aucun socket, aucune télémétrie, données locales minimales et effaçables comme sous Windows ;
-- un exécutable signé et notarisé avant toute diffusion (section 9).
+- un exécutable signé avant toute diffusion : signature ad hoc tant qu'il n'y a pas de compte Apple Developer, Developer ID et notarisation si un compte est ouvert (sections 9 et 12.5).
 
 Le tableau ci-dessous dit, mesure par mesure, comment la parité est tenue ou pourquoi elle ne l'est pas encore.
 
@@ -201,7 +201,7 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - **CM22** *(droits, vie privée)* GIVEN un dossier exclu `~/Films/Privé` WHEN on ouvre `~/films/privé/a.mp4` (autre casse), une forme NFD du même nom, ou un chemin par `/private/var` THEN rien n'est enregistré.
 
 **Signature et livraison**
-- **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` et `spctl --assess` THEN la signature est valide, le Hardened Runtime est actif sur les quatre exécutables et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
+- **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` (et `spctl --assess` seulement avec une signature Developer ID, qu'une signature ad hoc ne passe pas) THEN la signature est valide, le Hardened Runtime est actif sur les quatre exécutables et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
 - **CM24** *(erreur)* GIVEN un exécutable de fils modifié après signature WHEN le principal le lance THEN le système refuse de l'exécuter et le principal affiche une erreur lisible.
 - **CM25** GIVEN la recette macOS WHEN le vrai `Utsushi.app` lit 10 s de vidéo THEN aucun socket n'est ouvert par le principal ni par ses fils (contrôle négatif comme sous Windows).
 
@@ -212,9 +212,10 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - menace 1 : confinement macOS à la place d'AppContainer ;
 - menace 6 : Hardened Runtime et validation des bibliothèques à la place de `SetDefaultDllDirectories` ; composants audio et vidéo tiers ;
 - menace 8 : IOSurface par port Mach ; les décodeurs matériels de VideoToolbox tournent en partie dans des services du système, hors de notre confinement ;
-- menace 10 : signature Developer ID et notarisation ;
+- menace 10 : signature ad hoc et empreintes SHA-256 publiées tant qu'il n'y a pas de compte ; Developer ID et notarisation ensuite ;
 - menace 14 : LaunchServices à la place du tube nommé ;
-- menace 15 : casse et normalisation Unicode d'APFS.
+- menace 15 : casse et normalisation Unicode d'APFS ;
+- durcissement du code : pas d'équivalent à CFG sur `arm64` tiers, écart à écrire explicitement (section 12.3) ; plafond mémoire par surveillance du principal et non par le noyau (section 12.4).
 
 ## 6. Alternatives écartées
 
@@ -291,7 +292,7 @@ Ce qu'elles imposent :
 
 Sans notarisation : Gatekeeper bloque l'ouverture d'une application téléchargée ; depuis macOS 15, le contournement par clic droit n'existe plus et il faut passer par les réglages de confidentialité et de sécurité (à vérifier sur la version visée). Pour le développement, rien n'est nécessaire : un exécutable construit localement n'est pas mis en quarantaine, et l'éditeur de liens signe déjà en ad hoc sur `arm64` ; une signature ad hoc (`codesign -s -`) suffit pour éprouver le Hardened Runtime et les entitlements.
 
-Coût total estimé : 99 USD par an, plus le temps de mise en place (M.12) ; les runners macOS standards de GitHub sont gratuits pour un dépôt public (à vérifier au moment de M.0). La signature Windows (SignPath, issue #20) ne couvre pas macOS. Distribution par Homebrew : exigences de signature des « casks » à vérifier.
+Coût total estimé : 0 USD sans compte (signature ad hoc, choix retenu pour l'instant, section 12.5) ; 99 USD par an avec Developer ID et notarisation, plus le temps de mise en place (M.12) ; les runners macOS standards de GitHub sont gratuits pour un dépôt public (à vérifier au moment de M.0). La signature Windows (SignPath, issue #20) ne couvre pas macOS. Distribution par Homebrew : exigences de signature des « casks » à vérifier.
 
 ## 10. Vérifié et non vérifié
 
@@ -317,16 +318,76 @@ Coût total estimé : 99 USD par an, plus le temps de mise en place (M.12) ; les
 - coût du rendu logiciel de Slint sur écran Retina ; superposition de la vidéo et de l'OSD ;
 - effet de `NSOpenPanel` sur les éléments récents du système ; reprise de cpal après changement de périphérique ;
 - GPU et VideoToolbox sur les runners macOS de GitHub (probablement absents : tests GPU locaux, comme sous Windows) ;
-- prix en euros, exonérations, comportement de Gatekeeper, exigences Homebrew.
+- prix en euros, exonérations, comportement de Gatekeeper, exigences Homebrew ;
+- calendrier de fin des correctifs de sécurité d'Apple (macOS 15 comme plus ancienne version corrigée, section 12.6) ;
+- moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui envoyer des données (section 12.2).
+- ouverture d'un `Utsushi.app` signé ad hoc et téléchargé (« Ouvrir quand même ») sur les versions de macOS visées ; Hardened Runtime et validation des bibliothèques avec une signature ad hoc.
 
 ## 11. Questions à trancher
 
 1. **Mécanisme de confinement** : Seatbelt en refus par défaut (le plus strict, API marquée obsolète par Apple mais utilisée par Chromium et Firefox), App Sandbox par exécutable (soutenu par Apple, appliqué avant `main`, moins fin), ou services XPC comme prévu à `docs/CADRAGE.md:135`. Recommandation : trancher sur le rapport de M.1, avec une préférence pour Seatbelt sur le fils d'analyse, qui n'a besoin de presque rien.
 2. **Écart CFG** : accepter qu'il n'y ait pas d'équivalent sur `arm64` tiers, compensé par le Hardened Runtime, la validation des bibliothèques et le confinement ?
 3. **Plafond mémoire** : accepter une surveillance par le superviseur à la place d'un plafond noyau, avec un délai mesuré (CM8) ?
-4. **Compte Apple Developer** : qui le détient, à quel nom (affiché aux utilisateurs), et à quel moment l'ouvrir (au plus tard à M.12) ?
-5. **Version minimale de macOS** : proposition macOS 14, à confirmer selon les postes visés ; Macs Intel hors périmètre ?
+4. **Compte Apple Developer** : pas de compte pour l'instant (choix de l'utilisateur, 2026-12-16), décision repoussée après M.12. Le moment venu : qui le détient, et à quel nom (affiché aux utilisateurs) ?
+5. **Version minimale de macOS** : proposition macOS 15 (voir section 12), à confirmer selon les postes visés ; Macs Intel hors périmètre ?
 6. **Raccourcis** : adopter les conventions macOS (`Cmd` à la place de `Ctrl`, `Cmd+,`, `Ctrl+Cmd+F`) dans la maquette M.7 ?
 7. **Instance unique** : s'appuyer sur LaunchServices (aucun canal maison) et ajouter la réception de l'événement « open documents » à côté de winit ?
 8. **Dépendances** : accord sur les 5 crates nouvelles et les dépendances directes de la section 8, sous-lot par sous-lot ?
 9. **M.0 tout de suite** : ouvrir le sous-lot de construction macOS (aucune dépendance, aucun changement sous Windows) avant de décider du reste ?
+
+## 12. Préconisations
+
+Propositions argumentées, **à valider** : elles ne tranchent aucune des questions de la section 11 tant que l'utilisateur ne les a pas acceptées.
+
+### 12.1 Ordre des travaux (question 9)
+
+- **M.0 tout de suite.** Peu coûteux et réversible : aucune dépendance nouvelle, rien ne change sous Windows. Les crates partagées compilent déjà sur macOS et 528 tests y passent (section 1.1) ; un job CI macOS empêche qu'un changement fait pour Windows les casse sans qu'on le voie. Cela ne contredit pas « Windows d'abord » : on ne porte rien, on garde le chemin ouvert.
+- **Puis les spikes M.2 et M.1, avant tout code de portage**, de préférence une fois la version Windows publiée pour ne pas disperser l'effort. M.2 est le point le plus risqué : s'il échoue, il ne reste que décoder dans le principal (baisse de sécurité, exclu) ou recopier chaque image par la mémoire (coût en performance). Le savoir avant d'investir évite de jeter du travail.
+
+### 12.2 Confinement (question 1)
+
+- **Seatbelt en refus par défaut, un profil par fils.** Plus strict qu'App Sandbox, dont le profil générique est plus permissif ; éprouvé par Chromium et Firefox pour leurs processus de rendu. L'API est marquée obsolète mais n'a jamais été retirée : risque réel mais faible, App Sandbox reste le repli.
+- **Écart à compenser** : sous Windows le parent impose l'AppContainer à la création ; avec Seatbelt c'est le fils qui s'isole lui-même. Parades : `sandbox_init` en toute première instruction, avant de lire un seul octet du fichier ; arrêt du fils si le confinement échoue ; si une API le permet (à identifier dans M.1), le principal vérifie que le fils est confiné avant de lui envoyer des données.
+- **XPC écarté** (section 6) : structure de paquet et cycle de vie imposés par launchd, sans isolement plus fin. `docs/CADRAGE.md:135` serait à mettre à jour si ce choix est validé.
+- Décision définitive après M.1, qui doit confirmer que VideoToolbox, Metal et le son fonctionnent dans le profil.
+
+### 12.3 Écart CFG (question 2) : accepter
+
+- Utsushi est en Rust : la sûreté mémoire couvre déjà l'essentiel de ce que CFG protège dans du code C ou C++.
+- Le code le plus exposé, le décodage H.264 et HEVC, est fourni par Apple et non par Utsushi.
+- Protections macOS en compensation : Hardened Runtime, validation des bibliothèques, interdiction de modifier du code en mémoire sur Apple Silicon, confinement.
+- L'authentification de pointeurs (`arm64e`) n'est pas ouverte aux applications tierces distribuées : il n'y a pas d'autre choix. L'écart est à écrire dans `docs/MODELE-MENACE.md` (voir section 5), pas à taire.
+
+### 12.4 Plafond mémoire (question 3) : accepter, sous conditions
+
+- Le principal mesure la mémoire réellement occupée par chaque fils (`proc_pid_rusage`) toutes les 50 à 100 ms et le tue dès qu'il dépasse son plafond.
+- Le délai avant l'arrêt est mesuré par un test (CM8), pas supposé.
+- Risque restant : une saturation de quelques dizaines de millisecondes, gênante pour la machine mais sans fuite hors du confinement, le fils restant enfermé.
+
+### 12.5 Compte Apple Developer (question 4)
+
+- **Sans compte pour l'instant** (choix de l'utilisateur, 2026-12-16) : c'est possible. Tout le portage, de M.0 à M.12, se fait sans compte : signature ad hoc gratuite (`codesign -s -`, déjà posée par l'éditeur de liens), Hardened Runtime compris. Le confinement recommandé (Seatbelt, 12.2) ne dépend d'aucune signature Apple, ce qui conforte ce choix.
+- **Ce que l'absence de compte change pour la diffusion** :
+  - compiler depuis les sources (`cargo build`) : aucune restriction, un exécutable construit localement n'est pas mis en quarantaine ;
+  - publier un `Utsushi.app` signé ad hoc dans les versions GitHub : Gatekeeper le bloque à la première ouverture, l'utilisateur doit l'autoriser dans Réglages système, Confidentialité et sécurité, « Ouvrir quand même » (une fois par version). La documentation ne doit pas proposer de retirer l'attribut de quarantaine en ligne de commande, qui désactive la vérification ;
+  - macOS ne peut pas afficher d'éditeur vérifié : l'intégrité repose sur les empreintes SHA-256 publiées avec chaque version (et une attestation de provenance GitHub, à étudier) ;
+  - Homebrew : un cask non notarisé risque d'être refusé (exigences à vérifier).
+- **Conséquence pour les utilisateurs** : l'étape d'autorisation est dissuasive pour un lecteur qui met en avant sa sécurité. Acceptable pour une pré-version ou un public technique ; le compte reste à reconsidérer avant une diffusion large.
+- **Si un compte est ouvert plus tard** : un compte individuel affiche le nom légal du titulaire à chaque utilisateur ; un compte d'organisation affiche le nom de la structure mais demande une entité juridique et un numéro D-U-N-S. Seul M.12 serait à compléter (Developer ID, notarisation, CM23 avec `spctl`).
+
+### 12.6 Version minimale de macOS (question 5) : macOS 15
+
+- Révision de la proposition initiale (macOS 14) : Apple ne publie en général de correctifs de sécurité que pour la version en cours et les deux précédentes, soit 27, 26 et 15 en décembre 2026. Viser une version qui n'est plus corrigée irait contre l'objectif de sécurité. Calendrier exact d'Apple à vérifier.
+- **Macs Intel hors périmètre** (section 3) : d'après Apple, macOS 26 est la dernière version pour Intel, et la cible est Apple Silicon.
+
+### 12.7 Raccourcis et instance unique (questions 6 et 7) : oui
+
+- **Conventions macOS** (`Cmd`, `Cmd+,`, `Ctrl+Cmd+F`) : c'est ce qu'attend un utilisateur Mac ; validées dans la maquette M.7 avant tout code, selon la méthode.
+- **LaunchServices** empêche déjà deux instances d'une même application : le tube nommé de Windows disparaît, soit une surface d'attaque et du code en moins. Reste à recevoir soi-même l'ouverture de fichiers par le Finder, que winit ne relaie pas.
+
+### 12.8 Dépendances (question 8) : accepter, crate par crate
+
+- Accord demandé au sous-lot qui en a besoin, pas en bloc.
+- Pas de nouveau tiers de confiance : même famille `objc2` et même mainteneur que des crates déjà dans `Cargo.lock` par winit et wgpu. Simples déclarations des API d'Apple, sans logique propre ; licences compatibles avec la GPL (Zlib, Apache-2.0 ou MIT).
+- Risque d'un mainteneur principal unique : versions fixées par `Cargo.lock`, contrôle par `cargo deny` étendu à `aarch64-apple-darwin` (`deny.toml:6`, sous-lot M.0).
+- À proscrire : `xpc-connection` (sans version depuis 2020) et tout décodeur embarqué de type FFmpeg (brevets et surface d'attaque).
