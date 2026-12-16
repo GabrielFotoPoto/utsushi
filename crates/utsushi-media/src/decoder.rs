@@ -342,16 +342,9 @@ impl<W: Write> Decoder<'_, W> {
                     return Ok(());
                 }
                 let slot = active.first_free_slot().ok_or_else(|| Fail::new(ErrorCode::Internal, "no free slot"))?;
-                let (texture, subresource) = frame.texture(active.region)?;
-                active.fence_value += 1;
-                active.gpu.copy_and_signal(
-                    &active.pool,
-                    slot,
-                    texture,
-                    subresource,
-                    active.region,
-                    active.fence_value,
-                )?;
+                let next_fence = active.fence_value + 1;
+                frame.copy_to(&active.gpu, &active.pool, slot, active.region, next_fence)?;
+                active.fence_value = next_fence;
                 active.free[slot] = false;
                 if let Some(remaining) = active.budget.as_mut() {
                     *remaining = remaining.saturating_sub(1);

@@ -656,10 +656,17 @@ pub struct RawGpuFrame {
 }
 
 impl RawGpuFrame {
-    /// Retourne un emprunt de la texture GPU NV12 et l'indice de sous-ressource apres verification
-    /// des bornes contre `region` (aucune lecture hors texture, aucune texture COM clonee pouvant
-    /// survivre a `RawGpuFrame`).
-    pub(crate) fn texture_checked(&self, region: Region) -> Result<(&ID3D11Texture2D, u32), Fail> {
+    /// Copie sur le GPU la zone `region` de la texture NV12 vers l'emplacement `slot` du pool
+    /// partage puis signale `fence_value`, apres verification des bornes contre la texture
+    /// (aucune lecture hors texture, aucune exposition de `ID3D11Texture2D` ni de `IMFSample`).
+    pub(crate) fn copy_to(
+        &self,
+        gpu: &Gpu,
+        pool: &Pool,
+        slot: usize,
+        region: Region,
+        fence_value: u64,
+    ) -> Result<(), Fail> {
         let mut desc = Default::default();
         // SAFETY : COM ; `desc` est local et `self.texture` est une texture D3D11 valide.
         unsafe { self.texture.GetDesc(&mut desc) };
@@ -672,7 +679,7 @@ impl RawGpuFrame {
         if !subresource_ok {
             return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
         }
-        Ok((&self.texture, self.subresource))
+        gpu.copy_and_signal(pool, slot, &self.texture, self.subresource, region, fence_value)
     }
 }
 

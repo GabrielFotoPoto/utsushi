@@ -5,7 +5,6 @@
 //!
 //! Porté de `spikes/s2-gpu/src/decode.rs` et `spikes/s12a-poignee/src/child.rs`.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
@@ -27,7 +26,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface, w};
 
 use crate::error::{Fail, Stage};
-use crate::gpu::{Gpu, Region};
+use crate::gpu::{Gpu, Pool, Region};
 use crate::handle_stream::{HandleStream, OwnedFile};
 
 const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -64,11 +63,7 @@ pub enum Next {
 }
 
 enum FrameBacking {
-    Sample {
-        // Declare avant `_sample` pour liberer la texture COM avant l'echantillon.
-        texture: OnceCell<(ID3D11Texture2D, u32)>,
-        _sample: IMFSample,
-    },
+    Sample(IMFSample),
     Mft(crate::mft::RawGpuFrame),
 }
 
@@ -80,7 +75,7 @@ pub struct Frame {
 
 impl Frame {
     fn from_sample(sample: IMFSample, pts_us: i64) -> Self {
-        Self { backing: FrameBacking::Sample { texture: OnceCell::new(), _sample: sample }, pts_us }
+        Self { backing: FrameBacking::Sample(sample), pts_us }
     }
 
     fn from_mft(raw: crate::mft::RawGpuFrame) -> Self {
@@ -88,34 +83,24 @@ impl Frame {
         Self { backing: FrameBacking::Mft(raw), pts_us }
     }
 
-    /// Texture NV12 du décodeur et indice de sa sous-ressource, vérifiés contre la zone `region` à copier :
-    /// un échantillon qui sort de sa texture (flux hostile) est refusé avant tout `CopySubresourceRegion`.
+    /// Copie, **sur le GPU**, la zone `region` de cette image NV12 vers l'emplacement `slot` de `pool`
+    /// puis signale `fence_value`, apres verification des bornes contre la texture du decodeur :
+    /// un echantillon qui sort de sa texture (flux hostile) est refuse avant tout `CopySubresourceRegion`,
+    /// et ni `ID3D11Texture2D` ni `IMFSample` ne sont jamais exposes a l'appelant.
     ///
-    /// L'emprunt est lié à la durée de vie de `self` afin que la texture ne puisse pas survivre à `Frame`
-    /// (et donc à son `IMFSample` ni à la DLL MFT) :
-    ///
-    /// ```compile_fail,E0505
+    /// ```compile_fail,E0599
     /// use utsushi_media::gpu::Region;
     /// use utsushi_media::source::Frame;
     ///
-    /// fn texture_cannot_outlive_frame(frame: Frame, region: Region) {
-    ///     let (texture, _subresource) = frame.texture(region).unwrap();
-    ///     drop(frame);
-    ///     let _ = texture;
+    /// fn frame_does_not_expose_texture(frame: Frame, region: Region) {
+    ///     let _ = frame.texture(region);
     /// }
     /// ```
-    pub fn texture(&self, region: Region) -> Result<(&ID3D11Texture2D, u32), Fail> {
+    pub fn copy_to(&self, gpu: &Gpu, pool: &Pool, slot: usize, region: Region, fence_value: u64) -> Result<(), Fail> {
         match &self.backing {
-            FrameBacking::Mft(raw) => raw.texture_checked(region),
-            FrameBacking::Sample { texture: cached, _sample: sample } => {
-                let (texture, subresource) = match cached.get() {
-                    Some(pair) => pair,
-                    None => {
-                        let pair = extract_sample_texture(sample)?;
-                        let _ = cached.set(pair);
-                        cached.get().expect("OnceCell initialized")
-                    }
-                };
+            FrameBacking::Mft(raw) => raw.copy_to(gpu, pool, slot, region, fence_value),
+            FrameBacking::Sample(sample) => {
+                let (texture, subresource) = extract_sample_texture(sample)?;
                 // SAFETY : COM ; `desc` est local et `texture` est une texture D3D11 valide.
                 let mut desc = Default::default();
                 unsafe { texture.GetDesc(&mut desc) };
@@ -125,10 +110,10 @@ impl Frame {
                     return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
                 }
                 // L'indice vient du décodeur de Media Foundation, qui lit un flux hostile : jamais hors du tableau.
-                if !subresource_in_bounds(*subresource, desc.ArraySize, desc.MipLevels) {
+                if !subresource_in_bounds(subresource, desc.ArraySize, desc.MipLevels) {
                     return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
                 }
-                Ok((texture, *subresource))
+                gpu.copy_and_signal(pool, slot, &texture, subresource, region, fence_value)
             }
         }
     }
