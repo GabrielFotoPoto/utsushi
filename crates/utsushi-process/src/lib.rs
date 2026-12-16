@@ -45,7 +45,7 @@ pub use appx::{
 };
 pub use child::{AUDIO_MEMORY_LIMIT_BYTES, Child, DemuxChild, Event, PacketChild, SendError, Supervisor};
 pub use failure::Failure;
-pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError};
+pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reopen_read_only};
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};
 pub use pipe::{DuplexPipeEnd, DuplexPipeReader, DuplexPipeWriter, create_duplex_pipe};

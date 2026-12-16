@@ -540,13 +540,12 @@ fn mitigation_flags(policies: Policies) -> u64 {
     flags
 }
 
-/// Ouvre un `FILE_OBJECT` independant (sans chemin, via `ReOpenFile`) en **lecture seule** et le duplique
-/// dans `process` sans heritage ; renvoie sa valeur dans ce processus (C14).
+/// Ouvre un `FILE_OBJECT` independant (sans chemin, via `ReOpenFile`) en **lecture seule** (C14),
+/// apres avoir verifie que la poignee source dispose deja des droits demandes.
 ///
-/// Un `FILE_OBJECT` independant garantit a chaque fils son propre `CurrentByteOffset` noyau : un fils lisant
-/// par `ReadFile` + `OVERLAPPED` sur poignee synchrone ne deplace jamais le curseur d'un autre fils lisant par
-/// `Read` / `Seek`.
-pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+/// A appeler **avant** toute barriere courte (par exemple sur le fil pilote audio) pour preparer une
+/// poignee independante transmise ensuite sans I/O synchrone via [`crate::Child::open_nowait`].
+pub fn reopen_read_only(file: &File) -> io::Result<File> {
     const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -573,16 +572,21 @@ pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Res
     // `FILE_OBJECT` independant avec les memes droits strictement en lecture seule (C14), sans chemin.
     let reopened = unsafe { ReOpenFile(HANDLE(ro_probe.as_raw_handle()), ACCESS, share, FILE_FLAGS_AND_ATTRIBUTES(0)) }
         .map_err(io::Error::from)?;
-    // SAFETY : poignee valide ouverte ci-dessus, fermee automatiquement au `Drop` de `independent`.
-    let independent = unsafe { OwnedHandle::from_raw_handle(reopened.0) };
+    // SAFETY : poignee valide ouverte ci-dessus, confiee aussitot a `File` qui la fermera au `Drop`.
+    Ok(unsafe { File::from_raw_handle(reopened.0) })
+}
 
+/// Duplique une poignee de fichier **deja preparee** (typiquement issue de [`reopen_read_only`]) dans
+/// `process` en **lecture seule** et sans heritage, sans aucun `ReOpenFile` synchrone (C14).
+pub(crate) fn duplicate_existing_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let mut duplicate = HANDLE::default();
-    // SAFETY : `independent` et `process` (droit `PROCESS_DUP_HANDLE`, accorde par `CreateProcessW`) sont
+    // SAFETY : `file` et `process` (droit `PROCESS_DUP_HANDLE`, accorde par `CreateProcessW`) sont
     // valides ; `duplicate` est une sortie locale, sans heritage.
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
-            HANDLE(independent.as_raw_handle()),
+            HANDLE(file.as_raw_handle()),
             HANDLE(process.as_raw_handle()),
             &mut duplicate,
             ACCESS,
@@ -592,6 +596,17 @@ pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Res
     }
     .map_err(io::Error::from)?;
     Ok(duplicate.0 as usize as u64)
+}
+
+/// Ouvre un `FILE_OBJECT` independant (sans chemin, via [`reopen_read_only`]) en **lecture seule** et le
+/// duplique dans `process` sans heritage ; renvoie sa valeur dans ce processus (C14).
+///
+/// Un `FILE_OBJECT` independant garantit a chaque fils son propre `CurrentByteOffset` noyau : un fils lisant
+/// par `ReadFile` + `OVERLAPPED` sur poignee synchrone ne deplace jamais le curseur d'un autre fils lisant par
+/// `Read` / `Seek`.
+pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    let independent = reopen_read_only(file)?;
+    duplicate_existing_read_only(&independent, process)
 }
 
 /// Duplique une poignée de tube OS (`FILE_TYPE_PIPE`) dans `process` en mode duplex lecture/écriture

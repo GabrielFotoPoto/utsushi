@@ -9,8 +9,11 @@
 //!   interrompre la lecture vidéo.
 
 use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -28,6 +31,46 @@ use utsushi_ui::ErrorKind;
 
 /// Capacité de la section mémoire partagée PCM (256 Kio, bornée sous `MAX_AUDIO_RING_BYTES` = 4 Mio).
 pub const AUDIO_RING_CAPACITY_BYTES: u32 = 256 * 1024;
+
+#[cfg(feature = "test-hooks")]
+static INJECT_REOPEN_FAILURE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_EPOCH: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_PTS_US: AtomicI64 = AtomicI64::new(-1);
+
+/// Force l'echec de la prochaine reouverture de fichier sur le fil pilote audio (test uniquement).
+#[cfg(feature = "test-hooks")]
+pub fn fail_next_audio_reopen() {
+    INJECT_REOPEN_FAILURE.store(true, Ordering::Release);
+}
+
+/// Reinitialise la telemetrie de test des blocs PCM recus.
+#[cfg(feature = "test-hooks")]
+pub fn reset_audio_block_telemetry() {
+    LAST_BLOCK_COUNT.store(0, Ordering::Release);
+    LAST_BLOCK_EPOCH.store(0, Ordering::Release);
+    LAST_BLOCK_PTS_US.store(-1, Ordering::Release);
+}
+
+/// Retourne `(blocks_received, last_epoch, last_pts_us)` pour le dernier bloc PCM valide recu (test uniquement).
+#[cfg(feature = "test-hooks")]
+pub fn last_audio_block_telemetry() -> (u64, u32, i64) {
+    let count = LAST_BLOCK_COUNT.load(Ordering::Acquire);
+    let epoch = LAST_BLOCK_EPOCH.load(Ordering::Acquire);
+    let pts_us = LAST_BLOCK_PTS_US.load(Ordering::Acquire);
+    (count, epoch, pts_us)
+}
+
+fn reopen_audio_file(file: &File) -> io::Result<File> {
+    #[cfg(feature = "test-hooks")]
+    if INJECT_REOPEN_FAILURE.swap(false, Ordering::AcqRel) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure"));
+    }
+    utsushi_process::reopen_read_only(file)
+}
 
 /// Nombre maximal de messages audio drainés par tour du moteur pour ne jamais affamer la vidéo.
 const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
@@ -608,6 +651,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             .read_block(offset_bytes, frames, pts_us, &mut self.scratch)
             .map_err(|_| ErrorKind::AudioStopped)?;
         self.blocks_received = self.blocks_received.saturating_add(1);
+        #[cfg(feature = "test-hooks")]
+        {
+            LAST_BLOCK_PTS_US.store(pts_us, Ordering::Release);
+            LAST_BLOCK_EPOCH.store(self.epoch, Ordering::Release);
+            LAST_BLOCK_COUNT.store(self.blocks_received, Ordering::Release);
+        }
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
             let resampled = resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?;
@@ -910,6 +959,20 @@ impl AudioThread {
                     let notice_tx = notice_tx;
                     let open_output = open_output;
                     let starter = starter;
+                    if thread_stop.is_stopped() {
+                        return;
+                    }
+                    // Prepare le `FILE_OBJECT` independant avant la barriere et avant la boucle `poll`,
+                    // pour que `Child::open_nowait` ne fasse ensuite que `DuplicateHandle`.
+                    let file = match reopen_audio_file(&file) {
+                        Ok(independent) => independent,
+                        Err(_) => {
+                            if !thread_stop.is_stopped() {
+                                let _ = notice_tx.send(ErrorKind::AudioStopped);
+                            }
+                            return;
+                        }
+                    };
                     if thread_stop.is_stopped() {
                         return;
                     }

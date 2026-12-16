@@ -914,6 +914,7 @@ fn given_mp4_over_256k_with_concurrent_overlapped_reads_when_seeking_then_audio_
     fs::write(&tmp_path, &padded).expect("ecriture MP4 > 256 Kio");
 
     let file = File::open(&tmp_path).expect("ouverture MP4 > 256 Kio");
+    let audio_file = utsushi_process::reopen_read_only(&file).expect("reopen_read_only pour audio");
     let decode_sim = file.try_clone().expect("try_clone simulant decode");
     let read_at = |offset: u64| {
         let mut buf = [0u8; 4096];
@@ -934,7 +935,7 @@ fn given_mp4_over_256k_with_concurrent_overlapped_reads_when_seeking_then_audio_
     let deadline = Instant::now() + WAIT;
     while pipeline.blocks_received() == 0 && Instant::now() < deadline {
         read_at(0);
-        pipeline.poll(&file).expect("lecture initiale sans erreur");
+        pipeline.poll(&audio_file).expect("lecture initiale sans erreur");
         std::thread::sleep(Duration::from_millis(5));
     }
     let before_fwd = pipeline.blocks_received();
@@ -946,7 +947,7 @@ fn given_mp4_over_256k_with_concurrent_overlapped_reads_when_seeking_then_audio_
     let deadline = Instant::now() + WAIT;
     while pipeline.blocks_received() <= before_fwd && Instant::now() < deadline {
         read_at(0);
-        pipeline.poll(&file).expect("aucune erreur audio apres saut avant");
+        pipeline.poll(&audio_file).expect("aucune erreur audio apres saut avant");
         std::thread::sleep(Duration::from_millis(5));
     }
     let after_fwd = pipeline.blocks_received();
@@ -958,7 +959,7 @@ fn given_mp4_over_256k_with_concurrent_overlapped_reads_when_seeking_then_audio_
     let deadline = Instant::now() + WAIT;
     while pipeline.blocks_received() <= after_fwd && Instant::now() < deadline {
         read_at(0);
-        pipeline.poll(&file).expect("aucune erreur audio apres saut arriere");
+        pipeline.poll(&audio_file).expect("aucune erreur audio apres saut arriere");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(pipeline.blocks_received() > after_fwd, "nouveaux blocs PCM attendus apres saut arriere");
@@ -975,33 +976,24 @@ fn given_mp4_over_256k_with_concurrent_overlapped_reads_when_seeking_then_audio_
     );
 }
 
-/// Critere 4 (AudioPipeline) : GIVEN un fichier dont ReOpenFile echoue avant le passage de poignee
-/// WHEN AudioPipeline envoie Open THEN erreur Handoff -> ErrorKind::AudioStopped sans paniquer.
+/// Critere 4 (AudioThread) : GIVEN un echec de reouverture isole au seul handoff audio
+/// WHEN AudioThread demarre THEN ErrorKind::AudioStopped est remonte sans paniquer et le fichier
+/// reste pleinement reouvrable pour la video (demultiplexeur/decodeur intacts).
 #[test]
 fn given_reopen_failure_before_audio_handoff_when_polled_then_audio_stops_cleanly() {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    struct RemoveOnDrop(PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
     let _shared = handle_measure_lock().read().expect("verrou");
     let staged = StagedAudioExe::stage("c4-reopen-fail");
-    let tmp_path = std::env::temp_dir().join(format!("ZZ-TEST-s3-reopen-fail-{}.mp4", std::process::id()));
-    let _cleanup = RemoveOnDrop(tmp_path.clone());
-    fs::copy(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4"), &tmp_path).expect("copie fixture temporaire");
-    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&tmp_path).expect("ouverture exclusive");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
 
-    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
-        .expect("lancement utsushi-audio confine");
+    utsushi_app::audio::fail_next_audio_reopen();
+    let mut driver =
+        AudioThread::spawn(supervisor().clone(), staged.path.clone(), Timeouts::default(), &file, 0, false)
+            .expect("lancement fil pilote audio");
 
     let deadline = Instant::now() + WAIT;
     let mut reported = None;
     while Instant::now() < deadline {
-        match pipeline.poll(&file) {
+        match driver.poll(&file) {
             Ok(()) => std::thread::sleep(Duration::from_millis(5)),
             Err(kind) => {
                 reported = Some(kind);
@@ -1009,8 +1001,19 @@ fn given_reopen_failure_before_audio_handoff_when_polled_then_audio_stops_cleanl
             }
         }
     }
-    assert_eq!(reported, Some(ErrorKind::AudioStopped), "erreur Handoff doit remonter AudioStopped");
-    drop(pipeline);
+    assert_eq!(reported, Some(ErrorKind::AudioStopped), "echec reouverture audio doit remonter AudioStopped");
+
+    // Le fichier principal reste intact et reouvrable pour le demultiplexeur / decodeur video.
+    let video_handle = utsushi_process::reopen_read_only(&file).expect("reouverture video doit rester intacte");
+    assert!(video_handle.metadata().expect("meta video").len() > 0);
+
+    let finished = driver.finished_flag();
+    drop(driver);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(finished.load(Ordering::Acquire), "le fil pilote audio doit se terminer proprement");
     assert!(
         wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
         "processus audio survivant"
