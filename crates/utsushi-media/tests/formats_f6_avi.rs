@@ -581,9 +581,14 @@ fn cf6_5_given_frame_from_avi_source_when_source_dropped_before_frame_then_frame
     drop(source);
     drop(owned);
 
-    // L'image reste exploitable puis sa liberation (Release IMFSample avant FreeLibrary) ne plante pas.
-    let (tex, _subresource) = kept_frame.texture(region).expect("texture valide apres drop(source)");
-    drop(tex);
+    // L'image reste exploitable tant que `kept_frame` vit, puis sa liberation (Release texture et IMFSample avant
+    // FreeLibrary) ne plante pas.
+    {
+        let (tex, subresource) = kept_frame.texture(region).expect("texture valide apres drop(source)");
+        let (tex_again, subresource_again) = kept_frame.texture(region).expect("second emprunt valide");
+        assert!(std::ptr::eq(tex, tex_again));
+        assert_eq!(subresource, subresource_again);
+    }
     drop(kept_frame);
 
     let _ = fs::remove_file(&avi_path);

@@ -347,7 +347,7 @@ impl<W: Write> Decoder<'_, W> {
                 active.gpu.copy_and_signal(
                     &active.pool,
                     slot,
-                    &texture,
+                    texture,
                     subresource,
                     active.region,
                     active.fence_value,

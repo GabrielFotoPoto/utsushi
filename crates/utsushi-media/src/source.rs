@@ -5,6 +5,7 @@
 //!
 //! Porté de `spikes/s2-gpu/src/decode.rs` et `spikes/s12a-poignee/src/child.rs`.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
@@ -63,7 +64,11 @@ pub enum Next {
 }
 
 enum FrameBacking {
-    Sample(IMFSample),
+    Sample {
+        // Declare avant `_sample` pour liberer la texture COM avant l'echantillon.
+        texture: OnceCell<(ID3D11Texture2D, u32)>,
+        _sample: IMFSample,
+    },
     Mft(crate::mft::RawGpuFrame),
 }
 
@@ -75,7 +80,7 @@ pub struct Frame {
 
 impl Frame {
     fn from_sample(sample: IMFSample, pts_us: i64) -> Self {
-        Self { backing: FrameBacking::Sample(sample), pts_us }
+        Self { backing: FrameBacking::Sample { texture: OnceCell::new(), _sample: sample }, pts_us }
     }
 
     fn from_mft(raw: crate::mft::RawGpuFrame) -> Self {
@@ -85,41 +90,65 @@ impl Frame {
 
     /// Texture NV12 du décodeur et indice de sa sous-ressource, vérifiés contre la zone `region` à copier :
     /// un échantillon qui sort de sa texture (flux hostile) est refusé avant tout `CopySubresourceRegion`.
-    pub fn texture(&self, region: Region) -> Result<(ID3D11Texture2D, u32), Fail> {
+    ///
+    /// L'emprunt est lié à la durée de vie de `self` afin que la texture ne puisse pas survivre à `Frame`
+    /// (et donc à son `IMFSample` ni à la DLL MFT) :
+    ///
+    /// ```compile_fail,E0505
+    /// use utsushi_media::gpu::Region;
+    /// use utsushi_media::source::Frame;
+    ///
+    /// fn texture_cannot_outlive_frame(frame: Frame, region: Region) {
+    ///     let (texture, _subresource) = frame.texture(region).unwrap();
+    ///     drop(frame);
+    ///     let _ = texture;
+    /// }
+    /// ```
+    pub fn texture(&self, region: Region) -> Result<(&ID3D11Texture2D, u32), Fail> {
         match &self.backing {
             FrameBacking::Mft(raw) => raw.texture_checked(region),
-            FrameBacking::Sample(sample) => {
-                // SAFETY : COM ; `raw` est une sortie locale, `from_raw` en prend la référence que `GetResource` a ajoutée.
-                unsafe {
-                    let buffer = sample
-                        .GetBufferByIndex(0)
-                        .map_err(|e| Fail::from_windows(Stage::ReadSample, "sample buffer", &e))?;
-                    // Pas de repli vers la mémoire système (D2) : un décodeur logiciel n'est pas pris en charge.
-                    let dxgi: IMFDXGIBuffer = buffer
-                        .cast()
-                        .map_err(|_| Fail::new(ErrorCode::UnsupportedFormat, "sample is not a gpu buffer"))?;
-                    let mut raw = std::ptr::null_mut();
-                    dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
-                        .map_err(|e| Fail::from_windows(Stage::ReadSample, "sample texture", &e))?;
-                    let texture = ID3D11Texture2D::from_raw(raw);
-                    let subresource = dxgi
-                        .GetSubresourceIndex()
-                        .map_err(|e| Fail::from_windows(Stage::ReadSample, "subresource", &e))?;
-                    let mut desc = Default::default();
-                    texture.GetDesc(&mut desc);
-                    let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
-                        && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
-                    if desc.Format != DXGI_FORMAT_NV12 || !inside {
-                        return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
+            FrameBacking::Sample { texture: cached, _sample: sample } => {
+                let (texture, subresource) = match cached.get() {
+                    Some(pair) => pair,
+                    None => {
+                        let pair = extract_sample_texture(sample)?;
+                        let _ = cached.set(pair);
+                        cached.get().expect("OnceCell initialized")
                     }
-                    // L'indice vient du décodeur de Media Foundation, qui lit un flux hostile : jamais hors du tableau.
-                    if !subresource_in_bounds(subresource, desc.ArraySize, desc.MipLevels) {
-                        return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
-                    }
-                    Ok((texture, subresource))
+                };
+                // SAFETY : COM ; `desc` est local et `texture` est une texture D3D11 valide.
+                let mut desc = Default::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
+                    && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
+                if desc.Format != DXGI_FORMAT_NV12 || !inside {
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
                 }
+                // L'indice vient du décodeur de Media Foundation, qui lit un flux hostile : jamais hors du tableau.
+                if !subresource_in_bounds(*subresource, desc.ArraySize, desc.MipLevels) {
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
+                }
+                Ok((texture, *subresource))
             }
         }
+    }
+}
+
+fn extract_sample_texture(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32), Fail> {
+    // SAFETY : COM ; `raw` est une sortie locale, `from_raw` en prend la référence que `GetResource` a ajoutée.
+    unsafe {
+        let buffer =
+            sample.GetBufferByIndex(0).map_err(|e| Fail::from_windows(Stage::ReadSample, "sample buffer", &e))?;
+        // Pas de repli vers la mémoire système (D2) : un décodeur logiciel n'est pas pris en charge.
+        let dxgi: IMFDXGIBuffer =
+            buffer.cast().map_err(|_| Fail::new(ErrorCode::UnsupportedFormat, "sample is not a gpu buffer"))?;
+        let mut raw = std::ptr::null_mut();
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
+            .map_err(|e| Fail::from_windows(Stage::ReadSample, "sample texture", &e))?;
+        let texture = ID3D11Texture2D::from_raw(raw);
+        let subresource =
+            dxgi.GetSubresourceIndex().map_err(|e| Fail::from_windows(Stage::ReadSample, "subresource", &e))?;
+        Ok((texture, subresource))
     }
 }
 
