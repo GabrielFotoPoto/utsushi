@@ -20,7 +20,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use utsushi_app::audio::{
-    AudioControl, AudioOutputState, AudioPipeline, AudioThread, last_audio_block_telemetry, reset_audio_block_telemetry,
+    AudioControl, AudioOutputState, AudioPipeline, AudioThread, audio_block_telemetry_snapshot,
+    last_audio_block_telemetry, reset_audio_block_telemetry,
 };
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::{ErrorKind, UserError};
@@ -865,20 +866,38 @@ fn critere_saut_1_given_h264_aac_when_100_rapid_seeks_then_no_stale_flood_and_ch
     let seek_deadline = Instant::now() + WAIT;
     while Instant::now() < seek_deadline {
         driver.poll(&file).expect("0 StaleFlood / Overloaded attendu sous rafale de 100 seeks");
-        let (b, ep, pts) = last_audio_block_telemetry();
-        if b > blocks0 && ep > initial_epoch && pts >= 500_000 {
+        let snap = audio_block_telemetry_snapshot();
+        if snap.blocks_received > blocks0
+            && snap.last_block_epoch > initial_epoch
+            && snap.last_seek_target_us == 500_000
+            && snap.last_block_epoch == snap.last_seek_epoch
+            && snap.last_block_pts_us >= 500_000
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (final_blocks, final_epoch, final_pts) = last_audio_block_telemetry();
+    let snap = audio_block_telemetry_snapshot();
     assert!(
-        final_blocks > blocks0 && final_epoch > initial_epoch,
-        "le bloc final doit provenir d'une nouvelle epoque apres rafale (blocks={final_blocks} vs {blocks0}, epoch={final_epoch} vs {initial_epoch})"
+        snap.blocks_received > blocks0 && snap.last_block_epoch > initial_epoch,
+        "le bloc final doit provenir d'une nouvelle epoque apres rafale (blocks={} vs {blocks0}, epoch={} vs {initial_epoch})",
+        snap.blocks_received,
+        snap.last_block_epoch
+    );
+    assert_eq!(
+        snap.last_seek_target_us, 500_000,
+        "le seek final envoye doit porter la cible 500_000 us (observe : {})",
+        snap.last_seek_target_us
+    );
+    assert_eq!(
+        snap.last_block_epoch, snap.last_seek_epoch,
+        "le bloc recu doit appartenir a l'epoque du seek final (bloc={}, seek_final={})",
+        snap.last_block_epoch, snap.last_seek_epoch
     );
     assert!(
-        final_pts >= 500_000,
-        "le dernier bloc de la derniere epoque doit porter la cible finale (>= 500_000 us), observe : {final_pts}"
+        snap.last_block_pts_us >= 500_000,
+        "le dernier bloc de la derniere epoque doit porter la cible finale (>= 500_000 us), observe : {}",
+        snap.last_block_pts_us
     );
     assert_eq!(
         find_pids_by_name(&staged.file_name).expect("enumeration processus").len(),
@@ -891,6 +910,7 @@ fn critere_saut_1_given_h264_aac_when_100_rapid_seeks_then_no_stale_flood_and_ch
     while !finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(finished.load(Ordering::Acquire), "le fil pilote audio doit se terminer proprement");
     assert!(
         wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
         "processus audio survivant"
@@ -1013,6 +1033,7 @@ fn critere_saut_3_given_pause_longer_than_frame_timeout_when_seek_and_resume_the
     while !finished.load(Ordering::Acquire) && Instant::now() < finish_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(finished.load(Ordering::Acquire), "le fil pilote audio doit se terminer proprement");
     assert!(
         wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
         "processus audio survivant"

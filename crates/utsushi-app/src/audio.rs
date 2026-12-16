@@ -11,9 +11,9 @@
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 #[cfg(feature = "test-hooks")]
-use std::sync::atomic::{AtomicI64, AtomicU32};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -35,12 +35,31 @@ pub const AUDIO_RING_CAPACITY_BYTES: u32 = 256 * 1024;
 
 #[cfg(feature = "test-hooks")]
 static INJECT_REOPEN_FAILURE: AtomicBool = AtomicBool::new(false);
+
+/// Instantane coherent de la telemetrie de test des blocs PCM recus et du dernier saut envoye.
 #[cfg(feature = "test-hooks")]
-static LAST_BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AudioBlockTelemetry {
+    pub blocks_received: u64,
+    pub last_block_epoch: u32,
+    pub last_block_pts_us: i64,
+    pub last_seek_epoch: u32,
+    pub last_seek_target_us: i64,
+}
+
 #[cfg(feature = "test-hooks")]
-static LAST_BLOCK_EPOCH: AtomicU32 = AtomicU32::new(0);
+impl AudioBlockTelemetry {
+    const EMPTY: Self = Self {
+        blocks_received: 0,
+        last_block_epoch: 0,
+        last_block_pts_us: -1,
+        last_seek_epoch: 0,
+        last_seek_target_us: -1,
+    };
+}
+
 #[cfg(feature = "test-hooks")]
-static LAST_BLOCK_PTS_US: AtomicI64 = AtomicI64::new(-1);
+static AUDIO_BLOCK_TELEMETRY: Mutex<AudioBlockTelemetry> = Mutex::new(AudioBlockTelemetry::EMPTY);
 
 /// Force l'echec de la prochaine reouverture de fichier sur le fil pilote audio (test uniquement).
 #[cfg(feature = "test-hooks")]
@@ -48,21 +67,24 @@ pub fn fail_next_audio_reopen() {
     INJECT_REOPEN_FAILURE.store(true, Ordering::Release);
 }
 
-/// Reinitialise la telemetrie de test des blocs PCM recus.
+/// Reinitialise la telemetrie de test des blocs PCM recus et des sauts envoyes.
 #[cfg(feature = "test-hooks")]
 pub fn reset_audio_block_telemetry() {
-    LAST_BLOCK_COUNT.store(0, Ordering::Release);
-    LAST_BLOCK_EPOCH.store(0, Ordering::Release);
-    LAST_BLOCK_PTS_US.store(-1, Ordering::Release);
+    let mut guard = AUDIO_BLOCK_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = AudioBlockTelemetry::EMPTY;
+}
+
+/// Retourne un instantane coherent `(bloc, epoque du dernier saut, cible du dernier saut)` (test uniquement).
+#[cfg(feature = "test-hooks")]
+pub fn audio_block_telemetry_snapshot() -> AudioBlockTelemetry {
+    *AUDIO_BLOCK_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Retourne `(blocks_received, last_epoch, last_pts_us)` pour le dernier bloc PCM valide recu (test uniquement).
 #[cfg(feature = "test-hooks")]
 pub fn last_audio_block_telemetry() -> (u64, u32, i64) {
-    let count = LAST_BLOCK_COUNT.load(Ordering::Acquire);
-    let epoch = LAST_BLOCK_EPOCH.load(Ordering::Acquire);
-    let pts_us = LAST_BLOCK_PTS_US.load(Ordering::Acquire);
-    (count, epoch, pts_us)
+    let snap = audio_block_telemetry_snapshot();
+    (snap.blocks_received, snap.last_block_epoch, snap.last_block_pts_us)
 }
 
 fn reopen_audio_file(file: &File) -> io::Result<File> {
@@ -512,7 +534,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
         let next_epoch = self.epoch.wrapping_add(1);
         self.epoch = next_epoch;
-        self.child.seek(next_epoch, SeekMode::Precise, target_us).map_err(|e| audio_send_error_kind(&e))
+        self.child.seek(next_epoch, SeekMode::Precise, target_us).map_err(|e| audio_send_error_kind(&e))?;
+        #[cfg(feature = "test-hooks")]
+        {
+            let mut guard = AUDIO_BLOCK_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.last_seek_epoch = next_epoch;
+            guard.last_seek_target_us = target_us;
+        }
+        Ok(())
     }
 
     /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie WASAPI sans jamais bloquer.
@@ -667,9 +696,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.blocks_received = self.blocks_received.saturating_add(1);
         #[cfg(feature = "test-hooks")]
         {
-            LAST_BLOCK_PTS_US.store(pts_us, Ordering::Release);
-            LAST_BLOCK_EPOCH.store(self.epoch, Ordering::Release);
-            LAST_BLOCK_COUNT.store(self.blocks_received, Ordering::Release);
+            let mut guard = AUDIO_BLOCK_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.blocks_received = self.blocks_received;
+            guard.last_block_epoch = self.epoch;
+            guard.last_block_pts_us = pts_us;
         }
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
