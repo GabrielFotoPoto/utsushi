@@ -13,6 +13,7 @@ use std::ffi::{OsString, c_void};
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use utsushi_ipc::{Codec, ErrorCode};
 pub use utsushi_process::{
@@ -500,17 +501,16 @@ pub(crate) fn verify_mft_identity_with_store_dir(
     MftIdentity { clsid, package_family_name, activatable_class_id, verified_appx, module_path }
 }
 
-/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec par CLSID (ou paquet AppX
-/// Microsoft effectivement installé, signé `Store`/`System` et vérifié) et nom (menace 6).
+/// Vérifie qu'une MFT appartient à la liste blanche explicite du codec :
+/// - H.264 : CLSID et nom système Microsoft (`System32\msmpeg2vdec.dll`) ;
+/// - HEVC : uniquement paquet AppX Microsoft effectivement installé, signé `Store`/`System`,
+///   protégé par DACL et dont la DLL est résolue avant chargement (aucun chemin COM/`ActivateObject`).
 pub fn is_allowed_mft(codec: Codec, identity: &MftIdentity, friendly_name: &str) -> bool {
     match codec {
         Codec::H264 => identity.clsid == Some(ALLOWED_H264_MFT_CLSID) && friendly_name == ALLOWED_H264_MFT,
         Codec::Hevc => {
             if friendly_name != ALLOWED_HEVC_MFT {
                 return false;
-            }
-            if identity.clsid == Some(ALLOWED_HEVC_MFT_CLSID) {
-                return true;
             }
             if identity.clsid.is_some() {
                 return false;
@@ -642,7 +642,9 @@ pub struct DecodedFrame {
 
 /// Texture GPU NV12 décodée par la MFT, pas encore copiée dans le pool partagé (F.2d.2).
 /// Conserve `IMFSample` vivant jusqu'à la fin de la copie (`Drop` après `texture`) pour empêcher
-/// la MFT DXVA (`IMFTrackedSample`) de réutiliser la surface avant `CopySubresourceRegion`.
+/// la MFT DXVA (`IMFTrackedSample`) de réutiliser la surface avant `CopySubresourceRegion`, et
+/// maintient le module DLL chargé (`_module`) déclaré APRÈS `texture` et `_sample` afin que le
+/// dernier `Release` COM ait toujours lieu avant `FreeLibrary`.
 pub struct RawGpuFrame {
     texture: ID3D11Texture2D,
     _sample: IMFSample,
@@ -650,6 +652,7 @@ pub struct RawGpuFrame {
     width: u32,
     height: u32,
     pub pts_us: i64,
+    _module: Option<Arc<LoadedMftLibrary>>,
 }
 
 impl RawGpuFrame {
@@ -673,13 +676,20 @@ impl RawGpuFrame {
 }
 
 /// Module DLL verifie et charge directement via `LoadLibraryExW` (System32 H.264 ou AppX HEVC).
-/// Libere proprement via `FreeLibrary` uniquement apres destruction de l'instance `IMFTransform`.
-struct LoadedDllModule(HMODULE);
+/// Partage via `Arc` entre `MftInstance` et chaque `RawGpuFrame` afin que `FreeLibrary` ne soit
+/// appele qu'apres le dernier `Release` COM (`IMFTransform` et tous les `IMFSample` issus de la DLL).
+struct LoadedMftLibrary(HMODULE);
 
-impl Drop for LoadedDllModule {
+// SAFETY : `HMODULE` est une poignee de module valide a l'echelle du processus ; `FreeLibrary`
+// peut etre appele depuis n'importe quel thread lorsque le dernier `Arc` est libere.
+unsafe impl Send for LoadedMftLibrary {}
+// SAFETY : `LoadedMftLibrary` n'expose aucune mutation interieure.
+unsafe impl Sync for LoadedMftLibrary {}
+
+impl Drop for LoadedMftLibrary {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY : poignee issue de `LoadLibraryExW`, liberee apres destruction de `mft`.
+            // SAFETY : poignee issue de `LoadLibraryExW`, liberee apres destruction de `mft` et des `IMFSample`.
             unsafe {
                 let _ = FreeLibrary(self.0);
             }
@@ -688,19 +698,34 @@ impl Drop for LoadedDllModule {
 }
 
 /// Source d'activation d'une MFT autorisee, reutilisee a l'identique au seek :
-/// - `ComActivate` : MFT COM HEVC identifiee par CLSID ;
 /// - `DirectSystemH264Dll` : MFT H.264 Microsoft chargee directement depuis `System32\msmpeg2vdec.dll`
-///   par `LoadLibraryExW` + `DllGetClassObject`, sans registre ni `IMFActivate::ActivateObject` ;
+///   par `LoadLibraryExW` + `DllGetClassObject`, sans registre ni activation COM ;
 /// - `DirectAppxDll` : MFT Store HEVC chargee directement depuis la DLL canonique du paquet
-///   verifie par `PackageManager` et protege par DACL, sans jamais passer par `IMFActivate::ActivateObject`.
+///   verifie par `PackageManager` et protege par DACL, sans jamais passer par l'activation COM.
 enum MftActivationSource {
-    ComActivate(IMFActivate),
-    DirectSystemH264Dll { module: LoadedDllModule, module_path: PathBuf },
-    DirectAppxDll { module: LoadedDllModule, module_path: PathBuf, install_dir: PathBuf, activatable_class_id: String },
+    DirectSystemH264Dll {
+        module: Arc<LoadedMftLibrary>,
+        module_path: PathBuf,
+    },
+    DirectAppxDll {
+        module: Arc<LoadedMftLibrary>,
+        module_path: PathBuf,
+        install_dir: PathBuf,
+        activatable_class_id: String,
+    },
 }
 
-/// Instance COM d'une MFT active, avec libération explicite (D3D manager détaché + `IMFShutdown` + `ShutdownObject`)
+impl MftActivationSource {
+    fn module(&self) -> Arc<LoadedMftLibrary> {
+        match self {
+            Self::DirectSystemH264Dll { module, .. } | Self::DirectAppxDll { module, .. } => Arc::clone(module),
+        }
+    }
+}
+
+/// Instance COM d'une MFT active, avec libération explicite (D3D manager détaché + `IMFShutdown`)
 /// pour ramener la fuite externe `HEVCVideoExtension` à au plus +1 sémaphore NT par seek (CF2a-3, #124).
+/// `mft` est déclaré AVANT `source` pour garantir que `IMFTransform` est libéré avant `Arc<LoadedMftLibrary>`.
 struct MftInstance {
     mft: Option<IMFTransform>,
     source: MftActivationSource,
@@ -710,6 +735,10 @@ struct MftInstance {
 impl MftInstance {
     fn mft(&self) -> Result<&IMFTransform, Fail> {
         self.mft.as_ref().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft dropped"))
+    }
+
+    fn module(&self) -> Arc<LoadedMftLibrary> {
+        self.source.module()
     }
 
     fn shutdown_mft(&mut self) {
@@ -723,9 +752,6 @@ impl MftInstance {
                     let _ = shutdown.Shutdown();
                 }
                 drop(mft);
-            }
-            if let MftActivationSource::ComActivate(ref act) = self.source {
-                let _ = act.ShutdownObject();
             }
         }
     }
@@ -1081,13 +1107,19 @@ impl MftDecoder {
     }
 
     /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2)
-    /// et conserve `IMFSample` vivant dans `RawGpuFrame` jusqu'après la copie.
+    /// et conserve `IMFSample` + `Arc<LoadedMftLibrary>` vivants dans `RawGpuFrame` jusqu'après la copie.
     unsafe fn verify_gpu_sample(&self, sample: IMFSample) -> Result<RawGpuFrame, Fail> {
-        unsafe { verify_gpu_sample_dims(sample, self.width, self.height) }
+        let module = self.instance.as_ref().map(MftInstance::module);
+        unsafe { verify_gpu_sample_dims(sample, self.width, self.height, module) }
     }
 }
 
-unsafe fn verify_gpu_sample_dims(sample: IMFSample, max_w: u32, max_h: u32) -> Result<RawGpuFrame, Fail> {
+unsafe fn verify_gpu_sample_dims(
+    sample: IMFSample,
+    max_w: u32,
+    max_h: u32,
+    module: Option<Arc<LoadedMftLibrary>>,
+) -> Result<RawGpuFrame, Fail> {
     let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
     let pts_us = pts_hns / 10;
 
@@ -1128,7 +1160,7 @@ unsafe fn verify_gpu_sample_dims(sample: IMFSample, max_w: u32, max_h: u32) -> R
 
     let copy_w = max_w.min(desc.Width);
     let copy_h = max_h.min(desc.Height);
-    Ok(RawGpuFrame { texture, _sample: sample, subresource, width: copy_w, height: copy_h, pts_us })
+    Ok(RawGpuFrame { texture, _sample: sample, subresource, width: copy_w, height: copy_h, pts_us, _module: module })
 }
 
 fn wide_null_terminated(path: &Path) -> Vec<u16> {
@@ -1142,14 +1174,14 @@ unsafe fn load_dll_direct(
     canonical_path: &Path,
     flags: LOAD_LIBRARY_FLAGS,
     at: &'static str,
-) -> Result<LoadedDllModule, Fail> {
+) -> Result<Arc<LoadedMftLibrary>, Fail> {
     let wide = wide_null_terminated(canonical_path);
     let module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) }.map_err(|e| Fail {
         code: ErrorCode::DecoderFailed,
         at,
         hresult: Some(e.code().0),
     })?;
-    Ok(LoadedDllModule(module))
+    Ok(Arc::new(LoadedMftLibrary(module)))
 }
 
 /// Instancie `IMFTransform` directement via `DllGetClassObject(clsid, IID_IClassFactory)` sans registre
@@ -1182,7 +1214,7 @@ unsafe fn load_appx_dll(
     canonical_path: &Path,
     install_dir: &Path,
     expected_family: &str,
-) -> Result<LoadedDllModule, Fail> {
+) -> Result<Arc<LoadedMftLibrary>, Fail> {
     if verify_prechecked_store_dir(expected_family, install_dir).is_none() {
         return Err(Fail::new(ErrorCode::DecoderFailed, "appx install dir invalid"));
     }
@@ -1399,37 +1431,21 @@ fn open_mft_instance(
         CoTaskMemFree(Some(activates.cast()));
 
         open_first_matching_mft(codec, enumerated, |identity, friendly_name, act| {
-            // Pour l'extension Store HEVC (AppX sans CLSID), on ne passe jamais par `IMFActivate::ActivateObject` :
-            // la confiance repose sur `PackageManager` + DACL non inscriptible, et on charge la DLL canonique
-            // directement par `LoadLibraryExW` avec drapeaux restreints.
-            let (mft, source) = if identity.clsid.is_none() {
-                let (Some(expected_path), Some(pkg), Some(class_id)) = (
-                    identity.module_path.clone(),
-                    identity.verified_appx.as_ref(),
-                    identity.activatable_class_id.clone(),
-                ) else {
-                    return Err(Fail::new(ErrorCode::DecoderFailed, "appx identity incomplete"));
-                };
-                let module = load_appx_dll(&expected_path, &pkg.install_dir, &pkg.package_family_name)?;
-                let mft = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)?;
-                // `act` est libere ici sans jamais avoir ete active.
-                drop(act);
-                (
-                    mft,
-                    MftActivationSource::DirectAppxDll {
-                        module,
-                        module_path: expected_path,
-                        install_dir: pkg.install_dir.clone(),
-                        activatable_class_id: class_id,
-                    },
-                )
-            } else {
-                let mft = act.ActivateObject::<IMFTransform>().map_err(|e| Fail {
-                    code: ErrorCode::DecoderFailed,
-                    at: "ActivateObject",
-                    hresult: Some(e.code().0),
-                })?;
-                (mft, MftActivationSource::ComActivate(act))
+            // `act` est libere immediatement sans jamais etre active : pour HEVC, seul le chemin
+            // direct AppX verifie (`PackageManager` + DACL non inscriptible + `LoadLibraryExW`) est autorise.
+            drop(act);
+            let (Some(expected_path), Some(pkg), Some(class_id)) =
+                (identity.module_path.clone(), identity.verified_appx.as_ref(), identity.activatable_class_id.clone())
+            else {
+                return Err(Fail::new(ErrorCode::DecoderFailed, "appx identity incomplete"));
+            };
+            let module = load_appx_dll(&expected_path, &pkg.install_dir, &pkg.package_family_name)?;
+            let mft = instantiate_mft_from_appx_module(module.0, &expected_path, &pkg.install_dir, &class_id)?;
+            let source = MftActivationSource::DirectAppxDll {
+                module,
+                module_path: expected_path,
+                install_dir: pkg.install_dir.clone(),
+                activatable_class_id: class_id,
             };
 
             let instance = MftInstance { mft: Some(mft), source, friendly_name: friendly_name.to_owned() };
@@ -1453,15 +1469,10 @@ fn reactivate_and_configure_mft(
         Codec::Hevc => MFVideoFormat_HEVC,
         _ => return Err(Fail::new(ErrorCode::UnsupportedFormat, "mft unsupported codec")),
     };
-    // SAFETY : reactivation par le meme chemin verifie qu'a l'ouverture initiale (DLL AppX directe
-    // deja chargee pour HEVC Store, DLL System32 directe pour H.264, ou `IMFActivate` COM HEVC).
+    // SAFETY : reactivation par le meme chemin direct verifie qu'a l'ouverture initiale
+    // (DLL System32 directe pour H.264 ou DLL AppX directe deja chargee pour HEVC Store).
     unsafe {
         let mft: IMFTransform = match &source {
-            MftActivationSource::ComActivate(activate) => activate.ActivateObject().map_err(|e| Fail {
-                code: ErrorCode::DecoderFailed,
-                at: "ActivateObject seek",
-                hresult: Some(e.code().0),
-            })?,
             MftActivationSource::DirectSystemH264Dll { module, .. } => {
                 instantiate_h264_mft_from_system_module(module.0)?
             }
@@ -1873,21 +1884,36 @@ mod tests {
                 (vtbl.Release)(raw)
             };
 
+            let lib = load_dll_direct(
+                Path::new(r"C:\Windows\System32\kernel32.dll"),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+                "test LoadLibraryExW kernel32",
+            )
+            .expect("LoadLibraryExW kernel32");
+            assert_eq!(Arc::strong_count(&lib), 1);
+
             let before = refcount(&sample_probe);
-            let frame = verify_gpu_sample_dims(sample, 16, 16).expect("verify_gpu_sample_dims");
+            let frame = verify_gpu_sample_dims(sample, 16, 16, Some(Arc::clone(&lib))).expect("verify_gpu_sample_dims");
             assert_eq!(frame.pts_us, 12_345);
+            assert_eq!(Arc::strong_count(&lib), 2, "RawGpuFrame doit partager l'Arc<LoadedMftLibrary>");
             let during = refcount(&sample_probe);
             assert!(
                 during >= before,
                 "RawGpuFrame doit conserver la référence IMFSample (avant={before}, pendant={during})"
             );
             drop(frame);
+            assert_eq!(
+                Arc::strong_count(&lib),
+                1,
+                "le Drop de RawGpuFrame doit liberer sa reference Arc<LoadedMftLibrary>"
+            );
             let after = refcount(&sample_probe);
             assert_eq!(
                 after,
                 during - 1,
                 "le Drop de RawGpuFrame doit libérer exactement sa référence IMFSample (pendant={during}, après={after})"
             );
+            drop(lib);
         }
     }
 

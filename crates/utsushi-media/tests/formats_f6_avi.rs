@@ -23,8 +23,8 @@ use utsushi_media::annexb::{packet_to_annexb, parse_avcc};
 use utsushi_media::gpu::Gpu;
 use utsushi_media::handle_stream::OwnedFile;
 use utsushi_media::mft::{
-    ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, MftDecoder, MftIdentity, is_allowed_system_h264_dll,
-    open_first_matching_mft,
+    ALLOWED_H264_MFT, ALLOWED_H264_MFT_CLSID, MftDecoder, MftIdentity, enumerate_mft_descriptors,
+    is_allowed_system_h264_dll, open_first_matching_mft,
 };
 use utsushi_media::source::{Next, Source, fourcc_guid, is_excluded_video_subtype};
 use utsushi_media::synth::{Spec, VideoCodec};
@@ -470,6 +470,7 @@ fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activate
     let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
 
     let activations = Arc::new(AtomicUsize::new(0));
+    let before_enum = enumerate_mft_descriptors(Codec::H264).expect("MFTEnumEx H.264 avant MFTRegisterLocal");
     let factory: IClassFactory = FakePriorityH264Factory { activations: Arc::clone(&activations) }.into();
     let input_types = [MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 }];
     let output_types = [MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 }];
@@ -486,6 +487,30 @@ fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activate
         .expect("MFTRegisterLocal");
     }
     let _guard = LocalMftGuard(factory);
+
+    // 0. Prouve l'hypothese du test : la fabrique locale factice apparait bien en position 0 de MFTEnumEx H.264
+    // (devant la liste precedente et sans CLSID systeme, Windows omettant MFT_FRIENDLY_NAME sur MFTRegisterLocal).
+    let after_enum = enumerate_mft_descriptors(Codec::H264).expect("MFTEnumEx H.264 apres MFTRegisterLocal");
+    assert_eq!(
+        after_enum.len(),
+        before_enum.len() + 1,
+        "MFTRegisterLocal doit ajouter exactement 1 candidat H.264 dans MFTEnumEx (avant={}, apres={})",
+        before_enum.len(),
+        after_enum.len()
+    );
+    assert!(
+        after_enum[0].identity.clsid.is_none()
+            && (after_enum[0].friendly_name == "ZZ-TEST Fake Priority H264 Decoder"
+                || after_enum[0].friendly_name.is_empty()),
+        "la MFT locale factice doit apparaitre en position 0 de MFTEnumEx, recu: {:?}",
+        after_enum[0]
+    );
+    assert_eq!(
+        &after_enum[1..],
+        before_enum.as_slice(),
+        "la MFT locale factice doit decaler les MFT H.264 existantes a partir de la position 1"
+    );
+    assert_eq!(activations.load(Ordering::SeqCst), 0, "MFTEnumEx seul ne doit pas activer la MFT locale");
 
     // 1. Verifie que MftDecoder H.264 charge directement System32\msmpeg2vdec.dll sans activer la MFT locale.
     let direct = MftDecoder::open(&gpu, Codec::H264, 320, 240).expect("MftDecoder H.264 direct");
@@ -525,6 +550,42 @@ fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activate
     );
     drop(source);
     drop(owned);
+    let _ = fs::remove_file(&avi_path);
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn cf6_5_given_frame_from_avi_source_when_source_dropped_before_frame_then_frame_drop_succeeds() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+    let (avi_path, _spec) = synth_h264_avi("ZZ-TEST-frame-outlives-source");
+    let file = File::open(&avi_path).expect("ouverture avi");
+    let owned = Arc::new(OwnedFile::new(HANDLE(file.into_raw_handle())));
+    let mut source = Source::open(&owned, &gpu, 0).expect("Source::open AVI");
+    let region = source.info().display;
+
+    let mut kept_frame = None;
+    for _ in 0..10 {
+        match source.read_next(&gpu).expect("read_next AVI") {
+            Next::Frame(frame) => {
+                kept_frame = Some(frame);
+                break;
+            }
+            Next::Gap => {}
+            Next::EndOfStream => break,
+        }
+    }
+    let kept_frame = kept_frame.expect("au moins une image AVI attendue");
+
+    // Detruit la source (et son MftDecoder) alors que l'image issue de sa DLL est encore vivante.
+    drop(source);
+    drop(owned);
+
+    // L'image reste exploitable puis sa liberation (Release IMFSample avant FreeLibrary) ne plante pas.
+    let (tex, _subresource) = kept_frame.texture(region).expect("texture valide apres drop(source)");
+    drop(tex);
+    drop(kept_frame);
+
     let _ = fs::remove_file(&avi_path);
 }
 
