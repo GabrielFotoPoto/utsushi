@@ -7,6 +7,11 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!(
+    "La feature `test-hooks` de utsushi-app est reservee aux tests (debug) et interdite en build release (CD8)."
+);
+
 pub mod app;
 pub mod audio;
 pub mod clock;

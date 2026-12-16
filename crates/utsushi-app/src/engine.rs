@@ -999,6 +999,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
             match ev {
                 ChildEvent::Message(Message::Hello { .. }) => {
+                    // `open` reouvre le fichier via `ReOpenFile` (meme cout que l'ouverture initiale) :
+                    // accepte ici cote moteur video, hors barriere courte.
                     pair.demux.open(&self._file, 1, self.open_start_us)?;
                 }
                 ChildEvent::Message(Message::Probe(_)) => {}
@@ -1047,6 +1049,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     self.child.open_pipe_duplex(&pipe, 1, self.open_start_us)?;
                     drop(pipe);
                 } else {
+                    // `open` reouvre le fichier via `ReOpenFile` (meme cout que l'ouverture initiale) :
+                    // accepte ici cote moteur video, hors barriere courte.
                     self.child.open(&self._file, 1, self.open_start_us)?;
                 }
                 Ok(())

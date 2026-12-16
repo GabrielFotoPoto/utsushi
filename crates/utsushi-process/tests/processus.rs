@@ -756,3 +756,21 @@ fn handle_count_reads_running_child_and_rejects_stopped_child() {
     child.stop();
     assert!(child.handle_count().is_err(), "un fils arrêté ne renvoie plus de compte");
 }
+
+// GIVEN un fichier ouvert sans partage (ReOpenFile echoue avec ERROR_SHARING_VIOLATION)
+// WHEN Child::open tente de le dupliquer vers le fils
+// THEN SendError::Handoff est renvoye sans panique.
+#[test]
+fn reopen_failure_before_handoff_returns_handoff_error() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = Scratch::new("reopen-handoff");
+    let path = scratch.write("ZZ-TEST-reopen-handoff.bin", b"donnees fictives");
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).expect("ouverture exclusive");
+
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let err = child.open(&file, 1, 0).expect_err("ReOpenFile doit echouer sur un fichier sans partage");
+    assert!(matches!(err, SendError::Handoff(_)), "SendError::Handoff attendu, recu {err:?}");
+    child.stop();
+}

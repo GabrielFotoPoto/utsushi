@@ -21,7 +21,10 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
-use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE, GetFileType,
+    ReOpenFile,
+};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
@@ -537,25 +540,73 @@ fn mitigation_flags(policies: Policies) -> u64 {
     flags
 }
 
-/// Duplique la poignée de `file` dans `process` en **lecture seule** et sans héritage ; renvoie sa valeur
-/// dans ce processus (C14). Le fils n'a jamais le chemin.
-pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+/// Ouvre un `FILE_OBJECT` independant (sans chemin, via `ReOpenFile`) en **lecture seule** (C14),
+/// apres avoir verifie que la poignee source dispose deja des droits demandes.
+///
+/// A appeler **avant** toute barriere courte (par exemple sur le fil pilote audio) pour preparer une
+/// poignee independante transmise ensuite sans I/O synchrone via [`crate::Child::open_nowait`].
+pub fn reopen_read_only(file: &File) -> io::Result<File> {
+    const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    // Verifie que la poignee source dispose deja des droits demandes : `ReOpenFile` reevalue la DACL du
+    // fichier et pourrait sinon elargir une poignee ouverte sans droit de lecture (ex. ecriture seule).
+    let mut ro_probe = HANDLE::default();
+    // SAFETY : `file` est une poignee valide ; `DuplicateHandle` ne peut jamais elargir ses droits.
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            HANDLE(file.as_raw_handle()),
+            GetCurrentProcess(),
+            &mut ro_probe,
+            ACCESS,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(io::Error::from)?;
+    // SAFETY : poignee valide obtenue ci-dessus, fermee automatiquement au `Drop`.
+    let ro_probe = unsafe { OwnedHandle::from_raw_handle(ro_probe.0) };
+
+    // SAFETY : `ro_probe` est une poignee valide en lecture seule ; `ReOpenFile` ouvre un nouveau
+    // `FILE_OBJECT` independant avec les memes droits strictement en lecture seule (C14), sans chemin.
+    let reopened = unsafe { ReOpenFile(HANDLE(ro_probe.as_raw_handle()), ACCESS, share, FILE_FLAGS_AND_ATTRIBUTES(0)) }
+        .map_err(io::Error::from)?;
+    // SAFETY : poignee valide ouverte ci-dessus, confiee aussitot a `File` qui la fermera au `Drop`.
+    Ok(unsafe { File::from_raw_handle(reopened.0) })
+}
+
+/// Duplique une poignee de fichier **deja preparee** (typiquement issue de [`reopen_read_only`]) dans
+/// `process` en **lecture seule** et sans heritage, sans aucun `ReOpenFile` synchrone (C14).
+pub(crate) fn duplicate_existing_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let mut duplicate = HANDLE::default();
-    // SAFETY : la poignée du fichier et celle du processus (droit `PROCESS_DUP_HANDLE`, accordé par
-    // `CreateProcessW`) sont valides ; `duplicate` est une sortie locale.
+    // SAFETY : `file` et `process` (droit `PROCESS_DUP_HANDLE`, accorde par `CreateProcessW`) sont
+    // valides ; `duplicate` est une sortie locale, sans heritage.
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
             HANDLE(file.as_raw_handle()),
             HANDLE(process.as_raw_handle()),
             &mut duplicate,
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            ACCESS,
             false,
             DUPLICATE_HANDLE_OPTIONS(0),
         )
     }
     .map_err(io::Error::from)?;
     Ok(duplicate.0 as usize as u64)
+}
+
+/// Ouvre un `FILE_OBJECT` independant (sans chemin, via [`reopen_read_only`]) en **lecture seule** et le
+/// duplique dans `process` sans heritage ; renvoie sa valeur dans ce processus (C14).
+///
+/// Un `FILE_OBJECT` independant garantit a chaque fils son propre `CurrentByteOffset` noyau : un fils lisant
+/// par `ReadFile` + `OVERLAPPED` sur poignee synchrone ne deplace jamais le curseur d'un autre fils lisant par
+/// `Read` / `Seek`.
+pub(crate) fn duplicate_read_only(file: &File, process: &OwnedHandle) -> io::Result<u64> {
+    let independent = reopen_read_only(file)?;
+    duplicate_existing_read_only(&independent, process)
 }
 
 /// Duplique une poignée de tube OS (`FILE_TYPE_PIPE`) dans `process` en mode duplex lecture/écriture
@@ -933,5 +984,129 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn duplicate_read_only_gives_independent_file_objects() {
+        use std::io::{Read, Seek};
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+        use windows::Win32::System::IO::OVERLAPPED;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-file-object-offset-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+        let data: Vec<u8> = (0..(128 * 1024usize)).map(|i| ((i / 4096) ^ (i & 0xff)) as u8).collect();
+        std::fs::write(&path, &data).expect("ecriture fichier test");
+
+        let file = File::open(&path).expect("ouverture fichier test");
+        let mut self_proc = HANDLE::default();
+        // SAFETY : duplication de la pseudo-poignee du processus courant pour tester duplicate_read_only.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                &mut self_proc,
+                0,
+                false,
+                windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+            .expect("dup self");
+        }
+        // SAFETY : poignee valide obtenue ci-dessus.
+        let proc_owned = unsafe { OwnedHandle::from_raw_handle(self_proc.0) };
+
+        let h1 = duplicate_read_only(&file, &proc_owned).expect("premier duplicate_read_only");
+        let h2 = duplicate_read_only(&file, &proc_owned).expect("second duplicate_read_only");
+        // SAFETY : poignees valides dupliquees dans ce processus.
+        let f1 = unsafe { File::from_raw_handle(h1 as usize as *mut c_void) };
+        let mut f2 = unsafe { File::from_raw_handle(h2 as usize as *mut c_void) };
+
+        // f2 lit 16 octets au debut -> position attendue = 16.
+        let mut head = [0u8; 16];
+        f2.read_exact(&mut head).expect("lecture initiale f2");
+        assert_eq!(head, data[0..16]);
+        assert_eq!(f2.stream_position().expect("pos f2 initiale"), 16);
+
+        // f1 lit a un offset lointain via ReadFile + OVERLAPPED (comme handle_stream.rs).
+        let mut far_buf = [0u8; 4096];
+        let mut done = 0u32;
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.Anonymous.Anonymous.Offset = 98_304;
+        // SAFETY : poignee valide et tampons vivants pendant l'appel synchrone.
+        unsafe {
+            ReadFile(HANDLE(f1.as_raw_handle()), Some(&mut far_buf), Some(&mut done), Some(&mut overlapped))
+                .expect("ReadFile OVERLAPPED sur f1");
+        }
+        assert_eq!(done as usize, far_buf.len());
+        assert_eq!(far_buf.as_slice(), &data[98_304..(98_304 + 4096)]);
+
+        // La position de f2 doit etre inchangee (FILE_OBJECT independant).
+        assert_eq!(
+            f2.stream_position().expect("pos f2 apres lecture lointaine f1"),
+            16,
+            "CurrentByteOffset partage entre les deux poignees"
+        );
+        let mut next = [0u8; 16];
+        f2.read_exact(&mut next).expect("lecture suivante f2");
+        assert_eq!(next, data[16..32]);
+
+        // Garantie C14 : la poignee dupliquee reste strictement en lecture seule.
+        let mut written = 0u32;
+        // SAFETY : tentative d'ecriture sur une poignee RO.
+        let write_res = unsafe { WriteFile(HANDLE(f1.as_raw_handle()), Some(b"X"), Some(&mut written), None) };
+        let err = write_res.expect_err("ecriture doit etre refusee (C14)");
+        assert_eq!(err.code(), ERROR_ACCESS_DENIED.to_hresult());
+    }
+
+    #[test]
+    fn duplicate_read_only_fails_when_reopen_is_denied() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // Un fichier ouvert en mode exclusif (share_mode = 0) fait echouer ReOpenFile
+        // (ERROR_SHARING_VIOLATION), meme si DuplicateHandle aurait reussi.
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-reopen-denied-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, b"contenu fictif").expect("ecriture fichier test");
+        let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).expect("ouverture exclusive");
+
+        let mut self_proc = HANDLE::default();
+        // SAFETY : duplication de la pseudo-poignee du processus courant.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                GetCurrentProcess(),
+                &mut self_proc,
+                0,
+                false,
+                windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+            .expect("dup self");
+        }
+        // SAFETY : poignee valide obtenue ci-dessus.
+        let proc_owned = unsafe { OwnedHandle::from_raw_handle(self_proc.0) };
+
+        let err = duplicate_read_only(&file, &proc_owned)
+            .expect_err("ReOpenFile doit echouer sur un fichier ouvert sans partage");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult().0),
+            "ERROR_SHARING_VIOLATION attendu : {err:?}"
+        );
     }
 }

@@ -9,8 +9,11 @@
 //!   interrompre la lecture vidéo.
 
 use std::fs::File;
+use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +32,46 @@ use utsushi_ui::seek::SeekGate;
 
 /// Capacité de la section mémoire partagée PCM (256 Kio, bornée sous `MAX_AUDIO_RING_BYTES` = 4 Mio).
 pub const AUDIO_RING_CAPACITY_BYTES: u32 = 256 * 1024;
+
+#[cfg(feature = "test-hooks")]
+static INJECT_REOPEN_FAILURE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_EPOCH: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "test-hooks")]
+static LAST_BLOCK_PTS_US: AtomicI64 = AtomicI64::new(-1);
+
+/// Force l'echec de la prochaine reouverture de fichier sur le fil pilote audio (test uniquement).
+#[cfg(feature = "test-hooks")]
+pub fn fail_next_audio_reopen() {
+    INJECT_REOPEN_FAILURE.store(true, Ordering::Release);
+}
+
+/// Reinitialise la telemetrie de test des blocs PCM recus.
+#[cfg(feature = "test-hooks")]
+pub fn reset_audio_block_telemetry() {
+    LAST_BLOCK_COUNT.store(0, Ordering::Release);
+    LAST_BLOCK_EPOCH.store(0, Ordering::Release);
+    LAST_BLOCK_PTS_US.store(-1, Ordering::Release);
+}
+
+/// Retourne `(blocks_received, last_epoch, last_pts_us)` pour le dernier bloc PCM valide recu (test uniquement).
+#[cfg(feature = "test-hooks")]
+pub fn last_audio_block_telemetry() -> (u64, u32, i64) {
+    let count = LAST_BLOCK_COUNT.load(Ordering::Acquire);
+    let epoch = LAST_BLOCK_EPOCH.load(Ordering::Acquire);
+    let pts_us = LAST_BLOCK_PTS_US.load(Ordering::Acquire);
+    (count, epoch, pts_us)
+}
+
+fn reopen_audio_file(file: &File) -> io::Result<File> {
+    #[cfg(feature = "test-hooks")]
+    if INJECT_REOPEN_FAILURE.swap(false, Ordering::AcqRel) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure"));
+    }
+    utsushi_process::reopen_read_only(file)
+}
 
 /// Nombre maximal de messages audio drainés par tour du moteur pour ne jamais affamer la vidéo.
 const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
@@ -293,7 +336,6 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     input_format: Option<PcmFormat>,
     /// Époque propre au fils audio : reste strictement croissante même si le décodeur vidéo est recyclé.
     epoch: u32,
-    epoch_target_us: i64,
     open_start_us: i64,
     ring_ready: bool,
     paused: bool,
@@ -305,8 +347,6 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     pending_pos: usize,
     scratch: Vec<f32>,
     blocks_received: u64,
-    last_block_epoch: u32,
-    last_block_pts_us: Option<i64>,
     output_state: AudioOutputState,
 }
 
@@ -370,7 +410,6 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             resampler: None,
             input_format: None,
             epoch: 1,
-            epoch_target_us: start_us.max(0),
             open_start_us: start_us.max(0),
             ring_ready: false,
             paused,
@@ -382,30 +421,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             pending_pos: 0,
             scratch: Vec::new(),
             blocks_received: 0,
-            last_block_epoch: 0,
-            last_block_pts_us: None,
             output_state: AudioOutputState::Pending,
         }
     }
 
     pub fn blocks_received(&self) -> u64 {
         self.blocks_received
-    }
-
-    pub fn epoch(&self) -> u32 {
-        self.epoch
-    }
-
-    pub fn last_block_epoch(&self) -> u32 {
-        self.last_block_epoch
-    }
-
-    pub fn epoch_target_us(&self) -> i64 {
-        self.epoch_target_us
-    }
-
-    pub fn last_block_pts_us(&self) -> Option<i64> {
-        self.last_block_pts_us
     }
 
     pub fn has_output(&self) -> bool {
@@ -491,7 +512,6 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
         let next_epoch = self.epoch.wrapping_add(1);
         self.epoch = next_epoch;
-        self.epoch_target_us = target_us;
         self.child.seek(next_epoch, SeekMode::Precise, target_us).map_err(|e| audio_send_error_kind(&e))
     }
 
@@ -645,8 +665,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             .read_block(offset_bytes, frames, pts_us, &mut self.scratch)
             .map_err(|_| ErrorKind::AudioStopped)?;
         self.blocks_received = self.blocks_received.saturating_add(1);
-        self.last_block_epoch = self.epoch;
-        self.last_block_pts_us = Some(pts_us);
+        #[cfg(feature = "test-hooks")]
+        {
+            LAST_BLOCK_PTS_US.store(pts_us, Ordering::Release);
+            LAST_BLOCK_EPOCH.store(self.epoch, Ordering::Release);
+            LAST_BLOCK_COUNT.store(self.blocks_received, Ordering::Release);
+        }
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
             let resampled = resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?;
@@ -745,10 +769,6 @@ impl Drop for FinishedGuard {
 
 struct AudioThreadTelemetry {
     blocks_received: Arc<AtomicU64>,
-    epoch: Arc<AtomicU32>,
-    last_block_epoch: Arc<AtomicU32>,
-    epoch_target_us: Arc<AtomicI64>,
-    last_block_pts_us: Arc<AtomicI64>,
     output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
 }
@@ -757,10 +777,6 @@ impl AudioThreadTelemetry {
     fn new() -> Self {
         Self {
             blocks_received: Arc::new(AtomicU64::new(0)),
-            epoch: Arc::new(AtomicU32::new(1)),
-            last_block_epoch: Arc::new(AtomicU32::new(0)),
-            epoch_target_us: Arc::new(AtomicI64::new(0)),
-            last_block_pts_us: Arc::new(AtomicI64::new(i64::MIN)),
             output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
         }
@@ -769,10 +785,6 @@ impl AudioThreadTelemetry {
     fn clone_handles(&self) -> Self {
         Self {
             blocks_received: Arc::clone(&self.blocks_received),
-            epoch: Arc::clone(&self.epoch),
-            last_block_epoch: Arc::clone(&self.last_block_epoch),
-            epoch_target_us: Arc::clone(&self.epoch_target_us),
-            last_block_pts_us: Arc::clone(&self.last_block_pts_us),
             output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
         }
@@ -783,12 +795,6 @@ impl AudioThreadTelemetry {
         if state == AudioOutputState::Active {
             self.output_frames_played.store(pipeline.output_frames_played(), Ordering::Release);
         }
-        if let Some(pts_us) = pipeline.last_block_pts_us() {
-            self.last_block_pts_us.store(pts_us, Ordering::Release);
-        }
-        self.epoch_target_us.store(pipeline.epoch_target_us(), Ordering::Release);
-        self.epoch.store(pipeline.epoch(), Ordering::Release);
-        self.last_block_epoch.store(pipeline.last_block_epoch(), Ordering::Release);
         // Publier `output_state` avant `blocks_received` garantit que tout observateur qui voit
         // un bloc reçu dispose aussi de l'état résolu de la sortie WASAPI.
         self.output_state.store(state as u8, Ordering::Release);
@@ -872,6 +878,31 @@ impl AudioThread {
         )
     }
 
+    /// Comme [`Self::spawn`], en injectant un echec de reouverture sur **ce pilote uniquement**
+    /// (sans etat global : sur en execution parallele, reserve aux tests sous `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn spawn_with_reopen_failure(
+        supervisor: Arc<Supervisor>,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+    ) -> Result<Self, ErrorKind> {
+        let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
+        let stop_gate = Arc::new(StopGate::new());
+        let output_stop = Arc::clone(&stop_gate);
+        Self::spawn_inner_with_reopen(
+            cloned_file,
+            start_us,
+            paused,
+            stop_gate,
+            Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
+            move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure")),
+        )
+    }
+
     /// Lance le fil audio dédié à partir de composants déjà construits (utile aux tests).
     pub fn spawn_from_parts<A, R, O>(
         child: A,
@@ -949,6 +980,25 @@ impl AudioThread {
         O: AudioOutput + 'static,
         F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
     {
+        Self::spawn_inner_with_reopen(file, start_us, paused, stop_gate, open_output, starter, reopen_audio_file)
+    }
+
+    fn spawn_inner_with_reopen<A, R, O, F, G>(
+        file: File,
+        start_us: i64,
+        paused: bool,
+        stop_gate: Arc<StopGate>,
+        open_output: OpenOutputFn<O>,
+        starter: F,
+        reopen: G,
+    ) -> Result<Self, ErrorKind>
+    where
+        A: AudioPeer + Send + 'static,
+        R: AudioRing + Send + 'static,
+        O: AudioOutput + 'static,
+        F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
+        G: FnOnce(&File) -> io::Result<File> + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
         let finished_flag = Arc::new(AtomicBool::new(false));
@@ -967,6 +1017,21 @@ impl AudioThread {
                     let notice_tx = notice_tx;
                     let open_output = open_output;
                     let starter = starter;
+                    let reopen = reopen;
+                    if thread_stop.is_stopped() {
+                        return;
+                    }
+                    // Prepare le `FILE_OBJECT` independant avant la barriere et avant la boucle `poll`,
+                    // pour que `Child::open_nowait` ne fasse ensuite que `DuplicateHandle`.
+                    let file = match reopen(&file) {
+                        Ok(independent) => independent,
+                        Err(_) => {
+                            if !thread_stop.is_stopped() {
+                                let _ = notice_tx.send(ErrorKind::AudioStopped);
+                            }
+                            return;
+                        }
+                    };
                     if thread_stop.is_stopped() {
                         return;
                     }
@@ -1013,26 +1078,6 @@ impl AudioThread {
     /// Nombre de blocs PCM validés reçus par le pipeline dans le fil de pilotage.
     pub fn blocks_received(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.telemetry.blocks_received)
-    }
-
-    /// Époque courante du pipeline audio.
-    pub fn epoch(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.telemetry.epoch)
-    }
-
-    /// Époque du dernier bloc PCM validé reçu par le pipeline (`0` avant le premier bloc).
-    pub fn last_block_epoch(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.telemetry.last_block_epoch)
-    }
-
-    /// Cible en microsecondes associée à l'époque courante du pipeline audio.
-    pub fn epoch_target_us(&self) -> Arc<AtomicI64> {
-        Arc::clone(&self.telemetry.epoch_target_us)
-    }
-
-    /// Dernier `pts_us` de bloc PCM valide livre par le pipeline (`i64::MIN` tant qu'aucun bloc n'est recu).
-    pub fn last_block_pts_us(&self) -> Arc<AtomicI64> {
-        Arc::clone(&self.telemetry.last_block_pts_us)
     }
 
     /// État d'ouverture de la sortie audio (WASAPI) encodé en [`AudioOutputState`].
