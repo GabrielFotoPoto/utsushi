@@ -73,7 +73,7 @@ Dans tous les cas **le message actuel est corrigé** (il cite un installateur in
 2. **Analyse brevets et codecs terminée** : sa conclusion conditionne la publication ; la section P12 attend son texte.
 3. **CI de `main` verte** sur le commit tagué (P5) **et** `scripts/verify.ps1` (tests GPU locaux) passé et cité dans les notes (la CI n'a pas de GPU).
 4. **Réparation du confinement (section 4)** livrée et essayée sur un poste neuf (P1, P2, P14) : sinon le premier lancement échoue.
-5. Accord de l'utilisateur sur les questions de la section 10.
+5. Décisions de la section 10 (obtenues le 2026-12-16).
 
 ## 9. Alternatives écartées (une ligne chacune)
 
@@ -87,14 +87,14 @@ Dans tous les cas **le message actuel est corrigé** (il cite un installateur in
 - **Mise à jour automatique** : réseau, hors périmètre.
 - **Publier sans empreinte ni sources** : contraire à la GPL et à la vérifiabilité.
 
-## 10. Questions à trancher par l'utilisateur
+## 10. Décisions de l'utilisateur (2026-12-16) : toutes les recommandations validées
 
-1. **Forme** : zip portable avec réparation proposée par l'application (recommandé), ou zip avec script/commande documentée seulement, ou attendre un installateur ?
-2. **Réparation** : acceptez-vous que l'application modifie les droits de **son propre dossier** (un droit `(RX)` pour `ALL APPLICATION PACKAGES`), après accord explicite ? (code T2)
-3. **Numéro** : `v0.1.0-rc.1` convient-il ?
-4. **Outils nouveaux** (aucun sans accord) : un générateur de notices de licences (`cargo-about`, EmbarkStudios, MIT ou Apache-2.0 d'après leur dépôt ; maintenance et dernière version **non vérifiées** ici) et, pour plus tard, Inno Setup ; ou garder zéro outil et produire les notices avec un script maison à partir de `cargo metadata` ?
-5. **Preuve de provenance** : ajouter l'attestation GitHub de construction (action officielle `actions/attest-build-provenance`, permissions `id-token` et `attestations` : écriture, version à épingler) en plus des empreintes ?
-6. **Systèmes pris en charge** annoncés : Windows 11 seulement pour rc.1 (recommandé tant que Windows 10 n'est pas testé) ?
+1. **Forme** : zip portable avec réparation proposée par l'application (« Autoriser ce dossier »).
+2. **Réparation** : l'application peut modifier les droits de **son propre dossier** (un droit `(RX)` pour `ALL APPLICATION PACKAGES`), **après un clic explicite**. Code **T2** : relecture de Sol et second avis.
+3. **Version** : `v0.1.0-rc.1`.
+4. **Notices de licences** : `cargo-about`, sous réserve de vérification. Relevé le 2026-12-16 (source : dépôt `EmbarkStudios/cargo-about` et crates.io) : licence **MIT OR Apache-2.0** (compatible GPL-3.0-or-later, outil de construction non livré) ; dernière version **0.9.3 publiée le 2026-10-26** (version minimale de Rust 1.88, compatible avec 1.95 du projet) ; dépôt non archivé, 816 étoiles, 36 tickets ouverts, environ 1,7 million de téléchargements ; fichier `SECURITY.md` présent, **aucun avis de sécurité publié** ; mainteneur Embark Studios (même organisation que `cargo-deny`, déjà utilisé par la CI). **Non vérifié** : audit de son code (aucun audit indépendant connu), arbre de ses dépendances (à passer au `cargo deny` avant usage). Condition : installé **à une version fixée** (`--locked`, `0.9.3`) dans le job de release seulement, jamais dans les dépendances de l'espace de travail.
+5. **Provenance** : attestation GitHub de construction (`actions/attest-build-provenance`, épinglée par SHA, permissions `id-token: write` et `attestations: write` limitées à l'étape de release), **en plus** des empreintes SHA-256.
+6. **Systèmes** : **Windows 11** officiellement ; **Windows 10 indiqué « non testé »** dans le README et les notes.
 
 ## 11. Découpage en sous-lots
 
