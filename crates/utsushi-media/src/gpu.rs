@@ -17,10 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, IDXGIAdapter1, IDXGIFactory4, IDXGIResource1,
 };
-use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIDeviceManager, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_D3D_MANAGER,
-    MFCreateAttributes, MFCreateDXGIDeviceManager,
-};
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
 
 use crate::error::Fail;
@@ -96,7 +93,6 @@ pub struct Gpu {
     context: ID3D11DeviceContext,
     context4: ID3D11DeviceContext4,
     manager: IMFDXGIDeviceManager,
-    attributes: IMFAttributes,
 }
 
 impl Gpu {
@@ -135,24 +131,12 @@ impl Gpu {
             let manager = manager.ok_or_else(|| Fail::new(ErrorCode::GpuSharingUnsupported, "dxgi manager missing"))?;
             manager.ResetDevice(&device, token).map_err(|e| Fail::gpu("reset device", &e))?;
 
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 3).map_err(|e| Fail::internal("attributes", &e))?;
-            let attributes = attributes.ok_or_else(|| Fail::new(ErrorCode::Internal, "attributes missing"))?;
-            attributes
-                .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)
-                .and_then(|()| attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1))
-                .map_err(|e| Fail::internal("reader attributes", &e))?;
-            Ok(Gpu { luid, device, context, context4, manager, attributes })
+            Ok(Gpu { luid, device, context, context4, manager })
         }
     }
 
     pub fn luid(&self) -> u64 {
         self.luid
-    }
-
-    /// Attributs à donner à chaque lecteur : gestionnaire de périphérique DXVA et transformations matérielles.
-    pub fn reader_attributes(&self) -> &IMFAttributes {
-        &self.attributes
     }
 
     /// Le gestionnaire est tenu vivant par le `Gpu` (le lecteur n'en garde qu'une référence).

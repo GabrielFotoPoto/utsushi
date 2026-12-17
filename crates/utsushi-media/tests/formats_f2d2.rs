@@ -1145,7 +1145,13 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
     ensure_mf_runtime();
     let luid = default_luid();
     let staged = StagedDecodeBin::stage("hostile-v1");
-    let _ = shared_supervisor();
+    // Pre-chauffage du superviseur, du tube duplex et du threadpool RPC AppContainer avant le releve de poignees.
+    {
+        let (mut warmup, pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
+        drop(pipe_writer);
+        warmup.stop();
+        thread::sleep(Duration::from_millis(50));
+    }
     let handles_before = current_handle_count();
 
     // Cas 1 : version de canal v1 != 1 (v2) -> erreur typée et arrêt propre.

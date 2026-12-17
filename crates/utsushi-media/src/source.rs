@@ -1,26 +1,22 @@
-//! Le lecteur Media Foundation : ouverture **par poignée** (jamais par chemin, C14 et C38), format de sortie
-//! NV12 décodé en DXVA, taille d'affichage, matrice de couleur, plage, nom du décodeur et lecture des
-//! échantillons. Un seek recrée le lecteur (`Source::open` avec la position voulue) : `SetCurrentPosition` répété
-//! sur un même lecteur fuit de la mémoire en HEVC (spikes S2 et 1.2a, environ 11 à 37 Mo par seek).
+//! Le lecteur Media Foundation : ouverture **par poignee** (jamais par chemin, C14 et C38). `IMFSourceReader` ne sert
+//! qu'a **demultiplexer** (sortie compressee native, `MF_READWRITE_DISABLE_CONVERTERS`, aucun decodeur charge par le
+//! lecteur) ; le decodage passe par `MftDecoder` (H.264 depuis `System32\msmpeg2vdec.dll`, HEVC depuis l'extension Store
+//! verifiee), pour MP4 comme pour AVI (F.6a, issue #165). Un seek se fait sur place : vidage du decodeur puis
+//! `SetCurrentPosition` sur le demultiplexeur.
 //!
-//! Porté de `spikes/s2-gpu/src/decode.rs` et `spikes/s12a-poignee/src/child.rs`.
+//! Porte de `spikes/s2-gpu/src/decode.rs` et `spikes/s12a-poignee/src/child.rs`.
 
 use std::sync::Arc;
 
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx,
-    MF_BYTESTREAM_CONTENT_TYPE, MF_E_INVALID_POSITION, MF_E_INVALIDINDEX, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS,
-    MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFCreateAttributes, MFCreateMFByteStreamOnStreamEx, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
-    MFMediaType_Video, MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER, MFT_FRIENDLY_NAME_Attribute,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
-    MFVideoTransferMatrix_BT709,
+    IMFAttributes, IMFSample, IMFSourceReader, IMFSourceReaderEx, MF_BYTESTREAM_CONTENT_TYPE, MF_E_INVALID_POSITION,
+    MF_E_INVALIDINDEX, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMFByteStreamOnStreamEx, MFCreateSourceReaderFromByteStream,
+    MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface, w};
@@ -62,25 +58,16 @@ pub enum Next {
     EndOfStream,
 }
 
-enum FrameBacking {
-    Sample(IMFSample),
-    Mft(crate::mft::RawGpuFrame),
-}
-
-/// Un échantillon décodé, en mémoire vidéo.
+/// Une image decodee, en memoire video.
 pub struct Frame {
-    backing: FrameBacking,
+    raw: crate::mft::RawGpuFrame,
     pub pts_us: i64,
 }
 
 impl Frame {
-    fn from_sample(sample: IMFSample, pts_us: i64) -> Self {
-        Self { backing: FrameBacking::Sample(sample), pts_us }
-    }
-
     fn from_mft(raw: crate::mft::RawGpuFrame) -> Self {
         let pts_us = raw.pts_us;
-        Self { backing: FrameBacking::Mft(raw), pts_us }
+        Self { raw, pts_us }
     }
 
     /// Copie, **sur le GPU**, la zone `region` de cette image NV12 vers l'emplacement `slot` de `pool`
@@ -97,150 +84,69 @@ impl Frame {
     /// }
     /// ```
     pub fn copy_to(&self, gpu: &Gpu, pool: &Pool, slot: usize, region: Region, fence_value: u64) -> Result<(), Fail> {
-        match &self.backing {
-            FrameBacking::Mft(raw) => raw.copy_to(gpu, pool, slot, region, fence_value),
-            FrameBacking::Sample(sample) => {
-                let (texture, subresource) = extract_sample_texture(sample)?;
-                // SAFETY : COM ; `desc` est local et `texture` est une texture D3D11 valide.
-                let mut desc = Default::default();
-                unsafe { texture.GetDesc(&mut desc) };
-                let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
-                    && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
-                if desc.Format != DXGI_FORMAT_NV12 || !inside {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
-                }
-                // L'indice vient du décodeur de Media Foundation, qui lit un flux hostile : jamais hors du tableau.
-                if !subresource_in_bounds(subresource, desc.ArraySize, desc.MipLevels) {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
-                }
-                gpu.copy_and_signal(pool, slot, &texture, subresource, region, fence_value)
-            }
-        }
-    }
-}
-
-fn extract_sample_texture(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32), Fail> {
-    // SAFETY : COM ; `raw` est une sortie locale, `from_raw` en prend la référence que `GetResource` a ajoutée.
-    unsafe {
-        let buffer =
-            sample.GetBufferByIndex(0).map_err(|e| Fail::from_windows(Stage::ReadSample, "sample buffer", &e))?;
-        // Pas de repli vers la mémoire système (D2) : un décodeur logiciel n'est pas pris en charge.
-        let dxgi: IMFDXGIBuffer =
-            buffer.cast().map_err(|_| Fail::new(ErrorCode::UnsupportedFormat, "sample is not a gpu buffer"))?;
-        let mut raw = std::ptr::null_mut();
-        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
-            .map_err(|e| Fail::from_windows(Stage::ReadSample, "sample texture", &e))?;
-        let texture = ID3D11Texture2D::from_raw(raw);
-        let subresource =
-            dxgi.GetSubresourceIndex().map_err(|e| Fail::from_windows(Stage::ReadSample, "subresource", &e))?;
-        Ok((texture, subresource))
+        self.raw.copy_to(gpu, pool, slot, region, fence_value)
     }
 }
 
 /// L'indice de sous-ressource (`élément * niveaux + niveau`) tient dans une texture de `array_size` éléments et
 /// `mip_levels` niveaux.
-fn subresource_in_bounds(subresource: u32, array_size: u32, mip_levels: u32) -> bool {
+pub(crate) fn subresource_in_bounds(subresource: u32, array_size: u32, mip_levels: u32) -> bool {
     u64::from(subresource) < u64::from(array_size) * u64::from(mip_levels.max(1))
 }
 
-enum SourceKind {
-    /// Chemin MP4 inchange : `IMFSourceReader` demultiplexe et decode directement en NV12.
-    MediaFoundation { reader: IMFSourceReader },
-    /// Chemin AVI (F.6a, CF6-5) : `IMFSourceReader` demultiplexe uniquement en sortie compressee
-    /// (`MF_READWRITE_DISABLE_CONVERTERS = 1`, aucune MFT decodeur chargee), puis alimente
-    /// `MftDecoder` (liste blanche verifiee avant activation).
-    AviMft {
-        reader: IMFSourceReader,
-        decoder: Box<crate::mft::MftDecoder>,
-        aperture: Option<Region>,
-        draining: bool,
-        pending_packet: Option<(Vec<u8>, i64)>,
-    },
-}
-
+/// Lecteur MP4 ou AVI : demultiplexeur `IMFSourceReader` en sortie compressee + decodeur `MftDecoder`.
+///
+/// L'ordre des champs est l'ordre de destruction : `primed` (images en attente) avant `reader`, avant `decoder`, afin que
+/// tout `IMFSample`/`RawGpuFrame` soit libere avant le decodeur et le `FreeLibrary` de sa DLL.
 pub struct Source {
-    /// Premier résultat de lecture, lu à l'ouverture (le type décodé n'est exact qu'après lui) et rendu au premier appel.
-    /// Déclaré avant `kind` pour libérer tout `IMFSample`/`RawGpuFrame` en attente avant la destruction du décodeur
-    /// et le `FreeLibrary` de sa DLL.
+    /// Premier resultat de lecture, lu a l'ouverture (le format n'est exact qu'apres lui) et rendu au premier appel.
     primed: Option<Next>,
-    kind: SourceKind,
+    reader: IMFSourceReader,
+    decoder: Box<crate::mft::MftDecoder>,
+    aperture: Option<Region>,
+    draining: bool,
+    pending_packet: Option<(Vec<u8>, i64)>,
     info: StreamInfo,
-    /// Le seek demandé tombe après la fin : aucune image, et `info` n'est que celle d'avant la première image.
+    /// Le seek demande tombe apres la fin : aucune image, et `info` n'est que celle d'avant la premiere image.
     past_end: bool,
 }
 
-/// Trous consécutifs tolérés avant la première image : au-delà, le flux est jugé illisible.
+/// Trous consecutifs toleres avant la premiere image : au-dela, le flux est juge illisible.
 const MAX_LEADING_GAPS: u32 = 10_000;
 
 impl Source {
-    /// Ouvre un lecteur neuf sur la poignée du fichier, le positionne à `start_us` et lit le format du flux.
+    /// Ouvre un lecteur neuf sur la poignee du fichier, le positionne a `start_us` et lit le format du flux.
     pub fn open(file: &Arc<OwnedFile>, gpu: &Gpu, start_us: i64) -> Result<Source, Fail> {
-        // SAFETY : COM ; tous les objets passés vivent pendant l'appel et Media Foundation prend ses propres
-        // références. Le flux sur la poignée est confié au lecteur, qui le libère avec lui.
+        // SAFETY : COM ; tous les objets passes vivent pendant l'appel et Media Foundation prend ses propres
+        // references. Le flux sur la poignee est confie au lecteur, qui le libere avec lui.
         unsafe {
             let bytes = MFCreateMFByteStreamOnStreamEx(&HandleStream::open(file))
                 .map_err(|e| Fail::from_windows(Stage::OpenReader, "byte stream", &e))?;
             // Indique le type MIME a Media Foundation d'apres les octets magiques (aucun chemin, C14/C29) :
             // l'AVI File Source exige ce type lorsque le flux provient d'un `IStream` sans nom de fichier.
-            if hint_bytestream_content_type(file, &bytes)? {
-                return Self::open_avi(&bytes, gpu, start_us);
-            }
-            let reader = MFCreateSourceReaderFromByteStream(&bytes, gpu.reader_attributes())
-                .map_err(|e| Fail::from_windows(Stage::OpenReader, "source reader", &e))?;
-            // Vidéo seule (lot 1) : sans cela, les autres pistes s'accumulent sans être lues.
-            reader
-                .SetStreamSelection(ALL_STREAMS, false)
-                .and_then(|()| reader.SetStreamSelection(FIRST_VIDEO, true))
-                .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "select video", &e))?;
-            let wanted = MFCreateMediaType().map_err(|e| Fail::internal("media type", &e))?;
-            wanted
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .and_then(|()| wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
-                .map_err(|e| Fail::internal("media type", &e))?;
-            reader
-                .SetCurrentMediaType(FIRST_VIDEO, None, &wanted)
-                .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "nv12 output", &e))?;
-            let info = read_info(&reader)?;
-            if start_us > 0 {
-                let moved = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start_us.saturating_mul(10)));
-                match moved {
-                    Ok(()) => {}
-                    // Seek après la fin de la vidéo : rien à lire, pas une erreur (le principal borne ses seeks, mais
-                    // la durée annoncée par un fichier peut être fausse). Le format n'est pas encore définitif.
-                    Err(e) if e.code() == MF_E_INVALID_POSITION => {
-                        return Ok(Source {
-                            kind: SourceKind::MediaFoundation { reader },
-                            info,
-                            primed: Some(Next::EndOfStream),
-                            past_end: true,
-                        });
-                    }
-                    Err(e) => return Err(Fail::from_windows(Stage::ReadSample, "position", &e)),
-                }
-            }
-            let mut source =
-                Source { kind: SourceKind::MediaFoundation { reader }, info, primed: None, past_end: false };
-            source.prime(gpu)?;
-            Ok(source)
+            let is_avi = hint_bytestream_content_type(file, &bytes)?;
+            Self::open_direct(&bytes, gpu, start_us, is_avi)
         }
     }
 
-    /// Ouvre un fichier AVI : `IMFSourceReader` en demultiplexage pur (sortie compressee native,
-    /// `MF_READWRITE_DISABLE_CONVERTERS = 1`, sans aucun decodeur), couple a `MftDecoder` (CF6-5).
-    unsafe fn open_avi(
+    /// `IMFSourceReader` en demultiplexage pur (sortie compressee native, `MF_READWRITE_DISABLE_CONVERTERS = 1`, sans
+    /// aucun decodeur ni gestionnaire D3D), couple a `MftDecoder` (CF6-5, issue #165). AVI : H.264 seulement ; MP4 :
+    /// H.264 ou HEVC. Le lecteur livre du flux Annex B avec les jeux de parametres en ligne : poussee telle quelle.
+    unsafe fn open_direct(
         bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream,
         gpu: &Gpu,
         start_us: i64,
+        is_avi: bool,
     ) -> Result<Source, Fail> {
         let mut attrs = None;
-        unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(|e| Fail::internal("avi reader attributes", &e))?;
-        let attrs = attrs.ok_or_else(|| Fail::new(ErrorCode::Internal, "avi reader attributes missing"))?;
+        unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(|e| Fail::internal("reader attributes", &e))?;
+        let attrs = attrs.ok_or_else(|| Fail::new(ErrorCode::Internal, "reader attributes missing"))?;
         unsafe { attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1) }
-            .map_err(|e| Fail::internal("avi disable converters", &e))?;
+            .map_err(|e| Fail::internal("disable converters", &e))?;
 
         let reader = unsafe { MFCreateSourceReaderFromByteStream(bytes, &attrs) }.map_err(|e| Fail {
             code: ErrorCode::CorruptMedia,
-            at: "source reader avi",
+            at: "source reader",
             hresult: Some(e.code().0),
         })?;
         unsafe {
@@ -248,41 +154,44 @@ impl Source {
         }
         .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "select video", &e))?;
 
-        // CF6-4 : verifier le sous-type natif (refus DivX/Xvid et tout sous-type indisponible ou non H.264).
+        // CF6-4 : verifier le sous-type natif (refus DivX/Xvid et tout sous-type indisponible ou non pris en charge).
         let codec = validate_native_video_subtype(&reader)?;
-        if codec != Codec::H264 {
+        if is_avi && codec != Codec::H264 {
             return Err(Fail::new(ErrorCode::UnsupportedFormat, "avi non-h264 codec"));
         }
         // CF6-5 : confirmer qu'aucune MFT decodeur n'a ete chargee dans `IMFSourceReader`.
         assert_no_reader_decoder_transform(&reader)?;
 
         let (mut info, aperture) = read_native_info(&reader)?;
-        let decoder =
-            Box::new(crate::mft::MftDecoder::open(gpu, Codec::H264, info.display.width, info.display.height)?);
+        let decoder = Box::new(crate::mft::MftDecoder::open(gpu, codec, info.display.width, info.display.height)?);
         info.decoder = sanitize_decoder_name(&format!("{} (D3D11)", decoder.friendly_name()));
 
+        let mut source = Source {
+            primed: None,
+            reader,
+            decoder,
+            aperture,
+            draining: false,
+            pending_packet: None,
+            info,
+            past_end: false,
+        };
         if start_us > 0 {
-            let moved =
-                unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start_us.saturating_mul(10))) };
+            let moved = unsafe {
+                source.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start_us.saturating_mul(10)))
+            };
             match moved {
                 Ok(()) => {}
+                // Seek apres la fin de la video : rien a lire, pas une erreur (le principal borne ses seeks, mais la
+                // duree annoncee par un fichier peut etre fausse). Le format n'est pas encore definitif.
                 Err(e) if e.code() == MF_E_INVALID_POSITION => {
-                    return Ok(Source {
-                        kind: SourceKind::AviMft { reader, decoder, aperture, draining: false, pending_packet: None },
-                        info,
-                        primed: Some(Next::EndOfStream),
-                        past_end: true,
-                    });
+                    source.primed = Some(Next::EndOfStream);
+                    source.past_end = true;
+                    return Ok(source);
                 }
                 Err(e) => return Err(Fail::from_windows(Stage::ReadSample, "position", &e)),
             }
         }
-        let mut source = Source {
-            kind: SourceKind::AviMft { reader, decoder, aperture, draining: false, pending_packet: None },
-            info,
-            primed: None,
-            past_end: false,
-        };
         source.prime(gpu)?;
         Ok(source)
     }
@@ -291,56 +200,69 @@ impl Source {
         &self.info
     }
 
-    /// `true` si le seek tombe après la fin de la vidéo : la fin du flux est la seule réponse.
+    /// `true` si le seek tombe apres la fin de la video : la fin du flux est la seule reponse.
     pub fn is_past_end(&self) -> bool {
         self.past_end
     }
 
-    /// Repositionne le lecteur sur place pour AVI (`MFT_MESSAGE_COMMAND_FLUSH` sur `MftDecoder` +
-    /// `SetCurrentPosition` sur le demultiplexeur `IMFSourceReader`, zero poignee supplementaire).
-    /// Retourne `Ok(false)` sur le chemin MP4 afin de conserver sa recreation intacte.
-    pub fn seek_in_place(&mut self, gpu: &Gpu, target_us: i64) -> Result<bool, Fail> {
-        let SourceKind::AviMft { reader, decoder, draining, pending_packet, .. } = &mut self.kind else {
-            return Ok(false);
-        };
+    /// Repositionne le lecteur sur place (`MFT_MESSAGE_COMMAND_FLUSH` sur `MftDecoder` + `SetCurrentPosition` sur le
+    /// demultiplexeur, zero poignee supplementaire).
+    pub fn seek_in_place(&mut self, gpu: &Gpu, target_us: i64) -> Result<(), Fail> {
         self.primed = None;
         self.past_end = false;
-        *draining = false;
-        *pending_packet = None;
+        self.draining = false;
+        self.pending_packet = None;
 
-        decoder.reset_for_seek_fixed_pool(gpu)?;
+        self.decoder.reset_for_seek_fixed_pool(gpu)?;
         let pos_hns = target_us.max(0).saturating_mul(10);
-        // SAFETY : COM ; position en unites de 100 ns sur le demultiplexeur AVI seul (sans decodeur).
-        let moved = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(pos_hns)) };
+        // SAFETY : COM ; position en unites de 100 ns sur le demultiplexeur seul (sans decodeur).
+        let moved = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(pos_hns)) };
         match moved {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_INVALID_POSITION => {
-                assert_no_reader_decoder_transform(reader)?;
+                assert_no_reader_decoder_transform(&self.reader)?;
                 self.primed = Some(Next::EndOfStream);
                 self.past_end = true;
-                return Ok(true);
+                return Ok(());
             }
             Err(e) => return Err(Fail::from_windows(Stage::ReadSample, "position", &e)),
         }
-        assert_no_reader_decoder_transform(reader)?;
+        assert_no_reader_decoder_transform(&self.reader)?;
         self.prime(gpu)?;
-        if let SourceKind::AviMft { reader, .. } = &self.kind {
-            assert_no_reader_decoder_transform(reader)?;
-        }
-        Ok(true)
+        assert_no_reader_decoder_transform(&self.reader)?;
+        Ok(())
     }
 
-    /// Lit le premier échantillon (ou la fin du flux) et en tire le format définitif : sur HEVC notamment, le type
-    /// de sortie change (taille d'affichage) avec la première image décodée, donc après l'ouverture.
+    /// Lit le premier echantillon (ou la fin du flux) et en tire le format definitif : l'ouverture du decodeur peut
+    /// ajuster la taille d'affichage avec la premiere image decodee.
     fn prime(&mut self, gpu: &Gpu) -> Result<(), Fail> {
         for _ in 0..MAX_LEADING_GAPS {
-            let (next, type_changed) = self.read_raw(gpu, true)?;
-            if type_changed && let SourceKind::MediaFoundation { reader } = &self.kind {
-                self.info = read_info(reader)?;
+            let next = self.read_raw(gpu, true)?;
+            // Le conteneur ne donne pas toujours la zone affichee : la MFT la declare d'apres le SPS (1080 sur 1088).
+            let aperture = self.aperture.or_else(|| self.decoder.output_display_aperture());
+            self.info.display = display_region((self.decoder.width(), self.decoder.height()), aperture)?;
+            // Ce que le conteneur declare (type natif) prime ; la MFT ne comble que les trous (matrice et plage du SPS ou du
+            // VUI, rapport d'aspect), jamais une rotation ou un rapport deja donnes par le fichier.
+            let declared = self.decoder.output_declared();
+            if self.info.matrix == ColorMatrix::Unknown
+                && let Some(matrix) = declared.matrix
+            {
+                self.info.matrix = matrix_from_mf(matrix);
             }
-            if let SourceKind::AviMft { decoder, aperture, .. } = &self.kind {
-                let updated = display_region((decoder.width(), decoder.height()), *aperture)?;
-                self.info.display = updated;
+            if !self.info.full_range
+                && let Some(range) = declared.nominal_range
+            {
+                self.info.full_range = range as i32 == MFNominalRange_0_255.0;
+            }
+            if self.info.sar.is_none()
+                && let Some(sar) = declared.pixel_aspect_ratio
+            {
+                self.info.sar = sar_from_mf(sar);
+            }
+            if self.info.rotation == Rotation::Deg0
+                && let Some(rotation) = declared.rotation
+            {
+                self.info.rotation = rotation_from_mf(rotation);
             }
             if !matches!(next, Next::Gap) {
                 self.primed = Some(next);
@@ -350,87 +272,55 @@ impl Source {
         Err(Fail::new(ErrorCode::CorruptMedia, "no first frame"))
     }
 
-    /// Lit l'échantillon suivant.
+    /// Lit l'echantillon suivant.
     pub fn read_next(&mut self, gpu: &Gpu) -> Result<Next, Fail> {
         if let Some(first) = self.primed.take() {
             return Ok(first);
         }
-        let (next, type_changed) = self.read_raw(gpu, false)?;
-        if type_changed && let SourceKind::MediaFoundation { reader } = &self.kind {
-            // Le pool a la taille annoncée : un changement de résolution en cours de flux n'est pas pris en charge.
-            if read_info(reader)?.display != self.info.display {
-                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed"));
-            }
-        }
-        Ok(next)
+        self.read_raw(gpu, false)
     }
 
-    /// Lit un échantillon ; dit aussi si le type de sortie a changé avec lui.
-    fn read_raw(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<(Next, bool), Fail> {
-        match &mut self.kind {
-            SourceKind::MediaFoundation { reader } => {
-                let (mut flags, mut timestamp, mut sample) = (0u32, 0i64, None);
-                // SAFETY : sorties locales valides ; lecture synchrone (pas de rappel).
-                unsafe {
-                    reader
-                        .ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample))
-                        .map_err(|e| Fail::from_windows(Stage::ReadSample, "read sample", &e))?;
-                }
-                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                    return Err(Fail::new(ErrorCode::CorruptMedia, "reader flagged an error"));
-                }
-                let type_changed = flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0;
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    return Ok((Next::EndOfStream, type_changed));
-                }
-                let next = match sample {
-                    Some(sample) => Next::Frame(Frame::from_sample(sample, timestamp / 10)),
-                    None => Next::Gap,
-                };
-                Ok((next, type_changed))
+    /// Lit un echantillon compresse du demultiplexeur, le pousse au decodeur et rend la prochaine image decodee.
+    fn read_raw(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Next, Fail> {
+        loop {
+            if let Some(raw) = self.decoder.pull_one_output_raw(gpu, allow_resize)? {
+                return Ok(Next::Frame(Frame::from_mft(raw)));
             }
-            SourceKind::AviMft { reader, decoder, draining, pending_packet, .. } => {
-                loop {
-                    if let Some(raw) = decoder.pull_one_output_raw(gpu, allow_resize)? {
-                        return Ok((Next::Frame(Frame::from_mft(raw)), false));
-                    }
-                    if *draining {
-                        return Ok((Next::EndOfStream, false));
-                    }
-                    if let Some((data, pts_us)) = pending_packet.take() {
-                        if !decoder.try_push_input(&data, pts_us)? {
-                            return Err(Fail::new(ErrorCode::DecoderFailed, "mft not accepting without output"));
-                        }
-                        continue;
-                    }
-                    let (mut flags, mut timestamp, mut sample) = (0u32, 0i64, None);
-                    // SAFETY : sorties locales valides ; lecture synchrone d'un paquet compresse (aucun decodeur).
-                    unsafe {
-                        reader
-                            .ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample))
-                            .map_err(|e| Fail::from_windows(Stage::ReadSample, "read sample", &e))?;
-                    }
-                    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                        return Err(Fail::new(ErrorCode::CorruptMedia, "reader flagged an error"));
-                    }
-                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                        *draining = true;
-                        decoder.begin_drain()?;
-                        continue;
-                    }
-                    let Some(sample) = sample else {
-                        return Ok((Next::Gap, false));
-                    };
-                    // SAFETY : lecture du tampon compresse retourne par `ReadSample`.
-                    let data = unsafe { copy_sample_bytes(&sample)? };
-                    if data.is_empty() {
-                        return Ok((Next::Gap, false));
-                    }
-                    let pts_us = timestamp / 10;
-                    if !decoder.try_push_input(&data, pts_us)? {
-                        *pending_packet = Some((data, pts_us));
-                    }
+            if self.draining {
+                return Ok(Next::EndOfStream);
+            }
+            if let Some((data, pts_us)) = self.pending_packet.take() {
+                if !self.decoder.try_push_input(&data, pts_us)? {
+                    return Err(Fail::new(ErrorCode::DecoderFailed, "mft not accepting without output"));
                 }
+                continue;
+            }
+            let (mut flags, mut timestamp, mut sample) = (0u32, 0i64, None);
+            // SAFETY : sorties locales valides ; lecture synchrone d'un paquet compresse (aucun decodeur).
+            unsafe {
+                self.reader
+                    .ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample))
+                    .map_err(|e| Fail::from_windows(Stage::ReadSample, "read sample", &e))?;
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(Fail::new(ErrorCode::CorruptMedia, "reader flagged an error"));
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                self.draining = true;
+                self.decoder.begin_drain()?;
+                continue;
+            }
+            let Some(sample) = sample else {
+                return Ok(Next::Gap);
+            };
+            // SAFETY : lecture du tampon compresse retourne par `ReadSample`.
+            let data = unsafe { copy_sample_bytes(&sample)? };
+            if data.is_empty() {
+                return Ok(Next::Gap);
+            }
+            let pts_us = timestamp / 10;
+            if !self.decoder.try_push_input(&data, pts_us)? {
+                self.pending_packet = Some((data, pts_us));
             }
         }
     }
@@ -453,7 +343,7 @@ unsafe fn copy_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, Fail> {
         unsafe {
             let _ = buffer.Unlock();
         }
-        return Err(Fail::new(ErrorCode::LimitExceeded, "avi packet too large"));
+        return Err(Fail::new(ErrorCode::LimitExceeded, "video packet too large"));
     }
     let data = if cur_len == 0 || ptr.is_null() {
         Vec::new()
@@ -506,7 +396,7 @@ fn assert_no_reader_decoder_transform(reader: &IMFSourceReader) -> Result<(), Fa
         match res {
             Ok(()) => {
                 if category == MFT_CATEGORY_VIDEO_DECODER {
-                    return Err(Fail::new(ErrorCode::UnsupportedFormat, "unexpected decoder in avi source reader"));
+                    return Err(Fail::new(ErrorCode::UnsupportedFormat, "unexpected decoder in source reader"));
                 }
             }
             Err(e) if e.code() == MF_E_INVALIDINDEX => break,
@@ -514,49 +404,6 @@ fn assert_no_reader_decoder_transform(reader: &IMFSourceReader) -> Result<(), Fa
         }
     }
     Ok(())
-}
-
-fn read_info(reader: &IMFSourceReader) -> Result<StreamInfo, Fail> {
-    // SAFETY : COM ; sorties locales (tampon de 16 octets pour `MFVideoArea`) valides pendant l'appel.
-    unsafe {
-        let current = reader
-            .GetCurrentMediaType(FIRST_VIDEO)
-            .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "current type", &e))?;
-        let size = current
-            .GetUINT64(&MF_MT_FRAME_SIZE)
-            .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "frame size", &e))?;
-        let frame = ((size >> 32) as u32, size as u32);
-        let mut area = [0u8; 16];
-        let aperture =
-            current.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).ok().and_then(|()| parse_aperture(&area));
-        let display = display_region(frame, aperture)?;
-
-        // La matrice vient du type décodé, à défaut du type natif (conteneur ou VUI) ; H.264 ne l'expose
-        // presque jamais : `Unknown`, et le principal applique son heuristique (C5).
-        let native = reader.GetNativeMediaType(FIRST_VIDEO, 0).ok();
-        let matrix = current
-            .GetUINT32(&MF_MT_YUV_MATRIX)
-            .ok()
-            .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_YUV_MATRIX).ok()))
-            .map_or(ColorMatrix::Unknown, matrix_from_mf);
-        let full_range =
-            current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|range| range as i32 == MFNominalRange_0_255.0);
-        let sar = current
-            .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
-            .ok()
-            .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok()))
-            .and_then(sar_from_mf);
-        let rotation = current
-            .GetUINT32(&MF_MT_VIDEO_ROTATION)
-            .ok()
-            .or_else(|| native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_VIDEO_ROTATION).ok()))
-            .map_or(Rotation::Deg0, rotation_from_mf);
-        // Débit déclaré par le conteneur (2.16) : seul le type natif (encodé) le porte, jamais le type décodé NV12.
-        // Absent pour beaucoup de fichiers (encodage à débit variable sans moyenne déclarée) : `0`, « inconnu » (C75).
-        let video_bitrate_bps =
-            native.as_ref().and_then(|ty: &IMFMediaType| ty.GetUINT32(&MF_MT_AVG_BITRATE).ok()).unwrap_or(0);
-        Ok(StreamInfo { display, matrix, full_range, sar, rotation, decoder: decoder_name(reader), video_bitrate_bps })
-    }
 }
 
 /// `MF_MT_PIXEL_ASPECT_RATIO` : numérateur dans les 32 bits de poids fort, dénominateur dans les 32 de poids faible.
@@ -726,35 +573,6 @@ fn validate_native_video_subtype(reader: &IMFSourceReader) -> Result<Codec, Fail
     }
     codec_from_native_subtype(&guid)
         .ok_or_else(|| Fail::new(ErrorCode::UnsupportedFormat, "unsupported native video subtype"))
-}
-
-/// Nom du décodeur pour le diagnostic, réduit à l'alphabet du contrat (lettres, chiffres, espace, `. _ - ( ) +`,
-/// 64 octets au plus) ; « inconnu » si Media Foundation ne le dit pas.
-fn decoder_name(reader: &IMFSourceReader) -> String {
-    let lookup = || -> windows::core::Result<String> {
-        let ex: IMFSourceReaderEx = reader.cast()?;
-        let (mut category, mut transform) = (GUID::zeroed(), None);
-        // SAFETY : COM ; sorties locales valides pendant l'appel.
-        let attributes = unsafe {
-            ex.GetTransformForStream(FIRST_VIDEO, 0, Some(&mut category), &mut transform)?;
-            transform.ok_or_else(windows::core::Error::empty)?.GetAttributes()?
-        };
-        let mut buffer = [0u16; 128];
-        let mut length = 0u32;
-        // SAFETY : le tampon est local et sa taille est celle passée ; `length` en dit la partie écrite.
-        let name = unsafe {
-            if attributes.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buffer, Some(&mut length)).is_ok() {
-                String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
-            } else {
-                String::new()
-            }
-        };
-        // SAFETY : COM.
-        let aware = unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) } == 1;
-        let name = if name.trim().is_empty() { "Media Foundation".to_string() } else { name };
-        Ok(if aware { format!("{name} (D3D11)") } else { name })
-    };
-    sanitize_decoder_name(&lookup().unwrap_or_default())
 }
 
 /// Réduit un texte à l'alphabet du nom de décodeur du contrat ; rien d'autre ne sort du processus.
