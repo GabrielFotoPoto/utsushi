@@ -63,11 +63,15 @@ impl Wiring {
         Wiring { model: Rc::new(RefCell::new(Model::new(table))), received: Rc::default() }
     }
 
-    fn key_handler(&self) -> impl Fn(SharedString, bool, bool, bool, bool) -> bool + 'static {
+    fn key_handler(&self, window: &MainWindow) -> impl Fn(SharedString, bool, bool, bool, bool) -> bool + 'static {
         let (model, received) = (self.model.clone(), self.received.clone());
+        let weak = window.as_weak();
         move |text, ctrl, alt, shift, repeat| {
             received.borrow_mut().push(text.to_string());
             let Some(input) = input_from_slint(&text, Modifiers { ctrl, alt, shift }) else { return false };
+            if let Some(window) = weak.upgrade() {
+                model.borrow_mut().set_control_focused(window.get_arrows_owned_by_control());
+            }
             let bound = model.borrow().is_bound(input);
             if bound {
                 model.borrow_mut().handle_key(input, repeat, std::time::Duration::ZERO);
@@ -83,7 +87,7 @@ fn show_main() -> (MainWindow, Wiring) {
     main.show().expect("show");
     main.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
     let wiring = Wiring::new();
-    main.on_key_event(wiring.key_handler());
+    main.on_key_event(wiring.key_handler(&main));
     (main, wiring)
 }
 
@@ -117,6 +121,7 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     the_video_area_is_never_a_focus_stop(&main);
     clearing_the_recents_asks_first(&main);
     the_excluded_folders_section_is_driven_by_keys(&main);
+    volume_arrows_follow_focus_and_leave_controls_their_keys(&main, &wiring);
     the_goto_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_end_choice_row_takes_the_keyboard_and_gives_it_back(&main, &wiring);
     the_fullscreen_bar_is_walkable_by_tab(&main, &wiring);
@@ -372,6 +377,90 @@ fn the_excluded_folders_section_is_driven_by_keys(main: &MainWindow) {
     main.set_excluded_unreadable(false);
     main.set_excluded(slint::ModelRc::default());
     main.set_prefs_open(false);
+    settle();
+}
+
+/// Flèches Haut/Bas : volume en lecture sans menu, liste ni champ au focus ; Ctrl+Haut/Bas et Ctrl+Maj+Haut/Bas
+/// inchangés ; un champ, un choix de fin ou le menu de vitesse gardent leurs flèches sans toucher au volume.
+fn volume_arrows_follow_focus_and_leave_controls_their_keys(main: &MainWindow, wiring: &Wiring) {
+    main.invoke_focus_window();
+    main.set_screen(2);
+    wiring.model.borrow_mut().started(60_000_000);
+    settle();
+    assert!(!main.get_arrows_owned_by_control(), "fenêtre de lecture sans menu : le volume prend Haut/Bas");
+    press(main.window(), Key::DownArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    press(main.window(), Key::UpArrow);
+    assert_eq!(wiring.model.borrow().volume(), 100);
+
+    // Un bouton de la barre garde le volume aux flèches : seuls les menus, listes et champs le prennent.
+    main.invoke_focus_window();
+    while focused_main(main) != "open" {
+        press(main.window(), Key::Tab);
+    }
+    press(main.window(), Key::DownArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95, "bouton ordinaire : Haut/Bas règle encore le volume");
+
+    // Champ « Aller à un temps » : les flèches restent dans le champ et le volume ne bouge pas.
+    main.invoke_focus_window();
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::GotoTime);
+    main.set_goto_open(true);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+    assert_eq!(focused_main(main), "goto-field");
+    assert!(main.get_arrows_owned_by_control());
+    wiring.received.borrow_mut().clear();
+    press(main.window(), Key::UpArrow);
+    press(main.window(), Key::DownArrow);
+    assert!(wiring.received.borrow().is_empty(), "le champ consomme Haut/Bas : {:?}", wiring.received.borrow());
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    main.set_goto_open(false);
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::CloseGoto);
+    settle();
+
+    // Choix de fin : menu ouvert, les flèches ne règlent pas le volume.
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::OpenEndChoice);
+    main.set_end_choice_open(true);
+    main.set_end_choice_index(0);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+    assert_eq!(focused_main(main), "end-choice-0");
+    assert!(main.get_arrows_owned_by_control());
+    press(main.window(), Key::UpArrow);
+    press(main.window(), Key::DownArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    main.set_end_choice_open(false);
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::CloseEndChoice);
+    settle();
+
+    // Menu de vitesse ouvert : les flèches ne règlent pas le volume, y compris sur ses options.
+    main.invoke_focus_window();
+    while focused_main(main) != "speed" {
+        press(main.window(), Key::Tab);
+    }
+    press(main.window(), Key::Return);
+    settle();
+    assert!(main.get_arrows_owned_by_control(), "menu de vitesse ouvert");
+    press(main.window(), Key::DownArrow);
+    press(main.window(), Key::UpArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    press(main.window(), Key::Return);
+    settle();
+    assert!(!main.get_arrows_owned_by_control());
+
+    // Panneau des préférences : les flèches ne changent pas le volume.
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::Preferences);
+    main.set_prefs_open(true);
+    settle();
+    assert!(main.get_arrows_owned_by_control());
+    press(main.window(), Key::UpArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    main.set_prefs_open(false);
+    wiring.model.borrow_mut().perform(utsushi_ui::ActionId::ClosePreferences);
+    settle();
+
+    wiring.model.borrow_mut().closed();
+    main.set_screen(0);
     settle();
 }
 
@@ -644,7 +733,7 @@ fn the_fullscreen_bar_is_walkable_by_tab(main: &MainWindow, wiring: &Wiring) {
         model.started(60_000_000);
         model.perform(utsushi_ui::ActionId::ToggleFullscreen);
     }
-    let handler = wiring.key_handler();
+    let handler = wiring.key_handler(main);
     let bar_weak = bar.as_weak();
     let sync = model.clone();
     bar.on_key_event(move |text, ctrl, alt, shift, repeat| {

@@ -632,7 +632,11 @@ impl App {
     fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
-        self.model.borrow_mut().set_bar_focused(from_bar);
+        {
+            let mut model = self.model.borrow_mut();
+            model.set_bar_focused(from_bar);
+            model.set_control_focused(!from_bar && self.main.get_arrows_owned_by_control());
+        }
         let bound = self.model.borrow().is_bound(input);
         if bound {
             let effects = self.model.borrow_mut().handle_key(input, repeat, self.now());
