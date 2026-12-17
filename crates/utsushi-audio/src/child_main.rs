@@ -148,6 +148,7 @@ pub fn run() -> ExitCode {
     let mut session = match AudioDecoderSession::open(file, start_us) {
         Ok(s) => s,
         Err(code) => {
+            ring.write_diag(&crate::mft_aac::take_last_diag());
             let _ = write_message(&mut stdout, &Message::Error { code });
             return ExitCode::from(3);
         }

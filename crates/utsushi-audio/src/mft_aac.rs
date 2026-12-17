@@ -10,7 +10,29 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+static LAST_DIAG: Mutex<String> = Mutex::new(String::new());
+
+fn diag_reset() {
+    if let Ok(mut g) = LAST_DIAG.lock() {
+        g.clear();
+    }
+}
+
+fn diag_push(msg: impl AsRef<str>) {
+    if let Ok(mut g) = LAST_DIAG.lock() {
+        if !g.is_empty() {
+            g.push_str(" | ");
+        }
+        g.push_str(msg.as_ref());
+    }
+}
+
+/// Diagnostic temporaire pour la CI (a retirer apres identification).
+pub fn take_last_diag() -> String {
+    LAST_DIAG.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
 
 use utsushi_ipc::ErrorCode;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -109,10 +131,33 @@ pub fn is_allowed_system_aac_dll_opt(module_path: Option<&Path>) -> bool {
 
 /// Resout et valide le chemin canonique absolu de `System32\MSAudDecMFT.dll` avant chargement direct.
 fn resolve_system_aac_dll() -> Result<PathBuf, ErrorCode> {
-    let sys32 = system32_dir().ok_or(ErrorCode::DecoderFailed)?;
+    let sys32 = match system32_dir() {
+        Some(p) => {
+            diag_push(format!("1.GetSystemDirectoryW=OK({})", p.display()));
+            p
+        }
+        None => {
+            diag_push(format!("1.GetSystemDirectoryW=ERR({:?})", std::io::Error::last_os_error()));
+            return Err(ErrorCode::DecoderFailed);
+        }
+    };
+    let sys32_canon = std::fs::canonicalize(&sys32);
+    diag_push(format!("2a.canon_sys32={sys32_canon:?}"));
     let candidate = sys32.join(ALLOWED_AAC_MFT_DLL);
-    let canonical = std::fs::canonicalize(&candidate).map_err(|_| ErrorCode::DecoderFailed)?;
-    if !canonical.is_file() || !is_allowed_system_aac_dll(&canonical) {
+    let canonical = match std::fs::canonicalize(&candidate) {
+        Ok(c) => {
+            diag_push(format!("2b.canon_dll=OK({})", c.display()));
+            c
+        }
+        Err(e) => {
+            diag_push(format!("2b.canon_dll=ERR({e:?}, os={:?})", e.raw_os_error()));
+            return Err(ErrorCode::DecoderFailed);
+        }
+    };
+    let is_file = canonical.is_file();
+    let allowed = is_allowed_system_aac_dll(&canonical);
+    if !is_file || !allowed {
+        diag_push(format!("2c.check_dll=FAIL(is_file={is_file}, allowed={allowed})"));
         return Err(ErrorCode::DecoderFailed);
     }
     Ok(canonical)
@@ -164,13 +209,16 @@ impl MfRuntimeGuard {
         // SAFETY : initialisation COM MTA et Media Foundation sans socket (C18 : MFSTARTUP_NOSOCKET).
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let com_inited = hr.is_ok();
+        diag_push(format!("0a.CoInit=0x{:08x}", hr.0 as u32));
         // SAFETY : MFStartup avec MFSTARTUP_NOSOCKET interdit toute initialisation Winsock par MF (C18).
-        if unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
+        if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) } {
+            diag_push(format!("0b.MFStartup=ERR(0x{:08x})", e.code().0 as u32));
             if com_inited {
                 unsafe { CoUninitialize() };
             }
             return Err(ErrorCode::DecoderFailed);
         }
+        diag_push("0b.MFStartup=OK");
         Ok(Self { com_inited, mf_started: true })
     }
 }
@@ -211,6 +259,7 @@ impl MftAacDecoder {
     /// Cree et configure le decodeur AAC Microsoft par chargement direct depuis `System32\MSAudDecMFT.dll`
     /// pour un flux 1 ou 2 canaux.
     pub fn new(sample_rate: u32, channels: u8, audio_specific_config: &[u8]) -> Result<Self, ErrorCode> {
+        diag_reset();
         if channels == 0 || channels > 2 {
             return Err(ErrorCode::UnsupportedFormat);
         }
@@ -220,6 +269,9 @@ impl MftAacDecoder {
         configure_input_type(&transform, sample_rate, channels, audio_specific_config)?;
         let (out_rate, out_channels) = configure_output_type(&transform, sample_rate, channels)?;
         let (mft_provides_samples, min_output_bytes) = query_output_stream_info(&transform)?;
+        diag_push(format!(
+            "7d.ready(rate={out_rate},ch={out_channels},prov={mft_provides_samples},min={min_output_bytes})"
+        ));
 
         // SAFETY : notifications de demarrage de flux standard Media Foundation.
         unsafe {
@@ -329,7 +381,10 @@ impl MftAacDecoder {
                     self.mft_provides_samples = prov;
                     self.min_output_bytes = min_b;
                 }
-                Err(_) => return Err(ErrorCode::DecoderFailed),
+                Err(e) => {
+                    diag_push(format!("8.ProcessOutput=ERR(0x{:08x})", e.code().0 as u32));
+                    return Err(ErrorCode::DecoderFailed);
+                }
             }
         }
     }
@@ -363,8 +418,22 @@ fn load_direct_system_aac_mft() -> Result<(Arc<LoadedMftLibrary>, PathBuf, IMFTr
     let wide = wide_null_terminated(&canonical_path);
     // SAFETY : DLL systeme canonique validee (`GetSystemDirectoryW` + `is_allowed_system_aac_dll`),
     // drapeau `LOAD_LIBRARY_SEARCH_SYSTEM32` ; la poignee est liberee par `Drop` apres `IMFTransform`.
-    let raw_module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .map_err(|_| ErrorCode::DecoderFailed)?;
+    let raw_module = match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        Ok(h) => {
+            diag_push("3.LoadLibraryExW=OK");
+            h
+        }
+        Err(e) => {
+            diag_push(format!(
+                "3.LoadLibraryExW=ERR(hr=0x{:08x}, os={:?}, flags=0x{:x}, path={})",
+                e.code().0 as u32,
+                std::io::Error::last_os_error().raw_os_error(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32.0,
+                canonical_path.display()
+            ));
+            return Err(ErrorCode::DecoderFailed);
+        }
+    };
     let module = Arc::new(LoadedMftLibrary(raw_module));
 
     // SAFETY : `module.0` est une DLL chargee valide, `ALLOWED_AAC_MFT_CLSID` est le CLSID Microsoft AAC.
@@ -372,7 +441,9 @@ fn load_direct_system_aac_mft() -> Result<(Arc<LoadedMftLibrary>, PathBuf, IMFTr
 
     // Defense en profondeur : confirme que la vtable COM reside bien dans System32\MSAudDecMFT.dll.
     let actual_mod = unsafe { com_object_module_path(&mft) };
-    if !is_allowed_system_aac_dll_opt(actual_mod.as_deref()) {
+    let allowed = is_allowed_system_aac_dll_opt(actual_mod.as_deref());
+    diag_push(format!("6.com_mod={actual_mod:?},allowed={allowed}"));
+    if !allowed {
         drop(mft);
         return Err(ErrorCode::DecoderFailed);
     }
@@ -384,16 +455,35 @@ fn load_direct_system_aac_mft() -> Result<(Arc<LoadedMftLibrary>, PathBuf, IMFTr
 /// ni activation COM. La fabrique `IClassFactory` est liberee des le retour (RAII).
 unsafe fn create_mft_via_dll_get_class_object(module: HMODULE, clsid: &GUID) -> Result<IMFTransform, ErrorCode> {
     type DllGetClassObjectFn = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
-    let proc = unsafe { GetProcAddress(module, PCSTR(c"DllGetClassObject".as_ptr().cast())) }
-        .ok_or(ErrorCode::DecoderFailed)?;
+    let proc = match unsafe { GetProcAddress(module, PCSTR(c"DllGetClassObject".as_ptr().cast())) } {
+        Some(p) => {
+            diag_push("4a.GetProcAddress=OK");
+            p
+        }
+        None => {
+            diag_push(format!("4a.GetProcAddress=ERR({:?})", std::io::Error::last_os_error()));
+            return Err(ErrorCode::DecoderFailed);
+        }
+    };
     let get_class_object: DllGetClassObjectFn = unsafe { std::mem::transmute(proc) };
     let mut raw_factory: *mut c_void = ptr::null_mut();
     let hr = unsafe { get_class_object(clsid, &IClassFactory::IID, &mut raw_factory) };
     if hr.is_err() || raw_factory.is_null() {
+        diag_push(format!("4b.DllGetClassObject=ERR(hr=0x{:08x}, null={})", hr.0 as u32, raw_factory.is_null()));
         return Err(ErrorCode::DecoderFailed);
     }
+    diag_push("4b.DllGetClassObject=OK");
     let factory = unsafe { IClassFactory::from_raw(raw_factory) };
-    unsafe { factory.CreateInstance::<_, IMFTransform>(None) }.map_err(|_| ErrorCode::DecoderFailed)
+    match unsafe { factory.CreateInstance::<_, IMFTransform>(None) } {
+        Ok(mft) => {
+            diag_push("5.CreateInstance=OK");
+            Ok(mft)
+        }
+        Err(e) => {
+            diag_push(format!("5.CreateInstance=ERR(hr=0x{:08x})", e.code().0 as u32));
+            Err(ErrorCode::DecoderFailed)
+        }
+    }
 }
 
 /// Resout le chemin de la DLL qui implemente l'objet COM `mft` a partir du pointeur de fonction
@@ -432,17 +522,45 @@ fn configure_input_type(
 ) -> Result<(), ErrorCode> {
     // SAFETY : creation et configuration d'un `IMFMediaType` d'entree AAC raw.
     unsafe {
-        let mt: IMFMediaType = MFCreateMediaType().map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate).map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels)).map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).map_err(|_| ErrorCode::DecoderFailed)?;
-        mt.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE).map_err(|_| ErrorCode::DecoderFailed)?;
+        let mt: IMFMediaType = MFCreateMediaType().map_err(|e| {
+            diag_push(format!("7a.MFCreateMediaType=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| {
+            diag_push(format!("7a.SetMajor=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).map_err(|e| {
+            diag_push(format!("7a.SetSub=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate).map_err(|e| {
+            diag_push(format!("7a.SetRate=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels)).map_err(|e| {
+            diag_push(format!("7a.SetCh=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).map_err(|e| {
+            diag_push(format!("7a.SetPayload=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        mt.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE).map_err(|e| {
+            diag_push(format!("7a.SetProf=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
         let user_data = build_aac_user_data(audio_specific_config);
-        mt.SetBlob(&MF_MT_USER_DATA, &user_data).map_err(|_| ErrorCode::DecoderFailed)?;
-        transform.SetInputType(0, &mt, 0).map_err(|_| ErrorCode::DecoderFailed)?;
+        mt.SetBlob(&MF_MT_USER_DATA, &user_data).map_err(|e| {
+            diag_push(format!("7a.SetUserData=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
+        transform.SetInputType(0, &mt, 0).map_err(|e| {
+            diag_push(format!("7a.SetInputType=ERR(0x{:08x})", e.code().0 as u32));
+            ErrorCode::DecoderFailed
+        })?;
     }
+    diag_push("7a.SetInputType=OK");
     Ok(())
 }
 
@@ -452,10 +570,15 @@ fn configure_output_type(
     expected_channels: u8,
 ) -> Result<(u32, u8), ErrorCode> {
     // Recherche d'un type de sortie `MFAudioFormat_Float` (PCM f32) propose par la MFT.
+    let mut last_err = String::new();
     for idx in 0..32u32 {
         // SAFETY : enumeration des types de sortie disponibles sur le flux 0.
-        let Ok(mt) = (unsafe { transform.GetOutputAvailableType(0, idx) }) else {
-            break;
+        let mt = match unsafe { transform.GetOutputAvailableType(0, idx) } {
+            Ok(mt) => mt,
+            Err(e) => {
+                last_err = format!("GetOutAvail({idx})=0x{:08x}", e.code().0 as u32);
+                break;
+            }
         };
         let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.ok();
         if subtype != Some(MFAudioFormat_Float) {
@@ -471,11 +594,18 @@ fn configure_output_type(
             let _ = mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
             let _ = mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align);
             let _ = mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate.saturating_mul(block_align));
-            if transform.SetOutputType(0, &mt, 0).is_ok() {
-                return Ok((rate, ch as u8));
+            match transform.SetOutputType(0, &mt, 0) {
+                Ok(()) => {
+                    diag_push(format!("7b.SetOutputType=OK(idx={idx})"));
+                    return Ok((rate, ch as u8));
+                }
+                Err(e) => {
+                    last_err = format!("SetOut({idx})=0x{:08x}", e.code().0 as u32);
+                }
             }
         }
     }
+    diag_push(format!("7b.SetOutputType=ERR({last_err})"));
     Err(ErrorCode::DecoderFailed)
 }
 
