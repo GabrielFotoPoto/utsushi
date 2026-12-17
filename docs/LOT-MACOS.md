@@ -44,9 +44,9 @@ Toutes les lignes « macOS » sont des **pistes à vérifier**, pas des faits me
 | Windows aujourd'hui | Où | Équivalent macOS à vérifier |
 |---|---|---|
 | `CreateProcessW` avec 5 attributs (`HANDLE_LIST`, `JOB_LIST`, `CHILD_PROCESS_POLICY`, `MITIGATION_POLICY`, `SECURITY_CAPABILITIES`) | `launch.rs:437-451`, `launch.rs:480` | `posix_spawn` avec `POSIX_SPAWN_CLOEXEC_DEFAULT` (attribut propre à Apple : seuls les descripteurs listés par `posix_spawn_file_actions_adddup2` sont hérités, équivalent direct de `HANDLE_LIST`) |
-| Poignée du fichier dupliquée **après** le lancement, en lecture seule ; contrôle « fichier sur disque » côté fils | `launch.rs:618`, `child_side.rs:11`, `child_side.rs:42` | descripteur ouvert `O_RDONLY` par le principal, **hérité au lancement** sur un numéro fixe ; côté fils `fstat` (`S_ISREG`) et refus d'une seconde prise. Chaque fils ne reçoit qu'un fichier (`engine.rs:600`, `engine.rs:1079`) : pas besoin de passer un descripteur après coup, donc **pas de socket** |
-| Tube nommé duplex entre analyse et décodage, tubes de contrôle | `pipe.rs:32`, `engine.rs:21` | paires `pipe()` anonymes héritées au lancement |
-| Job object : `KILL_ON_JOB_CLOSE`, `UILIMIT_HANDLES`, plafond mémoire (32 Mio pour l'audio) | `job.rs:9-45`, `child.rs:42`, `child.rs:97` | **pas d'équivalent direct**. Fin du fils sur fermeture du tube (déjà le protocole, `docs/DECODAGE.md`) et `kqueue` `EVFILT_PROC`/`NOTE_EXIT` sur le principal ; plafond mémoire : `RLIMIT_AS` n'est pas appliqué de façon fiable par macOS (à vérifier), donc surveillance par le superviseur (`proc_pid_rusage`, `ri_phys_footprint`) et arrêt au dépassement ; aucun accès au serveur de fenêtres par le profil de confinement |
+| Poignée du fichier dupliquée **après** le lancement, en lecture seule ; contrôle « fichier sur disque » côté fils | `launch.rs:618`, `child_side.rs:11`, `child_side.rs:42` | descripteur ouvert `O_RDONLY` par le principal, transmis **seulement après preuve que le fils est confiné** (CM26) ; côté fils `fstat` (`S_ISREG`) et refus d'une seconde prise. Deux variantes à comparer en M.1 : héritage au lancement si le confinement est en place avant la première instruction du fils (App Sandbox appliqué avant `main`, ou lanceur minimal qui se confine puis exécute le fils), ou passage après coup par une paire de sockets `AF_UNIX` anonyme créée par le principal (`SCM_RIGHTS`), une fois le confinement constaté. Sous Windows, les attributs sont appliqués à la création (`launch.rs:430`, `launch.rs:480`) et la poignée est envoyée après la poignée de main (`engine.rs:598`) |
+| Tube nommé duplex entre analyse et décodage, tubes de contrôle | `pipe.rs:393`, `engine.rs:21` | paires `pipe()` anonymes héritées au lancement |
+| Job object : `KILL_ON_JOB_CLOSE`, `UILIMIT_HANDLES`, plafond mémoire (32 Mio pour l'audio) | `job.rs:9-45`, `child.rs:42`, `child.rs:97` | **pas d'équivalent direct**. La fin sur fermeture du tube (déjà le protocole, `docs/DECODAGE.md`) suppose un fils qui coopère, et `NOTE_EXIT` ne fait que signaler une sortie : il faut un **arrêt indépendant du fils** si le principal meurt (superviseur séparé qui surveille le principal, cycle de vie des services XPC géré par launchd, ou autre : à trouver en M.1, CM7) ; plafond mémoire : `RLIMIT_AS` n'est pas appliqué de façon fiable par macOS (à vérifier) ; chercher d'abord une limite appliquée par le noyau (à identifier en M.1), à défaut surveillance par le superviseur (`proc_pid_rusage`, `ri_phys_footprint`) et arrêt au dépassement, borne démontrée par CM8 ; aucun accès au serveur de fenêtres par le profil de confinement |
 | AppContainer sans capacité, un profil par fils (`utsushi.analyze`, `utsushi.decode`, `utsushi.audio`), environnement minimal, refus par défaut sans repli | `appcontainer.rs:31`, `appcontainer.rs:45-49`, `appcontainer.rs:80-112`, `appcontainer.rs:231`, `engine.rs:584`, `engine.rs:884`, `audio.rs:120` | un **profil de confinement par fils** en refus par défaut : Seatbelt (`sandbox_init`, profil SBPL `(deny default)`) appliqué en première instruction, ou App Sandbox par exécutable (entitlement `com.apple.security.app-sandbox`, appliqué avant `main`) ; environnement passé explicitement à `posix_spawn` ; échec du confinement = fils jamais lancé. Choix à faire au spike M.1 (section 7) |
 | `SetDefaultDllDirectories(SYSTEM32)` en première instruction | `child_side.rs:29`, `media/src/main.rs:20` | Hardened Runtime avec validation des bibliothèques (refus des bibliothèques non signées par Apple ou par l'équipe), variables `DYLD_*` absentes de l'environnement, aucun `dlopen` |
 | CFG à la compilation et à la création, `IMAGE_LOAD_NO_REMOTE` | `.cargo/config.toml`, `launch.rs:446` | **pas d'équivalent** pour du code `arm64` tiers (l'authentification de pointeurs `arm64e` n'est pas ouverte aux applications tierces distribuées : à vérifier). Écart à trancher (question 2) |
@@ -57,7 +57,7 @@ Toutes les lignes « macOS » sont des **pistes à vérifier**, pas des faits me
 | Windows aujourd'hui | Où | Équivalent macOS à vérifier |
 |---|---|---|
 | Media Foundation : énumération des MFT sous liste blanche, décodeur MFT D3D11 alimenté par paquets | `mft.rs:30-34`, `mft.rs:74`, `packet_decoder.rs:21` | **VideoToolbox** : `VTDecompressionSession` alimentée par les paquets du démultiplexeur Rust (le contrat `VideoPacket` transporte déjà des NALU préfixées par leur longueur, le format attendu par VideoToolbox) ; description par `CMVideoFormatDescriptionCreateFromH264ParameterSets` et `...FromHEVCParameterSets` |
-| Lecteur de fichier MF sur `IStream` construit sur la poignée | `source.rs:14-18`, `handle_stream.rs:1-22` | **rien à porter** : le chemin par paquets suffit (AVFoundation écarté, section 6) |
+| Lecteur de fichier MF sur `IStream` construit sur la poignée (voie fichier : MP4 H.264 et AVI H.264 ; la voie par paquets ne sert qu'à MOV et MKV, `engine.rs:628`, `map.rs:114-119` sur `main`) | `source.rs:14-18`, `handle_stream.rs:1-22` | **démultiplexage à porter** : MP4 et AVI doivent passer par la voie par paquets ; vérifier si `demux_mov.rs` (`utsushi-analyze`, ISOBMFF) couvre MP4, écrire ou reporter un démultiplexeur AVI ; AVFoundation reste écarté (section 6) |
 | Périphérique D3D11, pool de 5 textures NV12 partagées, copie GPU, fence | `gpu.rs:105`, `gpu.rs:172`, `gpu.rs:197`, `gpu.rs:208` | sortie `CVPixelBuffer` NV12 (`420YpCbCr8BiPlanar`) adossée à une **IOSurface** ; matériel exigé (`RequireHardwareAcceleratedVideoDecoder`), aucun repli logiciel (D2) ; le fils n'a peut-être **besoin d'aucun périphérique Metal** si l'image décodée est transmise telle quelle (à vérifier) |
 | Codecs à brevets | décision #15 | H.264 et HEVC fournis par le système ; **aucun décodeur embarqué** |
 
@@ -120,11 +120,11 @@ Toutes les lignes « macOS » sont des **pistes à vérifier**, pas des faits me
 | `scripts/verify.ps1` (PowerShell) | `scripts/verify.ps1` | `scripts/verify.sh` (zsh/bash) appelant les mêmes contrôles |
 | CI Windows, CodeQL sur runner Windows | `.github/workflows/ci.yml`, `codeql.yml` | job `macos-15` (arm64) : construction, tests sans GPU, clippy |
 | `cargo deny` limité à `x86_64-pc-windows-msvc` | `deny.toml:6` | ajouter `aarch64-apple-darwin`, sinon les licences des crates macOS ne sont pas contrôlées |
-| Recette « zéro socket » par `GetExtendedTcpTable` | `app/tests/recette.rs`, menace 7 | `proc_pidinfo(PROC_PIDLISTFDS)` puis type de chaque descripteur (`PROX_FDTYPE_SOCKET`), plus le refus réseau du confinement |
+| Recette « zéro socket » TCP et UDP (tables de sockets du poste) | `app/tests/recette.rs:155`, menace 7 | `proc_pidinfo(PROC_PIDLISTFDS)` puis type de chaque descripteur (`PROX_FDTYPE_SOCKET`), plus le refus réseau du confinement |
 
 ## 2. Intention
 
-Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la version Windows au moment du portage, et **au moins le même niveau de sécurité** :
+Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la version Windows au moment du portage, et **au moins le même niveau de sécurité**. La référence Windows est fixée par un commit de `main` au lancement de M.3 ; sur `main` (`6e55d48`), les couples conteneur et codec lus sont MP4 H.264, MOV et MKV en H.264 et HEVC, AVI H.264 (`crates/utsushi-app/src/map.rs:114-119`). Chaque couple retenu pour macOS a son démultiplexage et ses tests (CM10) :
 
 - un principal et trois fils (analyse, décodage vidéo, audio), chacun dans son propre confinement par le système, sans droit réseau, sans accès aux fichiers de l'utilisateur hors du descripteur reçu en lecture seule, sans processus fils, borné en temps et en mémoire, tué par le principal à la moindre faute ;
 - H.264 et HEVC décodés par VideoToolbox (matériel), aucun décodeur breveté embarqué ;
@@ -136,16 +136,16 @@ Le tableau ci-dessous dit, mesure par mesure, comment la parité est tenue ou po
 
 | Mesure Windows (réalisée et testée) | Mesure macOS proposée | Parité |
 |---|---|---|
-| AppContainer sans capacité, profil par fils | profil de confinement en refus par défaut, un par fils | à prouver (M.1) |
-| Refus disque par chemin, refus TCP/UDP | idem par le profil | **vérifié en principe sur ce Mac** (section 10), pas sur Utsushi |
+| AppContainer sans capacité, profil par fils, appliqué à la création | profil de confinement en refus par défaut, un par fils, prouvé avant tout accès au fichier | à prouver (M.1, CM26) |
+| Refus disque par chemin, refus TCP/UDP | idem par le profil | **vérifié en principe sur ce Mac** (section 10) avec `sandbox-exec`, ce qui ne valide pas le lancement retenu |
 | Héritage limité à une liste de poignées | `POSIX_SPAWN_CLOEXEC_DEFAULT` | équivalente (à tester) |
 | Pas de processus fils | `(deny process-fork)` et `(deny process-exec*)` dans le profil | équivalente (à tester) |
-| Job `KILL_ON_JOB_CLOSE` | fin sur fermeture du tube et `NOTE_EXIT` | équivalente si testée |
-| Plafond mémoire noyau (job) | surveillance par le superviseur | **plus faible** : délai entre dépassement et arrêt (question 3) |
+| Job `KILL_ON_JOB_CLOSE` | arrêt indépendant du fils, à trouver (la fermeture du tube et `NOTE_EXIT` ne suffisent pas face à un fils compromis) | à prouver (CM7), sinon écart à valider |
+| Plafond mémoire noyau (job) | limite noyau si elle existe, sinon surveillance par le superviseur | **plus faible** tant qu'aucune borne n'est démontrée par CM8 (question 3) |
 | CFG | aucune | **écart** (question 2) |
 | Restriction des DLL | Hardened Runtime et validation des bibliothèques | équivalente une fois signé |
 | Environnement minimal | `envp` explicite | équivalente |
-| Partage GPU en lecture seule, revalidé | IOSurface par port Mach, revalidée | à prouver (M.2) |
+| Partage GPU en lecture seule, revalidé (`d3d.rs:83`) | IOSurface par port Mach, bornée et revalidée indépendamment du fils | à prouver (M.2) |
 
 ## 3. Hors périmètre
 
@@ -164,25 +164,26 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 
 **Construction**
 - **CM1** GIVEN un clone de `main` sur macOS arm64 WHEN `cargo build --workspace` puis `cargo test --workspace` THEN les deux réussissent, sans changer le résultat de `scripts/verify.ps1` sous Windows.
-- **CM2** *(erreur)* GIVEN une crate dont une dépendance n'est disponible que sous Windows WHEN la CI construit sur `macos-15` THEN le job échoue (aucune dépendance `windows` non conditionnée ne peut revenir sans que la CI le voie).
+- **CM2** *(erreur)* GIVEN une crate dont une dépendance n'est disponible que sous Windows WHEN la CI construit sur `macos-15` THEN le job échoue : `scripts/check-macos-deps.sh` refuse `windows` et `windows-core` dans le graphe de dépendances macOS (une construction seule ne suffit pas, une crate Windows pouvant se compiler vide).
 
 **Processus et confinement**
 - **CM3** GIVEN un fils lancé par le superviseur WHEN il liste ses descripteurs ouverts THEN il n'a que l'entrée standard, la sortie standard, le descripteur du fichier (et le tube vers l'autre fils pour l'analyse et le décodage), rien d'autre.
 - **CM4** *(droits)* GIVEN un fils confiné qui a reçu le descripteur du fichier WHEN il tente d'ouvrir ce même fichier par son chemin (obtenu par `fcntl(F_GETPATH)`), un fichier du dossier personnel, ou d'écrire dans le fichier par le descripteur THEN chaque tentative échoue (`EPERM` ou `EBADF`) et la lecture par le descripteur reste possible.
 - **CM5** *(droits)* GIVEN un fils confiné WHEN il crée un socket TCP, UDP ou `AF_UNIX`, lance un processus (`posix_spawn`, `fork`) ou cherche un service Mach non autorisé THEN chaque appel est refusé.
 - **CM6** *(erreur)* GIVEN un échec de mise en place du confinement (profil refusé, signature invalide) WHEN le principal lance un fils THEN le fils n'exécute aucune donnée du fichier, le principal reçoit une erreur typée sans chemin et n'essaie **jamais** de relancer le fils sans confinement.
-- **CM7** GIVEN un principal qui s'arrête brutalement (`SIGKILL`) WHEN ses fils sont en cours THEN tous les fils sont terminés sous 2 s (aucun orphelin).
-- **CM8** *(erreur)* GIVEN un fils audio qui dépasse 32 Mio d'empreinte mémoire WHEN le superviseur le mesure THEN le fils est tué, `Failure` remonte et le principal reste utilisable ; le délai maximal entre dépassement et arrêt est mesuré et écrit.
+- **CM26** *(droits)* GIVEN un fils de test qui saute la mise en place de son confinement WHEN le principal le lance THEN le principal ne constate pas le confinement, ne lui transmet ni descripteur du fichier ni octet du média, l'arrête et remonte une erreur typée ; en fonctionnement normal, la preuve du confinement précède tout accès au fichier.
+- **CM7** GIVEN un principal qui s'arrête brutalement (`SIGKILL`) WHEN ses fils sont en cours, dont un fils de test qui ignore la fermeture de son tube et boucle THEN tous les fils sont terminés sous 2 s (aucun orphelin), par un mécanisme qui ne dépend pas de leur coopération.
+- **CM8** *(erreur)* GIVEN un fils audio qui dépasse 32 Mio d'empreinte mémoire, y compris par des allocations rapides et concurrentes sur plusieurs fils d'exécution WHEN la limite s'applique THEN le fils est tué, `Failure` remonte et le principal reste utilisable ; le pic atteint et le délai maximal entre dépassement et arrêt sont mesurés et écrits, et la parité avec Windows n'est déclarée que si ce pic est borné.
 - **CM9** *(droits)* GIVEN deux fils confinés (analyse et décodage) WHEN l'un tente de signaler l'autre, de lire sa mémoire (`task_for_pid`) ou d'ouvrir le stockage du profil de l'autre THEN c'est refusé (isolation latérale, CD13).
 
 **Décodage vidéo**
-- **CM10** GIVEN un MP4 et un MKV de synthèse en H.264 puis en HEVC WHEN `utsushi-decode` les décode sous confinement THEN la première image a la même taille d'affichage et la même matrice que sous Windows et aucun décodeur logiciel n'est utilisé.
+- **CM10** GIVEN un fichier de synthèse pour chaque couple conteneur et codec retenu (section 2) WHEN `utsushi-decode` les décode sous confinement THEN la première image a la même taille d'affichage et la même matrice que sous Windows et aucun décodeur logiciel n'est utilisé.
 - **CM11** *(erreur)* GIVEN un flux que VideoToolbox refuse (profil non pris en charge, paramètres corrompus, 50 fichiers corrompus générés) WHEN le fils le décode THEN un seul `Error` typé sort (`UnsupportedProfile`, `CorruptMedia`...), le fils s'arrête et le principal reste vivant.
 
 **Partage des images et rendu**
 - **CM12** GIVEN un fils de décodage confiné WHEN il annonce une image THEN le principal l'affiche par Metal sans qu'aucun pixel ne passe par le processeur (hors `Renderer::capture`).
-- **CM13** *(droits et erreur)* GIVEN un fils compromis WHEN il annonce une IOSurface de taille, de format ou de nombre de plans différents de l'annonce, ou un port qui n'est pas une IOSurface THEN le principal refuse (`TextureMismatch` ou `HandleRejected`), arrête le fils et reste utilisable.
-- **CM14** *(droits)* GIVEN une IOSurface créée par le fils WHEN un autre processus du même compte cherche à l'ouvrir par son identifiant THEN il n'y parvient pas (aucune IOSurface globale).
+- **CM13** *(droits et erreur)* GIVEN un fils compromis WHEN il annonce une IOSurface de taille, de format ou de nombre de plans différents de l'annonce, une surface et une annonce concordantes mais hors des bornes fixées par le principal (dimensions, taille allouée, plans, pas de ligne, nombre de surfaces en vol), ou un port qui n'est pas une IOSurface THEN le principal refuse (`TextureMismatch` ou `HandleRejected`), arrête le fils et reste utilisable.
+- **CM14** *(droits)* GIVEN une IOSurface créée par le fils WHEN un autre processus du même compte cherche à l'ouvrir par son identifiant THEN il n'y parvient pas (aucune IOSurface globale) ; les droits effectifs du port reçu par le principal sont établis (lecture seule si possible, comme l'import Windows à `d3d.rs:83`) et le fils ne réutilise pas une surface avant que le principal l'ait libérée.
 
 **Interface**
 - **CM15** GIVEN la maquette macOS validée WHEN on utilise le lecteur au clavier THEN chaque raccourci de la maquette fait l'action prévue, le menu de l'application contient au moins « À propos », « Préférences » et « Quitter ».
@@ -197,11 +198,11 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - **CM20** *(erreur)* GIVEN un périphérique audio débranché pendant la lecture WHEN CoreAudio le signale THEN la vidéo continue, le bandeau d'avis s'affiche et la sortie se rouvre sur le périphérique par défaut.
 
 **Données locales**
-- **CM21** GIVEN un premier lancement WHEN rien n'est à écrire THEN `~/Library/Application Support/Utsushi/` n'existe pas ; après une lecture, le fichier de reprise ne contient que des HMAC-SHA256 (vecteurs RFC 4231 rejoués sur CommonCrypto).
+- **CM21** GIVEN un premier lancement WHEN rien n'est à écrire THEN `~/Library/Application Support/Utsushi/` n'existe pas ; après une lecture, le fichier de reprise ne contient, par entrée, qu'un identifiant HMAC-SHA256, la position et la date (`resume.rs:116`), aucun chemin ni titre (vecteurs RFC 4231 rejoués sur CommonCrypto).
 - **CM22** *(droits, vie privée)* GIVEN un dossier exclu `~/Films/Privé` WHEN on ouvre `~/films/privé/a.mp4` (autre casse), une forme NFD du même nom, ou un chemin par `/private/var` THEN rien n'est enregistré.
 
 **Signature et livraison**
-- **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` (et `spctl --assess` seulement avec une signature Developer ID, qu'une signature ad hoc ne passe pas) THEN la signature est valide, le Hardened Runtime est actif sur les quatre exécutables et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
+- **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` (et `spctl --assess` seulement avec une signature Developer ID, qu'une signature ad hoc ne passe pas) THEN la signature est valide ; pour chacun des quatre exécutables, `codesign -d --entitlements - --verbose` montre l'option `runtime` et la liste exacte des entitlements attendus, et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
 - **CM24** *(erreur)* GIVEN un exécutable de fils modifié après signature WHEN le principal le lance THEN le système refuse de l'exécuter et le principal affiche une erreur lisible.
 - **CM25** GIVEN la recette macOS WHEN le vrai `Utsushi.app` lit 10 s de vidéo THEN aucun socket n'est ouvert par le principal ni par ses fils (contrôle négatif comme sous Windows).
 
@@ -212,10 +213,10 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - menace 1 : confinement macOS à la place d'AppContainer ;
 - menace 6 : Hardened Runtime et validation des bibliothèques à la place de `SetDefaultDllDirectories` ; composants audio et vidéo tiers ;
 - menace 8 : IOSurface par port Mach ; les décodeurs matériels de VideoToolbox tournent en partie dans des services du système, hors de notre confinement ;
-- menace 10 : signature ad hoc et empreintes SHA-256 publiées tant qu'il n'y a pas de compte ; Developer ID et notarisation ensuite ;
+- menace 10 : signature ad hoc et provenance vérifiable (pas seulement des empreintes SHA-256) tant qu'il n'y a pas de compte ; Developer ID et notarisation ensuite ;
 - menace 14 : LaunchServices à la place du tube nommé ;
 - menace 15 : casse et normalisation Unicode d'APFS ;
-- durcissement du code : pas d'équivalent à CFG sur `arm64` tiers, écart à écrire explicitement (section 12.3) ; plafond mémoire par surveillance du principal et non par le noyau (section 12.4).
+- durcissement du code : pas d'équivalent à CFG sur `arm64` tiers, écart à écrire explicitement (section 12.3) ; plafond mémoire par surveillance du principal si aucune limite noyau n'est trouvée (section 12.4) ; arrêt des fils sans job object (CM7).
 
 ## 6. Alternatives écartées
 
@@ -241,11 +242,11 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | Sous-lot | Résultat observable | Critères | Dépendance nouvelle |
 |---|---|---|---|
 | **M.0** Construction macOS sans régression | `cargo build --workspace` et `cargo test --workspace` verts sur macOS ; job CI `macos-15` ; `deny.toml` étendu à `aarch64-apple-darwin` ; `scripts/verify.sh` | CM1, CM2 | aucune |
-| **M.1** Spike confinement | rapport : Seatbelt en refus par défaut et App Sandbox par exécutable comparés sur un fils factice (descripteur hérité, chemin, réseau, `fork`, `task_for_pid`) puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; GO ou NO GO | CM4, CM5, CM9 (sur le spike) | aucune dans l'espace de travail |
-| **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, revalidée ; synchronisation choisie ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
-| **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs` | CM3 à CM9 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
+| **M.1** Spike confinement | rapport : Seatbelt, App Sandbox par exécutable et services XPC comparés sur un fils factice lancé comme le fera Utsushi (pas par `sandbox-exec`) : preuve du confinement avant accès au fichier, droits effectifs, descripteur, chemin, réseau, `fork`, `task_for_pid`, arrêt indépendant du fils, limite mémoire noyau ; puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; **GO seulement si CM26 et CM7 tiennent** | CM4, CM5, CM7, CM9, CM26 (sur le spike) | aucune dans l'espace de travail |
+| **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, bornée et revalidée par le principal ; droits effectifs du port et synchronisation avant réutilisation établis ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
+| **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs` | CM3 à CM9, CM26 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
 | **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout) | CM3, CM4, CM6 | aucune |
-| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
+| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 (et AVI si retenu) vers la voie par paquets | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core` |
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** | - | aucune |
 | **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
@@ -320,7 +321,9 @@ Coût total estimé : 0 USD sans compte (signature ad hoc, choix retenu pour l'i
 - GPU et VideoToolbox sur les runners macOS de GitHub (probablement absents : tests GPU locaux, comme sous Windows) ;
 - prix en euros, exonérations, comportement de Gatekeeper, exigences Homebrew ;
 - calendrier de fin des correctifs de sécurité d'Apple (macOS 15 comme plus ancienne version corrigée, section 12.6) ;
-- moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui envoyer des données (section 12.2).
+- moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui transmettre le fichier (CM26, section 12.2) ;
+- mécanisme d'arrêt des fils indépendant de leur coopération quand le principal meurt (CM7) ; limite mémoire appliquée par le noyau ;
+- démultiplexage MP4 par `demux_mov.rs` ; démultiplexeur AVI ;
 - ouverture d'un `Utsushi.app` signé ad hoc et téléchargé (« Ouvrir quand même ») sur les versions de macOS visées ; Hardened Runtime et validation des bibliothèques avec une signature ad hoc.
 
 ## 11. Questions à trancher
@@ -347,9 +350,9 @@ Propositions argumentées, **à valider** : elles ne tranchent aucune des questi
 ### 12.2 Confinement (question 1)
 
 - **Seatbelt en refus par défaut, un profil par fils.** Plus strict qu'App Sandbox, dont le profil générique est plus permissif ; éprouvé par Chromium et Firefox pour leurs processus de rendu. L'API est marquée obsolète mais n'a jamais été retirée : risque réel mais faible, App Sandbox reste le repli.
-- **Écart à compenser** : sous Windows le parent impose l'AppContainer à la création ; avec Seatbelt c'est le fils qui s'isole lui-même. Parades : `sandbox_init` en toute première instruction, avant de lire un seul octet du fichier ; arrêt du fils si le confinement échoue ; si une API le permet (à identifier dans M.1), le principal vérifie que le fils est confiné avant de lui envoyer des données.
+- **Écart à compenser** : sous Windows le parent impose l'AppContainer à la création ; avec Seatbelt c'est le fils qui s'isole lui-même. Parades : `sandbox_init` en toute première instruction ; arrêt du fils si le confinement échoue ; surtout, **le principal constate le confinement avant de transmettre le fichier** (CM26) : sans preuve, pas de fichier. Si Seatbelt ne permet pas cette preuve, App Sandbox ou XPC l'emportent, même moins fins.
 - **XPC écarté** (section 6) : structure de paquet et cycle de vie imposés par launchd, sans isolement plus fin. `docs/CADRAGE.md:135` serait à mettre à jour si ce choix est validé.
-- Décision définitive après M.1, qui doit confirmer que VideoToolbox, Metal et le son fonctionnent dans le profil.
+- Décision définitive après M.1, qui compare les trois mécanismes sur la preuve du confinement, les droits effectifs et l'arrêt indépendant du fils, et confirme que VideoToolbox, Metal et le son fonctionnent dans le profil. L'essai `sandbox-exec` de la section 10 ne valide pas le lancement retenu.
 
 ### 12.3 Écart CFG (question 2) : accepter
 
@@ -360,17 +363,19 @@ Propositions argumentées, **à valider** : elles ne tranchent aucune des questi
 
 ### 12.4 Plafond mémoire (question 3) : accepter, sous conditions
 
+- D'abord chercher en M.1 une limite appliquée par le noyau ; la surveillance ci-dessous n'est que le repli.
 - Le principal mesure la mémoire réellement occupée par chaque fils (`proc_pid_rusage`) toutes les 50 à 100 ms et le tue dès qu'il dépasse son plafond.
-- Le délai avant l'arrêt est mesuré par un test (CM8), pas supposé.
+- Le pic atteint et le délai avant l'arrêt sont mesurés par un test (CM8), avec des allocations rapides et concurrentes, pas supposés. Un sondage périodique ne borne pas à lui seul un pic d'allocation : sans borne démontrée, l'écart avec Windows est écrit et soumis à ta validation.
 - Risque restant : une saturation de quelques dizaines de millisecondes, gênante pour la machine mais sans fuite hors du confinement, le fils restant enfermé.
 
 ### 12.5 Compte Apple Developer (question 4)
 
-- **Sans compte pour l'instant** (choix de l'utilisateur, 2026-12-16) : c'est possible. Tout le portage, de M.0 à M.12, se fait sans compte : signature ad hoc gratuite (`codesign -s -`, déjà posée par l'éditeur de liens), Hardened Runtime compris. Le confinement recommandé (Seatbelt, 12.2) ne dépend d'aucune signature Apple, ce qui conforte ce choix.
+- **Sans compte pour l'instant** (choix de l'utilisateur, 2026-12-16) : le **développement** se fait sans compte, avec la signature ad hoc gratuite (`codesign -s -`, déjà posée par l'éditeur de liens). Le comportement du Hardened Runtime et de la validation des bibliothèques en signature ad hoc reste **à vérifier** (M.1, M.12), comme celui d'App Sandbox s'il est retenu. Seatbelt ne dépend d'aucune signature Apple.
 - **Ce que l'absence de compte change pour la diffusion** :
   - compiler depuis les sources (`cargo build`) : aucune restriction, un exécutable construit localement n'est pas mis en quarantaine ;
   - publier un `Utsushi.app` signé ad hoc dans les versions GitHub : Gatekeeper le bloque à la première ouverture, l'utilisateur doit l'autoriser dans Réglages système, Confidentialité et sécurité, « Ouvrir quand même » (une fois par version). La documentation ne doit pas proposer de retirer l'attribut de quarantaine en ligne de commande, qui désactive la vérification ;
-  - macOS ne peut pas afficher d'éditeur vérifié : l'intégrité repose sur les empreintes SHA-256 publiées avec chaque version (et une attestation de provenance GitHub, à étudier) ;
+  - macOS ne peut pas afficher d'éditeur vérifié. Une empreinte SHA-256 publiée à côté du binaire ne prouve rien si les deux sont remplacés ensemble : il faut une **provenance vérifiable** indépendante de la page de téléchargement (attestation de provenance GitHub vérifiable par `gh attestation verify`, ou empreintes signées par une clé publiée ailleurs : à choisir) ;
+  - **aucune diffusion** d'un paquet avant un essai sur un paquet réellement téléchargé (mis en quarantaine) sur les versions de macOS visées ;
   - Homebrew : un cask non notarisé risque d'être refusé (exigences à vérifier).
 - **Conséquence pour les utilisateurs** : l'étape d'autorisation est dissuasive pour un lecteur qui met en avant sa sécurité. Acceptable pour une pré-version ou un public technique ; le compte reste à reconsidérer avant une diffusion large.
 - **Si un compte est ouvert plus tard** : un compte individuel affiche le nom légal du titulaire à chaque utilisateur ; un compte d'organisation affiche le nom de la structure mais demande une entité juridique et un numéro D-U-N-S. Seul M.12 serait à compléter (Developer ID, notarisation, CM23 avec `spctl`).
