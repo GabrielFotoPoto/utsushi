@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use utsushi_audio::mft_aac::{
@@ -38,6 +38,11 @@ const WAIT: Duration = Duration::from_secs(20);
 const RING_CAPACITY_BYTES: u32 = 256 * 1024;
 /// AudioSpecificConfig standard AAC-LC 48 kHz stereo (2 octets).
 const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
+
+fn handle_measure_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
 
 fn fixture_path(name: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
@@ -264,6 +269,7 @@ fn enumerate_aac_mft_clsids_for_test() -> Vec<Option<GUID>> {
 /// et sans fuite de poignee.
 #[test]
 fn given_valid_aac_when_decoded_and_sought_then_uses_system32_dll_without_handle_leak() {
+    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
     // 1) Controle direct sur MftAacDecoder : chemin DLL System32 canonique + 0 fuite de poignee.
     {
         let warmup = MftAacDecoder::new(48_000, 2, &AAC_LC_48K_STEREO_ASC).expect("ouverture MftAacDecoder");
@@ -366,6 +372,7 @@ fn given_valid_aac_when_decoded_and_sought_then_uses_system32_dll_without_handle
 /// THEN la MFT factice n'est jamais activee (`activations == 0`).
 #[test]
 fn given_local_priority_fake_aac_mft_when_opening_and_seeking_then_never_activated() {
+    let _shared = handle_measure_lock().read().expect("verrou");
     let _mf = MfTestGuard::start();
     let activations = Arc::new(AtomicUsize::new(0));
     let before = enumerate_aac_mft_clsids_for_test();
@@ -417,6 +424,7 @@ fn given_local_priority_fake_aac_mft_when_opening_and_seeking_then_never_activat
 /// THEN refuse fail-closed avant chargement.
 #[test]
 fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_closed() {
+    let _shared = handle_measure_lock().read().expect("verrou");
     let temp = TempDirGuard::create("dll-path");
     let fake_dir = temp.path.join("System32");
     fs::create_dir_all(&fake_dir).expect("creation faux System32");
@@ -492,6 +500,7 @@ fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_close
 /// THEN erreur propre sans plantage.
 #[test]
 fn given_corrupt_or_truncated_aac_when_decoded_then_clean_error_without_crash() {
+    let _shared = handle_measure_lock().read().expect("verrou");
     // 1) Fichier MP4 AAC tronque (fichier temporaire ZZ-TEST-* nettoye par TempDirGuard).
     let temp = TempDirGuard::create("corrupt");
     let full = fs::read(fixture_path("ZZ-TEST-s2-sine-aac.mp4")).expect("lecture fixture AAC");
