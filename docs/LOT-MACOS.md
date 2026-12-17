@@ -137,7 +137,7 @@ Le tableau ci-dessous dit, mesure par mesure, comment la parité est tenue ou po
 | Mesure Windows (réalisée et testée) | Mesure macOS proposée | Parité |
 |---|---|---|
 | AppContainer sans capacité, profil par fils, appliqué à la création | profil de confinement en refus par défaut, un par fils, prouvé avant tout accès au fichier | à prouver (M.1, CM26) |
-| Refus disque par chemin, refus TCP/UDP | idem par le profil | **vérifié en principe sur ce Mac** (section 10) avec `sandbox-exec`, ce qui ne valide pas le lancement retenu |
+| Refus disque par chemin, refus TCP/UDP | idem par le profil | réouverture par chemin et connexion TCP locale refusées **en principe sur ce Mac** (section 10) avec `sandbox-exec`, ce qui ne valide pas le lancement retenu ; UDP à vérifier (CM5) |
 | Héritage limité à une liste de poignées | `POSIX_SPAWN_CLOEXEC_DEFAULT` | équivalente (à tester) |
 | Pas de processus fils | `(deny process-fork)` et `(deny process-exec*)` dans le profil | équivalente (à tester) |
 | Job `KILL_ON_JOB_CLOSE` | arrêt indépendant du fils, à trouver (la fermeture du tube et `NOTE_EXIT` ne suffisent pas face à un fils compromis) | à prouver (CM7), sinon écart à valider |
@@ -167,13 +167,13 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - **CM2** *(erreur)* GIVEN une crate dont une dépendance n'est disponible que sous Windows WHEN la CI construit sur `macos-15` THEN le job échoue : `scripts/check-macos-deps.sh` refuse `windows` et `windows-core` dans le graphe de dépendances macOS (une construction seule ne suffit pas, une crate Windows pouvant se compiler vide).
 
 **Processus et confinement**
-- **CM3** GIVEN un fils lancé par le superviseur WHEN il liste ses descripteurs ouverts THEN il n'a que l'entrée standard, la sortie standard, le descripteur du fichier (et le tube vers l'autre fils pour l'analyse et le décodage), rien d'autre.
+- **CM3** GIVEN un fils lancé par le superviseur WHEN il liste ses descripteurs ouverts THEN il n'a que l'entrée standard, la sortie standard, le descripteur du fichier (et le tube vers l'autre fils pour l'analyse et le décodage), plus, seulement si la variante retenue en M.1 l'exige, une extrémité de paire `AF_UNIX` anonyme fermée dès le descripteur reçu ; rien d'autre.
 - **CM4** *(droits)* GIVEN un fils confiné qui a reçu le descripteur du fichier WHEN il tente d'ouvrir ce même fichier par son chemin (obtenu par `fcntl(F_GETPATH)`), un fichier du dossier personnel, ou d'écrire dans le fichier par le descripteur THEN chaque tentative échoue (`EPERM` ou `EBADF`) et la lecture par le descripteur reste possible.
 - **CM5** *(droits)* GIVEN un fils confiné WHEN il crée un socket TCP, UDP ou `AF_UNIX`, lance un processus (`posix_spawn`, `fork`) ou cherche un service Mach non autorisé THEN chaque appel est refusé.
 - **CM6** *(erreur)* GIVEN un échec de mise en place du confinement (profil refusé, signature invalide) WHEN le principal lance un fils THEN le fils n'exécute aucune donnée du fichier, le principal reçoit une erreur typée sans chemin et n'essaie **jamais** de relancer le fils sans confinement.
-- **CM26** *(droits)* GIVEN un fils de test qui saute la mise en place de son confinement WHEN le principal le lance THEN le principal ne constate pas le confinement, ne lui transmet ni descripteur du fichier ni octet du média, l'arrête et remonte une erreur typée ; en fonctionnement normal, la preuve du confinement précède tout accès au fichier.
+- **CM26** *(droits)* GIVEN un fils de test qui saute la mise en place de son confinement puis annonce qu'il est prêt et confiné WHEN le principal le lance THEN le principal ne se fie pas à cette annonce : la preuve vient du système (état du confinement du processus, interrogé par le principal) ou d'un lanceur de confiance ; faute de preuve, il ne transmet ni descripteur du fichier ni octet du média, arrête le fils et remonte une erreur typée. En fonctionnement normal, la preuve précède tout accès au fichier.
 - **CM7** GIVEN un principal qui s'arrête brutalement (`SIGKILL`) WHEN ses fils sont en cours, dont un fils de test qui ignore la fermeture de son tube et boucle THEN tous les fils sont terminés sous 2 s (aucun orphelin), par un mécanisme qui ne dépend pas de leur coopération.
-- **CM8** *(erreur)* GIVEN un fils audio qui dépasse 32 Mio d'empreinte mémoire, y compris par des allocations rapides et concurrentes sur plusieurs fils d'exécution WHEN la limite s'applique THEN le fils est tué, `Failure` remonte et le principal reste utilisable ; le pic atteint et le délai maximal entre dépassement et arrêt sont mesurés et écrits, et la parité avec Windows n'est déclarée que si ce pic est borné.
+- **CM8** *(erreur)* GIVEN un fils audio (seul fils plafonné sous Windows, 32 Mio, `child.rs:97`) qui dépasse 32 Mio d'empreinte physique (`ri_phys_footprint`), y compris par des allocations rapides et concurrentes sur plusieurs fils d'exécution WHEN la limite s'applique THEN le fils est tué, `Failure` remonte et le principal reste utilisable ; le pic et le délai entre dépassement et arrêt sont mesurés et écrits. Seuil d'acceptation proposé, à valider : pic au plus 48 Mio et arrêt sous 100 ms ; une limite noyau qui refuse l'allocation tient la parité, un repli par sondage qui dépasse ce seuil est un écart soumis à validation.
 - **CM9** *(droits)* GIVEN deux fils confinés (analyse et décodage) WHEN l'un tente de signaler l'autre, de lire sa mémoire (`task_for_pid`) ou d'ouvrir le stockage du profil de l'autre THEN c'est refusé (isolation latérale, CD13).
 
 **Décodage vidéo**
@@ -182,8 +182,8 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 
 **Partage des images et rendu**
 - **CM12** GIVEN un fils de décodage confiné WHEN il annonce une image THEN le principal l'affiche par Metal sans qu'aucun pixel ne passe par le processeur (hors `Renderer::capture`).
-- **CM13** *(droits et erreur)* GIVEN un fils compromis WHEN il annonce une IOSurface de taille, de format ou de nombre de plans différents de l'annonce, une surface et une annonce concordantes mais hors des bornes fixées par le principal (dimensions, taille allouée, plans, pas de ligne, nombre de surfaces en vol), ou un port qui n'est pas une IOSurface THEN le principal refuse (`TextureMismatch` ou `HandleRejected`), arrête le fils et reste utilisable.
-- **CM14** *(droits)* GIVEN une IOSurface créée par le fils WHEN un autre processus du même compte cherche à l'ouvrir par son identifiant THEN il n'y parvient pas (aucune IOSurface globale) ; les droits effectifs du port reçu par le principal sont établis (lecture seule si possible, comme l'import Windows à `d3d.rs:83`) et le fils ne réutilise pas une surface avant que le principal l'ait libérée.
+- **CM13** *(droits et erreur)* GIVEN un fils compromis WHEN il annonce une IOSurface de taille, de format ou de nombre de plans différents de l'annonce, une surface et une annonce concordantes mais hors des bornes fixées par le principal (dimensions, taille allouée, plans, pas de ligne, nombre de surfaces en vol) ou dans un format hors contrat (autre que NV12 `420YpCbCr8BiPlanar`), ou un port qui n'est pas une IOSurface THEN le principal refuse (`TextureMismatch` ou `HandleRejected`), arrête le fils et reste utilisable.
+- **CM14** *(droits)* GIVEN une IOSurface créée par le fils WHEN un autre processus du même compte cherche à l'ouvrir par son identifiant THEN il n'y parvient pas (aucune IOSurface globale) ; le principal n'accède à la surface reçue qu'en lecture (comme l'import Windows à `d3d.rs:83`), et tout accès en écriture constaté est un écart soumis à validation ; un test fait réécrire par le fils une surface pendant que le principal la lit sur le GPU et vérifie, par `Renderer::capture`, qu'aucune image mélangée n'est affichée.
 
 **Interface**
 - **CM15** GIVEN la maquette macOS validée WHEN on utilise le lecteur au clavier THEN chaque raccourci de la maquette fait l'action prévue, le menu de l'application contient au moins « À propos », « Préférences » et « Quitter ».
@@ -204,7 +204,7 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 **Signature et livraison**
 - **CM23** GIVEN le paquet `Utsushi.app` construit en release WHEN on lance `codesign --verify --deep --strict` (et `spctl --assess` seulement avec une signature Developer ID, qu'une signature ad hoc ne passe pas) THEN la signature est valide ; pour chacun des quatre exécutables, `codesign -d --entitlements - --verbose` montre l'option `runtime` et la liste exacte des entitlements attendus, et aucun entitlement n'autorise le JIT, la mémoire exécutable non signée ni la désactivation de la validation des bibliothèques.
 - **CM24** *(erreur)* GIVEN un exécutable de fils modifié après signature WHEN le principal le lance THEN le système refuse de l'exécuter et le principal affiche une erreur lisible.
-- **CM25** GIVEN la recette macOS WHEN le vrai `Utsushi.app` lit 10 s de vidéo THEN aucun socket n'est ouvert par le principal ni par ses fils (contrôle négatif comme sous Windows).
+- **CM25** GIVEN la recette macOS WHEN le vrai `Utsushi.app` lit 10 s de vidéo THEN aucun socket réseau (`AF_INET`, `AF_INET6`) n'est ouvert par le principal ni par ses fils, et aucun socket `AF_UNIX` hors de la paire anonyme de transmission si M.1 l'a retenue (contrôle négatif comme sous Windows).
 
 ## 5. Ce que le portage change dans le modèle de menace
 
@@ -225,9 +225,9 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 - **Décoder dans le principal** : supprime l'isolation du décodeur.
 - **IOSurface globales par identifiant** (`kIOSurfaceIsGlobal`) : lisibles par tout processus du compte (menace 8), et obsolètes.
 - **Copie des images par mémoire partagée** : contraire à D2 (environ 746 Mo/s en 4K à 60 images par seconde).
-- **Services XPC gérés par launchd pour les fils** (piste de `docs/CADRAGE.md:135`) : cycle de vie tenu par launchd et non par notre superviseur, contrat IPC à refaire sur XPC, crates Rust XPC non maintenues (`xpc-connection` 0.2.3, dernière version en 2020) ; à rouvrir seulement si M.2 montre qu'XPC est le seul transport des IOSurface.
+- **Services XPC gérés par launchd pour les fils** (piste de `docs/CADRAGE.md:135`) : **non retenus par défaut** (cycle de vie tenu par launchd et non par notre superviseur, contrat IPC à refaire sur XPC, crates Rust XPC non maintenues : `xpc-connection` 0.2.3, dernière version en 2020), mais **comparés en M.1** sur la preuve du confinement et l'arrêt indépendant des fils, où ils pourraient l'emporter ; rouverts aussi si M.2 montre qu'XPC est le seul transport des IOSurface.
 - **`sandbox-exec` en ligne de commande** : outil obsolète, ajoute un processus intermédiaire au lancement.
-- **Socket `AF_UNIX` et `SCM_RIGHTS` pour passer le fichier** : ajoute un socket alors que chaque fils reçoit un seul fichier, connu au lancement.
+- **Socket `AF_UNIX` et `SCM_RIGHTS` pour passer le fichier** : **non retenu par défaut** (un socket de plus alors que chaque fils reçoit un seul fichier, connu au lancement) ; admis seulement si M.1 montre que l'héritage au lancement ne permet pas de prouver le confinement avant l'accès au fichier, sous forme d'une paire anonyme créée par le principal, fermée dès le descripteur transmis, sans aucun socket réseau (CM3, CM25).
 - **App Sandbox sur le principal dès le portage** : signets à portée de sécurité nécessaires pour les récents et la reprise (nouvelle donnée personnelle), dialogue par powerbox.
 - **MoltenVK et Vulkan** : couche de traduction en plus, alors que wgpu parle Metal directement.
 - **Crate `metal` de gfx-rs** : remplacée par `objc2-metal`, déjà dans l'arbre.
@@ -242,18 +242,18 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | Sous-lot | Résultat observable | Critères | Dépendance nouvelle |
 |---|---|---|---|
 | **M.0** Construction macOS sans régression | `cargo build --workspace` et `cargo test --workspace` verts sur macOS ; job CI `macos-15` ; `deny.toml` étendu à `aarch64-apple-darwin` ; `scripts/verify.sh` | CM1, CM2 | aucune |
-| **M.1** Spike confinement | rapport : Seatbelt, App Sandbox par exécutable et services XPC comparés sur un fils factice lancé comme le fera Utsushi (pas par `sandbox-exec`) : preuve du confinement avant accès au fichier, droits effectifs, descripteur, chemin, réseau, `fork`, `task_for_pid`, arrêt indépendant du fils, limite mémoire noyau ; puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; **GO seulement si CM26 et CM7 tiennent** | CM4, CM5, CM7, CM9, CM26 (sur le spike) | aucune dans l'espace de travail |
+| **M.1** Spike confinement | rapport : Seatbelt, App Sandbox par exécutable et services XPC comparés sur un fils factice lancé comme le fera Utsushi (pas par `sandbox-exec`) : preuve du confinement avant accès au fichier, droits effectifs, descripteur, chemin, réseau, `fork`, `task_for_pid`, arrêt indépendant du fils, limite mémoire noyau ; puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; **GO seulement si CM4, CM5, CM7, CM9 et CM26 tiennent** | CM4, CM5, CM7, CM9, CM26 (sur le spike) | aucune dans l'espace de travail |
 | **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, bornée et revalidée par le principal ; droits effectifs du port et synchronisation avant réutilisation établis ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
 | **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs` | CM3 à CM9, CM26 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
 | **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout) | CM3, CM4, CM6 | aucune |
-| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 (et AVI si retenu) vers la voie par paquets | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
+| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core` |
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** | - | aucune |
 | **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
 | **M.9** Données locales | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
 | **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
-| **M.12** Recette, signature et livraison | recette macOS (zéro socket, fichier tronqué, corrompus, consommation), paquet signé ad hoc ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
+| **M.12** Recette, signature et livraison | recette macOS (zéro socket, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
@@ -324,6 +324,7 @@ Coût total estimé : 0 USD sans compte (signature ad hoc, choix retenu pour l'i
 - moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui transmettre le fichier (CM26, section 12.2) ;
 - mécanisme d'arrêt des fils indépendant de leur coopération quand le principal meurt (CM7) ; limite mémoire appliquée par le noyau ;
 - démultiplexage MP4 par `demux_mov.rs` ; démultiplexeur AVI ;
+- refus UDP par le profil de confinement (seul le TCP local a été essayé) ; preuve du confinement par le système ou par launchd (CM26) ;
 - ouverture d'un `Utsushi.app` signé ad hoc et téléchargé (« Ouvrir quand même ») sur les versions de macOS visées ; Hardened Runtime et validation des bibliothèques avec une signature ad hoc.
 
 ## 11. Questions à trancher
@@ -351,7 +352,7 @@ Propositions argumentées, **à valider** : elles ne tranchent aucune des questi
 
 - **Seatbelt en refus par défaut, un profil par fils.** Plus strict qu'App Sandbox, dont le profil générique est plus permissif ; éprouvé par Chromium et Firefox pour leurs processus de rendu. L'API est marquée obsolète mais n'a jamais été retirée : risque réel mais faible, App Sandbox reste le repli.
 - **Écart à compenser** : sous Windows le parent impose l'AppContainer à la création ; avec Seatbelt c'est le fils qui s'isole lui-même. Parades : `sandbox_init` en toute première instruction ; arrêt du fils si le confinement échoue ; surtout, **le principal constate le confinement avant de transmettre le fichier** (CM26) : sans preuve, pas de fichier. Si Seatbelt ne permet pas cette preuve, App Sandbox ou XPC l'emportent, même moins fins.
-- **XPC écarté** (section 6) : structure de paquet et cycle de vie imposés par launchd, sans isolement plus fin. `docs/CADRAGE.md:135` serait à mettre à jour si ce choix est validé.
+- **XPC non retenu par défaut** (section 6) : structure de paquet et cycle de vie imposés par launchd, sans isolement plus fin ; comparé tout de même en M.1, car launchd pourrait apporter la preuve du confinement et l'arrêt des fils. `docs/CADRAGE.md:135` serait à mettre à jour selon le choix validé.
 - Décision définitive après M.1, qui compare les trois mécanismes sur la preuve du confinement, les droits effectifs et l'arrêt indépendant du fils, et confirme que VideoToolbox, Metal et le son fonctionnent dans le profil. L'essai `sandbox-exec` de la section 10 ne valide pas le lancement retenu.
 
 ### 12.3 Écart CFG (question 2) : accepter
@@ -365,8 +366,8 @@ Propositions argumentées, **à valider** : elles ne tranchent aucune des questi
 
 - D'abord chercher en M.1 une limite appliquée par le noyau ; la surveillance ci-dessous n'est que le repli.
 - Le principal mesure la mémoire réellement occupée par chaque fils (`proc_pid_rusage`) toutes les 50 à 100 ms et le tue dès qu'il dépasse son plafond.
-- Le pic atteint et le délai avant l'arrêt sont mesurés par un test (CM8), avec des allocations rapides et concurrentes, pas supposés. Un sondage périodique ne borne pas à lui seul un pic d'allocation : sans borne démontrée, l'écart avec Windows est écrit et soumis à ta validation.
-- Risque restant : une saturation de quelques dizaines de millisecondes, gênante pour la machine mais sans fuite hors du confinement, le fils restant enfermé.
+- Métrique, seuil et délai fixés par CM8 : empreinte physique (`ri_phys_footprint`), plafond de 32 Mio pour le fils audio comme sous Windows, acceptation proposée à 48 Mio de pic et 100 ms d'arrêt, à valider. Pic et délai sont mesurés par un test avec des allocations rapides et concurrentes, pas supposés.
+- Un sondage périodique ne borne pas à lui seul un pic d'allocation : un fils peut allouer plusieurs Gio entre deux mesures (hypothèse à mesurer). Sans limite noyau, l'écart mesuré avec Windows est écrit et soumis à validation ; le fils reste enfermé dans son confinement pendant ce délai.
 
 ### 12.5 Compte Apple Developer (question 4)
 
