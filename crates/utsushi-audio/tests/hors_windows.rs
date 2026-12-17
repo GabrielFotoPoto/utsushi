@@ -17,8 +17,10 @@ fn lance(args: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("lancement de utsushi-audio");
-    // Des octets quelconques sur l'entrée : le binaire ne doit pas les attendre ni les interpréter.
-    let _ = fils.stdin.take().expect("entrée").write_all(b"ZZ-TEST octets quelconques");
+    // Des octets quelconques, puis l'entrée reste ouverte jusqu'à la sortie du fils : un binaire qui lirait son
+    // entrée (même en silence, jusqu'à la fin du flux) resterait bloqué et le test échouerait au délai.
+    let mut entree = fils.stdin.take().expect("entrée");
+    let _ = entree.write_all(b"ZZ-TEST octets quelconques");
     let debut = Instant::now();
     while fils.try_wait().expect("attente").is_none() {
         if debut.elapsed() > DELAI {
@@ -27,6 +29,7 @@ fn lance(args: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    drop(entree);
     let sortie = fils.wait_with_output().expect("sortie");
     (sortie.status.code(), sortie.stdout, sortie.stderr)
 }

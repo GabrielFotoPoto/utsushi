@@ -13,12 +13,14 @@ step() {
 }
 
 step 'cargo fmt' cargo fmt --all --check
+step 'dependances Windows hors du graphe macOS' sh scripts/check-macos-deps.sh
 step 'cargo clippy' cargo clippy --workspace --all-targets --locked -- -D warnings
 step 'cargo test' cargo test --workspace --locked
 step 'cargo build (release)' cargo build --workspace --release --locked
 if command -v cargo-deny >/dev/null 2>&1; then
     step 'cargo deny' cargo deny --manifest-path Cargo.toml --all-features check
+    echo 'verify.sh : tout est vert.'
 else
-    echo 'Avertissement : cargo-deny absent, controle des dependances ignore (cargo install cargo-deny --locked).' >&2
+    echo 'Avertissement : cargo-deny absent, licences et failles connues NON controlees (cargo install cargo-deny --locked).' >&2
+    echo 'verify.sh : vert, sauf cargo deny non execute (le job deny de la CI fait foi).'
 fi
-echo 'verify.sh : tout est vert.'
