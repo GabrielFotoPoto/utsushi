@@ -1,4 +1,4 @@
-//! Sous-lot 1.10, recette du lot 1 : C1 (lecture de 10 s), C18 (aucun socket dans les trois processus) et C30
+//! Sous-lot 1.10, recette du lot 1 : C1 (lecture de 10 s), C18 (aucun socket dans les trois processus, puis dans le fils du son : issue #10) et C30
 //! (consommation), sur le vrai `utsushi.exe` et ses vrais fils, avec des vidéos de synthèse.
 //!
 //! - Le vrai exécutable est lancé avec `%LOCALAPPDATA%` redirigé vers un dossier temporaire et
@@ -24,7 +24,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use commun::{Harness, Scratch, WAIT, failure_kind, is_failed, is_started, positions};
+use utsushi_app::audio::{AUDIO_RING_CAPACITY_BYTES, audio_child_spec};
 use utsushi_app::engine::Event;
+use utsushi_audio::PcmRingReader;
 use utsushi_ipc::{Message, Peer};
 use utsushi_media::synth::{Spec, VideoCodec};
 use utsushi_process::{ChildSpec, Event as ChildEvent, Failure, Policies, Supervisor, Timeouts};
@@ -53,6 +55,7 @@ const LONG_PLAY: Spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 1500);
 const MAIN_EXE: &str = "utsushi.exe";
 const DECODE_EXE: &str = "utsushi-decode.exe";
 const ANALYZE_EXE: &str = "utsushi-analyze-child.exe";
+const AUDIO_EXE: &str = "utsushi-audio.exe";
 
 /// Seuils de C30 (`docs/LOT-1.md`, « Consommation (#30) »), d'après la mesure S4 (machine partagée).
 const CPU_PLAYBACK_MAX_PCT: f64 = 12.0;
@@ -627,6 +630,88 @@ fn given_the_analysis_process_held_after_its_handshake_when_its_sockets_are_list
         }
     }
     assert!(probed, "le processus d'analyse est sorti sans sonde");
+}
+
+/// C18 pour le fils du son (issue #10) : le vrai `utsushi-audio.exe`, lance comme le principal le fait (meme
+/// superviseur, memes politiques, meme profil AppContainer `utsushi.audio`, meme section PCM), est echantillonne sans
+/// pause du `Hello` jusqu'a la fin d'un vrai WAV decode dans le fils : aucun socket TCP ni UDP n'apparait.
+#[test]
+#[ignore = "exige un GPU, les fils construits et une session de bureau (scripts/verify.ps1, en release)"]
+fn given_the_audio_process_decoding_a_wav_when_its_sockets_are_listed_then_there_is_none() {
+    let _serial = one_at_a_time();
+    let scratch = Scratch::new("audio-c18");
+    let wav = scratch.write("ZZ-TEST-son.wav", &wav_bytes(48_000, 24_000));
+    let supervisor = Supervisor::new().expect("superviseur");
+    let mut ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).expect("section PCM");
+    let spec = audio_child_spec(commun::child_exe("utsushi-audio"));
+    let (mut child, expected_handle) = supervisor
+        .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), Timeouts::default())
+        .expect("processus du son");
+    let own = std::process::id();
+    let mut census = Census::default();
+    let started = Instant::now();
+    loop {
+        match child.next_event(Duration::from_millis(50)) {
+            Some(ChildEvent::Message(Message::Hello { .. })) => break,
+            Some(other) => panic!("evenement inattendu avant la poignee de main : {other:?}"),
+            None => assert!(started.elapsed() < Duration::from_secs(20), "pas de poignee de main du son"),
+        }
+    }
+    // Le fils attend son `Open` : il est retenu le temps de lister ses sockets, comme celui de l'analyse.
+    for _ in 0..10 {
+        census.sample(own);
+        assert!(child.is_running(), "le fils du son a quitte avant son Open");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let file = std::fs::File::open(&wav).expect("WAV de synthese");
+    child.open(&file, 1, 0).expect("Open");
+    let mut blocks = 0u32;
+    loop {
+        match child.next_event(Duration::from_millis(50)) {
+            Some(ChildEvent::Message(Message::AudioRingInit(init))) => {
+                ring.accept_init(&init, expected_handle).expect("AudioRingInit valide");
+            }
+            Some(ChildEvent::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, .. })) => {
+                blocks += 1;
+                census.sample(own);
+                child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames }).expect("AudioBlockRelease");
+            }
+            Some(ChildEvent::Message(Message::Eos { .. })) => break,
+            Some(other) => panic!("evenement inattendu pendant le decodage : {other:?}"),
+            None => assert!(started.elapsed() < Duration::from_secs(40), "le fils du son n'atteint pas la fin du flux"),
+        }
+    }
+    assert!(blocks > 0, "le fils du son n'a produit aucun bloc PCM");
+    for _ in 0..3 {
+        census.sample(own);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(census.pids.contains(&child.pid()), "le fils du son n'est pas dans l'arbre du test");
+    let own_exe = tree(own)[0].exe.clone();
+    census.assert_without_socket(&[own_exe.as_str(), AUDIO_EXE], "fils du son, decodage d'un WAV");
+}
+
+/// WAV mono 16 bits de `frames` echantillons (sinus de 440 Hz) : en-tete RIFF de 44 octets puis les donnees.
+fn wav_bytes(sample_rate: u32, frames: u32) -> Vec<u8> {
+    let data_len = frames * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for n in 0..frames {
+        let phase = 2.0 * std::f32::consts::PI * 440.0 * n as f32 / sample_rate as f32;
+        out.extend_from_slice(&((phase.sin() * 8000.0) as i16).to_le_bytes());
+    }
+    out
 }
 
 // --- Recette du moteur avec les vrais fils (C1, erreurs, seek, C18) ----------------------------------------------
