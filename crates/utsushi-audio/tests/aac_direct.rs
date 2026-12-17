@@ -445,8 +445,10 @@ fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_close
         "DLL derriere une jonction NTFS hors vrai System32 doit etre refusee"
     );
 
-    // 3) Chemin inexistant et `None` -> refus fail-closed.
+    // 3) Chemin inexistant, chemin relatif (meme pointant vers le vrai System32) et `None` -> refus fail-closed.
     assert!(!is_allowed_system_aac_dll(&temp.path.join("inexistant.dll")), "chemin inexistant doit etre refuse");
+    assert!(!is_allowed_system_aac_dll(Path::new(ALLOWED_AAC_MFT_DLL)), "nom relatif seul doit etre refuse");
+    assert!(!is_allowed_system_aac_dll(Path::new("msauddecmft.dll")), "nom relatif minuscule doit etre refuse");
     assert!(!is_allowed_system_aac_dll_opt(None), "module_path None doit etre refuse fail-closed");
 
     // 4) Temoin positif : la vraie DLL dans System32 (casse exacte et variantes de casse).
@@ -458,6 +460,31 @@ fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_close
         "variante minuscule dans vrai System32 doit etre acceptee"
     );
     assert!(is_allowed_system_aac_dll_opt(Some(&real_sys32)), "Some(vraie DLL System32) doit etre acceptee");
+
+    // 5) Chemin relatif resolvant vers le vrai System32\MSAudDecMFT.dll (ex. ..\..\Windows\System32\MSAudDecMFT.dll) :
+    // doit etre refuse explicitement car non absolu (!path.is_absolute()).
+    let cwd = std::env::current_dir().expect("current_dir");
+    let depth = cwd.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+    let mut rel_to_real = PathBuf::new();
+    for _ in 0..depth {
+        rel_to_real.push("..");
+    }
+    rel_to_real.push("Windows");
+    rel_to_real.push("System32");
+    rel_to_real.push(ALLOWED_AAC_MFT_DLL);
+    assert!(!rel_to_real.is_absolute(), "le chemin de test doit etre relatif : {}", rel_to_real.display());
+    if rel_to_real.is_file() {
+        assert!(
+            !is_allowed_system_aac_dll(&rel_to_real),
+            "un chemin relatif pointant vers le vrai System32 doit etre refuse : {}",
+            rel_to_real.display()
+        );
+        assert!(
+            !is_allowed_system_aac_dll_opt(Some(&rel_to_real)),
+            "Some(chemin relatif) doit etre refuse : {}",
+            rel_to_real.display()
+        );
+    }
 }
 
 /// GIVEN un flux AAC corrompu / tronque

@@ -1,7 +1,7 @@
 //! Decodeur AAC (1 ou 2 canaux) via Media Foundation par chargement direct (issue #168, menace 6).
 //!
 //! Execute exclusivement dans le processus audio confine AppContainer `utsushi.audio` (D10, 0 capacite).
-//! Charge directement `System32\MSAudDecMFT.dll` par chemin absolu canonique (`FOLDERID_System` +
+//! Charge directement `System32\MSAudDecMFT.dll` par chemin absolu canonique (`GetSystemDirectoryW` +
 //! `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `DllGetClassObject` sur `CLSID_CMSAACDecMFT`),
 //! sans enumeration MFT, sans registre COM et sans activation COM par registre.
 #![allow(unsafe_code)]
@@ -13,7 +13,6 @@ use std::ptr;
 use std::sync::Arc;
 
 use utsushi_ipc::ErrorCode;
-use utsushi_process::ComMtaGuard;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -25,12 +24,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IClassFactory};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::UI::Shell::{FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 /// Nom amical exact de la MFT systeme Microsoft autorisee pour AAC (menace 6).
@@ -66,25 +65,33 @@ fn normalize_windows_components(path: &Path) -> Option<Vec<String>> {
     )
 }
 
-/// Retourne le vrai dossier `System32` via `SHGetKnownFolderPath(FOLDERID_System)`
-/// (aucune variable d'environnement).
+/// Retourne le vrai dossier `System32` via `GetSystemDirectoryW` (`kernel32`/`kernelbase`,
+/// aucune variable d'environnement, aucun appel Shell/COM, compatible AppContainer sur Windows Server).
 fn system32_dir() -> Option<PathBuf> {
-    let _com = ComMtaGuard::enter();
-    // SAFETY : appel Win32 lecture seule ; la chaine allouee par le shell est liberee par `CoTaskMemFree`.
-    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None) }.ok()?;
-    let slice = unsafe { raw.as_wide() };
-    let path = PathBuf::from(OsString::from_wide(slice));
-    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
-    Some(path)
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY : appel Win32 lecture seule dans un tampon UTF-16 alloue par l'appelant.
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        buf.resize(len + 1, 0);
+    }
 }
 
 fn system32_components() -> Option<Vec<String>> {
     normalize_windows_components(&system32_dir()?)
 }
 
-/// `true` si `module_path` designe exactement le decodeur AAC Microsoft dans le vrai `System32`
-/// (comparaison canonique de composants, jamais par suffixe, fail-closed sur toute erreur).
+/// `true` si `module_path` est un chemin absolu designant exactement le decodeur AAC Microsoft dans
+/// le vrai `System32` (comparaison canonique de composants, jamais par suffixe, fail-closed sur toute erreur).
 pub fn is_allowed_system_aac_dll(module_path: &Path) -> bool {
+    if !module_path.is_absolute() {
+        return false;
+    }
     let Some(mut expected) = system32_components() else {
         return false;
     };
@@ -354,7 +361,7 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
 fn load_direct_system_aac_mft() -> Result<(Arc<LoadedMftLibrary>, PathBuf, IMFTransform), ErrorCode> {
     let canonical_path = resolve_system_aac_dll()?;
     let wide = wide_null_terminated(&canonical_path);
-    // SAFETY : DLL systeme canonique validee (`FOLDERID_System` + `is_allowed_system_aac_dll`),
+    // SAFETY : DLL systeme canonique validee (`GetSystemDirectoryW` + `is_allowed_system_aac_dll`),
     // drapeau `LOAD_LIBRARY_SEARCH_SYSTEM32` ; la poignee est liberee par `Drop` apres `IMFTransform`.
     let raw_module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
         .map_err(|_| ErrorCode::DecoderFailed)?;
