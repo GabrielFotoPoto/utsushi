@@ -136,17 +136,6 @@ impl PcmRingWriter {
         }
         Ok(())
     }
-
-    /// Diagnostic temporaire pour la CI : ecrit une chaine UTF-8 en debut de section.
-    pub fn write_diag(&mut self, msg: &str) {
-        let bytes = msg.as_bytes();
-        let max_payload = self.section.len.saturating_sub(4).min(4096);
-        let n = bytes.len().min(max_payload);
-        // SAFETY : `4 + n <= self.section.len` et la vue est mappee en `FILE_MAP_WRITE`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.section.view.Value.cast::<u8>(), 4 + n) };
-        dst[..4].copy_from_slice(&(n as u32).to_le_bytes());
-        dst[4..4 + n].copy_from_slice(&bytes[..n]);
-    }
 }
 
 /// Côté principal : crée la section anonyme engagée (`SEC_COMMIT`), la mappe en lecture seule stricte
@@ -209,18 +198,6 @@ impl PcmRingReader {
     /// Poignée de la section à passer à `Supervisor::spawn_with_section` (dupliquée en `FILE_MAP_WRITE` uniquement).
     pub fn section_handle(&self) -> BorrowedHandle<'_> {
         self.section.handle.as_handle()
-    }
-
-    /// Diagnostic temporaire pour la CI : relit la chaine ecrite par `PcmRingWriter::write_diag`.
-    pub fn read_diag(&self) -> String {
-        if self.section.len < 4 {
-            return String::new();
-        }
-        // SAFETY : lecture seule sur la section mappee `FILE_MAP_READ`.
-        let src = unsafe { std::slice::from_raw_parts(self.section.view.Value.cast::<u8>(), self.section.len) };
-        let len = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
-        let n = len.min(self.section.len - 4).min(4096);
-        String::from_utf8_lossy(&src[4..4 + n]).into_owned()
     }
 
     /// Valide le message `AudioRingInit` reçu du fils : refuse toute poignée qui ne correspond pas à la

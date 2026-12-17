@@ -310,9 +310,7 @@ fn given_valid_aac_when_decoded_and_sought_then_uses_system32_dll_without_handle
 
     let ring_init = match child.next_event(WAIT) {
         Some(Event::Message(Message::AudioRingInit(init))) => init,
-        other => {
-            panic!("AudioRingInit attendu en AppContainer, recu : {other:?} | diag_mft_aac: {}", reader.read_diag())
-        }
+        other => panic!("AudioRingInit attendu en AppContainer, recu : {other:?}"),
     };
     let format = reader.accept_init(&ring_init, expected_handle).expect("validation AudioRingInit");
     assert_eq!(ring_init.decoder, "mft-aac");
