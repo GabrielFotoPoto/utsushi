@@ -168,9 +168,9 @@ L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où ch
 |---|---|
 | **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
 | **Gemini** (Google) | relectures croisées et second avis sur le cadrage et le modèle de menace |
-| **Codex** (OpenAI) | relectures du cadrage et du code du portage macOS (en cours) |
+| **Codex** (OpenAI) | relectures du code du portage macOS, documentées dans la PR ouverte n° 172 (branche `build/macos-m0`, non encore fusionnée) |
 
-Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; l'adresse est celle que l'éditeur documente (Anthropic, OpenAI Codex), sinon une adresse non routable en `@ia.invalid`. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
+Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
 
 ## Licence
 
