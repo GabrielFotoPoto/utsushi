@@ -1,6 +1,7 @@
 //! Présentation cadencée : décide, pour chaque image, de l'afficher, de l'attendre ou de la jeter, d'après
-//! son horodatage (`pts_us`) et une horloge monotone fournie par l'appelant (microsecondes). Vidéo seule au
-//! lot 1 : la première image fixe l'origine ; l'audio n'est pas pris en compte.
+//! son horodatage (`pts_us`) et une horloge fournie par l'appelant (microsecondes). Sans audio, l'horloge
+//! murale est ancrée sur la première image (`decide`) ; avec une piste audio active, l'horloge audio maître
+//! est la référence absolue, sans ancre (`decide_master`).
 
 use std::time::Duration;
 
@@ -98,6 +99,21 @@ impl Pacer {
         let due = i128::from(anchor_now)
             + (i128::from(pts_us) - i128::from(anchor_pts)) * 100 / i128::from(self.rate_percent);
         let now = i128::from(now_us);
+        if due > now {
+            Decision::Wait(Duration::from_micros(u64::try_from(due - now).unwrap_or(u64::MAX)))
+        } else if now - due > i128::from(self.max_late_us) {
+            Decision::Drop
+        } else {
+            Decision::Show
+        }
+    }
+
+    /// Décision sur une horloge audio maître absolue (même échelle médias que `pts_us`) : la date visée est
+    /// directement `pts_us`, sans ancre ni dérive cumulative. La vitesse reste portée par `rate_percent` côté
+    /// appelant (l'horloge audio maître n'est utilisée qu'à 1x tant que S.8 n'ajuste pas le son).
+    pub fn decide_master(&mut self, pts_us: i64, clock_us: i64) -> Decision {
+        let due = i128::from(pts_us);
+        let now = i128::from(clock_us);
         if due > now {
             Decision::Wait(Duration::from_micros(u64::try_from(due - now).unwrap_or(u64::MAX)))
         } else if now - due > i128::from(self.max_late_us) {
@@ -319,5 +335,36 @@ mod tests {
             }
         }
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn given_audio_clock_master_when_frame_pts_is_ahead_or_behind_then_decision_is_absolute() {
+        let mut p = Pacer::new(50_000);
+        assert_eq!(p.decide_master(100_000, 50_000), Decision::Wait(Duration::from_micros(50_000)));
+        assert_eq!(p.decide_master(100_000, 100_000), Decision::Show);
+        assert_eq!(p.decide_master(100_000, 149_000), Decision::Show);
+        assert_eq!(p.decide_master(100_000, 150_001), Decision::Drop);
+        assert_eq!(p.decide_master(100_000, 100_000), Decision::Show, "aucune ancre ne décale les images suivantes");
+    }
+
+    #[test]
+    fn given_thirty_minutes_of_variable_frame_rate_with_audio_clock_then_no_decision_drifts_or_drops() {
+        let mut p = Pacer::default();
+        let mut pts = 0_i64;
+        let mut audio = 0_i64;
+        // 30 min à cadence variable (16,7 / 33,3 ms) : chaque image est comparée directement à l'horloge audio,
+        // avec un jitter d'au plus 20 ms, sans dérive cumulative.
+        for n in 0..81_000 {
+            let step = if n % 3 == 2 { 33_332 } else { 16_667 };
+            pts += step;
+            audio += step;
+            let jitter = if n % 2 == 0 { 15_000 } else { -15_000 };
+            match p.decide_master(pts, audio + jitter) {
+                Decision::Show => {}
+                Decision::Wait(wait) => assert!(wait <= Duration::from_micros(20_000), "image {n} : {wait:?}"),
+                Decision::Drop => panic!("image {n} jetée malgré un jitter de 15 ms"),
+            }
+        }
+        assert!(pts.abs_diff(1_800_000_000) <= 20_000, "30 min simulées : {pts} us");
     }
 }

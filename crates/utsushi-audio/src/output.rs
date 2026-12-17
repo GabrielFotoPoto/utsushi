@@ -81,6 +81,7 @@ struct SpscPcmQueue {
     /// Barrière d'arrêt prioritaire partagée (le rappel WASAPI ne lit que le drapeau atomique, sans verrou).
     stop_gate: Arc<StopGate>,
     frames_played: AtomicU64,
+    latency_us: AtomicU64,
     underruns: AtomicU64,
 }
 
@@ -104,6 +105,7 @@ impl SpscPcmQueue {
             clear_target: AtomicUsize::new(0),
             stop_gate,
             frames_played: AtomicU64::new(0),
+            latency_us: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
     }
@@ -248,6 +250,10 @@ impl SpscProducer {
         self.queue.frames_played.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn latency_us(&self) -> u64 {
+        self.queue.latency_us.load(Ordering::Acquire)
+    }
+
     pub(crate) fn underruns(&self) -> u64 {
         self.queue.underruns.load(Ordering::Relaxed)
     }
@@ -257,6 +263,11 @@ impl SpscConsumer {
     pub(crate) fn pop_into(&mut self, out: &mut [f32], channels: usize) {
         // SAFETY : `SpscConsumer` est unique (non `Clone`), non `Sync` et pris par `&mut self`.
         unsafe { self.queue.pop_into_unchecked(out, channels) };
+    }
+
+    /// Latence estimée par le dispositif de sortie entre l'appel au rappel et la lecture du bloc.
+    pub(crate) fn set_latency_us(&self, latency_us: u64) {
+        self.queue.latency_us.store(latency_us, Ordering::Release);
     }
 }
 
@@ -457,6 +468,11 @@ impl WasapiOutput {
         self.state.producer.frames_played()
     }
 
+    /// Latence de sortie estimée par le dernier rappel WASAPI (0 tant qu'aucun rappel n'en a fourni).
+    pub fn latency_us(&self) -> u64 {
+        self.state.producer.latency_us()
+    }
+
     pub fn underruns(&self) -> u64 {
         self.state.producer.underruns()
     }
@@ -489,7 +505,10 @@ fn build_default_stream(
     let stream = device
         .build_output_stream(
             config,
-            move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let ts = info.timestamp();
+                let latency = ts.playback.saturating_duration_since(ts.callback).as_micros();
+                consumer.set_latency_us(u64::try_from(latency).unwrap_or(u64::MAX));
                 consumer.pop_into(data, ch_usize);
             },
             move |_err| {
@@ -537,6 +556,14 @@ mod tests {
         cons.pop_into(&mut empty, 2);
         assert_eq!(empty, [0.0; 4]);
         assert_eq!(prod.underruns(), 1);
+    }
+
+    #[test]
+    fn spsc_latence_du_rappel_est_publiee_au_producteur() {
+        let (prod, cons) = spsc_channel();
+        assert_eq!(prod.latency_us(), 0);
+        cons.set_latency_us(12_345);
+        assert_eq!(prod.latency_us(), 12_345);
     }
 
     #[test]
