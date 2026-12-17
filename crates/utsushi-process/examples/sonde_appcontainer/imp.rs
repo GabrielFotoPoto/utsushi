@@ -164,7 +164,7 @@ fn check_udp(addr: &str) -> String {
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(marker) = arg(&args, "--touch") {
         let _ = std::fs::write(&marker, b"ran");

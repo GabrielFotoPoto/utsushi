@@ -3,6 +3,7 @@
 //! - CF6-3 : AVI corrompu/tronque -> erreur typee, 0 plantage, 0 fuite.
 //! - CF6-4 : AVI DivX/Xvid (MPEG-4 Part 2) -> `UnsupportedFormat`, sans MFT tierce ni DirectShow.
 //! - CF6-5 : liste blanche MFT sur `IMFSourceReader`.
+#![cfg(windows)]
 
 mod commun;
 

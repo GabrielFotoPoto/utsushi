@@ -1,4 +1,5 @@
 //! C31, C32, C33, C43 : préférences, fichier hostile, réinitialisation, version. Données fictives.
+#![cfg(windows)]
 
 mod commun;
 

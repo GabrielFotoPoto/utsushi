@@ -5,6 +5,7 @@
 //! (LUID inconnu, protocole, poignée invalide : fichier `protocole.rs`) tournent en CI.
 //!
 //! Les vidéos sont générées (encodeur de Media Foundation) ; aucun fichier du dépôt, aucun média réel.
+#![cfg(windows)]
 
 mod commun;
 

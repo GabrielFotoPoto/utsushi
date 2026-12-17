@@ -68,6 +68,20 @@ jobs:
             }
           }
           exit 0
+  macos:
+    # Portage macOS, sous-lot M.0 : l'espace de travail se construit et ses tests portables passent sur Apple Silicon
+    # (CM1) ; une dependance Windows non conditionnee y casse la construction (CM2). Le code Windows (confinement,
+    # decodage, rendu, application) est hors de ce job : il n'est pas compile sur macOS. Pas de GPU sur ce runner.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
   deny:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
