@@ -158,6 +158,20 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 - **Thèmes** : `crates/utsushi-ui/themes/sombre.toml` et `clair.toml` (dix couleurs et cinq tailles, contrastes testés, voir [docs/INTERFACE.md](docs/INTERFACE.md)). Le violet n'est pas un jeton de thème : l'interface reste en indigo, le violet est celui du logo.
 - **Police** : pas de police embarquée (le rendu garde celle du système).
 
+## Contributions IA
+
+**Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
+
+L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où chacun a un rôle :
+
+| Famille de modèles | Rôle dans le projet |
+|---|---|
+| **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
+| **Gemini** (Google) | relectures croisées et second avis sur le cadrage et le modèle de menace |
+| **Codex** (OpenAI) | relectures du cadrage et du code du portage macOS (en cours) |
+
+Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; l'adresse est celle que l'éditeur documente (Anthropic, OpenAI Codex), sinon une adresse non routable en `@ia.invalid`. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
+
 ## Licence
 
 Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; aucune version n'est encore publiée.
