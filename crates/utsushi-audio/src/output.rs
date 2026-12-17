@@ -19,6 +19,12 @@ use crate::pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 /// Puissance de deux pour masquage rapide sans modulo.
 const QUEUE_CAPACITY_SAMPLES: usize = 131_072;
 const QUEUE_MASK: usize = QUEUE_CAPACITY_SAMPLES - 1;
+/// Latence de sortie au-delà de laquelle la valeur du pilote est jugée fausse et ignorée (1 s).
+pub const MAX_OUTPUT_LATENCY_US: u64 = 1_000_000;
+
+const CLOCK_GENERATION_MASK: u64 = 0xFF;
+const CLOCK_FRAMES_MASK: u64 = (1_u64 << 36) - 1;
+const CLOCK_LATENCY_MASK: u64 = (1_u64 << 20) - 1;
 
 #[derive(Debug)]
 pub enum AudioOutputError {
@@ -75,25 +81,22 @@ struct SpscPcmQueue {
     buf: Box<[UnsafeCell<f32>]>,
     read_idx: AtomicUsize,
     write_idx: AtomicUsize,
-    /// Demande de vidage posée par le producteur et appliquée exclusivement par le consommateur.
-    clear_pending: AtomicBool,
     clear_target: AtomicUsize,
     /// Incrémentée à chaque vidage : un ancien rappel ne publie pas ses trames après un seek.
     clear_generation: AtomicU64,
-    /// Verrou court entre la publication du rappel et le vidage demandé par le producteur.
-    clock_lock: AtomicBool,
-    /// Séquence de publication atomique de la paire (frames_played, latency_us).
-    clock_seq: AtomicU64,
+    /// Paire (génération, trames jouées, latence) publiée en un seul atome de 64 bits.
+    clock_pair: AtomicU64,
     /// Barrière d'arrêt prioritaire partagée (le rappel WASAPI ne lit que le drapeau atomique, sans verrou).
     stop_gate: Arc<StopGate>,
-    frames_played: AtomicU64,
-    latency_us: AtomicU64,
     underruns: AtomicU64,
+    #[cfg(test)]
+    pop_pause: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 // SAFETY : seul l'unique `SpscProducer` appelle `push_unchecked` et seul l'unique `SpscConsumer` appelle
-// `pop_into_unchecked`, chacun avec `&mut self` (et aucun n'est `Clone` ni `Sync`). Les indices atomiques
-// `Acquire`/`Release` garantissent qu'aucun emplacement n'est lu et écrit en même temps.
+// `pop_into`, chacun avec `&mut self` (et aucun n'est `Clone` ni `Sync`). Le vidage optimiste du consommateur
+// n'avance `read_idx` qu'après validation de la génération ; les indices `Acquire`/`Release` garantissent
+// qu'aucun emplacement n'est lu et écrit en même temps.
 unsafe impl Sync for SpscPcmQueue {}
 unsafe impl Send for SpscPcmQueue {}
 
@@ -107,15 +110,13 @@ impl SpscPcmQueue {
             buf: v.into_boxed_slice(),
             read_idx: AtomicUsize::new(0),
             write_idx: AtomicUsize::new(0),
-            clear_pending: AtomicBool::new(false),
             clear_target: AtomicUsize::new(0),
             clear_generation: AtomicU64::new(0),
-            clock_lock: AtomicBool::new(false),
-            clock_seq: AtomicU64::new(0),
+            clock_pair: AtomicU64::new(0),
             stop_gate,
-            frames_played: AtomicU64::new(0),
-            latency_us: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            #[cfg(test)]
+            pop_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -142,88 +143,47 @@ impl SpscPcmQueue {
         to_write
     }
 
-    /// # Safety
-    /// Doit être appelé exclusivement par l'unique consommateur (`SpscConsumer`).
-    /// Renvoie la génération de vidage observée et le nombre de trames lues, sans publier l'horloge.
-    unsafe fn pop_into_unchecked(&self, out: &mut [f32], channels: usize) -> Option<(u64, u64)> {
-        if self.stop_gate.is_stopped() {
-            out.fill(0.0);
-            return None;
-        }
-        let generation = self.clear_generation.load(Ordering::Acquire);
-        let mut read = self.read_idx.load(Ordering::Relaxed);
-        let clear_target = if self.clear_pending.swap(false, Ordering::Acquire) {
-            Some(self.clear_target.load(Ordering::Acquire))
-        } else {
-            None
-        };
-        let write = self.write_idx.load(Ordering::Acquire);
-        if let Some(target) = clear_target {
-            let avail = write.wrapping_sub(read);
-            let skip = target.wrapping_sub(read);
-            if skip <= avail {
-                read = target;
-                self.read_idx.store(read, Ordering::Release);
-            }
-        }
-        let avail = write.wrapping_sub(read);
-        let take = out.len().min(avail);
-        for (i, dst) in out[..take].iter_mut().enumerate() {
-            let slot = (read.wrapping_add(i)) & QUEUE_MASK;
-            // SAFETY : cet emplacement a été publié par le producteur avant `write_idx.store(Release)`.
-            *dst = unsafe { *self.buf[slot].get() };
-        }
-        self.read_idx.store(read.wrapping_add(take), Ordering::Release);
-        if take < out.len() {
-            out[take..].fill(0.0);
-            self.underruns.fetch_add(1, Ordering::Relaxed);
-        }
-        let frames = take.checked_div(channels).map_or(0, |frames| frames as u64);
-        Some((generation, frames))
-    }
-
     fn queued_samples(&self) -> usize {
         let write = self.write_idx.load(Ordering::Acquire);
         let read = self.read_idx.load(Ordering::Acquire);
         write.wrapping_sub(read)
     }
 
-    fn publish_clock_locked(&self, frames_played: u64, latency_us: u64) {
-        let seq = self.clock_seq.load(Ordering::Relaxed);
-        self.clock_seq.store(seq.wrapping_add(1), Ordering::Release);
-        self.frames_played.store(frames_played, Ordering::Relaxed);
-        self.latency_us.store(latency_us, Ordering::Relaxed);
-        self.clock_seq.store(seq.wrapping_add(2), Ordering::Release);
-    }
-
     fn publish_clock_if_generation(&self, generation: u64, frames_popped: u64, latency_us: u64) {
         if self.clear_generation.load(Ordering::Acquire) != generation {
             return;
         }
-        if self.clock_lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            // Un vidage concurrent a la priorité : les trames de ce rappel appartiennent à l'ancienne époque.
+        let expected = self.clock_pair.load(Ordering::Acquire);
+        let (generation_bits, frames, _) = unpack_clock(expected);
+        if generation_bits != (generation & CLOCK_GENERATION_MASK) as u8 {
             return;
         }
-        if self.clear_generation.load(Ordering::Relaxed) == generation {
-            let previous = self.frames_played.load(Ordering::Relaxed);
-            self.publish_clock_locked(previous.saturating_add(frames_popped), latency_us);
-        }
-        self.clock_lock.store(false, Ordering::Release);
+        let frames = frames.saturating_add(frames_popped).min(CLOCK_FRAMES_MASK);
+        let latency_us = sanitize_latency_us(latency_us);
+        let published = pack_clock(generation_bits, frames, latency_us);
+        let _ = self.clock_pair.compare_exchange(expected, published, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn clock_snapshot(&self) -> (u64, u64) {
-        loop {
-            let seq = self.clock_seq.load(Ordering::Acquire);
-            if seq & 1 == 0 {
-                let frames = self.frames_played.load(Ordering::Relaxed);
-                let latency = self.latency_us.load(Ordering::Relaxed);
-                if self.clock_seq.load(Ordering::Acquire) == seq {
-                    return (frames, latency);
-                }
-            }
-            std::hint::spin_loop();
-        }
+        let raw = self.clock_pair.load(Ordering::Acquire);
+        let (_, frames, latency_us) = unpack_clock(raw);
+        (frames, latency_us)
     }
+}
+
+fn sanitize_latency_us(latency_us: u64) -> u64 {
+    if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
+}
+
+fn pack_clock(generation: u8, frames: u64, latency_us: u64) -> u64 {
+    (u64::from(generation) << 56) | ((frames & CLOCK_FRAMES_MASK) << 20) | (latency_us & CLOCK_LATENCY_MASK)
+}
+
+fn unpack_clock(raw: u64) -> (u8, u64, u64) {
+    let generation = (raw >> 56) as u8;
+    let frames = (raw >> 20) & CLOCK_FRAMES_MASK;
+    let latency_us = raw & CLOCK_LATENCY_MASK;
+    (generation, frames, latency_us)
 }
 
 /// Moitié productrice unique du tampon SPSC : `Send`, non `Sync`, non `Clone`.
@@ -237,6 +197,8 @@ pub(crate) struct SpscProducer {
 pub(crate) struct SpscConsumer {
     queue: Arc<SpscPcmQueue>,
     latency_us: u64,
+    /// Dernière génération de vidage appliquée par ce consommateur.
+    applied_clear_generation: u64,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -247,7 +209,8 @@ pub(crate) fn spsc_channel() -> (SpscProducer, SpscConsumer) {
 
 pub(crate) fn spsc_channel_with_stop(stop_gate: Arc<StopGate>) -> (SpscProducer, SpscConsumer) {
     let queue = Arc::new(SpscPcmQueue::new_with_stop(stop_gate));
-    let consumer = SpscConsumer { queue: Arc::clone(&queue), latency_us: 0, _not_sync: PhantomData };
+    let consumer =
+        SpscConsumer { queue: Arc::clone(&queue), latency_us: 0, applied_clear_generation: 0, _not_sync: PhantomData };
     let producer = SpscProducer { queue, _not_sync: PhantomData };
     (producer, consumer)
 }
@@ -268,24 +231,28 @@ impl SpscProducer {
         if let Some(queue) = Arc::get_mut(&mut self.queue) {
             let write = *queue.write_idx.get_mut();
             *queue.read_idx.get_mut() = write;
-            *queue.clear_pending.get_mut() = false;
-            queue.clear_generation.fetch_add(1, Ordering::AcqRel);
+            queue.clear_target.store(write, Ordering::Release);
+            let generation = queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            queue.clock_pair.store(pack_clock((generation & CLOCK_GENERATION_MASK) as u8, 0, 0), Ordering::Release);
         } else {
             let write = self.queue.write_idx.load(Ordering::Relaxed);
-            while self.queue.clock_lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-                std::hint::spin_loop();
-            }
             self.queue.clear_target.store(write, Ordering::Release);
-            self.queue.clear_pending.store(true, Ordering::Release);
-            self.queue.clear_generation.fetch_add(1, Ordering::AcqRel);
-            self.queue.clock_lock.store(false, Ordering::Release);
+            let generation = self.queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            self.queue
+                .clock_pair
+                .store(pack_clock((generation & CLOCK_GENERATION_MASK) as u8, 0, 0), Ordering::Release);
         }
     }
 
     /// Crée un nouveau consommateur unique après destruction du précédent (réouverture WASAPI).
     pub(crate) fn reattach_consumer(&mut self) -> SpscConsumer {
         assert_eq!(Arc::strong_count(&self.queue), 1, "un seul SpscConsumer autorisé à la fois");
-        SpscConsumer { queue: Arc::clone(&self.queue), latency_us: 0, _not_sync: PhantomData }
+        SpscConsumer {
+            queue: Arc::clone(&self.queue),
+            latency_us: 0,
+            applied_clear_generation: 0,
+            _not_sync: PhantomData,
+        }
     }
 
     pub(crate) fn mark_stopped(&self) {
@@ -319,10 +286,45 @@ impl SpscProducer {
 
 impl SpscConsumer {
     pub(crate) fn pop_into(&mut self, out: &mut [f32], channels: usize) {
-        // SAFETY : `SpscConsumer` est unique (non `Clone`), non `Sync` et pris par `&mut self`.
-        if let Some((generation, frames)) = unsafe { self.queue.pop_into_unchecked(out, channels) } {
-            self.queue.publish_clock_if_generation(generation, frames, self.latency_us);
+        if self.queue.stop_gate.is_stopped() {
+            out.fill(0.0);
+            return;
         }
+        let generation = self.queue.clear_generation.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(pause) = self.queue.pop_pause.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            pause();
+        }
+        let write = self.queue.write_idx.load(Ordering::Acquire);
+        let mut read = self.queue.read_idx.load(Ordering::Relaxed);
+        if generation != self.applied_clear_generation {
+            let target = self.queue.clear_target.load(Ordering::Acquire);
+            let avail = write.wrapping_sub(read);
+            let skip = target.wrapping_sub(read);
+            if skip <= avail {
+                read = target;
+            }
+        }
+        let avail = write.wrapping_sub(read);
+        let take = out.len().min(avail);
+        for (i, dst) in out[..take].iter_mut().enumerate() {
+            let slot = (read.wrapping_add(i)) & QUEUE_MASK;
+            // SAFETY : cet emplacement a été publié par le producteur avant `write_idx.store(Release)`.
+            *dst = unsafe { *self.queue.buf[slot].get() };
+        }
+        if take < out.len() {
+            out[take..].fill(0.0);
+            self.queue.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        // Un vidage survenu pendant la copie aborde une autre époque : on annule sans consommer le nouveau PCM.
+        if self.queue.clear_generation.load(Ordering::Acquire) != generation {
+            out.fill(0.0);
+            return;
+        }
+        self.queue.read_idx.store(read.wrapping_add(take), Ordering::Release);
+        self.applied_clear_generation = generation;
+        let frames = take.checked_div(channels).map_or(0, |frames| frames as u64);
+        self.queue.publish_clock_if_generation(generation, frames, self.latency_us);
     }
 
     /// Latence estimée par le dispositif de sortie entre l'appel au rappel et la lecture du bloc.
@@ -649,13 +651,11 @@ mod tests {
         let (mut prod, mut cons) = spsc_channel();
         let old = ValidatedPcmBlock::validate(fmt, &[0.25, -0.25, 0.5, -0.5]).expect("bloc valide");
         assert_eq!(prod.push(old), 4);
-        let mut out = [0.0f32; 4];
-        // Un ancien rappel commence avant le vidage du seek : il copie ses échantillons...
-        let (generation, frames) = unsafe { cons.queue.pop_into_unchecked(&mut out, 2) }.expect("pop");
-        assert_eq!(frames, 2);
+        // Un ancien rappel a capturé sa génération avant le seek...
+        let generation = prod.queue.clear_generation.load(Ordering::Acquire);
         // ... le seek vide la file et incrémente la génération avant que ce rappel ne publie son compteur.
         prod.clear();
-        cons.queue.publish_clock_if_generation(generation, frames, 0);
+        cons.queue.publish_clock_if_generation(generation, 2, 0);
         assert_eq!(prod.clock_snapshot(), (0, 0), "les trames de l'ancien rappel ne comptent pas après le seek");
 
         let fresh = ValidatedPcmBlock::validate(fmt, &[0.75, -0.75]).expect("bloc valide");
@@ -665,6 +665,39 @@ mod tests {
         cons.pop_into(&mut out2, 2);
         assert_eq!(out2, [0.75, -0.75]);
         assert_eq!(prod.clock_snapshot(), (1, 7_000), "seules les trames de la nouvelle époque comptent");
+    }
+
+    #[test]
+    fn spsc_callback_suspended_after_old_generation_does_not_consume_new_pcm() {
+        let fmt = PcmFormat::new(48_000, 2).expect("format valide");
+        let (mut prod, mut cons) = spsc_channel();
+        let old = ValidatedPcmBlock::validate(fmt, &[0.25, -0.25, 0.5, -0.5]).expect("bloc valide");
+        assert_eq!(prod.push(old), 4);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        cons.queue.pop_pause.lock().expect("pause").replace(Box::new(move || {
+            entered_tx.send(()).expect("entered");
+            release_rx.recv_timeout(std::time::Duration::from_secs(1)).expect("release");
+        }));
+        let mut first_out = [1.0f32; 4];
+        let handle = std::thread::spawn(move || {
+            cons.pop_into(&mut first_out, 2);
+            (cons, first_out)
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(1)).expect("rappel en pause");
+
+        // Le seek vide et pousse le nouveau PCM pendant que le rappel est suspendu après l'ancienne génération.
+        prod.clear();
+        let fresh = ValidatedPcmBlock::validate(fmt, &[0.75, -0.75]).expect("bloc valide");
+        assert_eq!(prod.push(fresh), 2);
+        release_tx.send(()).expect("release");
+        let (mut cons, first_out) = handle.join().expect("rappel");
+        assert_eq!(first_out, [0.0; 4], "le rappel suspendu ne joue pas le nouveau PCM sous l'ancienne époque");
+
+        let mut fresh_out = [0.0f32; 2];
+        cons.pop_into(&mut fresh_out, 2);
+        assert_eq!(fresh_out, [0.75, -0.75], "le nouveau PCM reste disponible pour le rappel suivant");
+        assert_eq!(prod.clock_snapshot(), (1, 0), "la trame du nouveau PCM est comptée");
     }
 
     #[test]
@@ -728,6 +761,48 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         reader.join().expect("fil consommateur sans panique");
+    }
+
+    #[test]
+    fn spsc_paire_trames_latence_lue_par_un_fil_concurrent_reste_coherente() {
+        let stop = Arc::new(StopGate::new());
+        let queue = Arc::new(SpscPcmQueue::new_with_stop(Arc::clone(&stop)));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_queue = Arc::clone(&queue);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for frames in 1..=200_000u64 {
+                // Chaque publication porte la même valeur pour les trames et la latence : une lecture
+                // concurrente ne doit jamais voir un mélange des deux.
+                writer_queue.publish_clock_if_generation(0, 1, frames);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+        let reader_done = Arc::clone(&done);
+        let reader_queue = Arc::clone(&queue);
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0u32;
+            while !reader_done.load(Ordering::Acquire) || reads < 100 {
+                let (frames, latency) = reader_queue.clock_snapshot();
+                assert_eq!(frames, latency, "paire (trames, latence) déchirée");
+                reads = reads.saturating_add(1);
+            }
+            reads
+        });
+        writer.join().expect("publicateur");
+        let reads = reader.join().expect("lecteur concurrent");
+        assert!(reads >= 100, "lectures concurrentes suffisantes");
+        assert_eq!(queue.clock_snapshot(), (200_000, 200_000));
+        consumed_clock_snapshot_bounded();
+    }
+
+    fn consumed_clock_snapshot_bounded() {
+        let queue = SpscPcmQueue::new_with_stop(Arc::new(StopGate::new()));
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            let _ = queue.clock_snapshot();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "la lecture de l'horloge reste bornée");
     }
 
     struct FakeStream {

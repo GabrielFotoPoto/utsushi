@@ -368,25 +368,27 @@ mod tests {
     }
 
     /// Rejoue une boucle de présentation : l'horloge audio est la maîtresse, elle dérive réellement
-    /// (`drift_ppm`), et la boucle peut se réveiller en retard (`lateness`). Mesure l'écart absolu
-    /// `|pts - horloge audio|` de chaque image montrée.
+    /// (`drift_ppm`), et chaque attente se termine avec un retard de réveil simulé (`wake_lateness`).
+    /// Mesure l'écart absolu `|pts - horloge audio|` de chaque image montrée. Les GOP et les PTS restent
+    /// simulés : aucun fichier VFR/B-frames réel ni réordonnancement du décodeur n'est exercé ici.
     fn run_master(
         pts: &[i64],
         drift_ppm: i64,
         jitter: impl Fn(u64) -> i64,
-        lateness: impl Fn(usize) -> u64,
+        wake_lateness: impl Fn(usize) -> u64,
     ) -> MasterRun {
         let mut p = Pacer::default();
         let mut wall = 0_u64;
         let mut errors = Vec::with_capacity(pts.len());
         let mut dropped = 0_u32;
         for (index, &frame_pts) in pts.iter().enumerate() {
-            wall = wall.saturating_add(lateness(index));
             loop {
                 let clock = audio_clock_at(wall, drift_ppm, &jitter);
                 match p.decide_master(frame_pts, clock) {
                     Decision::Wait(wait) => {
                         wall = wall.saturating_add(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX));
+                        // L'horloge réveille la boucle après l'attente avec un retard supplémentaire.
+                        wall = wall.saturating_add(wake_lateness(index));
                     }
                     Decision::Drop => {
                         dropped += 1;
@@ -422,12 +424,17 @@ mod tests {
         pts
     }
 
+    /// Retard de réveil déterministe [0, 12 ms] appliqué après chaque attente.
+    fn wake_lateness(index: usize) -> u64 {
+        [0, 2_000, 12_000, 5_000, 8_000][index % 5]
+    }
+
     #[test]
     fn given_variable_frame_rate_with_real_audio_drift_then_p99_stays_under_40ms_without_drops() {
         let pts = vfr_pts();
         let media_span = *pts.last().expect("images");
         for drift_ppm in [-1_000_i64, 1_000] {
-            let run = run_master(&pts, drift_ppm, triangle_jitter, |_| 0);
+            let run = run_master(&pts, drift_ppm, triangle_jitter, wake_lateness);
             assert_eq!(run.dropped, 0, "dérive {drift_ppm} ppm : aucune image ne doit être jetée");
             assert_eq!(run.errors_us.len(), pts.len());
             assert!(p99(&run.errors_us) <= 40_000, "dérive {drift_ppm} ppm : P99 = {} us", p99(&run.errors_us));
@@ -464,7 +471,7 @@ mod tests {
         );
         assert!(display_order.windows(2).all(|pair| pair[0] < pair[1]), "PTS d'affichage strictement croissants");
         for drift_ppm in [-1_000_i64, 1_000] {
-            let run = run_master(&display_order, drift_ppm, triangle_jitter, |_| 0);
+            let run = run_master(&display_order, drift_ppm, triangle_jitter, wake_lateness);
             assert_eq!(run.dropped, 0, "B-frames, dérive {drift_ppm} ppm : aucune image jetée");
             assert!(
                 p99(&run.errors_us) <= 40_000,

@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use utsushi_audio::{
-    AudioOutputError, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, ValidatedPcmBlock,
-    WasapiOutput,
+    AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
+    ValidatedPcmBlock, WasapiOutput,
 };
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Peer, SeekMode};
 use utsushi_process::{
@@ -452,11 +452,17 @@ struct AudioClockAnchor {
 impl AudioClockAnchor {
     fn position_us(&self, frames_played: u64, latency_us: u64) -> i64 {
         let elapsed = i128::from(frames_played.saturating_sub(self.base_frames));
-        let latency_frames = i128::from(latency_us) * i128::from(self.sample_rate) / 1_000_000;
+        let latency_frames =
+            i128::from(sanitize_output_latency_us(latency_us)) * i128::from(self.sample_rate) / 1_000_000;
         let advance = elapsed - i128::from(self.delay_frames) - latency_frames;
         let position = i128::from(self.base_pts_us) + advance * 1_000_000 / i128::from(self.sample_rate);
         position.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
+}
+
+/// Une latence annoncée au-delà de la borne plausible (1 s) est une valeur de pilote fausse : ignorée.
+fn sanitize_output_latency_us(latency_us: u64) -> u64 {
+    if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
 }
 
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
@@ -582,6 +588,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     /// Vrai lorsque la piste a atteint sa fin et que la sortie a consommé tous les échantillons poussés.
+    ///
+    /// La fin du dernier tampon matériel est estimée depuis la file vide et la latence annoncée par le pilote,
+    /// pas mesurée dans le tampon WASAPI ; une latence fausse au-delà de [`MAX_OUTPUT_LATENCY_US`] est ignorée
+    /// et la borne d'attente est limitée à [`MAX_OUTPUT_LATENCY_US`].
     pub fn clock_finished(&self) -> bool {
         if !(self.eos && self.clock_anchor.is_some() && self.pending_release.is_none() && self.pending_pcm.is_empty()) {
             return false;
@@ -595,7 +605,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         let deadline = match self.finish_deadline.get() {
             Some(deadline) => deadline,
             None => {
-                let latency = Duration::from_micros(output.clock_snapshot().1);
+                let latency = Duration::from_micros(sanitize_output_latency_us(output.clock_snapshot().1));
                 let deadline = now.checked_add(latency).unwrap_or(now);
                 self.finish_deadline.set(Some(deadline));
                 deadline
@@ -3644,6 +3654,21 @@ mod tests {
     }
 
     #[test]
+    fn given_driver_reports_absurd_latency_when_clock_queried_then_it_is_ignored() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        state.latency_us.store(10_000_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(
+            pipeline.clock_position_us(),
+            Some(1_000_000),
+            "une latence pilote absurde ne doit pas décaler l'horloge"
+        );
+    }
+
+    #[test]
     fn given_output_play_fails_when_ring_initialises_then_poll_reports_audio_stopped_and_clock_is_unavailable() {
         let state = install_clock_output();
         state.frames_played.store(1_000, Ordering::Release);
@@ -3779,6 +3804,21 @@ mod tests {
         assert!(!pipeline.clock_finished(), "le dernier tampon du pilote dure encore la latence de sortie");
         std::thread::sleep(Duration::from_millis(15));
         assert!(pipeline.clock_finished());
+    }
+
+    #[test]
+    fn given_eos_and_absurd_driver_latency_when_clock_finished_then_deadline_is_bounded() {
+        let state = install_clock_output();
+        state.latency_us.store(10_000_000, Ordering::Release);
+        let events = [ring_init(1), block_ready(1, 0, 480, 0), ChildEvent::Message(Message::Eos { epoch: 1 })];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(state.queued_samples.load(Ordering::Acquire), 0);
+        assert!(
+            pipeline.clock_finished(),
+            "une latence pilote absurde est rejetée et ne repousse pas indéfiniment la fin"
+        );
     }
 
     #[test]

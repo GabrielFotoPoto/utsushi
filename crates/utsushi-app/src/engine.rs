@@ -396,8 +396,10 @@ struct AudioSyncState {
     last_progress_wall_us: Option<u64>,
     /// Instant mural de la mise en pause en cours : le repli ne doit pas avancer pendant ce temps.
     paused_at_wall_us: Option<u64>,
-    /// Horloge audio silencieusement immobilisée : on reste sur le repli jusqu'au prochain seek.
+    /// Horloge audio silencieusement immobilisée : on utilise le repli tant qu'elle n'avance plus.
     stalled: bool,
+    /// Dernière position publiée de l'époque : aucune bascule vers le repli ou retour audio ne la fait reculer.
+    last_published_position_us: Option<i64>,
 }
 
 impl AudioSyncState {
@@ -421,6 +423,12 @@ impl AudioSyncState {
                 *last_progress = last_progress.saturating_add(paused_us);
             }
         }
+    }
+
+    fn publish(&mut self, position: i64) -> i64 {
+        let published = self.last_published_position_us.map_or(position, |last| last.max(position));
+        self.last_published_position_us = Some(published);
+        published
     }
 }
 
@@ -1393,9 +1401,6 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if self.requested_rate != 100 {
             return None;
         }
-        if self.audio_sync.stalled {
-            return self.audio_fallback_clock_us(now_wall_us);
-        }
         if let Some(audio) = self.audio.as_mut() {
             let position = audio.clock_position_us();
             let finished = audio.clock_finished();
@@ -1404,6 +1409,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 if progressed {
                     self.audio_sync.last_audio_position_us = Some(position);
                     self.audio_sync.last_progress_wall_us = Some(now_wall_us);
+                    self.audio_sync.stalled = false;
                     self.audio_sync.fallback_since = None;
                 } else if self.audio_sync.last_progress_wall_us.is_none() {
                     self.audio_sync.last_progress_wall_us = Some(now_wall_us);
@@ -1415,14 +1421,22 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         .is_some_and(|last| now_wall_us.saturating_sub(last) >= AUDIO_CLOCK_STALL_TIMEOUT_US);
                     if stalled {
                         self.audio_sync.stalled = true;
-                        return self.audio_fallback_clock_us(now_wall_us);
+                        return self
+                            .audio_fallback_clock_us(now_wall_us)
+                            .map(|fallback| self.audio_sync.publish(fallback));
                     }
                     self.audio_sync.fallback_since = None;
-                    return Some(position);
+                    return Some(self.audio_sync.publish(position));
                 }
+            } else {
+                self.audio_sync.stalled = false;
+                self.audio_sync.last_progress_wall_us = None;
             }
+        } else {
+            self.audio_sync.stalled = false;
+            self.audio_sync.last_progress_wall_us = None;
         }
-        self.audio_fallback_clock_us(now_wall_us)
+        self.audio_fallback_clock_us(now_wall_us).map(|fallback| self.audio_sync.publish(fallback))
     }
 
     fn audio_fallback_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
@@ -2944,6 +2958,37 @@ mod son_s3_tests {
         let later = origin.checked_sub(Duration::from_millis(700)).expect("origine reculée");
         play.present(&mut renderer, &sink, 1, later).expect("repli sur l'horloge murale");
         assert_eq!(renderer.shown, vec![0], "l'image n'est plus bloquée par une horloge audio figée");
+    }
+
+    #[test]
+    fn given_stalled_audio_clock_when_audio_advances_again_then_clock_returns_without_regressing() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        assert_eq!(play.audio_master_clock_us(600_000), Some(1_000_000), "gel détecté après 500 ms");
+        assert_eq!(play.audio_master_clock_us(700_000), Some(1_100_000), "repli mural pendant le gel");
+
+        // Le son repart en retard sur le repli : l'horloge publiée ne recule pas et attend qu'il rattrape.
+        play.audio.as_mut().expect("audio").position = Some(1_050_000);
+        assert_eq!(play.audio_master_clock_us(710_000), Some(1_100_000), "la position ne recule pas");
+        assert_eq!(play.audio_master_clock_us(720_000), Some(1_100_000), "plancher tant que l'audio n'a pas rattrapé");
+        play.audio.as_mut().expect("audio").position = Some(1_120_000);
+        assert_eq!(play.audio_master_clock_us(730_000), Some(1_120_000), "retour effectif à l'horloge audio");
+    }
+
+    #[test]
+    fn given_audio_clock_returns_after_device_loss_behind_fallback_then_clock_never_regresses() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        play.audio.as_mut().expect("audio").position = None;
+        assert_eq!(play.audio_master_clock_us(300_000), Some(1_000_000), "repli pendant la perte");
+        assert_eq!(play.audio_master_clock_us(400_000), Some(1_100_000), "le repli avance");
+
+        // Le périphérique revient avec une position audio en retard sur le repli : pas de recul publié.
+        play.audio.as_mut().expect("audio").position = Some(1_050_000);
+        assert_eq!(play.audio_master_clock_us(450_000), Some(1_100_000), "jonction sans recul");
+        assert_eq!(play.audio_master_clock_us(500_000), Some(1_100_000), "plancher jusqu'au rattrapage");
+        play.audio.as_mut().expect("audio").position = Some(1_150_000);
+        assert_eq!(play.audio_master_clock_us(550_000), Some(1_150_000), "l'horloge audio reprend la main");
     }
 
     #[test]
