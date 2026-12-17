@@ -1,9 +1,8 @@
 //! Hors Windows, le fils audio n'a pas encore de confinement (portage macOS, sous-lot M.0) : `utsushi-audio` doit
-//! refuser de démarrer, sans lire son entrée ni rien écrire, avec le code 4 (confinement absent). Aucun décodage
+//! refuser de démarrer, sans attendre son entrée ni rien écrire, avec le code 4 (confinement absent). Aucun décodage
 //! hors confinement.
 #![cfg(not(windows))]
 
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,10 +16,9 @@ fn lance(args: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("lancement de utsushi-audio");
-    // Des octets quelconques, puis l'entrée reste ouverte jusqu'à la sortie du fils : un binaire qui lirait son
-    // entrée (même en silence, jusqu'à la fin du flux) resterait bloqué et le test échouerait au délai.
-    let mut entree = fils.stdin.take().expect("entrée");
-    let _ = entree.write_all(b"ZZ-TEST octets quelconques");
+    // L'entrée reste ouverte et vide jusqu'à la sortie du fils : un binaire qui attendrait la moindre donnée sur
+    // son entrée resterait bloqué et le test échouerait au délai. Garantie : sortie silencieuse sans rien attendre.
+    let entree = fils.stdin.take().expect("entrée");
     let debut = Instant::now();
     while fils.try_wait().expect("attente").is_none() {
         if debut.elapsed() > DELAI {

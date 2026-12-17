@@ -1,16 +1,23 @@
 #!/bin/sh
-# Portage macOS (critere CM2) : aucune crate propre a Windows ne doit entrer dans le graphe de dependances
-# construit pour Apple Silicon. La crate `windows` se compile vide hors Windows : seule une construction
-# ne la detecterait donc pas. Echoue par defaut : toute sortie autre que "nothing to print" est un echec.
+# Portage macOS (critere CM2) : les crates propres a Windows listees ci-dessous ne doivent entrer dans aucune
+# dependance (normale, de construction ou de test) des crates de l'espace de travail construites pour Apple
+# Silicon. La crate `windows` se compile vide hors Windows : une construction seule ne la detecterait pas.
+# Echoue par defaut : un echec de `cargo tree` est un echec du controle.
 set -eu
 cd "$(dirname "$0")/.."
 
+INTERDITES='windows windows-core'
+
+graphe=$(cargo tree --workspace --locked --target aarch64-apple-darwin -e normal,build,dev \
+    --prefix none --format '{p}') || { echo 'Echec : cargo tree a echoue, controle impossible.' >&2; exit 1; }
+
 status=0
-for crate in windows windows-core; do
-    out=$(cargo tree --workspace --locked --target aarch64-apple-darwin -e normal,build -i "$crate" 2>&1) || true
-    case $out in
-        *'nothing to print'*) echo "ok : $crate absente du graphe macOS" ;;
-        *) echo "Echec : $crate entre dans le graphe macOS :" >&2; echo "$out" >&2; status=1 ;;
-    esac
+for crate in $INTERDITES; do
+    if printf '%s\n' "$graphe" | grep -q "^$crate v"; then
+        echo "Echec : $crate entre dans le graphe macOS (cargo tree --target aarch64-apple-darwin -i $crate)." >&2
+        status=1
+    else
+        echo "ok : $crate absente du graphe macOS"
+    fi
 done
 exit $status
