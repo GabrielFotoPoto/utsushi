@@ -490,6 +490,12 @@ struct App {
     file_excluded: Cell<bool>,
 }
 
+/// `from_bar` : la touche vient de la barre du plein écran. Un menu ouvert dans la fenêtre principale ne bloque
+/// jamais Haut/Bas quand la touche vient de la barre.
+fn control_focused_from_key(from_bar: bool, main_arrows_owned_by_control: bool) -> bool {
+    !from_bar && main_arrows_owned_by_control
+}
+
 impl App {
     fn now(&self) -> Duration {
         self.origin.elapsed()
@@ -635,7 +641,7 @@ impl App {
         {
             let mut model = self.model.borrow_mut();
             model.set_bar_focused(from_bar);
-            model.set_control_focused(!from_bar && self.main.get_arrows_owned_by_control());
+            model.set_control_focused(control_focused_from_key(from_bar, self.main.get_arrows_owned_by_control()));
         }
         let bound = self.model.borrow().is_bound(input);
         if bound {
@@ -1878,6 +1884,13 @@ mod tests {
         assert_eq!(seconds(-5), 0.0);
         assert_eq!(seconds(2_500_000), 2.5);
         assert!(seconds(i64::MAX).is_finite());
+    }
+
+    #[test]
+    fn given_a_key_from_the_fullscreen_bar_then_a_main_window_menu_never_blocks_volume_arrows() {
+        assert!(!control_focused_from_key(true, true), "barre plein écran : Haut/Bas reste au volume");
+        assert!(!control_focused_from_key(false, false), "fenêtre principale sans menu : Haut/Bas au volume");
+        assert!(control_focused_from_key(false, true), "fenêtre principale avec menu : Haut/Bas au contrôle");
     }
 
     #[test]

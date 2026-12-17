@@ -444,9 +444,18 @@ fn volume_arrows_follow_focus_and_leave_controls_their_keys(main: &MainWindow, w
     press(main.window(), Key::DownArrow);
     press(main.window(), Key::UpArrow);
     assert_eq!(wiring.model.borrow().volume(), 95);
-    press(main.window(), Key::Return);
+    // Entrer en vue minimale masque la barre et son menu de vitesse : le menu doit se fermer et Haut/Bas
+    // redeviennent le volume, sans rester bloqués par un menu invisible.
+    main.set_minimal(true);
     settle();
-    assert!(!main.get_arrows_owned_by_control());
+    assert!(!main.get_arrows_owned_by_control(), "la vue minimale ferme le menu de vitesse");
+    press(main.window(), Key::DownArrow);
+    assert_eq!(wiring.model.borrow().volume(), 90, "Haut/Bas règle de nouveau le volume en vue minimale");
+    press(main.window(), Key::UpArrow);
+    assert_eq!(wiring.model.borrow().volume(), 95);
+    main.set_minimal(false);
+    settle();
+    assert!(!main.get_arrows_owned_by_control(), "le menu de vitesse reste fermé après la vue minimale");
 
     // Panneau des préférences : les flèches ne changent pas le volume.
     wiring.model.borrow_mut().perform(utsushi_ui::ActionId::Preferences);
