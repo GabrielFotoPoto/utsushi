@@ -546,6 +546,15 @@ pub struct MftDescriptor {
     pub friendly_name: String,
 }
 
+/// Ce que le type de sortie d'une MFT declare de la couleur et de l'affichage (valeurs Media Foundation brutes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutputDeclared {
+    pub matrix: Option<u32>,
+    pub nominal_range: Option<u32>,
+    pub pixel_aspect_ratio: Option<u64>,
+    pub rotation: Option<u32>,
+}
+
 /// Énumère les décodeurs MFT enregistrés pour `codec` via `MFTEnumEx` sans les activer.
 pub fn enumerate_mft_descriptors(codec: Codec) -> Result<Vec<MftDescriptor>, Fail> {
     let subtype = match codec {
@@ -672,7 +681,7 @@ impl RawGpuFrame {
         unsafe { self.texture.GetDesc(&mut desc) };
         let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
             && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
-        let subresource_ok = u64::from(self.subresource) < u64::from(desc.ArraySize) * u64::from(desc.MipLevels.max(1));
+        let subresource_ok = crate::source::subresource_in_bounds(self.subresource, desc.ArraySize, desc.MipLevels);
         if desc.Format != DXGI_FORMAT_NV12 || !inside {
             return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
         }
@@ -856,6 +865,44 @@ impl MftDecoder {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Attributs de couleur et d'affichage declares par le type de sortie courant de la MFT (posés d'apres le SPS ou le
+    /// VUI) : ils priment sur ceux du type natif du conteneur, comme avec l'ancien lecteur qui decodait lui-meme.
+    pub fn output_declared(&self) -> OutputDeclared {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_PIXEL_ASPECT_RATIO, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX,
+        };
+        let Some(mft) = self.instance.as_ref().and_then(|i| i.mft().ok()) else {
+            return OutputDeclared::default();
+        };
+        // SAFETY : COM ; lecture seule du type de sortie courant.
+        unsafe {
+            let Ok(current) = mft.GetOutputCurrentType(0) else {
+                return OutputDeclared::default();
+            };
+            OutputDeclared {
+                matrix: current.GetUINT32(&MF_MT_YUV_MATRIX).ok(),
+                nominal_range: current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok(),
+                pixel_aspect_ratio: current.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok(),
+                rotation: current.GetUINT32(&MF_MT_VIDEO_ROTATION).ok(),
+            }
+        }
+    }
+
+    /// Zone affichee annoncee par le type de sortie courant de la MFT (`MF_MT_MINIMUM_DISPLAY_APERTURE`, posee d'apres le
+    /// SPS : 1080 lignes affichees sur 1088 codees), `None` si la MFT ne la declare pas.
+    pub fn output_display_aperture(&self) -> Option<crate::gpu::Region> {
+        let mft = self.instance.as_ref()?.mft().ok()?;
+        let mut area = [0u8; 16];
+        // SAFETY : COM ; lecture seule du type de sortie courant, tampon local de 16 octets (`MFVideoArea`).
+        unsafe {
+            let current = mft.GetOutputCurrentType(0).ok()?;
+            current
+                .GetBlob(&windows::Win32::Media::MediaFoundation::MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None)
+                .ok()?;
+        }
+        crate::source::parse_aperture(&area)
     }
 
     pub fn pool(&self) -> &Pool {

@@ -6,7 +6,7 @@
 //! - il reçoit la **poignée** du fichier (jamais un chemin) et l'ouvre avec Media Foundation (`IStream` sur la
 //!   poignée, [`handle_stream`]) ;
 //! - il décode en DXVA vers un **pool de 5 textures NV12 partagées** et les annonce avec une fence ([`gpu`]) ;
-//! - un **seek** est un nouvel `Open` (même poignée, époque supérieure) qui **recrée le lecteur** ([`source`]) ;
+//! - un **seek** se fait **sur place** ([`source`]) : vidage du décodeur (`MFT_MESSAGE_COMMAND_FLUSH`) puis `SetCurrentPosition` sur le démultiplexeur, sans recréer le lecteur ni ouvrir de poignée (MP4 comme AVI, issue #165) ;
 //! - toute faute est annoncée par un `Error` typé, puis le processus s'arrête ([`decoder`], [`error`]).
 //!
 //! Détails, mesures et pièges : `docs/DECODAGE.md`. Windows seulement (lot 1). Le code `unsafe` tient dans
