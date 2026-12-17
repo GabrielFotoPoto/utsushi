@@ -1,6 +1,6 @@
 //! Fusion des seeks (C40) : au plus un seek en cours, le dernier demandé l'emporte.
 //!
-//! Un seek recrée le lecteur côté décodage (1.4) : vingt crans de molette en 100 ms ne doivent pas lancer vingt
+//! Un seek repositionne le lecteur côté décodage (1.4, sur place depuis l'issue #165) : vingt crans de molette en 100 ms ne doivent pas lancer vingt
 //! recréations. La porte garde une seule demande en attente ; quand le seek en cours est terminé (première image
 //! de la nouvelle époque, ou fin de flux), la demande en attente part, et elle seule.
 
