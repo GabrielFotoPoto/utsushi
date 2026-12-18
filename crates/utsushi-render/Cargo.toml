@@ -8,8 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.1.0-rc.1" }
-utsushi-process = { path = "../utsushi-process", version = "0.1.0-rc.1" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.1.0-rc.2" }
+utsushi-process = { path = "../utsushi-process", version = "0.1.0-rc.2" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std"] }
 # `windows` doit suivre la version de wgpu-hal (0.62 pour wgpu 30).
 windows = { version = "0.62", features = [
