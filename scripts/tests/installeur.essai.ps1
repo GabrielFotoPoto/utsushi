@@ -734,7 +734,7 @@ try {
 
     # ---- L4-8 retour arriere : icacls introuvable, puis echec simule apres le premier exe ----
     $issText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw -Encoding UTF8).Replace("`r`n", "`n")
-    $missingVariantText = $issText.Replace("Icacls := ExpandConstant('{sys}\icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');")
+    $missingVariantText = $issText.Replace("Icacls := ExpandConstant('{sys}\icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');").Replace("SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\icacls.exe'));", "SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe'));")
     if ($missingVariantText -eq $issText) { throw 'Variante retour arriere : motif icacls introuvable absent' }
     $partialVariantText = $issText.Replace("    if not IsRegularFile(FilePath) then begin`n", "    if (I = 1) or (not IsRegularFile(FilePath)) then begin`n")
     if ($partialVariantText -eq $issText) { throw 'Variante retour arriere : motif echec partiel absent' }

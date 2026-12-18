@@ -267,48 +267,7 @@ begin
   end;
 end;
 
-function CanonicalAclScript: String;
-begin
-  Result := '$l=Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE; '
-    + '$s=$l.GetSecurityDescriptorSddlForm(''Access''); $o=@(); '
-    + 'foreach ($m in [regex]::Matches($s,''\(([^()]*)\)'')) { '
-    + '$p=$m.Groups[1].Value.Split('';''); if ($p.Count -ge 6) { '
-    + '$r=$p[2]; if ($r -match ''^(?i)(0x1200a9|GRGX|GXGR)$'') { $r=''RX'' }; '
-    + '$sid=$p[5]; if ($sid -eq ''AC'') { $sid=''S-1-15-2-1'' }; '
-    + '$o += ($p[0]+''|''+$p[1]+''|''+$r+''|''+$p[3]+''|''+$p[4]+''|''+$sid) } }; ';
-end;
-
-function CaptureContainerAcl(const FilePath, BeforeFile: String; var Code: Integer): Boolean;
-var
-  Script, Snapshot: String;
-  Output: TExecOutput;
-  I: Integer;
-begin
-  Result := False;
-  Code := -1;
-  SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', FilePath);
-  Script := CanonicalAclScript
-    + '$o=@($o | Sort-Object); foreach ($x in $o) { Write-Output $x }; exit 0';
-  try
-    if not RunPowerShellCapture('-NoProfile -NonInteractive -Command "' + Script + '"',
-      Code, Output) then
-      Exit;
-    if Code <> 0 then begin
-      Log('Utsushi: lecture ACL avant pose echouee (code ' + IntToStr(Code) + ') '
-        + FirstOutputLine(Output.StdErr));
-      Exit;
-    end;
-    Snapshot := '';
-    for I := 0 to GetArrayLength(Output.StdOut) - 1 do
-      if Output.StdOut[I] <> '' then
-        Snapshot := Snapshot + Output.StdOut[I] + #13#10;
-    Result := SaveStringToFile(BeforeFile, Snapshot, False);
-  finally
-    SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', '');
-  end;
-end;
-
-function VerifyContainerRight(const FilePath, BeforeFile: String; var Code: Integer): Boolean;
+function ApplyAndVerifyContainerRight(const FilePath: String; var Code: Integer): Boolean;
 var
   Script: String;
   Output: TExecOutput;
@@ -316,32 +275,42 @@ begin
   Result := False;
   Code := -1;
   SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', FilePath);
-  SetEnvironmentVariable('UTSUSHI_SETUP_ACL_BEFORE', BeforeFile);
-  Script := CanonicalAclScript
-    + '$b=@(); if (-not (Test-Path -LiteralPath $env:UTSUSHI_SETUP_ACL_BEFORE)) { exit 8 }; '
-    + '$b=@(Get-Content -LiteralPath $env:UTSUSHI_SETUP_ACL_BEFORE | Where-Object { $_ -ne '''' }); '
-    + '$o=@($o | Sort-Object); $b=@($b | Sort-Object); '
-    + 'if ($o.Count -ne $b.Count + 1) { exit 10 }; '
+  SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\icacls.exe'));
+  Script := 'function Get-Canon($path) { '
+    + '$l=Get-Acl -LiteralPath $path; '
+    + '$s=$l.GetSecurityDescriptorSddlForm(''Access''); $o=@(); '
+    + 'foreach ($m in [regex]::Matches($s,''\(([^()]*)\)'')) { '
+    + '$p=$m.Groups[1].Value.Split('';''); if ($p.Count -ge 6) { '
+    + '$r=$p[2]; if ($r -match ''^(?i)(0x1200a9|GRGX|GXGR)$'') { $r=''RX'' }; '
+    + '$sid=$p[5]; if ($sid -eq ''AC'') { $sid=''S-1-15-2-1'' }; '
+    + '$o += ($p[0]+''|''+$p[1]+''|''+$r+''|''+$p[3]+''|''+$p[4]+''|''+$sid) } }; '
+    + 'return @($o | Sort-Object) }; '
+    + '$before=@(Get-Canon $env:UTSUSHI_SETUP_ACL_FILE); '
+    + '& $env:UTSUSHI_SETUP_ICACLS $env:UTSUSHI_SETUP_ACL_FILE ''/grant'' ''*S-1-15-2-1:(RX)'' | Out-Null; '
+    + '$ic=$LASTEXITCODE; if ($ic -ne 0) { Write-Output (''ERR icacls='' + $ic); exit 20 }; '
+    + '$after=@(Get-Canon $env:UTSUSHI_SETUP_ACL_FILE); '
+    + 'if ($after.Count -ne $before.Count + 1) { '
+    + 'Write-Output (''ERR count before='' + $before.Count + '' after='' + $after.Count); exit 10 }; '
     + '$rem=New-Object System.Collections.ArrayList; '
-    + 'foreach ($x in $b) { [void]$rem.Add($x) }; $added=@(); '
-    + 'foreach ($x in $o) { $idx=$rem.IndexOf($x); if ($idx -ge 0) { $rem.RemoveAt($idx) } else { $added += $x } }; '
-    + 'if ($rem.Count -ne 0) { exit 11 }; '
-    + 'if ($added.Count -ne 1) { exit 12 }; '
-    + 'if ($added[0] -ne ''A||RX|||S-1-15-2-1'') { exit 13 }; '
+    + 'foreach ($x in $before) { [void]$rem.Add($x) }; $added=@(); '
+    + 'foreach ($x in $after) { $idx=$rem.IndexOf($x); if ($idx -ge 0) { $rem.RemoveAt($idx) } else { $added += $x } }; '
+    + 'if ($rem.Count -ne 0) { Write-Output (''ERR removed='' + ($rem -join ''||'')); exit 11 }; '
+    + 'if ($added.Count -ne 1) { Write-Output (''ERR added='' + ($added -join ''||'')); exit 12 }; '
+    + 'if ($added[0] -ne ''A||RX|||S-1-15-2-1'') { Write-Output (''ERR got='' + $added[0]); exit 13 }; '
     + 'exit 0';
   try
     if not RunPowerShellCapture('-NoProfile -NonInteractive -Command "' + Script + '"',
       Code, Output) then
       Exit;
     if Code <> 0 then begin
-      Log('Utsushi: verification ACL apres pose echouee (code ' + IntToStr(Code) + ') '
-        + FirstOutputLine(Output.StdErr));
+      Log('Utsushi: pose/verification ACL echouee (code ' + IntToStr(Code) + ') '
+        + FirstOutputLine(Output.StdOut) + ' ' + FirstOutputLine(Output.StdErr));
       Exit;
     end;
     Result := True;
   finally
     SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', '');
-    SetEnvironmentVariable('UTSUSHI_SETUP_ACL_BEFORE', '');
+    SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', '');
   end;
 end;
 
@@ -371,7 +340,7 @@ end;
 function ApplyContainerRights: Boolean;
 var
   I, Code: Integer;
-  Dir, FilePath, BeforeFile, Err: String;
+  Dir, FilePath, Err: String;
 begin
   Result := False;
   ContainerFailure := '';
@@ -384,33 +353,16 @@ begin
   end;
   for I := 0 to 3 do begin
     FilePath := Dir + '\' + DeliverableName(I);
-    BeforeFile := ExpandConstant('{tmp}\utsushi-acl-before-' + IntToStr(I) + '.txt');
-    DeleteFile(BeforeFile);
     if not IsRegularFile(FilePath) then begin
       ContainerFailure := 'Echec de securisation : fichier absent ou invalide (' + DeliverableName(I) + ').';
       Exit;
     end;
-    if not CaptureContainerAcl(FilePath, BeforeFile, Code) then begin
-      DeleteFile(BeforeFile);
-      ContainerFailure := 'Echec de la lecture de l''ACL avant pose sur '
-        + DeliverableName(I) + ' (code ' + IntToStr(Code) + ').';
-      Exit;
-    end;
-    if not RunIcacls('"' + FilePath + '" /grant "*S-1-15-2-1:(RX)"', Code) then begin
-      ContainerChangedMask := ContainerChangedMask or (1 shl I);
-      DeleteFile(BeforeFile);
-      ContainerFailure := 'Echec de l''ajout du droit de lecture et d''execution au conteneur sur '
-        + DeliverableName(I) + ' (code icacls ' + IntToStr(Code) + ').';
-      Exit;
-    end;
     ContainerChangedMask := ContainerChangedMask or (1 shl I);
-    if not VerifyContainerRight(FilePath, BeforeFile, Code) then begin
-      DeleteFile(BeforeFile);
-      ContainerFailure := 'Echec de la verification de l''ACE (RX) S-1-15-2-1 sur '
+    if not ApplyAndVerifyContainerRight(FilePath, Code) then begin
+      ContainerFailure := 'Echec de la pose ou de la verification de l''ACE (RX) S-1-15-2-1 sur '
         + DeliverableName(I) + ' (code ' + IntToStr(Code) + ').';
       Exit;
     end;
-    DeleteFile(BeforeFile);
   end;
   Result := True;
 end;
