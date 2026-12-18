@@ -92,7 +92,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+Maj+V` | vue minimale : la vidéo seule, sans barre ni ligne d'état (`Échap` pour en sortir) |
 | `Échap` | ferme, dans l'ordre : la boîte « Aller à un temps », le panneau des préférences, l'erreur, le plein écran, la vue minimale |
 
-Liste complète et contextes : [docs/INTERFACE.md](docs/INTERFACE.md). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
+Ce tableau rassemble les raccourcis principaux ; la référence complète (y compris image par image, boucles A-B, action de fin, indicateur de débit et contextes) se trouve dans [docs/INTERFACE.md](docs/INTERFACE.md#une-action-un-chemin-c39). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
 
 ### Préférences
 
