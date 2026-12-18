@@ -1,6 +1,6 @@
 # Lot pré-version Windows : cadrage de la première publication (GitHub Releases)
 
-Statut : **cadrage, sans code, sans tag, sans release** (2026-12-16). Méthode : `docs/METHODE.md`. Décision de l'utilisateur du 2026-12-16 : **pas de signature de code** pour cette pré-version.
+Statut : **V1 à V4 livrés et version `v0.1.0` publiée** (2026-12-18, après `v0.1.0-rc.2`). Les sections ci-dessous conservent le cadrage initial du 2026-12-16 (avant code, tag et release). Méthode : `docs/METHODE.md`. Décision de l'utilisateur du 2026-12-16 : **pas de signature de code** pour cette version.
 
 ## 1. Ce qui existe sur `main` (7e0b191)
 

@@ -1,6 +1,6 @@
 # Lot fuzzing guide dans un conteneur Docker dedie
 
-Statut : **en cours d'implementation** (2026-12-13), accord de principe donne par l'utilisateur.
+Statut : **livre** (image Docker libFuzzer `fuzz/` et job `fuzz-guided` actifs dans `.github/workflows/fuzz.yml` ; 8 cibles dans `crates/utsushi-fuzz/src/targets.rs` et `fuzz/fuzz_targets/`). Le texte ci-dessous conserve le cadrage initial a 4 cibles (2026-12-13).
 
 ## Intention
 

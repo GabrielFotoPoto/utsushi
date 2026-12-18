@@ -13,7 +13,7 @@ Une faille de sécurité ne s'ouvre **pas** en issue : voir [`SECURITY.md`](SECU
 
 1. Une **branche par sujet**, nommée `type/sujet` (par exemple `fix/notification`, `docs/maj-readme`), créée depuis `main` à jour. `main` est protégée : pas de poussée directe.
 2. Une **PR petite**, un seul sujet ; un correctif sans rapport est une PR séparée. Utilisez le modèle de PR : Intention, Hors périmètre, Critères, Vérifié, Non vérifié.
-3. La PR est **fusionnée en squash**, une fois la CI verte (travaux `windows` et `deny`, voir `.github/workflows/ci.yml`).
+3. La PR est **fusionnée en squash**, une fois la CI verte (travaux `windows`, `macos` et `deny`, voir `.github/workflows/ci.yml`).
 4. Mettez à jour le `CHANGELOG.md` (section « Non publié ») quand le changement se voit ou change un comportement.
 
 ## Contrôles à lancer avant de pousser
