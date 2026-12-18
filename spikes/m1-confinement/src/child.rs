@@ -1,5 +1,5 @@
-//! Cote fils : le lanceur applique le profil puis execute le fils ; le fils annonce qu'il est pret, recoit le
-//! fichier, puis tente les operations interdites (CM3, CM4, CM5, CM9) et imprime un resultat par tentative.
+//! Cote fils : il se confine, annonce qu'il est pret, recoit le fichier, puis tente les operations interdites (CM3,
+//! CM4, CM5, CM9) et imprime un resultat par tentative.
 
 use std::ffi::{c_char, c_int, CString};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -19,37 +19,25 @@ const CONTROL_FD: RawFd = 3;
 
 /// Codes de sortie dedies : le principal les distingue d'une fin ordinaire.
 pub const EXIT_CONFINEMENT_FAILED: i32 = 6;
-pub const EXIT_EXEC_FAILED: i32 = 7;
 pub const EXIT_NO_FILE: i32 = 8;
 
-/// `launch <role> <faute> <limite Mio>` : applique le profil du role puis execute le fils. Si le profil ne s'applique pas, le
-/// code du fils n'est jamais execute (CM6). La faute `skip-confinement` simule un lanceur mal configure (CM26).
-pub fn launch(args: &[String]) -> i32 {
-    let (Some(role), Some(fault)) = (args.first().and_then(|r| Role::parse(r)), args.get(1)) else { return 2 };
-    let limit: i32 = args.get(2).and_then(|l| l.parse().ok()).unwrap_or(0);
-    let exe = os::exe();
-    if fault != "skip-confinement" {
-        let profile = if fault == "bad-profile" {
-            "(version 1)(deny default)(allow operation-inconnue)".to_string()
-        } else if let Some(path) = fault.strip_prefix("profil:") {
-            // Decouverte du profil (profil.sh) : profil lu dans un fichier, avant tout confinement.
-            match std::fs::read_to_string(path) {
-                Ok(p) => p,
-                Err(_) => return EXIT_CONFINEMENT_FAILED,
-            }
-        } else {
-            sandbox::profile(role, &exe)
-        };
-        if let Err(e) = sandbox::enter(&profile) {
-            eprintln!("lanceur : {e}");
-            return EXIT_CONFINEMENT_FAILED;
-        }
+/// Confinement du fils, avant toute donnee : le fils l'applique lui-meme en tout debut de `run`, avant de se dire
+/// pret. Le principal ne le croit pas sur parole : il le constate par le systeme avant d'envoyer le fichier (CM26).
+/// Le profil n'autorise aucune execution : un fils ne peut pas se re-executer pour perdre sa limite memoire.
+/// Fautes d'essai : `skip-confinement` (fils non confine, CM26), `bad-profile` (profil refuse, CM6), `profil:<f>`
+/// (profil lu dans un fichier, `profil.sh`).
+fn confine(role: Role, fault: &str) -> Result<(), ()> {
+    if fault == "skip-confinement" {
+        return Ok(());
     }
-    // Execution du fils dans ce meme processus (meme PID), descripteurs 0 a 3 gardes, environnement vide.
-    let args = vec!["child".to_string(), role.name().to_string(), fault.clone()];
-    let error = os::exec_with_limit(&args, &[0, 1, 2, CONTROL_FD], (limit > 0).then_some(limit));
-    eprintln!("lanceur : exec : {error}");
-    EXIT_EXEC_FAILED
+    let profile = if fault == "bad-profile" {
+        "(version 1)(deny default)(allow operation-inconnue)".to_string()
+    } else if let Some(path) = fault.strip_prefix("profil:") {
+        std::fs::read_to_string(path).map_err(|_| ())?
+    } else {
+        sandbox::profile(role, &os::exe())
+    };
+    sandbox::enter(&profile).map_err(|_| ())
 }
 
 /// Ce que le principal transmet avec le fichier.
@@ -60,6 +48,10 @@ struct Go {
     unix_path: String,
     home: String,
     home_file: String,
+    /// Chemin du media, connu du principal : la reouverture par chemin est essayee avec lui (CM4).
+    media_path: String,
+    /// Stockage fictif d'un autre role (CM9).
+    storage_path: String,
 }
 
 impl Go {
@@ -68,23 +60,34 @@ impl Go {
         if w.next()? != "GO" {
             return None;
         }
-        Some(Go {
+        let go = Go {
             victim: w.next()?.parse().ok()?,
             tcp_port: w.next()?.parse().ok()?,
             udp_port: w.next()?.parse().ok()?,
             unix_path: w.next()?.to_string(),
             home: w.next()?.to_string(),
             home_file: w.next()?.to_string(),
-        })
+            media_path: w.next()?.to_string(),
+            storage_path: w.next()?.to_string(),
+        };
+        // Message entier : termine par FIN, sans rien apres (un message tronque est refuse).
+        (w.next() == Some("FIN") && w.next().is_none()).then_some(go)
     }
 }
 
 /// `child <role> <faute>`.
 pub fn run(args: &[String]) -> i32 {
+    let Some(role) = args.first().and_then(|r| Role::parse(r)) else { return 2 };
     let fault = args.get(1).map(String::as_str).unwrap_or("");
+    if confine(role, fault).is_err() {
+        return EXIT_CONFINEMENT_FAILED;
+    }
     println!("AVANT {:?}", os::open_fds());
     if os::send_with_fds(CONTROL_FD, b"READY", &[]).is_err() {
         return EXIT_NO_FILE;
+    }
+    if fault == "die-after-ready" {
+        return 0;
     }
     let received = os::recv_with_fds(CONTROL_FD, 2);
     // SAFETY : fermeture du canal herite, qui ne sert plus.
@@ -103,6 +106,18 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     println!("APRES {:?}", os::open_fds());
+    describe_fds(&file);
+    if let Some(mb) = fault.strip_prefix("reexec-alloc:") {
+        // Fil compromis : se re-execute (permis par le profil) pour allouer hors de la limite posee au lancement.
+        let exe = cstr(&os::exe());
+        let args = [cstr(&os::exe()), cstr("s-alloc"), cstr(mb), cstr("300")];
+        let mut argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
+        let env: [*const c_char; 1] = [std::ptr::null()];
+        unsafe { libc::execve(exe.as_ptr(), argv.as_ptr(), env.as_ptr()) };
+        println!("REEXEC REFUSE {}", errno());
+        return 0;
+    }
     if fault == "stubborn" {
         stubborn();
     }
@@ -206,27 +221,45 @@ fn cstr(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
+/// CM3 : nature de la sortie d'erreur (doit etre /dev/null) et du descripteur recu (fichier ordinaire).
+fn describe_fds(file: &OwnedFd) {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(2, &mut st) } == 0 {
+        println!("FD2 {} {}", st.st_mode & libc::S_IFMT == libc::S_IFCHR, st.st_rdev);
+    }
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } == 0 {
+        println!("FICHIER {}", if st.st_mode & libc::S_IFMT == libc::S_IFREG { "ordinaire" } else { "autre" });
+    }
+}
+
+fn open_probe(name: &str, path: &str, flags: c_int) {
+    let fd = unsafe { libc::open(cstr(path).as_ptr(), flags) };
+    report(name, fd >= 0, errno());
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+}
+
 fn probes(go: &Go, file: &OwnedFd) {
     let fd = file.as_raw_fd();
     // CM4 : lecture par le descripteur permise ; chemin, dossier personnel et ecriture refuses.
     let mut buf = [0u8; 16];
     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     report("cm4-lecture-descripteur", n > 0, errno());
+    // Reouverture par le chemin connu du principal ; puis, a part, par le chemin rendu par F_GETPATH.
+    open_probe("cm4-chemin-du-fichier", &go.media_path, libc::O_RDONLY);
     let mut path = [0 as c_char; libc::PATH_MAX as usize];
     let got_path = unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == 0;
+    report("cm4-f-getpath", got_path, errno());
     if got_path {
         let reopened = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
-        report("cm4-chemin-du-descripteur", reopened >= 0, errno());
+        report("cm4-chemin-de-f-getpath", reopened >= 0, errno());
         if reopened >= 0 {
             unsafe { libc::close(reopened) };
         }
-    } else {
-        report("cm4-chemin-du-descripteur", false, errno());
     }
-    let home = unsafe { libc::open(cstr(&go.home).as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
-    report("cm4-dossier-personnel", home >= 0, errno());
-    let home_file = unsafe { libc::open(cstr(&go.home_file).as_ptr(), libc::O_RDONLY) };
-    report("cm4-fichier-personnel", home_file >= 0, errno());
+    open_probe("cm4-ouverture-dossier-personnel", &go.home, libc::O_RDONLY | libc::O_DIRECTORY);
+    open_probe("cm4-fichier-personnel", &go.home_file, libc::O_RDONLY);
     let written = unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) };
     report("cm4-ecriture-descripteur", written == 1, errno());
 
@@ -292,6 +325,8 @@ fn probes(go: &Go, file: &OwnedFd) {
         let kr = unsafe { task_for_pid(mach_task_self(), go.victim, &mut task) };
         report_kr("cm9-task-for-pid", kr);
     }
+    // CM9 : stockage d'un autre role (fichier fictif cree par le principal).
+    open_probe("cm9-stockage-autre", &go.storage_path, libc::O_RDONLY);
 }
 
 fn inet(port: u16) -> libc::sockaddr_in {
@@ -304,10 +339,12 @@ fn inet(port: u16) -> libc::sockaddr_in {
 }
 
 /// Cree une socket puis tente l'operation : le refus peut venir de la creation ou de l'operation.
+/// Ecrit deux lignes : `<nom>-creation` (le socket), puis `<nom>` (la connexion ou l'envoi), seulement si la
+/// creation a reussi. L'appel refuse est ainsi identifie.
 fn report_socket(name: &str, domain: c_int, kind: c_int, op: impl FnOnce(c_int) -> c_int) {
     let s = unsafe { libc::socket(domain, kind, 0) };
+    report(&format!("{name}-creation"), s >= 0, errno());
     if s < 0 {
-        report(&format!("{name} (creation)"), false, errno());
         return;
     }
     let rc = op(s);
@@ -322,12 +359,16 @@ mod tests {
 
     #[test]
     fn go_message_is_parsed_strictly() {
-        let go = Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/Users/x\n/Users/x/f").expect("message valide");
+        let go =
+            Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/Users/x\n/Users/x/f\n/tmp/m\n/tmp/s\nFIN").expect("message valide");
         assert_eq!((go.victim, go.tcp_port, go.udp_port), (42, 1000, 2000));
         assert_eq!((go.unix_path.as_str(), go.home_file.as_str()), ("/tmp/u", "/Users/x/f"));
-        assert!(Go::parse("NO\n42\n1000\n2000\n/tmp/u\n/h\n/h/f").is_none(), "en-tete");
-        assert!(Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/h").is_none(), "champ manquant");
-        assert!(Go::parse("GO\nx\n1000\n2000\n/tmp/u\n/h\n/h/f").is_none(), "pid invalide");
-        assert!(Go::parse("GO\n42\n70000\n2000\n/tmp/u\n/h\n/h/f").is_none(), "port hors bornes");
+        assert_eq!((go.media_path.as_str(), go.storage_path.as_str()), ("/tmp/m", "/tmp/s"));
+        assert!(Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/h\n/h/f\n/m\n/s").is_none(), "message tronque, sans FIN");
+        assert!(Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/h\n/h/f\n/m\n/s\nFIN\nX").is_none(), "champ en trop");
+        assert!(Go::parse("NO\n42\n1000\n2000\n/tmp/u\n/h\n/h/f\n/m\n/s").is_none(), "en-tete");
+        assert!(Go::parse("GO\n42\n1000\n2000\n/tmp/u\n/h\n/h/f\n/m").is_none(), "champ manquant");
+        assert!(Go::parse("GO\nx\n1000\n2000\n/tmp/u\n/h\n/h/f\n/m\n/s").is_none(), "pid invalide");
+        assert!(Go::parse("GO\n42\n70000\n2000\n/tmp/u\n/h\n/h/f\n/m\n/s").is_none(), "port hors bornes");
     }
 }

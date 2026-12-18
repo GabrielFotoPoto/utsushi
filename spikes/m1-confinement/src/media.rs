@@ -283,8 +283,10 @@ fn aac_decode() -> (OSStatus, OSStatus) {
             std::ptr::null_mut(),
         );
         AudioConverterDispose(conv);
-        // Fin des donnees signalee par le rappel (1) apres un paquet decode : succes si des trames sont sorties.
-        let decoded = if (rc == 0 || rc == 1) && frames > 0 {
+        // Fin des donnees signalee par le rappel (1) apres un paquet decode : succes si des trames sont sorties et
+        // si le PCM est bien celui d'un paquet silencieux (valeurs finies, quasi nulles).
+        let pcm_ok = out[..(frames as usize * 2).min(out.len())].iter().all(|v| v.is_finite() && v.abs() < 1e-3);
+        let decoded = if (rc == 0 || rc == 1) && frames > 0 && pcm_ok {
             0
         } else if rc != 0 {
             rc
@@ -319,6 +321,7 @@ pub fn checks(shm_fd: Option<RawFd>) {
     }
     line("vt-session-materielle", vt_session());
     line("iosurface", iosurface());
+    println!("MEDIA aac-tentative");
     let (created, decoded) = aac_decode();
     line("aac-convertisseur", created);
     line("aac-decodage", decoded);

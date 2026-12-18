@@ -173,15 +173,37 @@ fn probe_orphan() {
     orphan_case("s-parent-reaper", "avec faucheur");
 }
 
+/// Instant de demarrage d'un processus : avec le PID, il l'identifie (un PID reutilise a un autre instant).
+fn start_time(pid: libc::pid_t) -> Option<(u64, u64)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY : structure de la taille annoncee.
+    let n = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+    };
+    (n == size && info.pbi_status != libc::SZOMB).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// Fichier propre a ce lancement : PID et instant de demarrage du fils obstine.
+fn write_identity(path: &str, pid: libc::pid_t) {
+    let (sec, usec) = start_time(pid).unwrap_or((0, 0));
+    std::fs::write(path, format!("{pid} {sec} {usec}")).unwrap();
+}
+
 fn orphan_case(mode: &str, label: &str) {
-    let parent = spawn(&[mode], None);
+    let path = format!("{}/utsushi-m1-orphan-{}-{mode}.pid", std::env::temp_dir().display(), std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let parent = spawn(&[mode, &path], None);
     std::thread::sleep(Duration::from_millis(400));
-    let child = std::fs::read_to_string(format!("{}/utsushi-m1-orphan.pid", std::env::temp_dir().display())).unwrap();
-    let child: libc::pid_t = child.trim().parse().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut words = text.split_whitespace().map(|w| w.parse::<u64>().unwrap());
+    let (child, start) = (words.next().unwrap() as libc::pid_t, (words.next().unwrap(), words.next().unwrap()));
     unsafe { libc::kill(parent, libc::SIGKILL) };
     wait(parent);
     std::thread::sleep(Duration::from_millis(2000));
-    let alive = unsafe { libc::kill(child, 0) } == 0;
+    // Vivant et toujours le meme processus (meme instant de demarrage) : sinon, rien a signaler ni a tuer.
+    let alive = start_time(child) == Some(start);
     println!("{label} : principal tue (SIGKILL) ; fils obstine vivant 2 s apres : {alive}");
     if alive {
         unsafe { libc::kill(child, libc::SIGKILL) };
@@ -247,21 +269,19 @@ fn child_main(args: &[String]) -> c_int {
         }
         "s-parent" => {
             let child = spawn(&["s-stubborn"], None);
-            std::fs::write(format!("{}/utsushi-m1-orphan.pid", std::env::temp_dir().display()), child.to_string())
-                .unwrap();
+            write_identity(mode, child);
             std::thread::sleep(Duration::from_secs(30));
             0
         }
         "s-parent-reaper" => {
-            spawn(&["s-reaper"], None);
+            spawn(&["s-reaper", mode], None);
             std::thread::sleep(Duration::from_secs(30));
             0
         }
         "s-reaper" => {
             let watched = unsafe { libc::getppid() };
             let child = spawn(&["s-stubborn", "confine"], None);
-            std::fs::write(format!("{}/utsushi-m1-orphan.pid", std::env::temp_dir().display()), child.to_string())
-                .unwrap();
+            write_identity(mode, child);
             let start = Instant::now();
             wait_exit(watched);
             unsafe { libc::kill(child, libc::SIGKILL) };

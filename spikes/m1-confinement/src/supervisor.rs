@@ -20,6 +20,8 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Supervisor {
     ctl: OwnedFd,
     pub reaper: libc::pid_t,
+    /// Essais seulement : attente entre `READY` et la preuve (fils mort entre-temps, CM26).
+    pub pause_before_proof: Option<Duration>,
 }
 
 pub struct Launched {
@@ -33,15 +35,21 @@ pub struct Launched {
 pub enum Refusal {
     /// Le fils est mort avant de se dire pret (profil refuse : CM6).
     DiedBeforeReady(String),
-    /// Le systeme ne confirme pas le confinement du fils (CM26).
-    ConfinementNotProven(Option<bool>),
+    /// Le systeme ne confirme pas le confinement du fils par le profil de son role (CM26).
+    ConfinementNotProven(sandbox::Proof),
+    /// Preuve obtenue, mais le fils n'a pas pu recevoir le fichier (mort entre-temps).
+    SendFailed(String),
 }
 
 #[derive(Debug)]
 pub struct Report {
     pub pid: libc::pid_t,
-    /// Du lancement demande au faucheur jusqu'a la preuve du confinement.
+    /// Du lancement demande au faucheur jusqu'a la preuve du confinement (seulement si elle est positive).
     pub proof: Option<Duration>,
+    /// Ce que le systeme a repondu (temoins compris).
+    pub proof_result: Option<sandbox::Proof>,
+    /// Pic de l'empreinte physique du fils sur toute sa vie (Mio), lu par le noyau apres sa fin.
+    pub peak_mib: Option<f64>,
     pub refusal: Option<Refusal>,
     pub file_sent: bool,
     pub lines: Vec<String>,
@@ -66,6 +74,10 @@ pub struct Targets {
     udp: UdpSocket,
     _unix: UnixListener,
     unix_path: PathBuf,
+    storage: PathBuf,
+    /// Dossier dedie aux essais dans `~/Library/Caches`, retire au Drop.
+    home_dir: PathBuf,
+    home_file: PathBuf,
 }
 
 impl Targets {
@@ -78,16 +90,27 @@ impl Targets {
         let udp = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp : {e}"))?;
         let unix_path = base.join("s");
         let unix = UnixListener::bind(&unix_path).map_err(|e| format!("unix : {e}"))?;
-        Ok(Targets { dir: base, media, tcp, udp, _unix: unix, unix_path })
+        // Stockage fictif d'un autre role (CM9), et fichier fictif du dossier personnel (CM4), retires au Drop.
+        let storage = base.join("stockage-autre-role");
+        std::fs::write(&storage, b"donnees d'un autre role\n").map_err(|e| format!("stockage : {e}"))?;
+        let home = home_dir()?;
+        let home_dir = std::path::PathBuf::from(home).join(format!("Library/Caches/utsushi-m1-{}", std::process::id()));
+        std::fs::create_dir_all(&home_dir).map_err(|e| format!("dossier personnel : {e}"))?;
+        let home_file = home_dir.join("fichier-fictif");
+        std::fs::write(&home_file, b"fictif\n").map_err(|e| format!("fichier personnel : {e}"))?;
+        Ok(Targets { dir: base, media, tcp, udp, _unix: unix, unix_path, storage, home_dir, home_file })
     }
 
     fn go(&self, victim: libc::pid_t) -> String {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/var/empty".into());
+        let home = home_dir().unwrap_or_else(|_| "/var/empty".into());
         format!(
-            "GO\n{victim}\n{}\n{}\n{}\n{home}\n{home}/Library/Preferences/.GlobalPreferences.plist",
+            "GO\n{victim}\n{}\n{}\n{}\n{home}\n{}\n{}\n{}\nFIN",
             self.tcp.local_addr().unwrap().port(),
             self.udp.local_addr().unwrap().port(),
-            self.unix_path.display()
+            self.unix_path.display(),
+            self.home_file.display(),
+            self.media.display(),
+            self.storage.display()
         )
     }
 }
@@ -95,6 +118,7 @@ impl Targets {
 impl Drop for Targets {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.home_dir);
     }
 }
 
@@ -102,7 +126,7 @@ impl Supervisor {
     pub fn start() -> Result<Supervisor, String> {
         let (ours, theirs) = os::socketpair()?;
         let reaper = os::spawn(&["reaper".to_string()], &[(0, 0), (1, 1), (2, 2), (theirs.as_raw_fd(), 3)], None)?;
-        Ok(Supervisor { ctl: ours, reaper })
+        Ok(Supervisor { ctl: ours, reaper, pause_before_proof: None })
     }
 
     fn request(&self, text: &str, fds: &[i32]) -> Result<String, String> {
@@ -129,13 +153,22 @@ impl Supervisor {
     }
 
     pub fn kill(&self, pid: libc::pid_t) -> Result<String, String> {
-        let reply = self.request(&format!("K {pid}"), &[])?;
-        Ok(status_text(reply.strip_prefix("K ").unwrap_or(&reply)))
+        Ok(self.kill_with_peak(pid)?.0)
     }
 
     pub fn wait(&self, pid: libc::pid_t) -> Result<String, String> {
+        Ok(self.wait_with_peak(pid)?.0)
+    }
+
+    /// Statut et pic de l'empreinte physique (Mio, maximum tenu par le noyau sur toute la vie du fils).
+    pub fn kill_with_peak(&self, pid: libc::pid_t) -> Result<(String, Option<f64>), String> {
+        let reply = self.request(&format!("K {pid}"), &[])?;
+        Ok(parse_end(reply.strip_prefix("K ").unwrap_or(&reply)))
+    }
+
+    pub fn wait_with_peak(&self, pid: libc::pid_t) -> Result<(String, Option<f64>), String> {
         let reply = self.request(&format!("W {pid}"), &[])?;
-        Ok(status_text(reply.strip_prefix("W ").unwrap_or(&reply)))
+        Ok(parse_end(reply.strip_prefix("W ").unwrap_or(&reply)))
     }
 
     /// Une session : lancement, preuve du confinement, transmission du fichier, sortie du fils. `trust_without_proof`
@@ -166,39 +199,84 @@ impl Supervisor {
     ) -> Result<Report, String> {
         let start = Instant::now();
         let mut child = self.launch(role, fault, memory_limit_mb)?;
-        let mut report =
-            Report { pid: child.pid, proof: None, refusal: None, file_sent: false, lines: Vec::new(), status: None };
+        let mut report = Report {
+            pid: child.pid,
+            proof: None,
+            proof_result: None,
+            peak_mib: None,
+            refusal: None,
+            file_sent: false,
+            lines: Vec::new(),
+            status: None,
+        };
         let ready = os::readable(child.sock.as_raw_fd(), READY_TIMEOUT)
             && matches!(os::recv_with_fds(child.sock.as_raw_fd(), 0), Ok((d, _)) if d == b"READY");
         if !ready {
-            report.status = Some(self.wait(child.pid)?);
+            // Mort, muet ou message inattendu : arret sans condition ; le statut reel est garde par le faucheur.
+            report.status = Some(self.kill(child.pid)?);
             report.refusal = Some(Refusal::DiedBeforeReady(report.status.clone().unwrap_or_default()));
             report.lines = read_lines(&mut child.out, |_| false);
             return Ok(report);
         }
-        // Le confinement est irreversible : constate ici, il vaut pour toute la suite.
-        let proof = sandbox::is_confined(child.pid);
-        if proof != Some(true) && !trust_without_proof {
+        if let Some(pause) = self.pause_before_proof {
+            std::thread::sleep(pause);
+        }
+        // Le confinement est irreversible : constate ici, il vaut pour toute la suite. Le PID reste reserve (le
+        // faucheur n'attend pas ses fils de lui-meme), et seul ce fils tient l'autre bout de la socket.
+        let proof = sandbox::prove(child.pid, self.reaper, role);
+        report.proof_result = Some(proof.clone());
+        if proof != sandbox::Proof::Confined && !trust_without_proof {
             report.refusal = Some(Refusal::ConfinementNotProven(proof));
             report.status = Some(self.kill(child.pid)?);
             report.lines = read_lines(&mut child.out, |_| false);
             return Ok(report);
         }
-        report.proof = Some(start.elapsed());
+        if proof == sandbox::Proof::Confined {
+            report.proof = Some(start.elapsed());
+        }
         let media = File::open(&targets.media).map_err(|e| format!("media : {e}"))?;
         let mut fds = vec![media.as_raw_fd()];
         fds.extend(extra);
-        os::send_with_fds(child.sock.as_raw_fd(), targets.go(victim).as_bytes(), &fds)?;
+        if let Err(e) = os::send_with_fds(child.sock.as_raw_fd(), targets.go(victim).as_bytes(), &fds) {
+            report.refusal = Some(Refusal::SendFailed(e));
+            report.status = Some(self.kill(child.pid)?);
+            return Ok(report);
+        }
         report.file_sent = true;
         drop(media);
         drop(child.sock);
         let stubborn = fault == "stubborn";
         report.lines = read_lines(&mut child.out, |l| stubborn && l == "OBSTINE");
         if !stubborn {
-            report.status = Some(self.wait(child.pid)?);
+            let (status, peak) = self.wait_with_peak(child.pid)?;
+            report.status = Some(status);
+            report.peak_mib = peak;
         }
         Ok(report)
     }
+}
+
+/// Dossier personnel, meme sous un environnement vide (principal de l'essai CM7).
+fn home_dir() -> Result<String, String> {
+    if let Ok(home) = std::env::var("HOME") {
+        return Ok(home);
+    }
+    // SAFETY : getpwuid rend une structure statique, lue aussitot.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return Err("dossier personnel introuvable".into());
+        }
+        Ok(std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned())
+    }
+}
+
+/// `<statut> <pic>` -> (statut lisible, pic en Mio).
+fn parse_end(raw: &str) -> (String, Option<f64>) {
+    let mut words = raw.split(' ');
+    let status = status_text(words.next().unwrap_or(""));
+    let peak = words.next().and_then(|p| p.parse::<f64>().ok()).map(|b| b / 1048576.0);
+    (status, peak)
 }
 
 fn status_text(raw: &str) -> String {

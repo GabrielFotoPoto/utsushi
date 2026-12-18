@@ -8,7 +8,8 @@ extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
     fn sandbox_free_error(errorbuf: *mut c_char);
     /// SPI exportee par libsystem_sandbox, absente des en-tetes publics : avec une operation nulle et le filtre 0,
-    /// rend 1 si le processus `pid` est confine, 0 sinon.
+    /// rend 1 si le processus `pid` est confine, 0 sinon ; avec une operation et un filtre, 1 si elle est refusee.
+    /// Attention : rend aussi 1 pour un PID qui n'existe pas (constate) ; voir `prove`.
     fn sandbox_check(pid: libc::pid_t, operation: *const c_char, filter: c_int, ...) -> c_int;
 }
 
@@ -46,37 +47,29 @@ fn quote(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Profil du role, en refus par defaut. Chaque regle est necessaire sur ce Mac (`profil.sh`) :
-/// - `process-exec` du seul executable du fils : le lanceur s'execute en fils une fois confine ; le fils ne peut ni
-///   `fork` ni `posix_spawn`, et se re-executer ne lui donne aucun droit de plus ;
-/// - lecture du repertoire `/` et des sysctl `hw.p*` : sans elles, le demarrage du programme echoue (abandon) ;
-///   le nom exact de la sysctl n'apparait pas dans `sysctl -a` ;
-/// - pour le decodage, les quatre regles du spike M.2 (VideoToolbox, IOSurface) ;
-/// - pour l'audio, la lecture de `/System/Library` (composants AudioToolbox) et le service d'enregistrement des
-///   composants audio (`com.apple.audio.AudioComponentRegistrar`).
+/// Profil du role, en refus par defaut, applique par le fils lui-meme avant toute donnee. Aucune execution permise
+/// (un fils ne peut pas se re-executer pour perdre sa limite memoire). Chaque regle est necessaire sur ce Mac, et
+/// les variantes plus etroites essayees ne suffisent pas (`profil.sh`, RAPPORT.md) :
+/// - analyse : rien ;
+/// - decodage : lecture des greffons video du systeme (`/System/Library/Video/Plug-Ins`), metadonnees du dossier de
+///   l'executable, service `com.apple.coremedia.videodecoder`, classe IOKit `IOSurfaceRootUserClient` ;
+/// - audio : lecture de `/System/Library/Components` et `/System/Library/Frameworks` (composants AudioToolbox),
+///   service `com.apple.audio.AudioComponentRegistrar`.
 pub fn profile(role: Role, exe: &str) -> String {
-    let exe_q = quote(exe);
-    let common = format!(
-        r#"(version 1)
-(deny default)
-(allow process-exec (literal "{exe_q}"))
-(allow file-read-data (literal "/"))
-(allow sysctl-read (sysctl-name-prefix "hw.p"))
-"#
-    );
+    let common = "(version 1)\n(deny default)\n";
     match role {
-        Role::Analyze => common,
+        Role::Analyze => common.to_string(),
         Role::Audio => format!(
-            r#"{common}(allow file-read-data file-read-metadata (subpath "/System/Library"))
-(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))
+            r#"{common}(allow file-read-data file-read-metadata (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks"))
+(allow mach-lookup (global-name "{AUDIO_SERVICE}"))
 "#
         ),
         Role::Decode => {
             let dir = quote(std::path::Path::new(exe).parent().and_then(|p| p.to_str()).unwrap_or("/"));
             format!(
-                r#"{common}(allow file-read-data (subpath "/System/Library"))
+                r#"{common}(allow file-read-data (subpath "/System/Library/Video/Plug-Ins"))
 (allow file-read-metadata (literal "{dir}"))
-(allow mach-lookup (global-name "com.apple.coremedia.videodecoder"))
+(allow mach-lookup (global-name "{VIDEO_SERVICE}"))
 (allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))
 "#
             )
@@ -115,6 +108,66 @@ pub fn is_confined(pid: libc::pid_t) -> Option<bool> {
     }
 }
 
+/// Le profil de `pid` refuse-t-il la recherche du service Mach `name` ? (filtre `SANDBOX_FILTER_GLOBAL_NAME`,
+/// sans journalisation du refus).
+fn denies_service(pid: libc::pid_t, name: &str) -> Option<bool> {
+    const GLOBAL_NAME: c_int = 2;
+    const NO_REPORT: c_int = 0x4000_0000;
+    let op = CString::new("mach-lookup").unwrap();
+    let name = CString::new(name).unwrap();
+    // SAFETY : chaines C valides pendant l'appel ; argument variadique conforme au filtre.
+    match unsafe { sandbox_check(pid, op.as_ptr(), GLOBAL_NAME | NO_REPORT, name.as_ptr()) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+const VIDEO_SERVICE: &str = "com.apple.coremedia.videodecoder";
+const AUDIO_SERVICE: &str = "com.apple.audio.AudioComponentRegistrar";
+
+/// Signature du profil du role : les services media qu'il permet et ceux qu'il refuse.
+fn signature_matches(pid: libc::pid_t, role: Role) -> bool {
+    let (video, audio) = (denies_service(pid, VIDEO_SERVICE), denies_service(pid, AUDIO_SERVICE));
+    match role {
+        Role::Analyze => video == Some(true) && audio == Some(true),
+        Role::Decode => video == Some(false) && audio == Some(true),
+        Role::Audio => video == Some(true) && audio == Some(false),
+    }
+}
+
+/// Resultat de la preuve du confinement d'un fils.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    Confined,
+    NotConfined,
+    /// Confine, mais pas par le profil de son role.
+    WrongProfile,
+    /// Plus vivant (ou pas l'enfant attendu) au moment du constat : la reponse du systeme ne prouve rien.
+    NotAlive,
+    Unknown,
+}
+
+/// Preuve par le systeme, liee au bon processus : `pid` doit etre vivant et enfant de `parent` avant et apres le
+/// constat. Tant que le faucheur ne l'a pas attendu, ce PID ne peut pas etre reutilise ; `sandbox_check` repond 1
+/// pour un PID inexistant, d'ou les deux controles. Le profil est reconnu a sa signature (services media).
+pub fn prove(pid: libc::pid_t, parent: libc::pid_t, role: Role) -> Proof {
+    if !crate::os::alive_child_of(pid, parent) {
+        return Proof::NotAlive;
+    }
+    let confined = is_confined(pid);
+    let signature = confined == Some(true) && signature_matches(pid, role);
+    if !crate::os::alive_child_of(pid, parent) {
+        return Proof::NotAlive;
+    }
+    match (confined, signature) {
+        (Some(true), true) => Proof::Confined,
+        (Some(true), false) => Proof::WrongProfile,
+        (Some(false), _) => Proof::NotConfined,
+        _ => Proof::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,13 +175,13 @@ mod tests {
     const EXE: &str = "/chemin/utsushi-spike-m1";
 
     #[test]
-    fn every_profile_denies_by_default_and_allows_only_its_own_executable() {
+    fn every_profile_denies_by_default_and_allows_no_execution() {
         for role in [Role::Analyze, Role::Decode, Role::Audio] {
             let p = profile(role, EXE);
             assert!(p.starts_with("(version 1)\n(deny default)\n"), "{p}");
-            assert!(p.contains(r#"(allow process-exec (literal "/chemin/utsushi-spike-m1"))"#));
-            assert_eq!(p.matches("process-exec").count(), 1);
-            for broad in ["(allow file-read*)", "(allow mach-lookup)", "network", "file-write", "process-fork"] {
+            for broad in
+                ["process-exec", "(allow file-read*)", "(allow mach-lookup)", "network", "file-write", "process-fork"]
+            {
                 assert!(!p.contains(broad), "{} : {broad}", role.name());
             }
         }
@@ -143,12 +196,12 @@ mod tests {
         let sound = "com.apple.audio.AudioComponentRegistrar";
         assert!(decode.contains(video) && decode.contains(surface) && !decode.contains(sound));
         assert!(audio.contains(sound) && !audio.contains(video) && !audio.contains(surface));
-        assert!(!analyze.contains("mach-lookup") && !analyze.contains("iokit") && !analyze.contains("/System/Library"));
+        assert_eq!(analyze, "(version 1)\n(deny default)\n", "l'analyse n'a aucune autorisation");
     }
 
     #[test]
     fn paths_are_quoted_so_they_cannot_close_the_rule() {
-        let p = profile(Role::Analyze, r#"/a"b\c"#);
+        let p = profile(Role::Decode, r#"/a"b\c/exe"#);
         assert!(p.contains(r#"(literal "/a\"b\\c")"#), "{p}");
     }
 

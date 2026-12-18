@@ -20,17 +20,18 @@ essai() {
         printf '%s\n' "$out" | grep -v hv_vmm | tail -15
         failures=$((failures + 1))
     fi
-    printf '%s\n' "$out" | grep -E 'lancement jusqu|-> |pire depassement' | sed 's/^/       /'
+    printf '%s\n' "$out" | grep -E 'lancement jusqu|-> |depassement median|resultats bruts' | sed 's/^/       /'
 }
 
-essai droits 47    # CM3, CM4, CM5 sur les trois roles, plus temoin non confine
-essai cm26 4       # fils non confine : constate par le systeme, tue, aucun descripteur transmis
-essai cm6 3        # profil refuse : lanceur arrete avant execve, code du fils jamais execute
-essai cm7 2        # principal tue : fils obstine et faucheur termines
-essai cm8 7        # limite memoire noyau : sous la limite termine, au-dela tue
-essai cm8-depassement 0  # allocations concurrentes : depassement avant l'arret (mesure, sans seuil)
-essai cm9 4        # un fils ne peut ni signaler ni inspecter un autre fils
-essai media 7      # VideoToolbox, IOSurface, AudioToolbox, memoire partagee, chacun a son role seulement
+essai droits 70    # CM3, CM4, CM5 et stockage CM9 sur les trois roles, plus temoin non confine
+essai cm26 7       # non confine, mauvais profil, fils mort avant le constat : rien transmis
+essai cm6 3        # profil refuse : fils arrete avant READY, aucune relance sans confinement
+essai cm7 2        # principal tue pendant une attente du faucheur : deux fils obstines et faucheur termines
+essai cm8 8        # limite memoire noyau : pic lu par le noyau, temoin sans limite
+essai cm8-depassement 0  # allocations concurrentes : depassement du pic noyau (mesure, resultats bruts)
+essai cm9 7        # un fils ne peut ni signaler, ni inspecter, ni lire le stockage d'un autre ; temoins
+essai reexec 1     # un fils ne peut pas se re-executer pour perdre sa limite memoire
+essai media 13     # chaque service media a son role seulement, memoire partagee pour tous
 essai lancement 0  # cout du lancement jusqu'a la preuve de confinement (mesure)
 
 echo "== necessite des regles"

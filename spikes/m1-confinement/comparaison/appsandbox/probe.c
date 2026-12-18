@@ -14,9 +14,13 @@ extern char **environ;
 extern int sandbox_check(pid_t, const char *, int, ...);
 static void r(const char *n, int ok, int e){ printf("%s %s %d\n", n, ok ? "PERMIS" : "REFUSE", e); }
 int main(int argc, char **argv) {
+  /* argv : fichier temporaire, port TCP, PID d'un autre processus, fichier hors du dossier temporaire. */
   const char *file = argv[1], *home = getenv("HOME_REEL");
-  printf("confine=%d\n", sandbox_check(getpid(), NULL, 0));
-  int fd = open(file, O_RDONLY); r("ouvrir-par-chemin", fd >= 0, errno);
+  /* Pret : le lanceur constate le confinement de l'exterieur, puis libere la sonde par un octet sur l'entree. */
+  printf("PRET\n"); fflush(stdout);
+  char go; if (read(0, &go, 1) != 1) return 9;
+  int fd = open(file, O_RDONLY); r("ouvrir-par-chemin-temporaire", fd >= 0, errno);
+  if (argc > 4) { int o = open(argv[4], O_RDONLY); r("ouvrir-par-chemin-hors-temporaire", o >= 0, errno); }
   char p[1024]; snprintf(p, sizeof p, "%s/Library/Preferences/.GlobalPreferences.plist", home ? home : "/Users");
   int h = open(p, O_RDONLY); r("fichier-personnel", h >= 0, errno);
   int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {sizeof a, AF_INET, htons(atoi(argv[2]))}; a.sin_addr.s_addr = inet_addr("127.0.0.1");

@@ -7,15 +7,22 @@ cd "$(dirname "$0")"
 W=$(mktemp -d "${TMPDIR:-/tmp}/utsushi-m1-comparaison.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 echo "== App Sandbox (entitlement com.apple.security.app-sandbox, signature ad hoc)"
+clang -O1 -o "$W/lance" appsandbox/lance.c || exit 1
 for p in probe nest; do
     clang -O1 -o "$W/$p" "appsandbox/$p.c" -Wl,-sectcreate,__TEXT,__info_plist,appsandbox/Info.plist || exit 1
     codesign -s - -f -i fr.utsushi.spike-m1.appsandbox --entitlements appsandbox/ent.plist "$W/$p" 2>/dev/null || exit 1
 done
 echo "test" > "$W/media.bin"
+# Fichier hors du dossier temporaire : dans ce dossier de comparaison (le depot), retire a la fin.
+echo "test" > "$PWD/hors-temporaire.bin"
 /bin/sleep 30 &
 victim=$!
 # Port 9 : aucun serveur ; un refus du confinement donne EPERM (1), une connexion permise ECONNREFUSED (61).
-HOME_REEL="$HOME" "$W/probe" "$W/media.bin" 9 "$victim"
+for i in 1 2 3; do
+    HOME_REEL="$HOME" "$W/lance" "$W/probe" "$W/media.bin" 9 "$victim" "$PWD/hors-temporaire.bin" > "$W/as.out"
+    [ "$i" -eq 1 ] && cat "$W/as.out" || head -1 "$W/as.out"
+done
+rm -f "$PWD/hors-temporaire.bin"
 kill "$victim"
 "$W/nest"
 echo "== Service XPC (dans une application, App Sandbox par entitlement)"

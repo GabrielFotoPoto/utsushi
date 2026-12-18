@@ -42,25 +42,10 @@ fn set_memory_limit(attr: &mut libc::posix_spawnattr_t, mb: i32) -> Result<(), S
 /// Lance `exe` avec `args`, environnement vide. `fds` : (descripteur du parent, numero dans le fils) ; tout autre
 /// descripteur est ferme (`POSIX_SPAWN_CLOEXEC_DEFAULT`).
 pub fn spawn(args: &[String], fds: &[(RawFd, RawFd)], memory_limit_mb: Option<i32>) -> Result<libc::pid_t, String> {
-    spawn_with(args, fds, memory_limit_mb, false)
+    spawn_with(args, fds, memory_limit_mb)
 }
 
-/// Remplace le processus courant (`POSIX_SPAWN_SETEXEC`) en gardant les attributs de lancement, dont la limite
-/// memoire : un `execve` simple ne la transmet pas (constate sur ce Mac). Ne rend la main qu'en cas d'echec.
-pub fn exec_with_limit(args: &[String], fds: &[RawFd], memory_limit_mb: Option<i32>) -> String {
-    let map: Vec<(RawFd, RawFd)> = fds.iter().map(|&f| (f, f)).collect();
-    match spawn_with(args, &map, memory_limit_mb, true) {
-        Ok(_) => "retour inattendu".into(),
-        Err(e) => e,
-    }
-}
-
-fn spawn_with(
-    args: &[String],
-    fds: &[(RawFd, RawFd)],
-    memory_limit_mb: Option<i32>,
-    setexec: bool,
-) -> Result<libc::pid_t, String> {
+fn spawn_with(args: &[String], fds: &[(RawFd, RawFd)], memory_limit_mb: Option<i32>) -> Result<libc::pid_t, String> {
     let path = CString::new(exe()).unwrap();
     let owned: Vec<CString> =
         std::iter::once(exe()).chain(args.iter().cloned()).map(|a| CString::new(a).unwrap()).collect();
@@ -76,11 +61,7 @@ fn spawn_with(
         check(libc::posix_spawnattr_init(&mut attr), "spawnattr_init")?;
         let prepared = (|| -> Result<(), String> {
             check(
-                libc::posix_spawnattr_setflags(
-                    &mut attr,
-                    (libc::POSIX_SPAWN_CLOEXEC_DEFAULT | if setexec { libc::POSIX_SPAWN_SETEXEC } else { 0 })
-                        as libc::c_short,
-                ),
+                libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short),
                 "setflags",
             )?;
             for &(from, to) in fds {
@@ -124,6 +105,27 @@ pub fn wait(pid: libc::pid_t) -> Result<c_int, String> {
 }
 
 /// Fils termine sans attendre : `Some(statut)` s'il a fini (et est alors attendu), `None` sinon.
+/// Le fils `pid` est-il termine ? Sans l'attendre : il reste a l'etat zombie, son PID reserve et ses compteurs lisibles.
+pub fn exited(pid: libc::pid_t) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY : structure de sortie possedee ; WNOWAIT laisse le fils a l'etat zombie.
+    let rc = unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+    };
+    rc == 0 && info.si_pid == pid
+}
+
+/// Maximum de l'empreinte physique atteint par `pid` sur toute sa vie, tenu par le noyau (`ri_lifetime_max_phys_footprint`).
+/// Lisible tant que le processus n'a pas ete attendu, zombie compris.
+pub fn lifetime_peak(pid: libc::pid_t) -> Option<u64> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY : structure de la taille attendue par RUSAGE_INFO_V4.
+    let rc =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+    (rc == 0).then_some(info.ri_lifetime_max_phys_footprint)
+}
+
+#[allow(dead_code)]
 pub fn try_wait(pid: libc::pid_t) -> Option<c_int> {
     let mut status = 0;
     // SAFETY : attente non bloquante d'un fils du processus courant.
@@ -194,7 +196,7 @@ pub fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> Result<(), Stri
 /// Recoit un message et au plus `max_fds` descripteurs. Un message tronque ou portant plus de descripteurs que
 /// prevu est refuse (les descripteurs recus sont alors fermes par `OwnedFd`).
 pub fn recv_with_fds(sock: RawFd, max_fds: usize) -> Result<(Vec<u8>, Vec<OwnedFd>), String> {
-    let mut data = vec![0u8; 256];
+    let mut data = vec![0u8; 4096];
     let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
     let space = unsafe { libc::CMSG_SPACE((8 * std::mem::size_of::<RawFd>()) as u32) } as usize;
     let mut control = vec![0u8; space];
@@ -235,6 +237,28 @@ pub fn recv_with_fds(sock: RawFd, max_fds: usize) -> Result<(Vec<u8>, Vec<OwnedF
     Ok((data, fds))
 }
 
+/// Le pair d'une socket en flux l'a-t-il fermee ? (lecture sans consommer, sans attendre)
+pub fn peer_closed(sock: RawFd) -> bool {
+    let mut byte = 0u8;
+    // SAFETY : tampon d'un octet ; MSG_PEEK ne consomme rien.
+    let n = unsafe { libc::recv(sock, (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    n == 0
+}
+
+/// `pid` est-il vivant (pas a l'etat zombie) et enfant de `parent` ?
+pub fn alive_child_of(pid: libc::pid_t, parent: libc::pid_t) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY : structure de la taille annoncee.
+    let n = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+    };
+    n == size
+        && info.pbi_pid as libc::pid_t == pid
+        && info.pbi_ppid as libc::pid_t == parent
+        && info.pbi_status != libc::SZOMB
+}
+
 /// Attend qu'un descripteur soit lisible, au plus `timeout`.
 pub fn readable(fd: RawFd, timeout: Duration) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -243,8 +267,10 @@ pub fn readable(fd: RawFd, timeout: Duration) -> bool {
 }
 
 /// Descripteurs ouverts du processus courant (0 a 255).
+/// Descripteurs ouverts, jusqu'a la limite du processus (`getdtablesize`).
 pub fn open_fds() -> Vec<RawFd> {
-    (0..256).filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1).collect()
+    let max = unsafe { libc::getdtablesize() };
+    (0..max).filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1).collect()
 }
 
 #[cfg(test)]

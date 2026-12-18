@@ -27,7 +27,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
       - run: |
-          for e in droits cm26 cm6 cm7 cm8 cm9 lancement; do
+          for e in droits cm26 cm6 cm7 cm8 cm9 reexec lancement; do
             echo "== $e"
             ./target/release/utsushi-spike-m1 essai "$e" || exit 1
           done
