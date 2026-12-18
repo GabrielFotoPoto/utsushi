@@ -62,6 +62,41 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 const DROP_WINDOW: Duration = Duration::from_millis(400);
 /// Sondage du débit vidéo (2.16, C74) : mis à jour chaque seconde tant que l'indicateur est actif.
 const BITRATE_POLL: Duration = Duration::from_secs(1);
+/// Délai de calme après le dernier changement de volume avant de l'écrire (écriture sobre, fermeture brutale).
+const VOLUME_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Default)]
+struct VolumeSaveSchedule {
+    due: Option<Duration>,
+}
+
+impl VolumeSaveSchedule {
+    fn note(&mut self, now: Duration) {
+        self.due = Some(now + VOLUME_SAVE_DELAY);
+    }
+
+    fn due(&self) -> Option<Duration> {
+        self.due
+    }
+
+    fn take_due(&mut self, now: Duration) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.due = None;
+    }
+}
+
+/// Retour à l'écran montré à l'ouverture quand un volume non par défaut a été restauré.
+fn startup_volume_osd(volume: i32) -> Option<OsdMessage> {
+    (volume != 100).then_some(OsdMessage::Volume { percent: volume.clamp(0, 100) })
+}
 
 /// Le thème intégré qui correspond au choix enregistré (C22).
 pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
@@ -270,6 +305,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 fn build(setup: Setup) -> Result<(), StartError> {
     let Setup { main, theme, table, decode_exe, analyze_exe, audio_exe, command, mut data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
+    let initial_volume = i32::from(data.preferences().volume);
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
     let video = VideoWindow::create(main_hwnd.0 as isize).map_err(|e| StartError::Window(e.to_string()))?;
@@ -302,6 +338,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         },
     )
     .map_err(|e| StartError::Engine(e.to_string()))?;
+    engine.send(EngineCommand::Volume(initial_volume));
 
     let smtc = Smtc::try_init(
         || {
@@ -326,8 +363,14 @@ fn build(setup: Setup) -> Result<(), StartError> {
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
+        volume_timer: Timer::default(),
+        volume_save: Cell::new(VolumeSaveSchedule::default()),
         bitrate_timer: Timer::default(),
-        model: RefCell::new(Model::new(table)),
+        model: RefCell::new({
+            let mut model = Model::new(table);
+            model.restore_volume(initial_volume);
+            model
+        }),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
         queue,
@@ -370,6 +413,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
     app.refresh();
     if let Some(path) = command.open {
         app.open_path(path);
+    }
+    if let Some(message) = startup_volume_osd(initial_volume) {
+        app.show_osd(message);
     }
     // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
     *app.instance.borrow_mut() = channel.and_then(|listener| serve_instance(listener, app.instance_closing.clone()));
@@ -447,6 +493,8 @@ struct App {
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
+    volume_timer: Timer,
+    volume_save: Cell<VolumeSaveSchedule>,
     /// Sondage du débit vidéo, une fois par seconde tant que l'indicateur est actif (2.16, C74).
     bitrate_timer: Timer,
     model: RefCell<Model>,
@@ -734,7 +782,10 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
-                Effect::Volume(percent) => self.send(EngineCommand::Volume(percent)),
+                Effect::Volume(percent) => {
+                    self.send(EngineCommand::Volume(percent));
+                    self.schedule_volume_save();
+                }
                 Effect::OpenDialog => self.open_dialog(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
@@ -1237,6 +1288,44 @@ impl App {
         }
     }
 
+    fn schedule_volume_save(&self) {
+        let mut schedule = self.volume_save.get();
+        schedule.note(self.now());
+        self.volume_save.set(schedule);
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        self.volume_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY, move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.tick_volume_save();
+            }
+        });
+    }
+
+    fn tick_volume_save(&self) {
+        let now = self.now();
+        let mut schedule = self.volume_save.get();
+        if schedule.take_due(now) {
+            self.volume_save.set(schedule);
+            self.flush_volume();
+        } else if let Some(due) = schedule.due() {
+            self.volume_save.set(schedule);
+            let delay = due.saturating_sub(now);
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+            self.volume_timer.start(TimerMode::SingleShot, delay, move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.tick_volume_save();
+                }
+            });
+        }
+    }
+
+    fn flush_volume(&self) {
+        let mut schedule = self.volume_save.get();
+        schedule.cancel();
+        self.volume_save.set(schedule);
+        let volume = self.model.borrow().volume();
+        let _ = self.data.borrow_mut().remember_volume(volume);
+    }
+
     /// Applique à la fenêtre et au moteur ce que les préférences en cours décident : thème et matrice de couleur.
     /// La langue est appliquée par le sous-lot 1.8 (le choix est déjà enregistré et affiché dans le panneau).
     fn apply_preferences(&self) {
@@ -1335,6 +1424,8 @@ impl App {
         main.set_remaining(model.remaining());
         main.set_rate(model.rate);
         main.set_requested_rate(model.requested_rate);
+        main.set_volume(model.volume());
+        main.set_muted(model.is_muted());
         main.set_goto_open(model.goto_open());
         main.set_goto_duration_text(format_time(duration).into());
         let goto_error = model.goto_error();
@@ -1360,6 +1451,8 @@ impl App {
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
             bar.set_duration_text(right_text.as_str().into());
+            bar.set_volume(model.volume());
+            bar.set_muted(model.is_muted());
             bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
             bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
         }
@@ -1793,6 +1886,7 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        self.flush_volume();
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
         // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
         self.instance_closing.store(true, Ordering::SeqCst);
@@ -2097,5 +2191,26 @@ mod tests {
         assert_eq!(code, 5);
         assert_eq!(failed_file, "utsushi-analyze-child.exe");
         assert_eq!(rollback_files, "utsushi.exe, utsushi-decode.exe");
+    }
+
+    #[test]
+    fn given_a_restored_volume_when_starting_then_osd_shows_it_except_default_100() {
+        assert_eq!(startup_volume_osd(40), Some(OsdMessage::Volume { percent: 40 }));
+        assert_eq!(startup_volume_osd(0), Some(OsdMessage::Volume { percent: 0 }));
+        assert_eq!(startup_volume_osd(100), None);
+    }
+
+    #[test]
+    fn given_rapid_volume_changes_then_save_waits_for_a_quiet_delay() {
+        let base = Duration::ZERO;
+        let mut schedule = VolumeSaveSchedule::default();
+        for i in 0..10u64 {
+            schedule.note(base + Duration::from_millis(i * 50));
+            assert!(!schedule.take_due(base + Duration::from_millis(i * 50 + 50)), "pas d'écriture pendant la rafale");
+        }
+        let due = base + Duration::from_millis(450) + VOLUME_SAVE_DELAY;
+        assert!(!schedule.take_due(due - Duration::from_millis(1)));
+        assert!(schedule.take_due(due), "écrit une fois le calme revenu");
+        assert!(!schedule.take_due(due + Duration::from_secs(1)), "pas de seconde écriture");
     }
 }

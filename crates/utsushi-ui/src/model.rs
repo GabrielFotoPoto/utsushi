@@ -229,7 +229,7 @@ pub struct Model {
     /// Le choix de l'action de fin est ouvert en ligne sous la barre, avec sa sélection (maquette 3d).
     end_choice_open: bool,
     end_choice_index: usize,
-    /// Volume de la session, en pour cent ; jamais enregistré d'un lancement à l'autre (2.13).
+    /// Volume de la session, en pour cent ; mémorisé dans les préférences à la fermeture ou après un court délai (2.13).
     volume: i32,
     /// Son coupé par la touche muet ; jamais enregistré d'un lancement à l'autre (2.13, #70).
     muted: bool,
@@ -319,6 +319,12 @@ impl Model {
     /// Volume courant, de 0 à 100 pour cent (2.13).
     pub fn volume(&self) -> i32 {
         self.volume
+    }
+
+    /// Restaure le volume mémorisé au démarrage, borné à [0, 100] ; le son n'est jamais restauré coupé.
+    pub fn restore_volume(&mut self, percent: i32) {
+        self.volume = percent.clamp(0, 100);
+        self.muted = false;
     }
 
     /// Son coupé par la touche muet (2.13, #70).
@@ -2177,6 +2183,27 @@ mod tests {
         assert_eq!(restored, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
         assert!(!m.is_muted());
         assert_eq!(m.volume(), 80);
+    }
+
+    #[test]
+    fn given_saved_volume_when_restored_then_it_is_kept_unmuted_and_mute_keeps_the_pre_mute_volume() {
+        let mut m = playing_model();
+        m.restore_volume(40);
+        assert_eq!(m.volume(), 40);
+        assert!(!m.is_muted(), "le muet n'est jamais mémorisé");
+        let saved = m.volume();
+
+        m.handle(key(KeyCode::Char('m')), t(1));
+        assert!(m.is_muted());
+        assert_eq!(m.volume(), saved, "le volume mémorisé reste celui d'avant la coupure");
+
+        let mut reopened = playing_model();
+        reopened.restore_volume(saved);
+        assert_eq!((reopened.volume(), reopened.is_muted()), (40, false));
+        reopened.restore_volume(-5);
+        assert_eq!(reopened.volume(), 0);
+        reopened.restore_volume(250);
+        assert_eq!(reopened.volume(), 100);
     }
 
     #[test]

@@ -697,13 +697,14 @@ impl Worker {
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
         let mut audio = if has_audio_track {
-            match AudioThread::spawn(
+            match AudioThread::spawn_with_volume(
                 std::sync::Arc::clone(&self.supervisor),
                 self.config.audio_exe.clone(),
                 self.config.timeouts,
                 &analysis.file,
                 0,
                 false,
+                self.volume,
             ) {
                 Ok(driver) => Some(driver),
                 Err(kind) => {
