@@ -26,13 +26,16 @@ B=target/release/utsushi-spike-m2
 $B gen media/h264-720p30.m2v --frames 120                 # vidéo de test (encodeur VideoToolbox du système)
 $B check media/h264-720p30.m2v                            # décodage dans le processus, contrôle CPU (référence)
 $B play media/h264-720p30.m2v --check-confinement         # fils confiné, affichage Metal, contrôle du confinement
-./scenarios.sh                                            # les 22 essais du rapport
+./scenarios.sh                                            # les 29 essais du rapport
+./profil.sh                                               # necessite de chaque regle du profil Seatbelt
+./mesures.sh                                              # debits et service de decodage d'Apple
 ```
 
-Options de `play` : `--no-sandbox`, `--pool N` (surfaces en vol, défaut 4), `--cpu` (relecture CPU au lieu de Metal),
-`--no-verify`, `--check-confinement`, `--probe-lookup`, `--try-write`, `--pause-at N`, `--fault KIND` (`size`,
-`planes`, `format`, `huge`, `stride`, `not-surface`, `flood`, `reannounce`, `rewrite`), `--hold`, `--then-normal`,
-`--intruder`, `--overlap-at N --overlap-mode reference|witness|concurrent`, `--profile SBPL` (découverte du profil).
+Options de `play` : `--no-sandbox`, `--pool N` (surfaces en vol, de 2 à 16, défaut 4), `--cpu` (conversion CPU au lieu
+de Metal), `--no-verify`, `--check-confinement`, `--probe-lookup`, `--try-write`, `--pause-at N`, `--fault KIND`
+(`size`, `planes`, `format`, `lie-format`, `planar`, `huge`, `stride`, `alloc`, `overlap-planes`, `not-surface`,
+`flood`, `reannounce`, `sequence`, `rewrite`), `--hold`, `--then-normal`, `--intruder`, `--late-intruder`,
+`--overlap-at N --overlap-mode reference|witness|split`, `--profile SBPL`. `profile` affiche le profil compilé.
 
 Les vidéos sont **générées** à partir d'un motif synthétique (`src/pattern.rs`) ; `media/` n'est pas suivi par git.
 Le format `.m2v` du spike (paramètres SPS/PPS puis échantillons AVCC, `src/codec.rs`) évite tout démultiplexeur : le

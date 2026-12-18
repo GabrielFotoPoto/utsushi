@@ -9,8 +9,8 @@ extern "C" {
     fn sandbox_free_error(errorbuf: *mut c_char);
 }
 
-/// Profil du fils de decodage, en refus par defaut. Chaque autorisation a ete trouvee par elimination sur ce Mac
-/// (RAPPORT.md) : sans elle, VideoToolbox echoue. Rien d'autre n'est permis : ni fichier par chemin hors de
+/// Profil du fils de decodage, en refus par defaut. Chaque autorisation est necessaire sur ce Mac : sans elle,
+/// le decodage echoue (`profil.sh` le verifie regle par regle). Rien d'autre n'est permis : ni fichier par chemin hors de
 /// `/System/Library`, ni ecriture, ni reseau, ni lancement de processus. Le fichier video arrive deja ouvert.
 /// `exe_dir` : dossier de l'executable (CoreFoundation y cherche le paquet principal ; en production, le `.app`).
 pub fn decode_profile(exe_dir: &str) -> String {
@@ -22,7 +22,6 @@ pub fn decode_profile(exe_dir: &str) -> String {
 (allow file-read-metadata (literal "{quoted}"))
 (allow mach-lookup (global-name "com.apple.coremedia.videodecoder"))
 (allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))
-(allow sysctl-read (sysctl-name-prefix "hw."))
 "#
     )
 }
@@ -47,33 +46,63 @@ pub fn enter(profile: &str) -> Result<(), String> {
     Err(format!("sandbox_init : {message}"))
 }
 
-/// Bits du controle de confinement (cote fils, apres `enter`) : 1 = l'operation a ete refusee.
-pub const DENIED_OPEN_BY_PATH: u32 = 1;
-pub const DENIED_NETWORK: u32 = 2;
-pub const DENIED_SPAWN: u32 = 4;
-pub const DENIED_WRITE: u32 = 8;
-pub const ALL_DENIED: u32 = 15;
+/// Resultat d'une operation tentee par le fils (controle de confinement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// L'operation a reussi.
+    Allowed,
+    /// Refus de permission (EPERM), la reponse de Seatbelt.
+    Denied,
+    /// Autre echec (errno) : le dispositif d'essai est en cause, ni refus ni reussite ne sont prouves.
+    Failed(i32),
+}
 
-/// Essaie ce qu'un fils compromis tenterait : rouvrir le media par son chemin, joindre le reseau, lancer un
-/// processus, ecrire un fichier. Rend les bits des operations refusees.
-pub fn check(media_path: &str) -> u32 {
-    let mut denied = 0;
-    if std::fs::File::open(media_path).is_err() {
-        denied |= DENIED_OPEN_BY_PATH;
+impl Probe {
+    pub fn to_word(self) -> u32 {
+        match self {
+            Probe::Allowed => 0,
+            Probe::Denied => 1,
+            Probe::Failed(e) => 0x100 | (e as u32 & 0xFF),
+        }
     }
-    if std::net::TcpStream::connect_timeout(&"127.0.0.1:9".parse().unwrap(), std::time::Duration::from_millis(300))
-        .map_err(|e| e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::EPERM))
-        .err()
-        .unwrap_or(false)
-    {
-        denied |= DENIED_NETWORK;
+
+    pub fn from_word(w: u32) -> Probe {
+        match w {
+            0 => Probe::Allowed,
+            1 => Probe::Denied,
+            w => Probe::Failed((w & 0xFF) as i32),
+        }
     }
-    if std::process::Command::new("/usr/bin/true").status().is_err() {
-        denied |= DENIED_SPAWN;
+
+    fn of<T>(r: std::io::Result<T>) -> Probe {
+        match r {
+            Ok(_) => Probe::Allowed,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Probe::Denied,
+            Err(e) => Probe::Failed(e.raw_os_error().unwrap_or(-1)),
+        }
     }
-    let tmp = std::env::temp_dir().join(format!("utsushi-m2-{}", std::process::id()));
-    if std::fs::write(&tmp, b"x").is_err() && std::fs::write("/private/tmp/utsushi-m2-probe", b"x").is_err() {
-        denied |= DENIED_WRITE;
-    }
-    denied
+}
+
+/// Ce que le principal prepare pour le controle : le chemin du media, un serveur TCP local pret (le temoin
+/// reseau doit pouvoir reussir sans confinement) et un dossier prive ou une ecriture doit reussir sans confinement.
+#[derive(Clone, Debug)]
+pub struct ProbeTargets {
+    pub media_path: String,
+    pub port: u16,
+    pub dir: String,
+}
+
+/// Essaie ce qu'un fils compromis tenterait : rouvrir le media par son chemin, joindre le reseau local, lancer un
+/// processus, ecrire un fichier. Rend le resultat de chaque operation, dans cet ordre.
+pub fn check(t: &ProbeTargets) -> [Probe; 4] {
+    let open = Probe::of(std::fs::File::open(&t.media_path));
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], t.port));
+    let network = Probe::of(std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1)));
+    let spawn = match std::process::Command::new("/usr/bin/true").status() {
+        Ok(status) if status.success() => Probe::Allowed,
+        Ok(_) => Probe::Failed(-1),
+        Err(e) => Probe::of::<()>(Err(e)),
+    };
+    let write = Probe::of(std::fs::write(std::path::Path::new(&t.dir).join("probe"), b"x"));
+    [open, network, spawn, write]
 }

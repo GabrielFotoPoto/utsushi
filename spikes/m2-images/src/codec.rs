@@ -35,6 +35,8 @@ const MAX_FRAMES: u32 = 100_000;
 const MAX_SAMPLE: u32 = 16 << 20;
 const MAX_PARAMETER_SET: u16 = 1024;
 const MAX_SIDE: u32 = 8192;
+/// Plafond cumule des echantillons charges en memoire.
+const MAX_TOTAL: usize = 512 << 20;
 
 /// Une video H.264 : parametres et echantillons AVCC (longueurs sur 4 octets), sans reordonnancement.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,6 +47,49 @@ pub struct Stream {
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
     pub frames: Vec<Vec<u8>>,
+}
+
+/// En-tete d'un fichier : ce que le principal en lit (dimensions, cadence, nombre d'images), sans charger les
+/// echantillons. Lu par `pread` sur le descripteur meme qui sera transmis au fils (sa position ne change pas).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Header {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames: u32,
+}
+
+impl Header {
+    /// Taille maximale de l'en-tete (magie, dimensions, deux jeux de parametres bornes, nombre d'images).
+    const MAX_LEN: usize = 6 + 12 + 2 * (2 + MAX_PARAMETER_SET as usize) + 4;
+
+    pub fn read_at_start(file: &std::fs::File) -> Result<Header, String> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0u8; Self::MAX_LEN];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            match file.read_at(&mut bytes[filled..], filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("en-tete : {e}")),
+            }
+        }
+        bytes.truncate(filled);
+        Header::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Header, String> {
+        let mut input = bytes;
+        let mut stream = Stream::read_header(&mut input)?;
+        let mut count = [0u8; 4];
+        input.read_exact(&mut count).map_err(|e| format!("en-tete : {e}"))?;
+        let frames = u32::from_le_bytes(count);
+        if frames > MAX_FRAMES {
+            return Err("trop d'images".into());
+        }
+        stream.frames.clear();
+        Ok(Header { width: stream.width, height: stream.height, fps: stream.fps, frames })
+    }
 }
 
 impl Stream {
@@ -65,7 +110,8 @@ impl Stream {
         Ok(())
     }
 
-    pub fn read_from(input: &mut impl Read) -> Result<Stream, String> {
+    /// Lit l'en-tete jusqu'aux jeux de parametres inclus (le nombre d'images suit).
+    fn read_header(input: &mut impl Read) -> Result<Stream, String> {
         let mut magic = [0u8; 6];
         input.read_exact(&mut magic).map_err(|e| format!("en-tete : {e}"))?;
         if &magic != MAGIC {
@@ -92,23 +138,39 @@ impl Stream {
             input.read_exact(&mut set).map_err(|e| format!("lecture : {e}"))?;
             sets.push(set);
         }
+        let pps = sets.pop().unwrap_or_default();
+        let sps = sets.pop().unwrap_or_default();
+        Ok(Stream { width, height, fps, sps, pps, frames: Vec::new() })
+    }
+
+    pub fn read_from(input: &mut impl Read) -> Result<Stream, String> {
+        let mut stream = Stream::read_header(input)?;
+        let u32_ = |input: &mut dyn Read| -> Result<u32, String> {
+            let mut b = [0u8; 4];
+            input.read_exact(&mut b).map_err(|e| format!("lecture : {e}"))?;
+            Ok(u32::from_le_bytes(b))
+        };
         let count = u32_(input)?;
         if count > MAX_FRAMES {
             return Err("trop d'images".into());
         }
         let mut frames = Vec::with_capacity(count as usize);
+        let mut total = 0usize;
         for _ in 0..count {
             let len = u32_(input)?;
             if len == 0 || len > MAX_SAMPLE {
                 return Err("echantillon hors bornes".into());
             }
+            total += len as usize;
+            if total > MAX_TOTAL {
+                return Err("fichier trop volumineux".into());
+            }
             let mut f = vec![0; len as usize];
             input.read_exact(&mut f).map_err(|e| format!("lecture : {e}"))?;
             frames.push(f);
         }
-        let pps = sets.pop().unwrap_or_default();
-        let sps = sets.pop().unwrap_or_default();
-        Ok(Stream { width, height, fps, sps, pps, frames })
+        stream.frames = frames;
+        Ok(stream)
     }
 }
 
@@ -526,5 +588,15 @@ mod tests {
         truncated.truncate(bytes.len() - 2);
         assert!(Stream::read_from(&mut truncated.as_slice()).is_err());
         assert!(Stream::read_from(&mut &b"XXXX"[..]).is_err());
+    }
+
+    #[test]
+    fn given_a_stream_when_only_its_header_is_parsed_then_samples_are_not_needed() {
+        let s = Stream { width: 64, height: 32, fps: 30, sps: vec![1], pps: vec![4], frames: vec![vec![9; 10]; 3] };
+        let mut bytes = Vec::new();
+        s.write_to(&mut bytes).unwrap();
+        let header_len = 6 + 12 + 3 + 3 + 4;
+        assert_eq!(Header::parse(&bytes[..header_len]), Ok(Header { width: 64, height: 32, fps: 30, frames: 3 }));
+        assert!(Header::parse(&bytes[..header_len - 1]).is_err());
     }
 }

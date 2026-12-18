@@ -82,6 +82,7 @@ fn play_options(args: &[String]) -> Result<parent::Options, String> {
         pause_at: arg_value(args, "--pause-at").map(|v| v.parse().map_err(|_| "--pause-at")).transpose()?,
         overlap_at: arg_value(args, "--overlap-at").map(|v| v.parse().map_err(|_| "--overlap-at")).transpose()?,
         intruder: flag(args, "--intruder"),
+        late_intruder: flag(args, "--late-intruder"),
         profile: arg_value(args, "--profile"),
         check_confinement: flag(args, "--check-confinement"),
         hold: flag(args, "--hold"),
@@ -89,36 +90,81 @@ fn play_options(args: &[String]) -> Result<parent::Options, String> {
     })
 }
 
+/// Session saine et complete : aucun refus, chaque image affichee et conforme (si la verification est active).
+fn complete(outcome: &parent::Outcome, verify: bool) -> Result<(), String> {
+    if let Some(r) = &outcome.rejection {
+        return Err(format!("session refusee : {r:?}"));
+    }
+    if outcome.shown != outcome.frames {
+        return Err(format!("{} images affichees sur {}", outcome.shown, outcome.frames));
+    }
+    if verify && (outcome.conforming != outcome.frames || !outcome.mismatched.is_empty()) {
+        return Err(format!("{} images conformes sur {}", outcome.conforming, outcome.frames));
+    }
+    if outcome.pause.is_some() && outcome.pause_stable != Some(true) {
+        return Err("pause : redessin, liberation ou reutilisation non conformes".into());
+    }
+    Ok(())
+}
+
+/// Le controle de confinement doit tout refuser au fils confine, et tout lui permettre sans confinement.
+fn confinement_holds(outcome: &parent::Outcome, options: &parent::Options) -> Result<(), String> {
+    if !options.check_confinement {
+        return Ok(());
+    }
+    let confined = options.confine;
+    let Some(probes) = outcome.confinement else { return Err("controle de confinement demande mais absent".into()) };
+    let expected = if confined { sandbox::Probe::Denied } else { sandbox::Probe::Allowed };
+    if probes.iter().all(|p| *p == expected) {
+        Ok(())
+    } else {
+        Err(format!("controle de confinement : {probes:?}, attendu {expected:?} partout"))
+    }
+}
+
 /// `play <fichier> [options]` : principal (voir README.md).
 fn play(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("play : fichier attendu")?;
     let options = play_options(args)?;
+    let verify = !flag(args, "--no-verify");
     let outcome = if flag(args, "--cpu") {
         parent::play(path, &options, &mut parent::CpuCheck::new())?
     } else {
-        let mut display = gpu::MetalDisplay::new(!flag(args, "--no-verify"))?;
+        let mut display = gpu::MetalDisplay::new(verify)?;
         println!("GPU : {}", display.adapter_name);
         let outcome = parent::play(path, &options, &mut display)?;
         if flag(args, "--then-normal") {
-            // Le meme principal (meme peripherique, meme affichage) relit le fichier avec un fils sain.
+            // Refus attendu, fils encore vivant et tue par le principal ; puis le meme principal (meme
+            // peripherique, meme affichage) relit tout le fichier avec un fils sain.
             println!("{outcome:#?}");
+            if outcome.rejection.is_none() {
+                return Err("aucun refus".into());
+            }
+            if !outcome.child_killed {
+                return Err("le fils n'a pas ete tue par le principal".into());
+            }
             let normal = parent::Options { fault: None, hold: false, ..options.clone() };
             let after = parent::play(path, &normal, &mut display)?;
-            println!("apres refus, nouvelle session : {} images conformes sur {}", after.conforming, after.shown);
-            if after.conforming != after.shown || after.shown == 0 {
-                return Err("principal inutilisable apres le refus".into());
-            }
-            return if outcome.rejection.is_some() { Ok(()) } else { Err("aucun refus".into()) };
+            println!("apres refus, nouvelle session : {} images conformes sur {}", after.conforming, after.frames);
+            confinement_holds(&after, &normal)?;
+            return complete(&after, verify).map_err(|e| format!("principal inutilisable apres le refus : {e}"));
         }
         outcome
     };
     println!("{outcome:#?}");
-    if outcome.confinement_denied.is_some_and(|d| d != sandbox::ALL_DENIED) {
-        return Err("le fils confine a pu faire une operation interdite".into());
-    }
-    if outcome.rejection.is_some() || !outcome.mismatched.is_empty() {
-        return Err("session refusee ou non conforme".into());
-    }
+    confinement_holds(&outcome, &options)?;
+    complete(&outcome, verify)
+}
+
+/// Dossier de l'executable (CoreFoundation y cherche le paquet principal ; en production, le `.app`).
+fn exe_dir() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("exe : {e}"))?;
+    Ok(exe.parent().ok_or("dossier de l'executable")?.to_string_lossy().into_owned())
+}
+
+/// `profile` : affiche le profil Seatbelt compile du fils (profil.sh l'ampute regle par regle).
+fn profile() -> Result<(), String> {
+    print!("{}", sandbox::decode_profile(&exe_dir()?));
     Ok(())
 }
 
@@ -128,21 +174,39 @@ fn child(args: &[String]) -> Result<(), String> {
         None => child::Fault::None,
         Some(f) => child::Fault::parse(&f).ok_or("--fault inconnu")?,
     };
-    // `--profile` (decouverte du profil, RAPPORT.md) remplace le profil compile.
-    let exe = std::env::current_exe().map_err(|e| format!("exe : {e}"))?;
-    let exe_dir = exe.parent().ok_or("dossier de l'executable")?.to_string_lossy().into_owned();
-    let profile = arg_value(args, "--profile").unwrap_or_else(|| sandbox::decode_profile(&exe_dir));
-    let check = arg_value(args, "--check-confinement");
-    child::run(&rendezvous, !flag(args, "--no-sandbox"), &profile, check.as_deref(), fault)
+    // `--profile` (decouverte du profil, profil.sh) remplace le profil compile.
+    let profile = match arg_value(args, "--profile") {
+        Some(p) => p,
+        None => sandbox::decode_profile(&exe_dir()?),
+    };
+    let probes = match arg_value(args, "--check-confinement") {
+        None => None,
+        Some(media_path) => Some(sandbox::ProbeTargets {
+            media_path,
+            port: arg_value(args, "--probe-port").and_then(|p| p.parse().ok()).ok_or("--probe-port attendu")?,
+            dir: arg_value(args, "--probe-dir").ok_or("--probe-dir attendu")?,
+        }),
+    };
+    child::run(&rendezvous, !flag(args, "--no-sandbox"), &profile, probes, fault)
 }
 
-/// `probe-lookup <id>` : code 0 si la surface est introuvable par son identifiant, 3 si elle est trouvee.
+/// `probe-lookup <id>` : code 10 si la surface est introuvable par son identifiant, 11 si elle est trouvee, 2 si
+/// l'identifiant est invalide. Codes distincts du succes et de l'echec generiques, pour qu'aucune autre sortie ne
+/// passe pour un resultat.
 fn probe_lookup(args: &[String]) -> ExitCode {
-    let id: u32 = args.first().and_then(|v| v.parse().ok()).unwrap_or(0);
-    if surface::lookup_global(id).is_some() {
-        ExitCode::from(3)
-    } else {
-        ExitCode::SUCCESS
+    let Some(id) = args.first().and_then(|v| v.parse::<u32>().ok()) else { return ExitCode::from(2) };
+    ExitCode::from(if surface::lookup_global(id).is_some() { 11 } else { 10 })
+}
+
+/// `intrude <nom>` : code 10 si le rendez-vous est introuvable, 11 si le bonjour a ete envoye.
+fn intrude(args: &[String]) -> ExitCode {
+    match parent::intrude(args.first().map(String::as_str).unwrap_or("")) {
+        Ok(true) => ExitCode::from(11),
+        Ok(false) => ExitCode::from(10),
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -154,8 +218,9 @@ fn main() -> ExitCode {
         "check" => check(rest),
         "play" => play(rest),
         "child" => child(rest),
-        "intrude" => parent::intrude(rest.first().map(String::as_str).unwrap_or("")),
+        "intrude" => return intrude(rest),
         "probe-lookup" => return probe_lookup(rest),
+        "profile" => profile(),
         _ => Err("usage : gen | check (voir README.md)".into()),
     };
     match result {

@@ -68,7 +68,7 @@ pub fn fill_nv12(
     }
 }
 
-/// Remplit des plans NV12 avec le motif temoin uniforme.
+/// Remplit des plans NV12 avec le motif temoin uniforme (`height` lignes de luminance, la moitie de chrominance).
 pub fn fill_witness(height: usize, luma: &mut [u8], luma_stride: usize, chroma: &mut [u8], chroma_stride: usize) {
     for row in luma.chunks_mut(luma_stride).take(height) {
         row.fill(WITNESS.0);
@@ -98,6 +98,51 @@ fn close(a: (i32, i32, i32), b: (i32, i32, i32), tolerance: i32) -> bool {
     (a.0 - b.0).abs() <= tolerance && (a.1 - b.1).abs() <= tolerance && (a.2 - b.2).abs() <= tolerance
 }
 
+/// Image RGBA8 relue a la sortie de la commande d'affichage (4 octets par pixel, lignes jointives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn pixel(&self, x: usize, y: usize) -> (i32, i32, i32) {
+        let i = (y * self.width + x) * 4;
+        (self.rgba[i] as i32, self.rgba[i + 1] as i32, self.rgba[i + 2] as i32)
+    }
+
+    /// Conversion CPU de plans NV12 (affichage de controle sans GPU), meme formule que le shader.
+    pub fn from_nv12(width: usize, height: usize, luma: &[u8], ls: usize, chroma: &[u8], cs: usize) -> Image {
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let c = (y / 2) * cs + (x / 2) * 2;
+                let (r, g, b) = to_rgb((luma[y * ls + x], chroma[c], chroma[c + 1]));
+                rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
+        }
+        Image { width, height, rgba }
+    }
+
+    pub fn classify(&self) -> Seen {
+        classify(self.width, self.height, true, |x, y| self.pixel(x, y))
+    }
+
+    /// Nombre de pixels qui s'ecartent de `expected(x, y)` de plus que la tolerance RGB.
+    pub fn mismatches(&self, expected: impl Fn(usize, usize) -> (i32, i32, i32)) -> usize {
+        (0..self.height)
+            .flat_map(|y| (0..self.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| !close(self.pixel(x, y), expected(x, y), TOLERANCE_RGB))
+            .count()
+    }
+}
+
+/// Couleur RGB du motif temoin, telle que le shader la produit.
+pub fn witness_rgb() -> (i32, i32, i32) {
+    to_rgb(WITNESS)
+}
+
 /// Ce que montre une image relue.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -125,17 +170,12 @@ fn classify(width: usize, height: usize, rgb: bool, pixel: impl Fn(usize, usize)
         .chain(number_points(width, height).map(|(_, x, y)| (x, y)))
         .collect();
     if points.iter().all(|&(x, y)| close(pixel(x, y), witness, tolerance)) {
-        return Seen::Witness;
-    }
-    // Balayage de toutes les lignes (une ligne sur deux, au centre de chaque barre) : une image en partie
-    // reecrite contient des pixels du motif temoin que les points de controle ne voient pas.
-    let witnessed = (0..height)
-        .step_by(2)
-        .flat_map(|y| (0..BARS.len()).map(move |i| ((2 * i + 1) * width / (2 * BARS.len()), y)))
-        .filter(|&(x, y)| close(pixel(x, y), witness, tolerance))
-        .count();
-    if witnessed > 0 {
-        return Seen::Mixed(witnessed);
+        // Temoin seulement si chaque pixel l'est.
+        let off = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|&(x, y)| !close(pixel(x, y), witness, tolerance))
+            .count();
+        return if off == 0 { Seen::Witness } else { Seen::Mixed(off) };
     }
     let mut bad = 0;
     for (i, x, y) in bar_points(width, height) {
@@ -171,14 +211,6 @@ pub fn classify_nv12(
     classify(width, height, false, |x, y| {
         let c = (y / 2) * chroma_stride + (x / 2) * 2;
         (luma[y * luma_stride + x] as i32, chroma[c] as i32, chroma[c + 1] as i32)
-    })
-}
-
-/// Analyse d'une relecture RGBA8 (4 octets par pixel).
-pub fn classify_rgba(width: usize, height: usize, rgba: &[u8], stride: usize) -> Seen {
-    classify(width, height, true, |x, y| {
-        let i = y * stride + x * 4;
-        (rgba[i] as i32, rgba[i + 1] as i32, rgba[i + 2] as i32)
     })
 }
 
@@ -227,6 +259,24 @@ mod tests {
         let (top_chroma, _) = chroma.split_at_mut(320 * 60);
         fill_witness(120, top_luma, 320, top_chroma, 320);
         assert!(matches!(classify_nv12(320, 240, &luma, 320, &chroma, 320), Seen::Mixed(_)));
+    }
+
+    #[test]
+    fn given_an_almost_complete_witness_when_classified_then_it_is_not_a_witness() {
+        let (mut luma, mut chroma) = frame(320, 240, 7);
+        let (top_luma, _) = luma.split_at_mut(320 * 238);
+        let (top_chroma, _) = chroma.split_at_mut(320 * 119);
+        fill_witness(238, top_luma, 320, top_chroma, 320);
+        assert_eq!(Image::from_nv12(320, 240, &luma, 320, &chroma, 320).classify(), Seen::Mixed(640));
+    }
+
+    #[test]
+    fn given_an_rgba_image_when_compared_then_only_differing_pixels_count() {
+        let (luma, chroma) = frame(64, 32, 3);
+        let image = Image::from_nv12(64, 32, &luma, 64, &chroma, 64);
+        assert_eq!(image.classify(), Seen::Frame(3));
+        assert_eq!(image.mismatches(|x, y| image.pixel(x, y)), 0);
+        assert_eq!(image.mismatches(|x, y| if y == 0 && x < 5 { (-100, -100, -100) } else { image.pixel(x, y) }), 5);
     }
 
     #[test]

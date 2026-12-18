@@ -2,122 +2,265 @@
 
 Date : 2026-12-18. Machine : MacBook Apple M5 Pro, macOS 27.2.1 (26B131). Code : `spikes/m2-images/` (jetable, hors
 espace de travail). Cadrage : `docs/LOT-MACOS.md`, sous-lot M.2, critères CM12, CM13, CM14 et exigence de protocole
-M.2 (section 7). Essais reproductibles : `scenarios.sh` (22 essais, tous verts sur cette machine).
+M.2 (section 7). Preuves reproductibles, toutes vertes sur cette machine :
 
-## Verdict : GO, avec deux écarts à faire valider
+- `scenarios.sh` : 29 essais, chacun exige le statut de sortie et un motif exact de la sortie ;
+- `profil.sh` : nécessité de chaque règle du profil de confinement ;
+- `mesures.sh` : débits et service de décodage d'Apple ;
+- `cargo test` : 12 tests unitaires (motif, format de fichier, revalidation des surfaces).
 
-La chaîne visée tient sur Apple Silicon :
+Cette version suit trois relectures de la PR #192 par un autre agent (Codex). Ce qu'elles ont changé, et ce qui reste
+ouvert, est résumé en fin de rapport.
 
-- un **fils confiné** par Seatbelt (refus par défaut) décode en **matériel** par VideoToolbox, sans repli logiciel ;
+## Verdict : GO, avec deux écarts et un protocole à faire valider
+
+La chaîne visée tient sur Apple Silicon, mesurée sur cette machine :
+
+- un **fils confiné** par Seatbelt (refus par défaut, 4 autorisations) obtient un décodage **matériel** par
+  VideoToolbox, sans repli logiciel (`kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`) ;
 - chaque image (`CVPixelBuffer` NV12 `420v` adossé à une **IOSurface**) est transmise au principal par **port Mach** ;
-- le principal la **revalide** (annonce contre surface réelle, puis contrat et bornes qu'il fixe lui-même), l'importe en
-  **deux plans** Metal et l'affiche par **wgpu sur Metal**, sans qu'aucun pixel ne passe par le processeur ;
-- une surface n'est rendue au fils qu'une fois **sortie des sources de redessin** et sa **dernière lecture GPU achevée**.
+- le principal la **revalide** (annonce contre surface réelle, puis contrat et bornes qu'il fixe lui-même, étendue de
+  chaque plan comprise), l'importe en **deux plans** Metal et l'affiche par **wgpu sur Metal** ; le chemin
+  d'affichage ne copie aucun pixel par le processeur (la relecture de la cible ne sert qu'à vérifier les essais et
+  se coupe : `--no-verify`) ;
+- une surface n'est rendue au fils qu'une fois **sortie des sources de redessin** et sa **dernière lecture GPU
+  achevée**.
 
-Les deux écarts, de même nature que sous Windows et sans effet sur la frontière fils vers principal, sont détaillés plus
-bas : l'import n'est **pas en lecture seule** (le principal peut écrire dans la surface), et un fils compromis **peut
-altérer l'image en cours d'affichage**.
+Deux écarts, de même nature que sous Windows, sont détaillés plus bas : l'import n'est **pas en lecture seule**, et un
+fils compromis **peut faire afficher un état intermédiaire de son image**. Le second est établi par un protocole
+causal qui **diffère du protocole cadré** (commande volontairement retenue, preuve horodatée) : ce changement est à
+valider.
 
 ## Résultats par critère
 
-| Critère | Résultat | Preuve (`scenarios.sh`) |
+| Critère | Résultat | Preuve |
 |---|---|---|
-| **CM12** affichage Metal sans pixel par le processeur | **Tenu.** 120 images 720p30, 240 en 1080p60, 90 en 2160p30 : toutes conformes (motif et numéro d'image relus à la sortie du GPU). | « fils confiné, 120 images », « 1080p60 confiné », « 2160p30 confiné » |
-| **CM13** fils compromis refusé, arrêté, principal utilisable | **Tenu.** Annonce mensongère (taille, plans) : `TextureMismatch` ; format hors contrat (BGRA) : `TextureMismatch` ; 7680x4320 : `TextureMismatch` ; pas de ligne de 4096 : `TextureMismatch` ; port qui n'est pas une IOSurface : `HandleRejected` ; plus de surfaces en vol que permis : `HandleRejected`. Chaque fois le fils est tué (`SIGKILL`) et **le même principal** relit aussitôt les 120 images sans défaut. | section « fils compromis » |
-| **CM14** aucune IOSurface globale | **Tenu.** Un autre processus du même compte ne trouve pas la surface par son identifiant (`IOSurfaceLookup`). | « surface introuvable par son identifiant » |
+| **CM12** affichage Metal, pas de pixel par le processeur | **Tenu, hors écran.** 120 images 720p30, 240 en 1080p60, 90 en 2160p30, toutes conformes. Le contrôle relit la cible de la commande d'affichage et vérifie **des points** : les barres de couleur et les bits du numéro de l'image ; ce n'est pas une comparaison de chaque pixel. | `scenarios.sh`, section CM12 |
+| **CM13** fils compromis refusé, arrêté, principal réutilisable | **Tenu.** 11 fils compromis : annonce mensongère (largeur, nombre de plans, format BGRA annoncé NV12) : `TextureMismatch` « surface différente de l'annonce » ; format hors contrat annoncé honnêtement (BGRA, puis `y420` à trois plans, qui échoue aussi au contrôle du format, avant celui du nombre de plans, couvert par les tests unitaires) : « format hors contrat » ; 7680x4320 : « dimensions » ; pas de ligne de 4096 : « pas de ligne » ; allocation de 64 Mio de trop : « taille allouée » ; port qui n'est pas une IOSurface, séquence hors ordre, surfaces en vol au-delà du nombre permis : `HandleRejected`. Chaque fois, motif exact du refus, fils **vivant puis tué** par le principal (`SIGKILL` constaté), puis **le même principal** relit les 120 images, toutes conformes. | section CM13 |
+| **CM13** plans qui se chevauchent | **Non produit** : IOSurface refuse de créer une surface dont la chrominance chevauche la luminance (essai `overlap-planes`). La vérification du principal (étendues disjointes, dans l'allocation, arithmétique contrôlée) n'est éprouvée que par les tests unitaires. | `overlap-planes`, `proto.rs` |
+| **CM14** aucune IOSurface globale | **Tenu, sur la première surface importée.** Un autre processus du même compte ne la trouve pas par son identifiant (`IOSurfaceLookup`) ; la sonde doit rendre un code dédié, sinon l'essai échoue. | « surface introuvable » |
 | **CM14** import en lecture seule | **Non tenu : écart 1.** | « droits de l'import » |
-| **CM14** réutilisation seulement après libération, redessins compris | **Tenu.** Le fils garde chaque `CVPixelBuffer` jusqu'au signal du principal (VideoToolbox ne peut donc pas réutiliser la surface) ; une surface réannoncée encore en vol est refusée (`HandleRejected`, fils arrêté) ; en pause, 20 redessins à quatre tailles donnent une image identique et aucune libération n'est émise. | « surface réannoncée », « pause et redimensionnements » |
-| **CM14** essai à chevauchement contrôlé | **Fait, écart 2 constaté.** Voir ci-dessous. | trois derniers essais |
+| **CM14** réutilisation seulement après libération, redessins compris | **Tenu.** Une surface réannoncée encore en vol est refusée. Pendant une pause de 25 redessins à 3 tailles : pixels identiques entre les redessins d'une même taille, et identiques à l'image affichée quand la taille d'origine revient ; surface source inchangée ; **aucune libération émise** ; le fils, qui continue de décoder, a **3 annonces en attente** (réserve de 4 surfaces) : il attend une libération qui ne vient pas. Après la reprise, la surface n'est libérée qu'une fois l'image suivante affichée, puis le décodeur la **réutilise** : le même identifiant IOSurface revient dans une annonce que le fils a émise **après avoir reçu** cette libération (chaque annonce porte le nombre de libérations reçues par le fils ; déclaratif, valable pour cet essai coopératif seulement). Une réannonce partie avant le signal fait échouer l'essai. Le principal échoue si l'une de ces conditions manque (vérifié en supprimant la détection de la réutilisation : l'essai échoue). | « pause et redimensionnements » |
+| **CM14** essai à chevauchement contrôlé | **Partiel : protocole à valider.** L'essai causal ci-dessous établit l'écart 2 ; il ne suit pas le protocole cadré (commande volontairement retenue, preuve horodatée). | 5 derniers essais |
 
-## Essai de chevauchement (exigence de protocole M.2)
+Le fils retient chaque `CVPixelBuffer` jusqu'au signal du principal. Avec une réserve de 8 surfaces, un essai à la main
+a donné 5 annonces en attente et non 7 ; la cause n'est pas instrumentée.
 
-La fin d'une commande d'affichage ne date pas la lecture de la surface. Le protocole retenu synchronise donc l'essai sur
-**la lecture elle-même** : une commande Metal attend un `MTLSharedEvent`, puis copie les deux plans de la surface vers des
-tampons ; c'est **la sortie de cette commande** qui est relue et comparée à l'image de référence (pas une capture séparée).
-La lecture ne peut pas commencer avant le déblocage de l'événement (instant processeur) et finit avant l'instant GPU de
-fin de la commande. Le fils horodate le début et la fin de sa réécriture sur la même horloge (`mach_absolute_time`). Si
-l'ordre n'est pas démontré par ces instants, l'essai est déclaré invalide.
+## Essai de lecture pendant une réécriture (exigence de protocole M.2)
 
-| Mode | Ordre démontré | Sortie de la commande | Lecture |
-|---|---|---|---|
-| référence (aucune réécriture) | sans objet | `Frame(30)` = référence | le contrôle ne voit rien quand rien ne change |
-| **témoin positif** (réécriture complète achevée avant le déblocage) | écriture achevée avant la lecture | `Witness` | le contrôle **détecte** une réécriture complète |
-| concurrent (réécriture lente, déblocage au milieu), 3 essais sur 3 | lecture incluse dans l'écriture | `Mixed(832)` | image **mélangée** : écart 2 |
+La lecture mesurée est **la commande de rendu de l'affichage** (même pipeline et même texture que l'affichage d'une
+image), vers une cible hors écran : la présentation dans une fenêtre relève de M.6. Sa sortie est relue et comparée
+**pixel par pixel**, à 24 niveaux près par composante. L'ordre entre lecture et écritures est établi **par
+causalité**, sans horloge :
 
-Le premier contrôle ne regardait que 24 points et n'avait pas vu le mélange (les lignes réécrites étaient au-dessus) ;
-le contrôle balaie maintenant une ligne sur deux au centre de chaque barre. C'est ce balayage qui donne `Mixed(832)`.
+1. le fils prend le verrou en écriture et écrit le motif témoin sur la **moitié haute**, puis l'annonce ;
+2. le principal redessine et attend la fin de la commande sur le GPU, puis envoie `CONTINUE` ;
+3. le fils écrit la **moitié basse**, rend le verrou et l'annonce ;
+4. un redessin final vérifie que la moitié basse a bien changé **après** la lecture.
+
+La sortie du rendu porte elle-même la preuve de l'ordre : haut nouveau et bas d'origine ne peuvent coexister que si la
+lecture s'est faite après la première écriture et avant la seconde. Ce que l'essai montre, c'est que le principal
+**affiche un état intermédiaire** d'une réécriture faite par le fils ; il ne mesure pas une lecture GPU et une écriture
+CPU simultanées au même instant, ce que nous ne savons pas instrumenter.
+
+| Mode | Ce qui est comparé | Résultat |
+|---|---|---|
+| référence (aucune réécriture) | redessin contre image affichée | 0 pixel d'écart |
+| **témoin positif** (réécriture complète achevée avant le redessin) | redessin contre motif témoin partout | 0 pixel d'écart : une réécriture est vue sur tous les pixels |
+| **entre les deux moitiés de la réécriture**, 3 fois | redessin contre image composite (haut témoin, bas d'origine) | 0 pixel d'écart, exactement 460 800 pixels d'écart à l'image d'origine (la moitié haute en 1280x720, exigé par l'essai), puis 0 écart au témoin complet après la fin : **écart 2** |
 
 ## Écarts à faire valider
 
-1. **Import en écriture.** `IOSurfaceLookupFromMachPort` donne au principal un accès complet : un verrou sans `ReadOnly`
-   puis une écriture réussissent (essai « droits de l'import »). Aucune API publique ne donne une IOSurface en lecture
-   seule à un autre processus (rien de comparable à l'accès explicite de `DuplicateHandle` sous Windows). La texture
-   Metal, elle, est créée avec le seul usage `ShaderRead`. **Portée** : la protection perdue est celle du fils contre le
-   principal, qui est déjà le processus le plus privilégié ; la frontière qui compte (fils compromis vers principal)
-   n'est pas affaiblie. **Proposition** : accepter, et le consigner dans `docs/MODELE-MENACE.md` au sous-lot M.6.
-2. **Image altérée par un fils compromis.** Un fils qui réécrit sa surface pendant la lecture fait afficher une image
-   mélangée. Rien ne l'empêche : la surface appartient au fils, qui garde l'écriture (sous Windows, le décodeur garde
-   aussi l'écriture sur sa texture). **Portée** : un fils compromis peut déjà choisir les pixels qu'il décode ; il ne
-   gagne ici rien de plus que des pixels faux, sans accès au principal. **Proposition** : accepter, comme sous Windows.
+1. **Import en écriture.** Sur une surface reçue, le principal a pris un verrou en écriture et modifié un octet
+   (essai « droits de l'import »). L'import public (`IOSurfaceLookupFromMachPort`) n'a pas de paramètre de droits,
+   et nous n'avons pas trouvé d'option qui impose la lecture seule à un autre processus. Nous n'avons pas prouvé
+   qu'aucune n'existe. La texture Metal, elle, n'est créée qu'avec l'usage `ShaderRead`. **Analyse, non mesurée** :
+   la protection perdue est celle du fils contre le principal, déjà le plus privilégié ; la frontière fils compromis
+   vers principal n'en dépend pas. **Proposition** : accepter, et le consigner dans `docs/MODELE-MENACE.md` en M.6.
+2. **Image altérée par un fils compromis.** Un fils qui réécrit sa surface pendant l'affichage fait afficher une image
+   mélangée (essai ci-dessus). La surface appartient au fils, qui garde l'écriture ; sous Windows aussi, le décodeur
+   garde l'écriture sur sa texture. **Analyse, non mesurée** : un fils compromis peut déjà choisir les pixels qu'il
+   décode. Sur le chemin GPU, le principal ne fait qu'échantillonner une texture ; sur le chemin de contrôle CPU
+   (`--cpu`), il copie les octets par lectures volatiles avant de les interpréter et ne forme jamais de référence
+   Rust sur la mémoire partagée. **Proposition** : accepter, comme sous Windows.
 
-## Ce que le confinement exige (profil trouvé par élimination)
+## Confinement
 
-Les refus de Seatbelt ne sont pas journalisés pour ces processus sur cette machine (ni `log show`, ni `sandbox-exec`
-de contrôle) : le profil a été construit par élimination, en relançant le décodage à chaque essai. Profil final
-(`src/sandbox.rs`), en refus par défaut :
+Le profil (`src/sandbox.rs`) est en refus par défaut et n'autorise que ceci. `profil.sh` montre, par élimination, que
+chaque règle est nécessaire : le profil complet décode les 120 images conformes (vérifié dans la sortie), et le
+profil privé de chaque règle échoue **à l'étape et avec le message attendus**, ci-dessous ; tout autre échec
+(lancement, plantage, délai) fait échouer le script.
 
-| Autorisation | Pourquoi (sans elle) |
+| Autorisation | Échec sans elle |
 |---|---|
-| `file-read-data` sous `/System/Library` | VideoToolbox charge ses composants (`-12906`, décodeur introuvable) |
-| `file-read-metadata` du **seul** dossier de l'exécutable | CoreFoundation y cherche le paquet principal (blocage) ; en production : le `.app` |
-| `mach-lookup` de **`com.apple.coremedia.videodecoder` seulement** | service de décodage d'Apple (`-12911`) |
-| `iokit-open-user-client` de la classe **`IOSurfaceRootUserClient` seulement** | IOSurface (le rappel du décodeur échoue) |
-| `sysctl-read` des noms `hw.*` | blocage ; `kern.hv_vmm_present` reste refusé (message sans effet du fils) |
+| `file-read-data` sous `/System/Library` | `VTDecompressionSessionCreate` : -12906 (décodeur introuvable) |
+| `file-read-metadata` du **seul** dossier de l'exécutable | fils bloqué (CoreFoundation cherche le paquet principal ; en production : le `.app`) |
+| `mach-lookup` de **`com.apple.coremedia.videodecoder` seulement** | `VTDecompressionSessionCreate` : -12911 |
+| `iokit-open-user-client` de la classe **`IOSurfaceRootUserClient` seulement** | le rappel du décodeur échoue |
 
-**Constat important** : le décodage matériel ne se fait pas dans notre fils, mais dans un service système d'Apple
-(`VTDecoderXPCService`, joint par `com.apple.coremedia.videodecoder`). Notre fils n'ouvre aucun périphérique Metal ni
-pilote GPU : il n'est que client de ce service et d'IOSurface. Le fils confiné a essayé, et s'est vu refuser, quatre
-opérations : rouvrir le média **par son chemin**, joindre le **réseau** (TCP local), **lancer** un processus, **écrire**
-un fichier. Contrôle négatif : sans confinement, les quatre réussissent (le contrôle détecte bien).
+**Contrôle du confinement.** Le fils confiné tente quatre opérations, chacune avec un résultat explicite :
+
+- rouvrir le média par son chemin ;
+- joindre un serveur TCP local réellement prêt (ouvert par le principal) ;
+- lancer `/usr/bin/true` ;
+- écrire dans un dossier privé créé par le principal.
+
+Confiné, les quatre sont refusées avec `EPERM`. **Contrôle négatif** : sans confinement, les quatre réussissent. Le
+contrôle sait donc distinguer un refus d'un échec du dispositif. Les refus de Seatbelt ne sont pas journalisés pour
+ces processus sur cette machine.
+
+**Où se fait le décodage : hypothèse.** `mesures.sh` relève deux processus `VTDecoderXPCService` (service de
+VideoToolbox, parent `launchd`) pendant une session de 1 800 images dont il vérifie qu'elle tourne encore au relevé
+et qu'elle se termine sans erreur ; il ne relie pas leur PID à notre fils. Sans l'accès à
+`com.apple.coremedia.videodecoder`, le décodage échoue, et le profil n'autorise l'ouverture d'aucun pilote autre
+qu'IOSurface. Notre **hypothèse** est que le décodage matériel se fait dans ce service d'Apple, dont le fils n'est que
+client ; elle n'est pas démontrée.
 
 ## Autres réponses du spike
 
-- **Faut-il une barrière (fence) entre décodage et affichage ?** Non sur cette machine : l'image est complète au rappel
-  de VideoToolbox (450 images relues sans défaut, aucune attente GPU côté fils). La question de `LOT-MACOS.md`
-  (section 1, ligne « Fence D3D12 ») est tranchée en faveur de « image complète au rappel ».
-- **Canal Mach.** Le fils n'a pas de port à la naissance. Rendez-vous : le principal enregistre un nom de bootstrap
-  aléatoire (128 bits), le fils s'y présente avant de se confiner, et le principal n'accepte que le message dont le
-  **jeton d'audit du noyau** porte le PID du fils qu'il a lancé (un intrus qui se présente le premier est ignoré). Le
-  nom disparaît dès que le fils s'est présenté ; ensuite, deux ports privés. Un message refusé est détruit, ce qui
-  libère les droits qu'il portait.
-- **Fichier par descripteur.** Le média est ouvert par le principal et hérité en descripteur 3 (`posix_spawn` avec
-  `POSIX_SPAWN_CLOEXEC_DEFAULT`, environnement vide). Piège : sur macOS, `adddup2(fd, fd)` ne retire pas `FD_CLOEXEC` ;
-  il faut `posix_spawn_file_actions_addinherit_np`.
-- **Débit** (version optimisée, décodage non cadencé, chaîne complète décodage, transmission, import, rendu, attente du
-  GPU, sans relecture) : 240 images 1080p en 0,29 s, 90 images 2160p en 0,35 s, lancement du fils compris. Très au-dessus
-  du temps réel ; aucune mesure d'énergie ni de cadence.
+- **Faut-il une barrière (fence) entre décodage et affichage ?** Pas dans l'usage mesuré, limité au décodeur
+  synchrone : le fils attend `VTDecompressionSessionWaitForAsynchronousFrames` avant d'annoncer une image, et les 450
+  images ainsi annoncées étaient conformes au contrôle par points, sans attente GPU supplémentaire. Le mode
+  asynchrone de VideoToolbox n'a pas été essayé.
+- **Canal Mach.**
+  - Le fils ne reçoit à la naissance que le port de bootstrap commun à la session ; aucun canal privé n'existe
+    avant le rendez-vous.
+  - Le principal enregistre un nom de bootstrap aléatoire (128 bits) ; le fils s'y présente avant de se confiner.
+  - Le principal n'accepte que le message dont le **jeton d'audit du noyau** porte le PID du fils lancé : un intrus
+    qui se présente le premier est ignoré.
+  - Le nom est retiré dès le bonjour du fils : un intrus tardif reçoit `0x44e` (service inconnu). Ensuite, deux
+    ports privés.
+  - Chaque message reçu garde son tampon d'origine ; sa forme exacte est vérifiée selon son type avant toute
+    lecture : taille, aucun port de réponse, nombre et nature des descripteurs, remorque d'audit de format 0 et de
+    taille suffisante.
+  - Seul le droit attendu est extrait, et seulement s'il a été validé ; le reste est détruit dans ce même tampon par
+    `mach_msg_destroy`, qui ne libère pas un descripteur de mémoire hors ligne volatile (voir « non vérifié »). Un
+    message partiel (`MACH_RCV_BODY_ERROR`) est détruit dans son tampon et arrête la session.
+  - Les échéances sont absolues : des messages étrangers ne repoussent pas le chien de garde, et une échéance dépassée
+    ne reçoit plus rien, même si la file est alimentée.
+  - La file des messages mis de côté est bornée.
+  - Les séquences doivent se suivre exactement.
+- **Revalidation en deux temps.** Les métadonnées (format, dimensions, plans, pas de ligne, taille allouée) sont
+  validées sans verrou ni projection de la surface ; seulement ensuite, les décalages des plans sont lus sous verrou en
+  lecture seule, puis vérifiés (dans l'allocation, sans chevauchement). La séquence, le nombre d'images de l'en-tête et
+  le nombre de surfaces en vol sont contrôlés avant même de résoudre le port en IOSurface.
+- **Fichier par descripteur.** Le principal ouvre le média, en lit l'en-tête borné par `pread` sur ce même
+  descripteur, puis le transmet en descripteur 3 (`posix_spawn` avec `POSIX_SPAWN_CLOEXEC_DEFAULT`, environnement
+  vide, chaque appel de préparation contrôlé). Piège : sur macOS, `adddup2(fd, fd)` ne retire pas `FD_CLOEXEC` ; il
+  faut `posix_spawn_file_actions_addinherit_np`.
+- **Débit** (`mesures.sh`, 5 sessions par vidéo). Chaque session comprend le lancement du fils confiné, le décodage
+  non cadencé, la transmission, la revalidation, l'import, le rendu et l'attente du GPU, sans relecture.
+  - 240 images 1080p : 0,25 à 0,27 s (trois séries de 5).
+  - 90 images 2160p : 0,26 à 0,30 s (trois séries de 5).
+  - C'est très au-dessus du temps réel. Il n'y a aucune mesure d'énergie ni de cadence.
 
 ## Dépendances
 
-Les trois nouvelles crates approuvées (`objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, 0.3.2) suffisent
-avec celles déjà dans l'arbre (`objc2`, `objc2-core-foundation`, `objc2-io-surface`, `objc2-metal`, `libc`, `wgpu`
-30.0.2 avec la fonctionnalité `metal`). `block2`, prévu par le cadrage pour les rappels, n'est pas nécessaire : les
-rappels VideoToolbox sont des fonctions C. Les fonctions Mach (`mach_msg`, `bootstrap_check_in`...) et `sandbox_init`
-sont déclarées à la main (`src/mach.rs`, `src/sandbox.rs`) : aucune crate de plus.
-Licences : MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unicode-3.0 (`deny.toml` du spike, job `deny` du workflow).
+Les trois crates approuvées (`objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, 0.3.2) suffisent, avec
+des crates déjà dans l'arbre :
+
+- `objc2`, `objc2-core-foundation`, `objc2-io-surface`, `objc2-metal` ;
+- `libc` ;
+- `wgpu` 30.0.2 avec la fonctionnalité `metal`.
+
+`block2`, prévu par le cadrage, n'est pas nécessaire : les rappels VideoToolbox sont des fonctions C. Mach et
+`sandbox_init` sont déclarés à la main. Licences : MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unicode-3.0 (`deny.toml`
+du spike).
 
 ## Ce qui n'est PAS vérifié
 
-- **Présentation dans une fenêtre** (`CAMetalLayer`) : l'affichage se fait dans une cible hors écran, avec le même
-  pipeline et la même lecture des deux plans. La présentation relève de M.6.
-- **Preuve du confinement par le principal** (CM26) : le fils se confine lui-même après le rendez-vous ; le principal
-  ne le vérifie pas. C'est l'objet du spike M.1 (Seatbelt, App Sandbox, XPC).
+- **Présentation dans une fenêtre** (`CAMetalLayer`) : le rendu se fait dans une cible hors écran, avec le même
+  pipeline. La présentation relève de M.6.
+- **Preuve du confinement par le principal** (CM26) : le fils se confine lui-même après le rendez-vous et le principal
+  ne le constate pas. C'est l'objet du spike M.1 (Seatbelt, App Sandbox, XPC).
 - **Arrêt d'un fils qui ne coopère pas, bornes mémoire** (CM7, CM8) : M.1.
-- **HEVC, 10 bits, autres résolutions et pas de ligne** : seul le H.264 8 bits 4:2:0 a été essayé (720p, 1080p, 2160p).
-- **Autres Mac et versions de macOS** : seule cette machine (M5 Pro, macOS 27.2.1). La cible proposée est macOS 15 ; le
-  profil Seatbelt et le nom du service d'Apple peuvent changer d'une version à l'autre.
-- **Ordre de libération réel de VideoToolbox** : on sait que le fils retient chaque tampon jusqu'au signal ; on n'a pas
-  instrumenté le pool interne de VideoToolbox.
+- **Chemins d'erreur Mach** : message partiel (`MACH_RCV_BODY_ERROR`), message à descripteur de mémoire hors ligne,
+  envoi qui échoue après cession d'un droit (le droit cédé peut alors fuir : le code ne libère pas un nom qui ne
+  serait plus le nôtre). Le code traite les deux premiers (destruction dans le tampon, arrêt de la session), mais
+  aucun essai ne les provoque.
+- **Annonce au-delà du nombre d'images** : refusée par le code, sans essai qui la provoque.
+- **Descripteur de mémoire hors ligne volatile** : `mach_msg_destroy` ne le libère pas. Un fils compromis qui en joint
+  un à un message rejeté laisserait une projection dans le principal (fuite de mémoire, pas d'accès aux données du
+  principal). Non traité dans le spike ; à traiter et éprouver en M.3.
+- **Plans qui se chevauchent** : non produits (IOSurface refuse) ; la vérification du principal n'est éprouvée que par
+  tests unitaires.
+- **Coût de la revalidation** : la lecture des décalages sous verrou projette la surface en mémoire du principal. Le
+  coût n'est pas mesuré à part ; il est compris dans les débits.
+- **HEVC, 10 bits, autres résolutions et pas de ligne** : seul le H.264 8 bits 4:2:0 a été essayé.
+- **Autres Mac et versions de macOS** : seule cette machine (M5 Pro, macOS 27.2.1). La cible proposée est macOS 15 ;
+  le profil et le nom du service d'Apple peuvent changer d'une version à l'autre (à rejouer avec `profil.sh`).
 - **Réutilisation d'un PID** : le jeton d'audit compare le PID, pas sa version (`p_idversion`) ; à ajouter en M.3.
 - **Runner GitHub** : le workflow `spike-m2` ne lance que format, clippy, tests unitaires, construction et audit ; le
   décodeur matériel n'est pas garanti dans la machine virtuelle.
+
+## Changements après les relectures de la PR #192
+
+**Première relecture** : 4 points bloquants et 7 importants.
+
+- **L'essai de chevauchement mesurait une autre commande** : une copie Metal séparée, et non l'affichage. Son ordre
+  reposait sur des horodatages trop larges. Il est remplacé par l'essai causal ci-dessus, sur la commande de rendu de
+  l'affichage.
+- **Le rapport affirmait à tort que le rendez-vous disparaissait après le bonjour** : le code gardait le nom jusqu'à
+  la fin. C'est corrigé, et l'essai « intrus tardif » le vérifie (il échoue si le nom reste ouvert).
+- **Un rejet Mach pouvait détruire le message à partir d'une copie tronquée** : chaque message est désormais détruit
+  dans son tampon d'origine.
+- **Une séquence répétée pouvait faire libérer l'image affichée** : les séquences doivent maintenant se suivre, et une
+  réserve de 1 surface n'est plus acceptée (minimum 2).
+- **Revalidation** : elle conserve les tailles natives, contrôle l'étendue de chaque plan et calcule en arithmétique
+  contrôlée.
+- **Contrôle de confinement** :
+  - un résultat explicite par opération, avec un serveur et un dossier réellement prêts ;
+  - la règle `sysctl-read hw.*`, présentée comme nécessaire, ne l'était pas (`profil.sh`) : elle est retirée.
+- **Essais** :
+  - statut de sortie et motif exact exigés ;
+  - refus, fils tué et reprise complète exigés pour chaque fil compromis ;
+  - trois fils compromis de plus : format mensonger, allocation démesurée, format à trois plans ;
+  - témoin et pause comparés pixel par pixel ;
+  - sonde de recherche à sortie normale exigée.
+- **Mesures citées par le rapport** : débits, nécessité du profil et service d'Apple sont maintenant produits par des
+  scripts.
+
+**Seconde relecture** : 1 point bloquant et 3 importants nouveaux, plus des affirmations trop fortes.
+
+- **Bloquant : un message sans descripteur pouvait faire libérer un droit du principal.** Le droit était construit à
+  partir d'une donnée du fils même quand aucun descripteur n'avait été validé. Il n'est plus construit que dans la
+  branche validée.
+- **Message partiel** : détruit dans son tampon avant l'arrêt de la session.
+- **Annonces au-delà du nombre d'images** : refusées avant l'import.
+- **Chemin CPU** : il formait des références Rust sur une mémoire que le fils peut écrire en même temps ; il copie
+  maintenant par lectures volatiles.
+- **Revalidation** : les métadonnées sont validées avant toute projection de la surface.
+- **Échéances** : une échéance dépassée ne reçoit plus de message.
+- **Pause** : la libération après la reprise et la réutilisation de la surface sont exigées. Le décompte des
+  redessins est corrigé (25 à 3 tailles).
+- **Contrôle de confinement** : il est obligatoire quand il est demandé.
+- **Intrus tardif** : sa sortie normale est exigée.
+- **Rapport** :
+  - contrôle par points des images ;
+  - « état intermédiaire » plutôt que « chevauchement » ;
+  - lieu du décodage présenté comme une hypothèse ;
+  - port de bootstrap présent dès la naissance ;
+  - observation non instrumentée de la réserve de 8 surfaces ;
+  - nombre de plans couvert seulement par les tests unitaires.
+
+**Troisième relecture** : 1 point bloquant pour le GO (le protocole de l'essai CM14), 6 importants et 1 mineur.
+
+- **Protocole CM14** : non changé ; marqué « partiel, à valider » (voir le verdict).
+- **Pause** : la réutilisation doit suivre la réception de la libération par le fils, sinon l'essai échoue.
+- **Attente des processus** : le statut d'un processus n'est plus jamais supposé (retour de `waitpid` vérifié, reprise
+  sur `EINTR`) ; « tué par le principal » exige que le signal ait été remis à un fils vivant ; les sondes rendent des
+  codes dédiés.
+- **Port** : séquence, nombre d'images et surfaces en vol sont contrôlés avant la résolution en IOSurface.
+- **Reprise après refus** : le contrôle de confinement demandé s'applique aussi à la session de reprise.
+- **`profil.sh`** : étape et message attendus exigés pour chaque règle retirée.
+- **Mesures** : 460 800 exigé par l'essai ; `mesures.sh` vérifie que la session observée tourne et réussit.
+- **Mémoire hors ligne volatile** : non traitée, consignée comme non vérifiée (M.3).
+
+**Restent ouverts**, et listés plus haut :
+
+- la présentation dans une fenêtre (M.6) ;
+- une lecture GPU et une écriture CPU simultanées, que nous ne savons pas instrumenter ;
+- les chemins d'erreur Mach rares, traités dans le code mais sans essai ;
+- la preuve du confinement par le principal (M.1) ;
+- le protocole de l'essai CM14, à valider ;
+- la mémoire hors ligne volatile (M.3).
