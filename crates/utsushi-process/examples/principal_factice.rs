@@ -1,13 +1,21 @@
 //! Faux principal du critère C34 : lance deux fils inactifs dans son job object, écrit leurs
 //! identifiants sur sa sortie, puis attend. Le test le tue brutalement et vérifie que les fils meurent.
-#![cfg(windows)]
+//! Windows seulement : hors Windows, `main` ne fait rien (la construction de l'espace de travail reste verte).
 
+#[cfg(windows)]
 use std::io::Write;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use utsushi_ipc::Peer;
+#[cfg(windows)]
 use utsushi_process::{ChildSpec, Policies, Supervisor, Timeouts};
 
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
 fn main() {
     let exe = std::env::current_exe().expect("exe").with_file_name("fils_factice.exe");
     let supervisor = Supervisor::new().expect("job");

@@ -1,6 +1,7 @@
 //! Tests TDD de l'issue #165 : MP4 suit le meme mecanisme que AVI (F.6a) :
 //! `IMFSourceReader` demultiplexe seul (sortie compressee native, aucun decodeur charge par le lecteur), le decodage
 //! passe par `MftDecoder` (H.264 depuis `System32\msmpeg2vdec.dll`, HEVC depuis l'extension Store verifiee).
+#![cfg(windows)]
 
 mod commun;
 

@@ -3,18 +3,31 @@
 //!
 //! Codes de sortie : 0 (principal parti ou fermeture propre), 1 (faute annoncée par `Error`), 2 (arguments),
 //! 3 (recherche de DLL ou Media Foundation impossibles). Aucune écriture sur la sortie d'erreur.
+//!
+//! Hors Windows, le décodeur n'existe pas encore (portage macOS : `docs/LOT-MACOS.md`) : le binaire se termine
+//! aussitôt avec le code 3, sans lire ni décoder quoi que ce soit, et donc jamais hors confinement.
 
-#![cfg(windows)]
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
 use std::io;
 use std::process::ExitCode;
 
+#[cfg(windows)]
 use utsushi_media::decoder::{self, Config, Exit};
+#[cfg(windows)]
 use utsushi_media::packet_bridge::{self, BridgeConfig};
+#[cfg(windows)]
 use utsushi_media::{Runtime, packet_decoder, parse_args};
+#[cfg(windows)]
 use utsushi_process::{AppContainerProfile, Policies, child_side};
 
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    ExitCode::from(3)
+}
+
+#[cfg(windows)]
 fn main() -> ExitCode {
     // Première instruction : plus aucune DLL cherchée hors de System32 (C17).
     if child_side::restrict_dll_search().is_err() {
