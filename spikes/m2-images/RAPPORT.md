@@ -12,7 +12,7 @@ M.2 (section 7). Preuves reproductibles, toutes vertes sur cette machine :
 Cette version suit trois relectures de la PR #192 par un autre agent (Codex). Ce qu'elles ont changé, et ce qui reste
 ouvert, est résumé en fin de rapport.
 
-## Verdict : GO, avec deux écarts et un protocole à faire valider
+## Verdict : GO, avec deux écarts à faire valider
 
 La chaîne visée tient sur Apple Silicon, mesurée sur cette machine :
 
@@ -28,8 +28,8 @@ La chaîne visée tient sur Apple Silicon, mesurée sur cette machine :
 
 Deux écarts, de même nature que sous Windows, sont détaillés plus bas : l'import n'est **pas en lecture seule**, et un
 fils compromis **peut faire afficher un état intermédiaire de son image**. Le second est établi par un protocole
-causal qui **diffère du protocole cadré** (commande volontairement retenue, preuve horodatée) : ce changement est à
-valider.
+causal qui **remplace le protocole cadré** (commande volontairement retenue, preuve horodatée) ; ce remplacement a
+été validé par le porteur du projet le 2026-12-18.
 
 ## Résultats par critère
 
@@ -41,7 +41,7 @@ valider.
 | **CM14** aucune IOSurface globale | **Tenu, sur la première surface importée.** Un autre processus du même compte ne la trouve pas par son identifiant (`IOSurfaceLookup`) ; la sonde doit rendre un code dédié, sinon l'essai échoue. | « surface introuvable » |
 | **CM14** import en lecture seule | **Non tenu : écart 1.** | « droits de l'import » |
 | **CM14** réutilisation seulement après libération, redessins compris | **Tenu.** Une surface réannoncée encore en vol est refusée. Pendant une pause de 25 redessins à 3 tailles : pixels identiques entre les redessins d'une même taille, et identiques à l'image affichée quand la taille d'origine revient ; surface source inchangée ; **aucune libération émise** ; le fils, qui continue de décoder, a **3 annonces en attente** (réserve de 4 surfaces) : il attend une libération qui ne vient pas. Après la reprise, la surface n'est libérée qu'une fois l'image suivante affichée, puis le décodeur la **réutilise** : le même identifiant IOSurface revient dans une annonce que le fils a émise **après avoir reçu** cette libération (chaque annonce porte le nombre de libérations reçues par le fils ; déclaratif, valable pour cet essai coopératif seulement). Une réannonce partie avant le signal fait échouer l'essai. Le principal échoue si l'une de ces conditions manque (vérifié en supprimant la détection de la réutilisation : l'essai échoue). | « pause et redimensionnements » |
-| **CM14** essai à chevauchement contrôlé | **Partiel : protocole à valider.** L'essai causal ci-dessous établit l'écart 2 ; il ne suit pas le protocole cadré (commande volontairement retenue, preuve horodatée). | 5 derniers essais |
+| **CM14** essai à chevauchement contrôlé | **Fait, écart 2 constaté.** Protocole causal ci-dessous, qui remplace le protocole cadré (commande volontairement retenue, preuve horodatée) ; remplacement validé le 2026-12-18. | 5 derniers essais |
 
 Le fils retient chaque `CVPixelBuffer` jusqu'au signal du principal. Avec une réserve de 8 surfaces, un essai à la main
 a donné 5 annonces en attente et non 7 ; la cause n'est pas instrumentée.
@@ -245,7 +245,8 @@ du spike).
 
 **Troisième relecture** : 1 point bloquant pour le GO (le protocole de l'essai CM14), 6 importants et 1 mineur.
 
-- **Protocole CM14** : non changé ; marqué « partiel, à valider » (voir le verdict).
+- **Protocole CM14** : non changé ; le remplacement du protocole cadré par le protocole causal a ensuite été validé
+  par le porteur du projet (2026-12-18).
 - **Pause** : la réutilisation doit suivre la réception de la libération par le fils, sinon l'essai échoue.
 - **Attente des processus** : le statut d'un processus n'est plus jamais supposé (retour de `waitpid` vérifié, reprise
   sur `EINTR`) ; « tué par le principal » exige que le signal ait été remis à un fils vivant ; les sondes rendent des
@@ -262,5 +263,4 @@ du spike).
 - une lecture GPU et une écriture CPU simultanées, que nous ne savons pas instrumenter ;
 - les chemins d'erreur Mach rares, traités dans le code mais sans essai ;
 - la preuve du confinement par le principal (M.1) ;
-- le protocole de l'essai CM14, à valider ;
 - la mémoire hors ligne volatile (M.3).
