@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.1.0-rc.1] - 2026-12-18
+
+Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
+
 ### Pré-version Windows (préparation `v0.1.0-rc.1`, cadrage #159)
 
 - Réparation ciblée du confinement Windows (`utsushi-process::acl_repair`, V2, T2) : lorsqu'Utsushi est extrait dans un dossier utilisateur sans droit `S-1-15-2-1` (`Téléchargements`, `Bureau`, `Documents`), l'écran d'erreur affiche désormais « Utsushi ne peut pas démarrer depuis ce dossier » (sans mention d'un installateur inexistant, FR/EN) avec le bouton « Autoriser ce dossier ». Sur accord explicite, l'unique point d'entrée public `repair_packaged_executables` (sans paramètre libre) vérifie qu'il s'agit d'un paquet portable installé (marqueurs du paquet présents, hors arborescence de développement Cargo) dans un emplacement local réel (jonctions, liens symboliques, chemins redirigés, lecteurs réseau, racine de disque et dossiers système refusés), verrouille la poignée du dossier et celles des quatre exécutables livrables sans `FILE_SHARE_DELETE` (avec `FILE_FLAG_OPEN_REPARSE_POINT`, `nNumberOfLinks == 1` et chemin final vérifié) jusqu'à la fin de l'opération, ajoute uniquement une entrée `(RX)` sans héritage pour `S-1-15-2-1` directement sur chaque poignée (`SetSecurityInfo`), revérifie l'accès effectif sur ces mêmes poignées (`GetSecurityInfo`), tente une restauration en cas d'échec en remontant explicitement le fichier concerné et tout échec de restauration dans l'interface, trace l'issue par un identifiant fixe `sandbox-repair <issue>` dans le journal local (sans chemin ni donnée personnelle, jamais en mode privé), puis relance l'ouverture confinée. Tests unitaires et d'intégration : `crates/utsushi-process/src/acl_repair.rs` et `crates/utsushi-process/tests/acl_repair.rs` (prouvent le blocage TOCTOU du renommage pendant l'opération, le refus hors paquet, la remontée d'échec de restauration et le démarrage d'un fils AppContainer sans aucun droit ajouté sur le dossier parent et sans élévation).
