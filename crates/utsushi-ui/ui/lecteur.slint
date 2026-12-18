@@ -65,6 +65,14 @@ export component MainWindow inherits Window {
     in property <int> rate: 100;
     in property <int> requested-rate: 100;
     property <bool> rates-open;
+    // Vrai quand un menu, une liste ou un champ peut utiliser Haut/Bas (ou hors ecran de lecture) : la table
+    // laisse alors ces fleches a l'interface au lieu de regler le volume.
+    out property <bool> arrows-owned-by-control:
+        root.screen != 2
+        || root.prefs-open
+        || root.goto-open
+        || root.end-choice-open
+        || (root.rates-open && !root.fullscreen && !root.minimal);
     callback choose-rate(int);
     callback goto-submit(string);
 
@@ -153,11 +161,12 @@ export component MainWindow inherits Window {
     public function focus-window() { root-focus.focus(); }
 
     init => { root-focus.focus(); }
-    // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran) ou se
-    // desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune touche (C21).
+    // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran ou en vue
+    // minimale) ou se desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune
+    // touche (C21). Le menu de vitesse suit la barre qu'il masque.
     changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
-    changed minimal => { root-focus.focus(); }
+    changed minimal => { root.rates-open = false; root-focus.focus(); }
 
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }

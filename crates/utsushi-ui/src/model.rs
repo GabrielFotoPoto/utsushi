@@ -19,7 +19,7 @@ pub const END_GUARD_US: i64 = 100_000;
 /// Les deux sauts de plus que le pas de 5 s (D14 : fixes, sans réglage au lot 2).
 pub const MEDIUM_STEP_US: i64 = 30_000_000;
 pub const LONG_STEP_US: i64 = 300_000_000;
-/// Pas du volume à la molette et avec Ctrl+Haut / Ctrl+Bas (2.13), en points de pourcentage.
+/// Pas du volume à la molette, avec les flèches Haut / Bas et Ctrl+Haut / Ctrl+Bas (2.13), en points de pourcentage.
 pub const VOLUME_STEP: i32 = 5;
 /// Au plus ce nombre de caractères de la saisie refusée est recopié dans le message d'erreur.
 const GOTO_ECHO_CHARS: usize = 32;
@@ -208,6 +208,7 @@ pub struct Model {
     bitrate_shown: bool,
     preferences_open: bool,
     bar_focused: bool,
+    control_focused: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
@@ -248,6 +249,7 @@ impl Model {
             bitrate_shown: false,
             preferences_open: false,
             bar_focused: false,
+            control_focused: false,
             seek_serial: 0,
             click: None,
             notice: None,
@@ -428,6 +430,11 @@ impl Model {
         self.bar_focused = focused;
     }
 
+    /// Un menu, une liste ou un champ de saisie a le focus clavier : ↑ et ↓ lui appartiennent.
+    pub fn set_control_focused(&mut self, focused: bool) {
+        self.control_focused = focused;
+    }
+
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {
@@ -448,6 +455,7 @@ impl Model {
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
+            control_focused: self.control_focused,
         }
     }
 
@@ -1110,7 +1118,7 @@ mod tests {
     #[test]
     fn given_an_unbound_key_when_pressed_then_nothing_happens() {
         let mut m = playing_model();
-        for input in [key(KeyCode::Char('f')), Input::Key(KeyCode::Char('q'), Modifiers::CTRL), key(KeyCode::Up)] {
+        for input in [key(KeyCode::Char('f')), Input::Key(KeyCode::Char('q'), Modifiers::CTRL), key(KeyCode::PageUp)] {
             assert!(m.handle(input, t(0)).is_empty());
         }
         assert!(m.is_playing());
@@ -2017,6 +2025,56 @@ mod tests {
         assert_eq!(up, [Effect::Volume(85), Effect::Osd(OsdMessage::Volume { percent: 85 })]);
         let down = m.handle(Input::gesture(Gesture::WheelBackward), t(2));
         assert_eq!(down, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
+    }
+
+    #[test]
+    fn given_playing_video_when_plain_up_or_down_pressed_then_volume_and_osd_match_ctrl() {
+        let mut plain = playing_model();
+        let mut ctrl = playing_model();
+        let down = plain.handle(key(KeyCode::Down), t(0));
+        assert_eq!(down, ctrl.handle(Input::Key(KeyCode::Down, Modifiers::CTRL), t(0)));
+        assert_eq!(down, [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })]);
+        assert_eq!(plain.volume(), 95);
+        let up = plain.handle(key(KeyCode::Up), t(1));
+        assert_eq!(up, ctrl.handle(Input::Key(KeyCode::Up, Modifiers::CTRL), t(1)));
+        assert_eq!(up, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        assert_eq!(plain.volume(), 100);
+        assert_eq!(
+            plain.handle_key(key(KeyCode::Down), true, t(2)),
+            [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })],
+            "une flèche tenue répète le pas, comme Ctrl+Bas"
+        );
+    }
+
+    #[test]
+    fn given_menu_list_or_field_focus_when_plain_up_or_down_pressed_then_volume_stays_unchanged() {
+        let mut focused = playing_model();
+        focused.set_control_focused(true);
+        assert!(focused.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert!(focused.handle(key(KeyCode::Down), t(1)).is_empty());
+        assert_eq!(focused.volume(), 100);
+        assert_eq!(
+            focused.handle(Input::Key(KeyCode::Down, Modifiers::CTRL), t(2)),
+            [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })],
+            "Ctrl+Bas reste lié pendant qu'un contrôle garde Haut/Bas"
+        );
+
+        let mut preferences = playing_model();
+        preferences.perform(ActionId::Preferences);
+        assert!(preferences.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert_eq!(preferences.volume(), 100);
+
+        let mut goto = playing_model();
+        goto.perform(ActionId::GotoTime);
+        assert!(goto.goto_open());
+        assert!(goto.handle(key(KeyCode::Down), t(0)).is_empty());
+        assert_eq!(goto.volume(), 100);
+
+        let mut end_choice = playing_model();
+        end_choice.perform(ActionId::OpenEndChoice);
+        assert!(end_choice.end_choice_open());
+        assert!(end_choice.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert_eq!(end_choice.volume(), 100);
     }
 
     #[test]
