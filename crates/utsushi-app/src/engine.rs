@@ -399,6 +399,7 @@ struct AudioSyncState {
     /// Horloge audio silencieusement immobilisée : on utilise le repli tant qu'elle n'avance plus.
     stalled: bool,
     /// Dernière position publiée de l'époque : aucune bascule vers le repli ou retour audio ne la fait reculer.
+    /// Le repli repart de ce plancher, ce qui borne à 500 ms un gel pendant le rattrapage après reprise.
     last_published_position_us: Option<i64>,
 }
 
@@ -1441,7 +1442,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
 
     fn audio_fallback_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
         let last = self.audio_sync.last_audio_position_us?;
-        let (base_position, base_wall) = *self.audio_sync.fallback_since.get_or_insert((last, now_wall_us));
+        let floor = self.audio_sync.last_published_position_us.map_or(last, |published| published.max(last));
+        let (base_position, base_wall) = *self.audio_sync.fallback_since.get_or_insert((floor, now_wall_us));
         let elapsed = i64::try_from(now_wall_us.saturating_sub(base_wall)).unwrap_or(i64::MAX);
         Some(base_position.saturating_add(elapsed))
     }
@@ -2989,6 +2991,25 @@ mod son_s3_tests {
         assert_eq!(play.audio_master_clock_us(500_000), Some(1_100_000), "plancher jusqu'au rattrapage");
         play.audio.as_mut().expect("audio").position = Some(1_150_000);
         assert_eq!(play.audio_master_clock_us(550_000), Some(1_150_000), "l'horloge audio reprend la main");
+    }
+
+    #[test]
+    fn given_audio_stalls_again_during_catchup_then_fallback_restarts_from_published_floor() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        assert_eq!(play.audio_master_clock_us(600_000), Some(1_000_000), "gel détecté");
+        assert_eq!(play.audio_master_clock_us(2_000_000), Some(2_400_000), "repli mural avancé");
+
+        // L'audio revient en retard (1,1 s pour un plancher publié à 2,4 s), puis se fige pendant le rattrapage.
+        play.audio.as_mut().expect("audio").position = Some(1_100_000);
+        assert_eq!(play.audio_master_clock_us(2_000_000), Some(2_400_000));
+        assert_eq!(play.audio_master_clock_us(2_400_000), Some(2_400_000), "gel borné par le délai de 500 ms");
+        assert_eq!(play.audio_master_clock_us(2_500_000), Some(2_400_000), "détection du nouveau gel");
+        assert_eq!(
+            play.audio_master_clock_us(2_600_000),
+            Some(2_500_000),
+            "le repli repart du plancher publié, sans gel prolongé du rattrapage"
+        );
     }
 
     #[test]

@@ -435,6 +435,13 @@ mod tests {
         let media_span = *pts.last().expect("images");
         for drift_ppm in [-1_000_i64, 1_000] {
             let run = run_master(&pts, drift_ppm, triangle_jitter, wake_lateness);
+            let baseline = run_master(&pts, drift_ppm, triangle_jitter, |_| 0);
+            assert!(
+                p99(&run.errors_us) > p99(&baseline.errors_us) + 3_000,
+                "dérive {drift_ppm} ppm : le retard de réveil doit dégrader le P99 (sans retard {}, avec {})",
+                p99(&baseline.errors_us),
+                p99(&run.errors_us)
+            );
             assert_eq!(run.dropped, 0, "dérive {drift_ppm} ppm : aucune image ne doit être jetée");
             assert_eq!(run.errors_us.len(), pts.len());
             assert!(p99(&run.errors_us) <= 40_000, "dérive {drift_ppm} ppm : P99 = {} us", p99(&run.errors_us));
@@ -472,6 +479,13 @@ mod tests {
         assert!(display_order.windows(2).all(|pair| pair[0] < pair[1]), "PTS d'affichage strictement croissants");
         for drift_ppm in [-1_000_i64, 1_000] {
             let run = run_master(&display_order, drift_ppm, triangle_jitter, wake_lateness);
+            let baseline = run_master(&display_order, drift_ppm, triangle_jitter, |_| 0);
+            assert!(
+                p99(&run.errors_us) > p99(&baseline.errors_us) + 3_000,
+                "B-frames, dérive {drift_ppm} ppm : le retard de réveil doit dégrader le P99 (sans retard {}, avec {})",
+                p99(&baseline.errors_us),
+                p99(&run.errors_us)
+            );
             assert_eq!(run.dropped, 0, "B-frames, dérive {drift_ppm} ppm : aucune image jetée");
             assert!(
                 p99(&run.errors_us) <= 40_000,
