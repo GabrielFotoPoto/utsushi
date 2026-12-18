@@ -259,6 +259,12 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
+**Exigences de protocole léguées aux spikes** (cinquième relecture par Codex, 2026-12-18). Le cadrage fixe ce qu'il faut prouver ; ces points fixent comment le mesurer, et chaque rapport de spike dit s'ils sont tenus :
+
+- **M.1, pic mémoire (CM8b)** : le maximum noyau relevé avant l'arrêt peut encore croître jusqu'à la fin effective du fils. Le protocole retient une mesure qui couvre la terminaison et l'éprouve avec un pic tardif ; à défaut, le maximum lu et son instant sont consignés comme observations et l'écart est soumis à validation.
+- **M.1, délai d'arrêt (CM8b)** : l'incertitude n'est pas bornée à une période de surveillance (dépassement transitoire avant le dernier relevé, relevés plus espacés que prévu). Pour un franchissement unique et durable, le protocole horodate le dernier relevé sous le seuil, le premier au-dessus et la fin effective ; les 100 ms ne sont acceptées que si la borne haute mesurée les respecte ; les dépassements transitoires sont traités à part.
+- **M.2, chevauchement de lecture (CM14)** : la fin d'une commande Metal ne date pas la lecture de l'IOSurface. Le protocole synchronise le test sur la lecture de la surface elle-même, invalide l'essai si l'ordre lecture et écriture n'est pas démontré, compare la sortie de cette commande à l'image de référence et ajoute un témoin positif qui prouve que le test détecte une réécriture complète.
+
 ## 8. Dépendances nouvelles (pour accord)
 
 Relevé le 2026-12-16 sur crates.io et dans les `Cargo.toml` téléchargés. « Dans l'arbre » veut dire déjà présente dans `Cargo.lock` par wgpu, winit, Slint ou cpal : elle deviendrait une dépendance **directe**, sans code nouveau compilé. Toutes les licences sont dans la liste autorisée de `deny.toml`.
