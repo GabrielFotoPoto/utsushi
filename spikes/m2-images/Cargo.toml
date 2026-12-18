@@ -1,0 +1,20 @@
+[package]
+name = "utsushi-spike-m2"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike jetable M.2 (macOS) : decodage VideoToolbox dans un fils confine, IOSurface par port Mach, affichage wgpu Metal"
+
+[workspace]
+
+[dependencies]
+objc2 = "0.6.5"
+objc2-core-foundation = "0.3.2"
+objc2-core-video = { version = "0.3.2", features = ["objc2-io-surface"] }
+objc2-core-media = "0.3.2"
+objc2-video-toolbox = "0.3.2"
+objc2-io-surface = "0.3.2"
+objc2-metal = { version = "0.3.2", features = ["objc2-io-surface"] }
+libc = "0.2.191"
+wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl", "std"] }
