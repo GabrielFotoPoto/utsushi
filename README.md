@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement (préparation de la première pré-version Windows `v0.1.0-rc.2`).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
+> **Statut : en développement (première version Windows `v0.1.0`, non signée).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 
@@ -160,6 +160,8 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 - **Police** : pas de police embarquée (le rendu garde celle du système).
 
 ## Contributions IA
+
+![Claude](https://img.shields.io/badge/Claude-orange) ![Gemini](https://img.shields.io/badge/Gemini-blue) ![Codex](https://img.shields.io/badge/Codex-green)
 
 **Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
 

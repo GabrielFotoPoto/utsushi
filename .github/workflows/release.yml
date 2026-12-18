@@ -1,14 +1,16 @@
 name: release-windows
 
-# Workflow de publication de pre-version Windows (docs/LOT-PREVERSION-WINDOWS.md, P4 a P10).
-# Declenche uniquement sur un tag `v*-rc.*` pose apres accord explicite de l'utilisateur.
-# Cree une release en brouillon, marquee pre-version, a relire et publier manuellement.
+# Workflow de publication Windows (docs/LOT-PREVERSION-WINDOWS.md, P4 a P10).
+# Declenche uniquement sur un tag `vX.Y.Z-rc.N` (pre-version) ou `vX.Y.Z` (version finale)
+# pose apres accord explicite de l'utilisateur ; tout autre motif est refuse par la validation.
+# Cree toujours une release en BROUILLON, a relire et publier manuellement ; elle est marquee
+# pre-version si et seulement si le tag porte le suffixe `-rc.N`.
 # Trois jobs separes (P10) : build (lecture seule) -> attest (OIDC/attestation) -> draft-release (contents: write).
 
 on:
   push:
     tags:
-      - "v*-rc.*"
+      - "v*.*.*"
 
 permissions:
   contents: read
@@ -64,8 +66,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if ($env:RELEASE_TAG -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$') {
-            throw "Tag refuse (attendu vX.Y.Z-rc.N) : $($env:RELEASE_TAG)"
+          if ($env:RELEASE_TAG -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$') {
+            throw "Tag refuse (attendu vX.Y.Z ou vX.Y.Z-rc.N) : $($env:RELEASE_TAG)"
           }
           $version = $Matches[1]
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -259,7 +261,7 @@ jobs:
             dist/SHA256SUMS
 
   draft-release:
-    name: Creation du brouillon de pre-version
+    name: Creation du brouillon de release
     needs: [build, attest]
     runs-on: ubuntu-latest
     permissions:
@@ -289,7 +291,7 @@ jobs:
             echo "P5 : depot inattendu (${CURRENT_REPO}), attendu ${EXPECTED_REPO}." >&2
             exit 1
           fi
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
             echo "P10 : tag invalide." >&2
             exit 1
           fi
@@ -304,7 +306,7 @@ jobs:
             exit 1
           fi
 
-      - name: Creer la release en brouillon (pre-version)
+      - name: Creer la release en brouillon (pre-version seulement pour un tag -rc)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -316,9 +318,9 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<'EOF'
-          ## Pre-version Windows (x64)
+          ## UTS_HEADING
 
-          Cette archive est une **pre-version de test** pour **Windows 11 (64 bits)**. Windows 10 est **non teste**.
+          UTS_INTRO pour **Windows 11 (64 bits)**. Windows 10 est **non teste**.
 
           - **Binaire non signe** : Windows SmartScreen affiche un avertissement au premier lancement (« Windows a protege votre ordinateur » -> « Informations complementaires » -> « Executer quand meme »). Verifiez d'abord l'empreinte SHA-256 ci-dessous ; si l'empreinte ne correspond pas, **ne lancez pas le fichier** et signalez-le (voir `SECURITY.md`).
           - **Confinement Windows** : si vous extrayez le zip dans `Telechargements`, `Bureau` ou `Documents`, Utsushi propose au premier lancement le bouton « Autoriser ce dossier » pour accorder uniquement la lecture et l'execution a `ALL APPLICATION PACKAGES` sur ses quatre executables (sans modifier le dossier ni d'autres fichiers).
@@ -347,6 +349,17 @@ jobs:
 
           Notice complete : `README-PREVERSION.md` dans le zip (`docs/PREVERSION-WINDOWS.md` dans le depot).
           EOF
+          if [[ "${RELEASE_TAG}" == *-rc.* ]]; then
+            prerelease_flag="--prerelease"
+            heading="Pre-version Windows (x64)"
+            intro="Cette archive est une **pre-version de test**"
+          else
+            prerelease_flag=""
+            heading="Windows (x64)"
+            intro="Cette archive est la **version finale**"
+          fi
+          sed -i "s|UTS_HEADING|${heading}|g" notes.md
+          sed -i "s|UTS_INTRO|${intro}|g" notes.md
           sed -i "s|UTS_ZIP_NAME|${ZIP_NAME}|g" notes.md
           sed -i "s|UTS_RUSTC_VERSION|${RUSTC_VERSION}|g" notes.md
           sed -i "s|UTS_REPRO_DETAIL|${REPRO_DETAIL}|g" notes.md
@@ -355,6 +368,6 @@ jobs:
             "dist/${ZIP_NAME}" \
             "dist/SHA256SUMS" \
             --draft \
-            --prerelease \
+            ${prerelease_flag} \
             --title "Utsushi ${RELEASE_TAG}" \
             --notes-file notes.md
