@@ -12,4 +12,4 @@ Aucun délai de réponse n'est promis.
 
 ## Versions prises en charge
 
-Aucune version n'est publiée : le code est en développement.
+Seule la dernière version `0.1.x` publiée (actuellement `v0.1.0`) reçoit les correctifs de sécurité.

@@ -12,7 +12,7 @@ Le zip contient exactement sept fichiers qui doivent rester dans le meme dossier
 - `utsushi-analyze-child.exe` (module d'analyse confine)
 - `utsushi-audio.exe` (module de decodage audio confine)
 - `LICENSE` (licence GPL-3.0-or-later)
-- `README-PREVERSION.md` (cette notice)
+- `README-PREVERSION.md` (cette notice ; nom de fichier historique conserve pour la serie 0.1.x, comme `docs/PREVERSION-WINDOWS.md` dans le depot)
 - `THIRD-PARTY-LICENSES` (licences des dependances tierces)
 
 ## 2. Verifier l'integrite avant le premier lancement
