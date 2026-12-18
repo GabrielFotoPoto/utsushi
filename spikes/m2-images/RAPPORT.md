@@ -12,7 +12,7 @@ M.2 (section 7). Preuves reproductibles, toutes vertes sur cette machine :
 Cette version suit trois relectures de la PR #192 par un autre agent (Codex). Ce qu'elles ont changé, et ce qui reste
 ouvert, est résumé en fin de rapport.
 
-## Verdict : GO, avec deux écarts à faire valider
+## Verdict : GO, avec deux écarts acceptés
 
 La chaîne visée tient sur Apple Silicon, mesurée sur cette machine :
 
@@ -69,20 +69,22 @@ CPU simultanées au même instant, ce que nous ne savons pas instrumenter.
 | **témoin positif** (réécriture complète achevée avant le redessin) | redessin contre motif témoin partout | 0 pixel d'écart : une réécriture est vue sur tous les pixels |
 | **entre les deux moitiés de la réécriture**, 3 fois | redessin contre image composite (haut témoin, bas d'origine) | 0 pixel d'écart, exactement 460 800 pixels d'écart à l'image d'origine (la moitié haute en 1280x720, exigé par l'essai), puis 0 écart au témoin complet après la fin : **écart 2** |
 
-## Écarts à faire valider
+## Écarts acceptés
+
+Les deux écarts ont été acceptés par le porteur du projet le 2026-12-18.
 
 1. **Import en écriture.** Sur une surface reçue, le principal a pris un verrou en écriture et modifié un octet
    (essai « droits de l'import »). L'import public (`IOSurfaceLookupFromMachPort`) n'a pas de paramètre de droits,
    et nous n'avons pas trouvé d'option qui impose la lecture seule à un autre processus. Nous n'avons pas prouvé
    qu'aucune n'existe. La texture Metal, elle, n'est créée qu'avec l'usage `ShaderRead`. **Analyse, non mesurée** :
    la protection perdue est celle du fils contre le principal, déjà le plus privilégié ; la frontière fils compromis
-   vers principal n'en dépend pas. **Proposition** : accepter, et le consigner dans `docs/MODELE-MENACE.md` en M.6.
+   vers principal n'en dépend pas. **Décision** : accepté (2026-12-18) ; à consigner dans `docs/MODELE-MENACE.md` en M.6.
 2. **Image altérée par un fils compromis.** Un fils qui réécrit sa surface pendant l'affichage fait afficher une image
    mélangée (essai ci-dessus). La surface appartient au fils, qui garde l'écriture ; sous Windows aussi, le décodeur
    garde l'écriture sur sa texture. **Analyse, non mesurée** : un fils compromis peut déjà choisir les pixels qu'il
    décode. Sur le chemin GPU, le principal ne fait qu'échantillonner une texture ; sur le chemin de contrôle CPU
    (`--cpu`), il copie les octets par lectures volatiles avant de les interpréter et ne forme jamais de référence
-   Rust sur la mémoire partagée. **Proposition** : accepter, comme sous Windows.
+   Rust sur la mémoire partagée. **Décision** : accepté (2026-12-18), comme sous Windows.
 
 ## Confinement
 
