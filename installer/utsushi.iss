@@ -248,6 +248,8 @@ var
   ExePath: String;
 begin
   Result := False;
+  SetEnvironmentVariable('PSModulePath',
+    ExpandConstant('{win}\System32\WindowsPowerShell\v1.0\Modules'));
   ExePath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   if TryPowerShellCapture(ExePath, Params, Code, Output) then begin
     Result := True;
