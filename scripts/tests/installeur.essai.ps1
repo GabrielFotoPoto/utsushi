@@ -200,19 +200,38 @@ function Get-InheritedAclSignature([string]$Path) {
     } | Sort-Object)
     return ($rules -join "`n")
 }
-function Test-ExeContainerAce([string]$Path) {
+function Get-CanonicalExplicitAceLines([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
-    $explicitObjects = @($acl.Access | Where-Object { -not $_.IsInherited })
-    if ($explicitObjects.Count -ne 1) { return $false }
-    $rule = $explicitObjects[0]
-    if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return $false }
-    if ($rule.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None) { return $false }
-    if ($rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { return $false }
-    $mask = [long]$rule.FileSystemRights
-    # RX specifique 0x1200a9 ou RX generique 0xA0000000 (alias SDDL GRGX).
-    if (($mask -ne 1179817) -and ($mask -ne -1610612736)) { return $false }
     $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
-    if ($sddl -notmatch '\(A;;[^;]*;[^;]*;[^;]*;(AC|S-1-15-2-1)\)') { return $false }
+    $lines = @()
+    foreach ($m in [regex]::Matches($sddl, '\(([^()]*)\)')) {
+        $p = $m.Groups[1].Value -split ';'
+        if ($p.Count -ge 6) {
+            if ($p[1] -notmatch 'ID') {
+                $r = $p[2]
+                if ($r -match '^(?i)(0x1200a9|GRGX|GXGR)$') { $r = 'RX' }
+                $sid = $p[5]
+                if ($sid -eq 'AC') { $sid = 'S-1-15-2-1' }
+                $lines += ($p[0] + '|' + $p[1] + '|' + $r + '|' + $p[3] + '|' + $p[4] + '|' + $sid)
+            }
+        }
+    }
+    return @($lines | Sort-Object)
+}
+function Test-ExeContainerAce([string]$Path, [string]$ControlPath) {
+    $exeLines = @(Get-CanonicalExplicitAceLines $Path)
+    $ctlLines = @(Get-CanonicalExplicitAceLines $ControlPath)
+    if ($exeLines.Count -ne $ctlLines.Count + 1) { return $false }
+    $remaining = New-Object System.Collections.ArrayList
+    foreach ($x in $ctlLines) { [void]$remaining.Add($x) }
+    $added = @()
+    foreach ($x in $exeLines) {
+        $idx = $remaining.IndexOf($x)
+        if ($idx -ge 0) { $remaining.RemoveAt($idx) } else { $added += $x }
+    }
+    if ($remaining.Count -ne 0) { return $false }
+    if ($added.Count -ne 1) { return $false }
+    if ($added[0] -ne 'A||RX|||S-1-15-2-1') { return $false }
     return $true
 }
 function Test-NoExplicitAce([string]$Path) {
@@ -476,7 +495,12 @@ try {
     }
 
     # ---- Installation (par utilisateur, sans droits administrateur) ----
-    $code = Start-Setup $setup
+    $normalLog = Join-Path $tmpRoot 'setup-normal.log'
+    $code = Start-Setup $setup @("/LOG=$normalLog")
+    if (($code -ne 0) -and (Test-Path -LiteralPath $normalLog)) {
+        Write-Host '--- journal installeur (extrait) ---'
+        Get-Content -LiteralPath $normalLog | Select-Object -Last 80 | ForEach-Object { Write-Host $_ }
+    }
     $installed = Test-Path -LiteralPath $InstallDir
     Verifier 'L4-1 installation silencieuse reussit (code 0, dossier utilisateur cree)' (($code -eq 0) -and $installed)
 
@@ -512,8 +536,9 @@ try {
     # ---- L4-8 : droit (RX) direct sans heritage sur les quatre exe seulement ----
     $exeNamesForAcl = @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe')
     $containerAclOk = $true
+    $licenseControl = Join-Path $InstallDir 'LICENSE'
     foreach ($exe in $exeNamesForAcl) {
-        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe))) { $containerAclOk = $false }
+        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe) $licenseControl)) { $containerAclOk = $false }
     }
     Verifier 'L4-8 droit (RX) direct sans heritage pour S-1-15-2-1 sur les quatre exe' $containerAclOk
     $noOtherAceOk = Test-NoExplicitAce $InstallDir
@@ -608,8 +633,9 @@ try {
     # ---- L4-8 mise a jour d'une installation existante : ACE sur les nouveaux binaires ----
     $codeUpgrade = Start-Setup $setup
     $upgradeAclOk = $true
+    $upgradeControl = Join-Path $InstallDir 'LICENSE'
     foreach ($exe in $exeNamesForAcl) {
-        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe))) { $upgradeAclOk = $false }
+        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe) $upgradeControl)) { $upgradeAclOk = $false }
     }
     $parentAclUpgrade = $true
     if ($preParentExists) {
@@ -708,7 +734,7 @@ try {
 
     # ---- L4-8 retour arriere : icacls introuvable, puis echec simule apres le premier exe ----
     $issText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw -Encoding UTF8).Replace("`r`n", "`n")
-    $missingVariantText = $issText.Replace("Icacls := SystemToolPath('icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');")
+    $missingVariantText = $issText.Replace("Icacls := ExpandConstant('{sys}\icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');")
     if ($missingVariantText -eq $issText) { throw 'Variante retour arriere : motif icacls introuvable absent' }
     $partialVariantText = $issText.Replace("    if not IsRegularFile(FilePath) then begin`n", "    if (I = 1) or (not IsRegularFile(FilePath)) then begin`n")
     if ($partialVariantText -eq $issText) { throw 'Variante retour arriere : motif echec partiel absent' }
