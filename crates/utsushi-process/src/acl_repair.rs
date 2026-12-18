@@ -599,10 +599,13 @@ fn repair_in_dir_internal(dir: &Path, hooks: RepairHooks<'_>) -> Result<RepairOu
     let _sid_guard = OwnedLocalMem(all_app_packages_sid.0);
 
     // 2. Ouvrir, verifier et verrouiller les 4 executables (sans FILE_SHARE_DELETE) avant toute ecriture.
-    let mut locked = Vec::with_capacity(DELIVERABLE_EXES.len());
+    let mut locked: Vec<LockedExecutable> = Vec::with_capacity(DELIVERABLE_EXES.len());
     for &name in DELIVERABLE_EXES {
         let item = open_and_verify_executable(&canonical_dir, name, all_app_packages_sid)?;
-        if item.file_id.volume != dir_id.volume {
+        if item.file_id.volume != dir_id.volume
+            || item.file_id == dir_id
+            || locked.iter().any(|prev| prev.file_id == item.file_id)
+        {
             return Err(RepairError::InvalidExecutable { file: name });
         }
         if name == DELIVERABLE_EXES[0]
@@ -835,12 +838,12 @@ mod tests {
     #[test]
     fn toctou_poignee_dossier_seule_bloque_renommage_avec_erreur_partage() {
         // Test TDD : avec UNIQUEMENT la poignee du dossier ouverte (avant d'ouvrir les 4 exe),
-        // une tentative de renommage du dossier doit echouer avec ERROR_SHARING_VIOLATION (32)
-        // ou ERROR_ACCESS_DENIED (5).
+        // une tentative de renommage du dossier doit echouer avec ERROR_SHARING_VIOLATION (32) ;
+        // une fois la poignee fermee (temoin positif), le meme renommage doit reussir.
         let tmp = ScratchDir::new("toctou-dir-only");
         make_private_package(tmp.path());
 
-        let (_canonical, _dir_lock, _dir_id) = validate_and_lock_dir(tmp.path()).expect("verrouillage dossier");
+        let (_canonical, dir_lock, _dir_id) = validate_and_lock_dir(tmp.path()).expect("verrouillage dossier");
         let renamed_dir =
             tmp.path().with_file_name(format!("{}-renomme", tmp.path().file_name().unwrap().to_string_lossy()));
 
@@ -851,7 +854,11 @@ mod tests {
             Some(32), // ERROR_SHARING_VIOLATION
             "code Win32 exact ERROR_SHARING_VIOLATION (32) attendu, recu : {err:?}"
         );
-        let _ = fs::remove_dir_all(&renamed_dir);
+
+        // Temoin positif : apres fermeture de la poignee du dossier, le meme renommage reussit.
+        drop(dir_lock);
+        fs::rename(tmp.path(), &renamed_dir).expect("temoin positif : le renommage doit reussir apres drop(dir_lock)");
+        fs::rename(&renamed_dir, tmp.path()).expect("restauration dossier temporaire");
     }
 
     #[test]
@@ -893,7 +900,14 @@ mod tests {
         assert!(hook_ran.load(Ordering::SeqCst));
         assert!(dir_rename_blocked.load(Ordering::SeqCst), "TOCTOU : le renommage du dossier doit etre bloque");
         assert!(file_rename_blocked.load(Ordering::SeqCst), "TOCTOU : le renommage d'un exe doit etre bloque");
-        let _ = fs::remove_dir_all(&renamed_dir);
+
+        // Temoins positifs : une fois la reparation terminee (poignees fermees), les deux renommages reussissent.
+        let exe = tmp.path().join(DELIVERABLE_EXES[1]);
+        let exe_alt = tmp.path().join("echange.exe");
+        fs::rename(&exe, &exe_alt).expect("temoin positif : renommage exe apres fermeture des poignees");
+        fs::rename(&exe_alt, &exe).expect("restauration exe");
+        fs::rename(tmp.path(), &renamed_dir).expect("temoin positif : renommage dossier apres fermeture des poignees");
+        fs::rename(&renamed_dir, tmp.path()).expect("restauration dossier");
     }
 
     #[test]
