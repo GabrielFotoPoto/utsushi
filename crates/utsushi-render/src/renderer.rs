@@ -267,28 +267,34 @@ impl Renderer {
             .transpose()?;
 
         let device = &gpu.device;
-        let module = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nv12"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(OUTPUT_FORMAT.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        // Serialize DXBC->DXIL conversion in dxilconv.dll: concurrent CreateGraphicsPipelineState calls across
+        // devices fault at dxilconv.dll+0xb28e5 (0xc0000005) when wgpu-hal falls back to FXC (no dxcompiler.dll).
+        static PIPELINE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let pipeline = {
+            let _guard = PIPELINE_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let module = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nv12"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(OUTPUT_FORMAT.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let layout = pipeline.get_bind_group_layout(0);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
