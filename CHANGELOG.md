@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Modifié
+
+- Workflow de release (`.github/workflows/release.yml`) : il accepte désormais un tag de version finale `vX.Y.Z` en plus de `vX.Y.Z-rc.N` (déclencheur `v*.*.*`, validation du motif `^vX.Y.Z(-rc.N)?$` dans les jobs `build` et `draft-release`). La release reste toujours créée en brouillon ; l'option `--prerelease` n'est posée que pour un tag `-rc.N`, et les notes générées disent « version finale » ou « pré-version de test » selon le cas. Les contrôles P5 (SHA du tag sur `main`, CI verte sur ce SHA, dépôt officiel) et P10 (empreintes avant attestation et avant brouillon) sont inchangés, tout comme les droits des jobs. Le motif de tag a été vérifié en local (PowerShell et bash : `v0.1.0` et `v0.1.0-rc.3` acceptés, `v0.1.0-beta`, `v0.1`, `v01.0.0x` refusés). **Non vérifié** : un run réel du workflow sur un tag de version finale (premier essai à la publication de `v0.1.0`).
+
 ## [0.1.0-rc.2] - 2026-12-18
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé. **Remplace `v0.1.0-rc.1`** : le tag `v0.1.0-rc.1` existe mais n'a jamais produit de release, car le workflow de publication a échoué à l'étape des notices de licences (run 50239442029, voir « Corrigé »). Le tag n'a été ni supprimé ni déplacé ; le contenu fonctionnel est celui de la section `0.1.0-rc.1` ci-dessous, sans autre changement de code.
