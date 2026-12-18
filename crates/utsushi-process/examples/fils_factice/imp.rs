@@ -169,7 +169,10 @@ pub(crate) fn main() {
             let Some(Message::Seek { .. }) = read_message(&mut input).expect("lecture du seek") else {
                 panic!("Seek attendu");
             };
-            for fence_val in 1..=500 {
+            // Borne choisie dans [65, 127] : strictement supérieure à MAX_STALE_MESSAGES (64)
+            // pour déclencher `StaleFlood`, et strictement inférieure à `INBOX_LEN` (128) pour
+            // ne jamais saturer la file de réception (`ReceiveQueueFull`) sous charge CPU.
+            for fence_val in 1..=80 {
                 send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 });
             }
             park();
