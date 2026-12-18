@@ -6,6 +6,8 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
+- Test dédié du cas « file de réception pleine » (tests seuls, aucun changement du code de production) : `a_full_receive_queue_kills_the_child_with_receive_queue_full` (`crates/utsushi-process/tests/processus.rs`) fait inonder le principal par le fils factice (nouveau mode `inbox-flood`, `crates/utsushi-process/examples/fils_factice/imp.rs`) sans que le principal lise rien, attend sans durée fixe que le fils observe la saturation (écriture refusée parce que le lecteur a fermé le tube), puis vérifie que l'échec est exactement `ReceiveQueueFull` et que le fils est tué. `a_stale_flood_kills_the_child` (`StaleFlood`) reste inchangé. **Non vérifié** : le cas sous charge système forte au-delà de 20 exécutions de suite ; la saturation dans le vrai fils audio (`son_s1.rs` accepte toujours `ReceiveQueueFull | AudioQueueFull`).
+
 - Test `a_stale_flood_kills_the_child` (`crates/utsushi-process/examples/fils_factice/imp.rs`) : réduction de la rafale de `FrameReady` périmés de 500 à 80 (`65 <= 80 < 128`), soit au-dessus de `MAX_STALE_MESSAGES` (64) et en dessous de `INBOX_LEN` (128), afin d'éliminer la course avec `ReceiveQueueFull` sous charge CPU sans modifier ni `child.rs` ni les limites IPC.
 
 ### Code, tests et cadrage

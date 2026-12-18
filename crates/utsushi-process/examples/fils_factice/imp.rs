@@ -177,6 +177,22 @@ pub(crate) fn main() {
             }
             park();
         }
+        "inbox-flood" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            // Attend le seek, puis envoie sans fin des messages valides sans que le principal en lise un seul.
+            let Some(Message::Seek { .. }) = read_message(&mut input).expect("lecture du seek") else {
+                panic!("Seek attendu");
+            };
+            let saturation = format!("{}.saturation", options.report.clone().expect("--report"));
+            // Quand la file de réception du principal (INBOX_LEN) est pleine, son lecteur s'arrête et ferme le tube :
+            // la première écriture qui échoue prouve que la saturation est acquise. Elle seule déclenche le fichier lu par le test.
+            let mut fence_val = 1;
+            while write_message(&mut output, &Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 }).is_ok() {
+                fence_val += 1;
+            }
+            std::fs::write(&saturation, "saturee").expect("rapport de saturation");
+            park();
+        }
         "deaf" => {
             send(&mut output, Message::PoolInit(pool(epoch)));
             park();

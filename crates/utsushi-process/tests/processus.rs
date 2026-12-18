@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use commun::{Scratch, collect_until_failed, expect_message, process_gone, spawn, spawn_with, supervisor};
 use utsushi_ipc::{ErrorCode, IpcError, Kind, Message, Peer, Role, SeekMode};
-use utsushi_process::{Failure, Policies, SendError, Timeouts};
+use utsushi_process::{Event, Failure, Policies, SendError, Timeouts};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Threading::CreateEventW;
@@ -648,6 +648,41 @@ fn a_stale_flood_kills_the_child() {
     child.seek(2, SeekMode::Precise, 0).expect("seek");
     let (_, failure) = collect_until_failed(&mut child, long_wait());
     assert_eq!(failure, Failure::Ipc(IpcError::StaleFlood));
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils qui, après un seek, envoie sans fin des messages valides pendant que le principal ne lit rien
+// WHEN la file de réception (INBOX_LEN) est saturée et que le principal reprend la lecture THEN l'échec est exactement
+// `ReceiveQueueFull` (jamais `StaleFlood`, qui exige de consommer 65 messages périmés) et le fils est tué.
+//
+// Synchronisation sans attente à durée fixe : quand la file est pleine, le lecteur du principal s'arrête et ferme son
+// extrémité du tube ; l'écriture suivante du fils échoue, et seul ce fait fait écrire au fils le fichier
+// `<rapport>.saturation`. Le test ne consomme rien avant de l'avoir lu : la saturation est alors acquise.
+#[test]
+fn a_full_receive_queue_kills_the_child_with_receive_queue_full() {
+    let scratch = Scratch::new("file-pleine");
+    let report = scratch.file("rapport.txt");
+    let saturation = scratch.file("rapport.txt.saturation");
+    let mut child = spawn("inbox-flood", &["--report", report.to_str().unwrap()], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    child.seek(2, SeekMode::Precise, 0).expect("seek");
+
+    let deadline = Instant::now() + long_wait();
+    while std::fs::read_to_string(&saturation).ok().as_deref() != Some("saturee") {
+        assert!(Instant::now() < deadline, "le fils n'a pas observé la saturation de la file");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child.is_running(), "rien n'a encore été consommé : le principal ne doit pas avoir échoué avant");
+
+    let event = child.next_event(long_wait());
+    assert!(
+        matches!(event, Some(Event::Failed(Failure::Ipc(IpcError::ReceiveQueueFull)))),
+        "ReceiveQueueFull attendu, recu : {event:?}"
+    );
+    assert_eq!(child.failure(), Some(&Failure::Ipc(IpcError::ReceiveQueueFull)));
     assert!(process_gone(pid));
 }
 
