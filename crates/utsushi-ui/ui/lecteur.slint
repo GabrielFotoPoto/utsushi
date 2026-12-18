@@ -37,6 +37,11 @@ export component MainWindow inherits Window {
     in property <int> screen: 0;
     // Identifiant stable du genre d'erreur (`ErrorKind::id`) : les textes sont traduits ici, pas par Rust.
     in property <string> error-kind;
+    // Code d'echec de reparation du confinement (0 aucun, 1..6 selon la cause) et noms fixes des fichiers concernes.
+    in property <int> sandbox-repair-error: 0;
+    in property <string> sandbox-repair-file;
+    in property <string> sandbox-repair-rollback;
+    callback authorize-folder();
     in property <bool> playing: false;
     in property <bool> fullscreen: false;
     // Vue minimale (sous-lot 2.6, C90) : ni barre de commandes ni ligne d'etat, la video seule.
@@ -65,6 +70,14 @@ export component MainWindow inherits Window {
     in property <int> rate: 100;
     in property <int> requested-rate: 100;
     property <bool> rates-open;
+    // Vrai quand un menu, une liste ou un champ peut utiliser Haut/Bas (ou hors ecran de lecture) : la table
+    // laisse alors ces fleches a l'interface au lieu de regler le volume.
+    out property <bool> arrows-owned-by-control:
+        root.screen != 2
+        || root.prefs-open
+        || root.goto-open
+        || root.end-choice-open
+        || (root.rates-open && !root.fullscreen && !root.minimal);
     callback choose-rate(int);
     callback goto-submit(string);
 
@@ -128,8 +141,8 @@ export component MainWindow inherits Window {
     callback replace-faulty();
     callback dismiss-fault();
 
-    // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj) ; vrai : l'evenement est traite.
-    callback key-event(string, bool, bool, bool) -> bool;
+    // Toute touche part ici vers la table d'actions (texte, ctrl, alt, maj, repetition) ; vrai : l'evenement est traite.
+    callback key-event(string, bool, bool, bool, bool) -> bool;
     // Un bouton demande l'action de ce nom (ActionId::name).
     callback action(string);
     // Geste de la souris sur la zone video : "click", "double-click".
@@ -153,16 +166,17 @@ export component MainWindow inherits Window {
     public function focus-window() { root-focus.focus(); }
 
     init => { root-focus.focus(); }
-    // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran) ou se
-    // desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune touche (C21).
+    // Un controle qui a le focus peut disparaitre (erreur fermee, barre du bas masquee en plein ecran ou en vue
+    // minimale) ou se desactiver : le focus revient a la fenetre, sinon les raccourcis ne recevraient plus aucune
+    // touche (C21). Le menu de vitesse suit la barre qu'il masque.
     changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
-    changed minimal => { root-focus.focus(); }
+    changed minimal => { root.rates-open = false; root-focus.focus(); }
 
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
         key-pressed(event) => {
-            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat)) {
                 return accept;
             }
             reject
@@ -264,13 +278,23 @@ export component MainWindow inherits Window {
                                 accessible-role: AccessibleRole.text;
                             }
                             Body { text: Texts.error-detail(root.error-kind); }
+                            if root.error-kind == "sandbox-folder-unreadable" && root.sandbox-repair-error != 0 : Body {
+                                text: Texts.sandbox-repair-error(root.sandbox-repair-error, root.sandbox-repair-file, root.sandbox-repair-rollback);
+                                color: Theme.error;
+                            }
                             HorizontalLayout {
                                 spacing: Theme.spacing;
                                 alignment: start;
+                                if root.error-kind == "sandbox-folder-unreadable" : Button {
+                                    name: "authorize-folder";
+                                    text: Texts.authorize-folder;
+                                    primary: true;
+                                    clicked => { root.authorize-folder(); }
+                                }
                                 Button {
                                     name: "open-other";
                                     text: Texts.open-other;
-                                    primary: true;
+                                    primary: root.error-kind != "sandbox-folder-unreadable";
                                     clicked => { root.action("open"); }
                                 }
                                 Button {
@@ -580,7 +604,7 @@ export component BarWindow inherits Window {
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
 
-    callback key-event(string, bool, bool, bool) -> bool;
+    callback key-event(string, bool, bool, bool, bool) -> bool;
     callback action(string);
     callback seek-to(float);
     // La souris bouge sur la barre : elle ne doit pas se masquer sous le pointeur.
@@ -592,7 +616,7 @@ export component BarWindow inherits Window {
 
     root-focus := FocusScope {
         key-pressed(event) => {
-            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.repeat)) {
                 return accept;
             }
             reject

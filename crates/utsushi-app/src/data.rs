@@ -489,6 +489,14 @@ impl Data {
             store.report(Event::SmtcUnavailable);
         }
     }
+
+    /// Trace une tentative de reparation des droits du confinement (V2) : identifiant fixe uniquement,
+    /// jamais de chemin ni de donnee personnelle, jamais ecrit en mode prive.
+    pub fn sandbox_repair_event(&mut self, outcome: &'static str) {
+        if let Some(store) = &self.store {
+            store.report(Event::SandboxRepair(outcome));
+        }
+    }
 }
 
 impl Data {
@@ -673,6 +681,24 @@ mod tests {
         let mut private = quiet.data(NOW);
         private.apply(Change::Private(true));
         private.smtc_unavailable();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    #[test]
+    fn given_sandbox_repair_event_when_reported_then_fixed_code_is_logged_without_path_or_in_private_mode() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.sandbox_repair_event("repaired");
+        data.sandbox_repair_event("rollback-failed");
+        let log = log_text(&dir);
+        assert!(log.contains("sandbox-repair repaired"), "journal : {log}");
+        assert!(log.contains("sandbox-repair rollback-failed"), "journal : {log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.sandbox_repair_event("repaired");
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 

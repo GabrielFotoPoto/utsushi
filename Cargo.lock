@@ -4958,7 +4958,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utsushi-analyze"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "utsushi-analyze",
  "utsushi-ipc",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-app"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "slint",
  "utsushi-analyze",
@@ -4983,7 +4983,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-audio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cpal",
  "rubato",
@@ -4997,7 +4997,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-fuzz"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "utsushi-analyze",
  "utsushi-audio",
@@ -5007,11 +5007,11 @@ dependencies = [
 
 [[package]]
 name = "utsushi-ipc"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "utsushi-media"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "utsushi-analyze",
  "utsushi-ipc",
@@ -5023,7 +5023,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-process"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "utsushi-ipc",
  "utsushi-process",
@@ -5032,7 +5032,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-render"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "utsushi-ipc",
  "utsushi-process",
@@ -5043,14 +5043,14 @@ dependencies = [
 
 [[package]]
 name = "utsushi-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "utsushi-ui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "slint",
  "slint-build",

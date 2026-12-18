@@ -336,6 +336,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         current: RefCell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
+        sandbox_retry_path: RefCell::default(),
         opening: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -488,6 +489,14 @@ struct App {
     smtc: RefCell<Option<Smtc>>,
     /// Résultat du filtre d'exclusion pour le fichier affiché, calculé à l'ouverture (pas à chaque position).
     file_excluded: Cell<bool>,
+    /// Chemin du fichier en cours d'ouverture lors d'un echec `SandboxFolderUnreadable` (relance apres P1).
+    sandbox_retry_path: RefCell<Option<PathBuf>>,
+}
+
+/// `from_bar` : la touche vient de la barre du plein écran. Un menu ouvert dans la fenêtre principale ne bloque
+/// jamais Haut/Bas quand la touche vient de la barre.
+fn control_focused_from_key(from_bar: bool, main_arrows_owned_by_control: bool) -> bool {
+    !from_bar && main_arrows_owned_by_control
 }
 
 impl App {
@@ -500,13 +509,23 @@ impl App {
         let with_app = |weak: &Weak<App>| weak.upgrade();
         self.main.on_key_event({
             let weak = weak.clone();
-            move |text, ctrl, alt, shift| with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, false))
+            move |text, ctrl, alt, shift, repeat| {
+                with_app(&weak).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, repeat, false))
+            }
         });
         self.main.on_action({
             let weak = weak.clone();
             move |name| {
                 if let Some(app) = with_app(&weak) {
                     app.on_action(&name);
+                }
+            }
+        });
+        self.main.on_authorize_folder({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with_app(&weak) {
+                    app.on_authorize_folder();
                 }
             }
         });
@@ -627,13 +646,18 @@ impl App {
 
     /// `from_bar` : la touche vient de la barre du plein écran. Tab y parcourt alors ses contrôles (le modèle ne le
     /// lie pas), au lieu de ramener au premier (C21).
-    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, from_bar: bool) -> bool {
+    fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
-        self.model.borrow_mut().set_bar_focused(from_bar);
+        {
+            let mut model = self.model.borrow_mut();
+            model.set_bar_focused(from_bar);
+            model.set_control_focused(control_focused_from_key(from_bar, self.main.get_arrows_owned_by_control()));
+        }
         let bound = self.model.borrow().is_bound(input);
         if bound {
-            self.on_input(input);
+            let effects = self.model.borrow_mut().handle_key(input, repeat, self.now());
+            self.apply(effects);
         }
         bound
     }
@@ -766,6 +790,10 @@ impl App {
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_path(&self, path: PathBuf) {
         self.main.set_audio_notice_id("".into());
+        self.main.set_sandbox_repair_error(0);
+        self.main.set_sandbox_repair_file("".into());
+        self.main.set_sandbox_repair_rollback("".into());
+        *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
@@ -921,6 +949,15 @@ impl App {
                     return;
                 }
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
+                let retry_path = if error.kind == utsushi_ui::ErrorKind::SandboxFolderUnreadable {
+                    self.opening.borrow().pending_path()
+                } else {
+                    None
+                };
+                *self.sandbox_retry_path.borrow_mut() = retry_path;
+                self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
@@ -946,6 +983,34 @@ impl App {
             }
         }
         self.apply(effects);
+    }
+
+    /// Reparation du confinement Windows demandee explicitement par l'utilisateur (lot pre-version, V2).
+    fn on_authorize_folder(&self) {
+        match utsushi_process::repair_packaged_executables() {
+            Ok(outcome) => {
+                let code = match outcome {
+                    utsushi_process::RepairOutcome::AlreadyReadable => "already-readable",
+                    utsushi_process::RepairOutcome::Repaired => "repaired",
+                };
+                self.data.borrow_mut().sandbox_repair_event(code);
+                self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
+                if let Some(path) = self.sandbox_retry_path.borrow_mut().take() {
+                    self.open_path(path);
+                } else {
+                    self.on_action("dismiss-error");
+                }
+            }
+            Err(err) => {
+                self.data.borrow_mut().sandbox_repair_event(err.log_code());
+                let (ui_code, file_label, rollback_label) = sandbox_repair_ui_error(&err);
+                self.main.set_sandbox_repair_file(file_label.into());
+                self.main.set_sandbox_repair_rollback(rollback_label.into());
+                self.main.set_sandbox_repair_error(ui_code);
+            }
+        }
     }
 
     // --- Données locales (sous-lot 1.9) -----------------------------------------------------------------------------
@@ -1457,8 +1522,10 @@ impl App {
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         bar.on_key_event({
             let weak = weak.clone();
-            move |text, ctrl, alt, shift| {
-                weak.as_ref().and_then(Weak::upgrade).is_some_and(|app| app.on_key(&text, ctrl, alt, shift, true))
+            move |text, ctrl, alt, shift, repeat| {
+                weak.as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|app| app.on_key(&text, ctrl, alt, shift, repeat, true))
             }
         });
         bar.on_action({
@@ -1792,6 +1859,10 @@ impl Opening {
         serial >= self.session_serial
     }
 
+    fn pending_path(&self) -> Option<PathBuf> {
+        self.pending.as_ref().map(|(path, _)| path.clone())
+    }
+
     fn close(&mut self, serial: u32) {
         self.session_serial = serial;
         self.clear();
@@ -1824,6 +1895,24 @@ fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
         utsushi_render::Matrix::Bt709 => "BT.709",
     };
     Some((name, i32::try_from(started.height).unwrap_or(i32::MAX)))
+}
+
+/// Traduit un `RepairError` en `(code UI, fichier en echec, fichiers dont la restauration a echoue)`.
+fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, String) {
+    if !err.rollback_failed().is_empty() {
+        let failed = err.file().unwrap_or("utsushi.exe").to_owned();
+        let rollback = err.rollback_failed().join(", ");
+        return (5, failed, rollback);
+    }
+    match err {
+        utsushi_process::RepairError::RefusedLocation(_) => (1, String::new(), String::new()),
+        utsushi_process::RepairError::InvalidExecutable { file } => (2, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::PermissionDenied { file, .. } => (3, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::StillUnreadable { file, .. } => (4, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::OsError { file, .. } => {
+            (6, file.unwrap_or("utsushi.exe").to_owned(), String::new())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1869,6 +1958,13 @@ mod tests {
         assert_eq!(seconds(-5), 0.0);
         assert_eq!(seconds(2_500_000), 2.5);
         assert!(seconds(i64::MAX).is_finite());
+    }
+
+    #[test]
+    fn given_a_key_from_the_fullscreen_bar_then_a_main_window_menu_never_blocks_volume_arrows() {
+        assert!(!control_focused_from_key(true, true), "barre plein écran : Haut/Bas reste au volume");
+        assert!(!control_focused_from_key(false, false), "fenêtre principale sans menu : Haut/Bas au volume");
+        assert!(control_focused_from_key(false, true), "fenêtre principale avec menu : Haut/Bas au contrôle");
     }
 
     #[test]
@@ -1988,5 +2084,18 @@ mod tests {
         opening.close(4);
         assert!(!opening.accepts_failure(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_repair_and_rollback_failure_then_ui_keeps_both_first_file_and_rollback_files() {
+        let err = utsushi_process::RepairError::PermissionDenied {
+            file: "utsushi-analyze-child.exe",
+            code: 5,
+            rollback_failed: vec!["utsushi.exe", "utsushi-decode.exe"],
+        };
+        let (code, failed_file, rollback_files) = sandbox_repair_ui_error(&err);
+        assert_eq!(code, 5);
+        assert_eq!(failed_file, "utsushi-analyze-child.exe");
+        assert_eq!(rollback_files, "utsushi.exe, utsushi-decode.exe");
     }
 }

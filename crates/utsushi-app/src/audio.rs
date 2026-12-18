@@ -8,19 +8,20 @@
 //!   `NaN`/`Inf`) arrête proprement le fils audio et remonte un `ErrorKind` attribué au son, sans jamais
 //!   interrompre la lecture vidéo.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 #[cfg(feature = "test-hooks")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use utsushi_audio::{
-    AudioOutputError, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, ValidatedPcmBlock,
-    WasapiOutput,
+    AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
+    ValidatedPcmBlock, WasapiOutput,
 };
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Peer, SeekMode};
 use utsushi_process::{
@@ -100,6 +101,10 @@ const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
 
 /// Cadence d'attente du fil audio dédié quand aucune commande n'arrive.
 const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
+/// Délai entre deux tentatives de réouverture du périphérique après une perte.
+const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// Au-delà, une perte de périphérique qui ne se récupère pas devient une panne audio signalée.
+const RECOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Pilotage du son depuis le moteur de lecture (`AudioThread` en production, `AudioPipeline` dans les tests synchrones).
 pub trait AudioControl {
@@ -107,6 +112,14 @@ pub trait AudioControl {
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
     fn set_volume(&mut self, percent: i32);
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind>;
+    /// Position média courante de l'horloge audio maître, si elle est disponible.
+    fn clock_position_us(&self) -> Option<i64> {
+        None
+    }
+    /// Vrai lorsque le flux audio est terminé et que la sortie a consommé tous les échantillons.
+    fn clock_finished(&self) -> bool {
+        false
+    }
 }
 
 /// Descripteur de lancement du fils audio : profil AppContainer dédié `utsushi.audio`, `Policies::STRICT`,
@@ -282,6 +295,21 @@ pub trait AudioOutput {
     fn frames_played(&self) -> u64 {
         0
     }
+
+    /// Latence estimée entre l'appel au rappel de sortie et la lecture effective (0 si inconnue).
+    fn latency_us(&self) -> u64 {
+        0
+    }
+
+    /// Instantané atomique `(trames jouées, latence)` issu du même rappel de sortie.
+    fn clock_snapshot(&self) -> (u64, u64) {
+        (self.frames_played(), self.latency_us())
+    }
+
+    /// Échantillons encore en attente dans la sortie (0 si non exposé).
+    fn queued_samples(&self) -> usize {
+        0
+    }
 }
 
 impl AudioOutput for WasapiOutput {
@@ -323,6 +351,18 @@ impl AudioOutput for WasapiOutput {
 
     fn frames_played(&self) -> u64 {
         WasapiOutput::frames_played(self)
+    }
+
+    fn latency_us(&self) -> u64 {
+        WasapiOutput::latency_us(self)
+    }
+
+    fn clock_snapshot(&self) -> (u64, u64) {
+        WasapiOutput::clock_snapshot(self)
+    }
+
+    fn queued_samples(&self) -> usize {
+        WasapiOutput::queued_samples(self)
     }
 }
 
@@ -383,6 +423,46 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     output_state: AudioOutputState,
     /// Volume courant en pour cent, borné à [0, 100] ; conservé après un saut ou une pause (2.13).
     volume: i32,
+    /// Ancre de l'horloge audio maître : position média du premier échantillon poussé et compteur de sortie associé.
+    clock_anchor: Option<AudioClockAnchor>,
+    /// Position média du premier échantillon du bloc en attente de poussée vers la sortie.
+    pending_clock_pts: Option<i64>,
+    /// PTS du premier échantillon d'entrée encore retenu dans le rééchantillonneur.
+    resampler_first_pts: Option<i64>,
+    /// Dernière génération de seek appliquée au pipeline (relie l'horloge partagée à sa cible).
+    clock_generation: u64,
+    /// Dernière position publiée de l'époque courante : l'horloge ne recule jamais pendant une lecture.
+    last_clock_position_us: Cell<Option<i64>>,
+    /// Fin estimée du dernier tampon du pilote (latence de sortie) pour `clock_finished`.
+    finish_deadline: Cell<Option<Instant>>,
+    /// Panne différée constatée hors de `poll` (échec de `play()` à la reprise).
+    fault: Option<ErrorKind>,
+    recovery_started_at: Option<Instant>,
+    recovery_retry_after: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioClockAnchor {
+    base_frames: u64,
+    base_pts_us: i64,
+    sample_rate: u32,
+    delay_frames: u64,
+}
+
+impl AudioClockAnchor {
+    fn position_us(&self, frames_played: u64, latency_us: u64) -> i64 {
+        let elapsed = i128::from(frames_played.saturating_sub(self.base_frames));
+        let latency_frames =
+            i128::from(sanitize_output_latency_us(latency_us)) * i128::from(self.sample_rate) / 1_000_000;
+        let advance = elapsed - i128::from(self.delay_frames) - latency_frames;
+        let position = i128::from(self.base_pts_us) + advance * 1_000_000 / i128::from(self.sample_rate);
+        position.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+}
+
+/// Une latence annoncée au-delà de la borne plausible (1 s) est une valeur de pilote fausse : ignorée.
+fn sanitize_output_latency_us(latency_us: u64) -> u64 {
+    if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
 }
 
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
@@ -458,6 +538,15 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             blocks_received: 0,
             output_state: AudioOutputState::Pending,
             volume: 100,
+            clock_anchor: None,
+            pending_clock_pts: None,
+            resampler_first_pts: None,
+            clock_generation: 0,
+            last_clock_position_us: Cell::new(None),
+            finish_deadline: Cell::new(None),
+            fault: None,
+            recovery_started_at: None,
+            recovery_retry_after: None,
         }
     }
 
@@ -475,6 +564,70 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn output_frames_played(&self) -> u64 {
         self.output.as_ref().map_or(0, AudioOutput::frames_played)
+    }
+
+    /// Position média courante d'après les échantillons PCM réellement consommés par la sortie, corrigée
+    /// de la latence de sortie et du délai du rééchantillonneur ; `None` tant que l'horloge n'est pas ancrée.
+    pub fn clock_position_us(&self) -> Option<i64> {
+        if self.stop_gate.is_stopped() || self.output_state != AudioOutputState::Active {
+            return None;
+        }
+        let output = self.output.as_ref()?;
+        if output.is_device_lost() {
+            return None;
+        }
+        let anchor = self.clock_anchor?;
+        if anchor.sample_rate == 0 {
+            return None;
+        }
+        let (frames_played, latency_us) = output.clock_snapshot();
+        let candidate = anchor.position_us(frames_played, latency_us);
+        let position = self.last_clock_position_us.get().map_or(candidate, |last| last.max(candidate));
+        self.last_clock_position_us.set(Some(position));
+        Some(position)
+    }
+
+    /// Vrai lorsque la piste a atteint sa fin et que la sortie a consommé tous les échantillons poussés.
+    ///
+    /// La fin du dernier tampon matériel est estimée depuis la file vide et la latence annoncée par le pilote,
+    /// pas mesurée dans le tampon WASAPI ; une latence fausse au-delà de [`MAX_OUTPUT_LATENCY_US`] est ignorée
+    /// et la borne d'attente est limitée à [`MAX_OUTPUT_LATENCY_US`].
+    pub fn clock_finished(&self) -> bool {
+        if !(self.eos && self.clock_anchor.is_some() && self.pending_release.is_none() && self.pending_pcm.is_empty()) {
+            return false;
+        }
+        let Some(output) = self.output.as_ref() else { return false };
+        if output.is_device_lost() || output.queued_samples() != 0 {
+            self.finish_deadline.set(None);
+            return false;
+        }
+        let now = Instant::now();
+        let deadline = match self.finish_deadline.get() {
+            Some(deadline) => deadline,
+            None => {
+                let latency = Duration::from_micros(sanitize_output_latency_us(output.clock_snapshot().1));
+                let deadline = now.checked_add(latency).unwrap_or(now);
+                self.finish_deadline.set(Some(deadline));
+                deadline
+            }
+        };
+        now >= deadline
+    }
+
+    fn reset_clock(&mut self) {
+        self.clock_anchor = None;
+        self.pending_clock_pts = None;
+        self.resampler_first_pts = None;
+        self.last_clock_position_us.set(None);
+        self.finish_deadline.set(None);
+    }
+
+    fn clock_generation(&self) -> u64 {
+        self.clock_generation
+    }
+
+    fn set_clock_generation(&mut self, generation: u64) {
+        self.clock_generation = generation;
     }
 
     pub fn is_eos(&self) -> bool {
@@ -507,13 +660,21 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     output.stop();
                     self.output = None;
                     self.resampler = None;
+                    self.reset_clock();
                     return;
                 }
-                let _ = output.play();
-                if self.stop_gate.is_stopped() {
-                    output.stop();
+                let play_failed = output.play().is_err();
+                if play_failed || self.stop_gate.is_stopped() {
+                    if self.stop_gate.is_stopped() {
+                        output.stop();
+                    }
                     self.output = None;
                     self.resampler = None;
+                    self.output_state = AudioOutputState::Unavailable;
+                    self.reset_clock();
+                    if play_failed {
+                        self.fault = Some(ErrorKind::AudioStopped);
+                    }
                 }
             }
         }
@@ -528,6 +689,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.pending_pcm.clear();
         self.pending_pos = 0;
         self.pending_release = None;
+        self.reset_clock();
         if let Some(resampler) = &mut self.resampler {
             resampler.reset();
         }
@@ -568,35 +730,85 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if self.stop_gate.is_stopped() {
             return Ok(());
         }
-        if let Some(output) = &mut self.output
-            && output.is_device_lost()
-        {
+        if let Some(kind) = self.fault.take() {
+            return Err(kind);
+        }
+        if self.output.as_ref().is_some_and(AudioOutput::is_device_lost) {
             if self.stop_gate.is_stopped() {
+                if let Some(mut output) = self.output.take() {
+                    output.stop();
+                }
+                self.output_state = AudioOutputState::Unavailable;
+                self.resampler = None;
+                self.reset_clock();
                 return Ok(());
             }
-            match output.check_and_recover() {
+            let now = Instant::now();
+            if self.recovery_retry_after.is_some_and(|at| now < at) {
+                return Ok(());
+            }
+            self.recovery_retry_after = Some(now + RECOVERY_RETRY_INTERVAL);
+            if self.recovery_started_at.is_none() {
+                self.recovery_started_at = Some(now);
+            }
+            let recovery = self.output.as_mut().expect("sortie présente").check_and_recover();
+            match recovery {
                 Ok(true) => {
                     if self.stop_gate.is_stopped() {
-                        output.stop();
-                        self.output = None;
+                        if let Some(mut output) = self.output.take() {
+                            output.stop();
+                        }
+                        self.output_state = AudioOutputState::Unavailable;
                         self.resampler = None;
+                        self.reset_clock();
                         return Ok(());
                     }
+                    self.recovery_started_at = None;
+                    self.recovery_retry_after = None;
+                    let pending = self.pending_release.take();
+                    self.pending_pcm.clear();
+                    self.pending_pos = 0;
+                    self.pending_clock_pts = None;
+                    self.resampler_first_pts = None;
+                    if let Some((offset_bytes, frames)) = pending {
+                        self.release_block(offset_bytes, frames)?;
+                    }
+                    if let Some(output) = self.output.as_mut() {
+                        output.clear();
+                    }
+                    let output_rate = self.output.as_ref().map_or(0, AudioOutput::sample_rate);
                     if let Some(fmt) = self.input_format {
-                        let resampler = PcmResampler::new(fmt.sample_rate(), output.sample_rate(), fmt.channels())
+                        let resampler = PcmResampler::new(fmt.sample_rate(), output_rate, fmt.channels())
                             .map_err(|_| ErrorKind::AudioStopped)?;
                         self.resampler = Some(resampler);
                     }
+                    self.reset_clock();
                 }
                 Ok(false) => {
                     if self.stop_gate.is_stopped() {
-                        output.stop();
-                        self.output = None;
+                        if let Some(mut output) = self.output.take() {
+                            output.stop();
+                        }
+                        self.output_state = AudioOutputState::Unavailable;
                         self.resampler = None;
+                        self.reset_clock();
                         return Ok(());
                     }
+                    return Ok(());
                 }
-                Err(_) => return Err(ErrorKind::AudioStopped),
+                Err(_) => {
+                    let started = self.recovery_started_at.unwrap_or(now);
+                    if now.saturating_duration_since(started) >= RECOVERY_TIMEOUT {
+                        if let Some(mut output) = self.output.take() {
+                            output.stop();
+                        }
+                        self.output_state = AudioOutputState::Unavailable;
+                        self.resampler = None;
+                        self.reset_clock();
+                        return Err(ErrorKind::AudioStopped);
+                    }
+                    return Ok(());
+                }
             }
         }
 
@@ -678,7 +890,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                         return Ok(());
                     }
                     if !self.paused {
-                        let _ = output.play();
+                        if output.play().is_err() {
+                            return Err(ErrorKind::AudioStopped);
+                        }
                         if self.stop_gate.is_stopped() {
                             output.stop();
                             self.output = None;
@@ -688,6 +902,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     self.resampler = Some(resampler);
                     self.output = Some(output);
                     self.output_state = AudioOutputState::Active;
+                    self.reset_clock();
                 }
                 Err(AudioOutputError::DeviceUnavailable) => {
                     // Aucun périphérique de sortie audio disponible (ex. machine sans carte son) :
@@ -708,6 +923,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     fn on_block_ready(&mut self, offset_bytes: u32, frames: u32, pts_us: i64) -> Result<(), ErrorKind> {
+        self.finish_deadline.set(None);
         let block = self
             .ring
             .read_block(offset_bytes, frames, pts_us, &mut self.scratch)
@@ -722,12 +938,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
+            if self.resampler_first_pts.is_none() {
+                self.resampler_first_pts = Some(pts_us);
+            }
             let resampled = resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?;
+            let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let in_ch = block.format().channels();
             let out_ch = output.channels();
             adapt_channels(&resampled, in_ch, out_ch, &mut self.pending_pcm);
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
+            self.pending_clock_pts = block_clock_pts;
             self.pending_release = Some((offset_bytes, frames));
             if !self.paused {
                 self.flush_pending()?;
@@ -735,6 +956,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         } else if self.paused {
             self.pending_pcm.clear();
             self.pending_pos = 0;
+            self.pending_clock_pts = None;
             self.pending_release = Some((offset_bytes, frames));
         } else {
             self.release_block(offset_bytes, frames)?;
@@ -750,6 +972,16 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             return Ok(());
         };
         if let Some(output) = &mut self.output {
+            let mut pending_anchor = if self.clock_anchor.is_none() {
+                self.pending_clock_pts.map(|base_pts_us| AudioClockAnchor {
+                    base_frames: output.clock_snapshot().0,
+                    base_pts_us,
+                    sample_rate: output.sample_rate(),
+                    delay_frames: self.resampler.as_ref().map_or(0, |r| r.output_delay_frames() as u64),
+                })
+            } else {
+                None
+            };
             while self.pending_pos < self.pending_pcm.len() {
                 if self.stop_gate.is_stopped() {
                     return Ok(());
@@ -760,11 +992,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     // Tampon WASAPI plein : on reprendra au prochain tour du moteur (contre-pression).
                     return Ok(());
                 }
+                if let Some(anchor) = pending_anchor.take() {
+                    self.clock_anchor = Some(anchor);
+                    self.pending_clock_pts = None;
+                    self.last_clock_position_us.set(None);
+                }
                 self.pending_pos += pushed;
             }
         }
         self.pending_pcm.clear();
         self.pending_pos = 0;
+        self.pending_clock_pts = None;
         self.pending_release = None;
         self.release_block(offset_bytes, frames)
     }
@@ -796,6 +1034,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         AudioPipeline::poll(self, file)
     }
+
+    fn clock_position_us(&self) -> Option<i64> {
+        AudioPipeline::clock_position_us(self)
+    }
+
+    fn clock_finished(&self) -> bool {
+        AudioPipeline::clock_finished(self)
+    }
 }
 
 impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O> {
@@ -809,10 +1055,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O>
 
 enum AudioCmd {
     SetPaused(bool),
-    Seek(i64),
+    Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
     Stop,
 }
+
+/// Sentinelle de position d'horloge invalide dans la télémétrie atomique.
+const AUDIO_CLOCK_INVALID: i64 = i64::MIN;
 
 struct FinishedGuard(Arc<AtomicBool>);
 
@@ -826,6 +1075,9 @@ struct AudioThreadTelemetry {
     blocks_received: Arc<AtomicU64>,
     output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
+    clock_generation: Arc<AtomicU64>,
+    clock_position_us: Arc<AtomicI64>,
+    clock_finished: Arc<AtomicBool>,
 }
 
 impl AudioThreadTelemetry {
@@ -834,6 +1086,9 @@ impl AudioThreadTelemetry {
             blocks_received: Arc::new(AtomicU64::new(0)),
             output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
+            clock_generation: Arc::new(AtomicU64::new(0)),
+            clock_position_us: Arc::new(AtomicI64::new(AUDIO_CLOCK_INVALID)),
+            clock_finished: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -842,10 +1097,31 @@ impl AudioThreadTelemetry {
             blocks_received: Arc::clone(&self.blocks_received),
             output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
+            clock_generation: Arc::clone(&self.clock_generation),
+            clock_position_us: Arc::clone(&self.clock_position_us),
+            clock_finished: Arc::clone(&self.clock_finished),
         }
     }
 
     fn record_pipeline<A: AudioPeer, R: AudioRing, O: AudioOutput>(&self, pipeline: &AudioPipeline<A, R, O>) {
+        let generation = pipeline.clock_generation();
+        if self.clock_generation.load(Ordering::Acquire) == generation {
+            if let Some(position_us) = pipeline.clock_position_us() {
+                self.clock_finished.store(pipeline.clock_finished(), Ordering::Release);
+                self.clock_position_us.store(position_us, Ordering::Release);
+                // Un seek peut avoir invalidé la génération pendant la lecture de la position.
+                if self.clock_generation.load(Ordering::Acquire) != generation {
+                    self.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
+                    self.clock_finished.store(false, Ordering::Release);
+                }
+            } else {
+                self.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
+                self.clock_finished.store(false, Ordering::Release);
+            }
+        } else {
+            self.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
+            self.clock_finished.store(false, Ordering::Release);
+        }
         let state = pipeline.output_state();
         if state == AudioOutputState::Active {
             self.output_frames_played.store(pipeline.output_frames_played(), Ordering::Release);
@@ -1152,7 +1428,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
     stop_gate: &StopGate,
     first: Option<AudioCmd>,
 ) -> Result<bool, ErrorKind> {
-    let mut pending_seek: Option<i64> = None;
+    let mut pending_seek: Option<(i64, u64)> = None;
     let mut next = first;
     loop {
         if stop_gate.is_stopped() {
@@ -1169,15 +1445,16 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
         match cmd {
             AudioCmd::SetPaused(p) => {
                 // Preserver l'ordre des commandes : vider le tampon et envoyer le Seek avant toute reprise.
-                if let Some(target_us) = pending_seek.take() {
+                if let Some((target_us, generation)) = pending_seek.take() {
                     pipeline.seek(target_us)?;
+                    pipeline.set_clock_generation(generation);
                     if stop_gate.is_stopped() {
                         return Ok(false);
                     }
                 }
                 pipeline.set_paused(p);
             }
-            AudioCmd::Seek(target_us) => pending_seek = Some(target_us),
+            AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
             AudioCmd::Stop => return Ok(false),
         }
@@ -1185,8 +1462,9 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
     if stop_gate.is_stopped() {
         return Ok(false);
     }
-    if let Some(target_us) = pending_seek {
+    if let Some((target_us, generation)) = pending_seek {
         pipeline.seek(target_us)?;
+        pipeline.set_clock_generation(generation);
     }
     Ok(true)
 }
@@ -1241,7 +1519,10 @@ impl AudioControl for AudioThread {
     }
 
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
-        let _ = self.cmd_tx.send(AudioCmd::Seek(target_us));
+        let generation = self.telemetry.clock_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.telemetry.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
+        self.telemetry.clock_finished.store(false, Ordering::Release);
+        let _ = self.cmd_tx.send(AudioCmd::Seek { target_us, generation });
         Ok(())
     }
 
@@ -1255,6 +1536,16 @@ impl AudioControl for AudioThread {
             Err(mpsc::TryRecvError::Empty) => Ok(()),
             Err(mpsc::TryRecvError::Disconnected) => Err(ErrorKind::AudioStopped),
         }
+    }
+
+    fn clock_position_us(&self) -> Option<i64> {
+        let position = self.telemetry.clock_position_us.load(Ordering::Acquire);
+        (position != AUDIO_CLOCK_INVALID).then_some(position)
+    }
+
+    fn clock_finished(&self) -> bool {
+        self.telemetry.clock_position_us.load(Ordering::Acquire) != AUDIO_CLOCK_INVALID
+            && self.telemetry.clock_finished.load(Ordering::Acquire)
     }
 }
 
@@ -3219,6 +3510,354 @@ mod tests {
         let samples = captured.lock().expect("samples").clone();
         assert_eq!(samples.len(), 64 * 2);
         assert!(samples.iter().all(|s| *s == 0.125), "volume 50 % conservé après saut et pause : {samples:?}");
+    }
+
+    #[derive(Default)]
+    struct ClockOutputState {
+        frames_played: std::sync::atomic::AtomicU64,
+        latency_us: std::sync::atomic::AtomicU64,
+        queued_samples: std::sync::atomic::AtomicU64,
+        pushed_samples: AtomicU64,
+        clear_calls: AtomicU64,
+        recover_attempts: AtomicU64,
+        play_fails: AtomicBool,
+        device_lost: AtomicBool,
+        recover_fails: AtomicBool,
+    }
+
+    thread_local! {
+        static CLOCK_OUTPUT_STATE: std::cell::RefCell<Option<Arc<ClockOutputState>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct ClockOutput {
+        state: Arc<ClockOutputState>,
+    }
+
+    fn install_clock_output() -> Arc<ClockOutputState> {
+        let state = Arc::new(ClockOutputState::default());
+        CLOCK_OUTPUT_STATE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&state)));
+        state
+    }
+
+    fn open_clock_output() -> Result<ClockOutput, AudioOutputError> {
+        let state = CLOCK_OUTPUT_STATE.with(|slot| slot.borrow().clone()).ok_or(AudioOutputError::DeviceUnavailable)?;
+        Ok(ClockOutput { state })
+    }
+
+    fn open_unavailable_output() -> Result<ClockOutput, AudioOutputError> {
+        Err(AudioOutputError::DeviceUnavailable)
+    }
+
+    impl AudioOutput for ClockOutput {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u8 {
+            2
+        }
+
+        fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+            self.state.pushed_samples.fetch_add(samples.len() as u64, Ordering::AcqRel);
+            Ok(samples.len())
+        }
+
+        fn play(&mut self) -> Result<(), AudioOutputError> {
+            if self.state.play_fails.load(Ordering::Acquire) {
+                Err(AudioOutputError::StreamPlay("ZZ-TEST-échec-play".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn pause(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+
+        fn clear(&mut self) {
+            self.state.clear_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn stop(&mut self) {}
+
+        fn is_device_lost(&self) -> bool {
+            self.state.device_lost.load(Ordering::Acquire)
+        }
+
+        fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+            self.state.recover_attempts.fetch_add(1, Ordering::AcqRel);
+            if self.state.recover_fails.load(Ordering::Acquire) {
+                Err(AudioOutputError::StreamOpen("ZZ-TEST-coupure".into()))
+            } else {
+                self.state.device_lost.store(false, Ordering::Release);
+                Ok(true)
+            }
+        }
+
+        fn frames_played(&self) -> u64 {
+            self.state.frames_played.load(Ordering::Acquire)
+        }
+
+        fn latency_us(&self) -> u64 {
+            self.state.latency_us.load(Ordering::Acquire)
+        }
+
+        fn clock_snapshot(&self) -> (u64, u64) {
+            (self.state.frames_played.load(Ordering::Acquire), self.state.latency_us.load(Ordering::Acquire))
+        }
+
+        fn queued_samples(&self) -> usize {
+            self.state.queued_samples.load(Ordering::Acquire) as usize
+        }
+    }
+
+    fn clock_pipeline(
+        events: impl IntoIterator<Item = ChildEvent>,
+        open: fn() -> Result<ClockOutput, AudioOutputError>,
+    ) -> AudioPipeline<MockAudioPeer, MockRing, ClockOutput> {
+        AudioPipeline::from_parts(MockAudioPeer::new(events), MockRing::new(), 42, open, 0, false)
+    }
+
+    #[test]
+    fn given_a_block_is_played_when_output_consumes_frames_then_audio_clock_corrects_latency() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        state.latency_us.store(10_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.clock_position_us(), Some(990_000), "premier bloc au PTS 1 s, latence de 10 ms retirée");
+
+        // 2400 trames de sortie consommées = 50 ms à 48 kHz.
+        state.frames_played.store(1_000 + 2_400, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(1_040_000));
+    }
+
+    #[test]
+    fn given_latency_increase_without_new_frames_when_clock_queried_then_position_never_goes_backwards() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.clock_position_us(), Some(1_000_000));
+        state.frames_played.store(1_000 + 2_400, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(1_050_000));
+
+        // Une latence qui augmente sans nouvelle trame ferait reculer la position calculée : elle est refusée.
+        state.latency_us.store(20_000, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(1_050_000), "l'horloge ne recule jamais");
+
+        state.frames_played.store(1_000 + 2_400 + 1_920, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(1_070_000));
+    }
+
+    #[test]
+    fn given_driver_reports_absurd_latency_when_clock_queried_then_it_is_ignored() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        state.latency_us.store(10_000_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(
+            pipeline.clock_position_us(),
+            Some(1_000_000),
+            "une latence pilote absurde ne doit pas décaler l'horloge"
+        );
+    }
+
+    #[test]
+    fn given_output_play_fails_when_ring_initialises_then_poll_reports_audio_stopped_and_clock_is_unavailable() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        state.play_fails.store(true, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        assert_eq!(pipeline.poll(&file), Err(ErrorKind::AudioStopped));
+        assert_eq!(pipeline.clock_position_us(), None);
+    }
+
+    #[test]
+    fn given_resume_play_fails_when_paused_then_poll_reports_audio_stopped_and_clock_is_unavailable() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        state.play_fails.store(true, Ordering::Release);
+        let mut pipeline = AudioPipeline::from_parts(
+            MockAudioPeer::new([ring_init(1), block_ready(1, 0, 480, 1_000_000)]),
+            MockRing::new(),
+            42,
+            open_clock_output,
+            0,
+            true,
+        );
+        let file = dummy_file();
+        pipeline.poll(&file).expect("initialisation en pause");
+        pipeline.set_paused(false);
+        assert_eq!(pipeline.clock_position_us(), None);
+        assert_eq!(pipeline.poll(&file), Err(ErrorKind::AudioStopped));
+    }
+
+    #[test]
+    fn given_audio_clock_seek_when_new_epoch_block_arrives_then_clock_reanchors_on_target() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let events = [ring_init(1), block_ready(1, 0, 480, 1_000_000)];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.clock_position_us(), Some(1_000_000));
+        pipeline.seek(2_000_000).expect("seek");
+        assert_eq!(pipeline.clock_position_us(), None, "l'ancienne position ne survit pas au seek");
+        state.frames_played.store(1_000 + 2_400, Ordering::Release);
+        pipeline.child.events.push_back(block_ready(2, 0, 480, 2_000_000));
+        pipeline.poll(&file).expect("poll nouvelle époque");
+        assert_eq!(pipeline.clock_position_us(), Some(2_000_000), "le nouveau bloc ancre la cible du seek");
+        state.frames_played.store(1_000 + 2_400 + 960, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(2_020_000));
+    }
+
+    #[test]
+    fn given_no_output_device_when_ring_initialises_then_clock_is_unavailable_without_blocking() {
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 0)], open_unavailable_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("périphérique absent ne produit pas d'erreur bloquante");
+        assert_eq!(pipeline.output_state(), AudioOutputState::Unavailable);
+        assert_eq!(pipeline.clock_position_us(), None);
+        assert_eq!(pipeline.blocks_received(), 1);
+    }
+
+    #[test]
+    fn given_device_lost_when_polled_then_clock_disappears_and_poll_reports_audio_stopped() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 0)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll initial");
+        state.device_lost.store(true, Ordering::Release);
+        state.recover_fails.store(true, Ordering::Release);
+        assert_eq!(pipeline.poll(&file), Ok(()), "un échec de réouverture reste transitoire");
+        assert_eq!(pipeline.clock_position_us(), None);
+        std::thread::sleep(Duration::from_millis(550));
+        assert_eq!(pipeline.poll(&file), Err(ErrorKind::AudioStopped), "après le délai borné, panne signalée");
+    }
+
+    #[test]
+    fn given_recovery_fails_once_when_polled_then_next_attempt_succeeds_and_reanchors() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 1_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll initial");
+        assert_eq!(pipeline.clock_position_us(), Some(1_000_000));
+
+        state.device_lost.store(true, Ordering::Release);
+        state.recover_fails.store(true, Ordering::Release);
+        assert_eq!(pipeline.poll(&file), Ok(()));
+        assert_eq!(pipeline.clock_position_us(), None);
+        assert_eq!(state.recover_attempts.load(Ordering::Acquire), 1);
+
+        state.recover_fails.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(110));
+        pipeline.child.events.push_back(block_ready(1, 0, 480, 1_500_000));
+        pipeline.poll(&file).expect("deuxième tentative");
+        assert_eq!(state.recover_attempts.load(Ordering::Acquire), 2, "une nouvelle tentative doit avoir lieu");
+        assert!(state.clear_calls.load(Ordering::Acquire) >= 1, "la file PCM est vidée à la récupération");
+        assert_eq!(pipeline.clock_position_us(), Some(1_500_000), "le nouveau bloc réancre l'horloge");
+    }
+
+    #[test]
+    fn given_recovery_success_with_pending_pcm_when_polled_then_old_pcm_is_dropped_and_block_released() {
+        let state = install_clock_output();
+        let peer = MockAudioPeer::new([ring_init(1)]);
+        let sent = Arc::clone(&peer.sent);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_clock_output, 0, false);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("init sortie");
+        pipeline.pending_pcm = vec![0.25; 8];
+        pipeline.pending_pos = 0;
+        pipeline.pending_clock_pts = Some(500_000);
+        pipeline.pending_release = Some((64, 32));
+
+        state.device_lost.store(true, Ordering::Release);
+        pipeline.poll(&file).expect("récupération");
+        assert!(pipeline.pending_pcm.is_empty() && pipeline.pending_release.is_none());
+        assert_eq!(state.pushed_samples.load(Ordering::Acquire), 0, "le PCM de l'ancienne sortie n'est pas poussé");
+        assert!(
+            sent.lock().expect("sent").contains(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 64, frames: 32 }),
+            "le bloc retenu est rendu au fils audio"
+        );
+    }
+
+    #[test]
+    fn given_eos_when_output_queue_drained_then_audio_clock_is_finished() {
+        let state = install_clock_output();
+        state.queued_samples.store(100, Ordering::Release);
+        state.latency_us.store(10_000, Ordering::Release);
+        let events = [ring_init(1), block_ready(1, 0, 480, 0), ChildEvent::Message(Message::Eos { epoch: 1 })];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert!(!pipeline.clock_finished(), "tant que la sortie n'a pas consommé la file");
+        state.queued_samples.store(0, Ordering::Release);
+        assert!(!pipeline.clock_finished(), "le dernier tampon du pilote dure encore la latence de sortie");
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(pipeline.clock_finished());
+    }
+
+    #[test]
+    fn given_eos_and_absurd_driver_latency_when_clock_finished_then_deadline_is_bounded() {
+        let state = install_clock_output();
+        state.latency_us.store(10_000_000, Ordering::Release);
+        let events = [ring_init(1), block_ready(1, 0, 480, 0), ChildEvent::Message(Message::Eos { epoch: 1 })];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(state.queued_samples.load(Ordering::Acquire), 0);
+        assert!(
+            pipeline.clock_finished(),
+            "une latence pilote absurde est rejetée et ne repousse pas indéfiniment la fin"
+        );
+    }
+
+    #[test]
+    fn given_clock_anchor_when_position_requested_then_delay_and_latency_are_subtracted() {
+        let anchor =
+            AudioClockAnchor { base_frames: 100, base_pts_us: 1_000_000, sample_rate: 48_000, delay_frames: 96 };
+        // 4800 trames jouées (100 ms), 96 de délai de rééchantillonnage et 480 de latence (10 ms).
+        assert_eq!(anchor.position_us(100 + 4_800 + 96 + 480, 10_000), 1_100_000);
+    }
+
+    static THREAD_CLOCK_STATE: Mutex<Option<Arc<ClockOutputState>>> = Mutex::new(None);
+
+    fn open_thread_clock_output() -> Result<ClockOutput, AudioOutputError> {
+        let state = THREAD_CLOCK_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(AudioOutputError::DeviceUnavailable)?;
+        Ok(ClockOutput { state })
+    }
+
+    #[test]
+    fn given_audio_thread_playing_when_seek_requested_then_clock_is_invalidated_immediately() {
+        let state = Arc::new(ClockOutputState::default());
+        state.frames_played.store(1_000, Ordering::Release);
+        *THREAD_CLOCK_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&state));
+        let peer = MockAudioPeer::new([ring_init(1), block_ready(1, 0, 480, 1_000_000)]);
+        let mut thread =
+            AudioThread::spawn_from_parts(peer, MockRing::new(), 42, open_thread_clock_output, dummy_file(), 0, false)
+                .expect("fil audio de test");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while AudioControl::clock_position_us(&thread) != Some(1_000_000) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(AudioControl::clock_position_us(&thread), Some(1_000_000));
+        thread.seek(2_000_000).expect("seek");
+        assert_eq!(AudioControl::clock_position_us(&thread), None, "l'ancienne position est invalidée dès la demande");
+        drop(thread);
+        *THREAD_CLOCK_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     #[test]

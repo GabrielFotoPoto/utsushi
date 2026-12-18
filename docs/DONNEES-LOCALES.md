@@ -23,7 +23,7 @@ Les écritures sont atomiques : fichier `.tmp` du même dossier, `sync_all`, pui
 stateDiagram-v2
     [*] --> Lecture
     Lecture --> PremiereExecution: fichier absent
-    Lecture --> Appliquees: valide, version 1 ou plus ancienne migrée en mémoire
+    Lecture --> Appliquees: valide, version 2 ou plus ancienne migrée en mémoire
     Lecture --> Refusees: trop gros, mal formé, clé inconnue, hors bornes, version absente ou autre
     PremiereExecution --> Appliquees: acquittement du message (écrit le fichier)
     Appliquees --> Appliquees: réglage changé (écrit, sauf mode privé)
@@ -131,6 +131,6 @@ Tests : `data.rs` (26, sans fenêtre : C25 à C29, C31 à C33, C43, fichiers hos
 
 ### Reste
 
-- **journal** : seules les fautes du stockage s'écrivent, plus les deux événements de l'instance unique (2.2, `Data::instance_notice`), `operation-failed osd-window` (2.8, C62) et `smtc-unavailable` (2.10, `Data::smtc_unavailable`, C101 : identifiant fixe, ni chemin ni titre, jamais écrit en mode privé, effacé avec le journal) ; brancher d'autres fautes du principal sur `Event` si besoin (aucune ne porte de chemin) ;
+- **journal** : seules les fautes du stockage s'écrivent, plus les deux événements de l'instance unique (2.2, `Data::instance_notice`), `operation-failed osd-window` (2.8, C62), `smtc-unavailable` (2.10, `Data::smtc_unavailable`, C101) et `sandbox-repair <issue>` (pré-version V2, `Data::sandbox_repair_event` : identifiant fixe sans chemin ni nom d'utilisateur, jamais écrit en mode privé, effacé avec le journal) ; brancher d'autres fautes du principal sur `Event` si besoin (aucune ne porte de chemin) ;
 - **« Tout effacer »** (`erase_everything`, qui supprime aussi le journal et le dossier) n'a pas de bouton : l'historique, la clé et les réglages s'effacent par les trois boutons du panneau, le journal reste (64 Kio, sans chemin) ;
 - **test de C26 de bout en bout** sur un poste dont le suivi des documents récents est actif (voir plus haut).

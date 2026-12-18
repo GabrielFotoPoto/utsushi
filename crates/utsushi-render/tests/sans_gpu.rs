@@ -1,6 +1,7 @@
 //! Tests qui ne demandent aucun GPU matériel : ils tournent aussi sur le runner de la CI (WARP seulement).
 //! Ils couvrent le refus d'un adaptateur logiciel (C12, « GPU sans partage NT ») et l'attente de fence avec
 //! délai (C13), sur un vrai périphérique D3D12 logiciel.
+#![cfg(windows)]
 #![allow(unsafe_code)]
 
 use std::sync::{Mutex, MutexGuard};

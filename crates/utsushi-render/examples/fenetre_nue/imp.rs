@@ -9,7 +9,7 @@
 //!
 //! Aucune touche n'est envoyée ni lue : la fenêtre se ferme seule.
 
-#[path = "../tests/support/mod.rs"]
+#[path = "../../tests/support/mod.rs"]
 mod support;
 
 use std::time::{Duration, Instant};
@@ -244,7 +244,7 @@ impl ApplicationHandler for App {
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     let options = parse();
     let mut app = App { options, playback: None, failure: None };
     let outcome =

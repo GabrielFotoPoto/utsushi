@@ -15,8 +15,8 @@ slint = { version = "=1.19.1", default-features = false, features = [
   "std", "backend-winit", "accessibility", "compat-1-2",
   "renderer-software", "unstable-winit-030",
 ] }
-utsushi-render = { path = "../../crates/utsushi-render", version = "0.0.0" }
-utsushi-ipc = { path = "../../crates/utsushi-ipc", version = "0.0.0" }
+utsushi-render = { path = "../../crates/utsushi-render", version = "0.1.0" }
+utsushi-ipc = { path = "../../crates/utsushi-ipc", version = "0.1.0" }
 # Les memes fonctionnalites que utsushi-render et son producteur de synthese (tests/support).
 windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
