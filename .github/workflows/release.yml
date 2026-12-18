@@ -14,11 +14,29 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    name: Audit des dependances au moment de la release (P9)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit des dependances (cargo deny check)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: Cargo.toml
+          command: check
+          arguments: --all-features
+
   build:
-    name: Construction, audit, notices et assemblage
+    name: Construction, notices et assemblage
+    needs: audit
     runs-on: windows-latest
     permissions:
       contents: read
+      actions: read
     outputs:
       version: ${{ steps.validate.outputs.version }}
       zip_name: ${{ steps.package.outputs.zip_name }}
@@ -60,18 +78,18 @@ jobs:
 
           $runsJson = gh api "repos/$($env:REPO)/actions/workflows/ci.yml/runs?head_sha=$($env:TAG_SHA)&branch=main&per_page=20"
           $runs = ($runsJson | ConvertFrom-Json).workflow_runs
-          $green = $runs | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' }
-          if (-not $green) {
-            throw "P5 : aucune execution CI (ci.yml) verte trouvee sur main pour le SHA exact $($env:TAG_SHA)."
+          $green = $runs | Where-Object {
+            $_.status -eq 'completed' -and
+            $_.conclusion -eq 'success' -and
+            $_.head_sha -eq $env:TAG_SHA -and
+            $_.head_branch -eq 'main' -and
+            $_.repository.full_name -eq $env:REPO -and
+            $_.head_repository.full_name -eq $env:REPO
           }
-          Write-Host "P5 OK : SHA $($env:TAG_SHA) present sur main avec CI verte."
-
-      - name: Audit des dependances au moment de la release (P9)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          manifest-path: Cargo.toml
-          command: check
-          arguments: --all-features
+          if (-not $green) {
+            throw "P5 : aucune execution CI (ci.yml) verte trouvee sur main de $($env:REPO) pour le SHA exact $($env:TAG_SHA)."
+          }
+          Write-Host "P5 OK : SHA $($env:TAG_SHA) present sur main avec CI verte sur $($env:REPO)."
 
       - name: Relever la version exacte de Rust (P8)
         id: toolchain

@@ -791,6 +791,7 @@ impl App {
     fn open_path(&self, path: PathBuf) {
         self.main.set_audio_notice_id("".into());
         self.main.set_sandbox_repair_error(0);
+        self.main.set_sandbox_repair_file("".into());
         *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
@@ -954,6 +955,7 @@ impl App {
                 };
                 *self.sandbox_retry_path.borrow_mut() = retry_path;
                 self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
@@ -983,25 +985,38 @@ impl App {
 
     /// Reparation du confinement Windows demandee explicitement par l'utilisateur (lot pre-version, V2).
     fn on_authorize_folder(&self) {
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
-        let Some(dir) = exe_dir else {
-            self.main.set_sandbox_repair_error(2);
-            return;
-        };
-        match utsushi_process::repair_appcontainer_executables(&dir) {
-            Ok(_) => {
+        match utsushi_process::repair_packaged_executables() {
+            Ok(outcome) => {
+                let code = match outcome {
+                    utsushi_process::RepairOutcome::AlreadyReadable => "already-readable",
+                    utsushi_process::RepairOutcome::Repaired => "repaired",
+                };
+                self.data.borrow_mut().sandbox_repair_event(code);
                 self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
                 if let Some(path) = self.sandbox_retry_path.borrow_mut().take() {
                     self.open_path(path);
                 } else {
                     self.on_action("dismiss-error");
                 }
             }
-            Err(utsushi_process::RepairError::RefusedLocation(_)) => {
-                self.main.set_sandbox_repair_error(1);
-            }
-            Err(_) => {
-                self.main.set_sandbox_repair_error(2);
+            Err(err) => {
+                self.data.borrow_mut().sandbox_repair_event(err.log_code());
+                let (ui_code, file_label): (i32, String) = if !err.rollback_failed().is_empty() {
+                    (5, err.rollback_failed().join(", "))
+                } else {
+                    match err {
+                        utsushi_process::RepairError::RefusedLocation(_) => (1, String::new()),
+                        utsushi_process::RepairError::InvalidExecutable { file } => (2, file.to_owned()),
+                        utsushi_process::RepairError::PermissionDenied { file, .. } => (3, file.to_owned()),
+                        utsushi_process::RepairError::StillUnreadable { file, .. } => (4, file.to_owned()),
+                        utsushi_process::RepairError::OsError { file, .. } => {
+                            (6, file.unwrap_or("utsushi.exe").to_owned())
+                        }
+                    }
+                };
+                self.main.set_sandbox_repair_file(file_label.into());
+                self.main.set_sandbox_repair_error(ui_code);
             }
         }
     }
