@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -49,6 +49,8 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
 | Maj+Gauche, Maj+Droite | reculer, avancer de 30 s (sous-lot 2.3) | toujours |
 | Ctrl+Maj+Gauche, Ctrl+Maj+Droite | reculer, avancer de 5 min (2.3) | toujours |
+| Ctrl+Maj+Haut, Ctrl+Maj+Bas | vitesse vidéo suivante ou précédente, de 0,25x à 4x (sous-lot 2.11) | toujours |
+| Ctrl+Maj+Entrée | rétablit la vitesse 1x (2.11) | toujours |
 | Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
 | Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |
 | Ctrl+Droite | image suivante : met en pause si besoin, avance d'une image et reste en pause (sous-lot 2.9) ; sans effet sur la dernière image | toujours |
@@ -66,6 +68,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Échap | quitte le plein écran | plein écran |
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
+| Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
 | Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
@@ -85,7 +88,7 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 | Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
 | Plein écran, barre | Lecture ou Pause, Position, Quitter le plein écran |
 
-Les touches de la table restent actives quel que soit l'arrêt : Espace (lecture ou pause, ou activation si un bouton a le focus), flèches Gauche/Droite et Début/Fin (seek de 5 s, début, fin), flèches Haut/Bas (volume, sauf dans un menu, une liste ou un champ de saisie qui a le focus ; Ctrl+Haut/Bas reste lié), Entrée (active le bouton), Échap (ferme l'erreur, sinon quitte le plein écran), F11 et Alt+Entrée, Ctrl+O, Ctrl+virgule. Chaque action de la table a au moins une touche (test). **Ctrl+I (débit) de la maquette n'est pas lié** : le bouton de débit n'existe pas au lot 1 (choix validé le 2026-12-11 : ne le coder qu'avec le lot qui le remplit).
+Les touches de la table restent actives quel que soit l'arrêt : Espace (lecture ou pause, ou activation si un bouton a le focus), flèches Gauche/Droite et Début/Fin (seek de 5 s, début, fin), flèches Haut/Bas (volume, sauf dans un menu, une liste ou un champ de saisie qui a le focus ; Ctrl+Haut/Bas reste lié), Entrée (active le bouton), Échap (ferme l'erreur, sinon quitte le plein écran), F11 et Alt+Entrée, Ctrl+O, Ctrl+virgule. Chaque action de la table a au moins une touche (test). **Ctrl+I (débit) de la maquette n'est pas lié** : l'indicateur continu de débit a été livré en 2.16 sur `Ctrl+Maj+D` (`toggle-bitrate`).
 
 Deux pièges corrigés :
 
