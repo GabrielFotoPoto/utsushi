@@ -1,0 +1,245 @@
+# Lot 4 : installeur Windows et associations de fichiers (cadrage, issue #80)
+
+Statut : proposition de cadrage, documentation seule, aucun code. Origine : `docs/COMPARAISON-MPC-HC.md` (inspiration fonctionnelle seulement, aucun code repris, GPL) et issue #80. Méthode : `docs/METHODE.md`. Toute affirmation sur Windows renvoie aux sources de la dernière section.
+
+Décisions de l'utilisateur du 2026-12-18 intégrées : D1 à D7 tranchées (recommandations retenues) et D5 amendée avec un script de nettoyage complet proposé après désinstallation.
+
+## 1. Intention et dépendances
+
+### Intention
+
+Fournir un installeur Windows par utilisateur, sans droits administrateur, qui installe les quatre exécutables côte à côte et déclare Utsushi comme lecteur possible dans « Ouvrir avec » et les capacités Windows (RegisteredApplications, ProgIDs) pour les seules extensions lisibles. Le double clic sur un fichier associé ouvre Utsushi, en réutilisant l'instance unique existante. L'installation ne modifie jamais l'association par défaut : seul l'utilisateur choisit dans Windows. La désinstallation retire toutes les clés et valeurs de registre créées par l'installeur. Le zip portable reste publié.
+
+### Instance unique (lot 2, dépendance de #80) : faite
+
+- L'issue #64 est **fermée** (2026-12-14). Le comportement est livré et documenté : `docs/INSTANCE-UNIQUE.md:1-3` ; `CHANGELOG.md:84` ; `docs/LOT-2.md:205` (C50 à C56, D13).
+- Le second lancement `utsushi.exe fichier` passe par `Channel::for_current_user()` et transmet la `Command` de C42 (`crates/utsushi-app/src/main.rs:24-47`) ; l'instance reçoit par `App::open_from_instance`, qui suit le même chemin `open_path` / `checked_path` que le clavier (`crates/utsushi-app/src/app.rs:791-801`, `:820-829`).
+- Seule la **vérification d'un lancement par association de fichier** reste explicitement non vérifiée (`docs/INSTANCE-UNIQUE.md:88`) : elle devient un critère du lot (section 4), pas une réimplémentation.
+- Limite déjà connue et hors lot : un processus du même compte et de même niveau peut émettre une commande valide ; c'est le même pouvoir que lancer `utsushi.exe fichier` (`docs/INSTANCE-UNIQUE.md:15`, `:72`).
+
+### Signature du code : état et options
+
+État actuel :
+
+- `v0.1.0` est publiée **non signée** ; décision de l'utilisateur du 2026-12-16 : pas de signature pour cette version (`docs/LOT-PREVERSION-WINDOWS.md:3`). L'avertissement SmartScreen est documenté dans `docs/PREVERSION-WINDOWS.md:38-46`.
+- La menace 10 du modèle (`docs/MODELE-MENACE.md:55`) prévoit la signature avant la version publique (SignPath pour l'open source ou équivalent, issue #20, toujours ouverte). `docs/CADRAGE.md:263` propose SignPath à évaluer.
+- SmartScreen évalue la réputation de l'éditeur (fichier signé, certificat connu) et du hachage du fichier. Non signé : avertissement « Windows a protégé votre PC » et réputation à reconstruire à chaque version ; signé : le nom de l'éditeur s'affiche mais un nouvel éditeur peut encore avertir le temps que la réputation s'accumule ; un certificat EV ne contourne plus SmartScreen ; Smart App Control (Windows 11) peut bloquer un fichier non signé [S3].
+- Un installeur non signé subit donc le même avertissement que le zip ; signer l'installeur et les quatre exe ne supprime pas tout avertissement au départ mais évite de repartir de zéro à chaque version [S3].
+
+Options classées (aucune décision prise ici) :
+
+| Option | Coût | Points vérifiés | Points à vérifier / limites |
+|---|---|---|---|
+| **SignPath Foundation** (open source) | 0 EUR + mise en place CI et politique de signature | Gratuit pour un projet OSS actif, déjà publié et documenté ; licence OSI sans double licence commerciale (GPL-3.0-or-later compatible) ; le certificat est émis au nom de SignPath Foundation, qui est donc l'éditeur affiché ; politiques, rôles, MFA et approbation manuelle par release exigés [S14] | Éligibilité d'un installeur publié pour la première fois non vérifiée ; friction et dépendance à un service tiers ; accord utilisateur requis |
+| **Azure Artifact Signing** (ex-Trusted Signing) | 9,99 USD/mois + validation d'identité [S3] | Service recommandé par Microsoft pour la distribution hors Store ; intégration CI sans jeton matériel [S3][S4] | Développeur individuel limité aux États-Unis et au Canada ; hors de là, certificat OV d'une AC à 300-500 USD/an [S4] ; avertissement SmartScreen initial malgré tout [S3] |
+| **Certificat OV ou EV auprès d'une AC** | 300-500 USD/an [S4] | Fonctionne en CI avec jeton/HSM selon l'AC ; EV n'apporte plus de contournement SmartScreen [S3] | Coût, gestion de clé privée et de jeton, rétention/renouvellement ; EV déconseillé pour le seul SmartScreen [S3] |
+| **Rester non signé** | 0 EUR | Aucune dépendance ni secret | Avertissement SmartScreen sur l'installeur et les exe ; Smart App Control peut bloquer ; réputation refaite à chaque version [S3] ; **MSIX impossible** [S9] |
+
+Recommandation : ne pas acheter de certificat EV pour SmartScreen ; demander l'avis de l'utilisateur sur SignPath Foundation (coût nul, si le projet est éligible) avant de publier l'installeur. Si la décision reste « non signé », l'installeur et la notice reprennent l'avertissement SmartScreen et la vérification SHA-256.
+
+## 2. Format d'installeur : alternatives classées et coût
+
+### Contraintes communes
+
+- **Installation par utilisateur sans droits administrateur** : aucune écriture dans `HKLM`, aucun service, aucun manifeste d'élévation ; fichiers dans un dossier utilisateur, registre dans `HKCU`.
+- **Désinstallation propre** : retrait exact des clés et valeurs créées, du raccourci et de l'entrée de désinstallation ; ne jamais toucher aux clés d'un autre lecteur ni à l'association par défaut choisie par l'utilisateur.
+- **Confinement des fils** : le principal cherche ses trois fils à côté de lui (`crates/utsushi-app/src/app.rs:156-160`) ; les fils tournent en AppContainer sans capacité avec job object (`crates/utsushi-process/src/launch.rs:5`, `:33-34`, `:440`, `:451` ; `docs/PROCESSUS.md:72-80`). Les mesures montrent que `Program Files` donne `RX` à `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) mais que `Téléchargements`, `Bureau`, `Documents` et `LocalAppData\Programs` ne le donnent pas (`docs/MESURES-DROITS-CONFINEMENT.md`). Or l'installation sans administration se fait par défaut sous `%LOCALAPPDATA%\Programs` [S6]. **Conséquence : une installation par utilisateur sous `%LOCALAPPDATA%\Programs` ne permet pas le confinement sans ajouter le droit de lecture/exécution aux quatre exe, comme le fait déjà le bouton « Autoriser ce dossier »** (`crates/utsushi-process/src/acl_repair.rs:4-25`, `:46` ; `crates/utsushi-ui/ui/texts.slint:161`, `:188`). Le mécanisme existe et est testé (`docs/LOT-PREVERSION-WINDOWS.md`, V2), mais son application par l'installeur est une décision T2 (section 4).
+- **Signature** : indépendante du format pour Inno Setup et MSI, obligatoire pour MSIX hors Store [S9].
+- **Mises à jour** : aucune mise à jour automatique ni vérification réseau (C18, zéro réseau, `docs/MODELE-MENACE.md:52`) ; remplacement manuel par un nouvel installeur.
+- **Aucune télémétrie** : ni l'installeur ni l'application n'émettent de donnée ; aucun chemin de fichier dans les journaux.
+- **Nouvelle dépendance** : l'outil de construction de l'installeur est une nouvelle dépendance à approuver par l'utilisateur, même s'il n'est pas livré dans le produit.
+
+### Alternatives classées
+
+| Rang | Format | Sans admin | Désinstallation | Confinement (AppContainer, job objects) | Signature | Mises à jour | Licence et maintenance | Coût estimé (non mesuré) |
+|---|---|---|---|---|---|---|---|---|
+| **1** | **Inno Setup, installation par utilisateur** | Oui : `PrivilegesRequired=lowest`, mode non administratif, registre et désinstallation dans `HKCU` [S6] | Oui : section `[Registry]` et désinstalleur ; retrait scripté et vérifié | Compatible : fichiers dans `%LOCALAPPDATA%\Programs` ; ajouter le droit `(RX)` direct sur les quatre exe (T2) ou laisser le bouton existant | Facultative, gérée par l'outil ; l'installeur non signé avertit SmartScreen | Manuelle par nouvel installeur ; pas de réseau | Licence Inno Setup : usage libre y compris commercial, conditions de conservation ; l'éditeur demande l'achat d'une licence aux utilisateurs commerciaux [S5] ; actif (7.1.1 / 6.7.4, octobre 2026) [S16] | 3,5 à 5 j (dont script de nettoyage et essais) |
+| **2** | **MSI (WiX)** | Oui, paquet double usage : `ALLUSERS=2` et `MSIINSTALLPERUSER=1`, Windows Installer 5, registre redirigé vers `HKCU`, ICE105 [S7] | Oui, tables MSI et `RemoveRegistry` [S7] | Compatible en théorie ; même droit `(RX)` à poser sur les quatre exe sous `%LOCALAPPDATA%\Programs` | Facultative ; MSI non signé : éditeur inconnu | Manuelle par nouveau MSI | Licence MS-RL [S8] ; outillage WiX (.NET) et base MSI, effort d'apprentissage | 5 à 8 j |
+| **3** | **MSIX** | Oui pour l'installation par utilisateur, mais exige un paquet **signé** par un certificat de confiance de l'appareil [S9] | Oui : le paquet et ses écritures virtuelles sont retirés par Windows [S10] | **Non établi** : paquet installé par utilisateur sous `WindowsApps`, fichiers en lecture seule et verrouillés, écriture dans le paquet interdite [S10] ; l'application principale doit être en confiance totale (mediumIL), le tube nommé reste dans l'espace global [S11] ; le lancement de fils AppContainer avec job object depuis un paquet, la lisibilité des exe pour `S-1-15-2-1` et la réparation ACL sur `WindowsApps` ne sont pas documentés et doivent être éprouvés (le correctif refuse les dossiers système, `acl_repair.rs:10-12`) | **Obligatoire** hors Store (certificat de confiance sur l'appareil ; auto-signé = certificat à installer avec droits administrateur sur le poste de test) [S4][S9] | Par App Installer `.appinstaller` : vérification réseau à chaque contrôle [S13] ; à désactiver pour rester sans réseau, sinon remplacement manuel du `.msix` | Manifeste étendu (identité, `FileTypeAssociation`) [S12] ; outillage SDK Windows/Visual Studio ; signature payante ou SignPath | 5 à 8 j + signature |
+| **4** | **Enregistrement par utilisateur depuis l'application** | Oui (écrit `HKCU`) | **Non satisfait seul** : supprimer le dossier du zip laisse les clés de registre orphelines ; il faudrait un bouton « Retirer les associations » que personne n'exécute avant de supprimer le dossier | Le dossier utilisateur garde le problème `(RX)` (bouton existant) | Facultative | Manuelle (application) | Aucun nouvel outil | 1,5 à 2,5 j, pour un résultat moins propre |
+
+### Pourquoi Inno Setup est recommandé
+
+- C'est le seul candidat qui satisfait **simultanément** : installation par utilisateur sans UAC [S6], écriture et retrait maîtrisés des clés `HKCU` de l'installeur, exécution sous `%LOCALAPPDATA%\Programs` compatible avec le confinement moyennant le droit `(RX)` direct sur les quatre exe (ou le bouton existant), et aucune obligation de signature. Il produit un exécutable d'installation unique, sans service ni runtime.
+- Licence : le texte autorise l'usage, y compris commercial, avec conservation des mentions et sans réutilisation abusive de l'origine [S5] ; le site demande aux utilisateurs commerciaux d'acheter une licence [S16]. Utsushi est un projet GPL-3.0-or-later ; l'outil n'est pas lié au binaire livré. **C'est une dépendance d'outillage nouvelle : accord de l'utilisateur requis.**
+- Mises à jour : nouvelle version = nouvel installeur, vérification de fermeture de l'instance ouverte avant remplacement (l'instance unique et les job objects tuent les fils avec le principal). Aucun réseau.
+- Le coût de l'option 1 inclut le script de nettoyage et ses essais (environ +1 j, non mesuré) ; l'estimation initiale était de 2,5 à 3,5 j.
+
+### MSIX : ce que la documentation vérifie et ce qui reste à éprouver
+
+- MSIX hors Store impose une signature par un certificat de confiance de l'appareil ; l'auto-signature exige de faire confiance au certificat sur chaque poste (étape administrateur) [S4][S9]. C'est bloquant tant que la signature n'est pas décidée.
+- Un paquet MSIX s'installe par utilisateur sous `C:\Program Files\WindowsApps\<package_full_name>`, fichiers en lecture seule et verrouillés par le système [S10]. Un paquet en **confiance totale** tourne en mediumIL (pas AppContainer) et crée ses objets nommés dans l'espace global, donc le tube nommé de l'instance unique n'est pas isolé par le paquet [S11]. Les extensions de manifeste `windows.fileTypeAssociation` déclarant les extensions font apparaître l'application dans « Ouvrir avec » [S12].
+- AppContainer est le mécanisme d'isolation par processus, utilisable pour une application empaquetée (UWP ou MSIX configurée en AppContainer) comme pour une application non empaquetée [S15]. Utsushi doit garder le processus principal en confiance totale (fenêtre, fichiers, lancement des fils) ; seuls les trois fils sont en AppContainer.
+- **Job objects et fils AppContainer** : ni la documentation MSIX ni celle des objets nommés ne documentent une incompatibilité pour un paquet en confiance totale ; en revanche, lancer un fils sous un profil AppContainer créé explicitement depuis un paquet MSIX, vérifier ses droits `S-1-15-2-1` sous `WindowsApps`, et modifier une ACL dans `WindowsApps` (interdit) ne sont pas couverts. **Compatibilité non établie sans prototype sur Windows 11 neuf.**
+- Mises à jour automatiques : elles passent par un fichier `.appinstaller` hébergé et des contrôles réseau (`HoursBetweenUpdateChecks`, `UpdateURI`, etc.) [S13]. Pour respecter l'absence de réseau, ne pas les configurer ; mise à jour manuelle par un nouveau `.msix` signé.
+- Désinstallation : le paquet et les écritures virtuellement capturées sont retirés [S10] ; le comportement exact des données `%LOCALAPPDATA%\Utsushi` en confiance totale reste à vérifier.
+
+## 3. Associations de fichiers
+
+### Règle d'or : jamais d'association par défaut modifiée
+
+Depuis Windows 8, le choix par défaut est stocké sous `UserChoice` (`HKCU\Software\Microsoft\Windows\Shell\Associations\...`) avec un hachage par utilisateur et par application ; sans hachage valide, Windows ignore la valeur écrite [S2]. La documentation Microsoft rappelle que le choix de l'application par défaut doit venir de l'utilisateur et qu'une application ne doit jamais reprendre un défaut sans le demander [S1] ; les API `SetAppAsDefault*` sont dépréciées depuis Windows 8 [S1].
+
+En conséquence, le lot 4 se limite à :
+
+1. déclarer Utsushi comme **candidat** (« Ouvrir avec » et liste des applications par défaut) ;
+2. enregistrer ses propres ProgIDs et capacités ;
+3. laisser l'utilisateur choisir dans Windows (clic droit « Ouvrir avec » puis « Toujours utiliser cette application », ou Réglages > Applications > Applications par défaut). Aucune valeur de `UserChoice` n'est lue, écrite ni supprimée par l'installeur, l'application ou le désinstalleur.
+
+### Clés et valeurs (HKCU uniquement)
+
+- **Seules les extensions réellement lisibles** : `.mp4`, `.mov`, `.mkv`, `.avi` (`crates/utsushi-app/src/formats.rs:33-52`, `playable: true`). Ne pas déclarer les extensions seulement reconnues par la sonde mais non lisibles (`.webm`, `.ogv`, `.m4v`, `.ts`, `.m2ts`, `.m4a`, `.mka`, `.flac`, `.wav`, `.ogg`, `.oga`, `.mp3`) tant que `playable` reste faux. La liste de l'installeur doit correspondre à `FORMATS` filtré sur `playable`, vérifié par un test.
+- **Un ProgID par extension** sous `HKCU\Software\Classes\Utsushi.Media.<ext>` (par exemple `Utsushi.Media.mp4`), avec :
+  - `DefaultIcon` = `<dossier>\utsushi.exe,0` ;
+  - `shell\open\command` = `"<dossier>\utsushi.exe" -- "%1"` en `REG_SZ` (pas `REG_EXPAND_SZ`, pour que les `%` d'un nom de fichier ne soient pas développés comme variables) ;
+  - la valeur par défaut du ProgID décrit le type (« Vidéo MP4 », etc. ; textes fr/en à fixer avec l'interface, C104).
+  Le `--` de C42 force l'interprétation du chemin comme fichier, même s'il commence par `-` (`docs/LOT-1.md:104` ; `crates/utsushi-ui/src/cmdline.rs:60-96`). Aucun autre verbe que `open`, aucun `cmd.exe`, aucun `start`, aucune extension shell.
+- **Capacités** : `HKCU\Software\Utsushi\Capabilities` avec `ApplicationName`, `ApplicationDescription` et `FileAssociations` (`.mp4` = `Utsushi.Media.mp4`, etc.) ; `HKCU\Software\RegisteredApplications`, valeur `Utsushi` = `Software\Utsushi\Capabilities`. La documentation Default Programs indique que le chemin des capacités peut être sous `HKCU` ou `HKLM` [S1]. Après écriture ou retrait, appeler `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)` [S1].
+- **« Ouvrir avec »** : selon le résultat sur un Windows 11 neuf, ajouter uniquement, si nécessaire, la valeur de notre ProgID sous `HKCU\Software\Classes\.<ext>\OpenWithProgids` (ajout additif, sans toucher la valeur par défaut de l'extension ni `UserChoice`) ; ne retirer à la désinstallation que cette valeur. Le comportement exact de Windows 11 (liste « Ouvrir avec », Réglages) est **non vérifié** : la page Default Programs est antérieure aux changements de Windows 10 [S1], d'où un critère d'essai sur poste vierge.
+
+### Chemin reçu au double clic : entrée non fiable
+
+- Le shell lance `utsushi.exe -- "<chemin>"`. Le parseur de ligne de commande refuse une option inconnue ou répétée, deux fichiers, un chemin vide ou de plus de 32 767 unités UTF-16, avec code 2, sans fenêtre et sans écrire le chemin (`crates/utsushi-ui/src/cmdline.rs:11-12`, `:60-96` ; C42, C29).
+- Le chemin reçu par association suit le même chemin que le clavier ou le glisser-déposer : `open_path` applique `checked_path` (`crates/utsushi-app/src/app.rs:791-801`), et le canal de l'instance unique décode strictement un chemin absolu UTF-16 sans NUL, de 32 767 unités au plus (`docs/INSTANCE-UNIQUE.md:21-29`). Le format est détecté par la signature d'en-tête, jamais par la seule extension (CF1). Le chemin n'est ni journalisé ni transmis aux fils (C14, C29).
+- Risques propres à l'association : mauvais guillemetage de `%1`, chemin contenant `&`, `%`, des espaces, des caractères unicode ou commençant par `-`, lancement par un intermédiaire de coquille. La commande `-- "%1"` et les tests avec des noms `ZZ-TEST-*` couvrent ces cas. Le chemin reste une entrée non fiable au sens de `docs/MODELE-MENACE.md:23` ; rien dans le lot ne doit lui donner plus de droits que l'ouverture par dialogue ou glisser-déposer.
+
+### Désinstallation
+
+Retirer exactement les valeurs et clés créées par l'installeur (`Utsushi.Media.<ext>`, `HKCU\Software\RegisteredApplications\Utsushi`, `HKCU\Software\Utsushi\Capabilities`, éventuelle valeur `OpenWithProgids`), uniquement si elles désignent encore Utsushi ; supprimer les clés parentes devenues vides sans toucher aux clés `.ext` partagées ni aux autres applications. Inno Setup inscrit ses entrées `[Registry]` dans son désinstalleur ; un test compare un instantané du registre avant installation et après désinstallation. Les données `%LOCALAPPDATA%\Utsushi` (préférences, récents, reprise) ne sont pas des clés d'association : elles restent conservées par défaut à la désinstallation (D5) et le script de nettoyage ci-dessous propose de tout retirer sur confirmation.
+
+### Nettoyage complet proposé après désinstallation (D5)
+
+Solution retenue : un script PowerShell `Nettoyer-Utsushi.ps1`, publié à côté de l'installeur dans la release et installé dans le dossier de l'application. À la fin de la désinstallation, le désinstalleur propose de le lancer par une case **décochée par défaut** ; s'il est accepté, le désinstalleur exécute une copie temporaire du script (extraite avant le retrait des fichiers) puis la retire. Le script reste aussi exécutable à la main depuis la release ; il affiche toujours la liste complète des cibles et demande une confirmation explicite avant toute suppression. Alternative écartée en une ligne : une case du désinstalleur qui exécute le nettoyage directement en Pascal, sans script séparé (moins vérifiable, non testable seule et non réutilisable).
+
+Ce que le code écrit réellement (identifié par lecture) et que le script doit retirer :
+
+- **Données locales** dans `%LOCALAPPDATA%\Utsushi\` (`crates/utsushi-store/src/store.rs:50-57`, noms fixes `store.rs:18-24` ; `docs/DONNEES-LOCALES.md`, section Fichiers) : `preferences.toml`, `resume.dat`, `resume.key`, `recent.dat`, `exclusions.dat`, `utsushi.log`, `utsushi.log.1` (`crates/utsushi-store/src/journal.rs:12-13`) et les temporaires `preferences.toml.tmp`, `resume.dat.tmp`, `resume.key.tmp`, `recent.dat.tmp`, `exclusions.dat.tmp` (`crates/utsushi-store/src/fsio.rs:41-54`). C'est la liste de `OWNED_FILES` et de ses `.tmp` (`store.rs:24`, `:512-522`). Un fichier étranger dans ce dossier n'est **jamais** supprimé : il est signalé et le dossier n'est retiré que s'il est vide après le nettoyage (même règle que `erase_everything`).
+- **Profils AppContainer** : l'application crée trois profils persistants, `utsushi.analyze`, `utsushi.decode` et `utsushi.audio` (`crates/utsushi-process/src/appcontainer.rs:45-49`, `:80-96`), sans jamais les supprimer (aucun appel à `DeleteAppContainerProfile` dans le code). Windows stocke leurs données sous `%LOCALAPPDATA%\Packages\<profil>\AC` et `AC\Temp` (`appcontainer.rs:216-240` ; `docs/PROCESSUS.md:79`). Le script supprime les trois profils par l'API Windows `DeleteAppContainerProfile` (appelée par P/Invoke `userenv.dll` depuis PowerShell), qui retire le profil de l'utilisateur courant ; elle exige que les poignées du profil soient fermées et, en cas d'échec, doit être rappelée (le statut peut rester indéterminé) [S17]. Le script vérifie ensuite l'absence des dossiers `Packages\<profil>` et signale tout résidu.
+- **Registre HKCU** : uniquement les clés et valeurs qu'Utsushi a pu laisser, avec les mêmes règles que le désinstalleur : valeur `Utsushi` sous `HKCU\Software\RegisteredApplications` (si elle pointe vers `Software\Utsushi\Capabilities`), `HKCU\Software\Utsushi\Capabilities` (et `HKCU\Software\Utsushi` s'il devient vide), les quatre ProgID `HKCU\Software\Classes\Utsushi.Media.mp4`, `.mov`, `.mkv`, `.avi`, et la seule valeur de notre ProgID sous `HKCU\Software\Classes\.<ext>\OpenWithProgids` pour ces quatre extensions (clé `OpenWithProgids` retirée seulement si elle devient vide, jamais la clé `.ext` ni une valeur d'un autre lecteur). Jamais de `HKLM`, jamais `UserChoice`, jamais les clés d'un autre lecteur. Les mappages de registre des profils AppContainer sont retirés par `DeleteAppContainerProfile` [S17].
+- **Non retiré par le script** : la liste « Documents récents » de Windows (l'Explorateur peut l'alimenter avant Utsushi, `docs/DONNEES-LOCALES.md`, section Dossiers exclus, limite 4), les fichiers des autres applications, les dossiers de profil d'autres utilisateurs. Le désinstalleur retire lui-même le raccourci, l'entrée de désinstallation et le dossier d'installation.
+
+Garde-fous du script :
+
+- **Périmètre fermé** : aucun paramètre de chemin libre ; seuls `%LOCALAPPDATA%\Utsushi` et `%LOCALAPPDATA%\Packages\utsushi.analyze`, `utsushi.decode`, `utsushi.audio` sont des cibles de fichiers, plus les clés HKCU listées. `%LOCALAPPDATA%` absent, relatif ou introuvable : refus. Tout chemin résolu hors de ces racines, ou passant par une jonction, un lien symbolique ou un point d'analyse, est refusé avant toute suppression.
+- **Confirmation** : le script dresse d'abord la liste des cibles existantes (fichiers, profils, clés et valeurs) et la montre à l'utilisateur ; il ne supprime rien sans une réponse explicite affirmative (`o`), la réponse par défaut étant non. Un refus laisse tout intact et sort avec un code non nul.
+- **Application fermée** : si `utsushi.exe`, `utsushi-decode.exe`, `utsushi-analyze-child.exe` ou `utsushi-audio.exe` tourne, le script refuse et demande de fermer Utsushi ; il ne tue aucun processus. Fichier verrouillé ou échec d'une suppression : message avec le chemin concerné, arrêt sans forcer, code non nul, état restant affiché.
+- **Corbeille** : les fichiers et dossiers de données sont envoyés à la Corbeille quand c'est possible (API shell de recyclage via `Microsoft.VisualBasic.FileIO.FileSystem`, disponible avec PowerShell sur Windows) ; en cas d'échec, la suppression permanente n'est pas silencieuse : la cible est signalée et laissée en place. Les clés de registre et les profils AppContainer ne passent pas par la Corbeille (suppression directe, API Windows pour les profils) [S17].
+- **Sans privilège ni réseau** : le script s'exécute avec les droits de l'utilisateur courant, ne demande aucun UAC, n'écrit ni ne lit le réseau, n'écrit aucun journal ; il n'affiche que les cibles à supprimer, à l'utilisateur lui-même.
+
+## 4. Hors périmètre, critères, alternatives, sécurité et décisions
+
+### Hors périmètre
+
+- Mise en œuvre (code, script Inno, workflow de release modifié) : ce document est un cadrage seul.
+- Achat, souscription ou configuration d'un service de signature ; signature des binaires existants.
+- Association par défaut automatisée, écriture de `UserChoice`, politique de groupe ou fichier XML d'associations par défaut.
+- Mises à jour automatiques, vérification de mise à jour, télémétrie.
+- Autres verbes de menu contextuel, vignettes, gestionnaires de propriétés, extensions shell, protocoles.
+- Extensions audio seules et formats reconnus mais non lisibles tant qu'ils ne sont pas `playable`.
+- Installation par machine dans `Program Files`, MSI/MSIX de production, macOS et Linux.
+- Modification des préférences, des récents ou du modèle de menace hors de l'ajout de l'association (le modèle sera relu à la mise en œuvre).
+
+### Critères GIVEN / WHEN / THEN
+
+- **L4-1 (installation par utilisateur)** GIVEN un compte Windows 11 standard WHEN l'utilisateur lance l'installeur et l'installe THEN aucun UAC ni droit administrateur n'est demandé, aucun fichier ni clé n'est écrit dans `Program Files`, `HKLM` ou un service, les quatre exe sont dans le dossier utilisateur choisi (par défaut `%LOCALAPPDATA%\Programs\Utsushi`), et le confinement est utilisable soit par le droit `(RX)` posé sur les quatre exe (L4-8), soit par le bouton existant (L4-9).
+- **L4-2 (désinstallation propre)** GIVEN Utsushi installé WHEN l'utilisateur désinstalle THEN un instantané du registre montre que toute clé et valeur créée par l'installeur a disparu, le raccourci et l'entrée de désinstallation sont retirés, les quatre exe et leurs fichiers sont supprimés, les données locales sont conservées par défaut et une réinstallation fonctionne sans doublon ni orphelin.
+- **L4-3 (aucun changement du défaut)** GIVEN un Windows 11 où un autre lecteur est le lecteur par défaut des `.mp4`, `.mov`, `.mkv`, `.avi` WHEN l'installeur s'exécute ou l'application démarre THEN les clés `UserChoice` et les associations par défaut sont identiques avant et après, aucun appel à une API de définition par défaut n'est fait, et Utsushi apparaît seulement comme candidat dans « Ouvrir avec » et dans les capacités (RegisteredApplications, ProgIDs).
+- **L4-4 (extensions déclarées)** GIVEN le contenu du registre après installation WHEN on liste les ProgIDs et `FileAssociations` d'Utsushi THEN les extensions sont exactement celles de `FORMATS` avec `playable: true` (`.mp4`, `.mov`, `.mkv`, `.avi`), sans extension audio ou reconnue mais non lisible ; GIVEN une modification de `FORMATS` WHEN le test de correspondance s'exécute THEN il échoue si la liste de l'installeur n'est pas mise à jour.
+- **L4-5 (double clic nominal)** GIVEN l'installation avec association enregistrée et un fichier `ZZ-TEST-clip.mp4` (idem `.mov`, `.mkv`, `.avi`) WHEN l'utilisateur double-clique le fichier dans l'Explorateur THEN Utsushi s'ouvre et lit le fichier ; GIVEN une instance Utsushi déjà ouverte WHEN un second double-clic a lieu THEN le fichier s'ouvre dans cette instance, sa fenêtre passe au premier plan (si Windows l'accorde), le second processus sort avec le code 0 en moins de 2 s, et le fichier n'est ouvert qu'une fois.
+- **L4-6 (erreur et sécurité, nom de fichier hostile)** GIVEN un fichier de test nommé `ZZ-TEST--fullscreen & 100%.mp4` (et des variantes commençant par `-`, avec espaces, `&`, `%`, unicode) WHEN il est ouvert par l'association THEN le nom est reçu après `--` comme un fichier, aucune option n'est activée, aucun intermédiaire de coquille n'est lancé, le lecteur affiche son erreur sans le chemin si le fichier est illisible, et le chemin n'apparaît ni dans le journal ni dans un message. GIVEN un chemin de plus de 32 767 unités UTF-16 ou vide WHEN la commande est analysée THEN code 2, aucune fenêtre, aucun chemin affiché.
+- **L4-7 (erreur, désinstallation après changement d'utilisateur)** GIVEN l'utilisateur a choisi un autre lecteur par défaut ou une autre application a modifié les clés voisines WHEN Utsushi est désinstallé THEN le désinstalleur ne supprime que ses propres valeurs et clés, laisse le choix de l'utilisateur et les clés des autres lecteurs intactes.
+- **L4-8 (sécurité T2, si l'installeur pose le droit)** GIVEN une installation neuve WHEN on compare les ACL avant et après l'ajout du droit THEN chacun des quatre exe gagne exactement une entrée `(RX)` directe sans héritage pour `S-1-15-2-1`, les droits existants sont inchangés, le dossier parent et les autres fichiers ne sont pas touchés, et l'accès effectif des quatre exe est revérifié ; GIVEN un échec partiel WHEN l'installation se termine THEN l'état est restauré et un message clair est affiché sans laisser un dossier à moitié installé.
+- **L4-9 (alternative si le droit reste au bouton existant)** GIVEN une installation sans droit `(RX)` sur les exe WHEN l'utilisateur double-clique un fichier THEN le message « Utsushi ne peut pas démarrer depuis ce dossier » propose « Autoriser ce dossier » ; après accord la lecture démarre, après refus rien n'est modifié. Ce critère est le repli si la décision D3 refuse que l'installeur touche aux ACL.
+- **L4-10 (vie privée et réseau)** GIVEN installation, double-clic, lecture puis désinstallation et nettoyage WHEN on surveille les tables TCP/UDP des processus de l'installeur, du désinstalleur, du script de nettoyage et des quatre processus Utsushi THEN aucune connexion réseau n'est ouverte et aucune télémétrie n'est émise ; aucun chemin de fichier n'apparaît dans un journal applicatif, un message d'erreur de l'application ou un fichier créé par l'installeur (le script de nettoyage affiche ses cibles à l'utilisateur lui-même, jamais dans un journal) ; les données de test sont fictives (`ZZ-TEST-*`).
+- **L4-11 (mise à jour par nouvel installeur)** GIVEN Utsushi ouvert WHEN l'utilisateur lance l'installeur d'une version suivante THEN l'installeur détecte l'instance ouverte, demande ou attend sa fermeture sans tuer de force un travail en cours, remplace les fichiers, conserve l'association et ne crée pas de doublon dans le registre ; les fils sont arrêtés avec le principal (job objects).
+- **L4-12 (interface Windows 11, vérification manuelle sur poste vierge)** GIVEN un Windows 11 neuf WHEN on clique droit sur un fichier `.mp4` THEN Utsushi figure dans « Ouvrir avec » et dans Réglages > Applications > Applications par défaut, avec ses quatre extensions ; l'utilisateur peut le choisir comme défaut ; l'installation ne l'a pas choisi à sa place. Vérification manuelle convenue, non automatisable en CI.
+- **L4-13 (zip portable inchangé)** GIVEN le zip portable extrait sans installeur WHEN on lit un fichier avec `utsushi.exe` THEN aucun accès au registre d'association n'est effectué, « Autoriser ce dossier » fonctionne comme avant, et la désinstallation reste la suppression du dossier.
+- **L4-14 (script de nettoyage, cas nominal et proposition)** GIVEN Utsushi installé puis utilisé (préférences, reprise, récents, exclusions, journal et temporaires éventuels dans `%LOCALAPPDATA%\Utsushi`, trois profils AppContainer et clés d'association restantes) WHEN la désinstallation se termine THEN la proposition de lancer `Nettoyer-Utsushi.ps1` est décochée par défaut ; GIVEN l'utilisateur l'accepte ou lance le script puis répond `o` à la confirmation THEN la liste affichée contient chaque cible existante, les fichiers listés sont envoyés à la Corbeille quand c'est possible, les trois profils sont supprimés par `DeleteAppContainerProfile` et retirés de `%LOCALAPPDATA%\Packages`, les clés et valeurs HKCU listées sont retirées, le dossier `%LOCALAPPDATA%\Utsushi` est retiré s'il est vide, aucun autre fichier ni clé n'est touché, et le script sort avec 0 sans droits administrateur ni réseau.
+- **L4-15 (refus de la confirmation)** GIVEN le script a affiché la liste des cibles WHEN l'utilisateur répond non (ou n'appuie pas sur Entrée pour confirmer) THEN aucun fichier, profil ni clé n'est supprimé, l'état est identique avant et après, le script le dit et sort avec un code non nul.
+- **L4-16 (erreur, dossier absent)** GIVEN `%LOCALAPPDATA%\Utsushi` n'existe pas (ou plus) WHEN le script s'exécute THEN il le dit sans erreur, nettoie le cas échéant les profils et clés HKCU restants, et sort avec 0 s'il ne reste rien ; GIVEN tout est déjà propre WHEN le script s'exécute THEN message « rien à nettoyer », aucune erreur.
+- **L4-17 (erreur, fichier verrouillé ou application ouverte)** GIVEN un fichier cible est tenu ouvert par un autre processus ou un processus Utsushi tourne WHEN le nettoyage est demandé THEN aucun processus n'est tué ; avec un processus Utsushi ouvert, le script refuse avant toute suppression ; avec un fichier verrouillé, il signale le chemin en échec, laisse la cible, ne prétend pas avoir fini et sort avec un code non nul.
+- **L4-18 (erreur, chemin hors Utsushi ou lien)** GIVEN `%LOCALAPPDATA%\Utsushi` ou un dossier `Packages\utsushi.<role>` est remplacé par une jonction ou un lien symbolique vers un dossier de test extérieur, ou `%LOCALAPPDATA%` est absent ou relatif, ou un fichier étranger est placé dans `%LOCALAPPDATA%\Utsushi` WHEN le script s'exécute THEN il refuse le lien ou le chemin hors périmètre avant toute suppression, aucun fichier du dossier extérieur n'est supprimé, le fichier étranger n'est pas supprimé et il est signalé ; la clé `.ext\OpenWithProgids` garde les valeurs des autres lecteurs et `UserChoice` reste identique.
+- **L4-19 (registre et Corbeille)** GIVEN les clés HKCU d'association et un autre lecteur partagent `HKCU\Software\Classes\.mp4\OpenWithProgids` WHEN le script nettoie THEN seule la valeur `Utsushi.Media.mp4` est retirée, l'autre valeur et `UserChoice` sont inchangées, aucune clé `HKLM` n'est lue ni modifiée ; GIVEN un fichier de données ordinaire WHEN il est supprimé par le script THEN il se retrouve dans la Corbeille (vérifié quand la Corbeille est disponible).
+
+### Alternatives écartées
+
+- **Installer dans `Program Files` par machine** : exige l'élévation, contraire à l'objectif sans administrateur ; garde son intérêt pour une future option administrateur, hors lot.
+- **Enregistrement des associations uniquement par l'application** : clés orphelines si le dossier est supprimé, pas de désinstalleur, et fait sortir le zip portable de son absence d'écriture de registre.
+- **Nettoyage exécuté directement par une case du désinstalleur en code Pascal, sans script séparé** : moins vérifiable, non testable seul et non réutilisable ; préféré le script PowerShell proposé.
+- **Écrire `UserChoice` ou le hachage, modifier l'association par défaut** : bloqué par Windows et contraire à la règle produit [S2][S1].
+- **GPO ou XML `DefaultAssociationsConfiguration`** : domaine et administrateur requis, choix de l'utilisateur contourné [S1][S2].
+- **MSIX avec certificat auto-signé** : impose de faire confiance au certificat sur chaque poste avec droits administrateur, et le comportement du confinement n'est pas établi [S4][S10].
+- **MSI/WiX pour ce lot** : outillage plus lourd (base MSI, ICE, .NET) pour le même résultat ; à reconsidérer si un déploiement d'entreprise est demandé.
+- **Mises à jour automatiques App Installer ou dossier en ligne** : réseau, contraire à C18 [S13].
+- **Déclarer toutes les extensions reconnues par la sonde** : promet des formats non lisibles et détourne l'utilisateur vers des erreurs.
+- **Extension shell, vignettes, verbes autres que `open`** : hors périmètre de #80.
+- **Inscrire `HKLM` pour apparaître pour tous les utilisateurs** : écriture machine, élargit des droits et mélange les désinstallations par utilisateur.
+- **Désinstalleur qui supprime les clés de l'extension `.ext` sans contrôle** : peut casser un autre lecteur ; retire uniquement les valeurs d'Utsushi.
+
+### Sécurité et vie privée
+
+Cinq questions RGPD pour les associations et l'installeur :
+
+| Question | Réponse |
+|---|---|
+| Quelle donnée ? | Les clés de registre d'associations (extensions, ProgIDs, capacités) et le chemin du fichier ouvert, en transit. Aucune autre donnée personnelle. |
+| Pourquoi ? | Faire apparaître Utsushi dans « Ouvrir avec » et ouvrir un fichier par double clic. |
+| Qui la voit ? | L'utilisateur local et Explorer (registre `HKCU`) ; le chemin est vu par l'instance Utsushi destinataire comme pour un lancement manuel ; aucun journal, aucun réseau. |
+| Combien de temps ? | Les clés vivent tant qu'Utsushi est installé ; le chemin n'est pas stocké par l'association (il suit les règles existantes de récents et de reprise, effaçables). |
+| Comment effacer ? | Désinstallation : retrait des clés créées (L4-2) ; données locales, profils AppContainer et clés restantes : script `Nettoyer-Utsushi.ps1` proposé en fin de désinstallation (L4-14 à L4-19), ou « Effacer toutes les données » dans les Préférences pour la session en cours. |
+
+Points de sécurité :
+
+- **Modification d'ACL (T2)** : si l'installeur pose `(RX)` pour `S-1-15-2-1`, il reprend les règles strictes de V2 (quatre exe seulement, sans héritage, poignées sans suivi de liens, vérification effective, retour arrière). Niveau T2 : second avis requis. Sinon le bouton existant reste le seul chemin.
+- **Installeur non signé** : SmartScreen avertit ; la notice doit expliquer la vérification SHA-256 et la provenance, comme pour le zip [S3]. Un installeur signé par SignPath Foundation s'affiche au nom de la Fondation [S14].
+- **Dossier utilisateur modifiable par l'utilisateur** : une installation par utilisateur dans `%LOCALAPPDATA%\Programs` reste modifiable par un processus du même compte, comme le zip portable ; elle n'ajoute aucun privilège et n'échappe pas au modèle de menace (un attaquant déjà au niveau utilisateur peut déjà lancer `utsushi.exe`). Une installation par machine signée en MSIX serait verrouillée [S10], mais exige la signature.
+- **Injection par le chemin** : guillemets autour de `%1`, `--` avant `%1`, `REG_SZ`, aucun intermédiaire de coquille ; voir L4-6.
+- **Écriture registre limitée** : `HKCU` seulement, clés et valeurs exactes, jamais `UserChoice` ni `HKLM` ; un autre processus du compte peut modifier ces clés, mais il a déjà le même niveau de privilège (pas d'élévation).
+- **Script de nettoyage** : exécuté sans élévation, périmètre fermé (chemins exacts, refus des liens et des chemins hors racines), aucune suppression sans confirmation, Corbeille privilégiée, aucun réseau, aucun journal ; il manipule les mêmes données locales que l'application (récents et exclusions en clair) et les affiche seulement à l'utilisateur qui demande le nettoyage. L'exécution d'un script non signé peut être bloquée par la stratégie PowerShell ; le désinstalleur le signale et le lance dans un processus dédié.
+- **Données de test** : uniquement `ZZ-TEST-*` et noms fictifs, nettoyées après essai.
+
+### Décisions de l'utilisateur (2026-12-18)
+
+Toutes les recommandations sont retenues, avec D5 amendée : les données locales restent conservées par défaut à la désinstallation et un script de nettoyage complet est proposé à l'utilisateur.
+
+| # | Décision | Recommandation retenue | Statut |
+|---|---|---|---|
+| **D1** | Format d'installeur : Inno Setup par utilisateur, MSI (WiX), MSIX ou application seule | **Inno Setup, installation par utilisateur sans admin** ; réévaluer MSIX seulement si la signature est décidée et après prototype du confinement | Décidé le 2026-12-18 |
+| **D2** | Nouvelle dépendance d'outillage : Inno Setup | **Accepter** l'outil de construction (licence [S5], maintenance active [S16]), non livré dans le produit ; sans accord, seul l'enregistrement par l'application reste possible, avec des clés orphelines à la suppression du dossier | Décidé le 2026-12-18 |
+| **D3** | Droit de lecture/exécution `S-1-15-2-1` sur les quatre exe : posé par l'installeur (T2) ou bouton existant au premier lancement | **Posé par l'installeur** (mêmes règles que V2, revue T2), seul moyen que « installer puis double-cliquer » lise le fichier sans clic supplémentaire ; repli : bouton existant (L4-9) | Décidé le 2026-12-18 |
+| **D4** | Signature de l'installeur et des quatre exe : SignPath Foundation gratuit, Azure Artifact Signing / OV payant, ou rester non signé | **Demander SignPath Foundation si éligible** (coût nul) ; sinon rester non signé avec notice SmartScreen ; ne pas acheter d'EV pour SmartScreen [S3] | Décidé le 2026-12-18 |
+| **D5** | Données locales `%LOCALAPPDATA%\Utsushi`, profils AppContainer et clés HKCU restantes à la désinstallation : conservées par défaut, et nettoyage complet proposé | **Conserver par défaut à la désinstallation ET fournir `Nettoyer-Utsushi.ps1`, proposé par une case décochée par défaut en fin de désinstallation** : liste les cibles, demande confirmation, envoie à la Corbeille quand c'est possible, supprime les profils AppContainer par `DeleteAppContainerProfile`, retire les clés HKCU restantes, sans droits administrateur ni réseau ; un fichier étranger dans le dossier de données n'est jamais supprimé | Décidé le 2026-12-18 |
+| **D6** | Extensions déclarées : seulement les quatre lisibles, ou aussi les formats reconnus non lisibles | **Seulement `.mp4`, `.mov`, `.mkv`, `.avi`** (celles de `FORMATS` avec `playable: true`) ; les ajouter au fil des lots qui rendent un format lisible | Décidé le 2026-12-18 |
+| **D7** | Mises à jour : nouvel installeur manuel, ou vérification/réseau | **Nouvel installeur manuel**, aucun réseau (C18) | Décidé le 2026-12-18 |
+
+## 5. Non vérifié
+
+- Le fonctionnement réel sur un Windows 11 neuf de l'installation, de « Ouvrir avec », de Réglages > Applications > Applications par défaut et de la désinstallation : à éprouver par L4-2, L4-3 et L4-12 (aucun essai n'a été fait dans ce cadrage, qui est documentation seule).
+- La présence exacte de la valeur `OpenWithProgids` nécessaire sous Windows 11, et le comportement actuel de `SHChangeNotify` : à confirmer sur poste vierge ; la page Default Programs consultée date de Windows Vista/7 et signale que Windows 10 a changé les associations [S1].
+- La compatibilité MSIX avec les fils AppContainer, les job objects et le contrôle `S-1-15-2-1` sur `WindowsApps` : non documentée et non éprouvée ; la note sur les objets nommés couvre le tube de l'instance unique pour une application en confiance totale [S11].
+- La possibilité pour Inno Setup non administrateur d'ajouter l'ACE `(RX)` à `S-1-15-2-1` sur quatre fichiers qu'il vient de créer sous `%LOCALAPPDATA%\Programs` : le correctif V2 existe et est testé (`acl_repair.rs`, `docs/LOT-PREVERSION-WINDOWS.md`), mais son exécution depuis l'installeur reste à coder et tester.
+- La politique de signature SignPath Foundation pour un installeur publié pour la première fois, et les conditions tarifaires d'Azure Artifact Signing / OV à la date de la mise en œuvre : vérifiées sur les pages citées au moment du cadrage, pas contractuellement.
+- L'absence de télémétrie et de réseau de l'installeur et du désinstalleur Inno Setup : non mesurée (seule l'application Utsushi est couverte par C18 pour l'instant).
+- Le script `Nettoyer-Utsushi.ps1` n'existe pas dans ce cadrage : son fonctionnement réel (Corbeille, P/Invoke `DeleteAppContainerProfile` sans élévation, verrouillage, refus des liens, proposition du désinstalleur Inno Setup) reste à coder et éprouver.
+- Le retrait complet des profils AppContainer par `DeleteAppContainerProfile` sans droits administrateur et l'éventuel résidu de dossiers `Packages` en cas d'échec (l'API peut demander un second appel) [S17] : à vérifier sur un poste réel.
+- Les coûts en jours estimés (dont environ +1 j pour le script de nettoyage et ses essais) : non mesurés.
+
+## 6. Sources
+
+- [S1] Default Programs, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/shell/default-programs
+- [S2] Windows 8 : Associate a file type or protocol with a specific app using GPO (hachage `UserChoice`), Microsoft Learn archive : https://learn.microsoft.com/en-us/archive/blogs/mrmlcgn/windows-8-associate-a-file-type-or-protocol-with-a-specific-app-using-gpo-e-gdefault-mail-client-for-mailto-protocol
+- [S3] SmartScreen reputation for Windows app developers, Microsoft Learn : https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation
+- [S4] Sign your MSIX package - end-to-end guide, Microsoft Learn : https://learn.microsoft.com/en-us/windows/msix/package/sign-msix-package-guide
+- [S5] Inno Setup License : https://jrsoftware.org/files/is/license.txt
+- [S6] Inno Setup, PrivilegesRequired : https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequired.htm ; mode non administratif : https://jrsoftware.org/inno-setup/documentation/topic_admininstallmode.htm
+- [S7] Single Package Authoring, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/msi/single-package-authoring
+- [S8] WiX Toolset License (MS-RL) : https://raw.githubusercontent.com/wixtoolset/web/refs/heads/master/src/Docusaurus/versioned_docs/version-v3/main/license.md
+- [S9] Distribute LOB apps to enterprises (signature MSIX obligatoire hors Store), Microsoft Learn : https://learn.microsoft.com/en-us/windows/apps/publish/distribute-lob-apps-to-enterprises
+- [S10] Understanding how packaged desktop apps run on Windows (MSIX, installation par utilisateur, `WindowsApps` en lecture seule, désinstallation), Microsoft Learn : https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes
+- [S11] Sharing named objects (applications empaquetées en confiance totale et espace de noms global), Microsoft Learn : https://learn.microsoft.com/en-us/windows/apps/develop/communication/sharing-named-objects
+- [S12] Integrate your desktop app with Windows by using packaging extensions (`windows.fileTypeAssociation`, « Ouvrir avec »), Microsoft Learn : https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/desktop-to-uwp-extensions
+- [S13] Auto-update and repair apps (MSIX App Installer, contrôles réseau), Microsoft Learn : https://learn.microsoft.com/en-us/windows/msix/app-installer/auto-update-and-repair--overview
+- [S14] SignPath Foundation, conditions pour les projets open source : https://signpath.org/terms.html ; https://signpath.org/
+- [S15] AppContainer for legacy apps, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-for-legacy-applications-
+- [S16] Inno Setup (version et demande de licence commerciale) : https://jrsoftware.org/inno-setup
+- [S17] DeleteAppContainerProfile function, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteappcontainerprofile
