@@ -45,6 +45,32 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+const ISOLATED_HANDLE_ENV: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+
+/// Exécute un test mesurant `GetProcessHandleCount(GetCurrentProcess())` dans un sous-processus neuf
+/// à un seul thread (`--test-threads=1`), afin que les threads du harnais `libtest` et les autres tests
+/// du binaire ne polluent pas le comptage global de poignées (#180). Retourne `true` côté parent.
+fn run_isolated_if_parent(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_HANDLE_ENV).is_some() {
+        return false;
+    }
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args(["--ignored", "--exact", test_name, "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_HANDLE_ENV, "1")
+        .output()
+        .expect("lancement du sous-processus de test isolé");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed; 0 failed"),
+        "test isolé `{test_name}` en échec ({:?}) :\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        out.status,
+    );
+    true
+}
+
 fn ensure_mf_runtime() {
     static MF_RUNTIME: OnceLock<Runtime> = OnceLock::new();
     let _ = MF_RUNTIME.get_or_init(|| Runtime::start().expect("Media Foundation"));
@@ -664,6 +690,11 @@ fn next_failure(child: &mut Child) -> Failure {
 #[test]
 #[ignore = "GPU D3D11 requis ; lancer en local"]
 fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_seek_step_stats_ok() {
+    if run_isolated_if_parent(
+        "cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_seek_step_stats_ok",
+    ) {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();
@@ -678,9 +709,10 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
     );
 
     let staged = StagedDecodeBin::stage("h264-bridge");
-    // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
+    // Pré-chauffage du superviseur, du tube duplex et du threadpool RPC AppContainer avant le relevé de poignées.
     {
-        let mut warmup = spawn_confined_bridge(&staged, luid, None);
+        let (mut warmup, pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
+        drop(pipe_writer);
         warmup.stop();
         thread::sleep(Duration::from_millis(50));
     }
@@ -894,6 +926,11 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
 #[test]
 #[ignore = "GPU D3D11 + extension HEVC requis ; lancer en local"]
 fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_then_rasl_filtered() {
+    if run_isolated_if_parent(
+        "cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_then_rasl_filtered",
+    ) {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();
@@ -920,9 +957,10 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
     );
 
     let staged = StagedDecodeBin::stage("hevc-open-gop");
-    // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
+    // Pré-chauffage du superviseur, du tube duplex et du threadpool RPC AppContainer avant le relevé de poignées.
     {
-        let mut warmup = spawn_confined_bridge(&staged, luid, Some(&hevc_pkg.install_dir));
+        let (mut warmup, pipe_writer) = open_confined_packet_pipe(&staged, luid, Some(&hevc_pkg.install_dir));
+        drop(pipe_writer);
         warmup.stop();
         thread::sleep(Duration::from_millis(50));
     }
@@ -1141,6 +1179,10 @@ fn cf2d2_1_given_bridge_with_credit_pipe_when_streaming_then_emits_valid_v1_cred
 #[test]
 #[ignore = "GPU D3D11 requis ; lancer en local"]
 fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_handle_leak() {
+    if run_isolated_if_parent("cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_handle_leak")
+    {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();

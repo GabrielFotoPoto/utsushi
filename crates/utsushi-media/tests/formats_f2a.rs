@@ -23,6 +23,32 @@ use std::time::Duration;
 /// Sérialise les tests GPU de ce binaire : ils mesurent le nombre de poignées et les sockets du processus courant.
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+const ISOLATED_HANDLE_ENV: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+
+/// Exécute un test mesurant `NtQueryInformationProcess(ProcessHandleInformation)` sur le processus
+/// courant dans un sous-processus neuf à un seul thread (`--test-threads=1`), afin que les threads du
+/// harnais `libtest` et les autres tests ne créent pas d'`Event`/`IoCompletion` concurrents (#180).
+fn run_isolated_if_parent(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_HANDLE_ENV).is_some() {
+        return false;
+    }
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args(["--ignored", "--exact", test_name, "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_HANDLE_ENV, "1")
+        .output()
+        .expect("lancement du sous-processus de test isolé");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed; 0 failed"),
+        "test isolé `{test_name}` en échec ({:?}) :\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        out.status,
+    );
+    true
+}
+
 /// Initialise Media Foundation une seule fois pour le processus de test (évite les redémarrages
 /// `MFShutdown`/`MFStartup` asynchrones entre tests qui créent du bruit dans les work queues).
 fn ensure_mf_runtime() {
@@ -728,6 +754,11 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives() {
+    if run_isolated_if_parent(
+        "cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
 
@@ -1006,6 +1037,11 @@ fn cf2a_2_given_blocked_decoder_when_queue_overflows_then_deterministic_limit_ex
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds() {
+    if run_isolated_if_parent(
+        "cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
     let mp4 = video(Spec::new(VideoCodec::Hevc, 1280, 720, 30, 180));
@@ -1133,6 +1169,11 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek() {
+    if run_isolated_if_parent(
+        "cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek",
+    ) {
+        return;
+    }
     run_cf2a_3(VideoCodec::Hevc, Codec::Hevc, true);
 }
 
@@ -1141,6 +1182,9 @@ fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_s
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak() {
+    if run_isolated_if_parent("cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak") {
+        return;
+    }
     run_cf2a_3(VideoCodec::H264, Codec::H264, false);
 }
 
