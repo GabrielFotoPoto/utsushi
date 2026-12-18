@@ -112,6 +112,8 @@ function GetDriveTypeW(lpRootPathName: String): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall';
 procedure ExitProcess(uExitCode: Cardinal);
   external 'ExitProcess@kernel32.dll stdcall';
+function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 procedure NotifyAssociations;
 begin
@@ -216,6 +218,35 @@ begin
   Result := (Code = 0);
 end;
 
+function VerifyContainerRight(const FilePath: String; var Code: Integer): Boolean;
+var
+  PowerShell, Script: String;
+begin
+  Result := False;
+  Code := -1;
+  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    Exit;
+  SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', FilePath);
+  Script := '$l=Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE; '
+    + '$e=@($l.Access | Where-Object { -not $_.IsInherited }); '
+    + 'if ($e.Count -ne 1) { exit 10 }; '
+    + 'if ($e[0].AccessControlType -ne ''Allow'') { exit 11 }; '
+    + 'if ($e[0].InheritanceFlags -ne ''None'') { exit 12 }; '
+    + 'if ($e[0].PropagationFlags -ne ''None'') { exit 13 }; '
+    + '$s=$l.GetSecurityDescriptorSddlForm(''Access''); '
+    + 'if ($s -notmatch ''\(A;;0x1200a9;;;(AC|S-1-15-2-1)\)'') { exit 14 }; '
+    + 'exit 0';
+  try
+    if not Exec(PowerShell, '-NoProfile -NonInteractive -Command "' + Script + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Exit;
+    Result := (Code = 0);
+  finally
+    SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', '');
+  end;
+end;
+
 function RemoveContainerRight(const FilePath: String; var Code: Integer): Boolean;
 begin
   Result := RunIcacls('"' + FilePath + '" /remove "*S-1-15-2-1"', Code);
@@ -266,6 +297,11 @@ begin
       Exit;
     end;
     ContainerChangedMask := ContainerChangedMask or (1 shl I);
+    if not VerifyContainerRight(FilePath, Code) then begin
+      ContainerFailure := 'Echec de la verification de l''ACE (RX) S-1-15-2-1 sur '
+        + DeliverableName(I) + ' (code ' + IntToStr(Code) + ').';
+      Exit;
+    end;
   end;
   Result := True;
 end;
@@ -299,9 +335,15 @@ begin
     RegDeleteValue(HKCU, 'Software\Classes\.mkv\OpenWithProgids', 'Utsushi.Media.mkv');
     RegDeleteValue(HKCU, 'Software\Classes\.avi\OpenWithProgids', 'Utsushi.Media.avi');
     RegDeleteValue(HKCU, 'Software\RegisteredApplications', 'Utsushi');
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi\Capabilities\FileAssociations');
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi\Capabilities');
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mp4');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mov');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mkv');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.avi');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities', 'ApplicationName');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities', 'ApplicationDescription');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities\FileAssociations');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi');
     RegDeleteKeyIncludingSubkeys(HKCU,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7F3C2A1-5D4E-4A6B-9C8D-1E2F3A4B5C6D}_is1');
     NotifyAssociations;
@@ -345,6 +387,8 @@ begin
     if not ApplyContainerRights then begin
       RollbackFailedInstall;
       SuppressibleMsgBox(ContainerFailure, mbError, MB_OK, IDOK);
+      // Inno Setup absorbe les exceptions de CurStepChanged(ssPostInstall) et
+      // ignorerait le code de retour d'une entree de la section Run : on termine apres nettoyage.
       ExitProcess(1);
     end;
     NotifyAssociations;

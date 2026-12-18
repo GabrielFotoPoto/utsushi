@@ -202,19 +202,43 @@ function Get-InheritedAclSignature([string]$Path) {
 }
 function Test-ExeContainerAce([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
-    $explicit = @($acl.Access | Where-Object { -not $_.IsInherited })
-    if ($explicit.Count -ne 1) { return $false }
-    $rule = $explicit[0]
+    $explicitObjects = @($acl.Access | Where-Object { -not $_.IsInherited })
+    if ($explicitObjects.Count -ne 1) { return $false }
+    $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
+    $aces = @([regex]::Matches($sddl, '\(([^()]*)\)') | ForEach-Object { $_.Groups[1].Value })
+    $explicitSddl = @()
+    foreach ($raw in $aces) {
+        $parts = $raw -split ';'
+        if ($parts.Count -lt 6) { return $false }
+        if ($parts[1] -notmatch 'ID') {
+            $explicitSddl += [pscustomobject]@{ Type = $parts[0]; Flags = $parts[1]; Rights = $parts[2]; Sid = $parts[5] }
+        }
+    }
+    if ($explicitSddl.Count -ne 1) { return $false }
+    $ace = $explicitSddl[0]
+    if ($ace.Type -ne 'A') { return $false }
+    if ($ace.Flags -ne '') { return $false }
+    if ($ace.Rights -ne '0x1200a9') { return $false }
+    if (-not (($ace.Sid -eq 'AC') -or ($ace.Sid -eq 'S-1-15-2-1'))) { return $false }
+    $rule = $explicitObjects[0]
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return $false }
     if ($rule.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None) { return $false }
     if ($rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { return $false }
-    $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
-    if (-not ($sddl -match '\(A;;0x1200a9;;;AC\)|\(A;;GRGX;;;AC\)')) { return $false }
     if ($rule.FileSystemRights.ToString() -match 'Write|Modify|FullControl|Delete|ChangePermissions|TakeOwnership') { return $false }
     return $true
 }
 function Test-NoExplicitAce([string]$Path) {
     return (@((Get-Acl -LiteralPath $Path).Access | Where-Object { -not $_.IsInherited }).Count -eq 0)
+}
+function Test-NoOtherExplicitAces([string]$Dir) {
+    if (-not (Test-NoExplicitAce $Dir)) { return $false }
+    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
+        $p = Join-Path $Dir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            if (-not (Test-NoExplicitAce $p)) { return $false }
+        }
+    }
+    return $true
 }
 function Test-PathHasNoUtsushiFiles([string]$Dir) {
     foreach ($name in @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe', 'LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES')) {
@@ -417,11 +441,7 @@ try {
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
     Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids preexistantes vides presentes avant installation' ($emptyPreExtensions.Count -gt 0)
-    if ($absentBeforeExts.Count -gt 0) {
-        Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' ($true)
-    } else {
-        Write-Host 'ok   L4-2 cas prealable : cles .ext deja presentes sur ce poste, cas "absentes avant installation" non applicable localement'
-    }
+    Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' ($absentBeforeExts.Count -gt 0)
 
     # ---- Compilation de l'installeur ----
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
@@ -592,6 +612,20 @@ try {
     }
     Verifier 'L4-3 association par defaut inchangee apres installation' $defaultsOk
 
+    # ---- L4-8 mise a jour d'une installation existante : ACE sur les nouveaux binaires ----
+    $codeUpgrade = Start-Setup $setup
+    $upgradeAclOk = $true
+    foreach ($exe in $exeNamesForAcl) {
+        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe))) { $upgradeAclOk = $false }
+    }
+    $parentAclUpgrade = $true
+    if ($preParentExists) {
+        $parentAclUpgrade = (Test-Path -LiteralPath $InstallParent) -and ((Get-AclSddl $InstallParent) -eq $preParentAcl)
+    } elseif (Test-Path -LiteralPath $InstallParent) {
+        $parentAclUpgrade = Test-NoExplicitAce $InstallParent
+    }
+    Verifier 'L4-8 mise a jour : ACE exacte sur les nouveaux binaires, aucun autre ACE, une seule entree' (($codeUpgrade -eq 0) -and $upgradeAclOk -and (Test-NoOtherExplicitAces $InstallDir) -and ((Find-OurUninstallKeys).Count -eq 1) -and (Test-RegKey $UninstallKey) -and $parentAclUpgrade)
+
     # ---- Desinstallation ----
     $ucode = Invoke-Uninstall
     $installed = Test-Path -LiteralPath $InstallDir
@@ -635,9 +669,7 @@ try {
         }
     }
     Verifier 'L4-2 cles .ext et OpenWithProgids preexistantes vides toujours presentes et vides apres desinstallation' (($emptyPreExtensions.Count -gt 0) -and $emptyStill)
-    if ($absentBeforeExts.Count -gt 0) {
-        Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' ($absentStill -and $keysGone)
-    }
+    Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' (($absentBeforeExts.Count -gt 0) -and $absentStill -and $keysGone)
     Verifier 'L4-3 UserChoice et association par defaut inchangees apres desinstallation' (((Get-UserChoiceSnapshot) -eq $preUserChoice) -and (@($Extensions | Where-Object { (Get-MergedExtensionDefault $_) -ne $preDefaults[$_] }).Count -eq 0))
     Verifier 'L4-2 donnees locales %LOCALAPPDATA%\Utsushi conservees et inchangees' ((Snapshot-DataDir) -eq $preData)
 
@@ -678,6 +710,26 @@ try {
     }
     Verifier 'L4-8 droit absent apres la deuxieme desinstallation (parent inchange)' ((-not (Test-Path -LiteralPath $InstallDir)) -and $parentAclClean2)
     Verifier 'L4-2 donnees locales toujours inchangees apres reinstallation et desinstallation' ((Snapshot-DataDir) -eq $preData)
+
+    # ---- L4-8 retour arriere : icacls introuvable, puis echec simule apres le premier exe ----
+    $issText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw -Encoding UTF8).Replace("`r`n", "`n")
+    $missingVariantText = $issText.Replace("ExpandConstant('{sys}\icacls.exe')", "ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe')")
+    if ($missingVariantText -eq $issText) { throw 'Variante retour arriere : motif icacls introuvable absent' }
+    $partialVariantText = $issText.Replace("    if not IsRegularFile(FilePath) then begin`n", "    if (I = 1) or (not IsRegularFile(FilePath)) then begin`n")
+    if ($partialVariantText -eq $issText) { throw 'Variante retour arriere : motif echec partiel absent' }
+    foreach ($variant in @(
+        @{ Tag = 'icacls-absent'; Text = $missingVariantText },
+        @{ Tag = 'echec-apres-premier'; Text = $partialVariantText }
+    )) {
+        $variantIss = Join-Path $tmpRoot ("rollback-" + $variant.Tag + ".iss")
+        Set-Content -LiteralPath $variantIss -Value $variant.Text -Encoding UTF8
+        $variantOut = Join-Path $tmpOut ("rollback-" + $variant.Tag)
+        & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $variantOut -IssPath $variantIss | Out-Null
+        $variantSetup = Join-Path $variantOut "utsushi-$Version-windows-x64-setup.exe"
+        $variantCode = Start-Setup $variantSetup
+        $variantClean = ($variantCode -ne 0) -and (-not (Test-Path -LiteralPath $InstallDir)) -and (-not (Test-RegKey 'Software\Utsushi')) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-Path -LiteralPath $ShortcutPath)) -and ((Get-RegValue 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue) -eq '')
+        Verifier ("L4-8 echec partiel ({0}) : code non nul, fichiers/registres/raccourci nettoyes" -f $variant.Tag) $variantClean
+    }
 } finally {
     # Nettoyage d'urgence et restauration de l'etat reel d'avant l'essai.
     if ((Test-Path -LiteralPath $InstallDir) -and -not (Test-IsReparsePoint $InstallDir) -and (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe'))) {

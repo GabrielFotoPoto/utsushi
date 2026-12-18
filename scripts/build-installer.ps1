@@ -13,7 +13,8 @@ param(
     [string]$LicenseFile = '',
     [string]$LicensesFile = '',
     [string]$ReadmeFile = '',
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [string]$IssPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,9 @@ if ([string]::IsNullOrWhiteSpace($ReadmeFile)) {
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot 'dist'
+}
+if ([string]::IsNullOrWhiteSpace($IssPath)) {
+    $IssPath = Join-Path $RepoRoot 'installer\utsushi.iss'
 }
 
 $DeliverableExes = @(
@@ -84,7 +88,10 @@ if (Test-Path -LiteralPath $OutputPath) {
     Remove-Item -LiteralPath $OutputPath -Force
 }
 
-$scriptPath = Join-Path $RepoRoot 'installer\utsushi.iss'
+$scriptPath = $IssPath
+if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+    throw "Installeur : script introuvable : $scriptPath"
+}
 $envValues = @{
     'UTSUSHI_VERSION' = $Version
     'UTSUSHI_RELEASE_DIR' = $ReleaseDir
