@@ -158,7 +158,7 @@ export global Texts {
         if (kind == "system-extension-missing") { return @tr("" => "Extension système requise"); }
         if (kind == "unsupported-profile") { return @tr("" => "Profil ou matériel incompatible"); }
         if (kind == "decoder-failed") { return @tr("" => "Échec du décodeur système"); }
-        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Confinement impossible depuis ce dossier"); }
+        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Utsushi ne peut pas démarrer depuis ce dossier"); }
         if (kind == "unsupported-audio-dolby") { return @tr("" => "Format audio non pris en charge (AC-3 et E-AC-3)"); }
         if (kind == "unsupported-audio") { return @tr("" => "Format audio non pris en charge"); }
         if (kind == "unsupported-bit-depth") { return @tr("" => "Vidéo 10 bits non prise en charge"); }
@@ -185,13 +185,25 @@ export global Texts {
         if (kind == "system-extension-missing") { return @tr("" => "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."); }
         if (kind == "unsupported-profile") { return @tr("" => "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."); }
         if (kind == "decoder-failed") { return @tr("" => "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
-        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."); }
+        if (kind == "sandbox-folder-unreadable") { return @tr("" => "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."); }
         if (kind == "unsupported-audio-dolby") { return @tr("" => "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."); }
         if (kind == "unsupported-audio") { return @tr("" => "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."); }
         if (kind == "unsupported-bit-depth") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre."); }
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
+    }
+
+    // Reparation du confinement Windows (lot pre-version Windows, V2).
+    out property <string> authorize-folder: @tr("" => "Autoriser ce dossier");
+    public pure function sandbox-repair-error(code: int, file: string, rollback: string) -> string {
+        if (code == 1) { return @tr("" => "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."); }
+        if (code == 2) { return @tr("" => "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet.", file); }
+        if (code == 3) { return @tr("" => "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version.", file); }
+        if (code == 4) { return @tr("" => "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files.", file); }
+        if (code == 5) { return @tr("" => "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files.", file, rollback); }
+        if (code == 6) { return @tr("" => "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files.", file); }
+        return "";
     }
 
     // --- Preferences, reprise, recents (sous-lot 1.9) ---

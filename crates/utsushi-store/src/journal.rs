@@ -33,6 +33,8 @@ pub enum Event {
     InstancePipeRefused,
     /// Les contrôles multimédia système (SMTC) n'ont pas pu être initialisés : le lecteur continue sans eux (2.10, C101).
     SmtcUnavailable,
+    /// Action de reparation des droits du confinement (lot pre-version Windows, V2) : issue fixe, aucun chemin.
+    SandboxRepair(&'static str),
 }
 
 impl Event {
@@ -49,6 +51,7 @@ impl Event {
             Self::InstanceNotJoined => "instance-not-joined".to_owned(),
             Self::InstancePipeRefused => "instance-pipe-refused".to_owned(),
             Self::SmtcUnavailable => "smtc-unavailable".to_owned(),
+            Self::SandboxRepair(outcome) => format!("sandbox-repair {outcome}"),
         }
     }
 }

@@ -37,6 +37,11 @@ export component MainWindow inherits Window {
     in property <int> screen: 0;
     // Identifiant stable du genre d'erreur (`ErrorKind::id`) : les textes sont traduits ici, pas par Rust.
     in property <string> error-kind;
+    // Code d'echec de reparation du confinement (0 aucun, 1..6 selon la cause) et noms fixes des fichiers concernes.
+    in property <int> sandbox-repair-error: 0;
+    in property <string> sandbox-repair-file;
+    in property <string> sandbox-repair-rollback;
+    callback authorize-folder();
     in property <bool> playing: false;
     in property <bool> fullscreen: false;
     // Vue minimale (sous-lot 2.6, C90) : ni barre de commandes ni ligne d'etat, la video seule.
@@ -273,13 +278,23 @@ export component MainWindow inherits Window {
                                 accessible-role: AccessibleRole.text;
                             }
                             Body { text: Texts.error-detail(root.error-kind); }
+                            if root.error-kind == "sandbox-folder-unreadable" && root.sandbox-repair-error != 0 : Body {
+                                text: Texts.sandbox-repair-error(root.sandbox-repair-error, root.sandbox-repair-file, root.sandbox-repair-rollback);
+                                color: Theme.error;
+                            }
                             HorizontalLayout {
                                 spacing: Theme.spacing;
                                 alignment: start;
+                                if root.error-kind == "sandbox-folder-unreadable" : Button {
+                                    name: "authorize-folder";
+                                    text: Texts.authorize-folder;
+                                    primary: true;
+                                    clicked => { root.authorize-folder(); }
+                                }
                                 Button {
                                     name: "open-other";
                                     text: Texts.open-other;
-                                    primary: true;
+                                    primary: root.error-kind != "sandbox-folder-unreadable";
                                     clicked => { root.action("open"); }
                                 }
                                 Button {

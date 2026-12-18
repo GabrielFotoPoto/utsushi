@@ -557,11 +557,32 @@ msgid "Lecture vidéo"
 msgstr "Lecture vidéo"
 
 
-msgid "Confinement impossible depuis ce dossier"
-msgstr "Confinement impossible depuis ce dossier"
+msgid "Utsushi ne peut pas démarrer depuis ce dossier"
+msgstr "Utsushi ne peut pas démarrer depuis ce dossier"
 
-msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
-msgstr "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
+msgid "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+msgstr "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+
+msgid "Autoriser ce dossier"
+msgstr "Autoriser ce dossier"
+
+msgid "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+msgstr "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+
+msgid "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+msgstr "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+
+msgid "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+msgstr "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+
+msgid "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+
+msgid "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+msgstr "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+
+msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
 
 msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
 msgstr "Format audio non pris en charge (AC-3 et E-AC-3)"
