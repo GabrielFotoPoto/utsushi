@@ -204,14 +204,31 @@ begin
     and ((Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0);
 end;
 
+function SystemToolPath(const RelativeName: String): String;
+var
+  Candidate: String;
+begin
+  Candidate := ExpandConstant('{sysnative}\') + RelativeName;
+  if FileExists(Candidate) then begin
+    Result := Candidate;
+    Exit;
+  end;
+  Candidate := ExpandConstant('{sys}\') + RelativeName;
+  if FileExists(Candidate) then begin
+    Result := Candidate;
+    Exit;
+  end;
+  Result := '';
+end;
+
 function RunIcacls(const Params: String; var Code: Integer): Boolean;
 var
   Icacls: String;
 begin
   Result := False;
   Code := -1;
-  Icacls := ExpandConstant('{sys}\icacls.exe');
-  if not FileExists(Icacls) then
+  Icacls := SystemToolPath('icacls.exe');
+  if Icacls = '' then
     Exit;
   if not Exec(Icacls, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Exit;
@@ -224,8 +241,8 @@ var
 begin
   Result := False;
   Code := -1;
-  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  if not FileExists(PowerShell) then
+  PowerShell := SystemToolPath('WindowsPowerShell\v1.0\powershell.exe');
+  if PowerShell = '' then
     Exit;
   SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', FilePath);
   Script := '$l=Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE; '
@@ -234,8 +251,10 @@ begin
     + 'if ($e[0].AccessControlType -ne ''Allow'') { exit 11 }; '
     + 'if ($e[0].InheritanceFlags -ne ''None'') { exit 12 }; '
     + 'if ($e[0].PropagationFlags -ne ''None'') { exit 13 }; '
+    + '$m=[long]$e[0].FileSystemRights; '
+    + 'if (($m -ne 1179817) -and ($m -ne -1610612736)) { exit 14 }; '
     + '$s=$l.GetSecurityDescriptorSddlForm(''Access''); '
-    + 'if ($s -notmatch ''\(A;;0x1200a9;;;(AC|S-1-15-2-1)\)'') { exit 14 }; '
+    + 'if ($s -notmatch ''\(A;;[^;]*;[^;]*;[^;]*;(AC|S-1-15-2-1)\)'') { exit 15 }; '
     + 'exit 0';
   try
     if not Exec(PowerShell, '-NoProfile -NonInteractive -Command "' + Script + '"',

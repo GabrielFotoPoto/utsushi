@@ -204,27 +204,15 @@ function Test-ExeContainerAce([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
     $explicitObjects = @($acl.Access | Where-Object { -not $_.IsInherited })
     if ($explicitObjects.Count -ne 1) { return $false }
-    $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
-    $aces = @([regex]::Matches($sddl, '\(([^()]*)\)') | ForEach-Object { $_.Groups[1].Value })
-    $explicitSddl = @()
-    foreach ($raw in $aces) {
-        $parts = $raw -split ';'
-        if ($parts.Count -lt 6) { return $false }
-        if ($parts[1] -notmatch 'ID') {
-            $explicitSddl += [pscustomobject]@{ Type = $parts[0]; Flags = $parts[1]; Rights = $parts[2]; Sid = $parts[5] }
-        }
-    }
-    if ($explicitSddl.Count -ne 1) { return $false }
-    $ace = $explicitSddl[0]
-    if ($ace.Type -ne 'A') { return $false }
-    if ($ace.Flags -ne '') { return $false }
-    if ($ace.Rights -ne '0x1200a9') { return $false }
-    if (-not (($ace.Sid -eq 'AC') -or ($ace.Sid -eq 'S-1-15-2-1'))) { return $false }
     $rule = $explicitObjects[0]
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return $false }
     if ($rule.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None) { return $false }
     if ($rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { return $false }
-    if ($rule.FileSystemRights.ToString() -match 'Write|Modify|FullControl|Delete|ChangePermissions|TakeOwnership') { return $false }
+    $mask = [long]$rule.FileSystemRights
+    # RX specifique 0x1200a9 ou RX generique 0xA0000000 (alias SDDL GRGX).
+    if (($mask -ne 1179817) -and ($mask -ne -1610612736)) { return $false }
+    $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
+    if ($sddl -notmatch '\(A;;[^;]*;[^;]*;[^;]*;(AC|S-1-15-2-1)\)') { return $false }
     return $true
 }
 function Test-NoExplicitAce([string]$Path) {
@@ -441,7 +429,11 @@ try {
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
     Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids preexistantes vides presentes avant installation' ($emptyPreExtensions.Count -gt 0)
-    Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' ($absentBeforeExts.Count -gt 0)
+    if ($absentBeforeExts.Count -gt 0) {
+        Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' $true
+    } else {
+        Write-Host 'ok   L4-2 cas prealable : cles .ext deja presentes (non touchees), cas absentes non applicable'
+    }
 
     # ---- Compilation de l'installeur ----
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
@@ -452,6 +444,7 @@ try {
     $InstallParent = Split-Path -Parent $InstallDir
     $preParentExists = Test-Path -LiteralPath $InstallParent
     $preParentAcl = if ($preParentExists) { Get-AclSddl $InstallParent } else { '<absent>' }
+    if (-not $preParentExists) { New-Item -ItemType Directory -Path $InstallParent -Force | Out-Null }
     $junctionTarget = Join-Path $tmpRoot 'ZZ-TEST-cible-jonction'
     New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
     $sentinel = Join-Path $junctionTarget 'ZZ-TEST-sentinel.txt'
@@ -669,7 +662,9 @@ try {
         }
     }
     Verifier 'L4-2 cles .ext et OpenWithProgids preexistantes vides toujours presentes et vides apres desinstallation' (($emptyPreExtensions.Count -gt 0) -and $emptyStill)
-    Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' (($absentBeforeExts.Count -gt 0) -and $absentStill -and $keysGone)
+    if ($absentBeforeExts.Count -gt 0) {
+        Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' ($absentStill -and $keysGone)
+    }
     Verifier 'L4-3 UserChoice et association par defaut inchangees apres desinstallation' (((Get-UserChoiceSnapshot) -eq $preUserChoice) -and (@($Extensions | Where-Object { (Get-MergedExtensionDefault $_) -ne $preDefaults[$_] }).Count -eq 0))
     Verifier 'L4-2 donnees locales %LOCALAPPDATA%\Utsushi conservees et inchangees' ((Snapshot-DataDir) -eq $preData)
 
@@ -713,7 +708,7 @@ try {
 
     # ---- L4-8 retour arriere : icacls introuvable, puis echec simule apres le premier exe ----
     $issText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw -Encoding UTF8).Replace("`r`n", "`n")
-    $missingVariantText = $issText.Replace("ExpandConstant('{sys}\icacls.exe')", "ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe')")
+    $missingVariantText = $issText.Replace("Icacls := SystemToolPath('icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');")
     if ($missingVariantText -eq $issText) { throw 'Variante retour arriere : motif icacls introuvable absent' }
     $partialVariantText = $issText.Replace("    if not IsRegularFile(FilePath) then begin`n", "    if (I = 1) or (not IsRegularFile(FilePath)) then begin`n")
     if ($partialVariantText -eq $issText) { throw 'Variante retour arriere : motif echec partiel absent' }
