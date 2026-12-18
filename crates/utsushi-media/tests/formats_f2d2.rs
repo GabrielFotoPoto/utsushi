@@ -60,6 +60,19 @@ fn current_handle_count() -> u32 {
     count
 }
 
+/// Attend jusqu'à 200 ms la fermeture asynchrone des poignées transitoires (threads lecteurs, RPC).
+fn wait_handle_count_settled(before: u32) -> u32 {
+    let mut after = current_handle_count();
+    for _ in 0..20 {
+        if after <= before {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        after = current_handle_count();
+    }
+    after
+}
+
 fn make_hevc_nalu(nal_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut nal = Vec::with_capacity(2 + payload.len());
     nal.push((nal_type & 0x3F) << 1);
@@ -881,8 +894,7 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
     }
 
     // 0 fuite de poignée côté principal (tolérance 0 après fermeture).
-    thread::sleep(Duration::from_millis(50));
-    let handles_after = current_handle_count();
+    let handles_after = wait_handle_count_settled(handles_before);
     assert!(
         handles_after <= handles_before,
         "fuite de poignées côté principal : avant={handles_before}, après={handles_after}"
@@ -1041,8 +1053,7 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
         child.stop();
     }
 
-    thread::sleep(Duration::from_millis(50));
-    let handles_after = current_handle_count();
+    let handles_after = wait_handle_count_settled(handles_before);
     assert!(
         handles_after <= handles_before,
         "fuite de poignées HEVC côté principal : avant={handles_before}, après={handles_after}"
@@ -1266,8 +1277,7 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
     }
 
     // Laisse les threads lecteurs de `Child` relâcher leurs poignées de tubes avant le relevé.
-    thread::sleep(Duration::from_millis(50));
-    let handles_after = current_handle_count();
+    let handles_after = wait_handle_count_settled(handles_before);
     assert!(
         handles_after <= handles_before,
         "fuite de poignées sur canal hostile : avant={handles_before}, après={handles_after}"
@@ -2240,6 +2250,7 @@ fn cf2d3_4_packet_ipc_emits_hello_and_credits_over_duplex_pipe() {
 fn cf2d3_3_given_packet_pipe_eof_without_eos_then_bridge_exits_without_corrupt_media() {
     use utsushi_media::decoder::Exit;
 
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
 
     // Cas 1 : EOF prématuré avant StreamInit (le pair ferme le tube avant que l'OS ne signale sa fin).

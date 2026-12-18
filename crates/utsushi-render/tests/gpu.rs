@@ -7,7 +7,10 @@
 
 mod support;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 use support::pattern::{self, bars_ok, mids_ok, read_number};
 use support::{Producer, Spec};
 use utsushi_ipc::ColorMatrix;
@@ -40,6 +43,7 @@ fn pixels(c: &utsushi_render::Capture) -> impl Fn(usize, usize) -> [u8; 3] + '_ 
 #[test]
 #[ignore = "GPU matériel requis"]
 fn trois_cents_images_a_720p_sont_toutes_justes() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = GPU_REQUIS;
     let (mut r, mut p) = rig(Spec { width: 1280, height: 720, ..Spec::default() });
     let (w, h) = (1280, 720);
@@ -61,6 +65,7 @@ fn trois_cents_images_a_720p_sont_toutes_justes() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn une_image_reste_tenue_tant_qu_elle_n_est_pas_remplacee_et_lue() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, mut p) = rig(Spec::default());
     let v0 = p.produce(0, 7);
     r.show(0, v0).unwrap();
@@ -100,6 +105,7 @@ impl Quiesce for Renderer {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn les_deux_matrices_annoncees_reproduisent_les_couleurs() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (matrix, announced) in [(Matrix::Bt601, ColorMatrix::Bt601), (Matrix::Bt709, ColorMatrix::Bt709)] {
         let spec = Spec { encoded_with: matrix, announced, ..Spec::default() };
         let (mut r, mut p) = rig(spec);
@@ -114,6 +120,7 @@ fn les_deux_matrices_annoncees_reproduisent_les_couleurs() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn sans_matrice_dans_le_flux_l_heuristique_est_appliquee_et_signalee() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (w, h, matrix) in [(640, 360, Matrix::Bt601), (1280, 720, Matrix::Bt709)] {
         let spec =
             Spec { width: w, height: h, encoded_with: matrix, announced: ColorMatrix::Unknown, ..Spec::default() };
@@ -132,6 +139,7 @@ fn sans_matrice_dans_le_flux_l_heuristique_est_appliquee_et_signalee() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn la_preference_change_la_matrice_a_chaud() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, mut p) = rig(Spec { encoded_with: Matrix::Bt709, announced: ColorMatrix::Bt709, ..Spec::default() });
     let v = p.produce(0, 1);
     r.show(0, v).unwrap();
@@ -149,6 +157,7 @@ fn la_preference_change_la_matrice_a_chaud() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn un_autre_adaptateur_est_refuse_avant_toute_ouverture() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = renderer(RendererConfig::default());
     let p = Producer::new(r.luid(), Spec::default()).unwrap();
     let mut announce = p.pool_init(r.luid());
@@ -167,6 +176,7 @@ fn un_autre_adaptateur_est_refuse_avant_toute_ouverture() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn une_fence_jamais_signalee_donne_une_erreur_apres_le_delai_puis_le_rendu_reste_utilisable() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut renderer = renderer(RendererConfig { fence_timeout: Duration::from_millis(300), ..Default::default() });
     let mut p = Producer::new(renderer.luid(), Spec::default()).unwrap();
     renderer.import_pool(&p.pool_init(renderer.luid()), SourceProcess::Current).unwrap();
@@ -204,6 +214,7 @@ fn mismatch_field(spec: Spec) -> (&'static str, bool) {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn une_texture_plus_petite_que_l_annonce_est_refusee() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spec = Spec { width: 1280, height: 720, lie_size: Some((640, 360)), ..Spec::default() };
     assert_eq!(mismatch_field(spec), ("largeur", true));
     let spec = Spec { width: 640, height: 360, lie_size: Some((640, 180)), ..Spec::default() };
@@ -213,6 +224,7 @@ fn une_texture_plus_petite_que_l_annonce_est_refusee() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn une_texture_d_un_autre_format_que_le_nv12_annonce_est_refusee() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // DXGI_FORMAT_R8_UNORM (61) et DXGI_FORMAT_B8G8R8A8_UNORM (87).
     for format in [61, 87] {
         let spec = Spec { lie_format: Some(DXGI_FORMAT(format)), ..Spec::default() };
@@ -223,6 +235,7 @@ fn une_texture_d_un_autre_format_que_le_nv12_annonce_est_refusee() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn une_poignee_qui_n_est_pas_une_texture_est_refusee() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::windows::io::AsRawHandle;
     let mut r = renderer(RendererConfig::default());
     let p = Producer::new(r.luid(), Spec::default()).unwrap();
@@ -265,6 +278,7 @@ fn une_poignee_qui_n_est_pas_une_texture_est_refusee() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn un_emplacement_hors_du_pool_est_refuse_a_l_affichage() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, mut p) = rig(Spec::default());
     let v = p.produce(0, 0);
     for slot in [5, 15, 16, u32::MAX] {
@@ -279,6 +293,7 @@ fn un_emplacement_hors_du_pool_est_refuse_a_l_affichage() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn un_second_pool_est_refuse_sauf_apres_release_pool() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, p) = rig(Spec::default());
     let again = p.pool_init(r.luid());
     assert!(matches!(r.import_pool(&again, SourceProcess::Current), Err(RenderError::PoolAlreadyImported)));
@@ -291,6 +306,7 @@ fn un_second_pool_est_refuse_sauf_apres_release_pool() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn avant_un_seek_les_images_tenues_sont_abandonnees() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, mut p) = rig(Spec::default());
     for n in 0..3u32 {
         let v = p.produce(n as usize, n);
@@ -311,6 +327,7 @@ fn avant_un_seek_les_images_tenues_sont_abandonnees() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn un_peripherique_perdu_donne_une_erreur_lisible() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, mut p) = rig(Spec::default());
     let v = p.produce(0, 0);
     r.show(0, v).unwrap();
@@ -337,6 +354,7 @@ fn un_peripherique_perdu_donne_une_erreur_lisible() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn la_surface_d_une_fenetre_fille_affiche_et_suit_les_redimensionnements() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use utsushi_render::{PhysicalRect, VideoWindow, WindowTarget};
     let parent = support::hidden_top_level_window();
     let child = VideoWindow::create(parent.hwnd()).expect("fenêtre fille");
@@ -373,6 +391,7 @@ fn la_surface_d_une_fenetre_fille_affiche_et_suit_les_redimensionnements() {
 #[test]
 #[ignore = "GPU matériel requis"]
 fn un_luid_nul_est_refuse_avant_toute_ouverture() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = renderer(RendererConfig::default());
     let p = Producer::new(r.luid(), Spec::default()).unwrap();
     let mut announce = p.pool_init(r.luid());

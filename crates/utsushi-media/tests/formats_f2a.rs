@@ -844,7 +844,14 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
         );
     }
 
-    let parent_handles_after = current_process_handle_count();
+    let mut parent_handles_after = current_process_handle_count();
+    for _ in 0..20 {
+        if parent_handles_after <= parent_handles_before {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+        parent_handles_after = current_process_handle_count();
+    }
     assert_eq!(
         parent_handles_after, parent_handles_before,
         "CF2a-2 : 0 fuite de poignée côté principal après arrêt des fils fautifs \
@@ -1120,7 +1127,14 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
         assert_eq!(exit2, 0, "le fils recyclé doit se terminer proprement");
     }
 
-    let parent_handles_after = current_process_handle_count();
+    let mut parent_handles_after = current_process_handle_count();
+    for _ in 0..20 {
+        if parent_handles_after <= parent_handles_before {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+        parent_handles_after = current_process_handle_count();
+    }
     assert!(
         parent_handles_after <= parent_handles_before,
         "CF2a-3 (#131) : 0 fuite de poignée côté principal après recyclage (avant={parent_handles_before}, après={parent_handles_after})"

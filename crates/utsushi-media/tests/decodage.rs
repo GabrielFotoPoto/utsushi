@@ -9,7 +9,12 @@
 
 mod commun;
 
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
+
+/// Les deux tests de 1 000 seeks mesurent la mémoire privée et les poignées du processus entier : ils
+/// prennent ce verrou en écriture, pendant que les autres tests GPU restent parallèles entre eux (`read`).
+static MEASURE_LOCK: RwLock<()> = RwLock::new(());
 
 use commun::{Outcome, Player, ProcessStats, Step, WAIT, default_luid, run_to_outcome, video};
 use utsushi_ipc::{ColorMatrix, Message, SeekMode};
@@ -55,6 +60,7 @@ fn decode_everything(spec: Spec, matrix: Matrix) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_h264_1080p60_when_decoded_then_600_frames_arrive_in_order_and_correct() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     decode_everything(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), Matrix::Bt709);
 }
 
@@ -63,6 +69,7 @@ fn given_a_h264_1080p60_when_decoded_then_600_frames_arrive_in_order_and_correct
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_h264_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     decode_everything(Spec::new(VideoCodec::H264, 3840, 2160, 30, 150), Matrix::Bt709);
 }
 
@@ -70,6 +77,7 @@ fn given_a_h264_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct(
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_hevc_1080p60_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     decode_everything(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 300), Matrix::Bt709);
 }
 
@@ -77,6 +85,7 @@ fn given_a_hevc_1080p60_when_decoded_then_every_frame_arrives_in_order_and_corre
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_hevc_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     decode_everything(Spec::new(VideoCodec::Hevc, 3840, 2160, 30, 150), Matrix::Bt709);
 }
 
@@ -85,6 +94,7 @@ fn given_a_hevc_4k30_when_decoded_then_every_frame_arrives_in_order_and_correct(
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_full_pool_when_no_slot_is_released_then_the_decoder_waits_and_resumes_on_release() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -118,6 +128,7 @@ fn given_a_full_pool_when_no_slot_is_released_then_the_decoder_waits_and_resumes
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_seek_when_playback_resumes_then_no_frame_before_the_target_is_announced() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -140,6 +151,7 @@ fn given_a_seek_when_playback_resumes_then_no_frame_before_the_target_is_announc
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_an_ended_stream_when_seeking_to_the_start_then_it_plays_again_completely() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -152,6 +164,7 @@ fn given_an_ended_stream_when_seeking_to_the_start_then_it_plays_again_completel
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_seek_past_the_end_when_decoded_then_end_of_stream_without_frame() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -224,6 +237,7 @@ fn report(label: &str, run: &SeekRun) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat() {
+    let _g = MEASURE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000);
     report("H.264 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
@@ -243,6 +257,7 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
+    let _g = MEASURE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000);
     report("HEVC 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
@@ -269,6 +284,7 @@ const SEEK_HEVC_HANDLES_PER_SEEK_X10: u32 = 12;
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_hevc_in_601_and_709_when_decoded_then_the_announced_matrix_reproduces_the_reference_colors() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     for (matrix, announced, other) in
         [(Matrix::Bt601, ColorMatrix::Bt601, Matrix::Bt709), (Matrix::Bt709, ColorMatrix::Bt709, Matrix::Bt601)]
     {
@@ -290,6 +306,7 @@ fn given_hevc_in_601_and_709_when_decoded_then_the_announced_matrix_reproduces_t
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_h264_without_a_declared_matrix_when_decoded_then_unknown_and_the_height_heuristic_fits() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     for (spec, truth) in [
         (Spec::new(VideoCodec::H264, 1280, 720, 30, 30).untagged(), Matrix::Bt709),
         (Spec::new(VideoCodec::H264, 640, 480, 30, 30).with_matrix(Matrix::Bt601).untagged(), Matrix::Bt601),
@@ -310,6 +327,7 @@ fn given_h264_without_a_declared_matrix_when_decoded_then_unknown_and_the_height
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1080p_coded_on_1088_lines_when_announced_then_the_displayed_area_is_1080_lines() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     for codec in [VideoCodec::H264, VideoCodec::Hevc] {
         let spec = Spec::new(codec, 1920, 1080, 30, 30);
         let mut player = Player::open(&video(spec), default_luid(), 0, quick());
@@ -328,6 +346,7 @@ fn given_1080p_coded_on_1088_lines_when_announced_then_the_displayed_area_is_108
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_the_software_adapter_when_opened_then_a_frame_or_a_typed_error_never_a_hang() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY : COM ; sorties locales.
     let luid = unsafe {
@@ -350,6 +369,7 @@ fn given_the_software_adapter_when_opened_then_a_frame_or_a_typed_error_never_a_
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_each_hardware_adapter_when_decoded_then_frames_are_correct_and_the_luid_is_announced() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
     // SAFETY : COM ; sorties locales.
     let luids: Vec<u64> = unsafe {
@@ -388,6 +408,7 @@ fn given_an_unknown_luid_when_opened_then_gpu_mismatch() {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_handle_that_is_not_the_announced_d3d_resource_when_imported_then_it_is_refused() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1280, 720, 30, 30);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     let pool = player.expect_pool();
@@ -435,6 +456,7 @@ fn first_frame_after_seek(player: &mut Player, mode: SeekMode, target: i64, spec
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_precise_and_keyframe_seeks_when_the_first_frame_arrives_then_keyframe_is_before_the_target_and_not_slower() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -462,6 +484,7 @@ fn given_precise_and_keyframe_seeks_when_the_first_frame_arrives_then_keyframe_i
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_keyframe_seek_to_the_start_when_decoded_then_the_first_frame_comes_first() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 120);
     let mut player = Player::open(&video(spec), default_luid(), 2_000_000, quick());
     player.expect_pool();
@@ -478,6 +501,7 @@ fn given_a_keyframe_seek_to_the_start_when_decoded_then_the_first_frame_comes_fi
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_file_with_sar_4_3_and_rotation_90_when_probed_and_decoded_then_both_carry_them() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30).with_display((4, 3), 90);
     let scratch = commun::Scratch::new("pasp");
     let path = scratch.write("sar-rotation.mp4", &commun::with_pasp(&std::fs::read(video(spec)).unwrap(), 4, 3));
@@ -498,6 +522,7 @@ fn given_a_file_with_sar_4_3_and_rotation_90_when_probed_and_decoded_then_both_c
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_plain_file_when_decoded_then_the_pool_has_no_rotation_and_square_pixels() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     let pool = player.expect_pool();
@@ -513,6 +538,7 @@ fn given_a_plain_file_when_decoded_then_the_pool_has_no_rotation_and_square_pixe
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_stepped_decoder_when_step_is_sent_ten_times_then_one_consecutive_frame_comes_per_step() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use utsushi_ipc::Message;
     let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 60);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
@@ -559,6 +585,7 @@ fn given_a_stepped_decoder_when_step_is_sent_ten_times_then_one_consecutive_fram
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_the_end_of_the_stream_when_step_is_repeated_then_nothing_comes_and_no_error_is_raised() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use utsushi_ipc::Message;
     let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 30);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
@@ -576,6 +603,7 @@ fn given_the_end_of_the_stream_when_step_is_repeated_then_nothing_comes_and_no_e
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_step_with_a_mismatched_epoch_when_read_by_the_decoder_then_it_is_rejected_and_the_child_stops() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
@@ -653,6 +681,7 @@ fn expect_stats_reply(player: &mut Player, epoch: u32) -> (u32, usize) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_running_decode_when_stats_is_requested_then_a_reply_comes_and_decoding_continues() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 1920, 1080, 60, 600);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
@@ -670,6 +699,7 @@ fn given_a_running_decode_when_stats_is_requested_then_a_reply_comes_and_decodin
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_a_declared_bitrate_when_stats_is_requested_repeatedly_then_always_the_same() {
+    let _g = MEASURE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let spec = Spec::new(VideoCodec::H264, 640, 480, 30, 30);
     let mut player = Player::open(&video(spec), default_luid(), 0, quick());
     player.expect_pool();
