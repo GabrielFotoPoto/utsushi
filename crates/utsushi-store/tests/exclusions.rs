@@ -1,6 +1,7 @@
 //! Sous-lot 2.7 : filtre d'exclusion de vie privée (C92 à C96, C102). Dossiers réels sous le dossier temporaire,
 //! noms fictifs `ZZ-TEST-*`. Les cas qui demandent un droit ou une fonction du système (lien symbolique, nom court
 //! 8.3, lettre de lecteur substituée) disent à voix haute quand ils sont ignorés : ils ne comptent alors pour rien.
+#![cfg(windows)]
 
 mod commun;
 

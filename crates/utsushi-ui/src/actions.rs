@@ -78,14 +78,16 @@ pub enum ActionId {
     CloseEndChoice,
     /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
     ToggleBitrate,
-    /// Volume +5 % : molette vers le haut, Ctrl+Haut (2.13, D15).
+    /// Volume +5 % : molette vers le haut, flèche Haut, Ctrl+Haut (2.13, D15).
     VolumeUp,
-    /// Volume -5 % : molette vers le bas, Ctrl+Bas (2.13, D15).
+    /// Volume -5 % : molette vers le bas, flèche Bas, Ctrl+Bas (2.13, D15).
     VolumeDown,
+    /// Coupe ou rétablit le son : M (2.13, #70).
+    ToggleMute,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 43] = [
+    pub const ALL: [ActionId; 44] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -129,6 +131,7 @@ impl ActionId {
         ActionId::ToggleBitrate,
         ActionId::VolumeUp,
         ActionId::VolumeDown,
+        ActionId::ToggleMute,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -177,6 +180,7 @@ impl ActionId {
             ActionId::ToggleBitrate => "toggle-bitrate",
             ActionId::VolumeUp => "volume-up",
             ActionId::VolumeDown => "volume-down",
+            ActionId::ToggleMute => "toggle-mute",
         }
     }
 
@@ -371,6 +375,8 @@ pub enum Context {
     FullscreenOutsideBar,
     /// Vue minimale : Échap la quitte (après le plein écran, l'erreur et le panneau, plus urgents).
     Minimal,
+    /// Aucun menu, liste, champ de saisie ou panneau n'a le focus : ↑ et ↓ règlent le volume.
+    NoControlFocus,
 }
 
 /// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
@@ -386,6 +392,8 @@ pub struct ContextState {
     pub bar_focused: bool,
     /// La vue minimale est active (sous-lot 2.6, C90).
     pub minimal: bool,
+    /// Un menu, une liste ou un champ de saisie a le focus clavier : ↑ et ↓ lui appartiennent.
+    pub control_focused: bool,
 }
 
 impl ContextState {
@@ -398,6 +406,12 @@ impl ContextState {
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
+            (!self.control_focused
+                && !self.preferences_shown
+                && !self.error_shown
+                && !self.goto_shown
+                && !self.end_choice_shown)
+                .then_some(Context::NoControlFocus),
             Some(Context::Always),
         ]
         .into_iter()
@@ -441,8 +455,8 @@ pub struct ActionTable {
     bindings: HashMap<(Input, Context), ActionId>,
 }
 
-/// Liaisons par défaut (maquette validée le 2026-12-11 : aucune touche à une seule lettre).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
+/// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
+pub const DEFAULT_BINDINGS: [Entry<'static>; 54] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
@@ -450,6 +464,8 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
     ("WheelBackward", Context::Always, "volume-down"),
     ("Right", Context::Always, "forward"),
     ("WheelForward", Context::Always, "volume-up"),
+    ("Up", Context::NoControlFocus, "volume-up"),
+    ("Down", Context::NoControlFocus, "volume-down"),
     ("Maj+WheelBackward", Context::Always, "back"),
     ("Maj+WheelForward", Context::Always, "forward"),
     ("WheelLeft", Context::Always, "back"),
@@ -469,6 +485,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 51] = [
     ("Ctrl+Shift+Enter", Context::Always, "normal-rate"),
     ("Ctrl+Up", Context::Always, "volume-up"),
     ("Ctrl+Down", Context::Always, "volume-down"),
+    ("M", Context::Always, "toggle-mute"),
     ("Shift+Right", Context::Always, "forward-medium"),
     ("Shift+Left", Context::Always, "back-medium"),
     ("Ctrl+Shift+Right", Context::Always, "forward-long"),
@@ -607,12 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn given_the_standard_table_when_built_then_it_is_valid_and_has_no_single_letter_binding() {
+    fn given_the_standard_table_when_built_then_it_is_valid_and_only_m_is_a_single_letter_binding() {
         let table = table();
         assert_eq!(table.len(), DEFAULT_BINDINGS.len() + FULLSCREEN_BINDINGS.len());
         for entry in DEFAULT_BINDINGS.iter().chain(FULLSCREEN_BINDINGS.iter()) {
-            let Some(Input::Key(KeyCode::Char(_), modifiers)) = Input::parse(entry.0) else { continue };
-            assert!(modifiers != Modifiers::NONE, "lettre seule liée : {}", entry.0);
+            let Some(Input::Key(KeyCode::Char(c), modifiers)) = Input::parse(entry.0) else { continue };
+            assert!(modifiers != Modifiers::NONE || c == 'm', "lettre seule liée hors M : {}", entry.0);
         }
     }
 
@@ -769,9 +786,69 @@ mod tests {
     fn given_an_unbound_key_or_gesture_when_resolved_then_nothing_happens() {
         let table = table();
         let none = state(false, false);
-        for text in ["A", "F", "D", "Ctrl+Q", "Ctrl+Left", "F5", "Up"] {
+        for text in ["A", "F", "D", "Ctrl+Q", "Ctrl+Left", "F5", "Shift+Up"] {
             let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(table.resolve(input, none), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn given_plain_up_and_down_when_resolved_then_volume_moves_without_touching_speed_shortcuts() {
+        use slint::platform::Key;
+        let table = table();
+        let none = state(false, false);
+        for (text, action) in [
+            ("Up", ActionId::VolumeUp),
+            ("Down", ActionId::VolumeDown),
+            ("Ctrl+Up", ActionId::VolumeUp),
+            ("Ctrl+Down", ActionId::VolumeDown),
+            ("Ctrl+Shift+Up", ActionId::Faster),
+            ("Ctrl+Shift+Down", ActionId::Slower),
+        ] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, none), Some(action), "{text}");
+        }
+        for (key, action) in [(Key::UpArrow, ActionId::VolumeUp), (Key::DownArrow, ActionId::VolumeDown)] {
+            let input = input_from_slint(&char::from(key).to_string(), Modifiers::NONE).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "{key:?}");
+            let input = input_from_slint(&char::from(key).to_string(), Modifiers::CTRL).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "Ctrl+{key:?}");
+        }
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for (key, action) in [(Key::UpArrow, ActionId::Faster), (Key::DownArrow, ActionId::Slower)] {
+            let input = input_from_slint(&char::from(key).to_string(), ctrl_shift).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "Ctrl+Maj+{key:?}");
+        }
+        for text in ["Shift+Up", "Shift+Down", "Alt+Up", "Alt+Down"] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, none), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn given_menu_list_or_field_focus_when_plain_up_or_down_then_volume_is_left_to_the_control() {
+        let table = table();
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for (label, context) in [
+            ("contrôle", ContextState { control_focused: true, ..ContextState::default() }),
+            ("préférences", ContextState { preferences_shown: true, ..ContextState::default() }),
+            ("aller à un temps", ContextState { goto_shown: true, ..ContextState::default() }),
+            ("choix de fin", ContextState { end_choice_shown: true, ..ContextState::default() }),
+            ("erreur", ContextState { error_shown: true, ..ContextState::default() }),
+        ] {
+            for (key, name) in [(KeyCode::Up, "Up"), (KeyCode::Down, "Down")] {
+                assert_eq!(table.resolve(Input::Key(key, Modifiers::NONE), context), None, "{label} {name}");
+                assert_eq!(
+                    table.resolve(Input::Key(key, Modifiers::CTRL), context),
+                    Some(if key == KeyCode::Up { ActionId::VolumeUp } else { ActionId::VolumeDown }),
+                    "{label} Ctrl+{name}"
+                );
+                assert_eq!(
+                    table.resolve(Input::Key(key, ctrl_shift), context),
+                    Some(if key == KeyCode::Up { ActionId::Faster } else { ActionId::Slower }),
+                    "{label} Ctrl+Maj+{name}"
+                );
+            }
         }
     }
 
@@ -981,6 +1058,23 @@ mod tests {
         assert_eq!(table.resolve(Input::gesture(Gesture::WheelLeft), none), Some(ActionId::Back));
         assert_eq!(table.resolve(Input::Key(KeyCode::Up, Modifiers::CTRL), none), Some(ActionId::VolumeUp));
         assert_eq!(table.resolve(Input::Key(KeyCode::Down, Modifiers::CTRL), none), Some(ActionId::VolumeDown));
+    }
+
+    #[test]
+    fn given_the_mute_key_when_resolved_then_m_toggles_mute_with_a_stable_name() {
+        let table = table();
+        let none = state(false, false);
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('m'), Modifiers::NONE), none), Some(ActionId::ToggleMute));
+        assert_eq!(
+            input_from_slint("m", Modifiers::NONE).and_then(|input| table.resolve(input, none)),
+            Some(ActionId::ToggleMute)
+        );
+        assert_eq!(
+            input_from_slint("M", Modifiers::NONE).and_then(|input| table.resolve(input, none)),
+            Some(ActionId::ToggleMute)
+        );
+        assert_eq!(ActionId::ToggleMute.name(), "toggle-mute");
+        assert_eq!(ActionId::from_name("toggle-mute"), Some(ActionId::ToggleMute));
     }
 
     #[test]

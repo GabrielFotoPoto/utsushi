@@ -7,6 +7,7 @@
 //!   `Semaphore` (#124, #131) ; témoin H.264 sur le même scénario -> delta == 0.
 //! - CF2a-4 : liste blanche MFT (refus MFT tierce, menace 6) et distinction `SystemExtensionMissing` vs
 //!   `UnsupportedProfile` vs `DecoderFailed`, zéro socket réseau (C18).
+#![cfg(windows)]
 
 mod commun;
 
@@ -251,9 +252,10 @@ fn cf2a_4_given_third_party_mft_or_missing_extension_when_selected_then_distinct
     let spoof_outside_dir = MftIdentity { module_path: Some(outside_dll), ..hevc_appx_ok.clone() };
     let spoof_prefix_collision = MftIdentity { module_path: Some(evil_prefix_dll), ..hevc_appx_ok.clone() };
 
-    // Menace 6 : liste blanche stricte par CLSID (ou paquet AppX Microsoft signé Store/System + DACL + DLL canonicalisée).
+    // Menace 6 : liste blanche stricte (H.264 par CLSID/System32, HEVC uniquement par paquet AppX Microsoft
+    // signe Store/System + DACL + DLL canonicalisee ; jamais par COM/ActivateObject).
     assert!(is_allowed_mft(Codec::H264, &h264_ok, ALLOWED_H264_MFT));
-    assert!(is_allowed_mft(Codec::Hevc, &hevc_com_ok, ALLOWED_HEVC_MFT));
+    assert!(!is_allowed_mft(Codec::Hevc, &hevc_com_ok, ALLOWED_HEVC_MFT));
     assert!(is_allowed_mft(Codec::Hevc, &hevc_appx_ok, ALLOWED_HEVC_MFT));
     assert!(is_module_in_package_dir(&writable_dll, &writable_install_dir));
     assert!(!is_module_in_package_dir(&writable_install_dir.join("x64").join("inexistant.dll"), &writable_install_dir));
@@ -1991,76 +1993,89 @@ fn cf2a_4_given_conditional_read_ace_in_dacl_when_checked_then_accepted_and_writ
 }
 
 #[test]
-fn cf2a_4_given_store_mft_config_failure_when_opening_then_falls_back_to_system_mft() {
+fn cf2a_4_given_store_mft_config_failure_when_opening_then_skips_com_and_tries_next_store() {
     let protected_dir = std::path::PathBuf::from(r"C:\Windows\System32");
     let protected_dll = protected_dir.join("kernel32.dll");
-    let store_id = MftIdentity {
+    let make_store_id = |family: &str| MftIdentity {
         clsid: None,
-        package_family_name: Some(ALLOWED_HEVC_APPX_FAMILIES[0].into()),
+        package_family_name: Some(family.into()),
         activatable_class_id: Some(ALLOWED_HEVC_ACTIVATABLE_CLASS.into()),
         verified_appx: Some(VerifiedAppxPackage {
-            package_family_name: ALLOWED_HEVC_APPX_FAMILIES[0].into(),
+            package_family_name: family.into(),
             publisher: ALLOWED_MICROSOFT_PUBLISHER.into(),
             signature_kind: AppxSignatureKind::Store,
-            install_dir: protected_dir,
+            install_dir: protected_dir.clone(),
         }),
-        module_path: Some(protected_dll),
+        module_path: Some(protected_dll.clone()),
     };
+    let store_id_1 = make_store_id(ALLOWED_HEVC_APPX_FAMILIES[0]);
+    let store_id_2 = make_store_id(ALLOWED_HEVC_APPX_FAMILIES[1]);
     let system_com_id = MftIdentity { clsid: Some(ALLOWED_HEVC_MFT_CLSID), ..Default::default() };
     let third_party_id = MftIdentity { clsid: Some(GUID::from_u128(0xdead_beef)), ..Default::default() };
 
-    // La MFT COM système est listée avant le Store dans MFTEnumEx : le Store doit être tenté en
-    // premier, puis en cas d'échec de configuration (ex. sortie non NV12), repli sur la MFT système.
+    // La branche COM/ActivateObject HEVC est supprimee : system_com_id et third_party_id doivent
+    // etre ignores, et l'echec du premier candidat Store verifie bascule sur le second candidat Store.
     let mut tried = Vec::new();
     let chosen = open_first_matching_mft(
         Codec::Hevc,
         vec![
             (third_party_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "third-party"),
             (system_com_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "system-com"),
-            (store_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+            (store_id_1.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx-1"),
+            (store_id_2.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx-2"),
         ],
         |_id, _name, label| {
             tried.push(label);
-            if label == "store-appx" {
+            if label == "store-appx-1" {
                 Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type"))
             } else {
                 Ok(label)
             }
         },
     )
-    .expect("doit basculer sur la MFT système quand la configuration Store échoue");
+    .expect("doit ignorer system-com et basculer sur le second candidat Store");
 
-    assert_eq!(tried, vec!["store-appx", "system-com"]);
-    assert_eq!(chosen, "system-com");
+    assert_eq!(tried, vec!["store-appx-1", "store-appx-2"]);
+    assert_eq!(chosen, "store-appx-2");
 
-    // Même repli quand le Store échoue sur SetInputType (DecoderFailed).
+    // Meme repli quand le premier Store echoue sur SetInputType (DecoderFailed).
     let mut tried_input = Vec::new();
     let chosen_input = open_first_matching_mft(
         Codec::Hevc,
         vec![
             (system_com_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "system-com"),
-            (store_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+            (store_id_1.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx-1"),
+            (store_id_2.clone(), ALLOWED_HEVC_MFT.to_owned(), "store-appx-2"),
         ],
         |_id, _name, label| {
             tried_input.push(label);
-            if label == "store-appx" { Err(Fail::new(ErrorCode::DecoderFailed, "SetInputType")) } else { Ok(label) }
+            if label == "store-appx-1" { Err(Fail::new(ErrorCode::DecoderFailed, "SetInputType")) } else { Ok(label) }
         },
     )
-    .expect("doit basculer sur la MFT système quand SetInputType Store échoue");
+    .expect("doit basculer sur le second candidat Store quand SetInputType echoue");
 
-    assert_eq!(tried_input, vec!["store-appx", "system-com"]);
-    assert_eq!(chosen_input, "system-com");
+    assert_eq!(tried_input, vec!["store-appx-1", "store-appx-2"]);
+    assert_eq!(chosen_input, "store-appx-2");
 
-    // Si les deux échouent, on renvoie UnsupportedProfile dès qu'au moins un candidat autorisé a
-    // refusé le profil/NV12.
+    // Uniquement system-com (aucun paquet AppX verifie) -> SystemExtensionMissing.
+    let err_only_com = open_first_matching_mft(
+        Codec::Hevc,
+        vec![(system_com_id.clone(), ALLOWED_HEVC_MFT.to_owned(), "system-com")],
+        |_id, _name, label| -> Result<&str, Fail> { Ok(label) },
+    )
+    .unwrap_err();
+    assert_eq!(err_only_com.code, ErrorCode::SystemExtensionMissing);
+
+    // Si les deux candidats Store echouent, on renvoie UnsupportedProfile des qu'au moins un a refuse NV12.
     let err = open_first_matching_mft(
         Codec::Hevc,
         vec![
             (system_com_id, ALLOWED_HEVC_MFT.to_owned(), "system-com"),
-            (store_id, ALLOWED_HEVC_MFT.to_owned(), "store-appx"),
+            (store_id_1, ALLOWED_HEVC_MFT.to_owned(), "store-appx-1"),
+            (store_id_2, ALLOWED_HEVC_MFT.to_owned(), "store-appx-2"),
         ],
         |_id, _name, label| -> Result<&str, Fail> {
-            if label == "store-appx" {
+            if label == "store-appx-1" {
                 Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type"))
             } else {
                 Err(Fail::new(ErrorCode::DecoderFailed, "SetInputType"))

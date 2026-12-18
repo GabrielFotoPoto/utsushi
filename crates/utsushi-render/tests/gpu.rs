@@ -2,6 +2,7 @@
 //! `#[ignore]` et lancés par `scripts/verify.ps1` (`cargo test -p utsushi-render -- --ignored`).
 //!
 //! Chaque test joue le fils de décodage avec le producteur de synthèse (`tests/support`), dans le même processus.
+#![cfg(windows)]
 #![allow(unsafe_code)]
 
 mod support;

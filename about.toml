@@ -1,0 +1,24 @@
+# Configuration cargo-about (lot pre-version Windows, P8).
+# Liste des licences alignee sur deny.toml : toute dependance sans licence detectee
+# ou hors liste fait echouer la generation de THIRD-PARTY-LICENSES.
+
+targets = ["x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "BSL-1.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "MPL-2.0",
+]

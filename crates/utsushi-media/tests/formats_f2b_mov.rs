@@ -4,6 +4,7 @@
 //! WHEN il est lu par `MovDemuxer` et repositionné (`Seek` à 5 s) sur le canal de paquets F.2a
 //! THEN les paquets sont produits sur le canal F.2a avec décalage `edts` appliqué, décodés sur GPU
 //! jusqu'à `Eos` avec 0 inversion PTS, et le seek livre une image `pts >= 5 s`.
+#![cfg(windows)]
 
 mod commun;
 

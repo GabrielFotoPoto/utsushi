@@ -129,7 +129,7 @@ impl ErrorKind {
             ),
             ErrorKind::Unsupported => (
                 "Format non pris en charge",
-                "Cette version lit les fichiers MP4, MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, AVI ou AV1).",
+                "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1).",
             ),
             ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
             ErrorKind::Denied => (
@@ -189,8 +189,8 @@ impl ErrorKind {
                 "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre.",
             ),
             ErrorKind::SandboxFolderUnreadable => (
-                "Confinement impossible depuis ce dossier",
-                "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier.",
+                "Utsushi ne peut pas démarrer depuis ce dossier",
+                "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files.",
             ),
             ErrorKind::UnsupportedAudioAc3 => (
                 "Format audio non pris en charge (AC-3 et E-AC-3)",

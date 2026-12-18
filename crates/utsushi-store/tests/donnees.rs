@@ -1,4 +1,5 @@
 //! C25 à C29 : reprise de lecture, fichiers récents, désactivation, effacement, purge, journal. Données fictives.
+#![cfg(windows)]
 
 mod commun;
 

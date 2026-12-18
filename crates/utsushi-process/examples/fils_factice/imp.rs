@@ -74,7 +74,7 @@ fn expect(message: Option<Message>) -> Message {
     message.expect("message attendu")
 }
 
-fn main() {
+pub(crate) fn main() {
     let options = options();
     if let Some(path) = &options.report {
         let path = format!("{path}.panic");
@@ -169,9 +169,28 @@ fn main() {
             let Some(Message::Seek { .. }) = read_message(&mut input).expect("lecture du seek") else {
                 panic!("Seek attendu");
             };
-            for fence_val in 1..=500 {
+            // Borne choisie dans [65, 127] : strictement supérieure à MAX_STALE_MESSAGES (64)
+            // pour déclencher `StaleFlood`, et strictement inférieure à `INBOX_LEN` (128) pour
+            // ne jamais saturer la file de réception (`ReceiveQueueFull`) sous charge CPU.
+            for fence_val in 1..=80 {
                 send(&mut output, Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 });
             }
+            park();
+        }
+        "inbox-flood" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            // Attend le seek, puis envoie sans fin des messages valides sans que le principal en lise un seul.
+            let Some(Message::Seek { .. }) = read_message(&mut input).expect("lecture du seek") else {
+                panic!("Seek attendu");
+            };
+            let saturation = format!("{}.saturation", options.report.clone().expect("--report"));
+            // Quand la file de réception du principal (INBOX_LEN) est pleine, son lecteur s'arrête et ferme le tube :
+            // la première écriture qui échoue prouve que la saturation est acquise. Elle seule déclenche le fichier lu par le test.
+            let mut fence_val = 1;
+            while write_message(&mut output, &Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 }).is_ok() {
+                fence_val += 1;
+            }
+            std::fs::write(&saturation, "saturee").expect("rapport de saturation");
             park();
         }
         "deaf" => {

@@ -18,7 +18,7 @@ path = "src/main.rs"
 # Pas de crate qui tire Slint ou wgpu (`utsushi-app`, `utsushi-ui`) : leur construction en release dépasse
 # le délai du job de la CI. Les analyseurs visés compilent sous Windows et sous Linux (pour `fuzz/`).
 [dependencies]
-utsushi-analyze = { path = "../utsushi-analyze", version = "0.0.0", features = ["corpus"] }
-utsushi-audio = { path = "../utsushi-audio", version = "0.0.0" }
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
-utsushi-store = { path = "../utsushi-store", version = "0.0.0" }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.1.0", features = ["corpus"] }
+utsushi-audio = { path = "../utsushi-audio", version = "0.1.0" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.1.0" }
+utsushi-store = { path = "../utsushi-store", version = "0.1.0" }

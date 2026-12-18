@@ -1,0 +1,42 @@
+UTSUSHI - LICENCES DES DEPENDANCES TIERCES (THIRD-PARTY-LICENSES)
+=================================================================
+
+Utsushi est distribue sous licence GNU General Public License v3.0 ou ulterieure
+(GPL-3.0-or-later, voir le fichier LICENSE joint).
+
+Mentions particulieres :
+- Slint est propose sous « GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR
+  LicenseRef-Slint-Software-3.0 » : le binaire distribue dans ce paquet est sous
+  GPL-3.0-only pour Slint.
+- Symphonia (decodage audio Rust pur) est sous licence MPL-2.0 : les sources
+  correspondantes sont disponibles avec cette release (et sur crates.io /
+  https://github.com/pdeljanov/Symphonia).
+
+Ce fichier est genere automatiquement par cargo-about lors de la construction
+de la release.
+
+-----------------------------------------------------------------
+RECAPITULATIF DES LICENCES
+-----------------------------------------------------------------
+{{#each overview}}
+- {{name}} ({{id}}) : {{count}} crate(s)
+{{/each}}
+
+-----------------------------------------------------------------
+TEXTES DES LICENCES ET DEPENDANCES ASSOCIEES
+-----------------------------------------------------------------
+{{#each licenses}}
+=================================================================
+{{name}} ({{id}})
+=================================================================
+
+Utilisee par :
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+Texte de la licence :
+
+{{text}}
+
+{{/each}}

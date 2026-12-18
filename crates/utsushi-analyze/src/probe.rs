@@ -305,7 +305,7 @@ impl<R: Read + Seek> Prober<R> {
         let form = self.read_at::<4>(8)?;
         match &form {
             b"WAVE" => Ok(container_only(Container::Wav)),
-            b"AVI " => Ok(container_only(Container::Avi)),
+            b"AVI " => crate::avi::probe_avi(&mut self.reader, self.len, &mut self.bytes_read),
             _ => Err(ProbeError::UnsupportedContainer),
         }
     }

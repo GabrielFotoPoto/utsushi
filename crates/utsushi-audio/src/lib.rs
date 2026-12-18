@@ -26,7 +26,7 @@ pub mod ring;
 
 pub use decode::AudioDecoderSession;
 #[cfg(windows)]
-pub use output::{AudioOutputError, StopGate, WasapiOutput};
+pub use output::{AudioOutputError, MAX_OUTPUT_LATENCY_US, StopGate, WasapiOutput};
 pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 #[cfg(windows)]
 pub use resample::{PcmResampler, ResampleError};
