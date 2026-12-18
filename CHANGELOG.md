@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.1.0-rc.2] - 2026-12-18
+
+Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé. **Remplace `v0.1.0-rc.1`** : le tag `v0.1.0-rc.1` existe mais n'a jamais produit de release, car le workflow de publication a échoué à l'étape des notices de licences (run 50239442029, voir « Corrigé »). Le tag n'a été ni supprimé ni déplacé ; le contenu fonctionnel est celui de la section `0.1.0-rc.1` ci-dessous, sans autre changement de code.
+
 ### Corrigé
 
 - Workflow de release (`release.yml`) : la génération de `THIRD-PARTY-LICENSES` échouait sur le tag `v0.1.0-rc.1` (`cargo install --locked cargo-about@0.9.3` sans `--features cli` n'installait pas le binaire, puis `about.toml` était refusé à cause de la clé `no-clearly-defined`, qui n'existe pas dans le fichier de configuration de cargo-about 0.9.3). Ajout de `--features cli` et retrait de la clé ; la génération a été exécutée à la main avec cargo-about 0.9.3 sur Windows (324 Ko, licences conformes à `about.toml`). Le tag `v0.1.0-rc.1` reste sans release ; la pré-version est republiée en `v0.1.0-rc.2`.

@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement (préparation de la première pré-version Windows `v0.1.0-rc.1`).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
+> **Statut : en développement (préparation de la première pré-version Windows `v0.1.0-rc.2`).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 

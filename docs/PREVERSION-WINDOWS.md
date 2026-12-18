@@ -22,13 +22,13 @@ Le fichier `SHA256SUMS` est publie a cote du zip sur la page GitHub Releases. Av
 Avec PowerShell :
 
 ```powershell
-Get-FileHash .\utsushi-0.1.0-rc.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\utsushi-0.1.0-rc.2-windows-x64.zip -Algorithm SHA256
 ```
 
 Ou avec `certutil` :
 
 ```cmd
-certutil -hashfile utsushi-0.1.0-rc.1-windows-x64.zip SHA256
+certutil -hashfile utsushi-0.1.0-rc.2-windows-x64.zip SHA256
 ```
 
 Comparez la valeur obtenue avec la ligne correspondante dans `SHA256SUMS`. Vous pouvez aussi verifier l'attestation de provenance GitHub avec `gh attestation verify`.
