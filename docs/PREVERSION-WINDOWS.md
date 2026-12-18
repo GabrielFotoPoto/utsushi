@@ -1,6 +1,6 @@
-# Notice de pre-version Windows (x64)
+# Notice Windows (x64)
 
-Cette archive est une **pre-version de test** d'Utsushi pour **Windows 11 (64 bits)**.
+Cette archive est la **version 0.1.0** d'Utsushi pour **Windows 11 (64 bits)**.
 **Windows 10 est non teste.**
 
 ## 1. Contenu du paquet
@@ -22,13 +22,13 @@ Le fichier `SHA256SUMS` est publie a cote du zip sur la page GitHub Releases. Av
 Avec PowerShell :
 
 ```powershell
-Get-FileHash .\utsushi-0.1.0-rc.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\utsushi-0.1.0-windows-x64.zip -Algorithm SHA256
 ```
 
 Ou avec `certutil` :
 
 ```cmd
-certutil -hashfile utsushi-0.1.0-rc.2-windows-x64.zip SHA256
+certutil -hashfile utsushi-0.1.0-windows-x64.zip SHA256
 ```
 
 Comparez la valeur obtenue avec la ligne correspondante dans `SHA256SUMS`. Vous pouvez aussi verifier l'attestation de provenance GitHub avec `gh attestation verify`.
@@ -37,7 +37,7 @@ Comparez la valeur obtenue avec la ligne correspondante dans `SHA256SUMS`. Vous 
 
 ## 3. Avertissement Windows SmartScreen (binaire non signe)
 
-Pour cette pre-version, les executables **ne sont pas signes** (decision explicite du projet pour la phase d'essai). Au premier lancement, Windows SmartScreen affiche donc un ecran bleu :
+Pour cette version, les executables **ne sont pas signes** (decision explicite du projet). Au premier lancement, Windows SmartScreen affiche donc un ecran bleu :
 
 - Titre : **« Windows a protege votre ordinateur »**
 - Cliquez sur **« Informations complementaires »**
@@ -76,7 +76,7 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 - Utsushi est distribue sous licence **GNU General Public License v3.0 ou ulterieure (`GPL-3.0-or-later`)**, voir `LICENSE`.
 - Slint 1.19.1 est propose sous « GPL-3.0-only OU licences Slint » : **le binaire distribue est sous `GPL-3.0-only` pour Slint**.
 - Le fichier `THIRD-PARTY-LICENSES` liste chaque dependance, sa version et sa licence ; les sources de Symphonia (MPL-2.0) sont disponibles avec la release.
-- Les sources exactes correspondant a cette pre-version (code, `Cargo.lock`, `.cargo/config.toml`, workflows et scripts de construction) sont disponibles au meme endroit sur la page de la release.
+- Les sources exactes correspondant a cette version (code, `Cargo.lock`, `.cargo/config.toml`, workflows et scripts de construction) sont disponibles au meme endroit sur la page de la release.
 
 ## 7. Limites connues et vie privee
 
