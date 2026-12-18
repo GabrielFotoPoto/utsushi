@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement, aucune version publiée.** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo en trois processus (principal, analyse, décodage) **sans aucun socket réseau** ; une partie du lot 2 est fusionnée. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
+> **Statut : en développement (préparation de la première pré-version Windows `v0.1.0-rc.2`).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 
@@ -23,10 +23,11 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
+- [Notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) : installation portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
 
 ## Utiliser Utsushi
 
-Aucun installateur ni binaire publié : on construit depuis les sources (voir [Développement](#développement)), puis on lance `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
+Les pré-versions Windows sont livrées en archive zip portable non signée (voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification d'empreinte, SmartScreen et l'autorisation du dossier) ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
 
 ```
 utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
@@ -73,7 +74,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+O` | ouvrir un fichier |
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
-| Molette (verticale), `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre) |
+| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
 | `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant (non conservé d'un lancement à l'autre) ; monter ou baisser le volume rétablit aussi le son |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
@@ -157,6 +158,20 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 - **Icône de `utsushi.exe`** : [`assets/icone/utsushi.ico`](assets/icone/utsushi.ico), six tailles (16, 20, 24, 32, 48, 256), régénérée par `scripts/icone.ps1` (aucune dépendance) et intégrée à l'exécutable par `crates/utsushi-app/build.rs` (`rc.exe` du kit de développement Windows, déjà exigé par l'éditeur de liens MSVC) ; la fenêtre la reprend en barre de titre et en barre des tâches.
 - **Thèmes** : `crates/utsushi-ui/themes/sombre.toml` et `clair.toml` (dix couleurs et cinq tailles, contrastes testés, voir [docs/INTERFACE.md](docs/INTERFACE.md)). Le violet n'est pas un jeton de thème : l'interface reste en indigo, le violet est celui du logo.
 - **Police** : pas de police embarquée (le rendu garde celle du système).
+
+## Contributions IA
+
+**Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
+
+L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où chacun a un rôle :
+
+| Famille de modèles | Rôle dans le projet |
+|---|---|
+| **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
+| **Gemini** (Google) | relectures croisées et second avis sur le cadrage et le modèle de menace |
+| **Codex** (OpenAI) | relectures du code du portage macOS, documentées dans la PR ouverte n° 172 (branche `build/macos-m0`, non encore fusionnée) |
+
+Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
 
 ## Licence
 

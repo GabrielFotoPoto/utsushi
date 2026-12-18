@@ -34,15 +34,15 @@ required-features = ["test-child"]
 
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.0.0" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.1.0-rc.2" }
 
 [target.'cfg(windows)'.dependencies]
 # Crate du même espace de travail : recherche de DLL fermée et prise de la poignée de fichier (C14, C17).
-utsushi-process = { path = "../utsushi-process", version = "0.0.0" }
+utsushi-process = { path = "../utsushi-process", version = "0.1.0-rc.2" }
 
 [dev-dependencies]
 # Active le générateur de corpus et les binaires dev/test pour les tests d'intégration sans les exposer par défaut.
-utsushi-analyze = { path = ".", version = "0.0.0", features = ["corpus", "dev-cli", "test-child"] }
+utsushi-analyze = { path = ".", version = "0.1.0-rc.2", features = ["corpus", "dev-cli", "test-child"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.0.0", features = ["test-faults"] }
+utsushi-process = { path = "../utsushi-process", version = "0.1.0-rc.2", features = ["test-faults"] }

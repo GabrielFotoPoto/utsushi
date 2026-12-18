@@ -557,11 +557,32 @@ msgid "Lecture vidéo"
 msgstr "Video playback"
 
 
-msgid "Confinement impossible depuis ce dossier"
-msgstr "Sandboxing unavailable from this folder"
+msgid "Utsushi ne peut pas démarrer depuis ce dossier"
+msgstr "Utsushi cannot start from this folder"
 
-msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
-msgstr "The folder containing Utsushi cannot be read by the Windows security sandbox. Install Utsushi with the installer or move the folder to a readable location, then reopen the file."
+msgid "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+msgstr "Windows prevents Utsushi's isolated modules from starting in this folder. Click \"Authorize this folder\" to update the permissions of Utsushi's executables, or move the folder to Program Files."
+
+msgid "Autoriser ce dossier"
+msgstr "Authorize this folder"
+
+msgid "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+msgstr "This location cannot be authorized automatically (link, network drive, system folder, or non-packaged folder). Move the Utsushi package to a regular local folder."
+
+msgid "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+msgstr "Cannot authorize this folder: the executable {} is missing or invalid. Re-extract the complete package."
+
+msgid "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+msgstr "Insufficient permissions to update {}. Previous permissions were restored: move Utsushi to Program Files or see the pre-release guide."
+
+msgid "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "After updating permissions, {} is still unreadable by the sandbox. Previous permissions were restored: move Utsushi to Program Files."
+
+msgid "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+msgstr "Failed to update permissions on {} and to restore permissions on {}. Check permissions manually or move Utsushi to Program Files."
+
+msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "System error while repairing {}. Previous permissions were restored: move Utsushi to Program Files."
 
 msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
 msgstr "Unsupported audio format (AC-3 and E-AC-3)"

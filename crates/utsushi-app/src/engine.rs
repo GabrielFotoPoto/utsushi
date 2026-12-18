@@ -386,6 +386,56 @@ struct PacketPair<D = DemuxChild> {
     hevc_store_dir: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct AudioSyncState {
+    /// Dernière position média publiée par l'horloge audio maître.
+    last_audio_position_us: Option<i64>,
+    /// Ancre du repli sans audio : `(position média, instant mural)` au moment de la bascule.
+    fallback_since: Option<(i64, u64)>,
+    /// Instant mural où la position audio a réellement progressé pour la dernière fois.
+    last_progress_wall_us: Option<u64>,
+    /// Instant mural de la mise en pause en cours : le repli ne doit pas avancer pendant ce temps.
+    paused_at_wall_us: Option<u64>,
+    /// Horloge audio silencieusement immobilisée : on utilise le repli tant qu'elle n'avance plus.
+    stalled: bool,
+    /// Dernière position publiée de l'époque : aucune bascule vers le repli ou retour audio ne la fait reculer.
+    /// Le repli repart de ce plancher, ce qui borne à 500 ms un gel pendant le rattrapage après reprise.
+    last_published_position_us: Option<i64>,
+}
+
+impl AudioSyncState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe_paused(&mut self, now_wall_us: u64) {
+        if self.paused_at_wall_us.is_none() {
+            self.paused_at_wall_us = Some(now_wall_us);
+        }
+    }
+
+    fn observe_unpaused(&mut self, now_wall_us: u64) {
+        if let Some(paused_at) = self.paused_at_wall_us.take() {
+            let paused_us = now_wall_us.saturating_sub(paused_at);
+            if let Some((_, base_wall)) = &mut self.fallback_since {
+                *base_wall = base_wall.saturating_add(paused_us);
+            }
+            if let Some(last_progress) = &mut self.last_progress_wall_us {
+                *last_progress = last_progress.saturating_add(paused_us);
+            }
+        }
+    }
+
+    fn publish(&mut self, position: i64) -> i64 {
+        let published = self.last_published_position_us.map_or(position, |last| last.max(position));
+        self.last_published_position_us = Some(published);
+        published
+    }
+}
+
+/// Délai maximal sans progrès de l'horloge audio pendant la lecture avant de passer au repli mural.
+const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
+
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
     packet_channel: Option<PacketPair<D>>,
@@ -431,6 +481,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     sar: Option<(u32, u32)>,
     /// Ratio d'affichage calculé une seule fois à l'import du pool.
     aspect: (u32, u32),
+    /// État de l'horloge audio maître et de son repli sans saut.
+    audio_sync: AudioSyncState,
 }
 
 enum Phase {
@@ -696,6 +748,7 @@ impl Worker {
             matrix: None,
             sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
             aspect: (0, 0),
+            audio_sync: AudioSyncState::default(),
         }));
         Ok(())
     }
@@ -1080,11 +1133,24 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 }
                 Ok(())
             }
-            Message::PoolInit(pool) => self.on_pool(&pool, renderer),
-            Message::FrameReady { slot, fence_val, pts_us, .. } => {
+            Message::PoolInit(pool) => {
+                if pool.epoch != self.epoch {
+                    return Ok(());
+                }
+                self.on_pool(&pool, renderer)
+            }
+            Message::FrameReady { epoch, slot, fence_val, pts_us, .. } => {
+                if epoch != self.epoch {
+                    return Ok(());
+                }
                 self.on_frame(Frame { slot, fence_val, pts_us }, renderer, sink, serial)
             }
-            Message::Eos { .. } => self.on_eos(renderer),
+            Message::Eos { epoch } => {
+                if epoch != self.epoch {
+                    return Ok(());
+                }
+                self.on_eos(renderer)
+            }
             // 2.16 : réponse à `Command::Stats`. `0` est « inconnu » sur le fil (C75), `None` à l'interface.
             Message::StatsReply { video_bitrate_bps, .. } => {
                 sink(Event::Bitrate((video_bitrate_bps != 0).then_some(video_bitrate_bps)));
@@ -1225,6 +1291,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.eos = false;
         self.ended_sent = false;
         self.pacer.reset();
+        self.audio_sync.reset();
         self.seeking = true;
         self.seek_pending_present = true;
         self.show_one = false;
@@ -1271,6 +1338,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         serial: u32,
         origin: Instant,
     ) -> Result<(), Stop> {
+        let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if self.paused {
+            self.audio_sync.observe_paused(now_us);
+        } else {
+            self.audio_sync.observe_unpaused(now_us);
+        }
         while let Some(frame) = self.queue.front().copied() {
             let stepping = self.paused && (self.show_one || self.pending_steps > 0);
             if self.paused && !stepping {
@@ -1279,8 +1352,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             let decision = if self.paused {
                 Decision::Show
             } else {
-                let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-                pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
+                if let Some(audio_us) = self.audio_master_clock_us(now_us) {
+                    self.pacer.decide_master(frame.pts_us, audio_us)
+                } else {
+                    pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
+                }
             };
             match decision {
                 Decision::Wait(_) => break,
@@ -1318,6 +1394,58 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
         }
         Ok(())
+    }
+
+    /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
+    /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
+    fn audio_master_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
+        if self.requested_rate != 100 {
+            return None;
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            let position = audio.clock_position_us();
+            let finished = audio.clock_finished();
+            if let Some(position) = position {
+                let progressed = self.audio_sync.last_audio_position_us != Some(position);
+                if progressed {
+                    self.audio_sync.last_audio_position_us = Some(position);
+                    self.audio_sync.last_progress_wall_us = Some(now_wall_us);
+                    self.audio_sync.stalled = false;
+                    self.audio_sync.fallback_since = None;
+                } else if self.audio_sync.last_progress_wall_us.is_none() {
+                    self.audio_sync.last_progress_wall_us = Some(now_wall_us);
+                }
+                if !finished {
+                    let stalled = self
+                        .audio_sync
+                        .last_progress_wall_us
+                        .is_some_and(|last| now_wall_us.saturating_sub(last) >= AUDIO_CLOCK_STALL_TIMEOUT_US);
+                    if stalled {
+                        self.audio_sync.stalled = true;
+                        return self
+                            .audio_fallback_clock_us(now_wall_us)
+                            .map(|fallback| self.audio_sync.publish(fallback));
+                    }
+                    self.audio_sync.fallback_since = None;
+                    return Some(self.audio_sync.publish(position));
+                }
+            } else {
+                self.audio_sync.stalled = false;
+                self.audio_sync.last_progress_wall_us = None;
+            }
+        } else {
+            self.audio_sync.stalled = false;
+            self.audio_sync.last_progress_wall_us = None;
+        }
+        self.audio_fallback_clock_us(now_wall_us).map(|fallback| self.audio_sync.publish(fallback))
+    }
+
+    fn audio_fallback_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
+        let last = self.audio_sync.last_audio_position_us?;
+        let floor = self.audio_sync.last_published_position_us.map_or(last, |published| published.max(last));
+        let (base_position, base_wall) = *self.audio_sync.fallback_since.get_or_insert((floor, now_wall_us));
+        let elapsed = i64::try_from(now_wall_us.saturating_sub(base_wall)).unwrap_or(i64::MAX);
+        Some(base_position.saturating_add(elapsed))
     }
 
     fn emit_started(&mut self, sink: &Sink, serial: u32) {
@@ -1794,6 +1922,7 @@ mod recyclage_fils_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
         }
     }
 
@@ -1843,6 +1972,44 @@ mod recyclage_fils_tests {
         assert!(!renderer.preserved);
         assert_eq!(play.last_shown_pts, Some(12_000_000));
         assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 12_000_000, serial: 7 }]);
+    }
+
+    #[test]
+    fn given_resumed_after_pause_when_stale_frame_arrives_then_it_is_ignored() {
+        let mut play = test_play(FakeChild::default(), true);
+        play.seek.on_pool_ready();
+        play.child_stepping = true;
+        play.last_shown_pts = Some(1_000_000);
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([Presented::Yes], true);
+
+        play.request_resume(&mut renderer).expect("reprise");
+        assert!(!play.paused);
+        assert_eq!(play.epoch, 2, "la reprise après pas à pas relance un seek d'époque 2");
+        assert!(play.seeking);
+
+        // Une image de l'ancienne époque est injectée directement dans le moteur après la reprise.
+        play.on_message(
+            Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 1_000_000 },
+            &mut renderer,
+            &sink,
+            1,
+        )
+        .expect("image périmée ignorée");
+        assert!(play.queue.is_empty(), "l'image périmée ne doit pas entrer dans la file de présentation");
+        assert!(play.seeking, "le seek de reprise attend toujours sa première image");
+
+        play.on_message(
+            Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_000_001 },
+            &mut renderer,
+            &sink,
+            1,
+        )
+        .expect("image de l'époque courante");
+        assert_eq!(play.queue.len(), 1);
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("présentation");
+        assert_eq!(play.last_shown_pts, Some(1_000_001));
+        assert!(!play.seeking);
     }
 
     #[test]
@@ -2113,6 +2280,7 @@ mod recyclage_fils_tests {
             matrix: None,
             sar: None,
             aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
         }
     }
 
@@ -2629,6 +2797,340 @@ mod son_s3_tests {
         }
     }
 
+    #[derive(Default)]
+    struct ScriptedChild {
+        sent: Vec<Message>,
+    }
+
+    impl DecodeChild for ScriptedChild {
+        fn source_process(&self) -> SourceProcess<'_> {
+            SourceProcess::Current
+        }
+
+        fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+            None
+        }
+
+        fn open(&mut self, _file: &File, _epoch: u32, _start_us: i64) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn open_pipe_duplex(
+            &mut self,
+            _pipe: &DuplexPipeEnd,
+            _epoch: u32,
+            _start_us: i64,
+        ) -> Result<(), utsushi_process::SendError> {
+            Ok(())
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(Message::Seek { epoch, mode, target_us });
+            Ok(())
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), utsushi_process::SendError> {
+            self.sent.push(message);
+            Ok(())
+        }
+
+        fn fence_signaled(&mut self, _value: u64) {}
+    }
+
+    #[derive(Default)]
+    struct ScriptedAudio {
+        position: Option<i64>,
+        finished: bool,
+        fail_poll: bool,
+        seek_target: Option<i64>,
+    }
+
+    impl AudioControl for ScriptedAudio {
+        fn set_paused(&mut self, _paused: bool) {}
+
+        fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+            self.seek_target = Some(target_us);
+            self.position = None;
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _percent: i32) {}
+
+        fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
+            if self.fail_poll { Err(ErrorKind::AudioStopped) } else { Ok(()) }
+        }
+
+        fn clock_position_us(&self) -> Option<i64> {
+            self.position
+        }
+
+        fn clock_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    fn make_play_with_scripted_audio(audio: ScriptedAudio) -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        let mut seek = SeekState::new();
+        let _ = seek.on_pool_ready();
+        Play {
+            child: ScriptedChild::default(),
+            packet_channel: None,
+            audio: Some(audio),
+            pending_audio_notice: None,
+            demux_finished: false,
+            _file: file,
+            open_start_us: 0,
+            epoch: 1,
+            duration_us: 10_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek,
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: None,
+            last_position_sent: None,
+            resume_target_us: 0,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
+        }
+    }
+
+    fn test_sink() -> (Sink, Arc<Mutex<Vec<Event>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |event| events.lock().expect("events").push(event))
+        };
+        (sink, events)
+    }
+
+    #[test]
+    fn given_audio_clock_master_when_presenting_then_video_follows_audio_position() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 1");
+        assert_eq!(renderer.shown, vec![0]);
+
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_020_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 2");
+        assert_eq!(renderer.shown, vec![0], "l'image en avance attend l'horloge audio");
+        assert_eq!(play.queue.len(), 1);
+
+        play.audio.as_mut().expect("audio").position = Some(1_020_000);
+        play.present(&mut renderer, &sink, 1, origin).expect("present 3");
+        assert_eq!(renderer.shown, vec![0, 1]);
+
+        play.audio.as_mut().expect("audio").position = Some(1_200_000);
+        play.queue.push_back(Frame { slot: 0, fence_val: 3, pts_us: 1_080_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 4");
+        assert_eq!(renderer.shown, vec![0, 1], "une image trop en retard est jetée");
+        assert!(play.queue.is_empty());
+    }
+
+    #[test]
+    fn given_frozen_audio_clock_when_playback_presents_then_video_falls_back_to_wall_after_bounded_delay() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_100_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("première tentative");
+        assert!(renderer.shown.is_empty(), "l'image attend une horloge audio immobile");
+
+        let stalled = origin.checked_sub(Duration::from_millis(600)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, stalled).expect("détection du gel");
+        assert!(renderer.shown.is_empty(), "le repli démarre à la dernière position audio");
+
+        let later = origin.checked_sub(Duration::from_millis(700)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, later).expect("repli sur l'horloge murale");
+        assert_eq!(renderer.shown, vec![0], "l'image n'est plus bloquée par une horloge audio figée");
+    }
+
+    #[test]
+    fn given_stalled_audio_clock_when_audio_advances_again_then_clock_returns_without_regressing() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        assert_eq!(play.audio_master_clock_us(600_000), Some(1_000_000), "gel détecté après 500 ms");
+        assert_eq!(play.audio_master_clock_us(700_000), Some(1_100_000), "repli mural pendant le gel");
+
+        // Le son repart en retard sur le repli : l'horloge publiée ne recule pas et attend qu'il rattrape.
+        play.audio.as_mut().expect("audio").position = Some(1_050_000);
+        assert_eq!(play.audio_master_clock_us(710_000), Some(1_100_000), "la position ne recule pas");
+        assert_eq!(play.audio_master_clock_us(720_000), Some(1_100_000), "plancher tant que l'audio n'a pas rattrapé");
+        play.audio.as_mut().expect("audio").position = Some(1_120_000);
+        assert_eq!(play.audio_master_clock_us(730_000), Some(1_120_000), "retour effectif à l'horloge audio");
+    }
+
+    #[test]
+    fn given_audio_clock_returns_after_device_loss_behind_fallback_then_clock_never_regresses() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        play.audio.as_mut().expect("audio").position = None;
+        assert_eq!(play.audio_master_clock_us(300_000), Some(1_000_000), "repli pendant la perte");
+        assert_eq!(play.audio_master_clock_us(400_000), Some(1_100_000), "le repli avance");
+
+        // Le périphérique revient avec une position audio en retard sur le repli : pas de recul publié.
+        play.audio.as_mut().expect("audio").position = Some(1_050_000);
+        assert_eq!(play.audio_master_clock_us(450_000), Some(1_100_000), "jonction sans recul");
+        assert_eq!(play.audio_master_clock_us(500_000), Some(1_100_000), "plancher jusqu'au rattrapage");
+        play.audio.as_mut().expect("audio").position = Some(1_150_000);
+        assert_eq!(play.audio_master_clock_us(550_000), Some(1_150_000), "l'horloge audio reprend la main");
+    }
+
+    #[test]
+    fn given_audio_stalls_again_during_catchup_then_fallback_restarts_from_published_floor() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        assert_eq!(play.audio_master_clock_us(600_000), Some(1_000_000), "gel détecté");
+        assert_eq!(play.audio_master_clock_us(2_000_000), Some(2_400_000), "repli mural avancé");
+
+        // L'audio revient en retard (1,1 s pour un plancher publié à 2,4 s), puis se fige pendant le rattrapage.
+        play.audio.as_mut().expect("audio").position = Some(1_100_000);
+        assert_eq!(play.audio_master_clock_us(2_000_000), Some(2_400_000));
+        assert_eq!(play.audio_master_clock_us(2_400_000), Some(2_400_000), "gel borné par le délai de 500 ms");
+        assert_eq!(play.audio_master_clock_us(2_500_000), Some(2_400_000), "détection du nouveau gel");
+        assert_eq!(
+            play.audio_master_clock_us(2_600_000),
+            Some(2_500_000),
+            "le repli repart du plancher publié, sans gel prolongé du rattrapage"
+        );
+    }
+
+    #[test]
+    fn given_audio_fallback_when_paused_then_clock_does_not_advance_during_the_pause() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(1_000_000),
+            finished: true,
+            ..Default::default()
+        });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("image 0");
+        assert_eq!(renderer.shown, vec![0]);
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_200_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("attente avant pause");
+        assert_eq!(renderer.shown, vec![0]);
+
+        play.request_pause();
+        let at_pause = origin.checked_sub(Duration::from_millis(200)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, at_pause).expect("présentation en pause");
+        assert_eq!(renderer.shown, vec![0], "aucune image ne sort en pause");
+
+        play.request_resume(&mut renderer).expect("reprise");
+        let after_pause = origin.checked_sub(Duration::from_millis(1_200)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, after_pause).expect("présentation après reprise");
+        assert_eq!(renderer.shown, vec![0, 1], "le repli ne doit pas avoir avancé pendant la pause");
+    }
+
+    #[test]
+    fn given_no_audio_track_when_presenting_then_wall_clock_keeps_existing_behavior() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        play.audio = None;
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 5_000_000 });
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        assert_eq!(renderer.shown, vec![0]);
+    }
+
+    #[test]
+    fn given_audio_without_available_clock_when_presenting_then_video_falls_back_to_wall_clock() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 5_000_000 });
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        assert_eq!(renderer.shown, vec![0], "sans périphérique audio, la vidéo continue sur l'horloge murale");
+    }
+
+    #[test]
+    fn given_audio_finished_when_presenting_then_fallback_starts_at_last_audio_position_without_jump() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 1");
+        assert_eq!(renderer.shown, vec![0]);
+
+        play.audio.as_mut().expect("audio").finished = true;
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_050_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 2");
+        assert_eq!(renderer.shown, vec![0], "l'image attend l'écoulement de l'horloge de repli");
+        let later_origin = origin.checked_sub(Duration::from_millis(60)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, later_origin).expect("present 3");
+        assert_eq!(renderer.shown, vec![0, 1]);
+    }
+
+    #[test]
+    fn given_audio_lost_after_playing_when_polled_then_notice_and_wall_fallback_without_blocking() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 1");
+        assert_eq!(renderer.shown, vec![0]);
+
+        play.audio.as_mut().expect("audio").fail_poll = true;
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none(), "la panne retire le pipeline audio");
+        assert!(
+            events.lock().expect("events").iter().any(|event| matches!(
+                event,
+                Event::AudioNotice { error, .. } if error.kind == ErrorKind::AudioStopped
+            )),
+            "un avis audio traduit est émis : {:?}",
+            *events.lock().expect("events")
+        );
+
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_030_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 2");
+        assert_eq!(renderer.shown, vec![0], "le repli est ancré sur la dernière position audio");
+        let later_origin = origin.checked_sub(Duration::from_millis(40)).expect("origine reculée");
+        play.present(&mut renderer, &sink, 1, later_origin).expect("present 3");
+        assert_eq!(renderer.shown, vec![0, 1]);
+    }
+
+    #[test]
+    fn given_seek_when_resuming_then_stale_audio_clock_is_cleared() {
+        let mut play =
+            make_play_with_scripted_audio(ScriptedAudio { position: Some(10_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 10_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 1");
+        assert_eq!(renderer.shown, vec![0]);
+
+        play.begin_seek(5_000_000, &mut renderer).expect("seek");
+        assert_eq!(play.audio.as_ref().expect("audio").seek_target, Some(5_000_000));
+        assert!(play.audio_sync.last_audio_position_us.is_none(), "l'ancienne position audio est oubliée");
+        assert_eq!(play.audio.as_ref().expect("audio").clock_position_us(), None);
+        play.seeking = false;
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 5_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("present 2");
+        assert_eq!(renderer.shown, vec![0, 1], "la cible du seek n'est pas jugée en retard face à l'ancienne horloge");
+    }
+
     fn make_play_with_audio(
         video_events: impl IntoIterator<Item = ChildEvent>,
         audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
@@ -2667,6 +3169,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
         }
     }
 
@@ -2861,6 +3364,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -2931,6 +3435,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));

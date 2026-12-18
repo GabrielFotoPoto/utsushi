@@ -12,7 +12,7 @@ publish.workspace = true
 test-faults = []
 
 [target.'cfg(windows)'.dependencies]
-utsushi-ipc = { version = "0.0.0", path = "../utsushi-ipc" }
+utsushi-ipc = { version = "0.1.0-rc.2", path = "../utsushi-ipc" }
 windows = { version = "0.62", features = [
   "ApplicationModel",
   "Foundation_Collections",
@@ -31,7 +31,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-process = { path = ".", version = "0.0.0", features = ["test-faults"] }
+utsushi-process = { path = ".", version = "0.1.0-rc.2", features = ["test-faults"] }
 windows = { version = "0.62", features = [
   "Win32_NetworkManagement_WindowsFirewall",
   "Win32_Networking_WinSock",
