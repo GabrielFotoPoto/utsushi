@@ -5,26 +5,37 @@
 //! Les calculs sans GPU (matrice, géométrie, cadence, validation) sont des modules à part, testés sans carte
 //! graphique. Le code `unsafe` est confiné à `d3d`, `gpu`, `window` et à la création de la surface de
 //! `renderer`, chaque bloc avec sa justification.
+//!
+//! Hors Windows, seuls ces calculs sans GPU sont compilés (portage macOS, sous-lot M.0) : `d3d`, `gpu`,
+//! `renderer` et `window` sont propres à DX12 et Win32.
 
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
 pub mod d3d;
 pub mod error;
 pub mod geometry;
+#[cfg(windows)]
 pub mod gpu;
 pub mod matrix;
 pub mod pacer;
+#[cfg(windows)]
 pub mod renderer;
 pub mod validate;
+#[cfg(windows)]
 pub mod window;
 
+#[cfg(windows)]
 pub use d3d::SourceProcess;
 pub use error::{RenderError, SharedObject};
 pub use geometry::{LogicalRect, PhysicalRect, Rect, display_aspect, fit_rect, to_physical};
+#[cfg(windows)]
 pub use gpu::AdapterChoice;
 pub use matrix::{ColorSetting, Matrix, MatrixSource, ResolvedMatrix};
 pub use pacer::{Decision, Pacer};
+#[cfg(windows)]
 pub use renderer::{
     Capture, FENCE_TIMEOUT, OUTPUT_FORMAT, PoolReport, Presented, Release, Renderer, RendererConfig, WindowTarget,
 };
+#[cfg(windows)]
 pub use window::VideoWindow;

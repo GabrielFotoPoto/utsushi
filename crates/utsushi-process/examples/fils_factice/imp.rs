@@ -74,7 +74,7 @@ fn expect(message: Option<Message>) -> Message {
     message.expect("message attendu")
 }
 
-fn main() {
+pub(crate) fn main() {
     let options = options();
     if let Some(path) = &options.report {
         let path = format!("{path}.panic");
