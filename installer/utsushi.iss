@@ -99,12 +99,236 @@ Root: HKCU; Subkey: "Software\Utsushi\Capabilities\FileAssociations"; ValueType:
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Utsushi"; ValueData: "Software\Utsushi\Capabilities"; Flags: uninsdeletevalue
 
 [Code]
+var
+  ContainerChangedMask: Integer;
+  ContainerFailure: String;
+  HadPreviousInstall: Boolean;
+
 procedure SHChangeNotify(wEventId, uFlags: Longint; dwItem1, dwItem2: Longint);
   external 'SHChangeNotify@shell32.dll stdcall';
+function GetFileAttributesW(lpFileName: String): LongInt;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function GetDriveTypeW(lpRootPathName: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall';
+procedure ExitProcess(uExitCode: Cardinal);
+  external 'ExitProcess@kernel32.dll stdcall';
 
 procedure NotifyAssociations;
 begin
   SHChangeNotify($08000000, $1000, 0, 0);
+end;
+
+function DeliverableName(Index: Integer): String;
+begin
+  case Index of
+    0: Result := 'utsushi.exe';
+    1: Result := 'utsushi-decode.exe';
+    2: Result := 'utsushi-analyze-child.exe';
+    3: Result := 'utsushi-audio.exe';
+  else
+    Result := '';
+  end;
+end;
+
+function ValidateInstallLocation(const Dir: String): String;
+var
+  S, Root, Prefix, Component: String;
+  I, J: Integer;
+  Attrs: LongInt;
+  DriveType: Cardinal;
+begin
+  Result := '';
+  S := Dir;
+  while (Length(S) > 3) and (S[Length(S)] = '\') do
+    S := Copy(S, 1, Length(S) - 1);
+  if (Length(S) < 3) or (S[2] <> ':') or (S[3] <> '\') then begin
+    Result := 'Refus : le chemin d''installation doit etre un chemin local absolu.';
+    Exit;
+  end;
+  if (Pos('\\', S) > 0) or (Pos('/', S) > 0) or (Pos(':', Copy(S, 3, Length(S))) > 0) then begin
+    Result := 'Refus : chemin d''installation invalide.';
+    Exit;
+  end;
+  Root := Copy(S, 1, 3);
+  DriveType := GetDriveTypeW(Root);
+  if DriveType <> 3 then begin
+    Result := 'Refus : le dossier d''installation doit etre sur un disque local fixe.';
+    Exit;
+  end;
+  Prefix := Root;
+  I := 4;
+  while I <= Length(S) do begin
+    J := I;
+    while (J <= Length(S)) and (S[J] <> '\') do
+      Inc(J);
+    Component := Copy(S, I, J - I);
+    if (Component = '') or (Component = '.') or (Component = '..') then begin
+      Result := 'Refus : chemin d''installation invalide.';
+      Exit;
+    end;
+    if Prefix[Length(Prefix)] <> '\' then
+      Prefix := Prefix + '\';
+    Prefix := Prefix + Component;
+    Attrs := GetFileAttributesW(Prefix);
+    if Attrs <> -1 then begin
+      if (Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then begin
+        Result := 'Refus : le dossier d''installation ou un parent est un point d''analyse (jonction ou lien symbolique).';
+        Exit;
+      end;
+      if (Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+        Result := 'Refus : un element du chemin d''installation n''est pas un dossier.';
+        Exit;
+      end;
+    end else begin
+      if FileExists(Prefix) then begin
+        Result := 'Refus : un element du chemin d''installation n''est pas un dossier.';
+        Exit;
+      end;
+      if not DirExists(Prefix) then
+        Break;
+      Result := 'Refus : impossible de verifier le chemin d''installation.';
+      Exit;
+    end;
+    I := J + 1;
+  end;
+end;
+
+function IsRegularFile(const FilePath: String): Boolean;
+var
+  Attrs: LongInt;
+begin
+  Attrs := GetFileAttributesW(FilePath);
+  Result := (Attrs <> -1) and ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) = 0)
+    and ((Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0);
+end;
+
+function RunIcacls(const Params: String; var Code: Integer): Boolean;
+var
+  Icacls: String;
+begin
+  Result := False;
+  Code := -1;
+  Icacls := ExpandConstant('{sys}\icacls.exe');
+  if not FileExists(Icacls) then
+    Exit;
+  if not Exec(Icacls, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Exit;
+  Result := (Code = 0);
+end;
+
+function RemoveContainerRight(const FilePath: String; var Code: Integer): Boolean;
+begin
+  Result := RunIcacls('"' + FilePath + '" /remove "*S-1-15-2-1"', Code);
+end;
+
+function RollbackContainerRights: Boolean;
+var
+  I, Code: Integer;
+  FilePath: String;
+begin
+  Result := True;
+  for I := 0 to 3 do begin
+    if (ContainerChangedMask and (1 shl I)) <> 0 then begin
+      FilePath := ExpandConstant('{app}') + '\' + DeliverableName(I);
+      if IsRegularFile(FilePath) then begin
+        if not RemoveContainerRight(FilePath, Code) then
+          Result := False;
+      end;
+    end;
+  end;
+  ContainerChangedMask := 0;
+end;
+
+function ApplyContainerRights: Boolean;
+var
+  I, Code: Integer;
+  Dir, FilePath, Err: String;
+begin
+  Result := False;
+  ContainerFailure := '';
+  ContainerChangedMask := 0;
+  Dir := ExpandConstant('{app}');
+  Err := ValidateInstallLocation(Dir);
+  if Err <> '' then begin
+    ContainerFailure := Err;
+    Exit;
+  end;
+  for I := 0 to 3 do begin
+    FilePath := Dir + '\' + DeliverableName(I);
+    if not IsRegularFile(FilePath) then begin
+      ContainerFailure := 'Echec de securisation : fichier absent ou invalide (' + DeliverableName(I) + ').';
+      Exit;
+    end;
+    if not RunIcacls('"' + FilePath + '" /grant "*S-1-15-2-1:(RX)"', Code) then begin
+      ContainerChangedMask := ContainerChangedMask or (1 shl I);
+      ContainerFailure := 'Echec de l''ajout du droit de lecture et d''execution au conteneur sur '
+        + DeliverableName(I) + ' (code icacls ' + IntToStr(Code) + ').';
+      Exit;
+    end;
+    ContainerChangedMask := ContainerChangedMask or (1 shl I);
+  end;
+  Result := True;
+end;
+
+procedure RollbackFailedInstall;
+var
+  Dir, Shortcut: String;
+begin
+  RollbackContainerRights;
+  if not HadPreviousInstall then begin
+    Dir := ExpandConstant('{app}');
+    DeleteFile(Dir + '\utsushi.exe');
+    DeleteFile(Dir + '\utsushi-decode.exe');
+    DeleteFile(Dir + '\utsushi-analyze-child.exe');
+    DeleteFile(Dir + '\utsushi-audio.exe');
+    DeleteFile(Dir + '\LICENSE');
+    DeleteFile(Dir + '\README-PREVERSION.md');
+    DeleteFile(Dir + '\THIRD-PARTY-LICENSES');
+    DeleteFile(Dir + '\unins000.exe');
+    DeleteFile(Dir + '\unins000.dat');
+    DeleteFile(Dir + '\unins000.msg');
+    RemoveDir(Dir);
+    Shortcut := ExpandConstant('{autoprograms}\Utsushi.lnk');
+    DeleteFile(Shortcut);
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mp4');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mov');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mkv');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.avi');
+    RegDeleteValue(HKCU, 'Software\Classes\.mp4\OpenWithProgids', 'Utsushi.Media.mp4');
+    RegDeleteValue(HKCU, 'Software\Classes\.mov\OpenWithProgids', 'Utsushi.Media.mov');
+    RegDeleteValue(HKCU, 'Software\Classes\.mkv\OpenWithProgids', 'Utsushi.Media.mkv');
+    RegDeleteValue(HKCU, 'Software\Classes\.avi\OpenWithProgids', 'Utsushi.Media.avi');
+    RegDeleteValue(HKCU, 'Software\RegisteredApplications', 'Utsushi');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi\Capabilities\FileAssociations');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi\Capabilities');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Utsushi');
+    RegDeleteKeyIncludingSubkeys(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7F3C2A1-5D4E-4A6B-9C8D-1E2F3A4B5C6D}_is1');
+    NotifyAssociations;
+  end;
+end;
+
+procedure RemoveContainerRightsFromInstalledFiles;
+var
+  I, Code: Integer;
+  Dir, FilePath, Err: String;
+begin
+  Dir := ExpandConstant('{app}');
+  Err := ValidateInstallLocation(Dir);
+  if Err <> '' then
+    Exit;
+  for I := 0 to 3 do begin
+    FilePath := Dir + '\' + DeliverableName(I);
+    if IsRegularFile(FilePath) then
+      RemoveContainerRight(FilePath, Code);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  HadPreviousInstall := RegKeyExists(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7F3C2A1-5D4E-4A6B-9C8D-1E2F3A4B5C6D}_is1');
+  Result := ValidateInstallLocation(ExpandConstant('{app}'));
 end;
 
 procedure CleanEmptyUtsushiKeys;
@@ -117,12 +341,20 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then begin
+    if not ApplyContainerRights then begin
+      RollbackFailedInstall;
+      SuppressibleMsgBox(ContainerFailure, mbError, MB_OK, IDOK);
+      ExitProcess(1);
+    end;
     NotifyAssociations;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    RemoveContainerRightsFromInstalledFiles;
   if CurUninstallStep = usPostUninstall then begin
     CleanEmptyUtsushiKeys;
     NotifyAssociations;
