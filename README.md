@@ -161,7 +161,7 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 
 ## Contributions IA
 
-![Claude](https://img.shields.io/badge/Claude-orange) ![Gemini](https://img.shields.io/badge/Gemini-blue) ![Codex](https://img.shields.io/badge/Codex-green)
+![Claude](https://img.shields.io/badge/Claude-orange) ![Gemini](https://img.shields.io/badge/Gemini-blue) ![ChatGPT / Codex](https://img.shields.io/badge/ChatGPT%20%2F%20Codex-green) ![Qwen](https://img.shields.io/badge/Qwen-purple) ![DeepSeek](https://img.shields.io/badge/DeepSeek-blueviolet)
 
 **Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
 
@@ -170,8 +170,10 @@ L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où ch
 | Famille de modèles | Rôle dans le projet |
 |---|---|
 | **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
-| **Gemini** (Google) | relectures croisées et second avis sur le cadrage et le modèle de menace |
-| **Codex** (OpenAI) | relectures du code du portage macOS, documentées dans la PR ouverte n° 172 (branche `build/macos-m0`, non encore fusionnée) |
+| **Gemini** (Google) | avis de conception et propositions (cadrage, traductions, fonctionnalités audio, partage GPU), relectures croisées et second avis sur le cadrage et le modèle de menace, pré-version Windows (PR n° 182) |
+| **ChatGPT / Codex** | relectures de code, revues de sécurité et second avis (ChatGPT/Sol) ; relectures du portage macOS (Codex, branche `build/macos-m0` non fusionnée, PR ouverte n° 172) |
+| **Qwen** (Alibaba) | relecture (revue de la PR n° 119, Qween-4-Max) |
+| **DeepSeek** (4.1 Flash) | documentation (badges de la section Contributions IA, PR n° 187) |
 
 Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
 
