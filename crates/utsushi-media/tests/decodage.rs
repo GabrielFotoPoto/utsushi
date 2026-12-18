@@ -9,12 +9,40 @@
 
 mod commun;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use commun::{Outcome, Player, ProcessStats, Step, WAIT, default_luid, run_to_outcome, video};
 use utsushi_ipc::{ColorMatrix, Message, SeekMode};
 use utsushi_media::synth::{Matrix, Spec, VideoCodec};
 use utsushi_process::{Event, Timeouts};
+
+/// Sérialise les deux tests de 1 000 seeks (mesure mémoire privée et poignées) et les isole chacun
+/// dans un sous-processus neuf à un seul thread (`--test-threads=1`) pour éviter la contention GPU/VRAM (#180).
+static SEEK_1000_LOCK: Mutex<()> = Mutex::new(());
+
+const ISOLATED_HANDLE_ENV: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+
+fn run_isolated_if_parent(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_HANDLE_ENV).is_some() {
+        return false;
+    }
+    let _guard = SEEK_1000_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args(["--ignored", "--exact", test_name, "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_HANDLE_ENV, "1")
+        .output()
+        .expect("lancement du sous-processus de test isolé");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed; 0 failed"),
+        "test isolé `{test_name}` en échec ({:?}) :\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        out.status,
+    );
+    true
+}
 
 fn quick() -> Timeouts {
     Timeouts {
@@ -224,6 +252,9 @@ fn report(label: &str, run: &SeekRun) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat() {
+    if run_isolated_if_parent("given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat") {
+        return;
+    }
     let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000);
     report("H.264 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
@@ -243,6 +274,11 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
+    if run_isolated_if_parent(
+        "given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped",
+    ) {
+        return;
+    }
     let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000);
     report("HEVC 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
