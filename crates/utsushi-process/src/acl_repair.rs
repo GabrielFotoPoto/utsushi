@@ -33,9 +33,10 @@ use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, P
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GETFINALPATHNAMEBYHANDLE_FLAGS, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
+    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS,
+    WRITE_DAC,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -194,9 +195,24 @@ impl Drop for OwnedLocalMem {
     }
 }
 
+/// Identifiant noyau d'un fichier ou dossier sur un volume NTFS (`GetFileInformationByHandle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u32,
+    high: u32,
+    low: u32,
+}
+
+impl FileId {
+    fn from_info(info: &BY_HANDLE_FILE_INFORMATION) -> Self {
+        Self { volume: info.dwVolumeSerialNumber, high: info.nFileIndexHigh, low: info.nFileIndexLow }
+    }
+}
+
 struct LockedExecutable {
     name: &'static str,
     handle: OwnedHandle,
+    file_id: FileId,
     _old_sd: OwnedLocalMem,
     old_dacl: *mut ACL,
     already_readable: bool,
@@ -323,9 +339,10 @@ fn verify_packaged_install(canonical_dir: &Path) -> Result<(), RepairError> {
     Ok(())
 }
 
-/// Valide que `dir` satisfait tous les garde-fous P2 et retourne son chemin canonique DOS ainsi que
-/// sa **poignee ouverte sans `FILE_SHARE_DELETE`** (a conserver ouverte jusqu'a la fin de l'operation).
-fn validate_and_lock_dir(dir: &Path) -> Result<(PathBuf, OwnedHandle), RepairError> {
+/// Valide que `dir` satisfait tous les garde-fous P2 et retourne son chemin canonique DOS,
+/// sa **poignee ouverte sans `FILE_SHARE_DELETE`** (avec `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`
+/// pour bloquer reellement tout renommage du dossier avant meme d'ouvrir les fichiers) et son `FileId`.
+fn validate_and_lock_dir(dir: &Path) -> Result<(PathBuf, OwnedHandle, FileId), RepairError> {
     let raw = dir.to_str().ok_or(RepairError::RefusedLocation(RefusalReason::NotAbsolute))?;
     let clean = strip_verbatim_dos(raw).ok_or(RepairError::RefusedLocation(RefusalReason::NetworkPath))?;
 
@@ -344,13 +361,15 @@ fn validate_and_lock_dir(dir: &Path) -> Result<(PathBuf, OwnedHandle), RepairErr
         return Err(RepairError::RefusedLocation(RefusalReason::NetworkPath));
     }
 
-    // Ouvre le dossier sans suivre un eventuel lien ET sans `FILE_SHARE_DELETE` (bloque tout renommage).
+    // Ouvre le dossier sans suivre un eventuel lien ET sans `FILE_SHARE_DELETE`.
+    // `FILE_LIST_DIRECTORY` (acces non-metadonnees) impose le partage Windows et bloque tout renommage.
     let wide_dir = HSTRING::from(clean);
-    // SAFETY : ouverture en lecture d'attributs seulement avec `FILE_FLAG_OPEN_REPARSE_POINT` et sans `FILE_SHARE_DELETE`.
+    // SAFETY : ouverture en lecture/liste avec `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+    // et sans `FILE_SHARE_DELETE` (bloque tout renommage du dossier tant que la poignee reste ouverte).
     let dir_handle = unsafe {
         CreateFileW(
             PCWSTR(wide_dir.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
+            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -375,6 +394,7 @@ fn validate_and_lock_dir(dir: &Path) -> Result<(PathBuf, OwnedHandle), RepairErr
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
         return Err(RepairError::RefusedLocation(RefusalReason::NotADirectory));
     }
+    let dir_id = FileId::from_info(&info);
 
     // Relit le chemin final sur la poignee verrouillee puis verifie les ancetres.
     let final_raw = final_path_of_handle(dir_handle.0)?;
@@ -408,7 +428,7 @@ fn validate_and_lock_dir(dir: &Path) -> Result<(PathBuf, OwnedHandle), RepairErr
     let canonical_dir = PathBuf::from(final_clean);
     verify_packaged_install(&canonical_dir)?;
 
-    Ok((canonical_dir, dir_handle))
+    Ok((canonical_dir, dir_handle, dir_id))
 }
 
 fn handle_readable_by_all_app_packages(handle: HANDLE, all_app_packages_sid: PSID) -> Result<bool, u32> {
@@ -482,6 +502,7 @@ fn open_and_verify_executable(
         return Err(RepairError::InvalidExecutable { file: name });
     }
 
+    let file_id = FileId::from_info(&info);
     // Relire l'identite de chemin sur la poignee ouverte (ferme la fenetre TOCTOU).
     let final_raw = final_path_of_handle(handle.0)?;
     let final_clean = strip_verbatim_dos(&final_raw).ok_or(RepairError::InvalidExecutable { file: name })?;
@@ -516,7 +537,7 @@ fn open_and_verify_executable(
 
     let already_readable = check_dacl_for_sid(old_dacl, all_app_packages_sid).unwrap_or(false);
 
-    Ok(LockedExecutable { name, handle, _old_sd: old_sd, old_dacl, already_readable })
+    Ok(LockedExecutable { name, handle, file_id, _old_sd: old_sd, old_dacl, already_readable })
 }
 
 /// Tente de restaurer la DACL d'origine de chaque executable deja modifie, et renvoie les noms
@@ -557,11 +578,18 @@ struct RepairHooks<'a> {
     on_locked: Option<&'a dyn Fn(&Path)>,
     fail_set_on: Option<&'static str>,
     fail_rollback_on: Option<&'static str>,
+    expected_dir_id: Option<FileId>,
+    expected_self_id: Option<FileId>,
 }
 
 fn repair_in_dir_internal(dir: &Path, hooks: RepairHooks<'_>) -> Result<RepairOutcome, RepairError> {
-    // 1. Verrouiller le dossier (sans FILE_SHARE_DELETE) et valider tous les garde-fous P2 + paquet.
-    let (canonical_dir, _dir_lock) = validate_and_lock_dir(dir)?;
+    // 1. Verrouiller le dossier (sans FILE_SHARE_DELETE, avec FILE_LIST_DIRECTORY) et valider P2 + paquet.
+    let (canonical_dir, _dir_lock, dir_id) = validate_and_lock_dir(dir)?;
+    if let Some(expected_dir) = hooks.expected_dir_id
+        && dir_id != expected_dir
+    {
+        return Err(RepairError::RefusedLocation(RefusalReason::ReparsePointOrRedirected));
+    }
 
     let mut all_app_packages_sid = PSID::default();
     // SAFETY : conversion du SID bien connu `S-1-15-2-1` (`ALL APPLICATION PACKAGES`).
@@ -573,7 +601,17 @@ fn repair_in_dir_internal(dir: &Path, hooks: RepairHooks<'_>) -> Result<RepairOu
     // 2. Ouvrir, verifier et verrouiller les 4 executables (sans FILE_SHARE_DELETE) avant toute ecriture.
     let mut locked = Vec::with_capacity(DELIVERABLE_EXES.len());
     for &name in DELIVERABLE_EXES {
-        locked.push(open_and_verify_executable(&canonical_dir, name, all_app_packages_sid)?);
+        let item = open_and_verify_executable(&canonical_dir, name, all_app_packages_sid)?;
+        if item.file_id.volume != dir_id.volume {
+            return Err(RepairError::InvalidExecutable { file: name });
+        }
+        if name == DELIVERABLE_EXES[0]
+            && let Some(expected_self) = hooks.expected_self_id
+            && item.file_id != expected_self
+        {
+            return Err(RepairError::RefusedLocation(RefusalReason::ReparsePointOrRedirected));
+        }
+        locked.push(item);
     }
 
     if let Some(cb) = hooks.on_locked {
@@ -650,6 +688,36 @@ fn repair_in_dir_internal(dir: &Path, hooks: RepairHooks<'_>) -> Result<RepairOu
     Ok(RepairOutcome::Repaired)
 }
 
+/// Lit le `FileId` d'un fichier ou dossier existant sans suivre les liens.
+fn file_id_of_path(path: &Path, is_dir: bool) -> Result<FileId, RepairError> {
+    let wide = HSTRING::from(path.as_os_str());
+    let flags =
+        if is_dir { FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    // SAFETY : lecture seule d'attributs pour relever l'identifiant noyau `(volume, high, low)`.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    }
+    .map_err(|_| RepairError::RefusedLocation(RefusalReason::NotADirectory))?;
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(RepairError::RefusedLocation(RefusalReason::NotADirectory));
+    }
+    let handle = OwnedHandle(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY : `handle` est ouvert et valide.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) }.is_err() {
+        return Err(RepairError::RefusedLocation(RefusalReason::NotADirectory));
+    }
+    Ok(FileId::from_info(&info))
+}
+
 /// Unique point d'entree public : repare les droits des quatre executables livrables voisins de
 /// `current_exe()`, uniquement dans un paquet portable installe, sans aucun parametre libre.
 pub fn repair_packaged_executables() -> Result<RepairOutcome, RepairError> {
@@ -659,7 +727,16 @@ pub fn repair_packaged_executables() -> Result<RepairOutcome, RepairError> {
         rollback_failed: Vec::new(),
     })?;
     let dir = exe.parent().ok_or(RepairError::RefusedLocation(RefusalReason::NotADirectory))?;
-    repair_in_dir_internal(dir, RepairHooks::default())
+    let expected_self_id = file_id_of_path(&exe, false)?;
+    let expected_dir_id = file_id_of_path(dir, true)?;
+    repair_in_dir_internal(
+        dir,
+        RepairHooks {
+            expected_dir_id: Some(expected_dir_id),
+            expected_self_id: Some(expected_self_id),
+            ..Default::default()
+        },
+    )
 }
 
 /// Point d'entree reserve aux tests d'integration (`test-faults` interdit en release par CD8).
@@ -756,6 +833,28 @@ mod tests {
     }
 
     #[test]
+    fn toctou_poignee_dossier_seule_bloque_renommage_avec_erreur_partage() {
+        // Test TDD : avec UNIQUEMENT la poignee du dossier ouverte (avant d'ouvrir les 4 exe),
+        // une tentative de renommage du dossier doit echouer avec ERROR_SHARING_VIOLATION (32)
+        // ou ERROR_ACCESS_DENIED (5).
+        let tmp = ScratchDir::new("toctou-dir-only");
+        make_private_package(tmp.path());
+
+        let (_canonical, _dir_lock, _dir_id) = validate_and_lock_dir(tmp.path()).expect("verrouillage dossier");
+        let renamed_dir =
+            tmp.path().with_file_name(format!("{}-renomme", tmp.path().file_name().unwrap().to_string_lossy()));
+
+        let err = fs::rename(tmp.path(), &renamed_dir)
+            .expect_err("TOCTOU : la poignee du dossier seule doit bloquer son renommage");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(32), // ERROR_SHARING_VIOLATION
+            "code Win32 exact ERROR_SHARING_VIOLATION (32) attendu, recu : {err:?}"
+        );
+        let _ = fs::remove_dir_all(&renamed_dir);
+    }
+
+    #[test]
     fn toctou_renommage_dossier_et_fichier_bloque_pendant_reparation() {
         let tmp = ScratchDir::new("toctou");
         make_private_package(tmp.path());
@@ -772,12 +871,18 @@ mod tests {
             RepairHooks {
                 on_locked: Some(&|locked_dir| {
                     hook_ran.store(true, Ordering::SeqCst);
-                    // Tentative de renommage du dossier pendant l'operation : doit echouer (sans FILE_SHARE_DELETE).
-                    dir_rename_blocked.store(fs::rename(locked_dir, &renamed_dir).is_err(), Ordering::SeqCst);
-                    // Tentative de renommage d'un executable pendant l'operation : doit echouer aussi.
+                    // Tentative de renommage du dossier pendant l'operation : doit echouer avec ERROR_SHARING_VIOLATION (32).
+                    dir_rename_blocked.store(
+                        fs::rename(locked_dir, &renamed_dir).err().and_then(|e| e.raw_os_error()) == Some(32),
+                        Ordering::SeqCst,
+                    );
+                    // Tentative de renommage d'un executable pendant l'operation : doit echouer avec ERROR_SHARING_VIOLATION (32).
                     let exe = locked_dir.join(DELIVERABLE_EXES[1]);
                     let exe_alt = locked_dir.join("echange.exe");
-                    file_rename_blocked.store(fs::rename(&exe, &exe_alt).is_err(), Ordering::SeqCst);
+                    file_rename_blocked.store(
+                        fs::rename(&exe, &exe_alt).err().and_then(|e| e.raw_os_error()) == Some(32),
+                        Ordering::SeqCst,
+                    );
                 }),
                 ..Default::default()
             },

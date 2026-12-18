@@ -578,8 +578,8 @@ msgstr "Insufficient permissions to update {}. Previous permissions were restore
 msgid "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
 msgstr "After updating permissions, {} is still unreadable by the sandbox. Previous permissions were restored: move Utsushi to Program Files."
 
-msgid "Échec de la modification et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
-msgstr "Failed to update and restore permissions on {}. Check permissions manually or move Utsushi to Program Files."
+msgid "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+msgstr "Failed to update permissions on {} and to restore permissions on {}. Check permissions manually or move Utsushi to Program Files."
 
 msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
 msgstr "System error while repairing {}. Previous permissions were restored: move Utsushi to Program Files."

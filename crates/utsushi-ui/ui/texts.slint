@@ -196,12 +196,12 @@ export global Texts {
 
     // Reparation du confinement Windows (lot pre-version Windows, V2).
     out property <string> authorize-folder: @tr("" => "Autoriser ce dossier");
-    public pure function sandbox-repair-error(code: int, file: string) -> string {
+    public pure function sandbox-repair-error(code: int, file: string, rollback: string) -> string {
         if (code == 1) { return @tr("" => "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."); }
         if (code == 2) { return @tr("" => "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet.", file); }
         if (code == 3) { return @tr("" => "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version.", file); }
         if (code == 4) { return @tr("" => "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files.", file); }
-        if (code == 5) { return @tr("" => "Échec de la modification et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files.", file); }
+        if (code == 5) { return @tr("" => "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files.", file, rollback); }
         if (code == 6) { return @tr("" => "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files.", file); }
         return "";
     }

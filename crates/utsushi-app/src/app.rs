@@ -792,6 +792,7 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
+        self.main.set_sandbox_repair_rollback("".into());
         *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
@@ -956,6 +957,7 @@ impl App {
                 *self.sandbox_retry_path.borrow_mut() = retry_path;
                 self.main.set_sandbox_repair_error(0);
                 self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
@@ -994,6 +996,7 @@ impl App {
                 self.data.borrow_mut().sandbox_repair_event(code);
                 self.main.set_sandbox_repair_error(0);
                 self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
                 if let Some(path) = self.sandbox_retry_path.borrow_mut().take() {
                     self.open_path(path);
                 } else {
@@ -1002,20 +1005,9 @@ impl App {
             }
             Err(err) => {
                 self.data.borrow_mut().sandbox_repair_event(err.log_code());
-                let (ui_code, file_label): (i32, String) = if !err.rollback_failed().is_empty() {
-                    (5, err.rollback_failed().join(", "))
-                } else {
-                    match err {
-                        utsushi_process::RepairError::RefusedLocation(_) => (1, String::new()),
-                        utsushi_process::RepairError::InvalidExecutable { file } => (2, file.to_owned()),
-                        utsushi_process::RepairError::PermissionDenied { file, .. } => (3, file.to_owned()),
-                        utsushi_process::RepairError::StillUnreadable { file, .. } => (4, file.to_owned()),
-                        utsushi_process::RepairError::OsError { file, .. } => {
-                            (6, file.unwrap_or("utsushi.exe").to_owned())
-                        }
-                    }
-                };
+                let (ui_code, file_label, rollback_label) = sandbox_repair_ui_error(&err);
                 self.main.set_sandbox_repair_file(file_label.into());
+                self.main.set_sandbox_repair_rollback(rollback_label.into());
                 self.main.set_sandbox_repair_error(ui_code);
             }
         }
@@ -1905,6 +1897,24 @@ fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
     Some((name, i32::try_from(started.height).unwrap_or(i32::MAX)))
 }
 
+/// Traduit un `RepairError` en `(code UI, fichier en echec, fichiers dont la restauration a echoue)`.
+fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, String) {
+    if !err.rollback_failed().is_empty() {
+        let failed = err.file().unwrap_or("utsushi.exe").to_owned();
+        let rollback = err.rollback_failed().join(", ");
+        return (5, failed, rollback);
+    }
+    match err {
+        utsushi_process::RepairError::RefusedLocation(_) => (1, String::new(), String::new()),
+        utsushi_process::RepairError::InvalidExecutable { file } => (2, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::PermissionDenied { file, .. } => (3, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::StillUnreadable { file, .. } => (4, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::OsError { file, .. } => {
+            (6, file.unwrap_or("utsushi.exe").to_owned(), String::new())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2074,5 +2084,18 @@ mod tests {
         opening.close(4);
         assert!(!opening.accepts_failure(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_repair_and_rollback_failure_then_ui_keeps_both_first_file_and_rollback_files() {
+        let err = utsushi_process::RepairError::PermissionDenied {
+            file: "utsushi-analyze-child.exe",
+            code: 5,
+            rollback_failed: vec!["utsushi.exe", "utsushi-decode.exe"],
+        };
+        let (code, failed_file, rollback_files) = sandbox_repair_ui_error(&err);
+        assert_eq!(code, 5);
+        assert_eq!(failed_file, "utsushi-analyze-child.exe");
+        assert_eq!(rollback_files, "utsushi.exe, utsushi-decode.exe");
     }
 }

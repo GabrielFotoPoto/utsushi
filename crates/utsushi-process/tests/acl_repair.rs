@@ -237,8 +237,6 @@ fn p1_v2_vrai_lancement_appcontainer_reussit_apres_reparation_sans_droit_sur_le_
     //    AppContainer echoue avec `SpawnError::ExecutableUnreadableByAppContainer`.
     // 2. Apres `repair_packaged_in_for_test` (dossier parent intact), le fils AppContainer demarre
     //    et reussit la poignee de main IPC (`Hello`/`HelloAck`).
-    // Si le vrai binaire produit `utsushi-analyze-child.exe` est deja construit dans `target/debug`,
-    // il est egalement teste en AppContainer reel (`AppContainerProfile::ANALYZE`).
     let tmp = TempDir::new("vrai-ac");
     make_private_dir(tmp.path());
     create_packaged_dir(tmp.path());
@@ -246,17 +244,6 @@ fn p1_v2_vrai_lancement_appcontainer_reussit_apres_reparation_sans_droit_sur_le_
     let src_fake = commun::example("fils_factice");
     let dst_decode = tmp.path().join("utsushi-decode.exe");
     fs::copy(&src_fake, &dst_decode).expect("copie binaire fils factice");
-
-    // Recherche le vrai binaire produit `utsushi-analyze-child.exe` dans le dossier profil Cargo.
-    let real_analyze_src = std::env::current_exe().ok().and_then(|p| {
-        p.ancestors()
-            .find(|d| d.join("utsushi-analyze-child.exe").is_file())
-            .map(|d| d.join("utsushi-analyze-child.exe"))
-    });
-    let dst_analyze = tmp.path().join("utsushi-analyze-child.exe");
-    if let Some(ref src) = real_analyze_src {
-        fs::copy(src, &dst_analyze).expect("copie vrai utsushi-analyze-child.exe");
-    }
 
     let timeouts = Timeouts::default();
     let spec_decode = ChildSpec {
@@ -286,19 +273,51 @@ fn p1_v2_vrai_lancement_appcontainer_reussit_apres_reparation_sans_droit_sur_le_
         .spawn(&spec_decode, Peer::Decode, timeouts)
         .expect("lancement AppContainer apres reparation");
     drop(child);
+}
 
-    // Si le vrai binaire produit `utsushi-analyze-child.exe` etait present, le lancer aussi en AppContainer.
-    if real_analyze_src.is_some() {
-        let spec_real_analyze = ChildSpec {
-            exe: dst_analyze,
-            args: Vec::new(),
-            work_dir: None,
-            policies: Policies::STRICT,
-            confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
-        };
-        let real_child = commun::supervisor()
-            .spawn(&spec_real_analyze, Peer::Analyze, timeouts)
-            .expect("lancement du vrai utsushi-analyze-child.exe en AppContainer apres reparation");
-        drop(real_child);
-    }
+#[test]
+#[ignore = "exige utsushi-analyze-child.exe construit (lance par scripts/verify.ps1 apres construction des fils)"]
+fn p1_v2_vrai_binaire_analyze_child_appcontainer_apres_reparation() {
+    // Test inconditionnel avec le vrai binaire produit `utsushi-analyze-child.exe` : echoue si absent.
+    let real_analyze_src = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.ancestors()
+                .find(|d| d.join("utsushi-analyze-child.exe").is_file())
+                .map(|d| d.join("utsushi-analyze-child.exe"))
+        })
+        .expect("utsushi-analyze-child.exe introuvable : lancer `cargo build --workspace --locked` avant ce test");
+
+    let tmp = TempDir::new("vrai-analyze-ac");
+    make_private_dir(tmp.path());
+    create_packaged_dir(tmp.path());
+
+    let dst_analyze = tmp.path().join("utsushi-analyze-child.exe");
+    fs::copy(&real_analyze_src, &dst_analyze).expect("copie vrai utsushi-analyze-child.exe");
+
+    let timeouts = Timeouts::default();
+    let spec_real_analyze = ChildSpec {
+        exe: dst_analyze,
+        args: Vec::new(),
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+    };
+
+    // Avant reparation : refus type sans repli.
+    let err = match commun::supervisor().spawn(&spec_real_analyze, Peer::Analyze, timeouts) {
+        Ok(_) => panic!("doit refuser avant reparation"),
+        Err(e) => e,
+    };
+    assert_eq!(err, SpawnError::ExecutableUnreadableByAppContainer);
+
+    let dir_sddl_before = read_dacl_sddl(tmp.path());
+    let outcome = repair_packaged_in_for_test(tmp.path()).expect("reparation");
+    assert_eq!(outcome, RepairOutcome::Repaired);
+    assert_eq!(read_dacl_sddl(tmp.path()), dir_sddl_before, "le dossier ne doit pas etre modifie");
+
+    let real_child = commun::supervisor()
+        .spawn(&spec_real_analyze, Peer::Analyze, timeouts)
+        .expect("lancement du vrai utsushi-analyze-child.exe en AppContainer apres reparation");
+    drop(real_child);
 }
