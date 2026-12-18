@@ -117,7 +117,7 @@ jobs:
       - name: Generer THIRD-PARTY-LICENSES avec cargo-about 0.9.3 (P8)
         shell: pwsh
         run: |
-          cargo install --locked cargo-about@0.9.3
+          cargo install --locked cargo-about@0.9.3 --features cli
           cargo about generate --locked --config about.toml about.hbs -o THIRD-PARTY-LICENSES
           if (-not (Test-Path -LiteralPath 'THIRD-PARTY-LICENSES') -or (Get-Item 'THIRD-PARTY-LICENSES').Length -lt 1024) {
             throw "P8 : THIRD-PARTY-LICENSES manquant ou trop court."
