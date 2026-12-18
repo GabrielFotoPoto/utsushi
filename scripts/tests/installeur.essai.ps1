@@ -131,6 +131,36 @@ function Get-RegTreeModel([string]$SubKey) {
 function Snapshot-RegTree([string]$SubKey) {
     return ((Get-RegTreeModel $SubKey) | ConvertTo-Json -Depth 100 -Compress)
 }
+function Get-RegValueMap([string]$SubKey, [string]$Prefix = '') {
+    $map = @{}
+    $k = $HKCU.OpenSubKey($SubKey)
+    if ($null -eq $k) { return $map }
+    try {
+        foreach ($name in @($k.GetValueNames())) {
+            $kind = $k.GetValueKind($name).ToString()
+            $value = $k.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $data = if ($null -eq $value) { '<null>' } elseif ($value -is [byte[]]) { [Convert]::ToBase64String($value) } else { [string]$value }
+            $path = if ($Prefix) { "$Prefix\$name" } else { $name }
+            $map[$path] = "$kind|$data"
+        }
+        foreach ($sub in @($k.GetSubKeyNames())) {
+            $childPrefix = if ($Prefix) { "$Prefix\$sub" } else { $sub }
+            $child = Get-RegValueMap "$SubKey\$sub" $childPrefix
+            foreach ($childKey in $child.Keys) { $map[$childKey] = $child[$childKey] }
+        }
+    } finally { $k.Close() }
+    return $map
+}
+function Compare-RegValueMaps($Before, $After) {
+    $diff = New-Object System.Collections.Generic.List[string]
+    $keys = @(@($Before.Keys) + @($After.Keys) | Sort-Object -Unique)
+    foreach ($key in $keys) {
+        $b = if ($Before.ContainsKey($key)) { $Before[$key] } else { '<absent>' }
+        $a = if ($After.ContainsKey($key)) { $After[$key] } else { '<absent>' }
+        if ($b -ne $a) { $diff.Add($key) }
+    }
+    return @($diff)
+}
 function Get-MergedExtensionDefault([string]$Ext) {
     $k = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey(".$Ext")
     if ($null -eq $k) { return '<absent>' }
@@ -181,7 +211,11 @@ function Start-Setup([string]$Setup, [string[]]$ExtraArgs = @()) {
 function Invoke-Uninstall {
     $un = Join-Path $InstallDir 'unins000.exe'
     if (-not (Test-Path -LiteralPath $un)) { return -1 }
-    $p = Start-Process -FilePath $un -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+    $p = Start-Process -FilePath $un -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -PassThru
+    if (-not $p.WaitForExit(120000)) {
+        try { $p.Kill() } catch { }
+        throw 'Delai depasse (120 s) pour le desinstalleur'
+    }
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline -and (Test-Path -LiteralPath $InstallDir)) {
         Start-Sleep -Milliseconds 200
@@ -257,24 +291,24 @@ $installed = $false
 $fakeOtherValueCreated = $false
 $actualPreCaptured = @{}
 $actualPreExtExists = @{}
-$actualPreExtSnapshot = @{}
 $actualPreBackup = @{}
-$fixtureCreatedExt = @{}
-$fixtureCreatedOpenWith = @{}
+$actualPreValueMaps = @{}
 $preInstallSnapshot = @{}
+$preInstallExists = @{}
 $preExtDefault = @{}
 $preUserChoice = $null
 $preDefaults = @{}
 $preData = $null
 $preShortcut = $false
 $emptyPreExtensions = @()
+$absentBeforeExts = @()
 
 try {
     # ---- Sauvegarde complete de l'etat reel avant toute modification, puis fixtures ----
     foreach ($ext in $Extensions) {
         $subKey = "Software\Classes\.$ext"
         $actualPreExtExists[$ext] = Test-RegKey $subKey
-        $actualPreExtSnapshot[$ext] = Snapshot-RegTree $subKey
+        $actualPreValueMaps[$ext] = Get-RegValueMap $subKey
         if ($actualPreExtExists[$ext]) {
             $backup = Join-Path $tmpRoot "avant-$ext.reg"
             & reg.exe export "HKCU\$subKey" $backup /y | Out-Null
@@ -285,18 +319,28 @@ try {
         }
         $actualPreCaptured[$ext] = $true
     }
-    # Fixture : cle .ext et OpenWithProgids preexistantes, vides si absentes (cas GIVEN dedie).
+    # Cas GIVEN « cle .ext et OpenWithProgids preexistantes vides » : fixture vide sur une
+    # extension absente (en gardant au moins une autre extension absente pour le cas suivant).
+    $absentCandidates = @($Extensions | Where-Object { -not $actualPreExtExists[$_] -and $_ -ne 'mp4' })
+    $fixtureExt = $null
+    if ($absentCandidates.Count -ge 2) {
+        $fixtureExt = $absentCandidates[0]
+    } else {
+        $emptyExisting = @($Extensions | Where-Object {
+            $actualPreExtExists[$_] -and (Test-RegKeyNoValues "Software\Classes\.$_") -and (Test-RegKeyEmpty "Software\Classes\.$_\OpenWithProgids")
+        })
+        if ($emptyExisting.Count -gt 0) { $fixtureExt = $emptyExisting[0] }
+    }
+    if ($fixtureExt) {
+        $k = $HKCU.CreateSubKey("Software\Classes\.$fixtureExt\OpenWithProgids")
+        $k.Close()
+    }
+    # Pour une cle .ext preexistante sans OpenWithProgids, creer le sous-cle vide avant l'instantane.
     foreach ($ext in $Extensions) {
-        if (-not (Test-RegKey "Software\Classes\.$ext")) {
-            $k = $HKCU.CreateSubKey("Software\Classes\.$ext")
-            $k.Close()
-            $fixtureCreatedExt[$ext] = $true
-        } else { $fixtureCreatedExt[$ext] = $false }
-        if (-not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids")) {
+        if ($actualPreExtExists[$ext] -and -not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids")) {
             $k = $HKCU.CreateSubKey("Software\Classes\.$ext\OpenWithProgids")
             $k.Close()
-            $fixtureCreatedOpenWith[$ext] = $true
-        } else { $fixtureCreatedOpenWith[$ext] = $false }
+        }
     }
     # L4-7 : faux autre lecteur cree AVANT l'installation et l'instantane complet.
     $reg = $HKCU.CreateSubKey('Software\Classes\.mp4\OpenWithProgids')
@@ -309,10 +353,15 @@ try {
 
     # Instantane complet recursif de chaque cle .ext AVANT l'installation.
     foreach ($ext in $Extensions) {
+        $preInstallExists[$ext] = Test-RegKey "Software\Classes\.$ext"
         $preInstallSnapshot[$ext] = Snapshot-RegTree "Software\Classes\.$ext"
         $preExtDefault[$ext] = Get-RegValue "Software\Classes\.$ext" ''
-        if ((Test-RegKeyNoValues "Software\Classes\.$ext") -and (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
-            $emptyPreExtensions += $ext
+        if ($preInstallExists[$ext]) {
+            if ((Test-RegKeyNoValues "Software\Classes\.$ext") -and (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
+                $emptyPreExtensions += $ext
+            }
+        } else {
+            $absentBeforeExts += $ext
         }
     }
     $preUserChoice = Get-UserChoiceSnapshot
@@ -330,6 +379,7 @@ try {
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
     Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids preexistantes vides presentes avant installation' ($emptyPreExtensions.Count -gt 0)
+    Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' ($absentBeforeExts.Count -gt 0)
 
     # ---- Compilation de l'installeur ----
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
@@ -454,17 +504,26 @@ try {
     Verifier 'L4-7 cle voisine d''une autre application intacte' ((Get-RegValue $fakeOtherKey '') -eq 'ZZ-TEST')
     Verifier 'L4-7 aucune valeur Utsushi restante dans les cles OpenWithProgids' (-not (@(Get-RegValueNames 'Software\Classes\.mp4\OpenWithProgids') | Where-Object { $_ -like 'Utsushi.Media.*' } | Select-Object -First 1))
     $snapshotOk = $true
-    foreach ($ext in $Extensions) {
-        if ((Snapshot-RegTree "Software\Classes\.$ext") -ne $preInstallSnapshot[$ext]) { $snapshotOk = $false }
-    }
-    Verifier 'L4-2/L4-7 instantane complet recursif de chaque cle .ext identique apres desinstallation' $snapshotOk
     $emptyStill = $true
+    $absentStill = $true
+    foreach ($ext in $Extensions) {
+        $subKey = "Software\Classes\.$ext"
+        $owKey = "$subKey\OpenWithProgids"
+        if ($preInstallExists[$ext]) {
+            if ((Snapshot-RegTree $subKey) -ne $preInstallSnapshot[$ext]) { $snapshotOk = $false }
+        } else {
+            if (-not (Test-RegKey $subKey) -or -not (Test-RegKey $owKey) -or -not (Test-RegKeyNoValues $subKey) -or -not (Test-RegKeyEmpty $owKey)) { $absentStill = $false }
+            if ((@(Get-RegSubKeyNames $subKey) -join ',') -ne 'OpenWithProgids') { $absentStill = $false }
+        }
+    }
+    Verifier 'L4-2/L4-7 instantane complet recursif de chaque cle .ext preexistante identique apres desinstallation' $snapshotOk
     foreach ($ext in $emptyPreExtensions) {
         if (-not (Test-RegKey "Software\Classes\.$ext") -or -not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -or -not (Test-RegKeyNoValues "Software\Classes\.$ext") -or -not (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
             $emptyStill = $false
         }
     }
     Verifier 'L4-2 cles .ext et OpenWithProgids preexistantes vides toujours presentes et vides apres desinstallation' (($emptyPreExtensions.Count -gt 0) -and $emptyStill)
+    Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' (($absentBeforeExts.Count -gt 0) -and $absentStill -and $keysGone)
     Verifier 'L4-3 UserChoice et association par defaut inchangees apres desinstallation' (((Get-UserChoiceSnapshot) -eq $preUserChoice) -and (@($Extensions | Where-Object { (Get-MergedExtensionDefault $_) -ne $preDefaults[$_] }).Count -eq 0))
     Verifier 'L4-2 donnees locales %LOCALAPPDATA%\Utsushi conservees et inchangees' ((Snapshot-DataDir) -eq $preData)
 
@@ -475,22 +534,40 @@ try {
     $ucode2 = Invoke-Uninstall
     $installed3 = Test-Path -LiteralPath $InstallDir
     $cleanSnapshot = $true
-    foreach ($ext in $Extensions) {
-        if ((Snapshot-RegTree "Software\Classes\.$ext") -ne $preInstallSnapshot[$ext]) { $cleanSnapshot = $false }
-    }
     $cleanEmptyStill = $true
+    $cleanAbsentStill = $true
+    $cleanOwnGone = $true
+    foreach ($ext in $Extensions) {
+        $subKey = "Software\Classes\.$ext"
+        $owKey = "$subKey\OpenWithProgids"
+        if ($preInstallExists[$ext]) {
+            if ((Snapshot-RegTree $subKey) -ne $preInstallSnapshot[$ext]) { $cleanSnapshot = $false }
+        } else {
+            if (-not (Test-RegKey $subKey) -or -not (Test-RegKey $owKey) -or -not (Test-RegKeyNoValues $subKey) -or -not (Test-RegKeyEmpty $owKey)) { $cleanAbsentStill = $false }
+            if ((@(Get-RegSubKeyNames $subKey) -join ',') -ne 'OpenWithProgids') { $cleanAbsentStill = $false }
+        }
+        if (Test-RegKey "Software\Classes\$($ProgidOf[$ext])") { $cleanOwnGone = $false }
+        if ($null -ne (Get-RegValue $owKey $ProgidOf[$ext])) { $cleanOwnGone = $false }
+    }
     foreach ($ext in $emptyPreExtensions) {
         if (-not (Test-RegKey "Software\Classes\.$ext") -or -not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -or -not (Test-RegKeyNoValues "Software\Classes\.$ext") -or -not (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
             $cleanEmptyStill = $false
         }
     }
-    $cleanAgain = ($ucode2 -eq 0) -and (-not $installed3) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and (-not (Test-RegKey 'Software\Utsushi')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and $cleanSnapshot -and $cleanEmptyStill
+    $cleanAgain = ($ucode2 -eq 0) -and (-not $installed3) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-RegKey 'Software\Utsushi')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and $cleanSnapshot -and $cleanEmptyStill -and $cleanAbsentStill -and $cleanOwnGone
     Verifier 'L4-2 deuxieme desinstallation : retour a l''etat propre' $cleanAgain
     Verifier 'L4-2 donnees locales toujours inchangees apres reinstallation et desinstallation' ((Snapshot-DataDir) -eq $preData)
 } finally {
     # Nettoyage d'urgence et restauration de l'etat reel d'avant l'essai.
     if (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe')) {
-        try { Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null } catch { }
+        try {
+            $cleanupUninstaller = Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -PassThru
+            if (-not $cleanupUninstaller.WaitForExit(60000)) {
+                try { $cleanupUninstaller.Kill() } catch { }
+                Write-Host 'ECHEC nettoyage final : delai depasse (60 s) pour le desinstalleur'
+                $script:echecs++
+            }
+        } catch { }
     }
     foreach ($ext in $Extensions) {
         Remove-RegTree "Software\Classes\$($ProgidOf[$ext])"
@@ -506,29 +583,37 @@ try {
     foreach ($ext in $Extensions) {
         if (-not $actualPreCaptured[$ext]) { continue }
         $subKey = "Software\Classes\.$ext"
-        $owKey = "$subKey\OpenWithProgids"
         if ($actualPreExtExists[$ext]) {
-            if ((Snapshot-RegTree $subKey) -ne $actualPreExtSnapshot[$ext]) {
-                Remove-RegTree $subKey
-                $importCode = -1
-                if ($actualPreBackup.ContainsKey($ext)) {
-                    & reg.exe import $actualPreBackup[$ext] | Out-Null
-                    $importCode = $LASTEXITCODE
-                }
-                if ($importCode -ne 0 -or (Snapshot-RegTree $subKey) -ne $actualPreExtSnapshot[$ext]) {
-                    Write-Host "ECHEC restauration de $subKey depuis la sauvegarde (code $importCode)"
+            $diff = @(Compare-RegValueMaps $actualPreValueMaps[$ext] (Get-RegValueMap $subKey))
+            if ($diff.Count -gt 0) {
+                $backup = if ($actualPreBackup.ContainsKey($ext)) { $actualPreBackup[$ext] } else { $null }
+                if (-not $backup -or -not (Test-Path -LiteralPath $backup -PathType Leaf)) {
+                    Write-Host "ECHEC restauration de $subKey : fichier d'export introuvable ($backup)"
                     $script:echecs++
+                } else {
+                    $onlyOurs = $true
+                    foreach ($path in $diff) {
+                        $leaf = if ($path.Contains('\')) { $path.Substring($path.LastIndexOf('\') + 1) } else { $path }
+                        if (-not (($leaf -like 'Utsushi.Media.*') -or ($leaf -eq $fakeOtherValue))) { $onlyOurs = $false }
+                    }
+                    if (-not $onlyOurs) {
+                        Write-Host "ECHEC restauration de $subKey : ecart hors valeur Utsushi ou ZZ-TEST ; restauration manuelle depuis $backup"
+                        $script:echecs++
+                    } else {
+                        & reg.exe import $backup | Out-Null
+                        $importCode = $LASTEXITCODE
+                        $remainingDiff = @(Compare-RegValueMaps $actualPreValueMaps[$ext] (Get-RegValueMap $subKey))
+                        if ($importCode -ne 0 -or $remainingDiff.Count -gt 0) {
+                            Write-Host "ECHEC restauration de $subKey depuis $backup (code $importCode)"
+                            $script:echecs++
+                        }
+                    }
                 }
             }
         } else {
-            if ($fixtureCreatedOpenWith[$ext] -and (Test-RegKey $owKey) -and (Test-RegKeyEmpty $owKey)) {
-                Remove-RegTree $owKey
-            }
-            if ($fixtureCreatedExt[$ext] -and (Test-RegKey $subKey) -and (Test-RegKeyEmpty $subKey)) {
-                Remove-RegTree $subKey
-            }
-            if (Test-RegKey $subKey) {
-                Write-Host "ECHEC restauration de $subKey : cle absente avant l'essai mais encore presente"
+            $remainingValues = Get-RegValueMap $subKey
+            if ($remainingValues.Count -gt 0) {
+                Write-Host "ECHEC restauration de $subKey : valeurs restantes sans export d'avant essai"
                 $script:echecs++
             }
         }
