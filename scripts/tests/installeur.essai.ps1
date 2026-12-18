@@ -4,6 +4,7 @@
 # puis desinstalle et verifie qu'il ne reste ni fichier ni cle creee par l'essai (registre HKCU).
 # Refuse de s'executer si une installation ou des cles Utsushi existent deja, ou si Utsushi tourne.
 # Les donnees locales de l'utilisateur (%LOCALAPPDATA%\Utsushi) ne sont jamais modifiees ; leur contenu est compare.
+# En local, scripts/verify.ps1 ne lance cet essai que si UTSUSHI_ESSAI_INSTALLEUR=1 ; la CI le lance toujours.
 
 [CmdletBinding()]
 param(
@@ -88,6 +89,11 @@ function Test-RegKeyEmpty([string]$SubKey) {
     if ($null -eq $k) { return $true }
     try { return (($k.ValueCount -eq 0) -and ($k.SubKeyCount -eq 0)) } finally { $k.Close() }
 }
+function Test-RegKeyNoValues([string]$SubKey) {
+    $k = $HKCU.OpenSubKey($SubKey)
+    if ($null -eq $k) { return $true }
+    try { return ($k.ValueCount -eq 0) } finally { $k.Close() }
+}
 function Snapshot-RegKey([string]$SubKey) {
     $k = $HKCU.OpenSubKey($SubKey)
     if ($null -eq $k) { return '<absent>' }
@@ -102,6 +108,28 @@ function Snapshot-RegKey([string]$SubKey) {
         $lines.Add("SUBKEYS|" + (@($k.GetSubKeyNames() | Sort-Object) -join ','))
         return ($lines -join "`n")
     } finally { $k.Close() }
+}
+function Get-RegTreeModel([string]$SubKey) {
+    $k = $HKCU.OpenSubKey($SubKey)
+    if ($null -eq $k) { return [pscustomobject][ordered]@{ exists = $false } }
+    try {
+        $values = New-Object System.Collections.ArrayList
+        foreach ($name in @($k.GetValueNames() | Sort-Object)) {
+            $kind = $k.GetValueKind($name).ToString()
+            $value = $k.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $data = if ($null -eq $value) { $null } elseif ($value -is [byte[]]) { [Convert]::ToBase64String($value) } else { [string]$value }
+            [void]$values.Add([pscustomobject][ordered]@{ name = $name; kind = $kind; data = $data })
+        }
+        $subkeys = New-Object System.Collections.ArrayList
+        foreach ($sub in @($k.GetSubKeyNames() | Sort-Object)) {
+            $child = Get-RegTreeModel "$SubKey\$sub"
+            [void]$subkeys.Add([pscustomobject][ordered]@{ name = $sub; tree = $child })
+        }
+        return [pscustomobject][ordered]@{ exists = $true; values = @($values); subkeys = @($subkeys) }
+    } finally { $k.Close() }
+}
+function Snapshot-RegTree([string]$SubKey) {
+    return ((Get-RegTreeModel $SubKey) | ConvertTo-Json -Depth 100 -Compress)
 }
 function Get-MergedExtensionDefault([string]$Ext) {
     $k = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey(".$Ext")
@@ -143,7 +171,11 @@ function Remove-RegValueIfPresent([string]$SubKey, [string]$Name) {
 }
 function Start-Setup([string]$Setup, [string[]]$ExtraArgs = @()) {
     $argList = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + $ExtraArgs
-    $p = Start-Process -FilePath $Setup -ArgumentList $argList -Wait -PassThru
+    $p = Start-Process -FilePath $Setup -ArgumentList $argList -PassThru
+    if (-not $p.WaitForExit(120000)) {
+        try { $p.Kill() } catch { }
+        throw "Delai depasse (120 s) pour l'installeur $Setup"
+    }
     return $p.ExitCode
 }
 function Invoke-Uninstall {
@@ -181,7 +213,10 @@ if (Test-Path -LiteralPath $InstallDir) {
 if (Test-Path -LiteralPath $ShortcutPath) {
     throw "Raccourci Utsushi existant detecte : $ShortcutPath ; essai refuse sans rien modifier."
 }
-if (Get-Process -Name 'utsushi', 'utsushi-decode', 'utsushi-analyze-child', 'utsushi-audio' -ErrorAction SilentlyContinue) {
+$runningFromInstallDir = @(Get-Process -Name 'utsushi', 'utsushi-decode', 'utsushi-analyze-child', 'utsushi-audio' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+})
+if ($runningFromInstallDir.Count -gt 0) {
     throw 'Un processus Utsushi tourne ; essai refuse sans rien modifier.'
 }
 foreach ($ext in $Extensions) {
@@ -203,33 +238,15 @@ if ($null -ne (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) {
 }
 if (Test-RegKey $UninstallKey) { throw 'Entree de desinstallation Utsushi deja presente ; essai refuse sans rien modifier.' }
 if ((Find-OurUninstallKeys).Count -gt 0) { throw 'Une entree de desinstallation Utsushi existe deja ; essai refuse sans rien modifier.' }
+$fakeOtherKey = 'Software\Classes\ZZ-TEST-Autre.Media'
+$fakeOtherValue = 'ZZ-TEST-Autre.Media'
+if (Test-RegKey $fakeOtherKey) { throw 'Cle de test ZZ-TEST-Autre.Media deja presente ; nettoyer avant.' }
 
 foreach ($exe in @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe')) {
     if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $exe) -PathType Leaf)) {
         throw "Executable livrable manquant : $(Join-Path $ReleaseDir $exe) (lancer cargo build --workspace --release --locked)."
     }
 }
-
-$preExtKeyExists = @{}
-$preOpenWithExists = @{}
-$preExtSnapshot = @{}
-$preOpenWithSnapshot = @{}
-$preExtDefault = @{}
-foreach ($ext in $Extensions) {
-    $preExtKeyExists[$ext] = Test-RegKey "Software\Classes\.$ext"
-    $preOpenWithExists[$ext] = Test-RegKey "Software\Classes\.$ext\OpenWithProgids"
-    $preExtSnapshot[$ext] = Snapshot-RegKey "Software\Classes\.$ext"
-    $preOpenWithSnapshot[$ext] = Snapshot-RegKey "Software\Classes\.$ext\OpenWithProgids"
-    $preExtDefault[$ext] = Get-RegValue "Software\Classes\.$ext" ''
-}
-$preUserChoice = Get-UserChoiceSnapshot
-$preDefaults = @{}
-foreach ($ext in $Extensions) { $preDefaults[$ext] = Get-MergedExtensionDefault $ext }
-$preData = Snapshot-DataDir
-$preShortcut = Test-Path -LiteralPath $ShortcutPath
-$fakeOtherKey = 'Software\Classes\ZZ-TEST-Autre.Media'
-$fakeOtherValue = 'ZZ-TEST-Autre.Media'
-if (Test-RegKey $fakeOtherKey) { throw 'Cle de test ZZ-TEST-Autre.Media deja presente ; nettoyer avant.' }
 
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("ZZ-TEST-installeur-" + [Guid]::NewGuid().ToString('N'))
 $tmpOut = Join-Path $tmpRoot 'out'
@@ -238,8 +255,71 @@ $tmpLicenses = Join-Path $tmpRoot 'THIRD-PARTY-LICENSES'
 Set-Content -LiteralPath $tmpLicenses -Value 'ZZ-TEST-THIRD-PARTY-LICENSES' -NoNewline
 $installed = $false
 $fakeOtherValueCreated = $false
+$actualPreCaptured = @{}
+$actualPreExtExists = @{}
+$actualPreExtSnapshot = @{}
+$actualPreBackup = @{}
+$fixtureCreatedExt = @{}
+$fixtureCreatedOpenWith = @{}
+$preInstallSnapshot = @{}
+$preExtDefault = @{}
+$preUserChoice = $null
+$preDefaults = @{}
+$preData = $null
+$preShortcut = $false
+$emptyPreExtensions = @()
 
 try {
+    # ---- Sauvegarde complete de l'etat reel avant toute modification, puis fixtures ----
+    foreach ($ext in $Extensions) {
+        $subKey = "Software\Classes\.$ext"
+        $actualPreExtExists[$ext] = Test-RegKey $subKey
+        $actualPreExtSnapshot[$ext] = Snapshot-RegTree $subKey
+        if ($actualPreExtExists[$ext]) {
+            $backup = Join-Path $tmpRoot "avant-$ext.reg"
+            & reg.exe export "HKCU\$subKey" $backup /y | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $backup -PathType Leaf)) {
+                throw "Sauvegarde reg export impossible pour $subKey (code $LASTEXITCODE)"
+            }
+            $actualPreBackup[$ext] = $backup
+        }
+        $actualPreCaptured[$ext] = $true
+    }
+    # Fixture : cle .ext et OpenWithProgids preexistantes, vides si absentes (cas GIVEN dedie).
+    foreach ($ext in $Extensions) {
+        if (-not (Test-RegKey "Software\Classes\.$ext")) {
+            $k = $HKCU.CreateSubKey("Software\Classes\.$ext")
+            $k.Close()
+            $fixtureCreatedExt[$ext] = $true
+        } else { $fixtureCreatedExt[$ext] = $false }
+        if (-not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids")) {
+            $k = $HKCU.CreateSubKey("Software\Classes\.$ext\OpenWithProgids")
+            $k.Close()
+            $fixtureCreatedOpenWith[$ext] = $true
+        } else { $fixtureCreatedOpenWith[$ext] = $false }
+    }
+    # L4-7 : faux autre lecteur cree AVANT l'installation et l'instantane complet.
+    $reg = $HKCU.CreateSubKey('Software\Classes\.mp4\OpenWithProgids')
+    try {
+        $reg.SetValue($fakeOtherValue, '', [Microsoft.Win32.RegistryValueKind]::String)
+        $fakeOtherValueCreated = $true
+    } finally { $reg.Close() }
+    $reg2 = $HKCU.CreateSubKey($fakeOtherKey)
+    try { $reg2.SetValue('', 'ZZ-TEST') } finally { $reg2.Close() }
+
+    # Instantane complet recursif de chaque cle .ext AVANT l'installation.
+    foreach ($ext in $Extensions) {
+        $preInstallSnapshot[$ext] = Snapshot-RegTree "Software\Classes\.$ext"
+        $preExtDefault[$ext] = Get-RegValue "Software\Classes\.$ext" ''
+        if ((Test-RegKeyNoValues "Software\Classes\.$ext") -and (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
+            $emptyPreExtensions += $ext
+        }
+    }
+    $preUserChoice = Get-UserChoiceSnapshot
+    foreach ($ext in $Extensions) { $preDefaults[$ext] = Get-MergedExtensionDefault $ext }
+    $preData = Snapshot-DataDir
+    $preShortcut = Test-Path -LiteralPath $ShortcutPath
+
     # ---- Controles statiques du script Inno ----
     $iss = Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw
     Verifier 'L4-1 script Inno : PrivilegesRequired=lowest' ($iss -match '(?m)^PrivilegesRequired=lowest\s*$')
@@ -247,6 +327,9 @@ try {
     Verifier 'L4-1 script Inno : registre HKCU uniquement (aucun HKLM)' (($roots -join ',') -eq 'HKCU')
     Verifier 'L4-1 script Inno : aucune modification d''ACL (PR a sans S-1-15-2-1)' (-not ($iss -match 'Permissions:') -and -not ($iss -match 'S-1-15-2-1') -and -not ($iss -match 'icacls'))
     Verifier 'L4-3 script Inno : aucun appel SetAppAsDefault ni ecriture UserChoice' (-not ($iss -match 'SetAppAsDefault') -and -not ($iss -match 'UserChoice\\') -and -not ($iss -match '\[Run\]') -and -not ($iss -match 'Download'))
+    $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
+    Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
+    Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids preexistantes vides presentes avant installation' ($emptyPreExtensions.Count -gt 0)
 
     # ---- Compilation de l'installeur ----
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
@@ -354,17 +437,6 @@ try {
     }
     Verifier 'L4-3 association par defaut inchangee apres installation' $defaultsOk
 
-    # ---- L4-7 : modifications voisines d'un autre lecteur, a conserver a la desinstallation ----
-    if ($installed) {
-        $reg = $HKCU.CreateSubKey("Software\Classes\.mp4\OpenWithProgids")
-        try {
-            $reg.SetValue($fakeOtherValue, '', [Microsoft.Win32.RegistryValueKind]::String)
-            $fakeOtherValueCreated = $true
-        } finally { $reg.Close() }
-        $reg2 = $HKCU.CreateSubKey($fakeOtherKey)
-        try { $reg2.SetValue('', 'ZZ-TEST') } finally { $reg2.Close() }
-    }
-
     # ---- Desinstallation ----
     $ucode = Invoke-Uninstall
     $installed = Test-Path -LiteralPath $InstallDir
@@ -377,38 +449,24 @@ try {
     }
     if (Test-RegKey 'Software\Utsushi') { $keysGone = $false }
     if ($null -ne (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) { $keysGone = $false }
-    Verifier 'L4-2 toutes les cles et valeurs creees par l''installeur sont retirees' $keysGone
+    Verifier 'L4-2 toutes les cles et valeurs propres a Utsushi sont retirees' $keysGone
     Verifier 'L4-7 valeur d''un autre lecteur conservee dans OpenWithProgids' ((Get-RegValue 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue) -eq '')
     Verifier 'L4-7 cle voisine d''une autre application intacte' ((Get-RegValue $fakeOtherKey '') -eq 'ZZ-TEST')
     Verifier 'L4-7 aucune valeur Utsushi restante dans les cles OpenWithProgids' (-not (@(Get-RegValueNames 'Software\Classes\.mp4\OpenWithProgids') | Where-Object { $_ -like 'Utsushi.Media.*' } | Select-Object -First 1))
-    $preexistingPreserved = $true
+    $snapshotOk = $true
     foreach ($ext in $Extensions) {
-        if ($preExtKeyExists[$ext]) {
-            if ($preOpenWithExists[$ext]) {
-                $now = Snapshot-RegKey "Software\Classes\.$ext\OpenWithProgids"
-                $beforeLines = @($preOpenWithSnapshot[$ext] -split "`n")
-                $nowLines = @($now -split "`n")
-                foreach ($line in $beforeLines) {
-                    if (($line -notmatch '^SUBKEYS\|') -and ($nowLines -notcontains $line)) { $preexistingPreserved = $false }
-                }
-            }
-            if ((Get-RegValue "Software\Classes\.$ext" '') -ne $preExtDefault[$ext]) { $preexistingPreserved = $false }
+        if ((Snapshot-RegTree "Software\Classes\.$ext") -ne $preInstallSnapshot[$ext]) { $snapshotOk = $false }
+    }
+    Verifier 'L4-2/L4-7 instantane complet recursif de chaque cle .ext identique apres desinstallation' $snapshotOk
+    $emptyStill = $true
+    foreach ($ext in $emptyPreExtensions) {
+        if (-not (Test-RegKey "Software\Classes\.$ext") -or -not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -or -not (Test-RegKeyNoValues "Software\Classes\.$ext") -or -not (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
+            $emptyStill = $false
         }
     }
-    Verifier 'L4-7 valeurs et sous-cles d''extension preexistants conserves' $preexistingPreserved
+    Verifier 'L4-2 cles .ext et OpenWithProgids preexistantes vides toujours presentes et vides apres desinstallation' (($emptyPreExtensions.Count -gt 0) -and $emptyStill)
     Verifier 'L4-3 UserChoice et association par defaut inchangees apres desinstallation' (((Get-UserChoiceSnapshot) -eq $preUserChoice) -and (@($Extensions | Where-Object { (Get-MergedExtensionDefault $_) -ne $preDefaults[$_] }).Count -eq 0))
     Verifier 'L4-2 donnees locales %LOCALAPPDATA%\Utsushi conservees et inchangees' ((Snapshot-DataDir) -eq $preData)
-
-    # Nettoyer la valeur et la cle de test d'un autre lecteur avant le cycle de reinstallation.
-    Remove-RegValueIfPresent 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue
-    $fakeOtherValueCreated = $false
-    Remove-RegTree $fakeOtherKey
-    if ((-not $preOpenWithExists['mp4']) -and (Test-RegKey 'Software\Classes\.mp4\OpenWithProgids') -and (Test-RegKeyEmpty 'Software\Classes\.mp4\OpenWithProgids')) {
-        Remove-RegTree 'Software\Classes\.mp4\OpenWithProgids'
-    }
-    if ((-not $preExtKeyExists['mp4']) -and (Test-RegKey 'Software\Classes\.mp4') -and (Test-RegKeyEmpty 'Software\Classes\.mp4')) {
-        Remove-RegTree 'Software\Classes\.mp4'
-    }
 
     # ---- Reinstallation : une seule entree, pas de doublon, puis desinstallation propre ----
     $code2 = Start-Setup $setup
@@ -416,20 +474,21 @@ try {
     Verifier 'L4-2 reinstallation reussit sans doublon dans le registre' (($code2 -eq 0) -and $installed2 -and ((Find-OurUninstallKeys).Count -eq 1) -and (Test-RegKey 'Software\Classes\Utsushi.Media.mp4'))
     $ucode2 = Invoke-Uninstall
     $installed3 = Test-Path -LiteralPath $InstallDir
-    $cleanKeys = $true
+    $cleanSnapshot = $true
     foreach ($ext in $Extensions) {
-        if ($preExtKeyExists[$ext]) {
-            if ((Snapshot-RegKey "Software\Classes\.$ext") -ne $preExtSnapshot[$ext]) { $cleanKeys = $false }
-            if ((Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -ne $preOpenWithExists[$ext]) { $cleanKeys = $false }
-        } elseif (Test-RegKey "Software\Classes\.$ext") {
-            $cleanKeys = $false
+        if ((Snapshot-RegTree "Software\Classes\.$ext") -ne $preInstallSnapshot[$ext]) { $cleanSnapshot = $false }
+    }
+    $cleanEmptyStill = $true
+    foreach ($ext in $emptyPreExtensions) {
+        if (-not (Test-RegKey "Software\Classes\.$ext") -or -not (Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -or -not (Test-RegKeyNoValues "Software\Classes\.$ext") -or -not (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
+            $cleanEmptyStill = $false
         }
     }
-    $cleanAgain = ($ucode2 -eq 0) -and (-not $installed3) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and (-not (Test-RegKey 'Software\Utsushi')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and $cleanKeys
+    $cleanAgain = ($ucode2 -eq 0) -and (-not $installed3) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and (-not (Test-RegKey 'Software\Utsushi')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and $cleanSnapshot -and $cleanEmptyStill
     Verifier 'L4-2 deuxieme desinstallation : retour a l''etat propre' $cleanAgain
     Verifier 'L4-2 donnees locales toujours inchangees apres reinstallation et desinstallation' ((Snapshot-DataDir) -eq $preData)
 } finally {
-    # Nettoyage d'urgence : seulement les elements que l'essai a crees (preconditions verifiees au debut).
+    # Nettoyage d'urgence et restauration de l'etat reel d'avant l'essai.
     if (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe')) {
         try { Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null } catch { }
     }
@@ -439,14 +498,39 @@ try {
     }
     Remove-RegTree 'Software\Utsushi'
     Remove-RegValueIfPresent 'Software\RegisteredApplications' 'Utsushi'
-    if ($fakeOtherValueCreated) { Remove-RegValueIfPresent 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue }
+    if ($fakeOtherValueCreated) {
+        Remove-RegValueIfPresent 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue
+        $fakeOtherValueCreated = $false
+    }
     Remove-RegTree $fakeOtherKey
     foreach ($ext in $Extensions) {
-        if ((-not $preOpenWithExists[$ext]) -and (Test-RegKey "Software\Classes\.$ext\OpenWithProgids") -and (Test-RegKeyEmpty "Software\Classes\.$ext\OpenWithProgids")) {
-            Remove-RegTree "Software\Classes\.$ext\OpenWithProgids"
-        }
-        if ((-not $preExtKeyExists[$ext]) -and (Test-RegKey "Software\Classes\.$ext") -and (Test-RegKeyEmpty "Software\Classes\.$ext")) {
-            Remove-RegTree "Software\Classes\.$ext"
+        if (-not $actualPreCaptured[$ext]) { continue }
+        $subKey = "Software\Classes\.$ext"
+        $owKey = "$subKey\OpenWithProgids"
+        if ($actualPreExtExists[$ext]) {
+            if ((Snapshot-RegTree $subKey) -ne $actualPreExtSnapshot[$ext]) {
+                Remove-RegTree $subKey
+                $importCode = -1
+                if ($actualPreBackup.ContainsKey($ext)) {
+                    & reg.exe import $actualPreBackup[$ext] | Out-Null
+                    $importCode = $LASTEXITCODE
+                }
+                if ($importCode -ne 0 -or (Snapshot-RegTree $subKey) -ne $actualPreExtSnapshot[$ext]) {
+                    Write-Host "ECHEC restauration de $subKey depuis la sauvegarde (code $importCode)"
+                    $script:echecs++
+                }
+            }
+        } else {
+            if ($fixtureCreatedOpenWith[$ext] -and (Test-RegKey $owKey) -and (Test-RegKeyEmpty $owKey)) {
+                Remove-RegTree $owKey
+            }
+            if ($fixtureCreatedExt[$ext] -and (Test-RegKey $subKey) -and (Test-RegKeyEmpty $subKey)) {
+                Remove-RegTree $subKey
+            }
+            if (Test-RegKey $subKey) {
+                Write-Host "ECHEC restauration de $subKey : cle absente avant l'essai mais encore presente"
+                $script:echecs++
+            }
         }
     }
     if (Test-Path -LiteralPath $InstallDir) {

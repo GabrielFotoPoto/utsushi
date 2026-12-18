@@ -84,10 +84,10 @@ Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi\DefaultIcon"; ValueType:
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\utsushi.exe"" -- ""%1"""; Flags: uninsdeletekey
 
 ; Candidat « Ouvrir avec » additif, sans toucher au defaut ni a UserChoice.
-Root: HKCU; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mp4"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\Classes\.mov\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mov"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\Classes\.mkv\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mkv"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\Classes\.avi\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.avi"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mp4"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.mov\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mov"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.mkv\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.mkv"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.avi\OpenWithProgids"; ValueType: string; ValueName: "Utsushi.Media.avi"; ValueData: ""; Flags: uninsdeletevalue
 
 ; Capacites pour les applications par defaut (candidat seulement, choix par l'utilisateur).
 Root: HKCU; Subkey: "Software\Utsushi\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Utsushi"; Flags: uninsdeletekey
@@ -107,16 +107,9 @@ begin
   SHChangeNotify($08000000, $1000, 0, 0);
 end;
 
-procedure CleanEmptyAssociationKeys;
+procedure CleanEmptyUtsushiKeys;
 begin
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mp4\OpenWithProgids');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mov\OpenWithProgids');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mkv\OpenWithProgids');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.avi\OpenWithProgids');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mp4');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mov');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.mkv');
-  RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\.avi');
+  // Uniquement les cles privees d'Utsushi : jamais .ext ni OpenWithProgids, meme vides.
   RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities\FileAssociations');
   RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities');
   RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi');
@@ -131,7 +124,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then begin
-    CleanEmptyAssociationKeys;
+    CleanEmptyUtsushiKeys;
     NotifyAssociations;
   end;
 end;
