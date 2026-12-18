@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.1.0] - 2026-12-18
+
+Première version finale d'Utsushi pour Windows 11 (64 bits), binaire non signé, Windows 10 non testé. Elle publie **sans aucune modification de code** la pré-version `0.1.0-rc.2` (diff des fichiers `.rs` entre `v0.1.0-rc.2` et ce commit : vide), que l'utilisateur a essayée sans anomalie. Seuls changent le numéro de version (espace de travail, `Cargo.lock`, `fuzz`, `spikes`), la notice `docs/PREVERSION-WINDOWS.md` (nom du zip, texte « version » au lieu de « pré-version de test ») et l'état du README. Le détail des fonctions, des limites connues et du « non vérifié » reste dans les sections `0.1.0-rc.2` et `0.1.0-rc.1` ci-dessous. Limites inchangées : binaire non signé (avertissement SmartScreen au premier lancement), construction non reproductible bit à bit sur `utsushi.exe`, essai sur Windows 11 vierge et SmartScreen non couverts par la CI.
+
 ### Modifié
 
 - Workflow de release (`.github/workflows/release.yml`) : il accepte désormais un tag de version finale `vX.Y.Z` en plus de `vX.Y.Z-rc.N` (déclencheur `v*.*.*`, validation du motif `^vX.Y.Z(-rc.N)?$`, sensible à la casse (`-cnotmatch` en PowerShell, comme le contrôle bash), dans les jobs `build` et `draft-release`). La release reste toujours créée en brouillon ; l'option `--prerelease` n'est posée que pour un tag `-rc.N`, et les notes générées disent « version finale » ou « pré-version de test » selon le cas. Les contrôles P5 (SHA du tag sur `main`, CI verte sur ce SHA, dépôt officiel) et P10 (empreintes avant attestation et avant brouillon) sont inchangés, tout comme les droits des jobs. Le motif de tag a été vérifié en local (PowerShell et bash : `v0.1.0` et `v0.1.0-rc.3` acceptés, `v0.1.0-beta`, `v0.1`, `v01.0.0x`, `V0.1.0` refusés). **Non vérifié** : un run réel du workflow sur un tag de version finale (premier essai à la publication de `v0.1.0`).
