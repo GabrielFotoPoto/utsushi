@@ -503,9 +503,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             start_us,
             paused,
             Arc::new(StopGate::new()),
+            100,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_parts_with_stop(
         child: A,
         ring: R,
@@ -514,6 +516,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         start_us: i64,
         paused: bool,
         stop_gate: Arc<StopGate>,
+        initial_volume: i32,
     ) -> Self {
         Self {
             child,
@@ -537,7 +540,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             scratch: Vec::new(),
             blocks_received: 0,
             output_state: AudioOutputState::Pending,
-            volume: 100,
+            volume: initial_volume.clamp(0, 100),
             clock_anchor: None,
             pending_clock_pts: None,
             resampler_first_pts: None,
@@ -1155,6 +1158,19 @@ impl AudioThread {
         start_us: i64,
         paused: bool,
     ) -> Result<Self, ErrorKind> {
+        Self::spawn_with_volume(supervisor, audio_exe, timeouts, file, start_us, paused, 100)
+    }
+
+    /// Comme [`Self::spawn`], en fixant le volume initial du pipeline avant le premier bloc PCM.
+    pub fn spawn_with_volume(
+        supervisor: Arc<Supervisor>,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+        volume: i32,
+    ) -> Result<Self, ErrorKind> {
         let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
         let stop_gate = Arc::new(StopGate::new());
         let output_stop = Arc::clone(&stop_gate);
@@ -1165,6 +1181,7 @@ impl AudioThread {
             stop_gate,
             Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
             move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+            volume,
         )
     }
 
@@ -1206,6 +1223,7 @@ impl AudioThread {
             stop_gate,
             Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
             move || wrap_starter(real_starter),
+            100,
         )
     }
 
@@ -1230,6 +1248,7 @@ impl AudioThread {
             stop_gate,
             Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
             move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+            100,
             |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure")),
         )
     }
@@ -1243,6 +1262,25 @@ impl AudioThread {
         file: File,
         start_us: i64,
         paused: bool,
+    ) -> Result<Self, ErrorKind>
+    where
+        A: AudioPeer + Send + 'static,
+        R: AudioRing + Send + 'static,
+        O: AudioOutput + 'static,
+    {
+        Self::spawn_from_parts_with_volume(child, ring, expected_handle, open_output, file, start_us, paused, 100)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_from_parts_with_volume<A, R, O>(
+        child: A,
+        ring: R,
+        expected_handle: u64,
+        open_output: fn() -> Result<O, AudioOutputError>,
+        file: File,
+        start_us: i64,
+        paused: bool,
+        volume: i32,
     ) -> Result<Self, ErrorKind>
     where
         A: AudioPeer + Send + 'static,
@@ -1269,6 +1307,7 @@ impl AudioThread {
                     start_us,
                     paused,
                     Arc::clone(&thread_stop),
+                    volume,
                 );
                 run_audio_thread(pipeline, &file, &cmd_rx, &notice_tx, &thread_stop, &thread_telemetry);
                 drop(file);
@@ -1294,7 +1333,7 @@ impl AudioThread {
         F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
     {
         let stop_gate = Arc::new(StopGate::new());
-        Self::spawn_inner(file, start_us, paused, stop_gate, Box::new(open_output), starter)
+        Self::spawn_inner(file, start_us, paused, stop_gate, Box::new(open_output), starter, 100)
     }
 
     fn spawn_inner<A, R, O, F>(
@@ -1304,6 +1343,7 @@ impl AudioThread {
         stop_gate: Arc<StopGate>,
         open_output: OpenOutputFn<O>,
         starter: F,
+        initial_volume: i32,
     ) -> Result<Self, ErrorKind>
     where
         A: AudioPeer + Send + 'static,
@@ -1311,9 +1351,19 @@ impl AudioThread {
         O: AudioOutput + 'static,
         F: FnOnce() -> Result<(A, R, u64), ErrorKind> + Send + 'static,
     {
-        Self::spawn_inner_with_reopen(file, start_us, paused, stop_gate, open_output, starter, reopen_audio_file)
+        Self::spawn_inner_with_reopen(
+            file,
+            start_us,
+            paused,
+            stop_gate,
+            open_output,
+            starter,
+            initial_volume,
+            reopen_audio_file,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inner_with_reopen<A, R, O, F, G>(
         file: File,
         start_us: i64,
@@ -1321,6 +1371,7 @@ impl AudioThread {
         stop_gate: Arc<StopGate>,
         open_output: OpenOutputFn<O>,
         starter: F,
+        initial_volume: i32,
         reopen: G,
     ) -> Result<Self, ErrorKind>
     where
@@ -1388,6 +1439,7 @@ impl AudioThread {
                         start_us,
                         paused,
                         Arc::clone(&thread_stop),
+                        initial_volume,
                     );
                     run_audio_thread(pipeline, &file, &cmd_rx, &notice_tx, &thread_stop, &thread_telemetry);
                 }
@@ -2157,6 +2209,7 @@ mod tests {
                     })
                 }),
                 move || Ok((peer, MockRing::new(), 42)),
+                100,
             )
             .expect("spawn cas 1");
             // Empile un Seek avant que `on_ring_init` ne termine : il devient `pending_seek` ou reste en file.
@@ -2232,6 +2285,7 @@ mod tests {
                 0,
                 false,
                 Arc::clone(&stop_gate),
+                100,
             );
             // Enregistre un `pending_seek` avant `AudioRingInit`.
             pipeline.seek(456_000).expect("pending seek");
@@ -2371,6 +2425,7 @@ mod tests {
                 0,
                 true,
                 Arc::clone(&stop_gate),
+                100,
             );
             // Initialise `ring_ready` + `output` (en pause) avant la course.
             let _ = pipeline.poll(&file);
@@ -2508,6 +2563,7 @@ mod tests {
                 })
             }),
             move || Ok((peer, MockRing::new(), 42)),
+            100,
         )
         .expect("spawn slow send");
         let finished = driver.finished_flag();
@@ -2674,6 +2730,7 @@ mod tests {
                     Ok(CountedOutput { target, entered_tx: out_tx_slot.take(), counter: Arc::clone(&out_counter) })
                 }),
                 move || Ok((peer, MockRing::new(), 42)),
+                100,
             )
             .expect("spawn target op");
             let finished = driver.finished_flag();
@@ -2777,6 +2834,7 @@ mod tests {
                 })
             }),
             move || Ok((peer, MockRing::new(), 42)),
+            100,
         )
         .expect("spawn slow open_output");
         let finished = driver.finished_flag();
@@ -2911,6 +2969,7 @@ mod tests {
                     })
                 }),
                 move || Ok((peer, MockRing::new(), 42)),
+                100,
             )
             .expect("spawn fuzz");
             let finished = driver.finished_flag();
@@ -3069,6 +3128,7 @@ mod tests {
             0,
             false,
             Arc::clone(&stop_gate),
+            100,
         );
 
         let file = dummy_file();
@@ -3369,9 +3429,15 @@ mod tests {
         let open_tracing_output: OpenOutputFn<TracingOutput> =
             Box::new(move || Ok(TracingOutput { log: Arc::clone(&log_for_output) }));
         let stop_gate = Arc::new(StopGate::new());
-        let mut driver = AudioThread::spawn_inner(dummy_file(), 0, true, stop_gate, open_tracing_output, move || {
-            Ok((peer, MockRing::new(), 42))
-        })
+        let mut driver = AudioThread::spawn_inner(
+            dummy_file(),
+            0,
+            true,
+            stop_gate,
+            open_tracing_output,
+            move || Ok((peer, MockRing::new(), 42)),
+            100,
+        )
         .expect("spawn AudioThread");
 
         // Attend que la sortie soit ouverte (en pause) et que le fil audio soit bloque dans poll(),
@@ -3445,6 +3511,14 @@ mod tests {
         events: impl IntoIterator<Item = ChildEvent>,
         captured: &Arc<Mutex<Vec<f32>>>,
     ) -> AudioPipeline<MockAudioPeer, MockRing, RecordingOutput> {
+        recording_pipeline_with_volume(events, captured, 100)
+    }
+
+    fn recording_pipeline_with_volume(
+        events: impl IntoIterator<Item = ChildEvent>,
+        captured: &Arc<Mutex<Vec<f32>>>,
+        volume: i32,
+    ) -> AudioPipeline<MockAudioPeer, MockRing, RecordingOutput> {
         let peer = MockAudioPeer::new(events);
         let samples = Arc::clone(captured);
         AudioPipeline::from_parts_with_stop(
@@ -3455,6 +3529,7 @@ mod tests {
             0,
             false,
             Arc::new(StopGate::new()),
+            volume,
         )
     }
 
@@ -3488,6 +3563,17 @@ mod tests {
         let samples = captured.lock().expect("samples").clone();
         assert_eq!(samples.len(), 64 * 2);
         assert!(samples.iter().all(|s| *s == 0.25), "borne haute à 100 %");
+    }
+
+    #[test]
+    fn given_restored_volume_when_first_block_played_then_samples_start_at_that_volume() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = recording_pipeline_with_volume([ring_init(1), block_ready(1, 0, 64, 0)], &captured, 40);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        let samples = captured.lock().expect("samples").clone();
+        assert_eq!(samples.len(), 64 * 2);
+        assert!(samples.iter().all(|s| (*s - 0.1).abs() < 1e-6), "40 % de 0.25 dès le premier bloc : {samples:?}");
     }
 
     #[test]

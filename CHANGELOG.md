@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Lecture vidéo
+
+- Volume conservé d'une ouverture à l'autre (préférences v2, clé `volume` de 0 à 100, défaut 100) : `Store::remember_volume` et `Data::remember_volume` l'écrivent s'il a changé, après 500 ms sans changement ou à la fermeture, sans écriture à chaque cran ; le muet n'est jamais enregistré et le volume restauré n'est jamais coupé ; un volume absent (ancien fichier), hors bornes (`-5` -> 0, `250` -> 100) ou corrompu prend une valeur valable sans refuser les préférences ; en mode privé, il vaut pour la session seulement, comme les autres réglages. Au démarrage, le volume est restauré dans la barre, l'OSD (si différent de 100), le modèle et le pipeline audio avant le premier bloc PCM, sans passage par 100 %. Tests : `crates/utsushi-store/tests/volume.rs` (persistance, fichier ancien/hostile, écriture sobre, mode privé, fichier refusé), `crates/utsushi-app/tests/volume.rs` (Data, mode privé, absence de dossier), modèle (`restore_volume`, muet non conservé), audio (premier bloc mis à l'échelle), interface (barres normale et plein écran), `app` (OSD de démarrage, délai d'écriture) et `tests/donnees.rs` (volume conservé sans muet). Aucune dépendance nouvelle.
+
 ## [0.1.0-rc.1] - 2026-12-18
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
