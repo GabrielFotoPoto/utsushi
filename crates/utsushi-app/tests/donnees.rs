@@ -226,6 +226,21 @@ fn given_no_data_folder_when_a_file_is_played_then_the_player_starts_in_private_
     assert_eq!(std::fs::read_dir(&env.root).expect("dossier").count(), before, "rien d'écrit à côté non plus");
 }
 
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_saved_volume_when_the_player_plays_and_closes_then_preferences_keep_it_without_muted() {
+    let env = Env::new("volume");
+    env.put_prefs("version = 2\nvolume = 40\n");
+    env.session(4);
+    let text = String::from_utf8(env.read("preferences.toml")).expect("texte");
+    assert!(text.contains("volume = 40\n"), "volume mémorisé conservé : {text}");
+    assert!(!text.contains("muted"), "aucun état muet écrit : {text}");
+    env.session(3);
+    let again = String::from_utf8(env.read("preferences.toml")).expect("texte");
+    assert!(again.contains("volume = 40\n"), "toujours 40 après réouverture : {again}");
+    assert!(!again.contains("muted"), "{again}");
+}
+
 // --- Sous-lot 2.7 : dossiers exclus (C92, C102) ---
 
 impl Env {

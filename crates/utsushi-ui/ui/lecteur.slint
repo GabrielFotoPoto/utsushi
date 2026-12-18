@@ -44,6 +44,10 @@ export component MainWindow inherits Window {
     callback authorize-folder();
     in property <bool> playing: false;
     in property <bool> fullscreen: false;
+    // Volume courant et etat muet : la barre affiche le volume des l'ouverture (memorise dans les preferences).
+    in property <int> volume: 100;
+    in property <bool> muted: false;
+    out property <string> volume-text: root.muted ? Texts.osd("muted", 0) : Texts.osd("volume", root.volume);
     // Vue minimale (sous-lot 2.6, C90) : ni barre de commandes ni ligne d'etat, la video seule.
     in property <bool> minimal: false;
     in property <float> position-seconds: 0;
@@ -525,6 +529,12 @@ export component MainWindow inherits Window {
                         font-size: Theme.font-size;
                         accessible-role: none;
                     }
+                    Text {
+                        text: root.volume-text;
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        accessible-role: text;
+                    }
                     property <string> ab-badge: Texts.ab-state(root.marker-a-text, root.marker-b-text, root.marker-a-seconds >= 0, root.marker-b-seconds >= 0);
                     if ab-badge != "" : Text {
                         text: ab-badge;
@@ -596,6 +606,9 @@ export component BarWindow inherits Window {
     background: Theme.surface;
 
     in property <bool> playing: false;
+    in property <int> volume: 100;
+    in property <bool> muted: false;
+    out property <string> volume-text: root.muted ? Texts.osd("muted", 0) : Texts.osd("volume", root.volume);
     in property <float> position-seconds: 0;
     in property <float> duration-seconds: 0;
     in property <string> position-text: "00:00";
@@ -666,6 +679,13 @@ export component BarWindow inherits Window {
                     vertical-alignment: center;
                     min-width: 4.5rem;
                     accessible-role: none;
+                }
+                Text {
+                    text: root.volume-text;
+                    color: Theme.text;
+                    font-size: Theme.font-size;
+                    vertical-alignment: center;
+                    accessible-role: text;
                 }
                 leave := Button {
                     name: "bar-exit-fullscreen";

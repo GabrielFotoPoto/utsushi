@@ -74,8 +74,8 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+O` | ouvrir un fichier |
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
-| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
-| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant (non conservé d'un lancement à l'autre) ; monter ou baisser le volume rétablit aussi le son |
+| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD et la barre affichent la valeur ; le volume est conservé d'un lancement à l'autre, écrit après un court délai ou à la fermeture). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
+| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant ; le muet n'est jamais conservé d'un lancement à l'autre, le volume mémorisé reste celui d'avant la coupure ; monter ou baisser le volume rétablit aussi le son |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |
@@ -122,7 +122,7 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
 
-À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 

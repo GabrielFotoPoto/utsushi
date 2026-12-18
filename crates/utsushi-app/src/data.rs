@@ -342,6 +342,17 @@ impl Data {
         self.store.as_mut().is_some_and(|store| store.remember_window(placement).unwrap_or(false))
     }
 
+    /// Retient le volume (0 à 100) pour la prochaine ouverture ; sans dossier de données ou en mode privé, la
+    /// valeur vaut pour la session seulement et rien n'est écrit. `true` : le fichier a été écrit.
+    pub fn remember_volume(&mut self, percent: i32) -> bool {
+        let volume = u8::try_from(percent.clamp(0, 100)).unwrap_or(100);
+        let Some(store) = &mut self.store else {
+            self.memory.volume = volume;
+            return false;
+        };
+        store.remember_volume(volume).unwrap_or(false)
+    }
+
     /// « Compris » : le message de première utilisation ne reviendra plus (le fichier de préférences est écrit).
     pub fn acknowledge_first_use(&mut self) -> Saved {
         self.with_store(|store| store.acknowledge_first_use().map_or(Saved::Failed, saved))
