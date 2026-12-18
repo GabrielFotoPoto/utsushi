@@ -22,6 +22,8 @@
 compile_error!("La feature `test-faults` est reservee aux tests (debug) et interdite en build release (CD8).");
 
 #[allow(unsafe_code)]
+mod acl_repair;
+#[allow(unsafe_code)]
 mod appcontainer;
 #[allow(unsafe_code)]
 mod appx;
@@ -37,6 +39,10 @@ mod launch;
 mod pipe;
 mod watchdog;
 
+pub use acl_repair::{
+    DELIVERABLE_EXES, RefusalReason, RepairError, RepairOutcome, repair_appcontainer_executables,
+    repair_appcontainer_executables_in,
+};
 pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
 pub use appx::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,

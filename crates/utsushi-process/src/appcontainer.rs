@@ -146,7 +146,7 @@ pub(crate) fn combine_dacl_checks(
     }
 }
 
-fn check_dacl_for_sid(dacl: *const ACL, sid: PSID) -> Result<bool, u32> {
+pub(crate) fn check_dacl_for_sid(dacl: *const ACL, sid: PSID) -> Result<bool, u32> {
     let trustee = TRUSTEE_W {
         TrusteeForm: TRUSTEE_IS_SID,
         TrusteeType: TRUSTEE_IS_UNKNOWN,
@@ -211,6 +211,49 @@ pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Res
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     verdict
+}
+
+/// Verifie en lecture seule si `exe` accorde `(RX)` a `ALL APPLICATION PACKAGES` (`S-1-15-2-1`).
+pub(crate) fn exe_readable_by_all_app_packages(exe: &Path) -> Result<bool, SpawnError> {
+    let wide_path = HSTRING::from(exe.as_os_str());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY : lecture seule de la DACL d'un fichier existant ; `sd` est libere par `LocalFree`.
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        )
+    };
+    if err.0 != 0 {
+        return Err(SpawnError::ExecutableAccessCheckFailed { code: Some(err.0 as i32) });
+    }
+    let mut all_app_packages = PSID::default();
+    // SAFETY : conversion de la chaine SDDL bien connue `S-1-15-2-1`.
+    let sid_res = unsafe { ConvertStringSidToSidW(w!("S-1-15-2-1"), &mut all_app_packages) };
+    let res = match sid_res {
+        Ok(()) => {
+            let check = check_dacl_for_sid(dacl, all_app_packages)
+                .map_err(|code| SpawnError::ExecutableAccessCheckFailed { code: Some(code as i32) });
+            // SAFETY : libere le SID alloue par `ConvertStringSidToSidW`.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(all_app_packages.0)));
+            }
+            check
+        }
+        Err(e) => Err(SpawnError::ExecutableAccessCheckFailed { code: Some(e.code().0) }),
+    };
+    // SAFETY : libere le descripteur alloue par `GetNamedSecurityInfoW`.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    res
 }
 
 /// Dossier `AC` nativement cree par Windows pour le profil AppContainer (`%LOCALAPPDATA%\Packages\<profil>\AC`).

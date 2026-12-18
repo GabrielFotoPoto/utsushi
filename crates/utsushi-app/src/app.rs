@@ -336,6 +336,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         current: RefCell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
+        sandbox_retry_path: RefCell::default(),
         opening: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -488,6 +489,8 @@ struct App {
     smtc: RefCell<Option<Smtc>>,
     /// Résultat du filtre d'exclusion pour le fichier affiché, calculé à l'ouverture (pas à chaque position).
     file_excluded: Cell<bool>,
+    /// Chemin du fichier en cours d'ouverture lors d'un echec `SandboxFolderUnreadable` (relance apres P1).
+    sandbox_retry_path: RefCell<Option<PathBuf>>,
 }
 
 /// `from_bar` : la touche vient de la barre du plein écran. Un menu ouvert dans la fenêtre principale ne bloque
@@ -515,6 +518,14 @@ impl App {
             move |name| {
                 if let Some(app) = with_app(&weak) {
                     app.on_action(&name);
+                }
+            }
+        });
+        self.main.on_authorize_folder({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with_app(&weak) {
+                    app.on_authorize_folder();
                 }
             }
         });
@@ -779,6 +790,8 @@ impl App {
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_path(&self, path: PathBuf) {
         self.main.set_audio_notice_id("".into());
+        self.main.set_sandbox_repair_error(0);
+        *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
@@ -934,6 +947,13 @@ impl App {
                     return;
                 }
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
+                let retry_path = if error.kind == utsushi_ui::ErrorKind::SandboxFolderUnreadable {
+                    self.opening.borrow().pending_path()
+                } else {
+                    None
+                };
+                *self.sandbox_retry_path.borrow_mut() = retry_path;
+                self.main.set_sandbox_repair_error(0);
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
@@ -959,6 +979,31 @@ impl App {
             }
         }
         self.apply(effects);
+    }
+
+    /// Reparation du confinement Windows demandee explicitement par l'utilisateur (lot pre-version, V2).
+    fn on_authorize_folder(&self) {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        let Some(dir) = exe_dir else {
+            self.main.set_sandbox_repair_error(2);
+            return;
+        };
+        match utsushi_process::repair_appcontainer_executables(&dir) {
+            Ok(_) => {
+                self.main.set_sandbox_repair_error(0);
+                if let Some(path) = self.sandbox_retry_path.borrow_mut().take() {
+                    self.open_path(path);
+                } else {
+                    self.on_action("dismiss-error");
+                }
+            }
+            Err(utsushi_process::RepairError::RefusedLocation(_)) => {
+                self.main.set_sandbox_repair_error(1);
+            }
+            Err(_) => {
+                self.main.set_sandbox_repair_error(2);
+            }
+        }
     }
 
     // --- Données locales (sous-lot 1.9) -----------------------------------------------------------------------------
@@ -1805,6 +1850,10 @@ impl Opening {
 
     fn accepts_failure(&self, serial: u32) -> bool {
         serial >= self.session_serial
+    }
+
+    fn pending_path(&self) -> Option<PathBuf> {
+        self.pending.as_ref().map(|(path, _)| path.clone())
     }
 
     fn close(&mut self, serial: u32) {
