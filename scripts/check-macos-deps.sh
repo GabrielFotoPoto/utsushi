@@ -13,11 +13,14 @@ graphe=$(cargo tree --workspace --locked --target aarch64-apple-darwin -e normal
 
 status=0
 for crate in $INTERDITES; do
-    if printf '%s\n' "$graphe" | grep -q "^$crate v"; then
-        echo "Echec : $crate entre dans le graphe macOS (cargo tree --target aarch64-apple-darwin -i $crate)." >&2
-        status=1
-    else
-        echo "ok : $crate absente du graphe macOS"
-    fi
+    rc=0
+    printf '%s\n' "$graphe" | grep -q "^$crate v" || rc=$?
+    case $rc in
+        0) echo "Echec : $crate entre dans le graphe macOS (cargo tree --target aarch64-apple-darwin -i $crate)." >&2
+           status=1 ;;
+        1) echo "ok : $crate absente du graphe macOS" ;;
+        *) echo "Echec : recherche de $crate impossible (grep, code $rc)." >&2
+           status=1 ;;
+    esac
 done
 exit $status
