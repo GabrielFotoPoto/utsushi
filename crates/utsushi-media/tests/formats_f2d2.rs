@@ -2238,6 +2238,7 @@ fn cf2d3_4_packet_ipc_emits_hello_and_credits_over_duplex_pipe() {
 #[test]
 #[ignore = "GPU D3D11 requis ; lancer en local"]
 fn cf2d3_3_given_packet_pipe_eof_without_eos_then_bridge_exits_without_corrupt_media() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use utsushi_media::decoder::Exit;
 
     let luid = default_luid();

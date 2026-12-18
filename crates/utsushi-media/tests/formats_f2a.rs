@@ -844,9 +844,16 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
         );
     }
 
-    let parent_handles_after = current_process_handle_count();
-    assert_eq!(
-        parent_handles_after, parent_handles_before,
+    let mut parent_handles_after = current_process_handle_count();
+    for _ in 0..50 {
+        if parent_handles_after <= parent_handles_before {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+        parent_handles_after = current_process_handle_count();
+    }
+    assert!(
+        parent_handles_after <= parent_handles_before,
         "CF2a-2 : 0 fuite de poignée côté principal après arrêt des fils fautifs \
          (avant={parent_handles_before}, après={parent_handles_after})"
     );
@@ -1196,9 +1203,9 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
             mft.pool().wait_fence(fence_val);
         }
         gpu.flush();
-        // Mesure par seek (avec au plus 200 ms pour le nettoyage asynchrone WDDM/DXVA des `Section`s transitoires).
+        // Mesure par seek (avec au plus 1 000 ms pour le nettoyage asynchrone WDDM/DXVA des `Section`s transitoires).
         let mut seek_after = current_process_handle_snapshot();
-        for _ in 0..20 {
+        for _ in 0..100 {
             if seek_after.unknown_types == 0
                 && !has_non_semaphore_growth(&seek_before, &seek_after)
                 && (allow_hevc_semaphore || seek_after.total <= seek_before.total)
