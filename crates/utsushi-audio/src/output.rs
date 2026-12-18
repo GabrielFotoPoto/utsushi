@@ -22,8 +22,7 @@ const QUEUE_MASK: usize = QUEUE_CAPACITY_SAMPLES - 1;
 /// Latence de sortie au-delà de laquelle la valeur du pilote est jugée fausse et ignorée (1 s).
 pub const MAX_OUTPUT_LATENCY_US: u64 = 1_000_000;
 
-const CLOCK_GENERATION_MASK: u64 = 0xFF;
-const CLOCK_FRAMES_MASK: u64 = (1_u64 << 36) - 1;
+const CLOCK_FRAMES_MASK: u64 = (1_u64 << 44) - 1;
 const CLOCK_LATENCY_MASK: u64 = (1_u64 << 20) - 1;
 
 #[derive(Debug)]
@@ -84,7 +83,9 @@ struct SpscPcmQueue {
     clear_target: AtomicUsize,
     /// Incrémentée à chaque vidage : un ancien rappel ne publie pas ses trames après un seek.
     clear_generation: AtomicU64,
-    /// Paire (génération, trames jouées, latence) publiée en un seul atome de 64 bits.
+    /// État complet de l'horloge (génération pleine, trames, latence), écrit sous ce verrou court.
+    clock: std::sync::Mutex<ClockState>,
+    /// Cache lisible sans verrou : paire (trames jouées, latence) atomique.
     clock_pair: AtomicU64,
     /// Barrière d'arrêt prioritaire partagée (le rappel WASAPI ne lit que le drapeau atomique, sans verrou).
     stop_gate: Arc<StopGate>,
@@ -95,6 +96,13 @@ struct SpscPcmQueue {
     pop_pause_after_write: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     publish_pause: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Default)]
+struct ClockState {
+    generation: u64,
+    frames_played: u64,
+    latency_us: u64,
 }
 
 // SAFETY : seul l'unique `SpscProducer` appelle `push_unchecked` et seul l'unique `SpscConsumer` appelle
@@ -116,6 +124,7 @@ impl SpscPcmQueue {
             write_idx: AtomicUsize::new(0),
             clear_target: AtomicUsize::new(0),
             clear_generation: AtomicU64::new(0),
+            clock: std::sync::Mutex::new(ClockState::default()),
             clock_pair: AtomicU64::new(0),
             stop_gate,
             underruns: AtomicU64::new(0),
@@ -159,40 +168,33 @@ impl SpscPcmQueue {
 
     /// Publie la paire (trames, latence) pour l'époque `generation`.
     ///
-    /// Le compteur de trames sature à 2^36 - 1 sans rebouclage : après 16,6 jours à 48 kHz sans vidage,
-    /// l'horloge s'arrête et le moteur bascule sur son repli mural borné (500 ms). Une latence annoncée
-    /// au-delà de 1 s est une valeur de pilote fausse, remplacée par 0.
+    /// Le verrou court est partagé avec le vidage et jamais par le lecteur : si un vidage le détient,
+    /// la publication d'ancienne époque est rejetée sans bloquer le rappel. La génération pleine est
+    /// contrôlée sous le verrou, ce qui ferme l'ABA. Le compteur de trames sature à 2^44 - 1 sans
+    /// rebouclage (environ 11,6 ans à 48 kHz sans vidage), puis le moteur bascule sur son repli mural
+    /// borné (500 ms). Une latence annoncée au-delà de 1 s est remplacée par 0.
     fn publish_clock_if_generation(&self, generation: u64, frames_popped: u64, latency_us: u64) {
         if self.clear_generation.load(Ordering::Acquire) != generation {
-            return;
-        }
-        let expected = self.clock_pair.load(Ordering::Acquire);
-        let (generation_bits, frames, _) = unpack_clock(expected);
-        if generation_bits != (generation & CLOCK_GENERATION_MASK) as u8 {
             return;
         }
         #[cfg(test)]
         if let Some(pause) = self.publish_pause.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             pause();
         }
-        let frames = frames.saturating_add(frames_popped).min(CLOCK_FRAMES_MASK);
-        let latency_us = sanitize_latency_us(latency_us);
-        let published = pack_clock(generation_bits, frames, latency_us);
-        if self.clock_pair.compare_exchange(expected, published, Ordering::AcqRel, Ordering::Acquire).is_ok()
-            && self.clear_generation.load(Ordering::Acquire) != generation
-        {
-            // ABA : 256 vidages ont pu recréer la même paire pendant la fenêtre du CAS. On remet l'état
-            // de la nouvelle époque (compteur à zéro) sans jamais publier les trames de l'ancienne.
-            let latest = self.clear_generation.load(Ordering::Acquire);
-            let reset = pack_clock((latest & CLOCK_GENERATION_MASK) as u8, 0, 0);
-            let _ = self.clock_pair.compare_exchange(published, reset, Ordering::AcqRel, Ordering::Acquire);
+        let Ok(mut clock) = self.clock.try_lock() else {
+            // Un vidage tient le verrou : les trames de ce rappel appartiennent à l'ancienne époque.
+            return;
+        };
+        if self.clear_generation.load(Ordering::Acquire) != generation || clock.generation != generation {
+            return;
         }
+        clock.frames_played = clock.frames_played.saturating_add(frames_popped).min(CLOCK_FRAMES_MASK);
+        clock.latency_us = sanitize_latency_us(latency_us);
+        self.clock_pair.store(pack_clock(clock.frames_played, clock.latency_us), Ordering::Release);
     }
 
     fn clock_snapshot(&self) -> (u64, u64) {
-        let raw = self.clock_pair.load(Ordering::Acquire);
-        let (_, frames, latency_us) = unpack_clock(raw);
-        (frames, latency_us)
+        unpack_clock(self.clock_pair.load(Ordering::Acquire))
     }
 }
 
@@ -200,15 +202,14 @@ fn sanitize_latency_us(latency_us: u64) -> u64 {
     if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
 }
 
-fn pack_clock(generation: u8, frames: u64, latency_us: u64) -> u64 {
-    (u64::from(generation) << 56) | ((frames & CLOCK_FRAMES_MASK) << 20) | (latency_us & CLOCK_LATENCY_MASK)
+fn pack_clock(frames: u64, latency_us: u64) -> u64 {
+    ((frames & CLOCK_FRAMES_MASK) << 20) | (latency_us & CLOCK_LATENCY_MASK)
 }
 
-fn unpack_clock(raw: u64) -> (u8, u64, u64) {
-    let generation = (raw >> 56) as u8;
+fn unpack_clock(raw: u64) -> (u64, u64) {
     let frames = (raw >> 20) & CLOCK_FRAMES_MASK;
     let latency_us = raw & CLOCK_LATENCY_MASK;
-    (generation, frames, latency_us)
+    (frames, latency_us)
 }
 
 /// Moitié productrice unique du tampon SPSC : `Send`, non `Sync`, non `Clone`.
@@ -256,16 +257,22 @@ impl SpscProducer {
         if let Some(queue) = Arc::get_mut(&mut self.queue) {
             let write = *queue.write_idx.get_mut();
             *queue.read_idx.get_mut() = write;
+            let mut clock = queue.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.clear_target.store(write, Ordering::Release);
             let generation = queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            queue.clock_pair.store(pack_clock((generation & CLOCK_GENERATION_MASK) as u8, 0, 0), Ordering::Release);
+            clock.generation = generation;
+            clock.frames_played = 0;
+            clock.latency_us = 0;
+            queue.clock_pair.store(pack_clock(0, 0), Ordering::Release);
         } else {
+            let mut clock = self.queue.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let write = self.queue.write_idx.load(Ordering::Relaxed);
             self.queue.clear_target.store(write, Ordering::Release);
             let generation = self.queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            self.queue
-                .clock_pair
-                .store(pack_clock((generation & CLOCK_GENERATION_MASK) as u8, 0, 0), Ordering::Release);
+            clock.generation = generation;
+            clock.frames_played = 0;
+            clock.latency_us = 0;
+            self.queue.clock_pair.store(pack_clock(0, 0), Ordering::Release);
         }
     }
 
@@ -783,6 +790,19 @@ mod tests {
             entered_tx.send(()).expect("entered");
             release_rx.recv_timeout(std::time::Duration::from_secs(1)).expect("release");
         }));
+        let reader_queue = Arc::clone(&prod.queue);
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let reader_done_thread = Arc::clone(&reader_done);
+        let bad_reads = Arc::new(AtomicUsize::new(0));
+        let bad_reads_thread = Arc::clone(&bad_reads);
+        let reader = std::thread::spawn(move || {
+            while !reader_done_thread.load(Ordering::Acquire) {
+                if reader_queue.clock_snapshot() != (0, 0) {
+                    bad_reads_thread.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        });
         let handle = std::thread::spawn(move || {
             cons.queue.publish_clock_if_generation(0, 2, 7_000);
             cons
@@ -793,6 +813,13 @@ mod tests {
         }
         release_tx.send(()).expect("release");
         let _cons = handle.join().expect("publication");
+        reader_done.store(true, Ordering::Release);
+        reader.join().expect("lecteur");
+        assert_eq!(
+            bad_reads.load(Ordering::Relaxed),
+            0,
+            "un lecteur ne doit jamais voir l'ancienne paire pendant le vidage"
+        );
         assert_eq!(
             prod.clock_snapshot(),
             (0, 0),
@@ -899,10 +926,15 @@ mod tests {
             let mut epoch = 0u64;
             while writer_concurrent.load(Ordering::Acquire) < 1_000 && epoch < 10_000 {
                 epoch += 1;
-                let generation = writer_queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                writer_queue
-                    .clock_pair
-                    .store(pack_clock((generation & CLOCK_GENERATION_MASK) as u8, 0, 0), Ordering::Release);
+                let generation = {
+                    let mut clock = writer_queue.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let generation = writer_queue.clear_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                    clock.generation = generation;
+                    clock.frames_played = 0;
+                    clock.latency_us = 0;
+                    writer_queue.clock_pair.store(pack_clock(0, 0), Ordering::Release);
+                    generation
+                };
                 for frames in 1..=100u64 {
                     // Chaque publication porte la même valeur pour les trames et la latence : une lecture
                     // concurrente ne doit jamais voir un mélange des deux.
@@ -930,7 +962,7 @@ mod tests {
                 let (frames, latency) = reader_queue.clock_snapshot();
                 assert_eq!(frames, latency, "paire (trames, latence) déchirée");
                 assert!(frames <= 100 && latency <= 100, "valeur hors époque : ({frames}, {latency})");
-                if reader_active.load(Ordering::Acquire) {
+                if reader_active.load(Ordering::Acquire) && frames > 0 {
                     reader_concurrent.fetch_add(1, Ordering::AcqRel);
                 }
                 reads = reads.saturating_add(1);
@@ -950,7 +982,11 @@ mod tests {
     #[test]
     fn spsc_clock_saturates_safely_and_ignores_absurd_latency() {
         let queue = SpscPcmQueue::new_with_stop(Arc::new(StopGate::new()));
-        queue.clock_pair.store(pack_clock(0, CLOCK_FRAMES_MASK - 2, 0), Ordering::Release);
+        {
+            let mut clock = queue.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            clock.frames_played = CLOCK_FRAMES_MASK - 2;
+            queue.clock_pair.store(pack_clock(clock.frames_played, 0), Ordering::Release);
+        }
         queue.publish_clock_if_generation(0, 5, 10_000_000);
         assert_eq!(
             queue.clock_snapshot(),
