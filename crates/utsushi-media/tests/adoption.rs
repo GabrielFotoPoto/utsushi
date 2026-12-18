@@ -4,6 +4,7 @@
 //!
 //! Un seul test dans ce fichier : il redirige les poignées standard du processus de test (effet global) et le
 //! garde « une seule adoption » est celui du processus.
+#![cfg(windows)]
 #![allow(unsafe_code)]
 
 use std::os::windows::io::{AsRawHandle, IntoRawHandle};

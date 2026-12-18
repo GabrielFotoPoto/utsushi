@@ -1,0 +1,12 @@
+[package]
+name = "utsushi-spike-m1"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Spike M.1 (macOS) : confinement des fils (Seatbelt, App Sandbox, XPC)"
+
+[dependencies]
+libc = "=0.2.191"
+
+[workspace]

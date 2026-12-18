@@ -23,7 +23,7 @@ Les écritures sont atomiques : fichier `.tmp` du même dossier, `sync_all`, pui
 stateDiagram-v2
     [*] --> Lecture
     Lecture --> PremiereExecution: fichier absent
-    Lecture --> Appliquees: valide, version 1 ou plus ancienne migrée en mémoire
+    Lecture --> Appliquees: valide, version 2 ou plus ancienne migrée en mémoire
     Lecture --> Refusees: trop gros, mal formé, clé inconnue, hors bornes, version absente ou autre
     PremiereExecution --> Appliquees: acquittement du message (écrit le fichier)
     Appliquees --> Appliquees: réglage changé (écrit, sauf mode privé)

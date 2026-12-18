@@ -987,7 +987,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "utsushi-analyze"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "utsushi-ipc",
  "utsushi-process",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-audio"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "cpal",
  "rubato",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-fuzz"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "utsushi-analyze",
  "utsushi-audio",
@@ -1025,11 +1025,11 @@ dependencies = [
 
 [[package]]
 name = "utsushi-ipc"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 
 [[package]]
 name = "utsushi-process"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "utsushi-ipc",
  "windows",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-store"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "windows",
 ]

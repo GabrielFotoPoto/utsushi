@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -49,6 +49,8 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
 | Maj+Gauche, Maj+Droite | reculer, avancer de 30 s (sous-lot 2.3) | toujours |
 | Ctrl+Maj+Gauche, Ctrl+Maj+Droite | reculer, avancer de 5 min (2.3) | toujours |
+| Ctrl+Maj+Haut, Ctrl+Maj+Bas | vitesse vidéo suivante ou précédente, de 0,25x à 4x (sous-lot 2.11) | toujours |
+| Ctrl+Maj+Entrée | rétablit la vitesse 1x (2.11) | toujours |
 | Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
 | Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |
 | Ctrl+Droite | image suivante : met en pause si besoin, avance d'une image et reste en pause (sous-lot 2.9) ; sans effet sur la dernière image | toujours |
@@ -66,6 +68,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Échap | quitte le plein écran | plein écran |
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
+| Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
 | Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
@@ -85,7 +88,7 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 | Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
 | Plein écran, barre | Lecture ou Pause, Position, Quitter le plein écran |
 
-Les touches de la table restent actives quel que soit l'arrêt : Espace (lecture ou pause, ou activation si un bouton a le focus), flèches Gauche/Droite et Début/Fin (seek de 5 s, début, fin), flèches Haut/Bas (volume, sauf dans un menu, une liste ou un champ de saisie qui a le focus ; Ctrl+Haut/Bas reste lié), Entrée (active le bouton), Échap (ferme l'erreur, sinon quitte le plein écran), F11 et Alt+Entrée, Ctrl+O, Ctrl+virgule. Chaque action de la table a au moins une touche (test). **Ctrl+I (débit) de la maquette n'est pas lié** : le bouton de débit n'existe pas au lot 1 (choix validé le 2026-12-11 : ne le coder qu'avec le lot qui le remplit).
+Les touches de la table restent actives quel que soit l'arrêt : Espace (lecture ou pause, ou activation si un bouton a le focus), flèches Gauche/Droite et Début/Fin (seek de 5 s, début, fin), flèches Haut/Bas (volume, sauf dans un menu, une liste ou un champ de saisie qui a le focus ; Ctrl+Haut/Bas reste lié), Entrée (active le bouton), Échap (ferme l'erreur, sinon quitte le plein écran), F11 et Alt+Entrée, Ctrl+O, Ctrl+virgule. Chaque action de la table a au moins une touche (test). **Ctrl+I (débit) de la maquette n'est pas lié** : l'indicateur continu de débit a été livré en 2.16 sur `Ctrl+Maj+D` (`toggle-bitrate`).
 
 Deux pièges corrigés :
 
@@ -121,7 +124,7 @@ stateDiagram-v2
 ```
 
 - Le fichier est ouvert **par le principal** ; seul un descripteur en lecture seule part aux fils (C14). Le chemin n'apparaît dans aucun message ni journal.
-- **Analyse** : `Hello` du fils, puis `Open`, puis `Probe` suivi de `Failed(Exited(0))` (fin normale, `docs/PROCESSUS.md`). Le principal revalide la sonde (C19) : codec autre que H.264, aucune piste vidéo ou dimensions nulles donnent « format non pris en charge » (C11 : MKV, HEVC).
+- **Analyse** : `Hello` du fils, puis `Open`, puis `Probe` suivi de `Failed(Exited(0))` (fin normale, `docs/PROCESSUS.md`). Le principal revalide la sonde (C19) : MP4 et AVI en H.264, MOV et MKV en H.264 ou HEVC sont acceptés ; tout autre conteneur/codec, aucune piste vidéo ou des dimensions nulles donnent « format non pris en charge » (`crates/utsushi-app/src/map.rs`).
 - **Décodage** : `PoolInit` importé par le rendu (LUID, description réelle des textures), images montrées selon leur horodatage (`Pacer`). Pause : les images arrivées attendent dans une file, l'image affichée ne change pas ; la reprise recale l'horloge.
 - **Fences** : le superviseur arme 2 s à l'arrivée de chaque `FrameReady` (C13). Le moteur lui donne la dernière valeur atteinte par le GPU à chaque tour (`Renderer::fence_completed`, ajout de ce sous-lot à `utsushi-render`) : sans cela une image qui attend en pause tuait le fils au bout de 2 s.
 - **Seek** : `quiesce_for_seek`, `Seek` précis d'époque supérieure (IPC version 2), file d'images vidée, première image de la nouvelle époque affichée même en pause.
@@ -145,7 +148,7 @@ Le stockage est la crate `utsushi-store` ; ses règles côté interface sont dan
 - `cargo test -p utsushi-ui` : modèle (clavier, souris, plein écran, erreurs, cycle de vie), table d'actions, ligne de commande, thèmes, anti-veille avec faux, fusion des seeks, masquage, molette ; `tests/table_unique.rs` lit les sources et échoue si un code de touche apparaît hors de `actions.rs` (hors l'activation d'un bouton).
 - `cargo test -p utsushi-ui --test fenetre_sans_ecran` : **les vraies fenêtres** (`MainWindow`, `BarWindow`) sur une plateforme Slint logicielle sans fenêtre système : ordre de Tab et de Maj+Tab dans chaque état, touches de la table à chaque arrêt, focus rendu à la fenêtre après la disparition d'un contrôle, Tab dans la barre, langues (fr, en, repli, bascule à chaud, retour au français, aucun texte vide, genre inconnu). `tests/traductions.rs` : catalogues contre sources.
 - `cargo test -p utsushi-app` : correspondances d'erreurs, options du dialogue, `tests/ligne_de_commande.rs` sur le vrai exécutable (code 2, usage, chemin jamais affiché).
-- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 18 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture, matrice de couleur choisie).
+- `cargo test -p utsushi-app --test moteur -- --ignored` (vrais fils, GPU, `scripts/verify.ps1`) : 25 tests (lecture en cadence réelle, pause et reprise, seek sans image antérieure, seek en pause, rafale de 20 seeks, seek après la fin, décodeur tué, fichier tronqué, fichiers abîmés, absent, refusé, dossier, MKV, HEVC, fermeture, matrice de couleur choisie).
 - `cargo test -p utsushi-app --test donnees -- --ignored --test-threads=1` (le vrai `utsushi.exe`, `%LOCALAPPDATA%` redirigé, `scripts/verify.ps1`) : 4 tests de bout en bout du sous-lot 1.9 (reprise retrouvée, fonctions coupées, mode privé, préférences illisibles) ; `--test dialogue_recent -- --ignored` : C26 avec le dialogue et le dossier `Recent` de Windows (voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md)). `cargo test -p utsushi-app --lib` : `data` (26 tests, sans fenêtre) et `clock`.
 
 ## Vérifié à la main sur le poste de développement
@@ -175,6 +178,6 @@ Ajouts de 1.8 : sur l'exécutable réel (même méthode), Tab de la fenêtre (po
 5. `--fullscreen` sans fichier : fenêtre vide, sans plein écran (le plein écran exige une vidéo, comme le bouton). Idem avec un fichier en échec.
 6. C41 : `ES_SYSTEM_REQUIRED` en plus de `ES_DISPLAY_REQUIRED` (état d'exécution lu : 3 en lecture, 0 sinon) ; l'effet sur une vraie mise en veille du poste n'est pas éprouvé.
 7. Glisser-déposer et dialogue passent par `cmdline::checked_path` comme la ligne de commande (C42).
-8. Les 18 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.
+8. Les 25 tests du moteur sont `#[ignore]` (local, `scripts/verify.ps1`) ; C37 n'a pas de test automatique.
 9. 1.8 : le `Texts` d'`ui/texts.slint` remplace les textes en dur de `lecteur.slint` et de `app.rs` ; `UserError::title` et `detail` restent le texte français source (journal, `Display`), l'affichage passe par `ErrorKind::id`. Le contexte `Context::FullscreenOutsideBar` est ajouté à la table (écart à C39 : un contexte de plus, Tab dans la barre).
 10. 1.8 : pas de Ctrl+I (débit, lot 2) ; le sélecteur de langue est livré en 1.9 (panneau des préférences : `app::language_of`, `Language::apply`, bascule à chaud ; les textes du panneau, des récents et des messages de données sont dans `ui/texts.slint` et les deux `.po`).

@@ -6,6 +6,7 @@
 //! - CF2d.2-2 : erreurs et sécurité (confinement obligatoire, poignées invalides, trames v1
 //!   malformées / mauvaise version, `--hevc-store-dir` hors `WindowsApps`, MFT hors liste blanche,
 //!   0 fuite de poignée côté principal).
+#![cfg(windows)]
 
 mod commun;
 

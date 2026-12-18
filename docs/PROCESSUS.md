@@ -67,7 +67,7 @@ Méthode : le fils du spike 1.2a (copie hors dépôt, décodage H.264 720p et HE
 
 ## Tests
 
-`cargo test -p utsushi-process` : 22 tests unitaires (chien de garde, citation de ligne de commande, politiques, messages d'échec) et 25 tests d'intégration avec de vrais processus (`examples/fils_factice.rs` joue le fils, `examples/principal_factice.rs` le principal, `examples/utsushi_canary.rs` la DLL canari). Les exemples sont construits par `cargo test` ; lancer un test seul avec `--test processus` ne les reconstruit pas (faire `cargo build -p utsushi-process --examples` avant).
+`cargo test -p utsushi-process` : 22 tests unitaires (chien de garde, citation de ligne de commande, politiques, messages d'échec) et 25 tests d'intégration avec de vrais processus (`examples/fils_factice/` joue le fils, `examples/principal_factice.rs` le principal, `examples/utsushi_canary.rs` la DLL canari). Les exemples sont construits par `cargo test` ; lancer un test seul avec `--test processus` ne les reconstruit pas (faire `cargo build -p utsushi-process --examples` avant).
 
 ## Confinement AppContainer (lot D10 : D10.1 et D10.2)
 

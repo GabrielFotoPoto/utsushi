@@ -7,6 +7,7 @@
 //!   `Semaphore` (#124, #131) ; témoin H.264 sur le même scénario -> delta == 0.
 //! - CF2a-4 : liste blanche MFT (refus MFT tierce, menace 6) et distinction `SystemExtensionMissing` vs
 //!   `UnsupportedProfile` vs `DecoderFailed`, zéro socket réseau (C18).
+#![cfg(windows)]
 
 mod commun;
 

@@ -5,7 +5,6 @@
 targets = ["x86_64-pc-windows-msvc"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
-no-clearly-defined = true
 
 accepted = [
     "MIT",

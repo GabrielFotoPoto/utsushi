@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement (préparation de la première pré-version Windows `v0.1.0-rc.1`).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
+> **Statut : en développement (première version Windows `v0.1.0`, non signée).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 
@@ -23,17 +23,17 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
-- [Notice de pré-version Windows](docs/PREVERSION-WINDOWS.md) : installation portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
+- [Notice Windows](docs/PREVERSION-WINDOWS.md) : installation portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
 
 ## Utiliser Utsushi
 
-Les pré-versions Windows sont livrées en archive zip portable non signée (voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification d'empreinte, SmartScreen et l'autorisation du dossier) ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
+Les versions Windows sont livrées en archive zip portable non signée (voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification d'empreinte, SmartScreen et l'autorisation du dossier) ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
 
 ```
 utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
 ```
 
-`--fullscreen` ouvre en plein écran (il l'emporte sur le réglage des préférences) ; `--new-window` est accepté mais sans effet dans cette version ; `--` signale que ce qui suit est un nom de fichier. Une ligne invalide affiche l'usage et sort avec le code 2, sans ouvrir de fenêtre. Sans fichier, la fenêtre s'ouvre vide ; on ouvre un fichier avec « Ouvrir » (`Ctrl+O`) ou en le glissant dans la fenêtre (non vérifié, voir plus bas).
+`--fullscreen` ouvre en plein écran (il l'emporte sur le réglage des préférences) ; `--new-window` démarre une instance indépendante ; `--` signale que ce qui suit est un nom de fichier. Une ligne invalide affiche l'usage et sort avec le code 2, sans ouvrir de fenêtre. Sans fichier, la fenêtre s'ouvre vide ; on ouvre un fichier avec « Ouvrir » (`Ctrl+O`) ou en le glissant dans la fenêtre (non vérifié, voir plus bas).
 
 ### La fenêtre
 
@@ -41,7 +41,7 @@ utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
 |---|---|
 | ![Fenêtre vide : Aucun fichier ouvert, bouton Ouvrir un fichier](docs/captures/lecteur-vide.png) | ![Écran vide avec la liste des fichiers récents](docs/captures/lecteur-recents.png) |
 
-L'écran vide dit le format lu (MP4 en H.264) et propose « Ouvrir un fichier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
+L'écran vide dit les formats lus (MP4 et AVI en H.264, MKV et MOV en H.264 et HEVC) et propose « Ouvrir un fichier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
 
 ![Lecture d'une vidéo, barre de commandes sous l'image](docs/captures/lecteur-lecture.png)
 
@@ -63,7 +63,7 @@ La barre du plein écran est une seconde fenêtre, au bas de l'écran : les deux
 
 ![Erreur lisible : Format non pris en charge](docs/captures/lecteur-erreur.png)
 
-Un fichier absent, refusé, d'un autre format (MKV, HEVC), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
+Un fichier absent, refusé, d'un autre format (WebM, DivX, AV1), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
 
 ### Raccourcis clavier
 
@@ -92,7 +92,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+Maj+V` | vue minimale : la vidéo seule, sans barre ni ligne d'état (`Échap` pour en sortir) |
 | `Échap` | ferme, dans l'ordre : la boîte « Aller à un temps », le panneau des préférences, l'erreur, le plein écran, la vue minimale |
 
-Liste complète et contextes : [docs/INTERFACE.md](docs/INTERFACE.md). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
+Ce tableau rassemble les raccourcis principaux ; la référence complète (y compris image par image, boucles A-B, action de fin, indicateur de débit et contextes) se trouve dans [docs/INTERFACE.md](docs/INTERFACE.md#une-action-un-chemin-c39). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
 
 ### Préférences
 
@@ -139,16 +139,19 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | Crate | Rôle (sous-lot) |
 |---|---|
 | `utsushi-ipc` | contrats IPC versionnés (1.2) |
-| `utsushi-media` | processus de décodage, Media Foundation (1.4) |
+| `utsushi-process` | lancement, confinement AppContainer, job object et supervision des fils (1.3, D10) |
+| `utsushi-media` | processus de décodage vidéo `utsushi-decode`, Media Foundation (1.4) |
 | `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
+| `utsushi-audio` | processus de décodage audio confiné `utsushi-audio` (lot son) |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
 | `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes, anti-veille (1.7) ; langues `@tr` et `.po` fr et en, clavier (1.8) |
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
+| `utsushi-fuzz` | harnais de fuzzing court en CI (non livré) |
 
-Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des trois processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des quatre processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Sur macOS (portage en cours, sous-lot M.0) : `scripts/verify.sh` et le job `macos` de la CI construisent l'espace de travail et passent les tests portables ; le lecteur lui-même reste Windows seulement. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
-Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
+Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les trois processus fils sont cherchés à côté de `utsushi.exe`). Lit MP4 et AVI (H.264), MKV et MOV (H.264, HEVC) avec le son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
 
 ## Identité visuelle
 
@@ -161,6 +164,8 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 
 ## Contributions IA
 
+![Claude](https://img.shields.io/badge/Claude-orange) ![Gemini](https://img.shields.io/badge/Gemini-blue) ![ChatGPT / Codex](https://img.shields.io/badge/ChatGPT%20%2F%20Codex-green) ![Qwen](https://img.shields.io/badge/Qwen-purple) ![DeepSeek](https://img.shields.io/badge/DeepSeek-blueviolet)
+
 **Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
 
 L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où chacun a un rôle :
@@ -168,11 +173,13 @@ L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où ch
 | Famille de modèles | Rôle dans le projet |
 |---|---|
 | **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
-| **Gemini** (Google) | relectures croisées et second avis sur le cadrage et le modèle de menace |
-| **Codex** (OpenAI) | relectures du code du portage macOS, documentées dans la PR ouverte n° 172 (branche `build/macos-m0`, non encore fusionnée) |
+| **Gemini** (Google) | avis de conception et propositions (cadrage, traductions, fonctionnalités audio, partage GPU), relectures croisées et second avis sur le cadrage et le modèle de menace, pré-version Windows (PR n° 182) |
+| **ChatGPT / Codex** | relectures de code, revues de sécurité et second avis (ChatGPT/Sol) ; relectures du portage macOS (Codex, sous-lot M.0 fusionné, PR n° 172) |
+| **Qwen** (Alibaba) | relecture (revue de la PR n° 119, Qween-4-Max) |
+| **DeepSeek** (4.1 Flash) | documentation (badges de la section Contributions IA, PR n° 187) |
 
 Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
 
 ## Licence
 
-Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; aucune version n'est encore publiée.
+Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; la première version publiée est `v0.1.0`.
