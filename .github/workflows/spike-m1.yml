@@ -1,0 +1,44 @@
+name: spike-m1
+
+# Spike M.1 (macOS) : format, clippy, tests unitaires, construction, audit des dependances, puis les essais de
+# confinement qui ne demandent ni decodeur materiel ni son (droits, preuve du confinement, profil refuse, mort du
+# principal, limite memoire, isolation laterale) sur un runner macOS 15. Les services media et la comparaison
+# App Sandbox et XPC ne sont PAS testes ici : scenarios.sh sur un Mac Apple Silicon (voir RAPPORT.md).
+# Lancement a la main seulement.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: spikes/m1-confinement
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: |
+          for e in droits cm26 cm6 cm7 cm8 cm9 lancement; do
+            echo "== $e"
+            ./target/release/utsushi-spike-m1 essai "$e" || exit 1
+          done
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: spikes/m1-confinement/Cargo.toml
+          command: check
+          arguments: --all-features
