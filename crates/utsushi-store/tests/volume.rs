@@ -1,4 +1,5 @@
 //! Mémorisation du volume : préférences v2 (`volume`), valeur absente ou invalide, écriture sobre, mode privé.
+#![cfg(windows)]
 
 mod commun;
 

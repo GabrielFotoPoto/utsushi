@@ -1,4 +1,5 @@
 //! Persistance du volume côté application : `Data`, mode privé, absence de dossier de données.
+#![cfg(windows)]
 
 use std::fs;
 use std::path::PathBuf;
