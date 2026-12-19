@@ -470,4 +470,18 @@ mod tests {
             assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
         }
     }
+
+    #[test]
+    fn given_graines_hvcc_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = hvcc_seeds();
+        let names = ["01-8bits.bin", "02-10bits.bin", "03-422.bin", "04-8bits-nal.bin", "05-10bits-nal.bin"];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines hvcc différent des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/hvcc");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
+        }
+    }
 }
