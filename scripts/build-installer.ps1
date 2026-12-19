@@ -14,7 +14,8 @@ param(
     [string]$ReadmeFile = '',
     [string]$OutDir = '',
     [string]$IssPath = '',
-    [string]$CleanupScript = ''
+    [string]$CleanupScript = '',
+    [string]$IconFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +39,9 @@ if ([string]::IsNullOrWhiteSpace($ReadmeFile)) {
 if ([string]::IsNullOrWhiteSpace($CleanupScript)) {
     $CleanupScript = Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1'
 }
+if ([string]::IsNullOrWhiteSpace($IconFile)) {
+    $IconFile = Join-Path $RepoRoot 'assets\icone\utsushi.ico'
+}
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot 'dist'
 }
@@ -58,7 +62,7 @@ foreach ($exe in $DeliverableExes) {
         throw "Installeur : executable livrable manquant : $exePath"
     }
 }
-foreach ($req in @($LicenseFile, $LicensesFile, $ReadmeFile, $CleanupScript)) {
+foreach ($req in @($LicenseFile, $LicensesFile, $ReadmeFile, $CleanupScript, $IconFile)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         throw "Installeur : fichier requis manquant : $req"
     }
@@ -106,6 +110,7 @@ $envValues = @{
     'UTSUSHI_README_FILE' = $ReadmeFile
     'UTSUSHI_LICENSES_FILE' = $LicensesFile
     'UTSUSHI_CLEANUP_SCRIPT' = $CleanupScript
+    'UTSUSHI_ICON_FILE' = $IconFile
 }
 $previous = @{}
 foreach ($name in $envValues.Keys) {
