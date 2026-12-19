@@ -121,6 +121,8 @@ pub enum Effect {
     FocusPlaylist,
     /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
     FocusWindow,
+    /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
+    OpenContextMenu,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -509,7 +511,10 @@ impl Model {
     /// Comme [`Model::handle`], avec l'indicateur de répétition clavier (`event.repeat` de Slint) :
     /// une répétition ignore `ToggleMute` afin qu'un appui maintenu sur `M` n'alterne pas le son.
     pub fn handle_key(&mut self, input: Input, repeat: bool, now: Duration) -> Vec<Effect> {
-        if let Input::Gesture(gesture, _) = input {
+        // Le clic droit ouvre le menu sur tout écran (accueil, ouverture, erreur) : il ne suit pas la règle C40.
+        if let Input::Gesture(gesture, _) = input
+            && gesture != Gesture::RightClick
+        {
             // C40 : la souris sur la zone n'agit que sur une vidéo ouverte, sans panneau par-dessus.
             if !self.video_interactive() {
                 return Vec::new();
@@ -714,6 +719,7 @@ impl Model {
                     vec![Effect::FocusWindow]
                 }
             }
+            ActionId::OpenContextMenu => vec![Effect::OpenContextMenu],
             ActionId::ClosePlaylist => {
                 if self.playlist.close_panel() {
                     vec![Effect::FocusWindow]
@@ -1488,6 +1494,7 @@ mod tests {
                 ActionId::OpenFolder => assert_eq!(effects, [Effect::OpenFolderDialog]),
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
                 ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
+                ActionId::OpenContextMenu => assert_eq!(effects, [Effect::OpenContextMenu]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
