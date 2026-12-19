@@ -115,6 +115,39 @@ fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal
     assert_eq!(parse(&unreadable).unwrap_err().code, ErrorCode::CorruptMedia);
 }
 
+/// MÃªme refus typÃ© cÃ´tÃ© dÃ©codeur pour HEVC : l'en-tÃªte `hvcC` est contrÃ´lÃ© avant toute crÃ©ation de MFT et de pool.
+#[test]
+fn given_hevc_10_bit_or_non_420_or_truncated_hvcc_when_parsed_then_typed_refusal_before_any_decoder() {
+    use utsushi_analyze::corpus_mkv::hvcc_synthetic;
+    let with_vps = |hvcc: &[u8]| {
+        let mut out = hvcc.to_vec();
+        out[22] = 1;
+        out.extend_from_slice(&[32, 0, 1, 0, 4, 0x40, 0x01, 0x0C, 0x01]);
+        out
+    };
+    let parse = |hvcc: &[u8]| CodecConfig::parse(Codec::Hevc, hvcc);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(1, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(2, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(2, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(0, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert!(parse(&with_vps(&hvcc_synthetic(1, 0, 0))).is_ok());
+    let good = with_vps(&hvcc_synthetic(1, 2, 2));
+    for cut in 0..good.len() {
+        let _ = parse(&good[..cut]);
+    }
+    assert_eq!(parse(&good[..22]).unwrap_err().code, ErrorCode::CorruptMedia);
+}
+
+#[test]
+fn given_hevc_10_bit_hvcc_when_parsed_then_unsupported_bit_depth_before_any_decoder() {
+    use utsushi_analyze::corpus_mkv::hvcc_synthetic;
+    let mut hvcc = hvcc_synthetic(1, 2, 2);
+    hvcc[22] = 1;
+    hvcc.extend_from_slice(&[33, 0, 1, 0, 4, 0x42, 0x01, 0x01, 0x60]);
+    let err = CodecConfig::parse(Codec::Hevc, &hvcc).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedBitDepth);
+}
+
 #[test]
 fn cf2a_2_given_bad_version_oversized_frames_and_queue_overflow_when_read_then_rejected_before_alloc() {
     // Version != v1 -> Incompatible.

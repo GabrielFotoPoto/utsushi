@@ -1012,6 +1012,7 @@ dependencies = [
  "utsushi-analyze",
  "utsushi-audio",
  "utsushi-ipc",
+ "utsushi-media",
  "utsushi-store",
 ]
 
@@ -1026,6 +1027,16 @@ dependencies = [
 [[package]]
 name = "utsushi-ipc"
 version = "0.2.0-rc.1"
+
+[[package]]
+name = "utsushi-media"
+version = "0.2.0-rc.1"
+dependencies = [
+ "utsushi-ipc",
+ "utsushi-process",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "utsushi-process"
