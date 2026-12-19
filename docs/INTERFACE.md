@@ -35,6 +35,11 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
+| Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) | toujours |
+| Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
+| Haut, Bas, Début, Fin | parcourir la liste de lecture sans changer la lecture | focus dans la liste |
+| Entrée | lire l'épisode focalisé dans la liste de lecture | focus dans la liste |
+| Échap | fermer le panneau de liste de lecture et rendre le focus à la fenêtre | panneau liste ouvert |
 | Espace, clic sur la vidéo | lecture ou pause | toujours |
 | Gauche, Maj+cran de molette arrière, cran de molette horizontale vers la gauche | reculer de 5 s | toujours |
 | Droite, Maj+cran de molette avant, cran de molette horizontale vers la droite | avancer de 5 s | toujours |
@@ -82,7 +87,7 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 
 | État | Ordre de Tab |
 |---|---|
-| Aucun fichier | Ouvrir un fichier (centre), Ouvrir, Préférences (barre du bas) |
+| Aucun fichier | Ouvrir un fichier, Ouvrir un dossier (centre), Ouvrir, Préférences (barre du bas) |
 | Vidéo | Position, Ouvrir, Lecture ou Pause, Préférences, Plein écran, A, B, Boucle, Fin (2.5) |
 | Vidéo, choix de fin ouvert | ... Fin, puis les quatre options (Rien, Fichier suivant, Fermer le fichier, Quitter le lecteur) ; le focus suit la sélection, la fermeture le rend à la position |
 | Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
