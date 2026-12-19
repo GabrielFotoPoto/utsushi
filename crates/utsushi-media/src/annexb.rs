@@ -333,7 +333,22 @@ pub fn parse_hvcc(data: &[u8]) -> Result<CodecConfig, Fail> {
     if annexb.is_empty() {
         return Err(Fail::new(ErrorCode::CorruptMedia, "hvcC no parameter sets"));
     }
+    reject_undecodable_hevc(data)?;
     Ok(CodecConfig { codec: Codec::Hevc, nal_length_size, parameter_sets_annexb: annexb })
+}
+
+/// Le dÃ©codeur HEVC systÃ¨me ne sort que du NV12 (8 bits, 4:2:0) : tout autre flux est refusÃ© avant la crÃ©ation du
+/// dÃ©codeur et du pool, d'aprÃ¨s l'en-tÃªte `hvcC`. Un `hvcC` illisible est un mÃ©dia corrompu.
+fn reject_undecodable_hevc(hvcc: &[u8]) -> Result<(), Fail> {
+    let format =
+        utsushi_ipc::hevc::hvcc_format(hvcc).map_err(|_| Fail::new(ErrorCode::CorruptMedia, "hvcC unreadable"))?;
+    if format.is_high_bit_depth() {
+        return Err(Fail::new(ErrorCode::UnsupportedBitDepth, "hvcC bit depth above 8"));
+    }
+    if format.chroma_format_idc != 1 {
+        return Err(Fail::new(ErrorCode::UnsupportedChroma, "hvcC chroma not 4:2:0"));
+    }
+    Ok(())
 }
 
 /// Convertit un paquet length-prefixed (`avcC`/`hvcC`) en Annex B.

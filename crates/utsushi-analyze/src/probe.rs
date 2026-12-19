@@ -1053,10 +1053,21 @@ impl<R: Read + Seek> Prober<R> {
         }
         let entry_start = stsd.payload_start.checked_add(ENTRY_HEADER).ok_or(ProbeError::BoxOverflow)?;
         let entry_end = entry_start.checked_add(u64::from(entry_size)).ok_or(ProbeError::BoxOverflow)?;
-        let (sar, avcc) = self.find_sar_and_avcc(entry_start.saturating_add(VISUAL_FIELDS_END), entry_end)?;
         let codec = codec_of(&fourcc);
-        let pixel_format = match (codec, avcc) {
+        let config_tag = match codec {
+            Codec::H264 => Some(b"avcC"),
+            Codec::Hevc => Some(b"hvcC"),
+            _ => None,
+        };
+        let (sar, config) =
+            self.find_sar_and_config(entry_start.saturating_add(VISUAL_FIELDS_END), entry_end, config_tag)?;
+        let pixel_format = match (codec, config) {
             (Codec::H264, Some((prefix, total_len))) => pixel_format_from_avcc(&prefix, total_len)?,
+            (Codec::Hevc, Some((prefix, total_len))) => {
+                let format = utsushi_ipc::hevc::hvcc_prefix_format(&prefix, total_len)
+                    .map_err(|_| ProbeError::InvalidCodecConfig)?;
+                pixel_format_from_hevc(format)?
+            }
             _ => PixelFormat::Unknown,
         };
         Ok(Some(SampleEntry { codec, width, height, sar, pixel_format }))
@@ -1064,10 +1075,15 @@ impl<R: Read + Seek> Prober<R> {
 
     /// Cherche `pasp` et `avcC` parmi les boîtes enfants de l'entrée (de `from` à `end`) : espacement horizontal et
     /// vertical, puis le début du bloc `avcC` (de quoi lire le SPS) avec sa taille réelle.
-    fn find_sar_and_avcc(&mut self, from: u64, end: u64) -> Result<(Option<Sar>, Option<AvccPrefix>)> {
+    fn find_sar_and_config(
+        &mut self,
+        from: u64,
+        end: u64,
+        config_tag: Option<&[u8; 4]>,
+    ) -> Result<(Option<Sar>, Option<ConfigPrefix>)> {
         let mut pos = from;
         let mut sar = None;
-        let mut avcc = None;
+        let mut config = None;
         while let Some(child) = self.next_box(&mut pos, end)? {
             match &child.kind {
                 b"pasp" if sar.is_none() => {
@@ -1075,25 +1091,36 @@ impl<R: Read + Seek> Prober<R> {
                     let mut f = Fields::new(&raw);
                     sar = Sar::from_ratio(f.u32()?, f.u32()?);
                 }
-                b"avcC" if avcc.is_none() => {
-                    let (prefix, count) = self.payload_prefix::<AVCC_PREFIX_LEN>(&child, 0, AVCC_PREFIX_LEN as u64)?;
+                kind if config_tag == Some(kind) && config.is_none() => {
                     let total = usize::try_from(child.payload_len()).map_err(|_| ProbeError::BoxOverflow)?;
-                    avcc = Some((prefix.get(..count).unwrap_or_default().to_vec(), total));
+                    let bytes = if kind == b"hvcC" {
+                        let (prefix, count) =
+                            self.payload_prefix::<HVCC_PREFIX_LEN>(&child, 0, HVCC_PREFIX_LEN as u64)?;
+                        prefix.get(..count).unwrap_or_default().to_vec()
+                    } else {
+                        let (prefix, count) =
+                            self.payload_prefix::<AVCC_PREFIX_LEN>(&child, 0, AVCC_PREFIX_LEN as u64)?;
+                        prefix.get(..count).unwrap_or_default().to_vec()
+                    };
+                    config = Some((bytes, total));
                 }
                 _ => {}
             }
         }
-        Ok((sar, avcc))
+        Ok((sar, config))
     }
 }
 
-/// Début d'un bloc `avcC` lu et sa taille réelle.
-type AvccPrefix = (Vec<u8>, usize);
+/// Début d'un bloc de configuration de codec (`avcC`/`hvcC`) lu et sa taille réelle.
+type ConfigPrefix = (Vec<u8>, usize);
 
 /// Octets de tête de `avcC` lus par la sonde : les champs de format de chaque SPS y sont (les SPS entiers ne sont pas
 /// lus). Pour un MP4 ou un MOV, un SPS plus loin que cette borne est refusé (`CodecConfigBeyondLimit`) ; pour un MKV,
 /// le bloc est déjà lu en entier sous budget : il n'est pas tronqué.
 pub(crate) const AVCC_PREFIX_LEN: usize = 4096;
+
+/// Octets de tête d'un `hvcC` lus par la sonde : l'en-tête suffit pour la profondeur et la chrominance.
+const HVCC_PREFIX_LEN: usize = utsushi_ipc::hevc::HVCC_HEADER_LEN;
 
 /// Format de pixels annoncé par la sonde : `P010` au-delà de 8 bits, sinon `Unknown` (comme avant). Un H.264 qui n'est
 /// pas en 4:2:0 est refusé ici (aucun format du contrat ne le décrit) ; un SPS illisible est un fichier abîmé.
@@ -1113,10 +1140,24 @@ fn pixel_format_from_avcc(prefix: &[u8], total_len: usize) -> Result<PixelFormat
 }
 
 fn pixel_format_of(codec: Codec, codec_private: &[u8]) -> Result<PixelFormat> {
-    if codec != Codec::H264 {
-        return Ok(PixelFormat::Unknown);
+    match codec {
+        Codec::H264 => pixel_format_from_avcc(codec_private, codec_private.len()),
+        Codec::Hevc => {
+            let format = utsushi_ipc::hevc::hvcc_format(codec_private).map_err(|_| ProbeError::InvalidCodecConfig)?;
+            pixel_format_from_hevc(format)
+        }
+        _ => Ok(PixelFormat::Unknown),
     }
-    pixel_format_from_avcc(codec_private, codec_private.len())
+}
+
+fn pixel_format_from_hevc(format: utsushi_ipc::hevc::HvccFormat) -> Result<PixelFormat> {
+    if format.is_high_bit_depth() {
+        Ok(PixelFormat::P010)
+    } else if format.chroma_format_idc != 1 {
+        Err(ProbeError::UnsupportedChroma)
+    } else {
+        Ok(PixelFormat::Unknown)
+    }
 }
 
 /// Une information facultative (langue, rotation) dont la boîte est trop courte est absente, pas une erreur ;
