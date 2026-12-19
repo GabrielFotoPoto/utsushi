@@ -306,3 +306,22 @@ fn critere_4_audio_reopen_failure_emits_notice_and_video_frames_continue() {
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
+
+/// B2 (bout en bout GPU) : GIVEN un MKV video 8 bits + AAC 5.1 (`ZZ-TEST-s3-h264-aac51.mkv`)
+/// WHEN il est lu dans le moteur reel THEN image et son jouent ensemble, sans avis d'erreur,
+/// et la fermeture ne laisse aucun orphelin.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn b2_mkv_h264_aac51_plays_video_and_audio_together_without_notice() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-s3-h264-aac51.mkv");
+    let events = harness.collect(Duration::from_millis(1200));
+    assert!(audio_notices(&events).is_empty(), "B2 : aucun avis audio attendu : {events:?}");
+    assert!(failure_kind(&events).is_none(), "B2 : aucun echec attendu : {events:?}");
+    assert!(!positions(&events).is_empty(), "B2 : la video doit avancer : {events:?}");
+    assert_eq!(audio_children().len(), 1, "B2 : un fils utsushi-audio doit tourner pendant la lecture");
+
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(audio_children().is_empty());
+}

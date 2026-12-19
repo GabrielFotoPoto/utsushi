@@ -1236,3 +1236,29 @@ fn given_reopen_failure_before_audio_handoff_when_polled_then_audio_stops_cleanl
         "processus audio survivant"
     );
 }
+
+/// B2 (sans GPU) : GIVEN un MKV video 8 bits + AAC 5.1 (`ZZ-TEST-s3-h264-aac51.mkv`)
+/// WHEN il est ouvert via `AudioPipeline::spawn` THEN le fils audio confine decode les 6 canaux,
+/// le downmix BS.775 tourne avant rubato sans avis d'erreur et le fils s'arrete proprement.
+#[test]
+fn b2_mkv_h264_aac51_plays_without_error_in_audio_pipeline() {
+    let _shared = handle_measure_lock().read().expect("verrou");
+    let staged = StagedAudioExe::stage("b2-mkv51");
+    let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac51.mkv")).expect("ouverture MKV AAC 5.1");
+
+    let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
+        .expect("lancement pipeline audio");
+
+    let deadline = Instant::now() + WAIT;
+    while pipeline.blocks_received() == 0 && Instant::now() < deadline {
+        pipeline.poll(&file).expect("B2 : aucun avis d'erreur audio attendu sur MKV AAC 5.1");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pipeline.blocks_received() > 0, "B2 : des blocs PCM 5.1 doivent etre recus");
+
+    drop(pipeline);
+    assert!(
+        wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("enumeration processus"),
+        "B2 : processus audio survivant"
+    );
+}
