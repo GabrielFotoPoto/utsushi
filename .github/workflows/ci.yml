@@ -51,6 +51,9 @@ jobs:
       - name: Test du script de nettoyage Windows
         shell: pwsh
         run: pwsh -NoProfile -File scripts/tests/nettoyage.essai.ps1
+      - name: Test de la chaine de release Windows
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/tests/release.essai.ps1
       - name: Verifier absence des binaires dev/test en release
         run: |
           foreach ($bin in @('target/release/mov-demux-test-child.exe', 'target/release/utsushi-analyze.exe')) {

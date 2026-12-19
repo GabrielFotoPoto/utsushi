@@ -391,7 +391,7 @@ try {
     $pkgOut = Join-Path $TmpRoot 'paquet'
     $tmpLicenses = Join-Path $TmpRoot 'THIRD-PARTY-LICENSES'
     Set-Content -LiteralPath $tmpLicenses -Value 'ZZ-TEST-THIRD-PARTY-LICENSES' -NoNewline
-    & (Join-Path $RepoRoot 'scripts\package-windows.ps1') -Version $version -LicensesFile $tmpLicenses -OutDir $pkgOut | Out-Null
+    & (Join-Path $RepoRoot 'scripts\package-windows.ps1') -Version $version -LicensesFile $tmpLicenses -OutDir $pkgOut -PortableOnly | Out-Null
     $zipPath = Join-Path $pkgOut "utsushi-$version-windows-x64.zip"
     $zipEntryOk = $false
     if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
