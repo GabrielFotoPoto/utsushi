@@ -69,3 +69,10 @@ path = "fuzz_targets/sps.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hvcc"
+path = "fuzz_targets/hvcc.rs"
+test = false
+doc = false
+bench = false

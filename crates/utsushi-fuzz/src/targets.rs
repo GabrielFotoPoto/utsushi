@@ -25,7 +25,7 @@ use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT, SPS];
+pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT, SPS, HVCC];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
@@ -35,6 +35,7 @@ const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
+const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -67,6 +68,72 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
         && !in_range(format)
     {
         return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
+
+// --- hvcC HEVC (en-tête, préfixe et configuration du décodeur) -------------------------------------
+
+fn hvcc_seeds() -> Vec<Vec<u8>> {
+    use utsushi_analyze::corpus_mkv::hvcc_synthetic;
+    let with_one_nal = |mut hvcc: Vec<u8>, nal_type: u8| {
+        hvcc[22] = 1;
+        hvcc.extend_from_slice(&[nal_type, 0, 1, 0, 4, 0x42, 0x01, 0x01, 0x60]);
+        hvcc
+    };
+    vec![
+        hvcc_synthetic(1, 0, 0),
+        hvcc_synthetic(1, 2, 2),
+        hvcc_synthetic(2, 0, 0),
+        with_one_nal(hvcc_synthetic(1, 0, 0), 33),
+        with_one_nal(hvcc_synthetic(1, 2, 2), 33),
+    ]
+}
+
+/// Même format pour `hvcC` complet et préfixe ; `CodecConfig::parse(Hevc)` reste cohérent avec l'en-tête.
+pub fn hvcc_check(bytes: &[u8]) -> Result<(), String> {
+    use utsushi_ipc::hevc::{HvccFormat, hvcc_format, hvcc_prefix_format};
+    let format = hvcc_format(bytes);
+    let prefix = hvcc_prefix_format(bytes, bytes.len());
+    if let Ok(format) = format {
+        let in_range = |format: HvccFormat| {
+            format.chroma_format_idc <= 3
+                && (8..=15).contains(&format.bit_depth_luma)
+                && (8..=15).contains(&format.bit_depth_chroma)
+        };
+        if !in_range(format) {
+            return Err("format hvcC accepté hors norme".to_owned());
+        }
+        if prefix != Ok(format) {
+            return Err("préfixe hvcC différent du format complet".to_owned());
+        }
+    }
+    let format = format.ok();
+    #[cfg(windows)]
+    {
+        let parsed = utsushi_media::annexb::CodecConfig::parse(utsushi_ipc::Codec::Hevc, bytes);
+        match &parsed {
+            Ok(_) => {
+                let Some(format) = format else {
+                    return Err("CodecConfig accepté alors que hvcC est invalide".to_owned());
+                };
+                if !format.is_nv12() {
+                    return Err("CodecConfig accepté pour un hvcC non NV12".to_owned());
+                }
+            }
+            Err(error) => {
+                if error.code == utsushi_ipc::ErrorCode::UnsupportedBitDepth
+                    && !format.is_some_and(|format| format.is_high_bit_depth())
+                {
+                    return Err("UnsupportedBitDepth sans hvcC 10 bits".to_owned());
+                }
+                if error.code == utsushi_ipc::ErrorCode::UnsupportedChroma
+                    && !format.is_some_and(|format| format.chroma_format_idc != 1)
+                {
+                    return Err("UnsupportedChroma sans hvcC non 4:2:0".to_owned());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -372,6 +439,7 @@ mod tests {
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));
             assert_eq!(recent_check(input), Ok(()));
+            assert_eq!(hvcc_check(input), Ok(()));
         }
     }
 

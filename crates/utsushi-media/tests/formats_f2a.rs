@@ -139,6 +139,16 @@ fn given_hevc_10_bit_or_non_420_or_truncated_hvcc_when_parsed_then_typed_refusal
 }
 
 #[test]
+fn given_hevc_10_bit_hvcc_when_parsed_then_unsupported_bit_depth_before_any_decoder() {
+    use utsushi_analyze::corpus_mkv::hvcc_synthetic;
+    let mut hvcc = hvcc_synthetic(1, 2, 2);
+    hvcc[22] = 1;
+    hvcc.extend_from_slice(&[33, 0, 1, 0, 4, 0x42, 0x01, 0x01, 0x60]);
+    let err = CodecConfig::parse(Codec::Hevc, &hvcc).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedBitDepth);
+}
+
+#[test]
 fn cf2a_2_given_bad_version_oversized_frames_and_queue_overflow_when_read_then_rejected_before_alloc() {
     // Version != v1 -> Incompatible.
     let mut bad_ver = Vec::new();
