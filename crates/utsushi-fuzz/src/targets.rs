@@ -113,19 +113,21 @@ pub fn hvcc_check(bytes: &[u8]) -> Result<(), String> {
         let format = format.ok();
         let parsed = utsushi_media::annexb::CodecConfig::parse(utsushi_ipc::Codec::Hevc, bytes);
         match &parsed {
-            Ok(_) => {
+            Ok(cfg) => {
                 let Some(format) = format else {
                     return Err("CodecConfig accepté alors que hvcC est invalide".to_owned());
                 };
-                if !format.is_nv12() {
-                    return Err("CodecConfig accepté pour un hvcC non NV12".to_owned());
+                let ok_nv12 = format.is_nv12() && cfg.pixel_format == utsushi_ipc::PixelFormat::Nv12;
+                let ok_p010 = format.is_main10_420() && cfg.pixel_format == utsushi_ipc::PixelFormat::P010;
+                if !ok_nv12 && !ok_p010 {
+                    return Err("CodecConfig accepté pour un hvcC hors NV12/Main 10 4:2:0".to_owned());
                 }
             }
             Err(error) => {
                 if error.code == utsushi_ipc::ErrorCode::UnsupportedBitDepth
-                    && !format.is_some_and(|format| format.is_high_bit_depth())
+                    && !format.is_some_and(|f| f.chroma_format_idc == 1 && !f.is_nv12() && !f.is_main10_420())
                 {
-                    return Err("UnsupportedBitDepth sans hvcC 10 bits".to_owned());
+                    return Err("UnsupportedBitDepth incohérent avec hvcC".to_owned());
                 }
                 if error.code == utsushi_ipc::ErrorCode::UnsupportedChroma
                     && !format.is_some_and(|format| format.chroma_format_idc != 1)

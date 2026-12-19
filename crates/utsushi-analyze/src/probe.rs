@@ -1151,12 +1151,14 @@ fn pixel_format_of(codec: Codec, codec_private: &[u8]) -> Result<PixelFormat> {
 }
 
 fn pixel_format_from_hevc(format: utsushi_ipc::hevc::HvccFormat) -> Result<PixelFormat> {
-    if format.is_high_bit_depth() {
+    if format.is_nv12() {
+        Ok(PixelFormat::Unknown)
+    } else if format.is_main10_420() {
         Ok(PixelFormat::P010)
     } else if format.chroma_format_idc != 1 {
         Err(ProbeError::UnsupportedChroma)
     } else {
-        Ok(PixelFormat::Unknown)
+        Err(ProbeError::UnsupportedBitDepth)
     }
 }
 

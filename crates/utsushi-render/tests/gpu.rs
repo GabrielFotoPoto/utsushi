@@ -410,3 +410,23 @@ fn un_luid_nul_est_refuse_avant_toute_ouverture() {
     let err = r.import_pool(&announce, SourceProcess::Current).unwrap_err();
     assert!(matches!(err, RenderError::AdapterMismatch { announced: 0, .. }), "{err}");
 }
+
+#[test]
+#[ignore = "GPU matériel requis"]
+fn a5_given_pool_announced_p010_with_nv12_texture_when_imported_then_rejected_and_usable() {
+    let _gpu = gpu_lock();
+    let mut r = renderer(RendererConfig::default());
+    let mut p = Producer::new(r.luid(), Spec::default()).unwrap();
+    let mut lying = p.pool_init(r.luid());
+    lying.pixel_format = utsushi_ipc::PixelFormat::P010;
+    let err = r.import_pool(&lying, SourceProcess::Current).unwrap_err();
+    assert!(
+        matches!(err, RenderError::TextureMismatch { field: "format", .. }),
+        "A5 attendu TextureMismatch(format), obtenu {err:?}"
+    );
+    // Le rendu reste utilisable apres le refus : un vrai pool NV12 s'importe et s'affiche.
+    r.import_pool(&p.pool_init(r.luid()), SourceProcess::Current).expect("import NV12 apres refus A5");
+    let v = p.produce(0, 42);
+    assert_eq!(r.show(0, v).unwrap(), Presented::Yes);
+    assert_eq!(read_number(640, 360, pixels(&r.capture().unwrap())), 42);
+}
