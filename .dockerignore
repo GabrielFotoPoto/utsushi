@@ -26,3 +26,4 @@
 !fuzz/run.sh
 !fuzz/fuzz_targets/**/*.rs
 !fuzz/seeds/**/*.bin
+!fuzz/seeds/**/*.srt
