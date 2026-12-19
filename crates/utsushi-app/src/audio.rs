@@ -3852,6 +3852,22 @@ mod tests {
     }
 
     #[test]
+    fn critere_4_pause_reprise_ne_decale_pas_horloge_audio() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 5_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll initial");
+        assert_eq!(pipeline.clock_position_us(), Some(5_000_000));
+        pipeline.set_paused(true);
+        pipeline.poll(&file).expect("poll en pause");
+        assert_eq!(pipeline.clock_position_us(), Some(5_000_000), "pause : horloge figée sans décalage");
+        pipeline.set_paused(false);
+        state.frames_played.store(1_000 + 960, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(5_020_000), "reprise : horloge reprend sans saut");
+    }
+
+    #[test]
     fn given_no_output_device_when_ring_initialises_then_clock_is_unavailable_without_blocking() {
         let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 0)], open_unavailable_output);
         let file = dummy_file();
