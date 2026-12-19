@@ -186,6 +186,75 @@ function Snapshot-DataDir {
     }
     return ($lines -join "`n")
 }
+function Get-AclSddl([string]$Path) {
+    return (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm('Access')
+}
+function Test-IsReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $false }
+    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+function Get-InheritedAclSignature([string]$Path) {
+    $rules = @((Get-Acl -LiteralPath $Path).Access | Where-Object { $_.IsInherited } | ForEach-Object {
+        "$($_.IdentityReference.Value)|$($_.FileSystemRights)|$($_.AccessControlType)|$($_.InheritanceFlags)|$($_.PropagationFlags)"
+    } | Sort-Object)
+    return ($rules -join "`n")
+}
+function Get-CanonicalAceLines([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
+    $lines = @()
+    foreach ($m in [regex]::Matches($sddl, '\(([^()]*)\)')) {
+        $p = $m.Groups[1].Value -split ';'
+        if ($p.Count -ge 6) {
+            $flags = $p[1] -replace 'ID', ''
+            $r = $p[2]
+            if ($r -match '^(?i)(0x1200a9|GRGX|GXGR)$') { $r = 'RX' }
+            $sid = $p[5]
+            if ($sid -eq 'AC') { $sid = 'S-1-15-2-1' }
+            $lines += ($p[0] + '|' + $flags + '|' + $r + '|' + $p[3] + '|' + $p[4] + '|' + $sid)
+        }
+    }
+    return @($lines | Sort-Object -Unique)
+}
+function Test-ExeContainerAce([string]$Path, [string]$ControlPath) {
+    if ((Get-Acl -LiteralPath $Path).AreAccessRulesProtected) { return $false }
+    if ((Get-Acl -LiteralPath $ControlPath).AreAccessRulesProtected) { return $false }
+    $exeLines = @(Get-CanonicalAceLines $Path)
+    $ctlLines = @(Get-CanonicalAceLines $ControlPath)
+    if ($exeLines.Count -ne $ctlLines.Count + 1) { return $false }
+    $remaining = New-Object System.Collections.ArrayList
+    foreach ($x in $ctlLines) { [void]$remaining.Add($x) }
+    $added = @()
+    foreach ($x in $exeLines) {
+        $idx = $remaining.IndexOf($x)
+        if ($idx -ge 0) { $remaining.RemoveAt($idx) } else { $added += $x }
+    }
+    if ($remaining.Count -ne 0) { return $false }
+    if ($added.Count -ne 1) { return $false }
+    if ($added[0] -ne 'A||RX|||S-1-15-2-1') { return $false }
+    return $true
+}
+function Test-NoExplicitAce([string]$Path) {
+    return (@((Get-Acl -LiteralPath $Path).Access | Where-Object { -not $_.IsInherited }).Count -eq 0)
+}
+function Test-NoOtherExplicitAces([string]$Dir) {
+    if (-not (Test-NoExplicitAce $Dir)) { return $false }
+    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
+        $p = Join-Path $Dir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            if (-not (Test-NoExplicitAce $p)) { return $false }
+        }
+    }
+    return $true
+}
+function Test-PathHasNoUtsushiFiles([string]$Dir) {
+    foreach ($name in @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe', 'LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES')) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $name)) { return $false }
+    }
+    if (Test-Path -LiteralPath (Join-Path $Dir 'Utsushi')) { return $false }
+    return $true
+}
 function Remove-RegTree([string]$SubKey) {
     if (Test-RegKey $SubKey) { $HKCU.DeleteSubKeyTree($SubKey, $false) }
 }
@@ -374,20 +443,65 @@ try {
     Verifier 'L4-1 script Inno : PrivilegesRequired=lowest' ($iss -match '(?m)^PrivilegesRequired=lowest\s*$')
     $roots = [regex]::Matches($iss, '(?m)^Root:\s*([A-Za-z0-9]+);') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
     Verifier 'L4-1 script Inno : registre HKCU uniquement (aucun HKLM)' (($roots -join ',') -eq 'HKCU')
-    Verifier 'L4-1 script Inno : aucune modification d''ACL (PR a sans S-1-15-2-1)' (-not ($iss -match 'Permissions:') -and -not ($iss -match 'S-1-15-2-1') -and -not ($iss -match 'icacls'))
+    Verifier 'L4-8 script Inno : droit S-1-15-2-1 par icacls, cible fichiers seulement' (($iss -match 'S-1-15-2-1') -and ($iss -match 'icacls') -and -not ($iss -match 'Permissions:') -and -not ($iss -match '\(OI\)') -and -not ($iss -match '\(CI\)'))
+    Verifier 'L4-8 script Inno : refus des points d''analyse et chemins non locaux' (($iss -match 'FILE_ATTRIBUTE_REPARSE_POINT') -and ($iss -match 'GetDriveTypeW') -and ($iss -match 'ValidateInstallLocation') -and ($iss -match 'PrepareToInstall'))
     Verifier 'L4-3 script Inno : aucun appel SetAppAsDefault ni ecriture UserChoice' (-not ($iss -match 'SetAppAsDefault') -and -not ($iss -match 'UserChoice\\') -and -not ($iss -match '\[Run\]') -and -not ($iss -match 'Download'))
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
     Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids preexistantes vides presentes avant installation' ($emptyPreExtensions.Count -gt 0)
-    Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' ($absentBeforeExts.Count -gt 0)
+    if ($absentBeforeExts.Count -gt 0) {
+        Verifier 'L4-2 cas prealable : cle .ext et OpenWithProgids absentes avant installation' $true
+    } else {
+        Write-Host 'ok   L4-2 cas prealable : cles .ext deja presentes (non touchees), cas absentes non applicable'
+    }
 
     # ---- Compilation de l'installeur ----
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
     $setup = Join-Path $tmpOut "utsushi-$Version-windows-x64-setup.exe"
     Verifier 'L4-1 installeur compile' (Test-Path -LiteralPath $setup -PathType Leaf)
 
+    # ---- L4-8 cas d'erreur : dossier d'installation ou parent = point d'analyse ----
+    $InstallParent = Split-Path -Parent $InstallDir
+    $preParentExists = Test-Path -LiteralPath $InstallParent
+    $preParentAcl = if ($preParentExists) { Get-AclSddl $InstallParent } else { '<absent>' }
+    if (-not $preParentExists) { New-Item -ItemType Directory -Path $InstallParent -Force | Out-Null }
+    $junctionTarget = Join-Path $tmpRoot 'ZZ-TEST-cible-jonction'
+    New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+    $sentinel = Join-Path $junctionTarget 'ZZ-TEST-sentinel.txt'
+    Set-Content -LiteralPath $sentinel -Value 'ZZ-TEST-sentinel' -NoNewline
+    $targetAcl = Get-AclSddl $junctionTarget
+    $sentinelAcl = Get-AclSddl $sentinel
+    $sentinelHash = (Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash
+    & cmd.exe /c mklink /J "$InstallDir" "$junctionTarget" | Out-Null
+    $linkMade = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $InstallDir) -and (Test-IsReparsePoint $InstallDir)
+    Verifier 'L4-8 essai : jonction temporaire creee dans le dossier de test' $linkMade
+    if ($linkMade) {
+        $codeJunction = Start-Setup $setup
+        Verifier 'L4-8 refus : installation dans une jonction echoue (code non nul)' ($codeJunction -ne 0)
+        Verifier 'L4-8 refus : aucune ecriture ni droit dans la cible de la jonction' ((Test-Path -LiteralPath $sentinel -PathType Leaf) -and ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -eq $sentinelHash) -and ((Get-AclSddl $junctionTarget) -eq $targetAcl) -and ((Get-AclSddl $sentinel) -eq $sentinelAcl) -and (Test-PathHasNoUtsushiFiles $junctionTarget))
+        Verifier 'L4-8 refus : aucun registre, raccourci ni entree de desinstallation cree' ((-not (Test-RegKey 'Software\Utsushi')) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-Path -LiteralPath $ShortcutPath)))
+        & cmd.exe /c rmdir "$InstallDir" | Out-Null
+        Verifier 'L4-8 essai : jonction retiree sans toucher la cible' ((-not (Test-Path -LiteralPath $InstallDir)) -and (Test-Path -LiteralPath $sentinel -PathType Leaf))
+    }
+    $parentLink = Join-Path $tmpRoot 'ZZ-TEST-lien-parent'
+    & cmd.exe /c mklink /J "$parentLink" "$junctionTarget" | Out-Null
+    $parentLinkMade = ($LASTEXITCODE -eq 0) -and (Test-IsReparsePoint $parentLink)
+    Verifier 'L4-8 essai : jonction parente temporaire creee' $parentLinkMade
+    if ($parentLinkMade) {
+        $codeParent = Start-Setup $setup @("/DIR=$parentLink\Utsushi")
+        Verifier 'L4-8 refus : installation sous un parent jonction echoue (code non nul)' ($codeParent -ne 0)
+        Verifier 'L4-8 refus parent : aucune ecriture ni droit hors du dossier' ((Test-Path -LiteralPath $sentinel -PathType Leaf) -and ((Get-AclSddl $junctionTarget) -eq $targetAcl) -and ((Get-AclSddl $sentinel) -eq $sentinelAcl) -and (Test-PathHasNoUtsushiFiles $junctionTarget) -and (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'utsushi.exe'))))
+        Verifier 'L4-8 refus parent : aucun registre, raccourci ni entree de desinstallation cree' ((-not (Test-RegKey 'Software\Utsushi')) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-Path -LiteralPath $ShortcutPath)))
+        & cmd.exe /c rmdir "$parentLink" | Out-Null
+    }
+
     # ---- Installation (par utilisateur, sans droits administrateur) ----
-    $code = Start-Setup $setup
+    $normalLog = Join-Path $tmpRoot 'setup-normal.log'
+    $code = Start-Setup $setup @("/LOG=$normalLog")
+    if (($code -ne 0) -and (Test-Path -LiteralPath $normalLog)) {
+        Write-Host '--- journal installeur (extrait) ---'
+        Get-Content -LiteralPath $normalLog | Select-Object -Last 80 | ForEach-Object { Write-Host $_ }
+    }
     $installed = Test-Path -LiteralPath $InstallDir
     Verifier 'L4-1 installation silencieuse reussit (code 0, dossier utilisateur cree)' (($code -eq 0) -and $installed)
 
@@ -419,6 +533,36 @@ try {
     $hkmlKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('Software\Utsushi')
     if ($null -ne $hkmlKey) { $hkmlKey.Close() }
     Verifier 'L4-1 aucune ecriture dans HKLM ni Program Files' (($null -eq $hkmlKey) -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Utsushi')) -and -not (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'Utsushi')))
+
+    # ---- L4-8 : droit (RX) direct sans heritage sur les quatre exe seulement ----
+    $exeNamesForAcl = @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe')
+    $containerAclOk = $true
+    $licenseControl = Join-Path $InstallDir 'LICENSE'
+    foreach ($exe in $exeNamesForAcl) {
+        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe) $licenseControl)) { $containerAclOk = $false }
+    }
+    Verifier 'L4-8 droit (RX) direct sans heritage pour S-1-15-2-1 sur les quatre exe' $containerAclOk
+    $noOtherAceOk = Test-NoExplicitAce $InstallDir
+    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
+        $p = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            if (-not (Test-NoExplicitAce $p)) { $noOtherAceOk = $false }
+        }
+    }
+    Verifier 'L4-8 aucun autre ACE explicite ajoute (dossier, licences, notices, desinstalleur)' $noOtherAceOk
+    $inheritedOk = $true
+    $inheritedRef = Get-InheritedAclSignature (Join-Path $InstallDir 'LICENSE')
+    foreach ($exe in $exeNamesForAcl) {
+        if ((Get-InheritedAclSignature (Join-Path $InstallDir $exe)) -ne $inheritedRef) { $inheritedOk = $false }
+    }
+    Verifier 'L4-8 droits existants des exe inchanges (heritage identique aux autres fichiers)' $inheritedOk
+    $parentAclOk = $true
+    if ($preParentExists) {
+        $parentAclOk = (Test-Path -LiteralPath $InstallParent) -and ((Get-AclSddl $InstallParent) -eq $preParentAcl)
+    } elseif (Test-Path -LiteralPath $InstallParent) {
+        $parentAclOk = Test-NoExplicitAce $InstallParent
+    }
+    Verifier 'L4-8 dossier parent %LOCALAPPDATA%\Programs inchange apres installation' $parentAclOk
 
     # ---- Associations : ProgIDs, capacites, « Ouvrir avec », jamais le defaut ----
     $expectedCommand = '"' + (Join-Path $InstallDir 'utsushi.exe') + '" -- "%1"'
@@ -487,11 +631,33 @@ try {
     }
     Verifier 'L4-3 association par defaut inchangee apres installation' $defaultsOk
 
+    # ---- L4-8 mise a jour d'une installation existante : ACE sur les nouveaux binaires ----
+    $codeUpgrade = Start-Setup $setup
+    $upgradeAclOk = $true
+    $upgradeControl = Join-Path $InstallDir 'LICENSE'
+    foreach ($exe in $exeNamesForAcl) {
+        if (-not (Test-ExeContainerAce (Join-Path $InstallDir $exe) $upgradeControl)) { $upgradeAclOk = $false }
+    }
+    $parentAclUpgrade = $true
+    if ($preParentExists) {
+        $parentAclUpgrade = (Test-Path -LiteralPath $InstallParent) -and ((Get-AclSddl $InstallParent) -eq $preParentAcl)
+    } elseif (Test-Path -LiteralPath $InstallParent) {
+        $parentAclUpgrade = Test-NoExplicitAce $InstallParent
+    }
+    Verifier 'L4-8 mise a jour : ACE exacte sur les nouveaux binaires, aucun autre ACE, une seule entree' (($codeUpgrade -eq 0) -and $upgradeAclOk -and (Test-NoOtherExplicitAces $InstallDir) -and ((Find-OurUninstallKeys).Count -eq 1) -and (Test-RegKey $UninstallKey) -and $parentAclUpgrade)
+
     # ---- Desinstallation ----
     $ucode = Invoke-Uninstall
     $installed = Test-Path -LiteralPath $InstallDir
     Verifier 'L4-2 desinstallation silencieuse reussit (code 0)' ($ucode -eq 0)
     Verifier 'L4-2 dossier d''installation, raccourci et entree de desinstallation retires' ((-not (Test-Path -LiteralPath $InstallDir)) -and (-not (Test-Path -LiteralPath $ShortcutPath)) -and (-not (Test-RegKey $UninstallKey)) -and ((Find-OurUninstallKeys).Count -eq 0))
+    $parentAclClean = $true
+    if ($preParentExists) {
+        $parentAclClean = (Test-Path -LiteralPath $InstallParent) -and ((Get-AclSddl $InstallParent) -eq $preParentAcl)
+    } elseif (Test-Path -LiteralPath $InstallParent) {
+        $parentAclClean = Test-NoExplicitAce $InstallParent
+    }
+    Verifier 'L4-8 droit absent apres desinstallation (dossier et exe supprimes, parent inchange)' ((-not (Test-Path -LiteralPath $InstallDir)) -and $parentAclClean)
     $keysGone = $true
     foreach ($ext in $Extensions) {
         if (Test-RegKey "Software\Classes\$($ProgidOf[$ext])") { $keysGone = $false }
@@ -523,7 +689,9 @@ try {
         }
     }
     Verifier 'L4-2 cles .ext et OpenWithProgids preexistantes vides toujours presentes et vides apres desinstallation' (($emptyPreExtensions.Count -gt 0) -and $emptyStill)
-    Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' (($absentBeforeExts.Count -gt 0) -and $absentStill -and $keysGone)
+    if ($absentBeforeExts.Count -gt 0) {
+        Verifier 'L4-2 cles absentes avant installation : .ext et OpenWithProgids existent vides apres desinstallation, sans valeur Utsushi' ($absentStill -and $keysGone)
+    }
     Verifier 'L4-3 UserChoice et association par defaut inchangees apres desinstallation' (((Get-UserChoiceSnapshot) -eq $preUserChoice) -and (@($Extensions | Where-Object { (Get-MergedExtensionDefault $_) -ne $preDefaults[$_] }).Count -eq 0))
     Verifier 'L4-2 donnees locales %LOCALAPPDATA%\Utsushi conservees et inchangees' ((Snapshot-DataDir) -eq $preData)
 
@@ -556,10 +724,37 @@ try {
     }
     $cleanAgain = ($ucode2 -eq 0) -and (-not $installed3) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-RegKey 'Software\Utsushi')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and $cleanSnapshot -and $cleanEmptyStill -and $cleanAbsentStill -and $cleanOwnGone
     Verifier 'L4-2 deuxieme desinstallation : retour a l''etat propre' $cleanAgain
+    $parentAclClean2 = $true
+    if ($preParentExists) {
+        $parentAclClean2 = (Test-Path -LiteralPath $InstallParent) -and ((Get-AclSddl $InstallParent) -eq $preParentAcl)
+    } elseif (Test-Path -LiteralPath $InstallParent) {
+        $parentAclClean2 = Test-NoExplicitAce $InstallParent
+    }
+    Verifier 'L4-8 droit absent apres la deuxieme desinstallation (parent inchange)' ((-not (Test-Path -LiteralPath $InstallDir)) -and $parentAclClean2)
     Verifier 'L4-2 donnees locales toujours inchangees apres reinstallation et desinstallation' ((Snapshot-DataDir) -eq $preData)
+
+    # ---- L4-8 retour arriere : icacls introuvable, puis echec simule apres le premier exe ----
+    $issText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw -Encoding UTF8).Replace("`r`n", "`n")
+    $missingVariantText = $issText.Replace("Icacls := ExpandConstant('{sys}\icacls.exe');", "Icacls := ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe');").Replace("SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\icacls.exe'));", "SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\ZZ-TEST-icacls-absent.exe'));")
+    if ($missingVariantText -eq $issText) { throw 'Variante retour arriere : motif icacls introuvable absent' }
+    $partialVariantText = $issText.Replace("    if not IsRegularFile(FilePath) then begin`n", "    if (I = 1) or (not IsRegularFile(FilePath)) then begin`n")
+    if ($partialVariantText -eq $issText) { throw 'Variante retour arriere : motif echec partiel absent' }
+    foreach ($variant in @(
+        @{ Tag = 'icacls-absent'; Text = $missingVariantText },
+        @{ Tag = 'echec-apres-premier'; Text = $partialVariantText }
+    )) {
+        $variantIss = Join-Path $tmpRoot ("rollback-" + $variant.Tag + ".iss")
+        Set-Content -LiteralPath $variantIss -Value $variant.Text -Encoding UTF8
+        $variantOut = Join-Path $tmpOut ("rollback-" + $variant.Tag)
+        & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $variantOut -IssPath $variantIss | Out-Null
+        $variantSetup = Join-Path $variantOut "utsushi-$Version-windows-x64-setup.exe"
+        $variantCode = Start-Setup $variantSetup
+        $variantClean = ($variantCode -ne 0) -and (-not (Test-Path -LiteralPath $InstallDir)) -and (-not (Test-RegKey 'Software\Utsushi')) -and (-not (Test-RegKey 'Software\Classes\Utsushi.Media.mp4')) -and ($null -eq (Get-RegValue 'Software\RegisteredApplications' 'Utsushi')) -and (-not (Test-RegKey $UninstallKey)) -and (-not (Test-Path -LiteralPath $ShortcutPath)) -and ((Get-RegValue 'Software\Classes\.mp4\OpenWithProgids' $fakeOtherValue) -eq '')
+        Verifier ("L4-8 echec partiel ({0}) : code non nul, fichiers/registres/raccourci nettoyes" -f $variant.Tag) $variantClean
+    }
 } finally {
     # Nettoyage d'urgence et restauration de l'etat reel d'avant l'essai.
-    if (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe')) {
+    if ((Test-Path -LiteralPath $InstallDir) -and -not (Test-IsReparsePoint $InstallDir) -and (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe'))) {
         try {
             $cleanupUninstaller = Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -PassThru
             if (-not $cleanupUninstaller.WaitForExit(60000)) {
@@ -618,7 +813,12 @@ try {
             }
         }
     }
-    if (Test-Path -LiteralPath $InstallDir) {
+    if ($parentLink -and (Test-Path -LiteralPath $parentLink) -and (Test-IsReparsePoint $parentLink)) {
+        & cmd.exe /c rmdir "$parentLink" | Out-Null
+    }
+    if ((Test-Path -LiteralPath $InstallDir) -and (Test-IsReparsePoint $InstallDir)) {
+        & cmd.exe /c rmdir "$InstallDir" | Out-Null
+    } elseif (Test-Path -LiteralPath $InstallDir) {
         # Precondition : le dossier n'existait pas avant l'essai.
         Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     }

@@ -99,12 +99,347 @@ Root: HKCU; Subkey: "Software\Utsushi\Capabilities\FileAssociations"; ValueType:
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Utsushi"; ValueData: "Software\Utsushi\Capabilities"; Flags: uninsdeletevalue
 
 [Code]
+var
+  ContainerChangedMask: Integer;
+  ContainerFailure: String;
+  HadPreviousInstall: Boolean;
+
 procedure SHChangeNotify(wEventId, uFlags: Longint; dwItem1, dwItem2: Longint);
   external 'SHChangeNotify@shell32.dll stdcall';
+function GetFileAttributesW(lpFileName: String): LongInt;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function GetDriveTypeW(lpRootPathName: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall';
+procedure ExitProcess(uExitCode: Cardinal);
+  external 'ExitProcess@kernel32.dll stdcall';
+function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 procedure NotifyAssociations;
 begin
   SHChangeNotify($08000000, $1000, 0, 0);
+end;
+
+function DeliverableName(Index: Integer): String;
+begin
+  case Index of
+    0: Result := 'utsushi.exe';
+    1: Result := 'utsushi-decode.exe';
+    2: Result := 'utsushi-analyze-child.exe';
+    3: Result := 'utsushi-audio.exe';
+  else
+    Result := '';
+  end;
+end;
+
+function ValidateInstallLocation(const Dir: String): String;
+var
+  S, Root, Prefix, Component: String;
+  I, J: Integer;
+  Attrs: LongInt;
+  DriveType: Cardinal;
+begin
+  Result := '';
+  S := Dir;
+  while (Length(S) > 3) and (S[Length(S)] = '\') do
+    S := Copy(S, 1, Length(S) - 1);
+  if (Length(S) < 3) or (S[2] <> ':') or (S[3] <> '\') then begin
+    Result := 'Refus : le chemin d''installation doit etre un chemin local absolu.';
+    Exit;
+  end;
+  if (Pos('\\', S) > 0) or (Pos('/', S) > 0) or (Pos(':', Copy(S, 3, Length(S))) > 0) then begin
+    Result := 'Refus : chemin d''installation invalide.';
+    Exit;
+  end;
+  Root := Copy(S, 1, 3);
+  DriveType := GetDriveTypeW(Root);
+  if DriveType <> 3 then begin
+    Result := 'Refus : le dossier d''installation doit etre sur un disque local fixe.';
+    Exit;
+  end;
+  Prefix := Root;
+  I := 4;
+  while I <= Length(S) do begin
+    J := I;
+    while (J <= Length(S)) and (S[J] <> '\') do
+      Inc(J);
+    Component := Copy(S, I, J - I);
+    if (Component = '') or (Component = '.') or (Component = '..') then begin
+      Result := 'Refus : chemin d''installation invalide.';
+      Exit;
+    end;
+    if Prefix[Length(Prefix)] <> '\' then
+      Prefix := Prefix + '\';
+    Prefix := Prefix + Component;
+    Attrs := GetFileAttributesW(Prefix);
+    if Attrs <> -1 then begin
+      if (Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then begin
+        Result := 'Refus : le dossier d''installation ou un parent est un point d''analyse (jonction ou lien symbolique).';
+        Exit;
+      end;
+      if (Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+        Result := 'Refus : un element du chemin d''installation n''est pas un dossier.';
+        Exit;
+      end;
+    end else begin
+      if FileExists(Prefix) then begin
+        Result := 'Refus : un element du chemin d''installation n''est pas un dossier.';
+        Exit;
+      end;
+      if not DirExists(Prefix) then
+        Break;
+      Result := 'Refus : impossible de verifier le chemin d''installation.';
+      Exit;
+    end;
+    I := J + 1;
+  end;
+end;
+
+function IsRegularFile(const FilePath: String): Boolean;
+var
+  Attrs: LongInt;
+begin
+  Attrs := GetFileAttributesW(FilePath);
+  Result := (Attrs <> -1) and ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) = 0)
+    and ((Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0);
+end;
+
+function RunIcacls(const Params: String; var Code: Integer): Boolean;
+var
+  Icacls: String;
+begin
+  Result := False;
+  Code := -1;
+  Icacls := ExpandConstant('{sys}\icacls.exe');
+  if not FileExists(Icacls) then
+    Exit;
+  if not Exec(Icacls, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Exit;
+  Result := (Code = 0);
+end;
+
+function FirstOutputLine(const Lines: TArrayOfString): String;
+begin
+  if GetArrayLength(Lines) > 0 then
+    Result := Lines[0]
+  else
+    Result := '';
+end;
+
+function TryPowerShellCapture(const ExePath, Params: String; var Code: Integer;
+  var Output: TExecOutput): Boolean;
+begin
+  Result := False;
+  Code := -1;
+  if (ExePath = '') or (not FileExists(ExePath)) then
+    Exit;
+  try
+    Result := ExecAndCaptureOutput(ExePath, Params, '', SW_SHOWNORMAL,
+      ewWaitUntilTerminated, Code, Output);
+  except
+    Log('Utsushi: ExecAndCaptureOutput ' + ExePath + ': ' + GetExceptionMessage);
+    Result := False;
+  end;
+end;
+
+function RunPowerShellCapture(const Params: String; var Code: Integer;
+  var Output: TExecOutput): Boolean;
+var
+  ExePath: String;
+begin
+  Result := False;
+  SetEnvironmentVariable('PSModulePath',
+    ExpandConstant('{win}\System32\WindowsPowerShell\v1.0\Modules'));
+  ExePath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if TryPowerShellCapture(ExePath, Params, Code, Output) then begin
+    Result := True;
+    Exit;
+  end;
+  ExePath := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
+  if TryPowerShellCapture(ExePath, Params, Code, Output) then begin
+    Result := True;
+    Exit;
+  end;
+  ExePath := ExpandConstant('{win}\System32\WindowsPowerShell\v1.0\powershell.exe');
+  if TryPowerShellCapture(ExePath, Params, Code, Output) then begin
+    Result := True;
+    Exit;
+  end;
+end;
+
+function ApplyAndVerifyContainerRight(const FilePath: String; var Code: Integer): Boolean;
+var
+  Script: String;
+  Output: TExecOutput;
+begin
+  Result := False;
+  Code := -1;
+  SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', FilePath);
+  SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', ExpandConstant('{sys}\icacls.exe'));
+  Script := 'function Get-Canon($path) { '
+    + '$l=Get-Acl -LiteralPath $path; '
+    + '$s=$l.GetSecurityDescriptorSddlForm(''Access''); $o=@(); '
+    + 'foreach ($m in [regex]::Matches($s,''\(([^()]*)\)'')) { '
+    + '$p=$m.Groups[1].Value.Split('';''); if ($p.Count -ge 6) { '
+    + '$fl=($p[1] -replace ''ID'',[string]::Empty); '
+    + '$r=$p[2]; if ($r -match ''^(?i)(0x1200a9|GRGX|GXGR)$'') { $r=''RX'' }; '
+    + '$sid=$p[5]; if ($sid -eq ''AC'') { $sid=''S-1-15-2-1'' }; '
+    + '$o += ($p[0]+''|''+$fl+''|''+$r+''|''+$p[3]+''|''+$p[4]+''|''+$sid) } }; '
+    + 'return @($o | Sort-Object -Unique) }; '
+    + '$before=@(Get-Canon $env:UTSUSHI_SETUP_ACL_FILE); '
+    + 'if ((Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE).AreAccessRulesProtected) { '
+    + 'Write-Output (''ERR inherited before''); exit 14 }; '
+    + '& $env:UTSUSHI_SETUP_ICACLS $env:UTSUSHI_SETUP_ACL_FILE ''/grant'' ''*S-1-15-2-1:(RX)'' | Out-Null; '
+    + '$ic=$LASTEXITCODE; if ($ic -ne 0) { Write-Output (''ERR icacls='' + $ic); exit 20 }; '
+    + '$after=@(Get-Canon $env:UTSUSHI_SETUP_ACL_FILE); '
+    + 'if ((Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE).AreAccessRulesProtected) { '
+    + 'Write-Output (''ERR inherited after''); exit 15 }; '
+    + '$s2=(Get-Acl -LiteralPath $env:UTSUSHI_SETUP_ACL_FILE).GetSecurityDescriptorSddlForm(''Access''); '
+    + 'if ($s2 -notmatch ''\(A;;[^;]*;[^;]*;[^;]*;(AC|S-1-15-2-1)\)'') { '
+    + 'Write-Output (''ERR explicit AC absent''); exit 16 }; '
+    + 'if ($after.Count -ne $before.Count + 1) { '
+    + 'Write-Output (''ERR rules before='' + $before.Count + '' after='' + $after.Count); exit 10 }; '
+    + '$rem=New-Object System.Collections.ArrayList; '
+    + 'foreach ($x in $before) { [void]$rem.Add($x) }; $added=@(); '
+    + 'foreach ($x in $after) { $idx=$rem.IndexOf($x); if ($idx -ge 0) { $rem.RemoveAt($idx) } else { $added += $x } }; '
+    + 'if ($rem.Count -ne 0) { Write-Output (''ERR removed='' + ($rem -join ''||'')); exit 11 }; '
+    + 'if ($added.Count -ne 1) { Write-Output (''ERR added='' + ($added -join ''||'')); exit 12 }; '
+    + 'if ($added[0] -ne ''A||RX|||S-1-15-2-1'') { Write-Output (''ERR got='' + $added[0]); exit 13 }; '
+    + 'exit 0';
+  try
+    if not RunPowerShellCapture('-NoProfile -NonInteractive -Command "' + Script + '"',
+      Code, Output) then
+      Exit;
+    if Code <> 0 then begin
+      Log('Utsushi: pose/verification ACL echouee (code ' + IntToStr(Code) + ') '
+        + FirstOutputLine(Output.StdOut) + ' ' + FirstOutputLine(Output.StdErr));
+      Exit;
+    end;
+    Result := True;
+  finally
+    SetEnvironmentVariable('UTSUSHI_SETUP_ACL_FILE', '');
+    SetEnvironmentVariable('UTSUSHI_SETUP_ICACLS', '');
+  end;
+end;
+
+function RemoveContainerRight(const FilePath: String; var Code: Integer): Boolean;
+begin
+  Result := RunIcacls('"' + FilePath + '" /remove "*S-1-15-2-1"', Code);
+end;
+
+function RollbackContainerRights: Boolean;
+var
+  I, Code: Integer;
+  FilePath: String;
+begin
+  Result := True;
+  for I := 0 to 3 do begin
+    if (ContainerChangedMask and (1 shl I)) <> 0 then begin
+      FilePath := ExpandConstant('{app}') + '\' + DeliverableName(I);
+      if IsRegularFile(FilePath) then begin
+        if not RemoveContainerRight(FilePath, Code) then
+          Result := False;
+      end;
+    end;
+  end;
+  ContainerChangedMask := 0;
+end;
+
+function ApplyContainerRights: Boolean;
+var
+  I, Code: Integer;
+  Dir, FilePath, Err: String;
+begin
+  Result := False;
+  ContainerFailure := '';
+  ContainerChangedMask := 0;
+  Dir := ExpandConstant('{app}');
+  Err := ValidateInstallLocation(Dir);
+  if Err <> '' then begin
+    ContainerFailure := Err;
+    Exit;
+  end;
+  for I := 0 to 3 do begin
+    FilePath := Dir + '\' + DeliverableName(I);
+    if not IsRegularFile(FilePath) then begin
+      ContainerFailure := 'Echec de securisation : fichier absent ou invalide (' + DeliverableName(I) + ').';
+      Exit;
+    end;
+    ContainerChangedMask := ContainerChangedMask or (1 shl I);
+    if not ApplyAndVerifyContainerRight(FilePath, Code) then begin
+      ContainerFailure := 'Echec de la pose ou de la verification de l''ACE (RX) S-1-15-2-1 sur '
+        + DeliverableName(I) + ' (code ' + IntToStr(Code) + ').';
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+procedure RollbackFailedInstall;
+var
+  Dir, Shortcut: String;
+begin
+  RollbackContainerRights;
+  if not HadPreviousInstall then begin
+    Dir := ExpandConstant('{app}');
+    DeleteFile(Dir + '\utsushi.exe');
+    DeleteFile(Dir + '\utsushi-decode.exe');
+    DeleteFile(Dir + '\utsushi-analyze-child.exe');
+    DeleteFile(Dir + '\utsushi-audio.exe');
+    DeleteFile(Dir + '\LICENSE');
+    DeleteFile(Dir + '\README-PREVERSION.md');
+    DeleteFile(Dir + '\THIRD-PARTY-LICENSES');
+    DeleteFile(Dir + '\unins000.exe');
+    DeleteFile(Dir + '\unins000.dat');
+    DeleteFile(Dir + '\unins000.msg');
+    RemoveDir(Dir);
+    Shortcut := ExpandConstant('{autoprograms}\Utsushi.lnk');
+    DeleteFile(Shortcut);
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mp4');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mov');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.mkv');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Utsushi.Media.avi');
+    RegDeleteValue(HKCU, 'Software\Classes\.mp4\OpenWithProgids', 'Utsushi.Media.mp4');
+    RegDeleteValue(HKCU, 'Software\Classes\.mov\OpenWithProgids', 'Utsushi.Media.mov');
+    RegDeleteValue(HKCU, 'Software\Classes\.mkv\OpenWithProgids', 'Utsushi.Media.mkv');
+    RegDeleteValue(HKCU, 'Software\Classes\.avi\OpenWithProgids', 'Utsushi.Media.avi');
+    RegDeleteValue(HKCU, 'Software\RegisteredApplications', 'Utsushi');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mp4');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mov');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.mkv');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities\FileAssociations', '.avi');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities', 'ApplicationName');
+    RegDeleteValue(HKCU, 'Software\Utsushi\Capabilities', 'ApplicationDescription');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities\FileAssociations');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi\Capabilities');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Utsushi');
+    RegDeleteKeyIncludingSubkeys(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7F3C2A1-5D4E-4A6B-9C8D-1E2F3A4B5C6D}_is1');
+    NotifyAssociations;
+  end;
+end;
+
+procedure RemoveContainerRightsFromInstalledFiles;
+var
+  I, Code: Integer;
+  Dir, FilePath, Err: String;
+begin
+  Dir := ExpandConstant('{app}');
+  Err := ValidateInstallLocation(Dir);
+  if Err <> '' then
+    Exit;
+  for I := 0 to 3 do begin
+    FilePath := Dir + '\' + DeliverableName(I);
+    if IsRegularFile(FilePath) then
+      RemoveContainerRight(FilePath, Code);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  HadPreviousInstall := RegKeyExists(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7F3C2A1-5D4E-4A6B-9C8D-1E2F3A4B5C6D}_is1');
+  Result := ValidateInstallLocation(ExpandConstant('{app}'));
 end;
 
 procedure CleanEmptyUtsushiKeys;
@@ -117,12 +452,23 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then begin
+    if not ApplyContainerRights then begin
+      Log('Utsushi: ' + ContainerFailure);
+      RollbackFailedInstall;
+      SuppressibleMsgBox(ContainerFailure, mbError, MB_OK, IDOK);
+      // Inno Setup absorbe les exceptions de CurStepChanged(ssPostInstall) et
+      // ignorerait le code de retour d'une entree de la section Run : on termine apres nettoyage.
+      ExitProcess(1);
+    end;
     NotifyAssociations;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    RemoveContainerRightsFromInstalledFiles;
   if CurUninstallStep = usPostUninstall then begin
     CleanEmptyUtsushiKeys;
     NotifyAssociations;
