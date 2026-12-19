@@ -83,6 +83,13 @@ fn fixture_path(name: &str) -> PathBuf {
     path
 }
 
+fn asc_51_position(bytes: &[u8]) -> usize {
+    bytes
+        .windows(2)
+        .position(|w| w == [0x11, 0xB0])
+        .expect("motif ASC AAC-LC 5.1 [0x11, 0xB0] absent de la fixture ZZ-TEST-51.m4a")
+}
+
 fn spawn_audio(exe: &Path) -> (utsushi_process::Child, PcmRingReader, u64) {
     let reader = PcmRingReader::create(RING_CAPACITY_BYTES).expect("creation section PCM");
     let spec = ChildSpec {
@@ -371,13 +378,78 @@ fn b5_canaux_non_pris_en_charge_et_pce_refuses() {
     assert_eq!(MftAacDecoder::new(48_000, 2, &[0x11, 0x80]).err(), Some(ErrorCode::UnsupportedAudio));
     // HE-AAC multicanal (AOT=5 SBR, 48 kHz, 6 ch -> 00101_001 1_0110_000 = 0x29, 0xB0) : hors perimetre -> refuse.
     let mut mp4_pce = fs::read(fixture_path("ZZ-TEST-51.m4a")).expect("lecture ZZ-TEST-51.m4a");
-    if let Some(pos) = mp4_pce.windows(2).position(|w| w == [0x11, 0xB0]) {
-        mp4_pce[pos + 1] = 0x80; // channelConfiguration = 0 (PCE)
-        let pce_path = dir.file("ZZ-TEST-pce.m4a");
-        fs::write(&pce_path, &mp4_pce).expect("ecriture PCE");
-        let file = File::open(&pce_path).expect("ouverture PCE");
-        assert_eq!(AudioDecoderSession::open(file, 0).err(), Some(ErrorCode::UnsupportedAudio));
-    }
+    let pos = asc_51_position(&mp4_pce);
+    mp4_pce[pos + 1] = 0x80; // channelConfiguration = 0 (PCE)
+    let pce_path = dir.file("ZZ-TEST-pce.m4a");
+    fs::write(&pce_path, &mp4_pce).expect("ecriture PCE");
+    let file = File::open(&pce_path).expect("ouverture PCE");
+    assert_eq!(AudioDecoderSession::open(file, 0).err(), Some(ErrorCode::UnsupportedAudio));
+}
+
+/// B5 (erreur) : conteneur mp4a declarant 6 canaux mais ASC 7.1 -> refuse avant MftAacDecoder::new.
+#[test]
+fn b5_conteneur_mp4a_6_canaux_asc_71_refuse_avant_le_mft() {
+    let dir = TempDirGuard::create("b5-asc71");
+    let mut mp4 = fs::read(fixture_path("ZZ-TEST-51.m4a")).expect("lecture ZZ-TEST-51.m4a");
+    let mp4a = mp4.windows(4).position(|w| w == b"mp4a").expect("boite mp4a absente");
+    let declared = u16::from_be_bytes([mp4[mp4a + 20], mp4[mp4a + 21]]);
+    assert_eq!(declared, 6, "B5 : le conteneur mp4a de la fixture doit declarer 6 canaux");
+
+    let pos = asc_51_position(&mp4);
+    mp4[pos + 1] = 0xB8; // ASC 7.1 (channelConfiguration = 7 -> 8 canaux)
+    let path = dir.file("ZZ-TEST-asc71-dans-mp4a6.mp4");
+    fs::write(&path, &mp4).expect("ecriture ASC 7.1");
+    let file = File::open(&path).expect("ouverture ASC 7.1");
+    assert_eq!(
+        AudioDecoderSession::open(file, 0).err(),
+        Some(ErrorCode::UnsupportedAudio),
+        "B5 : conteneur 6 canaux + ASC 7.1 doit etre refuse avant le MFT"
+    );
+}
+
+/// B5 (erreur) : HE-AAC 5.1 (AOT=5, 48 kHz, 6 canaux) -> refuse typé UnsupportedAudio.
+#[test]
+fn b5_he_aac_51_refuse() {
+    let dir = TempDirGuard::create("b5-he-aac");
+    let mut mp4 = fs::read(fixture_path("ZZ-TEST-51.m4a")).expect("lecture ZZ-TEST-51.m4a");
+    let pos = asc_51_position(&mp4);
+    mp4[pos] = 0x29; // AOT=5 SBR, 48 kHz, 6 canaux : [0x29, 0xB0]
+    let path = dir.file("ZZ-TEST-he-aac51.m4a");
+    fs::write(&path, &mp4).expect("ecriture HE-AAC 5.1");
+    let file = File::open(&path).expect("ouverture HE-AAC 5.1");
+    assert_eq!(
+        AudioDecoderSession::open(file, 0).err(),
+        Some(ErrorCode::UnsupportedAudio),
+        "B5 : HE-AAC 5.1 doit etre refuse"
+    );
+    assert_eq!(MftAacDecoder::new(48_000, 6, &[0x29, 0xB0]).err(), Some(ErrorCode::UnsupportedAudio));
+}
+
+/// B5 (erreur) : ASC vide (absent) dans un conteneur mp4a 6 canaux -> refuse avant le MFT.
+#[test]
+fn b5_asc_vide_dans_mp4a_6_canaux_refuse_avant_le_mft() {
+    let dir = TempDirGuard::create("b5-asc-vide");
+    let mut mp4 = fs::read(fixture_path("ZZ-TEST-51.m4a")).expect("lecture ZZ-TEST-51.m4a");
+    let mp4a = mp4.windows(4).position(|w| w == b"mp4a").expect("boite mp4a absente");
+    assert_eq!(u16::from_be_bytes([mp4[mp4a + 20], mp4[mp4a + 21]]), 6);
+    let pos = asc_51_position(&mp4);
+    // DecoderSpecificInfo (tag 0x05) devient un descripteur inconnu : le conteneur garde 6 canaux mais l'ASC est vide.
+    let descriptor_tag =
+        mp4[..pos].windows(3).rposition(|w| w == [0x05, 0x80, 0x80]).expect("descripteur ASC introuvable");
+    mp4[descriptor_tag] = 0x07;
+    let path = dir.file("ZZ-TEST-sans-asc-mp4a6.mp4");
+    fs::write(&path, &mp4).expect("ecriture sans ASC");
+    let file = File::open(&path).expect("ouverture sans ASC");
+    assert_eq!(
+        AudioDecoderSession::open(file, 0).err(),
+        Some(ErrorCode::UnsupportedAudio),
+        "B5 : ASC vide + conteneur 6 canaux doit etre refuse avant le MFT"
+    );
+    assert_eq!(
+        MftAacDecoder::new(48_000, 6, &[]).err(),
+        Some(ErrorCode::UnsupportedAudio),
+        "B5 : MftAacDecoder::new doit refuser 6 canaux avec ASC vide"
+    );
 }
 
 /// B8 : GIVEN 10 minutes de 5.1 a 48 kHz WHEN elles sont lues THEN aucune sous-alimentation,

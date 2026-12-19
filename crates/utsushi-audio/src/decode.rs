@@ -164,21 +164,8 @@ impl AudioDecoderSession {
         }
         let channels_usize = if codec == CODEC_ID_AAC {
             let asc = params.extra_data.as_deref().unwrap_or(&[]);
-            if !asc.is_empty() {
-                // Toujours inspecter l'ASC : rejette PCE (channelConfiguration == 0, B5) et HE-AAC multicanal
-                // meme si le conteneur (ex. boite mp4a) annonce 2 canaux par defaut.
-                let Some(ch) = aac_channels_from_asc(asc) else {
-                    return Err(ErrorCode::UnsupportedAudio);
-                };
-                if ch > 2 && is_he_aac_asc(asc) {
-                    return Err(ErrorCode::UnsupportedAudio);
-                }
-                usize::from(ch)
-            } else if let Some(ch) = params.channels.as_ref() {
-                ch.count()
-            } else {
-                return Err(ErrorCode::UnsupportedAudio);
-            }
+            let declared = params.channels.as_ref().map(|ch| ch.count());
+            usize::from(aac_channels_for_decode(asc, declared)?)
         } else if let Some(ch) = params.channels.as_ref() {
             ch.count()
         } else {
@@ -496,8 +483,24 @@ pub fn aac_channels_from_asc(asc: &[u8]) -> Option<u8> {
     }
 }
 
+/// Resout les canaux AAC depuis l'ASC ou, s'il est vide, depuis le conteneur.
+/// Un conteneur multicanal avec ASC vide est refuse (pas de MFT sans verification).
+fn aac_channels_for_decode(asc: &[u8], declared_channels: Option<usize>) -> Result<u8, ErrorCode> {
+    if asc.is_empty() {
+        return match declared_channels {
+            Some(ch @ (1 | 2)) => Ok(ch as u8),
+            _ => Err(ErrorCode::UnsupportedAudio),
+        };
+    }
+    let ch = aac_channels_from_asc(asc).ok_or(ErrorCode::UnsupportedAudio)?;
+    if ch > 2 && is_he_aac_asc(asc) {
+        return Err(ErrorCode::UnsupportedAudio);
+    }
+    Ok(ch)
+}
+
 /// Detecte un AudioSpecificConfig explicite HE-AAC (SBR = AOT 5 ou PS = AOT 29).
-fn is_he_aac_asc(asc: &[u8]) -> bool {
+pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
     if asc.is_empty() {
         return false;
     }
@@ -542,7 +545,10 @@ mod tests {
     use symphonia::core::packet::Packet;
     use utsushi_ipc::ErrorCode;
 
-    use super::{AudioDecoderSession, aac_channels_from_asc, detect_unsupported_raw_header};
+    use super::{
+        AudioDecoderSession, aac_channels_for_decode, aac_channels_from_asc, detect_unsupported_raw_header,
+        is_he_aac_asc,
+    };
 
     struct SeekInjectingFormatReader {
         inner: Box<dyn FormatReader>,
@@ -624,6 +630,37 @@ mod tests {
         // AAC-LC (2), 48 kHz (idx=3), 7.1 (ch=7) -> 00010_001 1_0111_000 = 0x11, 0xB8
         assert_eq!(aac_channels_from_asc(&[0x11, 0xB8]), Some(8));
         assert_eq!(aac_channels_from_asc(&[]), None);
+    }
+
+    #[test]
+    fn asc_tronque_ou_hostile_est_refuse() {
+        // Longueurs 0 et 1 : en-tete incomplet.
+        assert_eq!(aac_channels_from_asc(&[]), None);
+        assert_eq!(aac_channels_from_asc(&[0x11]), None);
+        // AAC-LC (2), frequence explicite (idx=15), 4 octets : channelConfiguration absent.
+        assert_eq!(aac_channels_from_asc(&[0x17, 0x80, 0x5D, 0xC0]), None);
+        // Meme ASC complet sur 5 octets avec channelConfiguration = 6.
+        assert_eq!(aac_channels_from_asc(&[0x17, 0x80, 0x5D, 0xC0, 0x30]), Some(6));
+        // AOT 31 (en-tete etendu) refuse.
+        assert_eq!(aac_channels_from_asc(&[0xF8, 0x00]), None);
+    }
+
+    #[test]
+    fn is_he_aac_detecte_he_aac_51() {
+        assert!(is_he_aac_asc(&[0x29, 0xB0]), "HE-AAC 5.1 (AOT=5, 48 kHz, 6 canaux) doit etre detecte");
+        assert!(!is_he_aac_asc(&[0x11, 0xB0]), "AAC-LC 5.1 ne doit pas etre pris pour HE-AAC");
+        assert!(!is_he_aac_asc(&[]));
+    }
+
+    #[test]
+    fn asc_vide_avec_conteneur_multicanal_est_refuse_avant_le_mft() {
+        // Un conteneur qui declare 6 canaux ne doit pas faire passer un ASC vide au MFT.
+        assert_eq!(aac_channels_for_decode(&[], Some(6)), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[], Some(8)), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[], Some(2)), Ok(2));
+        assert_eq!(aac_channels_for_decode(&[], None), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[0x11, 0xB0], Some(6)), Ok(6));
+        assert_eq!(aac_channels_for_decode(&[0x29, 0xB0], Some(6)), Err(ErrorCode::UnsupportedAudio));
     }
 
     /// GIVEN un `FormatReader::seek` qui renvoie `SeekError(OutOfRange)` sans passer par `reopen_demuxer`

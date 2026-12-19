@@ -269,6 +269,12 @@ impl MftAacDecoder {
         if !matches!(channels, 1 | 2 | 6) {
             return Err(ErrorCode::UnsupportedAudio);
         }
+        if channels > 2 && audio_specific_config.is_empty() {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        if channels > 2 && crate::decode::is_he_aac_asc(audio_specific_config) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
         if !audio_specific_config.is_empty() {
             match crate::decode::aac_channels_from_asc(audio_specific_config) {
                 Some(asc_ch) if asc_ch == channels => {}

@@ -164,14 +164,17 @@ pub fn audio_spawn_error_kind(error: &SpawnError) -> ErrorKind {
 /// - Mono et stéréo (`1` ou `2` canaux) : inchangés au bit près vers stéréo/mono identique (B6).
 /// - 5.1 (`6` canaux) et 7.1 (`8` canaux) : downmix ITU-R BS.775 avec écrêtage doux (`downmix_to_stereo`).
 /// - Dispositions non prises en charge (`3`, `4`, `5`, `7` canaux) : refusées (aucune copie silencieuse de L/R seuls, B5).
-pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>) {
+pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>) -> Result<(), PcmError> {
     dst.clear();
-    if !is_supported_channel_count(in_ch) || out_ch == 0 {
-        return;
+    if !is_supported_channel_count(in_ch) {
+        return Err(PcmError::InvalidChannels(in_ch));
+    }
+    if !matches!(out_ch, 1 | 2) {
+        return Err(PcmError::InvalidChannels(out_ch));
     }
     if in_ch == out_ch {
         dst.extend_from_slice(samples);
-        return;
+        return Ok(());
     }
     let in_c = usize::from(in_ch);
     let out_c = usize::from(out_ch);
@@ -183,24 +186,24 @@ pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>
                 dst.push(s);
                 dst.push(s);
             }
+            Ok(())
         }
         (2, 1) => {
             for frame in samples[..frames * 2].as_chunks::<2>().0 {
                 dst.push(0.5 * (frame[0] + frame[1]));
             }
+            Ok(())
         }
-        (6 | 8, 2) => {
-            let _ = downmix_to_stereo(&samples[..frames * in_c], in_ch, dst);
-        }
+        (6 | 8, 2) => downmix_to_stereo(samples, in_ch, dst),
         (6 | 8, 1) => {
             let mut stereo = Vec::new();
-            if downmix_to_stereo(&samples[..frames * in_c], in_ch, &mut stereo).is_ok() {
-                for frame in stereo.as_chunks::<2>().0 {
-                    dst.push(0.5 * (frame[0] + frame[1]));
-                }
+            downmix_to_stereo(samples, in_ch, &mut stereo)?;
+            for frame in stereo.as_chunks::<2>().0 {
+                dst.push(0.5 * (frame[0] + frame[1]));
             }
+            Ok(())
         }
-        _ => {}
+        _ => Err(PcmError::InvalidChannels(out_ch)),
     }
 }
 
@@ -989,7 +992,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             };
             let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let out_ch = output.channels();
-            adapt_channels(&resampled, resampled_ch, out_ch, &mut self.pending_pcm);
+            if adapt_channels(&resampled, resampled_ch, out_ch, &mut self.pending_pcm).is_err() {
+                self.child.stop();
+                return Err(ErrorKind::AudioStopped);
+            }
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_clock_pts = block_clock_pts;
@@ -4005,19 +4011,19 @@ mod tests {
     fn b6_mono_and_stereo_are_bit_exact() {
         let mut dst = Vec::new();
         let stereo = [1.0f32, -1.0, 0.999_999, -0.999_999, 0.0, -0.0, 1e-30, -1e-30, 0.123_456, -0.654_321];
-        adapt_channels(&stereo, 2, 2, &mut dst);
+        adapt_channels(&stereo, 2, 2, &mut dst).expect("B6 : stereo");
         assert_eq!(dst.len(), stereo.len());
         for (a, b) in dst.iter().zip(stereo.iter()) {
             assert_eq!(a.to_bits(), b.to_bits(), "B6 : stereo doit etre inchange au bit pres");
         }
 
         let mono = [1.0f32, -1.0, 0.95, -0.0, 1e-30, 0.42];
-        adapt_channels(&mono, 1, 1, &mut dst);
+        adapt_channels(&mono, 1, 1, &mut dst).expect("B6 : mono->mono");
         for (a, b) in dst.iter().zip(mono.iter()) {
             assert_eq!(a.to_bits(), b.to_bits(), "B6 : mono->mono doit etre inchange au bit pres");
         }
 
-        adapt_channels(&mono, 1, 2, &mut dst);
+        adapt_channels(&mono, 1, 2, &mut dst).expect("B6 : mono->stereo");
         assert_eq!(dst.len(), mono.len() * 2);
         for (i, &s) in mono.iter().enumerate() {
             assert_eq!(dst[i * 2].to_bits(), s.to_bits(), "B6 : mono->stereo L bit-exact");
@@ -4031,7 +4037,10 @@ mod tests {
     fn b5_unsupported_channel_counts_are_rejected_by_pipeline() {
         let mut dst = Vec::new();
         for ch in [3u8, 4, 5, 7] {
-            adapt_channels(&vec![0.5; usize::from(ch) * 4], ch, 2, &mut dst);
+            assert_eq!(
+                adapt_channels(&vec![0.5; usize::from(ch) * 4], ch, 2, &mut dst),
+                Err(PcmError::InvalidChannels(ch))
+            );
             assert!(dst.is_empty(), "B5 : adapt_channels ne doit pas copier L/R seuls pour {ch} canaux");
 
             let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
@@ -4049,6 +4058,37 @@ mod tests {
             assert_eq!(err, ErrorKind::UnsupportedAudio);
             assert!(stopped.load(Ordering::Acquire), "B5 : le fils audio doit etre arrete");
         }
+    }
+
+    /// B5 (erreur) : une erreur du mixage BS.775 remonte typee au lieu d'etre ignoree.
+    #[test]
+    fn b5_adapt_channels_propage_les_erreurs_de_mixage() {
+        let mut dst = Vec::new();
+        for ch in [6u8, 8] {
+            let bad = vec![f32::NAN; usize::from(ch)];
+            assert_eq!(
+                adapt_channels(&bad, ch, 2, &mut dst),
+                Err(PcmError::NonFiniteSample),
+                "B5 : mixage 6/8 -> 2 avec NaN doit remonter PcmError::NonFiniteSample"
+            );
+            assert!(dst.is_empty());
+            assert_eq!(
+                adapt_channels(&bad, ch, 1, &mut dst),
+                Err(PcmError::NonFiniteSample),
+                "B5 : mixage 6/8 -> 1 avec NaN doit remonter PcmError::NonFiniteSample"
+            );
+            assert!(dst.is_empty());
+        }
+        assert_eq!(
+            adapt_channels(&[0.5; 3], 3, 2, &mut dst),
+            Err(PcmError::InvalidChannels(3)),
+            "B5 : canaux non pris en charge doivent remonter PcmError::InvalidChannels"
+        );
+        assert_eq!(
+            adapt_channels(&[0.0; 13], 6, 2, &mut dst),
+            Err(PcmError::UnalignedBlock),
+            "B5 : bloc non aligne doit remonter PcmError::UnalignedBlock"
+        );
     }
 
     /// B7 (securite) : GIVEN un bloc PCM avec NaN, Inf ou nombre de canaux hors 1..=8
