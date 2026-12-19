@@ -185,6 +185,22 @@ fn given_a_10_bit_or_422_h264_when_opened_then_a_typed_refusal_comes_and_an_8_bi
 
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_10_bit_hevc_mkv_when_opened_then_the_bit_depth_refusal_comes_and_an_8_bit_file_plays_afterwards() {
+    use utsushi_analyze::corpus_mkv::{build_reference_mkv, hvcc_synthetic};
+    let scratch = Scratch::new("hevc-10-bits");
+    let mut harness = Harness::new();
+    let path = scratch.write(
+        "ZZ-TEST-hevc-main10.mkv",
+        &build_reference_mkv("V_MPEGH/ISO/HEVC", &hvcc_synthetic(1, 2, 2), None, &[], None),
+    );
+    harness.open(&path);
+    let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
+    assert_eq!(failure_kind(&events), Some(ErrorKind::UnsupportedBitDepth), "{events:?}");
+    play(&mut harness, SHORT);
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn given_a_truncated_mp4_when_opened_then_an_error_is_shown_and_the_player_stays_alive() {
     let scratch = Scratch::new("c9");
     let bytes = std::fs::read(video(SHORT)).expect("vidéo de synthèse");

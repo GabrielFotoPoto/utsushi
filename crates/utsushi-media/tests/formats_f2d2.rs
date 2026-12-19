@@ -74,6 +74,9 @@ fn make_hevc_nalu(nal_type: u8, payload: &[u8]) -> Vec<u8> {
 fn minimal_hvcc() -> Vec<u8> {
     let mut hvcc = vec![0u8; 23];
     hvcc[0] = 1; // configurationVersion
+    hvcc[16] = 0xFD; // chromaFormat = 1 (4:2:0)
+    hvcc[17] = 0xF8; // bitDepthLumaMinus8 = 0
+    hvcc[18] = 0xF8; // bitDepthChromaMinus8 = 0
     hvcc[21] = 0xFF; // lengthSizeMinusOne = 3 (4 octets)
     hvcc[22] = 1; // numOfArrays = 1 (VPS fictif)
     hvcc.push(32); // NAL_VPS

@@ -22,3 +22,7 @@ utsushi-analyze = { path = "../utsushi-analyze", version = "0.2.0-rc.1", feature
 utsushi-audio = { path = "../utsushi-audio", version = "0.2.0-rc.1" }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0-rc.1" }
 utsushi-store = { path = "../utsushi-store", version = "0.2.0-rc.1" }
+
+[target.'cfg(windows)'.dependencies]
+# CodecConfig::parse(Hevc) vit dans utsushi-media, disponible seulement sous Windows ; le fuzz court Windows l'exerce.
+utsushi-media = { path = "../utsushi-media", version = "0.2.0-rc.1" }
