@@ -1,7 +1,7 @@
 # Assemblage et verification du paquet zip portable Windows (lot pre-version Windows, P4 et P7).
 # Produit :
 # - <OutDir>/utsushi-<Version>-windows-x64.zip
-# - <OutDir>/SHA256SUMS (empreintes SHA-256 du zip et des quatre executables)
+# - <OutDir>/SHA256SUMS (empreintes SHA-256 du zip, de l'installateur s'il est fourni et des quatre executables)
 #
 # Echoue si un fichier attendu manque, si un fichier en trop ou un .pdb est present,
 # si un binaire non livrable existe dans le dossier release ou si une chaine interdite
@@ -17,6 +17,7 @@ param(
     [string]$LicensesFile = '',
     [string]$ReadmeFile = '',
     [string]$CleanupScript = '',
+    [string]$InstallerFile = '',
     [string]$OutDir = '',
     [string[]]$ForbiddenSubstrings = @()
 )
@@ -72,6 +73,21 @@ $LicensePath = Join-Path $RepoRoot 'LICENSE'
 foreach ($req in @($LicensePath, $ReadmeFile, $LicensesFile, $CleanupScript)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         throw "P4 : fichier requis manquant : $req"
+    }
+}
+
+$InstallerName = "utsushi-$Version-windows-x64-setup.exe"
+$InstallerPath = ''
+if (-not [string]::IsNullOrWhiteSpace($InstallerFile)) {
+    $InstallerPath = $InstallerFile
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        throw "L4-20 : installateur introuvable : $InstallerPath"
+    }
+    if ([System.IO.Path]::GetFileName($InstallerPath) -ne $InstallerName) {
+        throw "L4-20 : nom d'installateur inattendu : $([System.IO.Path]::GetFileName($InstallerPath)) (attendu $InstallerName)"
+    }
+    if ((Get-Item -LiteralPath $InstallerPath).Length -le 0) {
+        throw "L4-20 : installateur vide : $InstallerPath"
     }
 }
 
@@ -147,10 +163,14 @@ try {
         throw "P4 : entrees du zip inattendues : $($ZipEntries -join ', ')"
     }
 
-    # P7 : generer SHA256SUMS (zip + quatre executables) et verifier chaque empreinte.
+    # P7 : generer SHA256SUMS (zip + installateur eventuel + quatre executables) et verifier chaque empreinte.
     $SumLines = New-Object System.Collections.Generic.List[string]
     $ZipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $SumLines.Add("$ZipHash  $ZipName")
+    if ($InstallerPath -ne '') {
+        $InstallerHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $SumLines.Add("$InstallerHash  $InstallerName")
+    }
     foreach ($exe in $DeliverableExes) {
         $exeHash = (Get-FileHash -LiteralPath (Join-Path $StagingDir $exe) -Algorithm SHA256).Hash.ToLowerInvariant()
         $SumLines.Add("$exeHash  $exe")
@@ -161,7 +181,8 @@ try {
 
     # Relecture et controle des empreintes ecrites dans SHA256SUMS (P7).
     $ReadLines = [System.IO.File]::ReadAllLines($SumsPath)
-    if ($ReadLines.Count -ne ($DeliverableExes.Count + 1)) {
+    $ExpectedSumLines = $DeliverableExes.Count + 1 + $(if ($InstallerPath -ne '') { 1 } else { 0 })
+    if ($ReadLines.Count -ne $ExpectedSumLines) {
         throw "P7 : nombre de lignes inattendu dans SHA256SUMS ($($ReadLines.Count))"
     }
     foreach ($line in $ReadLines) {
@@ -170,7 +191,7 @@ try {
         }
         $expectedHash = $Matches[1]
         $fileName = $Matches[2]
-        $targetFile = if ($fileName -eq $ZipName) { $ZipPath } else { Join-Path $StagingDir $fileName }
+        $targetFile = if ($fileName -eq $ZipName) { $ZipPath } elseif ($InstallerPath -ne '' -and $fileName -eq $InstallerName) { $InstallerPath } else { Join-Path $StagingDir $fileName }
         $recomputed = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($recomputed -ne $expectedHash) {
             throw "P7 : empreinte incoherente pour $fileName"

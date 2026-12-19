@@ -55,6 +55,8 @@ jobs:
       version: ${{ steps.validate.outputs.version }}
       zip_name: ${{ steps.package.outputs.zip_name }}
       zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      installer_name: ${{ steps.package.outputs.installer_name }}
+      installer_sha256: ${{ steps.package.outputs.installer_sha256 }}
       sums_sha256: ${{ steps.package.outputs.sums_sha256 }}
       reproducible: ${{ steps.repro.outputs.reproducible }}
       repro_detail: ${{ steps.repro.outputs.repro_detail }}
@@ -184,7 +186,27 @@ jobs:
           }
           exit 0
 
-      - name: Assembler et verifier le zip et SHA256SUMS (P4, P7)
+      - name: Construire l'installeur Inno Setup depuis les memes exe (L4-20)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          $ws = (Get-Location).Path
+          & .\scripts\build-installer.ps1 `
+            -Version $env:VERSION `
+            -ReleaseDir (Join-Path $ws 'target-build-1\release') `
+            -LicenseFile (Join-Path $ws 'LICENSE') `
+            -LicensesFile (Join-Path $ws 'THIRD-PARTY-LICENSES') `
+            -ReadmeFile (Join-Path $ws 'docs\PREVERSION-WINDOWS.md') `
+            -CleanupScript (Join-Path $ws 'scripts\Nettoyer-Utsushi.ps1') `
+            -OutDir (Join-Path $ws 'dist')
+          $installerName = "utsushi-$($env:VERSION)-windows-x64-setup.exe"
+          $installerPath = Join-Path $ws "dist\$installerName"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "L4-20 : installeur attendu introuvable : $installerPath"
+          }
+
+      - name: Assembler le zip et SHA256SUMS (P4, P7, L4-20)
         id: package
         shell: pwsh
         env:
@@ -193,20 +215,35 @@ jobs:
           $ws = (Get-Location).Path
           $forbidden = @($ws)
           if ($env:USERPROFILE) { $forbidden += $env:USERPROFILE }
+          $installerName = "utsushi-$($env:VERSION)-windows-x64-setup.exe"
+          $installerPath = Join-Path $ws "dist\$installerName"
           & .\scripts\package-windows.ps1 `
             -Version $env:VERSION `
             -ReleaseDir (Join-Path $ws 'target-build-1\release') `
             -LicensesFile (Join-Path $ws 'THIRD-PARTY-LICENSES') `
             -ReadmeFile (Join-Path $ws 'docs\PREVERSION-WINDOWS.md') `
+            -CleanupScript (Join-Path $ws 'scripts\Nettoyer-Utsushi.ps1') `
+            -InstallerFile $installerPath `
             -OutDir (Join-Path $ws 'dist') `
             -ForbiddenSubstrings $forbidden
 
           $zipName = "utsushi-$($env:VERSION)-windows-x64.zip"
           $zipSha = (Get-FileHash -LiteralPath (Join-Path $ws "dist\$zipName") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsSha = (Get-FileHash -LiteralPath (Join-Path $ws 'dist\SHA256SUMS') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerSha = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $ws 'dist\SHA256SUMS'
+          $sumLines = [System.IO.File]::ReadAllLines($sumsPath)
+          if (-not ($sumLines -contains "$zipSha  $zipName")) {
+            throw "P7 : ligne d'empreinte du zip absente ou divergente dans SHA256SUMS"
+          }
+          if (-not ($sumLines -contains "$installerSha  $installerName")) {
+            throw "L4-20 : ligne d'empreinte de l'installateur absente ou divergente dans SHA256SUMS"
+          }
+          $sumsSha = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_sha256=$zipSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "installer_name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "installer_sha256=$installerSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "sums_sha256=$sumsSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Deposer les artefacts de build
@@ -215,6 +252,7 @@ jobs:
           name: release-windows-artifacts
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/SHA256SUMS
           retention-days: 7
           if-no-files-found: error
@@ -239,13 +277,28 @@ jobs:
         env:
           ZIP_NAME: ${{ needs.build.outputs.zip_name }}
           EXPECTED_ZIP_SHA: ${{ needs.build.outputs.zip_sha256 }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
+          EXPECTED_INSTALLER_SHA: ${{ needs.build.outputs.installer_sha256 }}
           EXPECTED_SUMS_SHA: ${{ needs.build.outputs.sums_sha256 }}
         run: |
           set -euo pipefail
+          if [[ ! "${ZIP_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64\.zip$ ]]; then
+            echo "P10 : nom de zip invalide." >&2
+            exit 1
+          fi
+          if [[ ! "${INSTALLER_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64-setup\.exe$ ]]; then
+            echo "P10 : nom d'installateur invalide." >&2
+            exit 1
+          fi
           actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+          actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
           actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
           if [ "${actual_zip_sha}" != "${EXPECTED_ZIP_SHA}" ]; then
             echo "P10 : empreinte du zip divergente avant attestation." >&2
+            exit 1
+          fi
+          if [ "${actual_installer_sha}" != "${EXPECTED_INSTALLER_SHA}" ]; then
+            echo "P10 : empreinte de l'installateur divergente avant attestation." >&2
             exit 1
           fi
           if [ "${actual_sums_sha}" != "${EXPECTED_SUMS_SHA}" ]; then
@@ -253,11 +306,12 @@ jobs:
             exit 1
           fi
 
-      - name: Attester la provenance du zip et de SHA256SUMS
+      - name: Attester la provenance du zip, de l'installateur et de SHA256SUMS
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/SHA256SUMS
 
   draft-release:
@@ -284,6 +338,8 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           ZIP_NAME: ${{ needs.build.outputs.zip_name }}
           EXPECTED_ZIP_SHA: ${{ needs.build.outputs.zip_sha256 }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
+          EXPECTED_INSTALLER_SHA: ${{ needs.build.outputs.installer_sha256 }}
           EXPECTED_SUMS_SHA: ${{ needs.build.outputs.sums_sha256 }}
         run: |
           set -euo pipefail
@@ -295,10 +351,23 @@ jobs:
             echo "P10 : tag invalide." >&2
             exit 1
           fi
+          if [[ ! "${ZIP_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64\.zip$ ]]; then
+            echo "P10 : nom de zip invalide." >&2
+            exit 1
+          fi
+          if [[ ! "${INSTALLER_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64-setup\.exe$ ]]; then
+            echo "P10 : nom d'installateur invalide." >&2
+            exit 1
+          fi
           actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+          actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
           actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
           if [ "${actual_zip_sha}" != "${EXPECTED_ZIP_SHA}" ]; then
             echo "P10 : empreinte du zip divergente avant creation du brouillon." >&2
+            exit 1
+          fi
+          if [ "${actual_installer_sha}" != "${EXPECTED_INSTALLER_SHA}" ]; then
+            echo "P10 : empreinte de l'installateur divergente avant creation du brouillon." >&2
             exit 1
           fi
           if [ "${actual_sums_sha}" != "${EXPECTED_SUMS_SHA}" ]; then
@@ -313,6 +382,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.build.outputs.version }}
           ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
           RUSTC_VERSION: ${{ needs.build.outputs.rustc_version }}
           REPRO_DETAIL: ${{ needs.build.outputs.repro_detail }}
         run: |
@@ -322,19 +392,29 @@ jobs:
 
           UTS_INTRO pour **Windows 11 (64 bits)**. Windows 10 est **non teste**.
 
-          - **Binaire non signe** : Windows SmartScreen affiche un avertissement au premier lancement (« Windows a protege votre ordinateur » -> « Informations complementaires » -> « Executer quand meme »). Verifiez d'abord l'empreinte SHA-256 ci-dessous ; si l'empreinte ne correspond pas, **ne lancez pas le fichier** et signalez-le (voir `SECURITY.md`).
-          - **Confinement Windows** : si vous extrayez le zip dans `Telechargements`, `Bureau` ou `Documents`, Utsushi propose au premier lancement le bouton « Autoriser ce dossier » pour accorder uniquement la lecture et l'execution a `ALL APPLICATION PACKAGES` sur ses quatre executables (sans modifier le dossier ni d'autres fichiers).
+          Cette release fournit deux formats :
+          - l'installateur `UTS_INSTALLER_NAME` : installation par utilisateur sans droits administrateur dans `%LOCALAPPDATA%\Programs\Utsushi`, raccourci du menu Demarrer, entree de desinstallation et associations proposees dans « Ouvrir avec » (sans changer le lecteur par defaut) ;
+          - l'archive portable `UTS_ZIP_NAME` : a extraire dans un dossier dedie, sans ecriture au registre.
+
+          Les deux contiennent les memes quatre executables et `Nettoyer-Utsushi.ps1`.
+
+          - **Binaire non signe** : Windows SmartScreen affiche un avertissement au premier lancement de l'installateur comme du lecteur (« Windows a protege votre ordinateur » -> « Informations complementaires » -> « Executer quand meme »). Verifiez d'abord l'empreinte SHA-256 du fichier telecharge ci-dessous ; si l'empreinte ne correspond pas, **ne lancez pas le fichier** et signalez-le (voir `SECURITY.md`).
+          - **Installateur** : l'installateur cree une installation par utilisateur dans `%LOCALAPPDATA%\Programs\Utsushi`, avec raccourci du menu Demarrer et desinstallation ; les donnees locales restent conservees par defaut a la desinstallation, qui propose de lancer `Nettoyer-Utsushi.ps1` par une case decochee par defaut.
+          - **Confinement Windows** : l'installateur pose sur les quatre executables le droit direct de lecture et d'execution pour `ALL APPLICATION PACKAGES` ; si vous extrayez le zip dans `Telechargements`, `Bureau` ou `Documents`, Utsushi propose au premier lancement le bouton « Autoriser ce dossier » pour accorder uniquement la lecture et l'execution a `ALL APPLICATION PACKAGES` sur ses quatre executables (sans modifier le dossier ni d'autres fichiers).
           - **Codecs** : les codecs H.264, HEVC et AAC sont fournis par le systeme Windows (HEVC : extension du Microsoft Store a installer soi-meme) ; Utsushi n'en embarque aucun. Decodage audio Rust pur (Symphonia, MPL-2.0) : PCM, FLAC, Vorbis, MP3 ; AAC limite a 2 canaux (stereo). AC-3, E-AC-3, Opus, ALAC, AV1, VP9, MPEG-2 et VC-1 sont refuses avec message. L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
           - **Licences** : Utsushi est sous GPL-3.0-or-later (`LICENSE`). Slint 1.19.1 est distribue sous GPL-3.0-only dans ce binaire. Les licences des dependances tierces (dont Symphonia MPL-2.0, sources disponibles) figurent dans `THIRD-PARTY-LICENSES` dans le zip.
           - **Limites connues** : perte GPU (TDR, #26) non recuperee automatiquement (rouvrir le fichier recree le rendu), pas de signature de code, Windows 10 non teste.
 
           ### Verification des empreintes et provenance
 
+          Telechargez le fichier voulu (installateur ou zip) et `SHA256SUMS` (publie avec cette release ; il couvre le zip, l'installateur et les quatre executables, au format `<sha256>  <nom>`).
+
           ```powershell
+          Get-FileHash .\UTS_INSTALLER_NAME -Algorithm SHA256
           Get-FileHash .\UTS_ZIP_NAME -Algorithm SHA256
           ```
 
-          Comparez avec `SHA256SUMS` (publie avec cette release). Une attestation de provenance GitHub est egalement jointe (`gh attestation verify`).
+          Comparez avec la ligne correspondante dans `SHA256SUMS`. Une attestation de provenance GitHub est egalement jointe (`gh attestation verify`).
 
           ### Reconstruction depuis les sources (GPLv3 §6)
 
@@ -347,25 +427,27 @@ jobs:
           cargo build --workspace --release --locked
           ```
 
-          Notice complete : `README-PREVERSION.md` dans le zip (`docs/PREVERSION-WINDOWS.md` dans le depot).
+          Notice complete : `README-PREVERSION.md` dans le zip et l'installateur (`docs/PREVERSION-WINDOWS.md` dans le depot).
           EOF
           if [[ "${RELEASE_TAG}" == *-rc.* ]]; then
             prerelease_flag="--prerelease"
             heading="Pre-version Windows (x64)"
-            intro="Cette archive est une **pre-version de test**"
+            intro="Cette release est une **pre-version de test**"
           else
             prerelease_flag=""
             heading="Windows (x64)"
-            intro="Cette archive est la **version finale**"
+            intro="Cette release est la **version finale**"
           fi
           sed -i "s|UTS_HEADING|${heading}|g" notes.md
           sed -i "s|UTS_INTRO|${intro}|g" notes.md
           sed -i "s|UTS_ZIP_NAME|${ZIP_NAME}|g" notes.md
+          sed -i "s|UTS_INSTALLER_NAME|${INSTALLER_NAME}|g" notes.md
           sed -i "s|UTS_RUSTC_VERSION|${RUSTC_VERSION}|g" notes.md
           sed -i "s|UTS_REPRO_DETAIL|${REPRO_DETAIL}|g" notes.md
 
           gh release create "${RELEASE_TAG}" \
             "dist/${ZIP_NAME}" \
+            "dist/${INSTALLER_NAME}" \
             "dist/SHA256SUMS" \
             --draft \
             ${prerelease_flag} \
