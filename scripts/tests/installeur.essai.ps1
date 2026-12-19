@@ -219,6 +219,8 @@ function Get-CanonicalExplicitAceLines([string]$Path) {
     return @($lines | Sort-Object)
 }
 function Test-ExeContainerAce([string]$Path, [string]$ControlPath) {
+    if ((Get-Acl -LiteralPath $Path).AreAccessRulesProtected) { return $false }
+    if ((Get-Acl -LiteralPath $ControlPath).AreAccessRulesProtected) { return $false }
     $exeLines = @(Get-CanonicalExplicitAceLines $Path)
     $ctlLines = @(Get-CanonicalExplicitAceLines $ControlPath)
     if ($exeLines.Count -ne $ctlLines.Count + 1) { return $false }
