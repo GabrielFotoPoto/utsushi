@@ -31,6 +31,16 @@ function Verifier([string]$Nom, [bool]$Condition) {
     if ($Condition) { Write-Host "ok   $Nom" } else { Write-Host "ECHEC $Nom"; $script:echecs++ }
 }
 
+function Get-IconPixelHash([System.Drawing.Icon]$Icon) {
+    $bitmap = $Icon.ToBitmap()
+    try {
+        $stream = New-Object System.IO.MemoryStream
+        $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        return "$($bitmap.Width)x$($bitmap.Height):" + [BitConverter]::ToString($sha.ComputeHash($stream.ToArray()))
+    } finally { $bitmap.Dispose() }
+}
+
 $Extensions = @('mp4', 'mov', 'mkv', 'avi')
 $ProgidOf = @{
     mp4 = 'Utsushi.Media.mp4'
@@ -447,6 +457,11 @@ try {
     Verifier 'L4-8 script Inno : refus des points d''analyse et chemins non locaux' (($iss -match 'FILE_ATTRIBUTE_REPARSE_POINT') -and ($iss -match 'GetDriveTypeW') -and ($iss -match 'ValidateInstallLocation') -and ($iss -match 'PrepareToInstall'))
     $issCleanup = Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw
     Verifier 'L4-14 script Inno : Nettoyer-Utsushi.ps1 livre et case de desinstallation decochee par defaut' (($issCleanup -match 'Nettoyer-Utsushi\.ps1') -and ($issCleanup -match 'CheckBox\.Checked := False') -and ($issCleanup -match 'DeleteFile\(CleanupTempScript\)'))
+    $IconPath = Join-Path $RepoRoot 'assets\icone\utsushi.ico'
+    $iconDirective = [regex]::Match($iss, '(?m)^SetupIconFile=(.+?)\s*$')
+    $iconResolved = if ($iconDirective.Success) { Join-Path (Join-Path $RepoRoot 'installer') $iconDirective.Groups[1].Value } else { '' }
+    Verifier 'L4-32 script Inno : SetupIconFile relatif vers l''icone de l''application, fichier present' ($iconDirective.Success -and ($iconDirective.Groups[1].Value -notmatch '^[A-Za-z]:|^\\\\|\{') -and $iconResolved -and (Test-Path -LiteralPath $iconResolved -PathType Leaf) -and ((Resolve-Path -LiteralPath $iconResolved).Path -eq (Resolve-Path -LiteralPath $IconPath).Path))
+    Verifier 'L4-32 script Inno : UninstallDisplayIcon vers utsushi.exe' ($iss -match '(?m)^UninstallDisplayIcon=\{app\}\\utsushi\.exe(,0)?\s*$')
     Verifier 'L4-3 script Inno : aucun appel SetAppAsDefault ni ecriture UserChoice' (-not ($iss -match 'SetAppAsDefault') -and -not ($iss -match 'UserChoice\\') -and -not ($iss -match '\[Run\]') -and -not ($iss -match 'Download'))
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
@@ -461,6 +476,14 @@ try {
     & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $Version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $tmpOut | Out-Host
     $setup = Join-Path $tmpOut "utsushi-$Version-windows-x64-setup.exe"
     Verifier 'L4-1 installeur compile' (Test-Path -LiteralPath $setup -PathType Leaf)
+
+    # ---- L4-32 : l'icone embarquee dans l'installeur est celle de utsushi.exe ----
+    Add-Type -AssemblyName System.Drawing
+    $setupIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($setup)
+    $refIcon = New-Object System.Drawing.Icon($IconPath, 32, 32)
+    Verifier 'L4-32 icone embarquee dans l''installeur identique a assets/icone/utsushi.ico (32x32)' ((Get-IconPixelHash $setupIcon) -eq (Get-IconPixelHash $refIcon))
+    $setupIcon.Dispose()
+    $refIcon.Dispose()
 
     # ---- L4-8 cas d'erreur : dossier d'installation ou parent = point d'analyse ----
     $InstallParent = Split-Path -Parent $InstallDir

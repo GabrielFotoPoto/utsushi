@@ -51,6 +51,9 @@ OutputBaseFilename=utsushi-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 UninstallDisplayIcon={app}\utsushi.exe
+; Icone de l'installeur et du desinstalleur : la meme que celle de utsushi.exe (crates/utsushi-app/build.rs).
+; Chemin relatif au dossier de ce script (SourceDir par defaut), donc valable en local et en CI sans copie.
+SetupIconFile=..\assets\icone\utsushi.ico
 CloseApplications=yes
 RestartApplications=no
 DisableWelcomePage=no
