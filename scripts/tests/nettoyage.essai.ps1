@@ -127,7 +127,7 @@ function Invoke-CleanupScript {
         [string]$InputText = '',
         [string]$ProfileMode = 'absent',
         [string]$CallsLog = '',
-        [bool]$RecycleAvailable = $true,
+        [string]$RecycleStub = 'real',
         [string]$SwapFilePath = '',
         [string]$SwapTargetDir = ''
     )
@@ -140,7 +140,12 @@ function Invoke-CleanupScript {
     $rootLiteral = & $esc $LocalAppData
     $callsLiteral = & $esc $CallsLog
     $profileLiteral = & $esc $ProfileMode
-    $recycleLiteral = if ($RecycleAvailable) { '$true' } else { '$false' }
+    $recycleBlock = ''
+    if ($RecycleStub -eq 'available') {
+        $recycleBlock = 'function Test-RecycleBinAvailable { param([string]$VolumeRoot) return $true }'
+    } elseif ($RecycleStub -eq 'unavailable') {
+        $recycleBlock = 'function Test-RecycleBinAvailable { param([string]$VolumeRoot) return $false }'
+    }
     $whatIf = ($Arguments -contains '-WhatIf')
     $whatIfLiteral = if ($whatIf) { '$true' } else { '$false' }
     $swapBlock = ''
@@ -164,7 +169,7 @@ function Read-Host {
 `$ErrorActionPreference = 'Stop'
 . '$cleanupLiteral'
 function Get-LocalAppDataRoot { return '$rootLiteral' }
-function Test-RecycleBinAvailable { param([string]`$VolumeRoot) return $recycleLiteral }
+$recycleBlock
 `$script:CallsLog = '$callsLiteral'
 `$script:ProfileStubMode = '$profileLiteral'
 function Invoke-DeleteAppContainerProfile {
@@ -457,7 +462,7 @@ try {
     Verifier 'L4-15 reponse vide : refus, code non nul, etat inchange' (($refusVide.ExitCode -ne 0) -and (Test-Path -LiteralPath (Join-Path $NominalData 'preferences.toml')) -and (Test-RegKey 'Software\Classes\Utsushi.Media.mp4'))
 
     $callsNominal = Join-Path $TmpRoot 'appels-nominal.log'
-    $nominal = Invoke-CleanupScript -LocalAppData $FakeLocal -InputText "o`r`n" -ProfileMode 'absent' -CallsLog $callsNominal
+    $nominal = Invoke-CleanupScript -LocalAppData $FakeLocal -InputText "o`r`nSUPPRIMER`r`n" -ProfileMode 'absent' -CallsLog $callsNominal
     if ($nominal.ExitCode -ne 0) { Write-Host '--- sortie nettoyage nominal ---'; Write-Host $nominal.Output }
     Verifier 'L4-14 reponse o : code 0 et message de fin' (($nominal.ExitCode -eq 0) -and ($nominal.Output -match 'Nettoyage termine'))
     $filesRemoved = $true
@@ -490,13 +495,18 @@ try {
     if (Test-Path -LiteralPath $callsNominal) { $nominalCalls = @(Get-Content -LiteralPath $callsNominal) }
     Verifier 'L4-14 profils absents : 3 appels au double enregistres, code 0' (($nominal.ExitCode -eq 0) -and ($nominal.Output -match 'Profil AppContainer deja absent') -and ($nominalCalls.Count -eq 3) -and (($nominalCalls | Sort-Object) -join ',' -eq (@('utsushi.analyze','utsushi.audio','utsushi.decode') -join ',')))
 
-    $rbItems = Find-TestRecycleItems $TokenNominal
-    if ($null -eq (Get-RecycleBinItems)) {
-        Verifier 'L4-19 la Corbeille reelle doit etre disponible pour verifier le cas nominal' $false
+    if ($nominal.Output -match 'Corbeille indisponible') {
+        $nominalRecycleOk = ($nominal.Output -match 'Supprime definitivement') -and ($nominal.Output -notmatch 'Retire \(Corbeille\)') -and ((Find-TestRecycleItems $TokenNominal).Count -eq 0)
+        Verifier 'L4-19 Corbeille indisponible sur le poste : avertissement definitif, suppression sans Corbeille' $nominalRecycleOk
     } else {
-        $foundNames = @($rbItems | ForEach-Object { $_.Name } | Sort-Object -Unique)
-        $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
-        Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille' ((@($expectedNames | Where-Object { $foundNames -notcontains $_ }).Count -eq 0))
+        $rbItems = Find-TestRecycleItems $TokenNominal
+        if ($null -eq (Get-RecycleBinItems)) {
+            Verifier 'L4-19 la Corbeille reelle doit etre disponible pour verifier le cas nominal' $false
+        } else {
+            $foundNames = @($rbItems | ForEach-Object { $_.Name } | Sort-Object -Unique)
+            $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
+            Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille' ((@($expectedNames | Where-Object { $foundNames -notcontains $_ }).Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
+        }
     }
 
     # Profils AppContainer : double qui enregistre les appels, succes / absent / echec.
@@ -524,7 +534,7 @@ try {
     Get-ChildItem -LiteralPath $absentData -Force | Where-Object { $_.Name -ne 'preferences.toml' } | Remove-Item -Force
     [void]$RecycleTokens.Add($TokenProfAbsent)
     $callsAbsent = Join-Path $TmpRoot 'appels-absents.log'
-    $profAbsent = Invoke-CleanupScript -LocalAppData $FakeProfAbsent -InputText "o`r`n" -ProfileMode 'absent' -CallsLog $callsAbsent
+    $profAbsent = Invoke-CleanupScript -LocalAppData $FakeProfAbsent -InputText "o`r`nSUPPRIMER`r`n" -ProfileMode 'absent' -CallsLog $callsAbsent
     if ($profAbsent.ExitCode -ne 0) { Write-Host '--- sortie profils absents ---'; Write-Host $profAbsent.Output }
     $callsAbsentList = @()
     if (Test-Path -LiteralPath $callsAbsent) { $callsAbsentList = @(Get-Content -LiteralPath $callsAbsent) }
@@ -561,7 +571,7 @@ try {
     $recycleFixture.Close()
 
     $callsRecycleRefuse = Join-Path $TmpRoot 'appels-corbeille-refus.log'
-    $recycleRefuse = Invoke-CleanupScript -LocalAppData $FakeRecycle -InputText "o`r`nn`r`n" -ProfileMode 'success' -CallsLog $callsRecycleRefuse -RecycleAvailable $false
+    $recycleRefuse = Invoke-CleanupScript -LocalAppData $FakeRecycle -InputText "o`r`nn`r`n" -ProfileMode 'success' -CallsLog $callsRecycleRefuse -RecycleStub 'unavailable'
     if ($recycleRefuse.ExitCode -eq 0) { Write-Host '--- sortie corbeille refus ---'; Write-Host $recycleRefuse.Output }
     $recycleRefuseOk = ($recycleRefuse.ExitCode -ne 0) -and ($recycleRefuse.Output -match 'DEFINITIVE') -and ($recycleRefuse.Output -match 'annule') -and (Test-Path -LiteralPath $recycleFile) -and (Test-Path -LiteralPath (Join-Path $FakeRecycle 'Packages\utsushi.analyze')) -and (Test-RegKey 'Software\Classes\Utsushi.Media.mkv') -and ((Find-TestRecycleItems $TokenRecycle).Count -eq 0)
     $callsRecycleRefuseList = @()
@@ -570,7 +580,7 @@ try {
     Verifier 'L4-19 Corbeille indisponible : confirmation definitive refusee, aucun fichier/profil/cle retire' $recycleRefuseOk
 
     $callsRecycleConfirm = Join-Path $TmpRoot 'appels-corbeille-confirm.log'
-    $recycleConfirm = Invoke-CleanupScript -LocalAppData $FakeRecycle -InputText "o`r`nSUPPRIMER`r`n" -ProfileMode 'success' -CallsLog $callsRecycleConfirm -RecycleAvailable $false
+    $recycleConfirm = Invoke-CleanupScript -LocalAppData $FakeRecycle -InputText "o`r`nSUPPRIMER`r`n" -ProfileMode 'success' -CallsLog $callsRecycleConfirm -RecycleStub 'unavailable'
     if ($recycleConfirm.ExitCode -ne 0) { Write-Host '--- sortie corbeille confirmation ---'; Write-Host $recycleConfirm.Output }
     $callsRecycleConfirmList = @()
     if (Test-Path -LiteralPath $callsRecycleConfirm) { $callsRecycleConfirmList = @(Get-Content -LiteralPath $callsRecycleConfirm) }
@@ -590,7 +600,7 @@ try {
     $swapFixture.SetValue('', 'Video AVI')
     $swapFixture.Close()
     $swapCalls = Join-Path $TmpRoot 'appels-swap.log'
-    $swapRes = Invoke-CleanupScript -LocalAppData $FakeSwap -InputText '' -ProfileMode 'success' -CallsLog $swapCalls -RecycleAvailable $true -SwapFilePath $SwapLinkPath -SwapTargetDir $swapTarget
+    $swapRes = Invoke-CleanupScript -LocalAppData $FakeSwap -InputText '' -ProfileMode 'success' -CallsLog $swapCalls -SwapFilePath $SwapLinkPath -SwapTargetDir $swapTarget
     $swapOk = ($swapRes.ExitCode -ne 0) -and ($swapRes.Output -match 'point d.analyse|jonction|lien') -and (Test-Path -LiteralPath (Join-Path $swapTarget 'ZZ-TEST-cible.txt')) -and (Test-RegKey 'Software\Classes\Utsushi.Media.avi')
     Verifier 'L4-18 revalidation apres confirmation : lien apparu refuse avant toute suppression' $swapOk
     Remove-Junction $SwapLinkPath
@@ -600,7 +610,7 @@ try {
     $TokenDossier = "ZZ-TEST-" + $Guid + "-dossier"
     New-OwnedFiles $cleanDir $TokenDossier $false
     [void]$RecycleTokens.Add($TokenDossier)
-    $cleanDirRes = Invoke-CleanupScript -LocalAppData $FakeCleanDir -InputText "o`r`n"
+    $cleanDirRes = Invoke-CleanupScript -LocalAppData $FakeCleanDir -InputText "o`r`nSUPPRIMER`r`n"
     if ($cleanDirRes.ExitCode -ne 0) { Write-Host '--- sortie nettoyage dossier vide ---'; Write-Host $cleanDirRes.Output }
     Verifier 'L4-14 dossier de donnees vide retire apres retrait des fichiers' (($cleanDirRes.ExitCode -eq 0) -and -not (Test-Path -LiteralPath $cleanDir))
 
@@ -622,7 +632,7 @@ try {
     Set-Content -LiteralPath $lockedFile -Value ("ZZ-TEST-" + $Guid + "-verrou") -NoNewline
     $fs = [System.IO.File]::Open($lockedFile, 'Open', 'Read', 'None')
     try {
-        $lockedRes = Invoke-CleanupScript -LocalAppData $FakeLocked -InputText "o`r`n"
+        $lockedRes = Invoke-CleanupScript -LocalAppData $FakeLocked -InputText "o`r`nSUPPRIMER`r`n"
         Verifier 'L4-17 fichier verrouille : code non nul, chemin signale, cible laissee' (($lockedRes.ExitCode -ne 0) -and ($lockedRes.Output -match 'ECHEC') -and ($lockedRes.Output -match 'preferences\.toml') -and (Test-Path -LiteralPath $lockedFile))
     } finally {
         $fs.Close()
