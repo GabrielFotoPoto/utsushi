@@ -8,6 +8,7 @@
 #define LicenseFile GetEnv("UTSUSHI_LICENSE_FILE")
 #define ReadmeFile GetEnv("UTSUSHI_README_FILE")
 #define LicensesFile GetEnv("UTSUSHI_LICENSES_FILE")
+#define CleanupScript GetEnv("UTSUSHI_CLEANUP_SCRIPT")
 
 #if AppVersion == ""
   #error UTSUSHI_VERSION manquant : utiliser scripts/build-installer.ps1
@@ -26,6 +27,9 @@
 #endif
 #if LicensesFile == ""
   #error UTSUSHI_LICENSES_FILE manquant : utiliser scripts/build-installer.ps1
+#endif
+#if CleanupScript == ""
+  #error UTSUSHI_CLEANUP_SCRIPT manquant : utiliser scripts/build-installer.ps1
 #endif
 
 [Setup]
@@ -64,6 +68,7 @@ Source: "{#ReleaseDir}\utsushi-audio.exe"; DestDir: "{app}"; Flags: ignoreversio
 Source: "{#LicenseFile}"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
 Source: "{#ReadmeFile}"; DestDir: "{app}"; DestName: "README-PREVERSION.md"; Flags: ignoreversion
 Source: "{#LicensesFile}"; DestDir: "{app}"; DestName: "THIRD-PARTY-LICENSES"; Flags: ignoreversion
+Source: "{#CleanupScript}"; DestDir: "{app}"; DestName: "Nettoyer-Utsushi.ps1"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Utsushi"; Filename: "{app}\utsushi.exe"; Comment: "Utsushi"
@@ -103,6 +108,8 @@ var
   ContainerChangedMask: Integer;
   ContainerFailure: String;
   HadPreviousInstall: Boolean;
+  CleanupTempScript: String;
+  CleanupCopyFailed: Boolean;
 
 procedure SHChangeNotify(wEventId, uFlags: Longint; dwItem1, dwItem2: Longint);
   external 'SHChangeNotify@shell32.dll stdcall';
@@ -389,6 +396,7 @@ begin
     DeleteFile(Dir + '\LICENSE');
     DeleteFile(Dir + '\README-PREVERSION.md');
     DeleteFile(Dir + '\THIRD-PARTY-LICENSES');
+    DeleteFile(Dir + '\Nettoyer-Utsushi.ps1');
     DeleteFile(Dir + '\unins000.exe');
     DeleteFile(Dir + '\unins000.dat');
     DeleteFile(Dir + '\unins000.msg');
@@ -435,6 +443,89 @@ begin
   end;
 end;
 
+function AskRunCleanup: Boolean;
+var
+  Form: TSetupForm;
+  Label1, Label2: TNewStaticText;
+  CheckBox: TNewCheckBox;
+  OkButton, CancelButton: TNewButton;
+  W: Integer;
+begin
+  Result := False;
+  Form := CreateCustomForm(ScaleX(470), ScaleY(210), False, True);
+  try
+    Form.Caption := 'Desinstallation d''Utsushi';
+    Label1 := TNewStaticText.Create(Form);
+    Label1.Parent := Form;
+    Label1.Left := ScaleX(16);
+    Label1.Top := ScaleY(16);
+    Label1.Width := Form.ClientWidth - ScaleX(32);
+    Label1.Caption := 'Utsushi est desinstalle. Les donnees locales et les cles restantes sont conservees par defaut.';
+    Label2 := TNewStaticText.Create(Form);
+    Label2.Parent := Form;
+    Label2.Left := ScaleX(16);
+    Label2.Top := ScaleY(44);
+    Label2.Width := Form.ClientWidth - ScaleX(32);
+    Label2.Height := ScaleY(32);
+    Label2.Caption := 'Le nettoyage complet est optionnel. Le script n''est pas signe :' + #13#10 +
+      'PowerShell est lance avec -ExecutionPolicy Bypass pour ce seul processus.';
+    CheckBox := TNewCheckBox.Create(Form);
+    CheckBox.Parent := Form;
+    CheckBox.Left := ScaleX(16);
+    CheckBox.Top := ScaleY(86);
+    CheckBox.Width := Form.ClientWidth - ScaleX(32);
+    CheckBox.Height := ScaleY(40);
+    CheckBox.Caption := 'Lancer Nettoyer-Utsushi.ps1 pour retirer les donnees locales,' + #13#10 +
+      'profils et cles restantes (une confirmation sera demandee)';
+    CheckBox.Checked := False;
+    OkButton := TNewButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Caption := 'Continuer';
+    OkButton.ModalResult := mrOk;
+    OkButton.Default := True;
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := 'Annuler';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+    W := Form.CalculateButtonWidth([OkButton.Caption, CancelButton.Caption]);
+    OkButton.Width := W;
+    CancelButton.Width := W;
+    OkButton.Height := ScaleY(23);
+    CancelButton.Height := ScaleY(23);
+    OkButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    CancelButton.Top := OkButton.Top;
+    CancelButton.Left := Form.ClientWidth - ScaleX(10 + W);
+    OkButton.Left := CancelButton.Left - ScaleX(8 + W);
+    Form.ActiveControl := OkButton;
+    if Form.ShowModal() = mrOk then
+      Result := CheckBox.Checked;
+  finally
+    Form.Free();
+  end;
+end;
+
+procedure RunCleanupScript;
+var
+  PowerShell, Params: String;
+  Code: Integer;
+begin
+  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    PowerShell := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    PowerShell := ExpandConstant('{win}\System32\WindowsPowerShell\v1.0\powershell.exe');
+  if (not FileExists(PowerShell)) or (not FileExists(CleanupTempScript)) then begin
+    SuppressibleMsgBox('Impossible de lancer Nettoyer-Utsushi.ps1.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + CleanupTempScript + '"';
+  if not Exec(PowerShell, Params, '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code) then
+    SuppressibleMsgBox('Impossible de lancer Nettoyer-Utsushi.ps1.', mbError, MB_OK, IDOK)
+  else if Code <> 0 then
+    SuppressibleMsgBox('Le nettoyage n''a pas ete mene a son terme (code ' + IntToStr(Code) + ').', mbInformation, MB_OK, IDOK);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HadPreviousInstall := RegKeyExists(HKCU,
@@ -467,10 +558,31 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     RemoveContainerRightsFromInstalledFiles;
+    CleanupCopyFailed := False;
+    CleanupTempScript := '';
+    if not UninstallSilent then begin
+      CleanupTempScript := ExpandConstant('{tmp}\Nettoyer-Utsushi.ps1');
+      DeleteFile(CleanupTempScript);
+      if not CopyFile(ExpandConstant('{app}\Nettoyer-Utsushi.ps1'), CleanupTempScript, False) then begin
+        CleanupCopyFailed := True;
+        CleanupTempScript := '';
+      end;
+    end;
+  end;
   if CurUninstallStep = usPostUninstall then begin
     CleanEmptyUtsushiKeys;
     NotifyAssociations;
+    if not UninstallSilent then begin
+      if CleanupCopyFailed then
+        SuppressibleMsgBox('La copie temporaire de Nettoyer-Utsushi.ps1 n''a pas pu etre preparee.', mbError, MB_OK, IDOK)
+      else if CleanupTempScript <> '' then begin
+        if AskRunCleanup then
+          RunCleanupScript;
+        DeleteFile(CleanupTempScript);
+        CleanupTempScript := '';
+      end;
+    end;
   end;
 end;

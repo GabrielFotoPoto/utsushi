@@ -36,8 +36,10 @@ Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
 if ($env:UTSUSHI_ESSAI_INSTALLEUR -eq '1') {
     Invoke-Step 'installeur Windows (Inno Setup)' { & (Join-Path $PSScriptRoot 'tests\installeur.essai.ps1') }
+    Invoke-Step 'nettoyage complet Windows (script)' { & (Join-Path $PSScriptRoot 'tests\nettoyage.essai.ps1') }
 } else {
     Write-Host "installeur Windows (Inno Setup) : ignore en local (poser UTSUSHI_ESSAI_INSTALLEUR=1 pour l'executer)."
+    Write-Host "nettoyage complet Windows (script) : ignore en local (poser UTSUSHI_ESSAI_INSTALLEUR=1 pour l'executer)."
 }
 Invoke-Step 'refus test-faults et test-hooks en release (CD8)' {
     $prev = $ErrorActionPreference

@@ -48,6 +48,9 @@ jobs:
       - name: Test de l'installeur Windows (Inno Setup)
         shell: pwsh
         run: pwsh -NoProfile -File scripts/tests/installeur.essai.ps1
+      - name: Test du script de nettoyage Windows
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/tests/nettoyage.essai.ps1
       - name: Verifier absence des binaires dev/test en release
         run: |
           foreach ($bin in @('target/release/mov-demux-test-child.exe', 'target/release/utsushi-analyze.exe')) {
