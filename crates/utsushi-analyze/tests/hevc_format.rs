@@ -62,10 +62,24 @@ fn given_un_hevc_4_2_2_8_bits_when_on_sonde_then_erreur_typee_de_chrominance() {
 }
 
 #[test]
-fn given_un_hevc_4_2_2_10_bits_when_on_sonde_then_refuse_comme_10_bits() {
-    let hvcc = hvcc_synthetic(2, 2, 2);
+fn given_un_hevc_4_2_2_10_bits_ou_4_4_4_when_on_sonde_then_refuse_chrominance_avant_decodeur() {
+    for (chroma, luma_m8, chroma_m8) in [(2, 2, 2), (3, 0, 0), (3, 2, 2)] {
+        let hvcc = hvcc_synthetic(chroma, luma_m8, chroma_m8);
+        for bytes in [mkv(&hvcc), mp4_or_mov(b"isom", &hvcc), mp4_or_mov(b"qt  ", &hvcc)] {
+            let erreur = pixel_format(bytes).unwrap_err();
+            assert_eq!(erreur, ProbeError::UnsupportedChroma);
+            assert_eq!(erreur.code(), ErrorCode::UnsupportedChroma);
+        }
+    }
+}
+
+#[test]
+fn given_un_hevc_12_bits_when_on_sonde_then_refuse_profondeur_avant_decodeur() {
+    let hvcc = hvcc_synthetic(1, 4, 4);
     for bytes in [mkv(&hvcc), mp4_or_mov(b"isom", &hvcc), mp4_or_mov(b"qt  ", &hvcc)] {
-        assert_eq!(pixel_format(bytes), Ok(PixelFormat::P010));
+        let erreur = pixel_format(bytes).unwrap_err();
+        assert_eq!(erreur, ProbeError::UnsupportedBitDepth);
+        assert_eq!(erreur.code(), ErrorCode::UnsupportedBitDepth);
     }
 }
 

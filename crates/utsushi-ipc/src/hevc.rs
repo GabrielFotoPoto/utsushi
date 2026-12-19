@@ -1,9 +1,10 @@
 //! Lecture bornée de l'en-tête `hvcC` (HEVC, ISO/IEC 14496-15) : profondeur de bits et chrominance.
 //!
 //! Partagé par la sonde (refus avant tout lancement du décodeur) et par le décodeur (refus avant le MFT). Le
-//! décodeur HEVC de Media Foundation ne sort que du NV12 (8 bits, 4:2:0) : lire les champs de profondeur et de
-//! chrominance de l'en-tête permet de refuser un Main 10 ou un 4:2:2 avant de créer le décodeur. Aucune entrée
-//! n'est de confiance : toutes les lectures sont bornées et renvoient une erreur, jamais une panique.
+//! décodeur HEVC matériel de Media Foundation sort du NV12 (8 bits, 4:2:0) ou du P010 (Main 10, 4:2:0) : lire les
+//! champs de profondeur et de chrominance de l'en-tête permet de choisir le format du pool et de refuser un 12 bits,
+//! un 4:2:2 ou un 4:4:4 avant de créer le décodeur. Aucune entrée n'est de confiance : toutes les lectures sont
+//! bornées et renvoient une erreur, jamais une panique.
 
 /// Format de pixels déclaré par l'en-tête `hvcC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,11 @@ impl HvccFormat {
     /// Seul le 8 bits en 4:2:0 est décodable en NV12.
     pub fn is_nv12(self) -> bool {
         self.chroma_format_idc == 1 && self.bit_depth_luma == 8 && self.bit_depth_chroma == 8
+    }
+
+    /// Main 10 en 4:2:0 : décodable en P010 (lot A).
+    pub fn is_main10_420(self) -> bool {
+        self.chroma_format_idc == 1 && self.bit_depth_luma == 10 && self.bit_depth_chroma == 10
     }
 
     /// Plus de 8 bits pour la luminance ou la chrominance.
@@ -100,11 +106,16 @@ mod tests {
     }
 
     #[test]
-    fn given_main_10_420_when_read_then_high_bit_depth_and_not_nv12() {
+    fn given_main_10_420_when_read_then_high_bit_depth_and_main10_420() {
         let format = hvcc_format(&hvcc(1, 2, 2)).expect("hvcC lisible");
         assert_eq!(format, HvccFormat { chroma_format_idc: 1, bit_depth_luma: 10, bit_depth_chroma: 10 });
         assert!(format.is_high_bit_depth());
+        assert!(format.is_main10_420());
         assert!(!format.is_nv12());
+        assert!(!hvcc_format(&hvcc(1, 4, 4)).expect("12 bits").is_main10_420());
+        assert!(!hvcc_format(&hvcc(2, 2, 2)).expect("4:2:2 10 bits").is_main10_420());
+        assert!(!hvcc_format(&hvcc(3, 2, 2)).expect("4:4:4 10 bits").is_main10_420());
+        assert!(!hvcc_format(&hvcc(1, 2, 0)).expect("asymetrique").is_main10_420());
     }
 
     #[test]
