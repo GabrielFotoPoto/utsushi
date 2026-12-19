@@ -6,7 +6,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z')]
     [string]$Version,
 
     [string]$ReleaseDir = '',

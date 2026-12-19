@@ -265,14 +265,14 @@ try {
         try {
             & $pkgScript -Version $badVersion @pkgCommon -PortableOnly -OutDir $badVerOut | Out-Null
         } catch {
-            $throws = $true
+            if ($_.Exception.Message -match 'version invalide') { $throws = $true }
         }
         if (-not $throws -or (Test-Path -LiteralPath (Join-Path $badVerOut 'SHA256SUMS'))) { $versionsRejected = $false }
         $throws = $false
         try {
             & $buildScript -Version $badVersion -ReleaseDir $ReleaseDir -LicenseFile (Join-Path $RepoRoot 'LICENSE') -LicensesFile $tmpLicenses -OutDir (Join-Path $TmpRoot ("err-build-version-" + ($badVersion -replace '[^0-9A-Za-z]', '-'))) | Out-Null
         } catch {
-            $throws = $true
+            if ($_.Exception.Message -match 'version invalide') { $throws = $true }
         }
         if (-not $throws) { $versionsRejected = $false }
     }
@@ -294,19 +294,21 @@ try {
 
     # a) jonction parente de l'installateur et du dossier de sortie
     $junctionTarget = Join-Path $TmpRoot 'cible-jonction'
+    $junctionSub = Join-Path $junctionTarget 'sous-dossier'
     $junctionDir = Join-Path $TmpRoot 'jonction-parente'
-    New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
-    Copy-Item -LiteralPath $installerPath -Destination (Join-Path $junctionTarget $installerName)
+    New-Item -ItemType Directory -Path $junctionSub -Force | Out-Null
+    Copy-Item -LiteralPath $installerPath -Destination (Join-Path $junctionSub $installerName)
     & cmd.exe /c mklink /J "$junctionDir" "$junctionTarget" | Out-Null
     $junctionCreated = (Test-Path -LiteralPath $junctionDir) -and (((Get-Item -LiteralPath $junctionDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
     if ($junctionCreated) { [void]$JunctionsToRemove.Add($junctionDir) }
+    $junctionOut = Join-Path $junctionDir 'sous-dossier'
     $throws = $false
     try {
-        & $pkgScript -Version $version @pkgCommon -InstallerFile (Join-Path $junctionDir $installerName) -OutDir $junctionDir | Out-Null
+        & $pkgScript -Version $version @pkgCommon -InstallerFile (Join-Path $junctionOut $installerName) -OutDir $junctionOut | Out-Null
     } catch {
         if ($_.Exception.Message -match "point d'analyse|jonction|lien") { $throws = $true }
     }
-    Verifier 'L4-22 jonction parente de l''installateur/OutDir : refus, aucun SHA256SUMS' ($junctionCreated -and $throws -and -not (Test-Path -LiteralPath (Join-Path $junctionDir 'SHA256SUMS')))
+    Verifier 'L4-22 jonction parente de l''installateur/OutDir (sous-dossier reel) : refus, aucun SHA256SUMS' ($junctionCreated -and $throws -and -not (Test-Path -LiteralPath (Join-Path $junctionSub 'SHA256SUMS')))
 
     # b) OutDir avec separateur final accepte
     $slashOut = Join-Path $TmpRoot 'dist-slash'
@@ -327,16 +329,43 @@ try {
     try {
         & $pkgScript -Version $newlineVersion @pkgCommon -PortableOnly -OutDir $newlinePkgOut | Out-Null
     } catch {
-        $throwsPkg = $true
+        if ($_.Exception.Message -match 'version invalide') { $throwsPkg = $true }
     }
     $newlineBuildOut = Join-Path $TmpRoot 'err-version-newline-build'
     $throwsBuild = $false
     try {
         & $buildScript -Version $newlineVersion -ReleaseDir $ReleaseDir -LicenseFile (Join-Path $RepoRoot 'LICENSE') -LicensesFile $tmpLicenses -OutDir $newlineBuildOut | Out-Null
     } catch {
-        $throwsBuild = $true
+        if ($_.Exception.Message -match 'version invalide') { $throwsBuild = $true }
     }
     Verifier 'L4-22 version avec saut de ligne final : refusee dans package et build' ($throwsPkg -and $throwsBuild -and -not (Test-Path -LiteralPath (Join-Path $newlinePkgOut 'SHA256SUMS')) -and -not (Test-Path -LiteralPath (Join-Path $newlineBuildOut $installerName)))
+
+    # d) chemins relatifs sous Push-Location (PWD PowerShell different du repertoire .NET)
+    Push-Location -LiteralPath $TmpRoot
+    try {
+        $relOut = 'dist-relatif'
+        New-Item -ItemType Directory -Path $relOut -Force | Out-Null
+        $relInstaller = Join-Path $relOut $installerName
+        Copy-Item -LiteralPath $installerPath -Destination $relInstaller
+        $relThrows = $false
+        try {
+            & $pkgScript -Version $version @pkgCommon -InstallerFile $relInstaller -OutDir $relOut | Out-Null
+        } catch {
+            $relThrows = $true
+        }
+        $relOk = (-not $relThrows) -and (Test-Path -LiteralPath (Join-Path $relOut 'SHA256SUMS'))
+        $relJunctionOut = Join-Path 'jonction-parente' 'sous-dossier'
+        $relJunctionInstaller = Join-Path $relJunctionOut $installerName
+        $relJunctionThrows = $false
+        try {
+            & $pkgScript -Version $version @pkgCommon -InstallerFile $relJunctionInstaller -OutDir $relJunctionOut | Out-Null
+        } catch {
+            if ($_.Exception.Message -match "point d'analyse|jonction|lien") { $relJunctionThrows = $true }
+        }
+        Verifier 'L4-22 chemins relatifs sous Push-Location : OutDir/installateur resolus par PowerShell et jonction relative rejetee' ($relOk -and $relJunctionThrows)
+    } finally {
+        Pop-Location
+    }
 
     $noCleanupOut = Join-Path $TmpRoot 'err-sans-nettoyage'
     $throws = $false
