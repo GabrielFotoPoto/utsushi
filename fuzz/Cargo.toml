@@ -76,3 +76,10 @@ path = "fuzz_targets/hvcc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "srt"
+path = "fuzz_targets/srt.rs"
+test = false
+doc = false
+bench = false
