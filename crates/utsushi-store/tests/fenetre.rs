@@ -200,6 +200,7 @@ fn le_fichier_ecrit_ne_contient_ni_chemin_ni_identifiant_d_ecran() {
                 "color_matrix",
                 "resume",
                 "recents",
+                "volume",
                 "private_mode",
                 "always_on_top",
                 "start_fullscreen",

@@ -378,6 +378,25 @@ pub fn avcc_two_sps(first: (u8, u32, u32, u32), second: (u8, u32, u32, u32)) -> 
     avcc
 }
 
+/// `hvcC` fictif dont l'en-tête annonce `chroma_format_idc` et les profondeurs de bits (moins 8), sans tableaux de
+/// paramètres : de quoi fabriquer des HEVC 8 bits, Main 10 ou 4:2:2 sans média réel.
+pub fn hvcc_synthetic(chroma_format_idc: u8, bit_depth_luma_minus8: u8, bit_depth_chroma_minus8: u8) -> Vec<u8> {
+    let mut hvcc = vec![0u8; 23];
+    hvcc[0] = 1; // configurationVersion
+    hvcc[1] = 0x01; // general_profile_space=0, tier=0, profile_idc=1
+    hvcc[2] = 0x60; // general_profile_compatibility_flags
+    hvcc[6] = 0x90; // general_constraint_indicator_flags
+    hvcc[12] = 0x5D; // general_level_idc
+    hvcc[13] = 0xF0; // reserved + min_spatial_segmentation_idc
+    hvcc[15] = 0xFC; // reserved + parallelismType=0
+    hvcc[16] = 0xFC | (chroma_format_idc & 0x03);
+    hvcc[17] = 0xF8 | (bit_depth_luma_minus8 & 0x07);
+    hvcc[18] = 0xF8 | (bit_depth_chroma_minus8 & 0x07);
+    hvcc[21] = 0x0F; // temporalIdNested=1, lengthSizeMinusOne=3 (4 octets)
+    hvcc[22] = 0; // numOfArrays
+    hvcc
+}
+
 /// Fichier de référence `ZZ-TEST-1080p.mkv` en H.264.
 pub fn reference_mkv_h264() -> Vec<u8> {
     build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[], None)
@@ -385,8 +404,7 @@ pub fn reference_mkv_h264() -> Vec<u8> {
 
 /// Fichier de référence `ZZ-TEST-1080p-hevc.mkv` en HEVC.
 pub fn reference_mkv_hevc() -> Vec<u8> {
-    let hvcc = [0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xF0, 0x00, 0xFC, 0xFD];
-    build_reference_mkv("V_MPEGH/ISO/HEVC", &hvcc, None, &[], None)
+    build_reference_mkv("V_MPEGH/ISO/HEVC", &hvcc_synthetic(1, 0, 0), None, &[], None)
 }
 
 /// Fichier de référence avec `header stripping` de 4 octets (`00 00 00 01`).

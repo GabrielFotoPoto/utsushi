@@ -2,9 +2,8 @@
 //! Zéro `unsafe`, zéro panique : chaque taille (bloc `CodecPrivate`, préfixe NALU de 1, 2 ou 4 octets,
 //! taille de sortie Annex B) est vérifiée contre les bornes avant toute allocation.
 
-use utsushi_ipc::Codec;
-use utsushi_ipc::ErrorCode;
 use utsushi_ipc::packet::{MAX_CODEC_PRIVATE_LEN, MAX_VIDEO_PACKET_LEN};
+use utsushi_ipc::{Codec, ErrorCode, PixelFormat};
 
 use crate::error::Fail;
 
@@ -220,6 +219,8 @@ impl HevcOpenGopFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecConfig {
     pub codec: Codec,
+    /// Format de pixels négocié d'après `avcC` ou `hvcC` (`Nv12` en 8 bits 4:2:0, `P010` en HEVC Main 10 4:2:0).
+    pub pixel_format: PixelFormat,
     /// Longueur en octets du préfixe de taille NALU dans les paquets (1, 2 ou 4).
     pub nal_length_size: usize,
     /// Jeux de paramètres (SPS/PPS pour H.264 ; VPS/SPS/PPS pour HEVC) déjà formatés en Annex B.
@@ -281,7 +282,12 @@ pub fn parse_avcc(data: &[u8]) -> Result<CodecConfig, Fail> {
         return Err(Fail::new(ErrorCode::CorruptMedia, "avcC no parameter sets"));
     }
     reject_undecodable_h264(data)?;
-    Ok(CodecConfig { codec: Codec::H264, nal_length_size, parameter_sets_annexb: annexb })
+    Ok(CodecConfig {
+        codec: Codec::H264,
+        pixel_format: PixelFormat::Nv12,
+        nal_length_size,
+        parameter_sets_annexb: annexb,
+    })
 }
 
 /// Le décodeur H.264 système ne sort que du NV12 (8 bits, 4:2:0) : tout autre flux est refusé avant la création du
@@ -333,7 +339,24 @@ pub fn parse_hvcc(data: &[u8]) -> Result<CodecConfig, Fail> {
     if annexb.is_empty() {
         return Err(Fail::new(ErrorCode::CorruptMedia, "hvcC no parameter sets"));
     }
-    Ok(CodecConfig { codec: Codec::Hevc, nal_length_size, parameter_sets_annexb: annexb })
+    let pixel_format = classify_hevc_hvcc(data)?;
+    Ok(CodecConfig { codec: Codec::Hevc, pixel_format, nal_length_size, parameter_sets_annexb: annexb })
+}
+
+/// Le décodeur HEVC matériel sort du NV12 (8 bits, 4:2:0) ou du P010 (Main 10, 4:2:0) : tout autre flux
+/// (12 bits, 4:2:2, 4:4:4, profondeur asymétrique) est refusé avant la création du décodeur et du pool.
+fn classify_hevc_hvcc(hvcc: &[u8]) -> Result<PixelFormat, Fail> {
+    let format =
+        utsushi_ipc::hevc::hvcc_format(hvcc).map_err(|_| Fail::new(ErrorCode::CorruptMedia, "hvcC unreadable"))?;
+    if format.is_nv12() {
+        Ok(PixelFormat::Nv12)
+    } else if format.is_main10_420() {
+        Ok(PixelFormat::P010)
+    } else if format.chroma_format_idc != 1 {
+        Err(Fail::new(ErrorCode::UnsupportedChroma, "hvcC chroma not 4:2:0"))
+    } else {
+        Err(Fail::new(ErrorCode::UnsupportedBitDepth, "hvcC unsupported bit depth"))
+    }
 }
 
 /// Convertit un paquet length-prefixed (`avcC`/`hvcC`) en Annex B.

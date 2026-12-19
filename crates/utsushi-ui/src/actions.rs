@@ -84,10 +84,22 @@ pub enum ActionId {
     VolumeDown,
     /// Coupe ou rétablit le son : M (2.13, #70).
     ToggleMute,
+    /// Ouvre un dossier comme liste de lecture vidéo (S.7 vidéo, D20).
+    OpenFolder,
+    /// Ouvre ou replie le panneau de la liste de lecture (S.7 vidéo, Ctrl+Maj+P).
+    TogglePlaylist,
+    /// Ferme le panneau de la liste de lecture et rend le focus à la fenêtre (Échap).
+    ClosePlaylist,
+    /// Navigation clavier dans la liste de lecture : ligne précédente, suivante, première, dernière, lire.
+    PlaylistUp,
+    PlaylistDown,
+    PlaylistFirst,
+    PlaylistLast,
+    PlaylistPlay,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 44] = [
+    pub const ALL: [ActionId; 52] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -132,6 +144,14 @@ impl ActionId {
         ActionId::VolumeUp,
         ActionId::VolumeDown,
         ActionId::ToggleMute,
+        ActionId::OpenFolder,
+        ActionId::TogglePlaylist,
+        ActionId::ClosePlaylist,
+        ActionId::PlaylistUp,
+        ActionId::PlaylistDown,
+        ActionId::PlaylistFirst,
+        ActionId::PlaylistLast,
+        ActionId::PlaylistPlay,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -181,6 +201,14 @@ impl ActionId {
             ActionId::VolumeUp => "volume-up",
             ActionId::VolumeDown => "volume-down",
             ActionId::ToggleMute => "toggle-mute",
+            ActionId::OpenFolder => "open-folder",
+            ActionId::TogglePlaylist => "toggle-playlist",
+            ActionId::ClosePlaylist => "close-playlist",
+            ActionId::PlaylistUp => "playlist-up",
+            ActionId::PlaylistDown => "playlist-down",
+            ActionId::PlaylistFirst => "playlist-first",
+            ActionId::PlaylistLast => "playlist-last",
+            ActionId::PlaylistPlay => "playlist-play",
         }
     }
 
@@ -370,6 +398,10 @@ pub enum Context {
     GotoShown,
     /// Le choix de l'action de fin est ouvert (2.5) : flèches, Entrée et Échap y agissent avant le reste.
     EndChoiceShown,
+    /// La liste de lecture a le focus clavier (S.7 vidéo) : Haut, Bas, Début, Fin et Entrée la parcourent.
+    PlaylistFocused,
+    /// Le panneau de la liste de lecture est ouvert (S.7 vidéo) : Échap le ferme.
+    PlaylistShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
@@ -387,6 +419,10 @@ pub struct ContextState {
     pub goto_shown: bool,
     /// Le choix de l'action de fin est ouvert en ligne sous la barre (2.5).
     pub end_choice_shown: bool,
+    /// Le panneau de la liste de lecture est ouvert (S.7 vidéo).
+    pub playlist_shown: bool,
+    /// La liste de lecture a le focus clavier (S.7 vidéo).
+    pub playlist_focused: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
@@ -403,6 +439,8 @@ impl ContextState {
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
             self.end_choice_shown.then_some(Context::EndChoiceShown),
+            (self.playlist_shown && self.playlist_focused).then_some(Context::PlaylistFocused),
+            self.playlist_shown.then_some(Context::PlaylistShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
@@ -410,7 +448,8 @@ impl ContextState {
                 && !self.preferences_shown
                 && !self.error_shown
                 && !self.goto_shown
-                && !self.end_choice_shown)
+                && !self.end_choice_shown
+                && !self.playlist_focused)
                 .then_some(Context::NoControlFocus),
             Some(Context::Always),
         ]
@@ -456,8 +495,16 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 54] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 62] = [
     ("Ctrl+O", Context::Always, "open"),
+    ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("Escape", Context::PlaylistShown, "close-playlist"),
+    ("Up", Context::PlaylistFocused, "playlist-up"),
+    ("Down", Context::PlaylistFocused, "playlist-down"),
+    ("Home", Context::PlaylistFocused, "playlist-first"),
+    ("End", Context::PlaylistFocused, "playlist-last"),
+    ("Enter", Context::PlaylistFocused, "playlist-play"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
     ("Left", Context::Always, "back"),

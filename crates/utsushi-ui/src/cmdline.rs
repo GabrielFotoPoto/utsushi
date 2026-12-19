@@ -170,6 +170,20 @@ mod tests {
     }
 
     #[test]
+    fn given_an_association_file_name_with_shell_metacharacters_when_parsed_then_it_is_a_literal_file() {
+        for name in [
+            "ZZ-TEST--fullscreen & 100%.mp4",
+            "ZZ-TEST-espaces et accents é.mp4",
+            r"\\serveur\partage\ZZ-TEST-video.mkv",
+            "--",
+        ] {
+            let command = run(&["--", name]).unwrap();
+            assert_eq!(command.open, Some(PathBuf::from(name)), "{name}");
+            assert!(!command.fullscreen && !command.new_window, "{name}");
+        }
+    }
+
+    #[test]
     fn given_an_unknown_option_when_parsed_then_it_is_refused() {
         for args in
             [&["--inconnue"][..], &["--Fullscreen"], &["--fullscreen=1"], &["-f"], &["--", "a", "--fullscreen", "b"]]

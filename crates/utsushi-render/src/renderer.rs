@@ -10,13 +10,13 @@ use crate::d3d::{self, Event, SourceProcess};
 use crate::error::RenderError;
 use crate::geometry::{Rect, fit_rect};
 use crate::gpu::{AdapterChoice, Gpu, new_instance};
-use crate::matrix::{ColorSetting, ResolvedMatrix, resolve, shader_params};
+use crate::matrix::{ColorSetting, ResolvedMatrix, resolve, shader_params_for_format};
 use crate::validate::{check_luid, check_slot, check_texture};
 use std::num::NonZeroIsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use utsushi_ipc::{ColorMatrix, Message, PoolInit};
+use utsushi_ipc::{ColorMatrix, Message, PixelFormat, PoolInit};
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 
 /// Format de sortie unique : tous les chemins (fenêtre, hors écran) utilisent le même pipeline.
@@ -110,6 +110,7 @@ struct Pool {
     fence: ID3D12Fence,
     width: u32,
     height: u32,
+    pixel_format: PixelFormat,
     announced: ColorMatrix,
     full_range: bool,
     /// Cible hors écran de la taille de la vidéo (capture).
@@ -339,6 +340,24 @@ impl Renderer {
         // Les bornes du contrat s'appliquent aussi à cet appelant : le pool vient du fils.
         Message::PoolInit(pool.clone()).validate().map_err(|e| RenderError::InvalidAnnouncement(e.to_string()))?;
 
+        let (wgpu_format, luma_format, chroma_format) = match pool.pixel_format {
+            PixelFormat::Nv12 => {
+                (wgpu::TextureFormat::NV12, wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
+            }
+            PixelFormat::P010 => {
+                if !self.gpu.p010_supported {
+                    return Err(RenderError::GpuSharingUnsupported(format!(
+                        "{} ne prend pas en charge le partage ou l'échantillonnage P010",
+                        self.gpu.name
+                    )));
+                }
+                (wgpu::TextureFormat::P010, wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm)
+            }
+            PixelFormat::Unknown => {
+                return Err(RenderError::InvalidAnnouncement("format de pixels inconnu".into()));
+            }
+        };
+
         let size = wgpu::Extent3d { width: pool.width, height: pool.height, depth_or_array_layers: 1 };
         let texture_desc = wgpu::TextureDescriptor {
             label: Some("pool"),
@@ -346,7 +365,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::NV12,
+            format: wgpu_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
@@ -357,7 +376,7 @@ impl Renderer {
                 let mut slots = Vec::with_capacity(pool.handles.len());
                 for (i, handle) in pool.handles.iter().enumerate() {
                     let (resource, desc) = d3d::import_texture(raw, source, i, *handle)?;
-                    check_texture(i, pool.width, pool.height, &desc)?;
+                    check_texture(i, pool.width, pool.height, pool.pixel_format, &desc)?;
                     let texture = self.gpu.texture_from_shared(resource, &texture_desc);
                     let view = |aspect, format| {
                         texture.create_view(&wgpu::TextureViewDescriptor {
@@ -366,8 +385,8 @@ impl Renderer {
                             ..Default::default()
                         })
                     };
-                    let luma = view(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
-                    let chroma = view(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+                    let luma = view(wgpu::TextureAspect::Plane0, luma_format);
+                    let chroma = view(wgpu::TextureAspect::Plane1, chroma_format);
                     let bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &self.layout,
@@ -404,6 +423,7 @@ impl Renderer {
             fence,
             width: pool.width,
             height: pool.height,
+            pixel_format: pool.pixel_format,
             announced: pool.matrix,
             full_range: pool.full_range,
             target,
@@ -434,7 +454,7 @@ impl Renderer {
         let pool =
             self.hold.active.as_ref().or_else(|| self.hold.preserved.as_ref().map(|p| &p.pool)).expect("pool importé");
         let resolved = resolve(pool.announced, self.color, pool.width, pool.height);
-        let bytes = shader_params(resolved.matrix, pool.full_range);
+        let bytes = shader_params_for_format(resolved.matrix, pool.full_range, pool.pixel_format == PixelFormat::P010);
         self.gpu.queue.write_buffer(&self.params, 0, &bytes);
         resolved
     }
@@ -809,5 +829,33 @@ mod tests {
             other => panic!("attendait la source active, reçu {other:?}"),
         };
         assert_eq!(hold.resolve_draw(source), Some(DrawTarget { pool: &"pool2", slot: 2, aspect: Some((4, 3)) }));
+    }
+
+    #[test]
+    #[ignore = "GPU matériel requis"]
+    fn a3_given_gpu_without_p010_when_importing_p010_pool_then_typed_error_and_usable() {
+        let mut r = Renderer::new(RendererConfig::default(), None).expect("GPU matériel");
+        r.gpu.p010_supported = false;
+        let fake_p010 = PoolInit {
+            epoch: 1,
+            luid: r.luid(),
+            width: 64,
+            height: 64,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            pixel_format: PixelFormat::P010,
+            sar: None,
+            rotation: utsushi_ipc::Rotation::Deg0,
+            handles: vec![0x100, 0x104],
+            fence: 0x108,
+            decoder: "Test".into(),
+        };
+        let err = r.import_pool(&fake_p010, SourceProcess::Current).unwrap_err();
+        assert!(
+            matches!(err, RenderError::GpuSharingUnsupported(_)),
+            "A3 attendu GpuSharingUnsupported, obtenu {err:?}"
+        );
+        assert!(r.gpu.faults.lost().is_none());
+        assert!(r.gpu.faults.take_error().is_none());
     }
 }

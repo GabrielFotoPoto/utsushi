@@ -84,6 +84,8 @@ pub struct Preferences {
     pub resume: bool,
     /// Fichiers récents (activés par défaut, décision du 2026-12-10).
     pub recents: bool,
+    /// Volume de sortie conservé d'une ouverture à l'autre, en pour cent (0 à 100). Le muet n'est pas conservé.
+    pub volume: u8,
     /// Mode privé : rien n'est écrit pendant la session. Il vaut `true` au démarrage seulement si le fichier
     /// a été édité à la main : une session privée n'écrit rien, donc n'écrit jamais `true`.
     pub private_mode: bool,
@@ -104,6 +106,7 @@ impl Default for Preferences {
             color_matrix: ColorChoice::Auto,
             resume: true,
             recents: true,
+            volume: 100,
             private_mode: false,
             always_on_top: false,
             start_fullscreen: false,
@@ -299,7 +302,13 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
         if raw.get(key).is_some() {
             return Err(PrefsFault::DuplicateKey);
         }
-        raw.pairs.push((key.to_owned(), read_value(value.trim())?));
+        let parsed = match read_value(value.trim()) {
+            Ok(value) => value,
+            // Un volume corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
+            Err(_) if key == "volume" => Value::Text(String::new()),
+            Err(fault) => return Err(fault),
+        };
+        raw.pairs.push((key.to_owned(), parsed));
     }
     Ok(raw)
 }
@@ -400,6 +409,11 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             }
             ("resume", Value::Flag(b)) => prefs.resume = *b,
             ("recents", Value::Flag(b)) => prefs.recents = *b,
+            ("volume", Value::Integer(n)) => {
+                prefs.volume = u8::try_from((*n).min(100)).unwrap_or(100);
+            }
+            ("volume", Value::Negative(_)) => prefs.volume = 0,
+            ("volume", Value::Text(_) | Value::Flag(_)) => prefs.volume = Preferences::default().volume,
             ("private_mode", Value::Flag(b)) => prefs.private_mode = *b,
             ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
             ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
@@ -452,10 +466,11 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          color_matrix = \"{matrix}\"\n\
          resume = {}\n\
          recents = {}\n\
+         volume = {}\n\
          private_mode = {}\n\
          always_on_top = {}\n\
          start_fullscreen = {}\n\
          {window}",
-        prefs.resume, prefs.recents, prefs.private_mode, prefs.always_on_top, prefs.start_fullscreen
+        prefs.resume, prefs.recents, prefs.volume, prefs.private_mode, prefs.always_on_top, prefs.start_fullscreen
     )
 }

@@ -3,10 +3,13 @@
 //! considéré comme compromettable : ces fonctions sont la frontière.
 
 use crate::error::RenderError;
+use utsushi_ipc::PixelFormat;
 
 /// `DXGI_FORMAT_NV12`.
 pub const DXGI_FORMAT_NV12: u32 = 103;
-/// Nombre de plans d'une texture NV12 (luminance, puis chrominance entrelacée).
+/// `DXGI_FORMAT_P010`.
+pub const DXGI_FORMAT_P010: u32 = 104;
+/// Nombre de plans d'une texture NV12 ou P010 (luminance, puis chrominance entrelacée).
 pub const NV12_PLANES: u32 = 2;
 
 /// Description réelle d'une ressource D3D12 ouverte par poignée : ce que le principal lit lui-même, sans
@@ -33,17 +36,30 @@ impl ResourceDesc {
     }
 }
 
-/// Compare la description réelle à l'annonce : NV12 de `width` x `height`, une seule image, un seul niveau,
+/// Compare la description réelle à l'annonce : NV12 ou P010 de `width` x `height`, une seule image, un seul niveau,
 /// sans multi-échantillonnage, deux sous-ressources. Le premier écart est rapporté.
-pub fn check_texture(slot: usize, width: u32, height: u32, actual: &ResourceDesc) -> Result<(), RenderError> {
+pub fn check_texture(
+    slot: usize,
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    actual: &ResourceDesc,
+) -> Result<(), RenderError> {
     let mismatch = |field: &'static str, announced: String, actual: String| {
         Err(RenderError::TextureMismatch { slot, field, announced, actual })
     };
     if !actual.is_texture_2d {
         return mismatch("type", "texture 2D".into(), "autre ressource".into());
     }
-    if actual.dxgi_format != DXGI_FORMAT_NV12 {
-        return mismatch("format", "NV12".into(), format!("format {}", actual.dxgi_format));
+    let (expected_dxgi, expected_name) = match pixel_format {
+        PixelFormat::Nv12 => (DXGI_FORMAT_NV12, "NV12"),
+        PixelFormat::P010 => (DXGI_FORMAT_P010, "P010"),
+        PixelFormat::Unknown => {
+            return mismatch("format", "NV12 ou P010".into(), format!("format {}", actual.dxgi_format));
+        }
+    };
+    if actual.dxgi_format != expected_dxgi {
+        return mismatch("format", expected_name.into(), format!("format {}", actual.dxgi_format));
     }
     if actual.width != u64::from(width) {
         return mismatch("largeur", width.to_string(), actual.width.to_string());
@@ -107,8 +123,13 @@ mod tests {
 
     #[test]
     fn une_texture_conforme_est_acceptee() {
-        assert!(check_texture(0, 1920, 1080, &nv12(1920, 1080)).is_ok());
+        assert!(check_texture(0, 1920, 1080, PixelFormat::Nv12, &nv12(1920, 1080)).is_ok());
         assert_eq!(nv12(2, 2).subresources(), 2);
+        let p010 = ResourceDesc { dxgi_format: DXGI_FORMAT_P010, ..nv12(1916, 1080) };
+        assert!(check_texture(0, 1916, 1080, PixelFormat::P010, &p010).is_ok());
+        // A5 : annonce P010 avec texture reelle NV12 (ou inversement) -> refusee.
+        assert_eq!(field_of(check_texture(1, 1916, 1080, PixelFormat::P010, &nv12(1916, 1080))), "format");
+        assert_eq!(field_of(check_texture(1, 1916, 1080, PixelFormat::Nv12, &p010)), "format");
     }
 
     #[test]
@@ -129,13 +150,13 @@ mod tests {
             ("sous-ressources", ResourceDesc { plane_count: 3, ..ok.clone() }),
         ];
         for (field, desc) in cases {
-            assert_eq!(field_of(check_texture(3, 1920, 1080, &desc)), field, "{desc:?}");
+            assert_eq!(field_of(check_texture(3, 1920, 1080, PixelFormat::Nv12, &desc)), field, "{desc:?}");
         }
     }
 
     #[test]
     fn l_ecart_porte_le_numero_de_l_emplacement_et_les_deux_valeurs() {
-        match check_texture(4, 1920, 1080, &nv12(640, 1080)) {
+        match check_texture(4, 1920, 1080, PixelFormat::Nv12, &nv12(640, 1080)) {
             Err(RenderError::TextureMismatch { slot, announced, actual, .. }) => {
                 assert_eq!((slot, announced.as_str(), actual.as_str()), (4, "1920", "640"));
             }

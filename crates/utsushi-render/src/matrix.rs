@@ -70,11 +70,17 @@ pub fn resolve(announced: ColorMatrix, setting: ColorSetting, width: u32, height
     ResolvedMatrix { matrix, source }
 }
 
-/// Contenu du tampon uniforme du shader : `kr`, `kb`, plage complète (1.0) ou limitée (0.0), remplissage.
+/// Contenu du tampon uniforme du shader : `kr`, `kb`, plage complète (1.0) ou limitée (0.0), format P010 (1.0) ou NV12 (0.0).
 pub fn shader_params(matrix: Matrix, full_range: bool) -> [u8; 16] {
+    shader_params_for_format(matrix, full_range, false)
+}
+
+/// Variante de [`shader_params`] indiquant si la texture source est en P010 (10 bits, facteur 65535/65472).
+pub fn shader_params_for_format(matrix: Matrix, full_range: bool, is_p010: bool) -> [u8; 16] {
     let (kr, kb) = matrix.coefficients();
     let mut out = [0u8; 16];
-    for (i, v) in [kr, kb, if full_range { 1.0 } else { 0.0 }, 0.0].into_iter().enumerate() {
+    for (i, v) in [kr, kb, if full_range { 1.0 } else { 0.0 }, if is_p010 { 1.0 } else { 0.0 }].into_iter().enumerate()
+    {
         out[i * 4..i * 4 + 4].copy_from_slice(&f32::to_le_bytes(v));
     }
     out

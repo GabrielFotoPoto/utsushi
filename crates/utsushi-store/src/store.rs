@@ -230,6 +230,21 @@ impl Store {
         Ok(true)
     }
 
+    /// Retient le volume de sortie (0 à 100) pour la prochaine ouverture. Appliqué en mémoire dans tous les cas ;
+    /// écrit seulement s'il a changé et si l'enregistrement est permis (ni mode privé, ni fichier refusé, ni liste
+    /// d'exclusion illisible). Une valeur hors bornes est ramenée dans 0 à 100.
+    pub fn remember_volume(&mut self, volume: u8) -> Result<bool, StoreError> {
+        let volume = volume.min(100);
+        let unchanged = self.prefs.volume == volume;
+        self.prefs.volume = volume;
+        if unchanged || !self.recording_allowed() {
+            return Ok(false);
+        }
+        self.write_preferences()?;
+        self.first_use = false;
+        Ok(true)
+    }
+
     /// Acquitte le message de première utilisation : écrit le fichier de préférences (donc le message ne
     /// revient plus). En mode privé rien n'est écrit : le message reviendra à la session suivante.
     pub fn acknowledge_first_use(&mut self) -> Result<SaveOutcome, StoreError> {

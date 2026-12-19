@@ -11,7 +11,7 @@ use std::time::Duration;
 use utsushi_process::{Child, access};
 use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
@@ -194,6 +194,15 @@ pub fn wait_fence(
 /// Vérifie que ce périphérique sait créer et exporter par poignée NT une texture NV12 et une fence : ce que le
 /// décodeur fait de son côté. Échec = « le GPU ne convient pas » (C12, pas de repli au lot 1).
 pub fn probe_nt_sharing(device: &ID3D12Device) -> Result<(), String> {
+    probe_format_nt_sharing(device, DXGI_FORMAT_NV12, "NV12")
+}
+
+/// Vérifie que ce périphérique sait créer et exporter par poignée NT une texture P010 (lot A, HEVC Main 10).
+pub fn probe_p010_nt_sharing(device: &ID3D12Device) -> Result<(), String> {
+    probe_format_nt_sharing(device, DXGI_FORMAT_P010, "P010")
+}
+
+fn probe_format_nt_sharing(device: &ID3D12Device, format: DXGI_FORMAT, label: &str) -> Result<(), String> {
     // SAFETY : ressources locales créées puis détruites ici ; les poignées exportées sont fermées au retour
     // (`OwnedHandle`) et ne sont jamais transmises.
     unsafe {
@@ -209,7 +218,7 @@ pub fn probe_nt_sharing(device: &ID3D12Device) -> Result<(), String> {
             Height: 64,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
@@ -225,8 +234,8 @@ pub fn probe_nt_sharing(device: &ID3D12Device) -> Result<(), String> {
                 None,
                 &mut texture,
             )
-            .map_err(|e| format!("texture NV12 partageable : {e}"))?;
-        let texture = texture.ok_or("texture NV12 partageable : aucune ressource")?;
+            .map_err(|e| format!("texture {label} partageable : {e}"))?;
+        let texture = texture.ok_or_else(|| format!("texture {label} partageable : aucune ressource"))?;
         let handle = device
             .CreateSharedHandle(&texture, None, GENERIC_ALL, PCWSTR::null())
             .map_err(|e| format!("poignée de texture : {e}"))?;

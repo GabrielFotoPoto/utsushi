@@ -200,6 +200,10 @@ impl Source {
         &self.info
     }
 
+    pub fn pixel_format(&self) -> utsushi_ipc::PixelFormat {
+        self.decoder.pixel_format()
+    }
+
     /// `true` si le seek tombe apres la fin de la video : la fin du flux est la seule reponse.
     pub fn is_past_end(&self) -> bool {
         self.past_end

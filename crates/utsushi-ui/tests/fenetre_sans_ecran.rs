@@ -129,6 +129,28 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     languages_switch_hot_and_never_show_an_empty_text(&main);
     the_goto_texts_follow_the_language(&main);
     the_loop_texts_follow_the_language(&main);
+    the_volume_is_displayed_in_the_bars(&main);
+}
+
+fn the_volume_is_displayed_in_the_bars(main: &MainWindow) {
+    main.set_volume(40);
+    main.set_muted(false);
+    settle();
+    assert_eq!(main.get_volume_text(), "Volume 40 %", "la barre affiche le volume restauré");
+    main.set_muted(true);
+    settle();
+    assert_eq!(main.get_volume_text(), "Muet");
+    main.set_muted(false);
+
+    let bar = BarWindow::new().expect("barre");
+    bar.set_volume(40);
+    bar.set_muted(false);
+    settle();
+    assert_eq!(bar.get_volume_text(), "Volume 40 %", "la barre plein écran affiche le volume");
+    bar.set_muted(true);
+    settle();
+    assert_eq!(bar.get_volume_text(), "Muet");
+    bar.hide().expect("hide");
 }
 
 // --- C21 ---------------------------------------------------------------------------------------------------------
@@ -137,7 +159,7 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
     // Aucun fichier : le bouton du centre, puis « Ouvrir » et « Préférences » de la barre du bas ; lecture, position
     // et plein écran sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
     main.set_screen(0);
-    assert_eq!(tab_cycle(main, 10), ["open-file", "open", "preferences"], "état vide");
+    assert_eq!(tab_cycle(main, 10), ["open-file", "open-folder", "open", "preferences"], "état vide");
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);

@@ -74,6 +74,9 @@ fn make_hevc_nalu(nal_type: u8, payload: &[u8]) -> Vec<u8> {
 fn minimal_hvcc() -> Vec<u8> {
     let mut hvcc = vec![0u8; 23];
     hvcc[0] = 1; // configurationVersion
+    hvcc[16] = 0xFD; // chromaFormat = 1 (4:2:0)
+    hvcc[17] = 0xF8; // bitDepthLumaMinus8 = 0
+    hvcc[18] = 0xF8; // bitDepthChromaMinus8 = 0
     hvcc[21] = 0xFF; // lengthSizeMinusOne = 3 (4 octets)
     hvcc[22] = 1; // numOfArrays = 1 (VPS fictif)
     hvcc.push(32); // NAL_VPS
@@ -664,6 +667,12 @@ fn next_failure(child: &mut Child) -> Failure {
 #[test]
 #[ignore = "GPU D3D11 requis ; lancer en local"]
 fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_seek_step_stats_ok() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_seek_step_stats_ok",
+    ) {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();
@@ -678,9 +687,10 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
     );
 
     let staged = StagedDecodeBin::stage("h264-bridge");
-    // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
+    // Pré-chauffage du superviseur, du tube duplex et du threadpool RPC AppContainer avant le relevé de poignées.
     {
-        let mut warmup = spawn_confined_bridge(&staged, luid, None);
+        let (mut warmup, pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
+        drop(pipe_writer);
         warmup.stop();
         thread::sleep(Duration::from_millis(50));
     }
@@ -894,6 +904,12 @@ fn cf2d2_1_given_h264_packet_stream_when_bridged_in_confined_decode_then_pool_se
 #[test]
 #[ignore = "GPU D3D11 + extension HEVC requis ; lancer en local"]
 fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_then_rasl_filtered() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_then_rasl_filtered",
+    ) {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();
@@ -920,9 +936,10 @@ fn cf2d2_1_given_hevc_open_gop_cra_rasl_stream_when_bridged_in_confined_decode_t
     );
 
     let staged = StagedDecodeBin::stage("hevc-open-gop");
-    // Pré-chauffage du superviseur et du threadpool RPC AppContainer avant le relevé de poignées.
+    // Pré-chauffage du superviseur, du tube duplex et du threadpool RPC AppContainer avant le relevé de poignées.
     {
-        let mut warmup = spawn_confined_bridge(&staged, luid, Some(&hevc_pkg.install_dir));
+        let (mut warmup, pipe_writer) = open_confined_packet_pipe(&staged, luid, Some(&hevc_pkg.install_dir));
+        drop(pipe_writer);
         warmup.stop();
         thread::sleep(Duration::from_millis(50));
     }
@@ -1141,6 +1158,12 @@ fn cf2d2_1_given_bridge_with_credit_pipe_when_streaming_then_emits_valid_v1_cred
 #[test]
 #[ignore = "GPU D3D11 requis ; lancer en local"]
 fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_handle_leak() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_handle_leak",
+    ) {
+        return;
+    }
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_mf_runtime();
     let luid = default_luid();

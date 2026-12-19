@@ -13,8 +13,10 @@ export global Texts {
     out property <string> empty-hint: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC).");
     out property <string> empty-shortcut: @tr("" => "Raccourci : Ctrl+O");
     out property <string> open-file: @tr("" => "Ouvrir un fichier");
+    out property <string> open-folder: @tr("" => "Ouvrir un dossier");
     out property <string> opening: @tr("" => "Ouverture du fichier...");
     out property <string> open-other: @tr("" => "Ouvrir un autre fichier");
+    out property <string> open-other-folder: @tr("" => "Ouvrir un autre dossier");
     out property <string> close: @tr("" => "Fermer");
 
     // --- Commandes ---
@@ -164,6 +166,8 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Vidéo 10 bits non prise en charge"); }
         if (kind == "unsupported-chroma") { return @tr("" => "Chrominance vidéo non prise en charge"); }
         if (kind == "audio-stopped") { return @tr("" => "Le son s'est arrêté"); }
+        if (kind == "folder-empty") { return @tr("" => "Dossier sans fichier lisible"); }
+        if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -191,6 +195,8 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre."); }
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }
+        if (kind == "folder-empty") { return @tr("" => "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."); }
+        if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 
@@ -210,8 +216,10 @@ export global Texts {
     // Les noms des langues sont ecrits dans leur propre langue : ils ne se traduisent pas.
     out property <string> language-french: "Français";
     out property <string> language-english: "English";
-    // Symbole de la case cochée : pas un mot, il ne se traduit pas.
+    // Symboles : pas des mots, ils ne se traduisent pas.
     out property <string> check-mark: "✓";
+    out property <string> play-mark: "▶";
+    out property <string> warn-mark: "⚠";
     out property <string> preferences: @tr("" => "Préférences");
     out property <string> pref-language: @tr("" => "Langue");
     out property <string> language-system: @tr("" => "Langue du système");
@@ -320,6 +328,50 @@ export global Texts {
         if (matrix == "") { return resume-notice(resume); }
         if (resume == "") { return matrix-notice(matrix, lines); }
         return matrix-notice(matrix, lines) + " " + resume-notice(resume);
+    }
+
+    // --- Liste de lecture d'un dossier (S.7 video, D20) ---
+    out property <string> playlist: @tr("" => "Liste");
+    out property <string> playlist-title: @tr("" => "Liste de lecture");
+    out property <string> playlist-close: @tr("" => "Fermer la liste de lecture");
+    out property <string> playlist-current: @tr("" => "En cours");
+    out property <string> playlist-unreadable: @tr("" => "Illisible");
+    out property <string> playlist-memory-only: @tr("" => "Rien n'est enregistré sur le disque.");
+    out property <string> playlist-truncated: @tr("" => "Liste limitée aux 10 000 premières entrées.");
+    out property <string> playlist-stopped-failures: @tr("" => "Avance automatique arrêtée après 5 fichiers illisibles de suite.");
+    out property <string> dialog-open-folder: @tr("" => "Ouvrir un dossier comme liste de lecture");
+
+    public pure function playlist-meta(folder: string, count: int) -> string {
+        if (count <= 1) { return @tr("" => "Dossier : {} - {} fichier, ordre naturel", folder, count); }
+        return @tr("" => "Dossier : {} - {} fichiers, ordre naturel", folder, count);
+    }
+
+    public pure function playlist-position(current: int, total: int) -> string {
+        return @tr("" => "Entrée {} sur {}.", current, total);
+    }
+
+    public pure function playlist-ignored(count: int) -> string {
+        if (count == 1) { return @tr("" => "1 fichier ignoré (format non pris en charge)."); }
+        return @tr("" => "{} fichiers ignorés (format non pris en charge).", count);
+    }
+
+    public pure function playlist-hidden-before(count: int) -> string {
+        if (count == 1) { return @tr("" => "1 fichier avant"); }
+        return @tr("" => "{} fichiers avant", count);
+    }
+
+    public pure function playlist-hidden-after(count: int) -> string {
+        if (count == 1) { return @tr("" => "1 fichier après"); }
+        return @tr("" => "{} fichiers après", count);
+    }
+
+    public pure function playlist-focus-line(line: int) -> string {
+        return @tr("" => "Focus : ligne {}.", line);
+    }
+
+    public pure function folder-empty-ignored(count: int) -> string {
+        if (count == 1) { return @tr("" => "1 fichier a été ignoré (format non pris en charge)."); }
+        return @tr("" => "{} fichiers ont été ignorés (format non pris en charge).", count);
     }
 
     pure function resume-notice(time: string) -> string {

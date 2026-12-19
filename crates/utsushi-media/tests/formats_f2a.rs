@@ -115,6 +115,38 @@ fn given_h264_10_bit_or_non_420_or_unreadable_sps_when_parsed_then_typed_refusal
     assert_eq!(parse(&unreadable).unwrap_err().code, ErrorCode::CorruptMedia);
 }
 
+/// A4 : HEVC Main 10 4:2:0 est accepte en P010 ; 12 bits, 4:2:2, 4:4:4 et hvcC tronque sont refuses avant tout MFT.
+#[test]
+fn given_hevc_12_bit_or_non_420_or_truncated_hvcc_when_parsed_then_typed_refusal_before_any_decoder() {
+    use utsushi_analyze::corpus_mkv::hvcc_synthetic;
+    let with_vps = |hvcc: &[u8]| {
+        let mut out = hvcc.to_vec();
+        out[22] = 1;
+        out.extend_from_slice(&[32, 0, 1, 0, 4, 0x40, 0x01, 0x0C, 0x01]);
+        out
+    };
+    let parse = |hvcc: &[u8]| CodecConfig::parse(Codec::Hevc, hvcc);
+    assert_eq!(
+        parse(&with_vps(&hvcc_synthetic(1, 0, 0))).expect("8 bits 4:2:0").pixel_format,
+        utsushi_ipc::PixelFormat::Nv12
+    );
+    assert_eq!(
+        parse(&with_vps(&hvcc_synthetic(1, 2, 2))).expect("Main 10 4:2:0").pixel_format,
+        utsushi_ipc::PixelFormat::P010
+    );
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(1, 4, 4))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(1, 2, 0))).unwrap_err().code, ErrorCode::UnsupportedBitDepth);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(2, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(3, 2, 2))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(2, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    assert_eq!(parse(&with_vps(&hvcc_synthetic(0, 0, 0))).unwrap_err().code, ErrorCode::UnsupportedChroma);
+    let good = with_vps(&hvcc_synthetic(1, 2, 2));
+    for cut in 0..good.len() {
+        let _ = parse(&good[..cut]);
+    }
+    assert_eq!(parse(&good[..22]).unwrap_err().code, ErrorCode::CorruptMedia);
+}
+
 #[test]
 fn cf2a_2_given_bad_version_oversized_frames_and_queue_overflow_when_read_then_rejected_before_alloc() {
     // Version != v1 -> Incompatible.
@@ -728,6 +760,12 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
 
@@ -1006,6 +1044,12 @@ fn cf2a_2_given_blocked_decoder_when_queue_overflows_then_deterministic_limit_ex
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
     let mp4 = video(Spec::new(VideoCodec::Hevc, 1280, 720, 30, 180));
@@ -1133,6 +1177,12 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek",
+    ) {
+        return;
+    }
     run_cf2a_3(VideoCodec::Hevc, Codec::Hevc, true);
 }
 
@@ -1141,6 +1191,9 @@ fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_s
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak() {
+    if commun::run_isolated_if_parent(&GPU_TEST_LOCK, "cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak") {
+        return;
+    }
     run_cf2a_3(VideoCodec::H264, Codec::H264, false);
 }
 

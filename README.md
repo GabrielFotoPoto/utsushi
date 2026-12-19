@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement (première version Windows `v0.1.0`, non signée).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
+> **Statut : en développement (pré-version Windows `v0.2.0-rc.2`, non signée).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 
@@ -23,11 +23,11 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
-- [Notice Windows](docs/PREVERSION-WINDOWS.md) : installation portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
+- [Notice Windows](docs/PREVERSION-WINDOWS.md) : installateur et zip portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
 
 ## Utiliser Utsushi
 
-Les versions Windows sont livrées en archive zip portable non signée (voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification d'empreinte, SmartScreen et l'autorisation du dossier) ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
+Les versions Windows sont livrées sous deux formes non signées : l'installateur Inno Setup `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur sans droits administrateur, raccourci, entrée de désinstallation et associations proposées dans « Ouvrir avec ») et l'archive zip portable `utsushi-<version>-windows-x64.zip`. Les deux contiennent les mêmes quatre exécutables et `Nettoyer-Utsushi.ps1` ; `SHA256SUMS` est publié à côté avec les empreintes du zip, de l'installateur et des quatre exe. Vérifiez l'empreinte SHA-256 de chaque fichier téléchargé avec `SHA256SUMS` ; si elle diffère, ne lancez pas le fichier et signalez-le selon `SECURITY.md`. Voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification SHA-256, l'avertissement SmartScreen, l'installation, la désinstallation et l'autorisation du dossier ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
 
 ```
 utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
@@ -74,8 +74,8 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+O` | ouvrir un fichier |
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
-| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
-| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant (non conservé d'un lancement à l'autre) ; monter ou baisser le volume rétablit aussi le son |
+| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD et la barre affichent la valeur ; le volume est conservé d'un lancement à l'autre, écrit après un court délai ou à la fermeture). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
+| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant ; le muet n'est jamais conservé d'un lancement à l'autre, le volume mémorisé reste celui d'avant la coupure ; monter ou baisser le volume rétablit aussi le son |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |
@@ -122,11 +122,15 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
 
-À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 
 À la réouverture d'un fichier, la lecture reprend là où elle s'était arrêtée (si c'est à 5 s au moins du début et de la fin) et une note le dit. Pour ne rien garder : décocher la reprise ou les récents (cela **efface** leurs données), activer le **mode privé** (aucune écriture, pour la session), exclure un dossier, « Effacer l'historique... », « Réinitialiser les réglages... », ou supprimer le dossier `Utsushi`. La liste « Documents récents » de Windows n'est jamais alimentée par le dialogue d'ouverture d'Utsushi. Détail, bornes et limites : [docs/DONNEES-LOCALES.md](docs/DONNEES-LOCALES.md).
+
+### Nettoyer toutes les données
+
+Pour effacer aussi les profils AppContainer et les clés HKCU restantes, le zip portable et le dossier d'installation contiennent `Nettoyer-Utsushi.ps1` ; à la fin de la désinstallation, une case **décochée par défaut** propose de le lancer. Il lit le dossier local par le dossier connu Windows (pas par la variable `LOCALAPPDATA`), affiche d'abord la liste complète des cibles existantes (les douze fichiers possédés dans `%LOCALAPPDATA%\Utsushi`, les trois profils `utsushi.analyze`, `utsushi.decode` et `utsushi.audio`, et les seules clés/valeurs `Utsushi.Media.*`, `OpenWithProgids`, `RegisteredApplications` et `Capabilities` qui lui appartiennent), puis demande de taper `o` pour confirmer ; il revalide ensuite les cibles et les liens avant toute suppression. Sans confirmation, rien n'est retiré. Les fichiers et le dossier de données vide partent à la Corbeille quand elle est disponible sur le volume ; sinon le script dit que la suppression sera **définitive** et demande de taper `SUPPRIMER`, toute autre réponse annulant sans rien retirer. Un fichier étranger dans le dossier de données est signalé et conservé ; les clés partagées `.ext` et `UserChoice` ne sont jamais modifiées. Sans droits administrateur, sans réseau et sans journal. Le script n'étant pas signé, la commande passe `-ExecutionPolicy Bypass` pour ce seul processus : pour voir les cibles sans rien supprimer, `powershell -NoProfile -ExecutionPolicy Bypass -File .\Nettoyer-Utsushi.ps1 -WhatIf` ; pour lancer le nettoyage, la même commande sans `-WhatIf`.
 
 ### Ce qui n'est pas vérifié
 
@@ -149,7 +153,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
 | `utsushi-fuzz` | harnais de fuzzing court en CI (non livré) |
 
-Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des quatre processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Sur macOS (portage en cours, sous-lot M.0) : `scripts/verify.sh` et le job `macos` de la CI construisent l'espace de travail et passent les tests portables ; le lecteur lui-même reste Windows seulement. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des quatre processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux, et lance les essais de l'installeur, du script de nettoyage et de la chaîne de release (`scripts/tests/release.essai.ps1`, `UTSUSHI_ESSAI_INSTALLEUR=1` en local). Sur macOS (portage en cours, sous-lot M.0) : `scripts/verify.sh` et le job `macos` de la CI construisent l'espace de travail et passent les tests portables ; le lecteur lui-même reste Windows seulement. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
 Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les trois processus fils sont cherchés à côté de `utsushi.exe`). Lit MP4 et AVI (H.264), MKV et MOV (H.264, HEVC) avec le son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
 

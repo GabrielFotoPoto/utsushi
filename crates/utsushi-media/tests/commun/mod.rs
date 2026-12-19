@@ -540,3 +540,68 @@ pub fn with_pasp(mp4: &[u8], horizontal: u32, vertical: u32) -> Vec<u8> {
     }
     out
 }
+
+const ISOLATED_HANDLE_ENV: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+const ISOLATED_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Exécute un test mesurant les poignées ou la mémoire du processus courant dans un sous-processus neuf
+/// à un seul thread (`--test-threads=1`), avec délai maximal (kill + échec explicite en cas de blocage)
+/// et contrôle ancré de la ligne de résumé (`test result: ok. 1 passed; 0 failed`) (#180).
+pub fn run_isolated_if_parent(lock: &Mutex<()>, test_name: &str) -> bool {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os(ISOLATED_HANDLE_ENV).is_some() {
+        return false;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .args(["--ignored", "--exact", test_name, "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_HANDLE_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lancement du sous-processus de test isolé");
+
+    let mut child_stdout = child.stdout.take().expect("stdout pipé");
+    let mut child_stderr = child.stderr.take().expect("stderr pipé");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + ISOLATED_TIMEOUT;
+    let status = loop {
+        match child.try_wait().expect("try_wait du sous-processus isolé") {
+            Some(status) => break Some(status),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+    let Some(status) = status else {
+        panic!(
+            "test isolé `{test_name}` bloqué après {ISOLATED_TIMEOUT:?} (enfant tué) :\n\
+             --- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    };
+    let passed_one = stdout.lines().any(|line| line.trim_start().starts_with("test result: ok. 1 passed; 0 failed"));
+    assert!(
+        status.success() && passed_one,
+        "test isolé `{test_name}` en échec ({status:?}) :\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+    );
+    true
+}

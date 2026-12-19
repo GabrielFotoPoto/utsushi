@@ -35,6 +35,11 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
+| Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) | toujours |
+| Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
+| Haut, Bas, Début, Fin | parcourir la liste de lecture sans changer la lecture | focus dans la liste |
+| Entrée | lire l'épisode focalisé dans la liste de lecture | focus dans la liste |
+| Échap | fermer le panneau de liste de lecture et rendre le focus à la fenêtre | panneau liste ouvert |
 | Espace, clic sur la vidéo | lecture ou pause | toujours |
 | Gauche, Maj+cran de molette arrière, cran de molette horizontale vers la gauche | reculer de 5 s | toujours |
 | Droite, Maj+cran de molette avant, cran de molette horizontale vers la droite | avancer de 5 s | toujours |
@@ -82,7 +87,7 @@ Tab et Maj+Tab suivent l'**ordre de lecture** (haut vers bas, gauche vers droite
 
 | État | Ordre de Tab |
 |---|---|
-| Aucun fichier | Ouvrir un fichier (centre), Ouvrir, Préférences (barre du bas) |
+| Aucun fichier | Ouvrir un fichier, Ouvrir un dossier (centre), Ouvrir, Préférences (barre du bas) |
 | Vidéo | Position, Ouvrir, Lecture ou Pause, Préférences, Plein écran, A, B, Boucle, Fin (2.5) |
 | Vidéo, choix de fin ouvert | ... Fin, puis les quatre options (Rien, Fichier suivant, Fermer le fichier, Quitter le lecteur) ; le focus suit la sélection, la fermeture le rend à la position |
 | Erreur | Ouvrir un autre fichier, Fermer, Ouvrir, Préférences (barre du bas) |
@@ -109,7 +114,7 @@ Langue source : le français. Tous les textes sont dans `ui/texts.slint` (`@tr("
 
 ## Souris (C40)
 
-Clic sur la zone vidéo : pause puis reprise. Double clic : plein écran, avec l'état lecture ou pause d'avant le premier clic de la paire (le modèle le mémorise et le rétablit). Molette verticale, flèches `Haut` / `Bas` ou `Ctrl+Haut` / `Ctrl+Bas` : volume de 5 points par passe (0 à 100 %, l'OSD affiche la valeur retenue, y compris à la borne), appliqué avant la sortie, après le rééchantillonnage et l'adaptation des canaux ; les flèches seules s'effacent devant un menu, une liste ou un champ de saisie qui a le focus ; le volume vaut 100 % au démarrage et n'est pas conservé entre deux lancements. `Maj+molette` (verticale ou convertie en défilement horizontal par Windows) ou molette horizontale (molette inclinée, glissement latéral d'un pavé tactile) : 5 s par cran, comme l'ancienne molette seule (déplacements accumulés, une molette à crans livre 60, un pavé tactile de petites valeurs), borné à `[0, durée - 100 ms]` (une cible à la durée exacte donnerait `Eos` sans image). Rafale de crans : les cibles s'additionnent dans le modèle, le moteur n'envoie qu'un seek à la fois et le dernier l'emporte (`SeekGate`) ; le volume, lui, s'additionne par pas de 5 % bornés. Aucun fichier, erreur affichée ou panneau des préférences ouvert : aucun effet. Une vidéo sans piste audio suit le même chemin : l'OSD affiche la valeur, aucun processus son n'est lancé (le moteur ne crée `utsushi-audio.exe` que pour une piste audio). Un bouton ne déclenche que son action (il ne passe pas par la zone vidéo). La touche `M` coupe le son en envoyant un volume à 0 au moteur (`OsdMessage::Muted`, affiché « Muet » / « Muted ») et rétablit le volume mémorisé au second appui ; un cran de molette (ou les flèches `Haut` / `Bas`, `Ctrl+Haut` / `Ctrl+Bas`) rétablit aussi le son au volume demandé ; un saut ou une pause conserve l'état muet ; rien n'est enregistré entre deux lancements.
+Clic sur la zone vidéo : pause puis reprise. Double clic : plein écran, avec l'état lecture ou pause d'avant le premier clic de la paire (le modèle le mémorise et le rétablit). Molette verticale, flèches `Haut` / `Bas` ou `Ctrl+Haut` / `Ctrl+Bas` : volume de 5 points par passe (0 à 100 %, l'OSD et la barre affichent la valeur retenue, y compris à la borne), appliqué avant la sortie, après le rééchantillonnage et l'adaptation des canaux ; les flèches seules s'effacent devant un menu, une liste ou un champ de saisie qui a le focus ; le volume est conservé d'une ouverture à l'autre (préférences, écrit après un court délai ou à la fermeture) et restauré au démarrage avec son OSD et la barre ; sans valeur valable il vaut 100 %. `Maj+molette` (verticale ou convertie en défilement horizontal par Windows) ou molette horizontale (molette inclinée, glissement latéral d'un pavé tactile) : 5 s par cran, comme l'ancienne molette seule (déplacements accumulés, une molette à crans livre 60, un pavé tactile de petites valeurs), borné à `[0, durée - 100 ms]` (une cible à la durée exacte donnerait `Eos` sans image). Rafale de crans : les cibles s'additionnent dans le modèle, le moteur n'envoie qu'un seek à la fois et le dernier l'emporte (`SeekGate`) ; le volume, lui, s'additionne par pas de 5 % bornés. Aucun fichier, erreur affichée ou panneau des préférences ouvert : aucun effet. Une vidéo sans piste audio suit le même chemin : l'OSD affiche la valeur, aucun processus son n'est lancé (le moteur ne crée `utsushi-audio.exe` que pour une piste audio). Un bouton ne déclenche que son action (il ne passe pas par la zone vidéo). La touche `M` coupe le son en envoyant un volume à 0 au moteur (`OsdMessage::Muted`, affiché « Muet » / « Muted ») et rétablit le volume mémorisé au second appui ; un cran de molette (ou les flèches `Haut` / `Bas`, `Ctrl+Haut` / `Ctrl+Bas`) rétablit aussi le son au volume demandé ; un saut ou une pause conserve l'état muet ; l'état muet n'est pas enregistré entre deux lancements, le volume mémorisé reste celui d'avant la coupure.
 
 ## Lecture : le moteur
 

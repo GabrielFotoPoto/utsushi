@@ -613,3 +613,84 @@ msgstr "Le son s'est arrêté"
 
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
+
+msgid "Ouvrir un dossier"
+msgstr "Ouvrir un dossier"
+
+msgid "Ouvrir un autre dossier"
+msgstr "Ouvrir un autre dossier"
+
+msgid "Dossier sans fichier lisible"
+msgstr "Dossier sans fichier lisible"
+
+msgid "Dossier réseau refusé"
+msgstr "Dossier réseau refusé"
+
+msgid "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+msgstr "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+
+msgid "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+msgstr "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+
+msgid "Liste"
+msgstr "Liste"
+
+msgid "Liste de lecture"
+msgstr "Liste de lecture"
+
+msgid "Fermer la liste de lecture"
+msgstr "Fermer la liste de lecture"
+
+msgid "En cours"
+msgstr "En cours"
+
+msgid "Illisible"
+msgstr "Illisible"
+
+msgid "Rien n'est enregistré sur le disque."
+msgstr "Rien n'est enregistré sur le disque."
+
+msgid "Liste limitée aux 10 000 premières entrées."
+msgstr "Liste limitée aux 10 000 premières entrées."
+
+msgid "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+msgstr "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+
+msgid "Ouvrir un dossier comme liste de lecture"
+msgstr "Ouvrir un dossier comme liste de lecture"
+
+msgid "Dossier : {} - {} fichier, ordre naturel"
+msgstr "Dossier : {} - {} fichier, ordre naturel"
+
+msgid "Dossier : {} - {} fichiers, ordre naturel"
+msgstr "Dossier : {} - {} fichiers, ordre naturel"
+
+msgid "Entrée {} sur {}."
+msgstr "Entrée {} sur {}."
+
+msgid "1 fichier ignoré (format non pris en charge)."
+msgstr "1 fichier ignoré (format non pris en charge)."
+
+msgid "{} fichiers ignorés (format non pris en charge)."
+msgstr "{} fichiers ignorés (format non pris en charge)."
+
+msgid "1 fichier avant"
+msgstr "1 fichier avant"
+
+msgid "{} fichiers avant"
+msgstr "{} fichiers avant"
+
+msgid "1 fichier après"
+msgstr "1 fichier après"
+
+msgid "{} fichiers après"
+msgstr "{} fichiers après"
+
+msgid "Focus : ligne {}."
+msgstr "Focus : ligne {}."
+
+msgid "1 fichier a été ignoré (format non pris en charge)."
+msgstr "1 fichier a été ignoré (format non pris en charge)."
+
+msgid "{} fichiers ont été ignorés (format non pris en charge)."
+msgstr "{} fichiers ont été ignorés (format non pris en charge)."
