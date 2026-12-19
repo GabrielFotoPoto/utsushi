@@ -13,18 +13,24 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
     ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, IDXGIAdapter1, IDXGIFactory4, IDXGIResource1,
 };
-use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIDeviceManager, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_D3D_MANAGER,
-    MFCreateAttributes, MFCreateDXGIDeviceManager,
-};
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
 
 use crate::error::Fail;
-use utsushi_ipc::ErrorCode;
+use utsushi_ipc::{ErrorCode, PixelFormat};
+
+/// Convertit le format de pixels IPC en format DXGI du pool partagé.
+fn dxgi_format_for(pixel_format: PixelFormat) -> Result<DXGI_FORMAT, Fail> {
+    match pixel_format {
+        PixelFormat::Nv12 => Ok(DXGI_FORMAT_NV12),
+        PixelFormat::P010 => Ok(DXGI_FORMAT_P010),
+        PixelFormat::Unknown => Err(Fail::new(ErrorCode::UnsupportedProfile, "unknown pool pixel format")),
+    }
+}
 
 /// Rectangle de l'image décodée à copier (zone affichée, rognage exclu), en pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +58,7 @@ impl Drop for SharedHandle {
     }
 }
 
-/// Pool de textures NV12 partageables et fence partagée.
+/// Pool de textures partageables (NV12 ou P010) et fence partagée.
 pub struct Pool {
     textures: Vec<ID3D11Texture2D>,
     handles: Vec<SharedHandle>,
@@ -60,6 +66,7 @@ pub struct Pool {
     fence_handle: SharedHandle,
     pub width: u32,
     pub height: u32,
+    pub pixel_format: PixelFormat,
 }
 
 impl Pool {
@@ -96,7 +103,6 @@ pub struct Gpu {
     context: ID3D11DeviceContext,
     context4: ID3D11DeviceContext4,
     manager: IMFDXGIDeviceManager,
-    attributes: IMFAttributes,
 }
 
 impl Gpu {
@@ -135,24 +141,12 @@ impl Gpu {
             let manager = manager.ok_or_else(|| Fail::new(ErrorCode::GpuSharingUnsupported, "dxgi manager missing"))?;
             manager.ResetDevice(&device, token).map_err(|e| Fail::gpu("reset device", &e))?;
 
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 3).map_err(|e| Fail::internal("attributes", &e))?;
-            let attributes = attributes.ok_or_else(|| Fail::new(ErrorCode::Internal, "attributes missing"))?;
-            attributes
-                .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)
-                .and_then(|()| attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1))
-                .map_err(|e| Fail::internal("reader attributes", &e))?;
-            Ok(Gpu { luid, device, context, context4, manager, attributes })
+            Ok(Gpu { luid, device, context, context4, manager })
         }
     }
 
     pub fn luid(&self) -> u64 {
         self.luid
-    }
-
-    /// Attributs à donner à chaque lecteur : gestionnaire de périphérique DXVA et transformations matérielles.
-    pub fn reader_attributes(&self) -> &IMFAttributes {
-        &self.attributes
     }
 
     /// Le gestionnaire est tenu vivant par le `Gpu` (le lecteur n'en garde qu'une référence).
@@ -170,12 +164,24 @@ impl Gpu {
 
     /// Crée `slots` textures NV12 de `width` x `height` partageables en lecture seule, et la fence.
     pub fn create_pool(&self, width: u32, height: u32, slots: usize) -> Result<Pool, Fail> {
+        self.create_pool_with_format(width, height, slots, PixelFormat::Nv12)
+    }
+
+    /// Crée `slots` textures `pixel_format` (NV12 ou P010) de `width` x `height` partageables en lecture seule, et la fence.
+    pub fn create_pool_with_format(
+        &self,
+        width: u32,
+        height: u32,
+        slots: usize,
+        pixel_format: PixelFormat,
+    ) -> Result<Pool, Fail> {
+        let format = dxgi_format_for(pixel_format)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -207,7 +213,7 @@ impl Gpu {
             let fence_handle = fence
                 .CreateSharedHandle(None, GENERIC_ALL.0, None)
                 .map_err(|e| Fail::gpu("fence shared handle", &e))?;
-            Ok(Pool { textures, handles, fence, fence_handle: SharedHandle(fence_handle), width, height })
+            Ok(Pool { textures, handles, fence, fence_handle: SharedHandle(fence_handle), width, height, pixel_format })
         }
     }
 

@@ -1,4 +1,4 @@
-﻿# Verification locale de l'espace de travail : memes controles que la CI (.github/workflows/ci.yml).
+# Verification locale de l'espace de travail : memes controles que la CI (.github/workflows/ci.yml).
 # S'arrete au premier echec. Les tests GPU (marques ignores : le runner n'a pas de GPU) tournent ici, sur le GPU de la machine, y compris la recette du lot 1 (sous-lot 1.10 : lecture de 10 s, sockets des trois processus, consommation C30).
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -19,6 +19,7 @@ Invoke-Step 'tests GPU'    { cargo test -p utsushi-render --locked -- --ignored 
 Invoke-Step 'tests GPU (locaux)' { cargo test -p utsushi-media --locked -- --ignored }
 # Moteur de lecture (sous-lot 1.7) : vrais fils et vrai GPU ; les fils sont des binaires d'autres crates, construits avant.
 Invoke-Step 'construction des fils' { cargo build --workspace --locked }
+Invoke-Step 'reparation confinement (vrai fils AppContainer)' { cargo test -p utsushi-process --locked --test acl_repair p1_v2_vrai_binaire_analyze_child -- --ignored }
 Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
 Invoke-Step 'tests du moteur avec son (GPU, fils)' { cargo test -p utsushi-app --features test-hooks --locked --test moteur_son -- --ignored --test-threads=1 }
 # Donnees locales de bout en bout (sous-lot 1.9) : le vrai utsushi.exe avec %LOCALAPPDATA% redirige, puis le dialogue d'ouverture et le dossier Recent de Windows (C26 : sort en le disant si le suivi des documents recents est coupe).
@@ -33,6 +34,15 @@ Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsush
 # Recette du lot 1 (sous-lot 1.10) : C1, C18 (aucun socket dans les trois processus) et C30 (consommation, seuils de docs/LOT-1.md). En release : C30 est une mesure, le profil de debug la fausse. Un test a la fois (ils se mesurent entre eux) ; vrai lecteur, vraies fenetres (une minute au repos, vingt secondes de lecture), UTSUSHI_TEST_PIPE_TAG pose par les tests. --nocapture : les mesures s'affichent.
 Invoke-Step 'recette du lot 1 (release : C1, C18, C30)' { cargo test --release -p utsushi-app --locked --test recette -- --ignored --test-threads=1 --nocapture }
 Invoke-Step 'cargo build'  { cargo build --workspace --release --locked }
+if ($env:UTSUSHI_ESSAI_INSTALLEUR -eq '1') {
+    Invoke-Step 'installeur Windows (Inno Setup)' { & (Join-Path $PSScriptRoot 'tests\installeur.essai.ps1') }
+    Invoke-Step 'nettoyage complet Windows (script)' { & (Join-Path $PSScriptRoot 'tests\nettoyage.essai.ps1') }
+    Invoke-Step 'release Windows (installeur + zip + SHA256SUMS)' { & (Join-Path $PSScriptRoot 'tests\release.essai.ps1') }
+} else {
+    Write-Host "installeur Windows (Inno Setup) : ignore en local (poser UTSUSHI_ESSAI_INSTALLEUR=1 pour l'executer)."
+    Write-Host "nettoyage complet Windows (script) : ignore en local (poser UTSUSHI_ESSAI_INSTALLEUR=1 pour l'executer)."
+    Write-Host "release Windows (installeur + zip + SHA256SUMS) : ignore en local (poser UTSUSHI_ESSAI_INSTALLEUR=1 pour l'executer)."
+}
 Invoke-Step 'refus test-faults et test-hooks en release (CD8)' {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'

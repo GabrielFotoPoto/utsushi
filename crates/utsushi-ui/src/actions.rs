@@ -78,16 +78,28 @@ pub enum ActionId {
     CloseEndChoice,
     /// Montre ou cache l'indicateur de débit vidéo sur la vidéo (2.16, C74).
     ToggleBitrate,
-    /// Volume +5 % : molette vers le haut, Ctrl+Haut (2.13, D15).
+    /// Volume +5 % : molette vers le haut, flèche Haut, Ctrl+Haut (2.13, D15).
     VolumeUp,
-    /// Volume -5 % : molette vers le bas, Ctrl+Bas (2.13, D15).
+    /// Volume -5 % : molette vers le bas, flèche Bas, Ctrl+Bas (2.13, D15).
     VolumeDown,
     /// Coupe ou rétablit le son : M (2.13, #70).
     ToggleMute,
+    /// Ouvre un dossier comme liste de lecture vidéo (S.7 vidéo, D20).
+    OpenFolder,
+    /// Ouvre ou replie le panneau de la liste de lecture (S.7 vidéo, Ctrl+Maj+P).
+    TogglePlaylist,
+    /// Ferme le panneau de la liste de lecture et rend le focus à la fenêtre (Échap).
+    ClosePlaylist,
+    /// Navigation clavier dans la liste de lecture : ligne précédente, suivante, première, dernière, lire.
+    PlaylistUp,
+    PlaylistDown,
+    PlaylistFirst,
+    PlaylistLast,
+    PlaylistPlay,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 44] = [
+    pub const ALL: [ActionId; 52] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -132,6 +144,14 @@ impl ActionId {
         ActionId::VolumeUp,
         ActionId::VolumeDown,
         ActionId::ToggleMute,
+        ActionId::OpenFolder,
+        ActionId::TogglePlaylist,
+        ActionId::ClosePlaylist,
+        ActionId::PlaylistUp,
+        ActionId::PlaylistDown,
+        ActionId::PlaylistFirst,
+        ActionId::PlaylistLast,
+        ActionId::PlaylistPlay,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -181,6 +201,14 @@ impl ActionId {
             ActionId::VolumeUp => "volume-up",
             ActionId::VolumeDown => "volume-down",
             ActionId::ToggleMute => "toggle-mute",
+            ActionId::OpenFolder => "open-folder",
+            ActionId::TogglePlaylist => "toggle-playlist",
+            ActionId::ClosePlaylist => "close-playlist",
+            ActionId::PlaylistUp => "playlist-up",
+            ActionId::PlaylistDown => "playlist-down",
+            ActionId::PlaylistFirst => "playlist-first",
+            ActionId::PlaylistLast => "playlist-last",
+            ActionId::PlaylistPlay => "playlist-play",
         }
     }
 
@@ -370,11 +398,17 @@ pub enum Context {
     GotoShown,
     /// Le choix de l'action de fin est ouvert (2.5) : flèches, Entrée et Échap y agissent avant le reste.
     EndChoiceShown,
+    /// La liste de lecture a le focus clavier (S.7 vidéo) : Haut, Bas, Début, Fin et Entrée la parcourent.
+    PlaylistFocused,
+    /// Le panneau de la liste de lecture est ouvert (S.7 vidéo) : Échap le ferme.
+    PlaylistShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
     /// Vue minimale : Échap la quitte (après le plein écran, l'erreur et le panneau, plus urgents).
     Minimal,
+    /// Aucun menu, liste, champ de saisie ou panneau n'a le focus : ↑ et ↓ règlent le volume.
+    NoControlFocus,
 }
 
 /// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
@@ -385,11 +419,17 @@ pub struct ContextState {
     pub goto_shown: bool,
     /// Le choix de l'action de fin est ouvert en ligne sous la barre (2.5).
     pub end_choice_shown: bool,
+    /// Le panneau de la liste de lecture est ouvert (S.7 vidéo).
+    pub playlist_shown: bool,
+    /// La liste de lecture a le focus clavier (S.7 vidéo).
+    pub playlist_focused: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
     /// La vue minimale est active (sous-lot 2.6, C90).
     pub minimal: bool,
+    /// Un menu, une liste ou un champ de saisie a le focus clavier : ↑ et ↓ lui appartiennent.
+    pub control_focused: bool,
 }
 
 impl ContextState {
@@ -399,9 +439,18 @@ impl ContextState {
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
             self.end_choice_shown.then_some(Context::EndChoiceShown),
+            (self.playlist_shown && self.playlist_focused).then_some(Context::PlaylistFocused),
+            self.playlist_shown.then_some(Context::PlaylistShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
+            (!self.control_focused
+                && !self.preferences_shown
+                && !self.error_shown
+                && !self.goto_shown
+                && !self.end_choice_shown
+                && !self.playlist_focused)
+                .then_some(Context::NoControlFocus),
             Some(Context::Always),
         ]
         .into_iter()
@@ -446,14 +495,24 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 52] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 62] = [
     ("Ctrl+O", Context::Always, "open"),
+    ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("Escape", Context::PlaylistShown, "close-playlist"),
+    ("Up", Context::PlaylistFocused, "playlist-up"),
+    ("Down", Context::PlaylistFocused, "playlist-down"),
+    ("Home", Context::PlaylistFocused, "playlist-first"),
+    ("End", Context::PlaylistFocused, "playlist-last"),
+    ("Enter", Context::PlaylistFocused, "playlist-play"),
     ("Space", Context::Always, "play-pause"),
     ("Click", Context::Always, "play-pause"),
     ("Left", Context::Always, "back"),
     ("WheelBackward", Context::Always, "volume-down"),
     ("Right", Context::Always, "forward"),
     ("WheelForward", Context::Always, "volume-up"),
+    ("Up", Context::NoControlFocus, "volume-up"),
+    ("Down", Context::NoControlFocus, "volume-down"),
     ("Maj+WheelBackward", Context::Always, "back"),
     ("Maj+WheelForward", Context::Always, "forward"),
     ("WheelLeft", Context::Always, "back"),
@@ -774,9 +833,69 @@ mod tests {
     fn given_an_unbound_key_or_gesture_when_resolved_then_nothing_happens() {
         let table = table();
         let none = state(false, false);
-        for text in ["A", "F", "D", "Ctrl+Q", "Ctrl+Left", "F5", "Up"] {
+        for text in ["A", "F", "D", "Ctrl+Q", "Ctrl+Left", "F5", "Shift+Up"] {
             let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(table.resolve(input, none), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn given_plain_up_and_down_when_resolved_then_volume_moves_without_touching_speed_shortcuts() {
+        use slint::platform::Key;
+        let table = table();
+        let none = state(false, false);
+        for (text, action) in [
+            ("Up", ActionId::VolumeUp),
+            ("Down", ActionId::VolumeDown),
+            ("Ctrl+Up", ActionId::VolumeUp),
+            ("Ctrl+Down", ActionId::VolumeDown),
+            ("Ctrl+Shift+Up", ActionId::Faster),
+            ("Ctrl+Shift+Down", ActionId::Slower),
+        ] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, none), Some(action), "{text}");
+        }
+        for (key, action) in [(Key::UpArrow, ActionId::VolumeUp), (Key::DownArrow, ActionId::VolumeDown)] {
+            let input = input_from_slint(&char::from(key).to_string(), Modifiers::NONE).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "{key:?}");
+            let input = input_from_slint(&char::from(key).to_string(), Modifiers::CTRL).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "Ctrl+{key:?}");
+        }
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for (key, action) in [(Key::UpArrow, ActionId::Faster), (Key::DownArrow, ActionId::Slower)] {
+            let input = input_from_slint(&char::from(key).to_string(), ctrl_shift).expect("touche lue");
+            assert_eq!(table.resolve(input, none), Some(action), "Ctrl+Maj+{key:?}");
+        }
+        for text in ["Shift+Up", "Shift+Down", "Alt+Up", "Alt+Down"] {
+            let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(table.resolve(input, none), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn given_menu_list_or_field_focus_when_plain_up_or_down_then_volume_is_left_to_the_control() {
+        let table = table();
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for (label, context) in [
+            ("contrôle", ContextState { control_focused: true, ..ContextState::default() }),
+            ("préférences", ContextState { preferences_shown: true, ..ContextState::default() }),
+            ("aller à un temps", ContextState { goto_shown: true, ..ContextState::default() }),
+            ("choix de fin", ContextState { end_choice_shown: true, ..ContextState::default() }),
+            ("erreur", ContextState { error_shown: true, ..ContextState::default() }),
+        ] {
+            for (key, name) in [(KeyCode::Up, "Up"), (KeyCode::Down, "Down")] {
+                assert_eq!(table.resolve(Input::Key(key, Modifiers::NONE), context), None, "{label} {name}");
+                assert_eq!(
+                    table.resolve(Input::Key(key, Modifiers::CTRL), context),
+                    Some(if key == KeyCode::Up { ActionId::VolumeUp } else { ActionId::VolumeDown }),
+                    "{label} Ctrl+{name}"
+                );
+                assert_eq!(
+                    table.resolve(Input::Key(key, ctrl_shift), context),
+                    Some(if key == KeyCode::Up { ActionId::Faster } else { ActionId::Slower }),
+                    "{label} Ctrl+Maj+{name}"
+                );
+            }
         }
     }
 

@@ -29,7 +29,8 @@ use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
-    BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
+    BarWindow, Language, MainWindow, PlaylistRow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main,
+    format_time,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -62,6 +63,41 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 const DROP_WINDOW: Duration = Duration::from_millis(400);
 /// Sondage du débit vidéo (2.16, C74) : mis à jour chaque seconde tant que l'indicateur est actif.
 const BITRATE_POLL: Duration = Duration::from_secs(1);
+/// Délai de calme après le dernier changement de volume avant de l'écrire (écriture sobre, fermeture brutale).
+const VOLUME_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Default)]
+struct VolumeSaveSchedule {
+    due: Option<Duration>,
+}
+
+impl VolumeSaveSchedule {
+    fn note(&mut self, now: Duration) {
+        self.due = Some(now + VOLUME_SAVE_DELAY);
+    }
+
+    fn due(&self) -> Option<Duration> {
+        self.due
+    }
+
+    fn take_due(&mut self, now: Duration) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.due = None;
+    }
+}
+
+/// Retour à l'écran montré à l'ouverture quand un volume non par défaut a été restauré.
+fn startup_volume_osd(volume: i32) -> Option<OsdMessage> {
+    (volume != 100).then_some(OsdMessage::Volume { percent: volume.clamp(0, 100) })
+}
 
 /// Le thème intégré qui correspond au choix enregistré (C22).
 pub fn theme_id_of(theme: utsushi_store::Theme) -> ThemeId {
@@ -270,6 +306,7 @@ fn finish_setup(pending: Rc<RefCell<Option<Setup>>>, failure: Rc<RefCell<Option<
 fn build(setup: Setup) -> Result<(), StartError> {
     let Setup { main, theme, table, decode_exe, analyze_exe, audio_exe, command, mut data, channel } = setup;
     let fullscreen_on_start = starts_fullscreen(command.fullscreen, &data.preferences());
+    let initial_volume = i32::from(data.preferences().volume);
     let main_hwnd =
         hwnd_of(main.window()).ok_or_else(|| StartError::Window("poignée de fenêtre indisponible".into()))?;
     let video = VideoWindow::create(main_hwnd.0 as isize).map_err(|e| StartError::Window(e.to_string()))?;
@@ -302,6 +339,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         },
     )
     .map_err(|e| StartError::Engine(e.to_string()))?;
+    engine.send(EngineCommand::Volume(initial_volume));
 
     let smtc = Smtc::try_init(
         || {
@@ -326,8 +364,14 @@ fn build(setup: Setup) -> Result<(), StartError> {
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
+        volume_timer: Timer::default(),
+        volume_save: Cell::new(VolumeSaveSchedule::default()),
         bitrate_timer: Timer::default(),
-        model: RefCell::new(Model::new(table)),
+        model: RefCell::new({
+            let mut model = Model::new(table);
+            model.restore_volume(initial_volume);
+            model
+        }),
         engine: RefCell::new(Some(engine)),
         video: RefCell::new(Some(video)),
         queue,
@@ -336,6 +380,10 @@ fn build(setup: Setup) -> Result<(), StartError> {
         current: RefCell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
+        sandbox_retry_path: RefCell::default(),
+        playlist_paths: RefCell::default(),
+        playlist_opening_index: Cell::new(None),
+        playlist_auto_advance: Cell::new(false),
         opening: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -369,6 +417,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
     app.refresh();
     if let Some(path) = command.open {
         app.open_path(path);
+    }
+    if let Some(message) = startup_volume_osd(initial_volume) {
+        app.show_osd(message);
     }
     // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
     *app.instance.borrow_mut() = channel.and_then(|listener| serve_instance(listener, app.instance_closing.clone()));
@@ -446,6 +497,8 @@ struct App {
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
+    volume_timer: Timer,
+    volume_save: Cell<VolumeSaveSchedule>,
     /// Sondage du débit vidéo, une fois par seconde tant que l'indicateur est actif (2.16, C74).
     bitrate_timer: Timer,
     model: RefCell<Model>,
@@ -488,6 +541,20 @@ struct App {
     smtc: RefCell<Option<Smtc>>,
     /// Résultat du filtre d'exclusion pour le fichier affiché, calculé à l'ouverture (pas à chaque position).
     file_excluded: Cell<bool>,
+    /// Chemin du fichier en cours d'ouverture lors d'un echec `SandboxFolderUnreadable` (relance apres P1).
+    sandbox_retry_path: RefCell<Option<PathBuf>>,
+    /// Chemins des entrees de la liste de lecture du dossier ouvert (en memoire seulement, jamais dans `utsushi-ui`).
+    playlist_paths: RefCell<Vec<PathBuf>>,
+    /// Indice de la liste de lecture actuellement en cours d'ouverture.
+    playlist_opening_index: Cell<Option<usize>>,
+    /// Vrai si un echec d'ouverture doit automatiquement sauter a l'entree suivante (jusqu'a 5 echecs de suite).
+    playlist_auto_advance: Cell<bool>,
+}
+
+/// `from_bar` : la touche vient de la barre du plein écran. Un menu ouvert dans la fenêtre principale ne bloque
+/// jamais Haut/Bas quand la touche vient de la barre.
+fn control_focused_from_key(from_bar: bool, main_arrows_owned_by_control: bool) -> bool {
+    !from_bar && main_arrows_owned_by_control
 }
 
 impl App {
@@ -509,6 +576,14 @@ impl App {
             move |name| {
                 if let Some(app) = with_app(&weak) {
                     app.on_action(&name);
+                }
+            }
+        });
+        self.main.on_authorize_folder({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with_app(&weak) {
+                    app.on_authorize_folder();
                 }
             }
         });
@@ -574,6 +649,30 @@ impl App {
                 }
             }
         });
+        self.main.on_playlist_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_playlist_pick(index);
+                }
+            }
+        });
+        self.main.on_playlist_focus_changed({
+            let weak = weak.clone();
+            move |focused| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_playlist_focus_changed(focused);
+                }
+            }
+        });
+        self.main.on_dismiss_folder_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with_app(&weak) {
+                    app.clear_folder_notice();
+                }
+            }
+        });
         self.main.on_video_rect({
             let weak = weak.clone();
             move |x, y, width, height| {
@@ -632,7 +731,11 @@ impl App {
     fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
-        self.model.borrow_mut().set_bar_focused(from_bar);
+        {
+            let mut model = self.model.borrow_mut();
+            model.set_bar_focused(from_bar);
+            model.set_control_focused(control_focused_from_key(from_bar, self.main.get_arrows_owned_by_control()));
+        }
         let bound = self.model.borrow().is_bound(input);
         if bound {
             let effects = self.model.borrow_mut().handle_key(input, repeat, self.now());
@@ -684,6 +787,23 @@ impl App {
         self.apply(effects);
     }
 
+    /// Clic sur une ligne de la liste de lecture (S.7 vidéo) : passe par le modèle et `open_path`.
+    fn on_playlist_pick(&self, index: i32) {
+        let Ok(index) = usize::try_from(index) else { return };
+        let effects = self.model.borrow_mut().pick_playlist_index(index);
+        self.apply(effects);
+    }
+
+    fn on_playlist_focus_changed(&self, focused: bool) {
+        self.model.borrow_mut().set_playlist_focused(focused);
+        self.refresh();
+    }
+
+    fn clear_folder_notice(&self) {
+        self.main.set_folder_notice_kind("".into());
+        self.main.set_folder_notice_ignored(0);
+    }
+
     fn on_drop(&self, path: PathBuf) {
         let mut last = self.last_drop.get();
         let accepted = accept_drop(&mut last, Instant::now(), path);
@@ -713,8 +833,15 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
-                Effect::Volume(percent) => self.send(EngineCommand::Volume(percent)),
+                Effect::Volume(percent) => {
+                    self.send(EngineCommand::Volume(percent));
+                    self.schedule_volume_save();
+                }
                 Effect::OpenDialog => self.open_dialog(),
+                Effect::OpenFolderDialog => self.open_folder_dialog(),
+                Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
+                Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
+                Effect::FocusWindow => self.main.invoke_focus_window(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
                 Effect::StepFrame => self.send(EngineCommand::StepFrame),
@@ -765,10 +892,103 @@ impl App {
         }
     }
 
-    /// Ouvre un fichier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin. Le chemin va au
-    /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
+    fn open_folder_dialog(&self) {
+        let title = self.main.global::<Texts>().get_dialog_open_folder().to_string();
+        match dialog::pick_folder(Some(self.main_hwnd), &title) {
+            Ok(Some(dir)) => self.open_folder(dir),
+            Ok(None) => {}
+            Err(_) => {
+                let effects =
+                    self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::Internal));
+                self.apply(effects);
+            }
+        }
+    }
+
+    /// Ouvre un dossier comme liste de lecture vidéo (S.7 vidéo, D20).
+    /// Refuse les chemins réseau UNC avant tout accès disque ; en cas d'erreur, la lecture en cours continue.
+    fn open_folder(&self, dir: PathBuf) {
+        let Ok(dir) = checked_path(dir.into_os_string()) else {
+            self.report_folder_error(utsushi_ui::ErrorKind::FolderUnreadable, 0);
+            return;
+        };
+        match folder::list_folder(&dir) {
+            Ok(listing) => {
+                self.clear_folder_notice();
+                self.main.set_error_ignored_count(0);
+                let names: Vec<String> = listing
+                    .files
+                    .iter()
+                    .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                    .collect();
+                *self.playlist_paths.borrow_mut() = listing.files;
+                self.model.borrow_mut().playlist_mut().load(
+                    &listing.folder_name,
+                    names,
+                    listing.ignored,
+                    listing.truncated,
+                );
+                self.open_playlist_index(0, true);
+            }
+            Err(error) => {
+                self.report_folder_error(error.kind(), error.ignored_count());
+            }
+        }
+    }
+
+    fn report_folder_error(&self, kind: utsushi_ui::ErrorKind, ignored: usize) {
+        let ignored_i32 = i32::try_from(ignored).unwrap_or(i32::MAX);
+        if self.model.borrow().has_video() {
+            // La lecture en cours continue sans coupure ; aucune liste n'est créée.
+            self.main.set_folder_notice_kind(kind.id().into());
+            self.main.set_folder_notice_ignored(ignored_i32);
+        } else {
+            self.main.set_error_ignored_count(ignored_i32);
+            let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(kind));
+            self.apply(effects);
+        }
+    }
+
+    fn clear_playlist(&self) {
+        self.playlist_paths.borrow_mut().clear();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.model.borrow_mut().playlist_mut().clear();
+    }
+
+    fn open_playlist_index(&self, index: usize, auto_advance: bool) {
+        let Some(path) = self.playlist_paths.borrow().get(index).cloned() else { return };
+        self.playlist_opening_index.set(Some(index));
+        self.playlist_auto_advance.set(auto_advance);
+        self.open_file_path(path);
+    }
+
+    /// Ouvre un fichier ou un dossier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin.
+    /// Un dossier lance une liste de lecture ; un fichier seul vide toute liste active sans ouvrir le panneau.
     fn open_path(&self, path: PathBuf) {
+        // Chemin réseau UNC sans extension : traité comme ouverture de dossier et refusé sans accès réseau (CS23).
+        if folder::is_unc_path(&path) && path.extension().is_none() {
+            self.open_folder(path);
+            return;
+        }
+        if !folder::is_unc_path(&path) && path.is_dir() {
+            self.open_folder(path);
+            return;
+        }
+        self.clear_playlist();
+        self.open_file_path(path);
+    }
+
+    /// Ouvre un fichier média unique (utilisé aussi par chaque entrée de la liste de lecture). Le chemin va au
+    /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
+    fn open_file_path(&self, path: PathBuf) {
+        self.clear_folder_notice();
+        self.main.set_error_ignored_count(0);
         self.main.set_audio_notice_id("".into());
+        self.main.set_sandbox_repair_error(0);
+        self.main.set_sandbox_repair_file("".into());
+        self.main.set_sandbox_repair_rollback("".into());
+        *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
@@ -829,12 +1049,29 @@ impl App {
         self.apply(effects);
     }
 
-    /// Ouvre le voisin du fichier affiché dans son dossier : par le chemin d'ouverture ordinaire (C42, reprise,
-    /// récents, filtre d'exclusion de 2.7). Au bout de la liste, rien ne se passe (C81).
+    /// Ouvre le voisin du fichier affiché : suit la liste de lecture active si un dossier est ouvert, sinon le
+    /// dossier implicite (2.4, C81). Au bout de la liste, rien ne se passe.
     fn open_neighbor(&self, direction: Direction) {
+        if !self.playlist_paths.borrow().is_empty() {
+            let next = {
+                let mut model = self.model.borrow_mut();
+                let idx = match direction {
+                    Direction::Next => model.playlist().next_index(),
+                    Direction::Previous => model.playlist().previous_index(),
+                };
+                if let Some(i) = idx {
+                    model.playlist_mut().set_current(i);
+                }
+                idx
+            };
+            if let Some(idx) = next {
+                self.open_playlist_index(idx, direction == Direction::Next);
+            }
+            return;
+        }
         let Some(path) = self.shown_file() else { return };
         match folder::neighbor(&path, direction) {
-            Ok(Some(neighbor)) => self.open_path(neighbor),
+            Ok(Some(neighbor)) => self.open_file_path(neighbor),
             Ok(None) => {}
             Err(error) => self.report(error.kind()),
         }
@@ -854,6 +1091,10 @@ impl App {
         self.leave_current();
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
+        self.playlist_paths.borrow_mut().clear();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.clear_folder_notice();
         self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
         let (effects, serial) = {
@@ -886,6 +1127,10 @@ impl App {
                     return;
                 };
                 self.model.borrow_mut().started(started.duration_us);
+                if let Some(idx) = self.playlist_opening_index.get() {
+                    self.model.borrow_mut().playlist_mut().mark_started(idx);
+                    self.playlist_auto_advance.set(false);
+                }
                 sizing::set_aspect(Some(started.aspect));
                 self.on_file_started(path);
                 if let Some(target_us) = resume {
@@ -923,7 +1168,27 @@ impl App {
                 if !self.opening.borrow().accepts_failure(serial) {
                     return;
                 }
+                if let Some(idx) = self.playlist_opening_index.take()
+                    && !self.playlist_paths.borrow().is_empty()
+                {
+                    let auto = self.playlist_auto_advance.replace(false);
+                    let next = self.model.borrow_mut().playlist_mut().mark_unreadable(idx, auto);
+                    if let Some(next_idx) = next {
+                        self.opening.borrow_mut().clear();
+                        self.open_playlist_index(next_idx, true);
+                        return;
+                    }
+                }
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
+                let retry_path = if error.kind == utsushi_ui::ErrorKind::SandboxFolderUnreadable {
+                    self.opening.borrow().pending_path()
+                } else {
+                    None
+                };
+                *self.sandbox_retry_path.borrow_mut() = retry_path;
+                self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
                 self.file_excluded.set(false);
@@ -949,6 +1214,34 @@ impl App {
             }
         }
         self.apply(effects);
+    }
+
+    /// Reparation du confinement Windows demandee explicitement par l'utilisateur (lot pre-version, V2).
+    fn on_authorize_folder(&self) {
+        match utsushi_process::repair_packaged_executables() {
+            Ok(outcome) => {
+                let code = match outcome {
+                    utsushi_process::RepairOutcome::AlreadyReadable => "already-readable",
+                    utsushi_process::RepairOutcome::Repaired => "repaired",
+                };
+                self.data.borrow_mut().sandbox_repair_event(code);
+                self.main.set_sandbox_repair_error(0);
+                self.main.set_sandbox_repair_file("".into());
+                self.main.set_sandbox_repair_rollback("".into());
+                if let Some(path) = self.sandbox_retry_path.borrow_mut().take() {
+                    self.open_path(path);
+                } else {
+                    self.on_action("dismiss-error");
+                }
+            }
+            Err(err) => {
+                self.data.borrow_mut().sandbox_repair_event(err.log_code());
+                let (ui_code, file_label, rollback_label) = sandbox_repair_ui_error(&err);
+                self.main.set_sandbox_repair_file(file_label.into());
+                self.main.set_sandbox_repair_rollback(rollback_label.into());
+                self.main.set_sandbox_repair_error(ui_code);
+            }
+        }
     }
 
     // --- Données locales (sous-lot 1.9) -----------------------------------------------------------------------------
@@ -1175,6 +1468,44 @@ impl App {
         }
     }
 
+    fn schedule_volume_save(&self) {
+        let mut schedule = self.volume_save.get();
+        schedule.note(self.now());
+        self.volume_save.set(schedule);
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        self.volume_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY, move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.tick_volume_save();
+            }
+        });
+    }
+
+    fn tick_volume_save(&self) {
+        let now = self.now();
+        let mut schedule = self.volume_save.get();
+        if schedule.take_due(now) {
+            self.volume_save.set(schedule);
+            self.flush_volume();
+        } else if let Some(due) = schedule.due() {
+            self.volume_save.set(schedule);
+            let delay = due.saturating_sub(now);
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+            self.volume_timer.start(TimerMode::SingleShot, delay, move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.tick_volume_save();
+                }
+            });
+        }
+    }
+
+    fn flush_volume(&self) {
+        let mut schedule = self.volume_save.get();
+        schedule.cancel();
+        self.volume_save.set(schedule);
+        let volume = self.model.borrow().volume();
+        let _ = self.data.borrow_mut().remember_volume(volume);
+    }
+
     /// Applique à la fenêtre et au moteur ce que les préférences en cours décident : thème et matrice de couleur.
     /// La langue est appliquée par le sous-lot 1.8 (le choix est déjà enregistré et affiché dans le panneau).
     fn apply_preferences(&self) {
@@ -1273,6 +1604,8 @@ impl App {
         main.set_remaining(model.remaining());
         main.set_rate(model.rate);
         main.set_requested_rate(model.requested_rate);
+        main.set_volume(model.volume());
+        main.set_muted(model.is_muted());
         main.set_goto_open(model.goto_open());
         main.set_goto_duration_text(format_time(duration).into());
         let goto_error = model.goto_error();
@@ -1298,10 +1631,13 @@ impl App {
             bar.set_duration_seconds(seconds(duration));
             bar.set_position_text(format_time(position).into());
             bar.set_duration_text(right_text.as_str().into());
+            bar.set_volume(model.volume());
+            bar.set_muted(model.is_muted());
             bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
             bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
         }
         main.set_prefs_open(model.preferences_open());
+        self.sync_playlist(&model);
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
         let was_open = self.prefs_were_open.replace(covered);
@@ -1316,6 +1652,49 @@ impl App {
         self.guard.borrow_mut().update(model.is_playing());
         drop(model);
         self.sync_smtc();
+    }
+
+    fn sync_playlist(&self, model: &Model) {
+        let pl = model.playlist();
+        let main = &self.main;
+        main.set_playlist_open(pl.is_open());
+        main.set_playlist_folder_name(pl.folder_name().into());
+        main.set_playlist_total(i32::try_from(pl.len()).unwrap_or(i32::MAX));
+        main.set_playlist_current(if pl.is_empty() {
+            0
+        } else {
+            i32::try_from(pl.current_index() + 1).unwrap_or(i32::MAX)
+        });
+        main.set_playlist_focused_number(if pl.is_empty() {
+            0
+        } else {
+            i32::try_from(pl.focused_index() + 1).unwrap_or(i32::MAX)
+        });
+        main.set_playlist_ignored(i32::try_from(pl.ignored_count()).unwrap_or(i32::MAX));
+        main.set_playlist_truncated(pl.is_truncated());
+        main.set_playlist_stopped_failures(pl.stopped_after_failures());
+        if pl.is_open() {
+            let window = pl.window();
+            main.set_playlist_hidden_before(i32::try_from(window.hidden_before).unwrap_or(i32::MAX));
+            main.set_playlist_hidden_after(i32::try_from(window.hidden_after).unwrap_or(i32::MAX));
+            let rows: Vec<PlaylistRow> = window
+                .rows
+                .into_iter()
+                .map(|row| PlaylistRow {
+                    index: i32::try_from(row.index).unwrap_or(0),
+                    number: row.number,
+                    name: row.name.into(),
+                    is_current: row.is_current,
+                    is_focused: row.is_focused,
+                    unreadable: row.unreadable,
+                })
+                .collect();
+            main.set_playlist_rows(ModelRc::new(VecModel::from(rows)));
+        } else {
+            main.set_playlist_hidden_before(0);
+            main.set_playlist_hidden_after(0);
+            main.set_playlist_rows(ModelRc::new(VecModel::<PlaylistRow>::default()));
+        }
     }
 
     fn sync_smtc(&self) {
@@ -1731,6 +2110,7 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        self.flush_volume();
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
         // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
         self.instance_closing.store(true, Ordering::SeqCst);
@@ -1797,6 +2177,10 @@ impl Opening {
         serial >= self.session_serial
     }
 
+    fn pending_path(&self) -> Option<PathBuf> {
+        self.pending.as_ref().map(|(path, _)| path.clone())
+    }
+
     fn close(&mut self, serial: u32) {
         self.session_serial = serial;
         self.clear();
@@ -1829,6 +2213,24 @@ fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
         utsushi_render::Matrix::Bt709 => "BT.709",
     };
     Some((name, i32::try_from(started.height).unwrap_or(i32::MAX)))
+}
+
+/// Traduit un `RepairError` en `(code UI, fichier en echec, fichiers dont la restauration a echoue)`.
+fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, String) {
+    if !err.rollback_failed().is_empty() {
+        let failed = err.file().unwrap_or("utsushi.exe").to_owned();
+        let rollback = err.rollback_failed().join(", ");
+        return (5, failed, rollback);
+    }
+    match err {
+        utsushi_process::RepairError::RefusedLocation(_) => (1, String::new(), String::new()),
+        utsushi_process::RepairError::InvalidExecutable { file } => (2, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::PermissionDenied { file, .. } => (3, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::StillUnreadable { file, .. } => (4, (*file).to_owned(), String::new()),
+        utsushi_process::RepairError::OsError { file, .. } => {
+            (6, file.unwrap_or("utsushi.exe").to_owned(), String::new())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1874,6 +2276,13 @@ mod tests {
         assert_eq!(seconds(-5), 0.0);
         assert_eq!(seconds(2_500_000), 2.5);
         assert!(seconds(i64::MAX).is_finite());
+    }
+
+    #[test]
+    fn given_a_key_from_the_fullscreen_bar_then_a_main_window_menu_never_blocks_volume_arrows() {
+        assert!(!control_focused_from_key(true, true), "barre plein écran : Haut/Bas reste au volume");
+        assert!(!control_focused_from_key(false, false), "fenêtre principale sans menu : Haut/Bas au volume");
+        assert!(control_focused_from_key(false, true), "fenêtre principale avec menu : Haut/Bas au contrôle");
     }
 
     #[test]
@@ -1993,5 +2402,39 @@ mod tests {
         opening.close(4);
         assert!(!opening.accepts_failure(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_repair_and_rollback_failure_then_ui_keeps_both_first_file_and_rollback_files() {
+        let err = utsushi_process::RepairError::PermissionDenied {
+            file: "utsushi-analyze-child.exe",
+            code: 5,
+            rollback_failed: vec!["utsushi.exe", "utsushi-decode.exe"],
+        };
+        let (code, failed_file, rollback_files) = sandbox_repair_ui_error(&err);
+        assert_eq!(code, 5);
+        assert_eq!(failed_file, "utsushi-analyze-child.exe");
+        assert_eq!(rollback_files, "utsushi.exe, utsushi-decode.exe");
+    }
+
+    #[test]
+    fn given_a_restored_volume_when_starting_then_osd_shows_it_except_default_100() {
+        assert_eq!(startup_volume_osd(40), Some(OsdMessage::Volume { percent: 40 }));
+        assert_eq!(startup_volume_osd(0), Some(OsdMessage::Volume { percent: 0 }));
+        assert_eq!(startup_volume_osd(100), None);
+    }
+
+    #[test]
+    fn given_rapid_volume_changes_then_save_waits_for_a_quiet_delay() {
+        let base = Duration::ZERO;
+        let mut schedule = VolumeSaveSchedule::default();
+        for i in 0..10u64 {
+            schedule.note(base + Duration::from_millis(i * 50));
+            assert!(!schedule.take_due(base + Duration::from_millis(i * 50 + 50)), "pas d'écriture pendant la rafale");
+        }
+        let due = base + Duration::from_millis(450) + VOLUME_SAVE_DELAY;
+        assert!(!schedule.take_due(due - Duration::from_millis(1)));
+        assert!(schedule.take_due(due), "écrit une fois le calme revenu");
+        assert!(!schedule.take_due(due + Duration::from_secs(1)), "pas de seconde écriture");
     }
 }

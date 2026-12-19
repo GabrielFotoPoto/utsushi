@@ -1,0 +1,488 @@
+name: release-windows
+
+# Workflow de publication Windows (docs/LOT-PREVERSION-WINDOWS.md, P4 a P10).
+# Declenche uniquement sur un tag `vX.Y.Z-rc.N` (pre-version) ou `vX.Y.Z` (version finale)
+# pose apres accord explicite de l'utilisateur ; tout autre motif est refuse par la validation.
+# Cree toujours une release en BROUILLON, a relire et publier manuellement ; elle est marquee
+# pre-version si et seulement si le tag porte le suffixe `-rc.N`.
+# Trois jobs separes (P10) : build (lecture seule) -> attest (OIDC/attestation) -> draft-release (contents: write).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  EXPECTED_REPO: GabrielFotoPoto/utsushi
+
+jobs:
+  audit:
+    name: Audit des dependances au moment de la release (P9)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verifier le depot officiel (P5)
+        shell: bash
+        env:
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          if [ "${CURRENT_REPO}" != "${EXPECTED_REPO}" ]; then
+            echo "P5 : depot inattendu (${CURRENT_REPO}), attendu ${EXPECTED_REPO}." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit des dependances (cargo deny check)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: Cargo.toml
+          command: check
+          arguments: --all-features
+
+  build:
+    name: Construction, notices et assemblage
+    needs: audit
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      installer_name: ${{ steps.package.outputs.installer_name }}
+      installer_sha256: ${{ steps.package.outputs.installer_sha256 }}
+      sums_sha256: ${{ steps.package.outputs.sums_sha256 }}
+      reproducible: ${{ steps.repro.outputs.reproducible }}
+      repro_detail: ${{ steps.repro.outputs.repro_detail }}
+      rustc_version: ${{ steps.toolchain.outputs.rustc_version }}
+    steps:
+      - name: Valider le motif du tag (P5, P10)
+        id: validate
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$') {
+            throw "Tag refuse (attendu vX.Y.Z ou vX.Y.Z-rc.N) : $($env:RELEASE_TAG)"
+          }
+          $version = $Matches[1]
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verifier que le SHA du tag est sur main avec CI verte (P5)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_SHA: ${{ github.sha }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          if ($env:CURRENT_REPO -ne $env:EXPECTED_REPO) {
+            throw "P5 : depot inattendu ($($env:CURRENT_REPO)), attendu $($env:EXPECTED_REPO)."
+          }
+          git fetch origin main --depth=200
+          git merge-base --is-ancestor $env:TAG_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "P5 : le commit tague ($($env:TAG_SHA)) n'est pas un ancetre de origin/main."
+          }
+
+          $runsJson = gh api "repos/$($env:EXPECTED_REPO)/actions/workflows/ci.yml/runs?head_sha=$($env:TAG_SHA)&branch=main&per_page=20"
+          $runs = ($runsJson | ConvertFrom-Json).workflow_runs
+          $green = $runs | Where-Object {
+            $_.status -eq 'completed' -and
+            $_.conclusion -eq 'success' -and
+            $_.head_sha -eq $env:TAG_SHA -and
+            $_.head_branch -eq 'main' -and
+            $_.repository.full_name -eq $env:EXPECTED_REPO -and
+            $_.head_repository.full_name -eq $env:EXPECTED_REPO
+          }
+          if (-not $green) {
+            throw "P5 : aucune execution CI (ci.yml) verte trouvee sur main de $($env:EXPECTED_REPO) pour le SHA exact $($env:TAG_SHA)."
+          }
+          Write-Host "P5 OK : SHA $($env:TAG_SHA) present sur main avec CI verte sur $($env:EXPECTED_REPO)."
+
+      - name: Relever la version exacte de Rust (P8)
+        id: toolchain
+        shell: pwsh
+        run: |
+          $ver = (rustc --version).Trim()
+          Write-Host "Toolchain : $ver"
+          "rustc_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generer THIRD-PARTY-LICENSES avec cargo-about 0.9.3 (P8)
+        shell: pwsh
+        run: |
+          cargo install --locked cargo-about@0.9.3 --features cli
+          cargo about generate --locked --config about.toml about.hbs -o THIRD-PARTY-LICENSES
+          if (-not (Test-Path -LiteralPath 'THIRD-PARTY-LICENSES') -or (Get-Item 'THIRD-PARTY-LICENSES').Length -lt 1024) {
+            throw "P8 : THIRD-PARTY-LICENSES manquant ou trop court."
+          }
+
+      - name: Constructions comparees pour reproductibilite (P6)
+        id: repro
+        shell: pwsh
+        run: |
+          $ws = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $flags = "-C control-flow-guard --remap-path-prefix=$ws=/utsushi --remap-path-prefix=$cargoHome=/cargo -C link-arg=/Brepro"
+          $env:RUSTFLAGS = $flags
+
+          Write-Host "==> Construction 1"
+          $env:CARGO_TARGET_DIR = Join-Path $ws 'target-build-1'
+          cargo build --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "Echec construction 1" }
+
+          Write-Host "==> Construction 2"
+          $env:CARGO_TARGET_DIR = Join-Path $ws 'target-build-2'
+          cargo build --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "Echec construction 2" }
+
+          $exes = @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe')
+          $diffs = New-Object System.Collections.Generic.List[string]
+          foreach ($exe in $exes) {
+            $h1 = (Get-FileHash -LiteralPath (Join-Path $ws "target-build-1\release\$exe") -Algorithm SHA256).Hash
+            $h2 = (Get-FileHash -LiteralPath (Join-Path $ws "target-build-2\release\$exe") -Algorithm SHA256).Hash
+            if ($h1 -ne $h2) {
+              $diffs.Add($exe)
+            }
+          }
+
+          if ($diffs.Count -eq 0) {
+            "reproducible=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "repro_detail=Reproductible bit a bit sur les quatre executables (deux constructions comparees)." | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            $list = $diffs -join ', '
+            "reproducible=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "repro_detail=Non reproductible bit a bit (ecart constate entre deux constructions sur : $list)." | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Refuser test-faults et test-hooks en release (CD8)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          foreach ($pair in @(
+            @('utsushi-process', 'test-faults'),
+            @('utsushi-app', 'test-hooks')
+          )) {
+            $pkg = $pair[0]
+            $feat = $pair[1]
+            $out = & cargo check --release --all-features -p $pkg --locked 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) {
+              throw "CD8 : cargo check --release --all-features -p $pkg aurait du echouer"
+            }
+            if ($out -notmatch $feat) {
+              Write-Host $out
+              throw "CD8 : echec inattendu pour $pkg"
+            }
+          }
+          exit 0
+
+      - name: Construire l'installeur Inno Setup depuis les memes exe (L4-20)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          $ws = (Get-Location).Path
+          & .\scripts\build-installer.ps1 `
+            -Version $env:VERSION `
+            -ReleaseDir (Join-Path $ws 'target-build-1\release') `
+            -LicenseFile (Join-Path $ws 'LICENSE') `
+            -LicensesFile (Join-Path $ws 'THIRD-PARTY-LICENSES') `
+            -ReadmeFile (Join-Path $ws 'docs\PREVERSION-WINDOWS.md') `
+            -CleanupScript (Join-Path $ws 'scripts\Nettoyer-Utsushi.ps1') `
+            -OutDir (Join-Path $ws 'dist')
+          $installerName = "utsushi-$($env:VERSION)-windows-x64-setup.exe"
+          $installerPath = Join-Path $ws "dist\$installerName"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "L4-20 : installeur attendu introuvable : $installerPath"
+          }
+
+      - name: Assembler le zip et SHA256SUMS (P4, P7, L4-20)
+        id: package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          $ws = (Get-Location).Path
+          $forbidden = @($ws)
+          if ($env:USERPROFILE) { $forbidden += $env:USERPROFILE }
+          $installerName = "utsushi-$($env:VERSION)-windows-x64-setup.exe"
+          $installerPath = Join-Path $ws "dist\$installerName"
+          & .\scripts\package-windows.ps1 `
+            -Version $env:VERSION `
+            -ReleaseDir (Join-Path $ws 'target-build-1\release') `
+            -LicensesFile (Join-Path $ws 'THIRD-PARTY-LICENSES') `
+            -ReadmeFile (Join-Path $ws 'docs\PREVERSION-WINDOWS.md') `
+            -CleanupScript (Join-Path $ws 'scripts\Nettoyer-Utsushi.ps1') `
+            -InstallerFile $installerPath `
+            -OutDir (Join-Path $ws 'dist') `
+            -ForbiddenSubstrings $forbidden
+
+          $zipName = "utsushi-$($env:VERSION)-windows-x64.zip"
+          $zipSha = (Get-FileHash -LiteralPath (Join-Path $ws "dist\$zipName") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerSha = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $ws 'dist\SHA256SUMS'
+          $sumLines = [System.IO.File]::ReadAllLines($sumsPath)
+          if (-not ($sumLines -contains "$zipSha  $zipName")) {
+            throw "P7 : ligne d'empreinte du zip absente ou divergente dans SHA256SUMS"
+          }
+          if (-not ($sumLines -contains "$installerSha  $installerName")) {
+            throw "L4-20 : ligne d'empreinte de l'installateur absente ou divergente dans SHA256SUMS"
+          }
+          $sumsSha = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "installer_name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "installer_sha256=$installerSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sums_sha256=$sumsSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Deposer les artefacts de build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-artifacts
+          path: |
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/${{ steps.package.outputs.installer_name }}
+            dist/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+
+  attest:
+    name: Attestation de provenance
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Recuperer les artefacts du job build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-artifacts
+          path: dist
+
+      - name: Verifier integrite des artefacts avant attestation (P10)
+        shell: bash
+        env:
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          EXPECTED_ZIP_SHA: ${{ needs.build.outputs.zip_sha256 }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
+          EXPECTED_INSTALLER_SHA: ${{ needs.build.outputs.installer_sha256 }}
+          EXPECTED_SUMS_SHA: ${{ needs.build.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${ZIP_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64\.zip$ ]]; then
+            echo "P10 : nom de zip invalide." >&2
+            exit 1
+          fi
+          if [[ ! "${INSTALLER_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64-setup\.exe$ ]]; then
+            echo "P10 : nom d'installateur invalide." >&2
+            exit 1
+          fi
+          if [ -L dist ] || [ ! -d dist ]; then
+            echo "P10 : dossier dist absent ou lien symbolique avant attestation." >&2
+            exit 1
+          fi
+          entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
+          expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
+          if [ "${entries}" != "${expected_entries}" ]; then
+            echo "P10 : contenu de dist inattendu avant attestation (attendu ${ZIP_NAME}, ${INSTALLER_NAME}, SHA256SUMS)." >&2
+            exit 1
+          fi
+          for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
+            if [ -L "${expected_file}" ] || [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant, non regulier ou lien symbolique dans dist : ${expected_file}" >&2
+              exit 1
+            fi
+          done
+          actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+          actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
+          actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
+          if [ "${actual_zip_sha}" != "${EXPECTED_ZIP_SHA}" ]; then
+            echo "P10 : empreinte du zip divergente avant attestation." >&2
+            exit 1
+          fi
+          if [ "${actual_installer_sha}" != "${EXPECTED_INSTALLER_SHA}" ]; then
+            echo "P10 : empreinte de l'installateur divergente avant attestation." >&2
+            exit 1
+          fi
+          if [ "${actual_sums_sha}" != "${EXPECTED_SUMS_SHA}" ]; then
+            echo "P10 : empreinte de SHA256SUMS divergente avant attestation." >&2
+            exit 1
+          fi
+
+      - name: Attester la provenance du zip, de l'installateur et de SHA256SUMS
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ needs.build.outputs.zip_name }}
+            dist/${{ needs.build.outputs.installer_name }}
+            dist/SHA256SUMS
+
+  draft-release:
+    name: Creation du brouillon de release
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Recuperer les artefacts du job build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-artifacts
+          path: dist
+
+      - name: Verifier integrite des artefacts avant brouillon (P10)
+        shell: bash
+        env:
+          CURRENT_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          EXPECTED_ZIP_SHA: ${{ needs.build.outputs.zip_sha256 }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
+          EXPECTED_INSTALLER_SHA: ${{ needs.build.outputs.installer_sha256 }}
+          EXPECTED_SUMS_SHA: ${{ needs.build.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ "${CURRENT_REPO}" != "${EXPECTED_REPO}" ]; then
+            echo "P5 : depot inattendu (${CURRENT_REPO}), attendu ${EXPECTED_REPO}." >&2
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "P10 : tag invalide." >&2
+            exit 1
+          fi
+          if [[ ! "${ZIP_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64\.zip$ ]]; then
+            echo "P10 : nom de zip invalide." >&2
+            exit 1
+          fi
+          if [[ ! "${INSTALLER_NAME}" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-windows-x64-setup\.exe$ ]]; then
+            echo "P10 : nom d'installateur invalide." >&2
+            exit 1
+          fi
+          if [ -L dist ] || [ ! -d dist ]; then
+            echo "P10 : dossier dist absent ou lien symbolique avant creation du brouillon." >&2
+            exit 1
+          fi
+          entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
+          expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
+          if [ "${entries}" != "${expected_entries}" ]; then
+            echo "P10 : contenu de dist inattendu avant creation du brouillon (attendu ${ZIP_NAME}, ${INSTALLER_NAME}, SHA256SUMS)." >&2
+            exit 1
+          fi
+          for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
+            if [ -L "${expected_file}" ] || [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant, non regulier ou lien symbolique dans dist : ${expected_file}" >&2
+              exit 1
+            fi
+          done
+          actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+          actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
+          actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
+          if [ "${actual_zip_sha}" != "${EXPECTED_ZIP_SHA}" ]; then
+            echo "P10 : empreinte du zip divergente avant creation du brouillon." >&2
+            exit 1
+          fi
+          if [ "${actual_installer_sha}" != "${EXPECTED_INSTALLER_SHA}" ]; then
+            echo "P10 : empreinte de l'installateur divergente avant creation du brouillon." >&2
+            exit 1
+          fi
+          if [ "${actual_sums_sha}" != "${EXPECTED_SUMS_SHA}" ]; then
+            echo "P10 : empreinte de SHA256SUMS divergente avant creation du brouillon." >&2
+            exit 1
+          fi
+
+      - name: Creer la release en brouillon (pre-version seulement pour un tag -rc)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer_name }}
+          RUSTC_VERSION: ${{ needs.build.outputs.rustc_version }}
+          REPRO_DETAIL: ${{ needs.build.outputs.repro_detail }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## UTS_HEADING
+
+          UTS_INTRO pour **Windows 11 (64 bits)**. Windows 10 est **non teste**.
+
+          Cette release fournit deux formats :
+          - l'installateur `UTS_INSTALLER_NAME` : installation par utilisateur sans droits administrateur dans `%LOCALAPPDATA%\Programs\Utsushi`, raccourci du menu Demarrer, entree de desinstallation et associations proposees dans « Ouvrir avec » (sans changer le lecteur par defaut) ;
+          - l'archive portable `UTS_ZIP_NAME` : a extraire dans un dossier dedie, sans ecriture au registre.
+
+          Les deux contiennent les memes quatre executables et `Nettoyer-Utsushi.ps1`.
+
+          - **Binaire non signe** : Windows SmartScreen affiche un avertissement au premier lancement de l'installateur comme du lecteur (« Windows a protege votre ordinateur » -> « Informations complementaires » -> « Executer quand meme »). Verifiez d'abord l'empreinte SHA-256 du fichier telecharge ci-dessous ; si l'empreinte ne correspond pas, **ne lancez pas le fichier** et signalez-le (voir `SECURITY.md`).
+          - **Installateur** : l'installateur cree une installation par utilisateur dans `%LOCALAPPDATA%\Programs\Utsushi`, avec raccourci du menu Demarrer et desinstallation ; les donnees locales restent conservees par defaut a la desinstallation, qui propose de lancer `Nettoyer-Utsushi.ps1` par une case decochee par defaut.
+          - **Confinement Windows** : l'installateur pose sur les quatre executables le droit direct de lecture et d'execution pour `ALL APPLICATION PACKAGES` ; si vous extrayez le zip dans `Telechargements`, `Bureau` ou `Documents`, Utsushi propose au premier lancement le bouton « Autoriser ce dossier » pour accorder uniquement la lecture et l'execution a `ALL APPLICATION PACKAGES` sur ses quatre executables (sans modifier le dossier ni d'autres fichiers).
+          - **Codecs** : les codecs H.264, HEVC et AAC sont fournis par le systeme Windows (HEVC : extension du Microsoft Store a installer soi-meme) ; Utsushi n'en embarque aucun. Decodage audio Rust pur (Symphonia, MPL-2.0) : PCM, FLAC, Vorbis, MP3 ; AAC limite a 2 canaux (stereo). AC-3, E-AC-3, Opus, ALAC, AV1, VP9, MPEG-2 et VC-1 sont refuses avec message. L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
+          - **Licences** : Utsushi est sous GPL-3.0-or-later (`LICENSE`). Slint 1.19.1 est distribue sous GPL-3.0-only dans ce binaire. Les licences des dependances tierces (dont Symphonia MPL-2.0, sources disponibles) figurent dans `THIRD-PARTY-LICENSES` dans le zip.
+          - **Limites connues** : perte GPU (TDR, #26) non recuperee automatiquement (rouvrir le fichier recree le rendu), pas de signature de code, Windows 10 non teste.
+
+          ### Verification des empreintes et provenance
+
+          Telechargez le fichier voulu (installateur ou zip) et `SHA256SUMS` (publie avec cette release ; il couvre le zip, l'installateur et les quatre executables, au format `<sha256>  <nom>`).
+
+          ```powershell
+          Get-FileHash .\UTS_INSTALLER_NAME -Algorithm SHA256
+          Get-FileHash .\UTS_ZIP_NAME -Algorithm SHA256
+          ```
+
+          Comparez avec la ligne correspondante dans `SHA256SUMS`. Une attestation de provenance GitHub est egalement jointe (`gh attestation verify`).
+
+          ### Reconstruction depuis les sources (GPLv3 §6)
+
+          - Toolchain : `UTS_RUSTC_VERSION`
+          - Reproductibilite : UTS_REPRO_DETAIL
+          - Commande :
+
+          ```powershell
+          $env:RUSTFLAGS = "-C control-flow-guard --remap-path-prefix=$((Get-Location).Path)=/utsushi -C link-arg=/Brepro"
+          cargo build --workspace --release --locked
+          ```
+
+          Notice complete : `README-PREVERSION.md` dans le zip et l'installateur (`docs/PREVERSION-WINDOWS.md` dans le depot).
+          EOF
+          if [[ "${RELEASE_TAG}" == *-rc.* ]]; then
+            prerelease_flag="--prerelease"
+            heading="Pre-version Windows (x64)"
+            intro="Cette release est une **pre-version de test**"
+          else
+            prerelease_flag=""
+            heading="Windows (x64)"
+            intro="Cette release est la **version finale**"
+          fi
+          sed -i "s|UTS_HEADING|${heading}|g" notes.md
+          sed -i "s|UTS_INTRO|${intro}|g" notes.md
+          sed -i "s|UTS_ZIP_NAME|${ZIP_NAME}|g" notes.md
+          sed -i "s|UTS_INSTALLER_NAME|${INSTALLER_NAME}|g" notes.md
+          sed -i "s|UTS_RUSTC_VERSION|${RUSTC_VERSION}|g" notes.md
+          sed -i "s|UTS_REPRO_DETAIL|${REPRO_DETAIL}|g" notes.md
+
+          gh release create "${RELEASE_TAG}" \
+            "dist/${ZIP_NAME}" \
+            "dist/${INSTALLER_NAME}" \
+            "dist/SHA256SUMS" \
+            --draft \
+            --verify-tag \
+            ${prerelease_flag} \
+            --title "Utsushi ${RELEASE_TAG}" \
+            --notes-file notes.md

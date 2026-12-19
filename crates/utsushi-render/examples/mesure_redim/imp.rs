@@ -52,7 +52,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 }
 
-fn main() {
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().collect();
     let steps = args
         .iter()

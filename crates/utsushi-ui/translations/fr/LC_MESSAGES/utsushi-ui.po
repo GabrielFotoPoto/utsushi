@@ -557,11 +557,32 @@ msgid "Lecture vidéo"
 msgstr "Lecture vidéo"
 
 
-msgid "Confinement impossible depuis ce dossier"
-msgstr "Confinement impossible depuis ce dossier"
+msgid "Utsushi ne peut pas démarrer depuis ce dossier"
+msgstr "Utsushi ne peut pas démarrer depuis ce dossier"
 
-msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
-msgstr "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
+msgid "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+msgstr "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+
+msgid "Autoriser ce dossier"
+msgstr "Autoriser ce dossier"
+
+msgid "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+msgstr "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+
+msgid "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+msgstr "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+
+msgid "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+msgstr "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+
+msgid "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+
+msgid "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+msgstr "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+
+msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
 
 msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
 msgstr "Format audio non pris en charge (AC-3 et E-AC-3)"
@@ -592,3 +613,84 @@ msgstr "Le son s'est arrêté"
 
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
+
+msgid "Ouvrir un dossier"
+msgstr "Ouvrir un dossier"
+
+msgid "Ouvrir un autre dossier"
+msgstr "Ouvrir un autre dossier"
+
+msgid "Dossier sans fichier lisible"
+msgstr "Dossier sans fichier lisible"
+
+msgid "Dossier réseau refusé"
+msgstr "Dossier réseau refusé"
+
+msgid "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+msgstr "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+
+msgid "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+msgstr "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+
+msgid "Liste"
+msgstr "Liste"
+
+msgid "Liste de lecture"
+msgstr "Liste de lecture"
+
+msgid "Fermer la liste de lecture"
+msgstr "Fermer la liste de lecture"
+
+msgid "En cours"
+msgstr "En cours"
+
+msgid "Illisible"
+msgstr "Illisible"
+
+msgid "Rien n'est enregistré sur le disque."
+msgstr "Rien n'est enregistré sur le disque."
+
+msgid "Liste limitée aux 10 000 premières entrées."
+msgstr "Liste limitée aux 10 000 premières entrées."
+
+msgid "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+msgstr "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+
+msgid "Ouvrir un dossier comme liste de lecture"
+msgstr "Ouvrir un dossier comme liste de lecture"
+
+msgid "Dossier : {} - {} fichier, ordre naturel"
+msgstr "Dossier : {} - {} fichier, ordre naturel"
+
+msgid "Dossier : {} - {} fichiers, ordre naturel"
+msgstr "Dossier : {} - {} fichiers, ordre naturel"
+
+msgid "Entrée {} sur {}."
+msgstr "Entrée {} sur {}."
+
+msgid "1 fichier ignoré (format non pris en charge)."
+msgstr "1 fichier ignoré (format non pris en charge)."
+
+msgid "{} fichiers ignorés (format non pris en charge)."
+msgstr "{} fichiers ignorés (format non pris en charge)."
+
+msgid "1 fichier avant"
+msgstr "1 fichier avant"
+
+msgid "{} fichiers avant"
+msgstr "{} fichiers avant"
+
+msgid "1 fichier après"
+msgstr "1 fichier après"
+
+msgid "{} fichiers après"
+msgstr "{} fichiers après"
+
+msgid "Focus : ligne {}."
+msgstr "Focus : ligne {}."
+
+msgid "1 fichier a été ignoré (format non pris en charge)."
+msgstr "1 fichier a été ignoré (format non pris en charge)."
+
+msgid "{} fichiers ont été ignorés (format non pris en charge)."
+msgstr "{} fichiers ont été ignorés (format non pris en charge)."

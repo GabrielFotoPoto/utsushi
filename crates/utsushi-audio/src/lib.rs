@@ -14,6 +14,7 @@ compile_error!("la feature test-hooks de utsushi-audio est interdite en release"
 #[cfg(windows)]
 pub mod child_main;
 pub mod decode;
+pub mod downmix;
 #[cfg(windows)]
 pub mod mft_aac;
 #[cfg(windows)]
@@ -25,8 +26,9 @@ pub mod resample;
 pub mod ring;
 
 pub use decode::AudioDecoderSession;
+pub use downmix::{Downmixer, downmix_to_stereo, is_supported_channel_count, soft_clip};
 #[cfg(windows)]
-pub use output::{AudioOutputError, StopGate, WasapiOutput};
+pub use output::{AudioOutputError, MAX_OUTPUT_LATENCY_US, StopGate, WasapiOutput};
 pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 #[cfg(windows)]
 pub use resample::{PcmResampler, ResampleError};

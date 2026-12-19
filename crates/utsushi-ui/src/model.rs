@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
 use crate::errors::UserError;
 use crate::osd::OsdMessage;
+use crate::playlist::PlaylistState;
 use crate::temps::{TimeError, parse_time, right_time_text};
 
 /// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
@@ -19,7 +20,7 @@ pub const END_GUARD_US: i64 = 100_000;
 /// Les deux sauts de plus que le pas de 5 s (D14 : fixes, sans réglage au lot 2).
 pub const MEDIUM_STEP_US: i64 = 30_000_000;
 pub const LONG_STEP_US: i64 = 300_000_000;
-/// Pas du volume à la molette et avec Ctrl+Haut / Ctrl+Bas (2.13), en points de pourcentage.
+/// Pas du volume à la molette, avec les flèches Haut / Bas et Ctrl+Haut / Ctrl+Bas (2.13), en points de pourcentage.
 pub const VOLUME_STEP: i32 = 5;
 /// Au plus ce nombre de caractères de la saisie refusée est recopié dans le message d'erreur.
 const GOTO_ECHO_CHARS: usize = 32;
@@ -112,6 +113,14 @@ pub enum Effect {
     ToggleBitrate(bool),
     /// Volume réglé, en pour cent de 0 à 100 (2.13) : le programme le transmet au moteur et au pipeline audio.
     Volume(i32),
+    /// Dialogue d'ouverture de dossier natif (S.7 vidéo, D20).
+    OpenFolderDialog,
+    /// Lancer l'entrée `index` de la liste de lecture active (S.7 vidéo).
+    PlayPlaylistIndex(usize),
+    /// Placer le focus clavier dans la liste de lecture (Ctrl+Maj+P).
+    FocusPlaylist,
+    /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
+    FocusWindow,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -208,6 +217,7 @@ pub struct Model {
     bitrate_shown: bool,
     preferences_open: bool,
     bar_focused: bool,
+    control_focused: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
@@ -228,10 +238,12 @@ pub struct Model {
     /// Le choix de l'action de fin est ouvert en ligne sous la barre, avec sa sélection (maquette 3d).
     end_choice_open: bool,
     end_choice_index: usize,
-    /// Volume de la session, en pour cent ; jamais enregistré d'un lancement à l'autre (2.13).
+    /// Volume de la session, en pour cent ; mémorisé dans les préférences à la fermeture ou après un court délai (2.13).
     volume: i32,
     /// Son coupé par la touche muet ; jamais enregistré d'un lancement à l'autre (2.13, #70).
     muted: bool,
+    /// Liste de lecture du dossier ouvert, en mémoire seulement (S.7 vidéo, D20).
+    playlist: PlaylistState,
 }
 
 impl Model {
@@ -248,6 +260,7 @@ impl Model {
             bitrate_shown: false,
             preferences_open: false,
             bar_focused: false,
+            control_focused: false,
             seek_serial: 0,
             click: None,
             notice: None,
@@ -265,6 +278,7 @@ impl Model {
             end_choice_index: 0,
             volume: 100,
             muted: false,
+            playlist: PlaylistState::new(),
         }
     }
 
@@ -319,9 +333,33 @@ impl Model {
         self.volume
     }
 
+    /// Restaure le volume mémorisé au démarrage, borné à [0, 100] ; le son n'est jamais restauré coupé.
+    pub fn restore_volume(&mut self, percent: i32) {
+        self.volume = percent.clamp(0, 100);
+        self.muted = false;
+    }
+
     /// Son coupé par la touche muet (2.13, #70).
     pub fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    /// Liste de lecture en mémoire (S.7 vidéo).
+    pub fn playlist(&self) -> &PlaylistState {
+        &self.playlist
+    }
+
+    pub fn playlist_mut(&mut self) -> &mut PlaylistState {
+        &mut self.playlist
+    }
+
+    pub fn set_playlist_focused(&mut self, focused: bool) {
+        self.playlist.set_list_focused(focused);
+    }
+
+    /// Clic sur une ligne de la liste de lecture : la lance sans changer les autres états.
+    pub fn pick_playlist_index(&mut self, index: usize) -> Vec<Effect> {
+        if self.playlist.set_current(index) { vec![Effect::PlayPlaylistIndex(index)] } else { Vec::new() }
     }
 
     /// Numéro du dernier seek demandé (ou du fichier en cours) : le moteur le rend avec ses positions.
@@ -428,6 +466,11 @@ impl Model {
         self.bar_focused = focused;
     }
 
+    /// Un menu, une liste ou un champ de saisie a le focus clavier : ↑ et ↓ lui appartiennent.
+    pub fn set_control_focused(&mut self, focused: bool) {
+        self.control_focused = focused;
+    }
+
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {
@@ -440,14 +483,18 @@ impl Model {
     }
 
     fn context(&self) -> ContextState {
+        let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
         ContextState {
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
             end_choice_shown: self.end_choice_open,
+            playlist_shown: playlist_visible,
+            playlist_focused: playlist_visible && self.playlist.is_list_focused(),
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
+            control_focused: self.control_focused,
         }
     }
 
@@ -470,7 +517,7 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && action == ActionId::ToggleMute {
+        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist) {
             return Vec::new();
         }
         let before_double_click = match input {
@@ -657,6 +704,43 @@ impl Model {
                 self.end_choice_open = false;
                 Vec::new()
             }
+            ActionId::OpenFolder => vec![Effect::OpenFolderDialog],
+            ActionId::TogglePlaylist => {
+                if self.playlist.is_empty() {
+                    Vec::new()
+                } else if self.playlist.toggle_open() {
+                    vec![Effect::FocusPlaylist]
+                } else {
+                    vec![Effect::FocusWindow]
+                }
+            }
+            ActionId::ClosePlaylist => {
+                if self.playlist.close_panel() {
+                    vec![Effect::FocusWindow]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::PlaylistUp => {
+                self.playlist.focus_up();
+                Vec::new()
+            }
+            ActionId::PlaylistDown => {
+                self.playlist.focus_down();
+                Vec::new()
+            }
+            ActionId::PlaylistFirst => {
+                self.playlist.focus_first();
+                Vec::new()
+            }
+            ActionId::PlaylistLast => {
+                self.playlist.focus_last();
+                Vec::new()
+            }
+            ActionId::PlaylistPlay => {
+                let index = self.playlist.focused_index();
+                self.pick_playlist_index(index)
+            }
         }
     }
 
@@ -769,6 +853,7 @@ impl Model {
     pub fn closed(&mut self) -> Vec<Effect> {
         self.minimal = false;
         self.bitrate_shown = false;
+        self.playlist.clear();
         let leave = self.reset_for_new_file();
         self.screen = Screen::Empty;
         leave
@@ -1110,7 +1195,7 @@ mod tests {
     #[test]
     fn given_an_unbound_key_when_pressed_then_nothing_happens() {
         let mut m = playing_model();
-        for input in [key(KeyCode::Char('f')), Input::Key(KeyCode::Char('q'), Modifiers::CTRL), key(KeyCode::Up)] {
+        for input in [key(KeyCode::Char('f')), Input::Key(KeyCode::Char('q'), Modifiers::CTRL), key(KeyCode::PageUp)] {
             assert!(m.handle(input, t(0)).is_empty());
         }
         assert!(m.is_playing());
@@ -1400,6 +1485,7 @@ mod tests {
             let effects = m.perform(action);
             match action {
                 ActionId::Open => assert_eq!(effects, [Effect::OpenDialog]),
+                ActionId::OpenFolder => assert_eq!(effects, [Effect::OpenFolderDialog]),
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
                 ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
@@ -2020,6 +2106,56 @@ mod tests {
     }
 
     #[test]
+    fn given_playing_video_when_plain_up_or_down_pressed_then_volume_and_osd_match_ctrl() {
+        let mut plain = playing_model();
+        let mut ctrl = playing_model();
+        let down = plain.handle(key(KeyCode::Down), t(0));
+        assert_eq!(down, ctrl.handle(Input::Key(KeyCode::Down, Modifiers::CTRL), t(0)));
+        assert_eq!(down, [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })]);
+        assert_eq!(plain.volume(), 95);
+        let up = plain.handle(key(KeyCode::Up), t(1));
+        assert_eq!(up, ctrl.handle(Input::Key(KeyCode::Up, Modifiers::CTRL), t(1)));
+        assert_eq!(up, [Effect::Volume(100), Effect::Osd(OsdMessage::Volume { percent: 100 })]);
+        assert_eq!(plain.volume(), 100);
+        assert_eq!(
+            plain.handle_key(key(KeyCode::Down), true, t(2)),
+            [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })],
+            "une flèche tenue répète le pas, comme Ctrl+Bas"
+        );
+    }
+
+    #[test]
+    fn given_menu_list_or_field_focus_when_plain_up_or_down_pressed_then_volume_stays_unchanged() {
+        let mut focused = playing_model();
+        focused.set_control_focused(true);
+        assert!(focused.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert!(focused.handle(key(KeyCode::Down), t(1)).is_empty());
+        assert_eq!(focused.volume(), 100);
+        assert_eq!(
+            focused.handle(Input::Key(KeyCode::Down, Modifiers::CTRL), t(2)),
+            [Effect::Volume(95), Effect::Osd(OsdMessage::Volume { percent: 95 })],
+            "Ctrl+Bas reste lié pendant qu'un contrôle garde Haut/Bas"
+        );
+
+        let mut preferences = playing_model();
+        preferences.perform(ActionId::Preferences);
+        assert!(preferences.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert_eq!(preferences.volume(), 100);
+
+        let mut goto = playing_model();
+        goto.perform(ActionId::GotoTime);
+        assert!(goto.goto_open());
+        assert!(goto.handle(key(KeyCode::Down), t(0)).is_empty());
+        assert_eq!(goto.volume(), 100);
+
+        let mut end_choice = playing_model();
+        end_choice.perform(ActionId::OpenEndChoice);
+        assert!(end_choice.end_choice_open());
+        assert!(end_choice.handle(key(KeyCode::Up), t(0)).is_empty());
+        assert_eq!(end_choice.volume(), 100);
+    }
+
+    #[test]
     fn given_volume_at_a_bound_when_a_notch_goes_further_then_it_stays_at_the_bound_without_error() {
         let mut m = playing_model();
         for _ in 0..25 {
@@ -2119,6 +2255,27 @@ mod tests {
         assert_eq!(restored, [Effect::Volume(80), Effect::Osd(OsdMessage::Volume { percent: 80 })]);
         assert!(!m.is_muted());
         assert_eq!(m.volume(), 80);
+    }
+
+    #[test]
+    fn given_saved_volume_when_restored_then_it_is_kept_unmuted_and_mute_keeps_the_pre_mute_volume() {
+        let mut m = playing_model();
+        m.restore_volume(40);
+        assert_eq!(m.volume(), 40);
+        assert!(!m.is_muted(), "le muet n'est jamais mémorisé");
+        let saved = m.volume();
+
+        m.handle(key(KeyCode::Char('m')), t(1));
+        assert!(m.is_muted());
+        assert_eq!(m.volume(), saved, "le volume mémorisé reste celui d'avant la coupure");
+
+        let mut reopened = playing_model();
+        reopened.restore_volume(saved);
+        assert_eq!((reopened.volume(), reopened.is_muted()), (40, false));
+        reopened.restore_volume(-5);
+        assert_eq!(reopened.volume(), 0);
+        reopened.restore_volume(250);
+        assert_eq!(reopened.volume(), 100);
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub struct Gpu {
     pub luid: u64,
     pub name: String,
     pub faults: Faults,
+    pub p010_supported: bool,
 }
 
 /// LUID de l'adaptateur DXGI sous-jacent. Une description illisible est une erreur, jamais un LUID de repli : 0
@@ -103,6 +104,19 @@ pub fn new_instance() -> wgpu::Instance {
     })
 }
 
+/// Liste les adaptateurs DX12 matériels (nom, LUID) disponibles sur la machine.
+pub fn hardware_adapters() -> Vec<(String, u64)> {
+    let instance = new_instance();
+    block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        .into_iter()
+        .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+        .filter_map(|a| {
+            let name = a.get_info().name;
+            luid_of(&a).ok().map(|luid| (name, luid))
+        })
+        .collect()
+}
+
 impl Gpu {
     /// Ouvre le périphérique. `luid` de l'adaptateur retenu : à comparer à celui du décodeur (C12).
     pub fn open(instance: wgpu::Instance, choice: AdapterChoice) -> Result<Gpu, RenderError> {
@@ -135,9 +149,19 @@ impl Gpu {
         if !adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_NV12) {
             return Err(RenderError::GpuSharingUnsupported(format!("{} n'expose pas le format NV12", info.name)));
         }
+        let p010_features = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let required_features = if p010_features {
+            wgpu::Features::TEXTURE_FORMAT_NV12
+                | wgpu::Features::TEXTURE_FORMAT_P010
+                | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        } else {
+            wgpu::Features::TEXTURE_FORMAT_NV12
+        };
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("utsushi-render"),
-            required_features: wgpu::Features::TEXTURE_FORMAT_NV12,
+            required_features,
             ..Default::default()
         }))
         .map_err(|e| RenderError::Gpu(format!("périphérique : {e}")))?;
@@ -150,14 +174,15 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| on_error.set_error(e.to_string())));
 
         // SAFETY : `as_hal` donne le périphérique D3D12 réel de wgpu, valide tant que `device` l'est.
-        let sharing = unsafe {
+        let (sharing, p010_sharing) = unsafe {
             let hal = device.as_hal::<Dx12>().ok_or_else(|| RenderError::Gpu("pas de périphérique DX12".into()))?;
-            d3d::probe_nt_sharing(hal.raw_device())
+            let raw = hal.raw_device();
+            (d3d::probe_nt_sharing(raw), p010_features && d3d::probe_p010_nt_sharing(raw).is_ok())
         };
         sharing.map_err(|why| RenderError::GpuSharingUnsupported(format!("{} : {why}", info.name)))?;
 
         let luid = luid_of(&adapter)?;
-        Ok(Gpu { instance, adapter, device, queue, luid, name: info.name, faults })
+        Ok(Gpu { instance, adapter, device, queue, luid, name: info.name, faults, p010_supported: p010_sharing })
     }
 }
 

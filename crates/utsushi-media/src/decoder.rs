@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use utsushi_ipc::{ErrorCode, Message, PixelFormat, PoolInit, Role, SeekMode, read_message, write_message};
+use utsushi_ipc::{ErrorCode, Message, PoolInit, Role, SeekMode, read_message, write_message};
 
 use crate::error::Fail;
 use crate::gpu::{Gpu, Pool, Region};
@@ -231,25 +231,16 @@ impl<W: Write> Decoder<'_, W> {
         active.free = [true; POOL_SLOTS];
         active.epoch = epoch;
         active.discard_before_us = discard_threshold(mode, target_us);
-        let reused = match active.source.as_mut() {
+        match active.source.as_mut() {
             Some(source) => source.seek_in_place(&active.gpu, target_us)?,
-            None => false,
-        };
-        if reused {
-            if let Some(source) = active.source.as_ref()
-                && !source.is_past_end()
-                && source.info().display != active.region
-            {
-                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
-            }
-        } else {
-            // Libérer le lecteur avant d'en ouvrir un autre : un seul décodeur vivant à la fois.
-            active.source = None;
-            let source = Source::open(&active.file, &active.gpu, target_us)?;
-            if !source.is_past_end() && source.info().display != active.region {
-                return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
-            }
-            active.source = Some(source);
+            // Fin de flux : la source a ete liberee, on en ouvre une neuve a la position voulue.
+            None => active.source = Some(Source::open(&active.file, &active.gpu, target_us)?),
+        }
+        if let Some(source) = active.source.as_ref()
+            && !source.is_past_end()
+            && source.info().display != active.region
+        {
+            return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek").into());
         }
         active.budget = None;
         Ok(())
@@ -289,7 +280,8 @@ impl<W: Write> Decoder<'_, W> {
         let gpu = Gpu::new(self.luid)?;
         let source = Source::open(&file, &gpu, start_us)?;
         let info = source.info().clone();
-        let pool = gpu.create_pool(info.display.width, info.display.height, POOL_SLOTS)?;
+        let pool =
+            gpu.create_pool_with_format(info.display.width, info.display.height, POOL_SLOTS, source.pixel_format())?;
         let init = PoolInit {
             epoch,
             luid: gpu.luid(),
@@ -297,8 +289,7 @@ impl<W: Write> Decoder<'_, W> {
             height: pool.height,
             matrix: info.matrix,
             full_range: info.full_range,
-            // Le pool est fait de textures NV12 (`Gpu::create_pool`) : c'est le format annoncé, quel que soit le fichier.
-            pixel_format: PixelFormat::Nv12,
+            pixel_format: pool.pixel_format,
             sar: info.sar,
             rotation: info.rotation,
             handles: pool.handle_values(),

@@ -4,7 +4,7 @@
 
 **Utsushi** (映し, « projeter ») est un projet de lecteur vidéo écrit en Rust, pour Windows, macOS et Linux.
 
-> **Statut : en développement, aucune version publiée.** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo en trois processus (principal, analyse, décodage) **sans aucun socket réseau** ; une partie du lot 2 est fusionnée. Windows seulement pour l'instant (macOS et Linux sont des objectifs, pas du code). Pas d'audio : la lecture est vidéo seule, MP4 en H.264. Voir [Utiliser Utsushi](#utiliser-utsushi) pour ce qui marche et le [CHANGELOG](CHANGELOG.md) pour le détail.
+> **Statut : en développement (pré-version Windows `v0.2.0-rc.2`, non signée).** Le lot 1 est terminé (recette et clôture du sous-lot 1.10 le 2026-12-13 : bilan, fait, non fait et non vérifié, dans [docs/LOT-1.md](docs/LOT-1.md), « Rapport de clôture du lot 1 ») : `utsushi.exe fichier.mp4` lit une vidéo avec son en quatre processus confinés (principal, analyse, décodage vidéo, décodage audio) **sans aucun socket réseau**. Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation). Voir la [notice Windows](docs/PREVERSION-WINDOWS.md) (SmartScreen, empreintes SHA-256, confinement, codecs, limites connues), [Utiliser Utsushi](#utiliser-utsushi) et le [CHANGELOG](CHANGELOG.md).
 
 ## Objectifs
 
@@ -23,16 +23,17 @@ Précision du 2026-12-11 : « Pour Utsushi la priorité c'est pas l'accessibilit
 - [Méthode de travail](docs/METHODE.md) : comment le projet est conduit.
 - [Journal des changements](CHANGELOG.md).
 - [Politique de sécurité](SECURITY.md) : comment signaler une vulnérabilité en privé.
+- [Notice Windows](docs/PREVERSION-WINDOWS.md) : installateur et zip portable, vérification SHA-256, SmartScreen (binaire non signé), confinement, codecs et limites connues.
 
 ## Utiliser Utsushi
 
-Aucun installateur ni binaire publié : on construit depuis les sources (voir [Développement](#développement)), puis on lance `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
+Les versions Windows sont livrées sous deux formes non signées : l'installateur Inno Setup `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur sans droits administrateur, raccourci, entrée de désinstallation et associations proposées dans « Ouvrir avec ») et l'archive zip portable `utsushi-<version>-windows-x64.zip`. Les deux contiennent les mêmes quatre exécutables et `Nettoyer-Utsushi.ps1` ; `SHA256SUMS` est publié à côté avec les empreintes du zip, de l'installateur et des quatre exe. Vérifiez l'empreinte SHA-256 de chaque fichier téléchargé avec `SHA256SUMS` ; si elle diffère, ne lancez pas le fichier et signalez-le selon `SECURITY.md`. Voir [docs/PREVERSION-WINDOWS.md](docs/PREVERSION-WINDOWS.md) pour la vérification SHA-256, l'avertissement SmartScreen, l'installation, la désinstallation et l'autorisation du dossier ; on peut aussi construire depuis les sources (voir [Développement](#développement)), puis lancer `utsushi.exe`. Les images de cette page sont des captures de l'exécutable construit depuis `main`, avec une vidéo de synthèse (mires de couleur) générée par le dépôt : aucun fichier ni dossier personnel n'y figure.
 
 ```
 utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
 ```
 
-`--fullscreen` ouvre en plein écran (il l'emporte sur le réglage des préférences) ; `--new-window` est accepté mais sans effet dans cette version ; `--` signale que ce qui suit est un nom de fichier. Une ligne invalide affiche l'usage et sort avec le code 2, sans ouvrir de fenêtre. Sans fichier, la fenêtre s'ouvre vide ; on ouvre un fichier avec « Ouvrir » (`Ctrl+O`) ou en le glissant dans la fenêtre (non vérifié, voir plus bas).
+`--fullscreen` ouvre en plein écran (il l'emporte sur le réglage des préférences) ; `--new-window` démarre une instance indépendante ; `--` signale que ce qui suit est un nom de fichier. Une ligne invalide affiche l'usage et sort avec le code 2, sans ouvrir de fenêtre. Sans fichier, la fenêtre s'ouvre vide ; on ouvre un fichier avec « Ouvrir » (`Ctrl+O`) ou en le glissant dans la fenêtre (non vérifié, voir plus bas).
 
 ### La fenêtre
 
@@ -40,7 +41,7 @@ utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4]
 |---|---|
 | ![Fenêtre vide : Aucun fichier ouvert, bouton Ouvrir un fichier](docs/captures/lecteur-vide.png) | ![Écran vide avec la liste des fichiers récents](docs/captures/lecteur-recents.png) |
 
-L'écran vide dit le format lu (MP4 en H.264) et propose « Ouvrir un fichier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
+L'écran vide dit les formats lus (MP4 et AVI en H.264, MKV et MOV en H.264 et HEVC) et propose « Ouvrir un fichier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
 
 ![Lecture d'une vidéo, barre de commandes sous l'image](docs/captures/lecteur-lecture.png)
 
@@ -62,7 +63,7 @@ La barre du plein écran est une seconde fenêtre, au bas de l'écran : les deux
 
 ![Erreur lisible : Format non pris en charge](docs/captures/lecteur-erreur.png)
 
-Un fichier absent, refusé, d'un autre format (MKV, HEVC), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
+Un fichier absent, refusé, d'un autre format (WebM, DivX, AV1), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
 
 ### Raccourcis clavier
 
@@ -73,8 +74,8 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+O` | ouvrir un fichier |
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
-| Molette (verticale), `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD affiche la valeur ; non conservé d'un lancement à l'autre) |
-| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant (non conservé d'un lancement à l'autre) ; monter ou baisser le volume rétablit aussi le son |
+| Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, l'OSD et la barre affichent la valeur ; le volume est conservé d'un lancement à l'autre, écrit après un court délai ou à la fermeture). `↑` / `↓` seuls laissent les flèches au menu, à une liste ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
+| `M` | muet : coupe le son (OSD « Muet ») ou rétablit le volume d'avant ; le muet n'est jamais conservé d'un lancement à l'autre, le volume mémorisé reste celui d'avant la coupure ; monter ou baisser le volume rétablit aussi le son |
 | `Maj+Gauche`, `Maj+Droite` | reculer, avancer de 30 s |
 | `Ctrl+Maj+Gauche`, `Ctrl+Maj+Droite` | reculer, avancer de 5 min |
 | `Début`, `Fin` | début, fin de la vidéo |
@@ -91,7 +92,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+Maj+V` | vue minimale : la vidéo seule, sans barre ni ligne d'état (`Échap` pour en sortir) |
 | `Échap` | ferme, dans l'ordre : la boîte « Aller à un temps », le panneau des préférences, l'erreur, le plein écran, la vue minimale |
 
-Liste complète et contextes : [docs/INTERFACE.md](docs/INTERFACE.md). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
+Ce tableau rassemble les raccourcis principaux ; la référence complète (y compris image par image, boucles A-B, action de fin, indicateur de débit et contextes) se trouve dans [docs/INTERFACE.md](docs/INTERFACE.md#une-action-un-chemin-c39). La vue minimale garde la barre de titre de Windows ; une erreur y reste affichée avec un bouton pour la quitter.
 
 ### Préférences
 
@@ -121,11 +122,15 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
 
-À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 
 À la réouverture d'un fichier, la lecture reprend là où elle s'était arrêtée (si c'est à 5 s au moins du début et de la fin) et une note le dit. Pour ne rien garder : décocher la reprise ou les récents (cela **efface** leurs données), activer le **mode privé** (aucune écriture, pour la session), exclure un dossier, « Effacer l'historique... », « Réinitialiser les réglages... », ou supprimer le dossier `Utsushi`. La liste « Documents récents » de Windows n'est jamais alimentée par le dialogue d'ouverture d'Utsushi. Détail, bornes et limites : [docs/DONNEES-LOCALES.md](docs/DONNEES-LOCALES.md).
+
+### Nettoyer toutes les données
+
+Pour effacer aussi les profils AppContainer et les clés HKCU restantes, le zip portable et le dossier d'installation contiennent `Nettoyer-Utsushi.ps1` ; à la fin de la désinstallation, une case **décochée par défaut** propose de le lancer. Il lit le dossier local par le dossier connu Windows (pas par la variable `LOCALAPPDATA`), affiche d'abord la liste complète des cibles existantes (les douze fichiers possédés dans `%LOCALAPPDATA%\Utsushi`, les trois profils `utsushi.analyze`, `utsushi.decode` et `utsushi.audio`, et les seules clés/valeurs `Utsushi.Media.*`, `OpenWithProgids`, `RegisteredApplications` et `Capabilities` qui lui appartiennent), puis demande de taper `o` pour confirmer ; il revalide ensuite les cibles et les liens avant toute suppression. Sans confirmation, rien n'est retiré. Les fichiers et le dossier de données vide partent à la Corbeille quand elle est disponible sur le volume ; sinon le script dit que la suppression sera **définitive** et demande de taper `SUPPRIMER`, toute autre réponse annulant sans rien retirer. Un fichier étranger dans le dossier de données est signalé et conservé ; les clés partagées `.ext` et `UserChoice` ne sont jamais modifiées. Sans droits administrateur, sans réseau et sans journal. Le script n'étant pas signé, la commande passe `-ExecutionPolicy Bypass` pour ce seul processus : pour voir les cibles sans rien supprimer, `powershell -NoProfile -ExecutionPolicy Bypass -File .\Nettoyer-Utsushi.ps1 -WhatIf` ; pour lancer le nettoyage, la même commande sans `-WhatIf`.
 
 ### Ce qui n'est pas vérifié
 
@@ -138,16 +143,19 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | Crate | Rôle (sous-lot) |
 |---|---|
 | `utsushi-ipc` | contrats IPC versionnés (1.2) |
-| `utsushi-media` | processus de décodage, Media Foundation (1.4) |
+| `utsushi-process` | lancement, confinement AppContainer, job object et supervision des fils (1.3, D10) |
+| `utsushi-media` | processus de décodage vidéo `utsushi-decode`, Media Foundation (1.4) |
 | `utsushi-analyze` | processus d'analyse sans droits : sonde bornée et boucle IPC (1.5), binaire livré `utsushi-analyze-child` |
+| `utsushi-audio` | processus de décodage audio confiné `utsushi-audio` (lot son) |
 | `utsushi-render` | rendu wgpu, surface dédiée (1.6) |
 | `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes, anti-veille (1.7) ; langues `@tr` et `.po` fr et en, clavier (1.8) |
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture (1.7) |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture, fichiers récents, journal borné (1.9, partie stockage ; [documentation](docs/DONNEES-LOCALES.md)) |
+| `utsushi-fuzz` | harnais de fuzzing court en CI (non livré) |
 
-Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des trois processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+Contrôles : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, **recette du lot 1 en release** : lecture de 10 s, sockets des quatre processus, consommation C30 ; construction, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) fait les mêmes sous Windows, plus `cargo deny` sous Linux, et lance les essais de l'installeur, du script de nettoyage et de la chaîne de release (`scripts/tests/release.essai.ps1`, `UTSUSHI_ESSAI_INSTALLEUR=1` en local). Sur macOS (portage en cours, sous-lot M.0) : `scripts/verify.sh` et le job `macos` de la CI construisent l'espace de travail et passent les tests portables ; le lecteur lui-même reste Windows seulement. Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 
-Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les deux processus fils sont cherchés à côté de `utsushi.exe`). Lit un MP4 H.264 sans son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
+Fenêtre du lecteur (sous-lot 1.7) : voir [docs/INTERFACE.md](docs/INTERFACE.md). `cargo run -p utsushi-app -- [--fullscreen] [--] [fichier.mp4]` après `cargo build --workspace` (les trois processus fils sont cherchés à côté de `utsushi.exe`). Lit MP4 et AVI (H.264), MKV et MOV (H.264, HEVC) avec le son. **Instance unique** (sous-lot 2.2, [docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
 
 ## Identité visuelle
 
@@ -158,6 +166,24 @@ Direction « Sumi Prune » (choisie par l'utilisateur le 2026-12-11) : papier, e
 - **Thèmes** : `crates/utsushi-ui/themes/sombre.toml` et `clair.toml` (dix couleurs et cinq tailles, contrastes testés, voir [docs/INTERFACE.md](docs/INTERFACE.md)). Le violet n'est pas un jeton de thème : l'interface reste en indigo, le violet est celui du logo.
 - **Police** : pas de police embarquée (le rendu garde celle du système).
 
+## Contributions IA
+
+![Claude](https://img.shields.io/badge/Claude-orange) ![Gemini](https://img.shields.io/badge/Gemini-blue) ![ChatGPT / Codex](https://img.shields.io/badge/ChatGPT%20%2F%20Codex-green) ![Qwen](https://img.shields.io/badge/Qwen-purple) ![DeepSeek](https://img.shields.io/badge/DeepSeek-blueviolet)
+
+**Utsushi est conçu et dirigé par son auteur.** Conception, architecture, cadrage de chaque lot et de ses critères, choix de sécurité et de vie privée, arbitrages, validation et fusion sont des décisions humaines. L'intelligence artificielle aide à développer, mais le plus important est ce que l'auteur a en tête : c'est lui qui décide de ce qui est construit et pourquoi.
+
+L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où chacun a un rôle :
+
+| Famille de modèles | Rôle dans le projet |
+|---|---|
+| **Claude** (Anthropic : Opus, Sonnet, Fable) | développement, tests, documentation, relecture croisée |
+| **Gemini** (Google) | avis de conception et propositions (cadrage, traductions, fonctionnalités audio, partage GPU), relectures croisées et second avis sur le cadrage et le modèle de menace, pré-version Windows (PR n° 182) |
+| **ChatGPT / Codex** | relectures de code, revues de sécurité et second avis (ChatGPT/Sol) ; relectures du portage macOS (Codex, sous-lot M.0 fusionné, PR n° 172) |
+| **Qwen** (Alibaba) | relecture (revue de la PR n° 119, Qween-4-Max) |
+| **DeepSeek** (4.1 Flash) | documentation (badges de la section Contributions IA, PR n° 187) |
+
+Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
+
 ## Licence
 
-Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; aucune version n'est encore publiée.
+Utsushi est distribué sous licence **GPL-3.0-or-later** (décision du 2026-12-10, voir le [cadrage](docs/CADRAGE.md)). Le texte officiel se trouve dans [LICENSE](LICENSE). Le dépôt est public ; la première version publiée est `v0.1.0`.

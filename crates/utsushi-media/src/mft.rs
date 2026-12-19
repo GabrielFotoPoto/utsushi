@@ -15,7 +15,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use utsushi_ipc::{Codec, ErrorCode};
+use utsushi_ipc::{Codec, ErrorCode, PixelFormat};
 pub use utsushi_process::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
@@ -23,7 +23,7 @@ pub use utsushi_process::{
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -33,7 +33,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
     MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
 };
 use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
@@ -546,6 +546,15 @@ pub struct MftDescriptor {
     pub friendly_name: String,
 }
 
+/// Ce que le type de sortie d'une MFT declare de la couleur et de l'affichage (valeurs Media Foundation brutes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutputDeclared {
+    pub matrix: Option<u32>,
+    pub nominal_range: Option<u32>,
+    pub pixel_aspect_ratio: Option<u64>,
+    pub rotation: Option<u32>,
+}
+
 /// Énumère les décodeurs MFT enregistrés pour `codec` via `MFTEnumEx` sans les activer.
 pub fn enumerate_mft_descriptors(codec: Codec) -> Result<Vec<MftDescriptor>, Fail> {
     let subtype = match codec {
@@ -672,8 +681,13 @@ impl RawGpuFrame {
         unsafe { self.texture.GetDesc(&mut desc) };
         let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
             && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
-        let subresource_ok = u64::from(self.subresource) < u64::from(desc.ArraySize) * u64::from(desc.MipLevels.max(1));
-        if desc.Format != DXGI_FORMAT_NV12 || !inside {
+        let subresource_ok = crate::source::subresource_in_bounds(self.subresource, desc.ArraySize, desc.MipLevels);
+        let expected_dxgi = match pool.pixel_format {
+            PixelFormat::Nv12 => DXGI_FORMAT_NV12,
+            PixelFormat::P010 => DXGI_FORMAT_P010,
+            PixelFormat::Unknown => return Err(Fail::new(ErrorCode::UnsupportedProfile, "unknown pool format")),
+        };
+        if desc.Format != expected_dxgi || !inside {
             return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
         }
         if !subresource_ok {
@@ -782,13 +796,15 @@ impl Drop for MftInstance {
     }
 }
 
-/// Décodeur MFT D3D11 NV12 alimenté en paquets Annex B.
+/// Décodeur MFT D3D11 (NV12 ou P010) alimenté en paquets Annex B.
 pub struct MftDecoder {
     codec: Codec,
     instance: Option<MftInstance>,
     friendly_name: String,
     width: u32,
     height: u32,
+    pixel_format: PixelFormat,
+    expected_format: PixelFormat,
     pool: Pool,
     fence_val: u64,
     slot: usize,
@@ -796,9 +812,10 @@ pub struct MftDecoder {
 }
 
 impl MftDecoder {
-    /// Ouvre une MFT autorisée (liste blanche) en mode D3D11 DXVA NV12 et crée le pool de textures partagées.
+    /// Ouvre une MFT autorisée (liste blanche) en mode D3D11 DXVA et crée le pool de textures partagées.
     pub fn open(gpu: &Gpu, codec: Codec, width: u32, height: u32) -> Result<MftDecoder, Fail> {
-        Self::open_with_store_dir(gpu, codec, width, height, None)
+        let format = if codec == Codec::Hevc { PixelFormat::Unknown } else { PixelFormat::Nv12 };
+        Self::open_with_store_dir_and_format(gpu, codec, width, height, None, format)
     }
 
     /// Variante de [`MftDecoder::open`] acceptant le dossier d'installation de l'extension Store HEVC
@@ -810,20 +827,46 @@ impl MftDecoder {
         height: u32,
         hevc_store_dir: Option<&Path>,
     ) -> Result<MftDecoder, Fail> {
-        let (instance, out_w, out_h) = open_mft_instance(gpu, codec, width, height, hevc_store_dir)?;
+        Self::open_with_store_dir_and_format(gpu, codec, width, height, hevc_store_dir, PixelFormat::Nv12)
+    }
+
+    /// Ouvre la MFT avec le format de pixels attendu (`Nv12`, `P010`, ou `Unknown` pour négociation libre NV12/P010).
+    pub fn open_with_store_dir_and_format(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        hevc_store_dir: Option<&Path>,
+        expected_format: PixelFormat,
+    ) -> Result<MftDecoder, Fail> {
+        let (instance, out_w, out_h, negotiated) =
+            open_mft_instance(gpu, codec, width, height, hevc_store_dir, expected_format)?;
         let friendly_name = instance.friendly_name.clone();
-        let pool = gpu.create_pool(out_w, out_h, POOL_SLOTS)?;
+        // Si le flux est annonce P010 d'apres hvcC, le pool est cree directement en P010 meme si la MFT
+        // n'expose que NV12 avant le premier `MF_E_TRANSFORM_STREAM_CHANGE` (prouve au spike P010).
+        let pool_format = match expected_format {
+            PixelFormat::P010 => PixelFormat::P010,
+            PixelFormat::Nv12 => PixelFormat::Nv12,
+            PixelFormat::Unknown => negotiated,
+        };
+        let pool = gpu.create_pool_with_format(out_w, out_h, POOL_SLOTS, pool_format)?;
         Ok(MftDecoder {
             codec,
             instance: Some(instance),
             friendly_name,
             width: out_w,
             height: out_h,
+            pixel_format: pool_format,
+            expected_format,
             pool,
             fence_val: 0,
             slot: 0,
             hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         })
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
     }
 
     pub fn codec(&self) -> Codec {
@@ -858,6 +901,44 @@ impl MftDecoder {
         self.height
     }
 
+    /// Attributs de couleur et d'affichage declares par le type de sortie courant de la MFT (posés d'apres le SPS ou le
+    /// VUI) : ils priment sur ceux du type natif du conteneur, comme avec l'ancien lecteur qui decodait lui-meme.
+    pub fn output_declared(&self) -> OutputDeclared {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_PIXEL_ASPECT_RATIO, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX,
+        };
+        let Some(mft) = self.instance.as_ref().and_then(|i| i.mft().ok()) else {
+            return OutputDeclared::default();
+        };
+        // SAFETY : COM ; lecture seule du type de sortie courant.
+        unsafe {
+            let Ok(current) = mft.GetOutputCurrentType(0) else {
+                return OutputDeclared::default();
+            };
+            OutputDeclared {
+                matrix: current.GetUINT32(&MF_MT_YUV_MATRIX).ok(),
+                nominal_range: current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok(),
+                pixel_aspect_ratio: current.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok(),
+                rotation: current.GetUINT32(&MF_MT_VIDEO_ROTATION).ok(),
+            }
+        }
+    }
+
+    /// Zone affichee annoncee par le type de sortie courant de la MFT (`MF_MT_MINIMUM_DISPLAY_APERTURE`, posee d'apres le
+    /// SPS : 1080 lignes affichees sur 1088 codees), `None` si la MFT ne la declare pas.
+    pub fn output_display_aperture(&self) -> Option<crate::gpu::Region> {
+        let mft = self.instance.as_ref()?.mft().ok()?;
+        let mut area = [0u8; 16];
+        // SAFETY : COM ; lecture seule du type de sortie courant, tampon local de 16 octets (`MFVideoArea`).
+        unsafe {
+            let current = mft.GetOutputCurrentType(0).ok()?;
+            current
+                .GetBlob(&windows::Win32::Media::MediaFoundation::MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None)
+                .ok()?;
+        }
+        crate::source::parse_aperture(&area)
+    }
+
     pub fn pool(&self) -> &Pool {
         &self.pool
     }
@@ -883,13 +964,28 @@ impl MftDecoder {
                 }
                 // Détruit l'ancienne instance et vide les destructions différées D3D11 avant réactivation.
                 let old = self.instance.take();
-                let (new_instance, out_w, out_h) = if let Some(prev) = old {
+                let (new_instance, out_w, out_h, _negotiated) = if let Some(prev) = old {
                     let (source, friendly_name) = prev.shutdown_and_take_source();
                     gpu.flush();
-                    reactivate_and_configure_mft(gpu, self.codec, source, friendly_name, self.width, self.height)?
+                    reactivate_and_configure_mft(
+                        gpu,
+                        self.codec,
+                        source,
+                        friendly_name,
+                        self.width,
+                        self.height,
+                        self.expected_format,
+                    )?
                 } else {
                     gpu.flush();
-                    open_mft_instance(gpu, self.codec, self.width, self.height, self.hevc_store_dir.as_deref())?
+                    open_mft_instance(
+                        gpu,
+                        self.codec,
+                        self.width,
+                        self.height,
+                        self.hevc_store_dir.as_deref(),
+                        self.expected_format,
+                    )?
                 };
                 self.friendly_name = new_instance.friendly_name.clone();
                 if out_w != self.width || out_h != self.height {
@@ -898,7 +994,7 @@ impl MftDecoder {
                             return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed after seek"));
                         }
                     } else {
-                        self.pool = gpu.create_pool(out_w, out_h, POOL_SLOTS)?;
+                        self.pool = gpu.create_pool_with_format(out_w, out_h, POOL_SLOTS, self.pixel_format)?;
                         self.width = out_w;
                         self.height = out_h;
                     }
@@ -1083,21 +1179,29 @@ impl MftDecoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let (new_w, new_h) = {
+                    let (new_w, new_h, new_fmt) = {
                         let mft = self
                             .instance
                             .as_ref()
                             .ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mft missing"))?
                             .mft()?;
-                        unsafe { select_nv12_output(mft, self.width, self.height)? }
+                        unsafe { select_output_type(mft, self.expected_format, false, self.width, self.height)? }
                     };
-                    if new_w != self.width || new_h != self.height {
+                    if new_fmt != self.pixel_format {
+                        if !allow_resize {
+                            return Err(Fail::new(ErrorCode::UnsupportedProfile, "pixel format mismatch"));
+                        }
+                        self.pool = gpu.create_pool_with_format(new_w, new_h, POOL_SLOTS, new_fmt)?;
+                        self.pixel_format = new_fmt;
+                        self.width = new_w;
+                        self.height = new_h;
+                    } else if new_w != self.width || new_h != self.height {
                         if !allow_resize {
                             if new_w < self.width || new_h < self.height {
                                 return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed"));
                             }
                         } else {
-                            self.pool = gpu.create_pool(new_w, new_h, POOL_SLOTS)?;
+                            self.pool = gpu.create_pool_with_format(new_w, new_h, POOL_SLOTS, self.pixel_format)?;
                             self.width = new_w;
                             self.height = new_h;
                         }
@@ -1114,11 +1218,11 @@ impl MftDecoder {
         }
     }
 
-    /// Vérifie que la sortie est une texture GPU NV12 (`IMFDXGIBuffer`, sans retour CPU D2)
+    /// Vérifie que la sortie est une texture GPU au format attendu (`IMFDXGIBuffer`, sans retour CPU D2)
     /// et conserve `IMFSample` + `Arc<LoadedMftLibrary>` vivants dans `RawGpuFrame` jusqu'après la copie.
     unsafe fn verify_gpu_sample(&self, sample: IMFSample) -> Result<RawGpuFrame, Fail> {
         let module = self.instance.as_ref().map(MftInstance::module);
-        unsafe { verify_gpu_sample_dims(sample, self.width, self.height, module) }
+        unsafe { verify_gpu_sample_dims(sample, self.width, self.height, self.pixel_format, module) }
     }
 }
 
@@ -1126,6 +1230,7 @@ unsafe fn verify_gpu_sample_dims(
     sample: IMFSample,
     max_w: u32,
     max_h: u32,
+    expected_format: PixelFormat,
     module: Option<Arc<LoadedMftLibrary>>,
 ) -> Result<RawGpuFrame, Fail> {
     let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
@@ -1162,8 +1267,9 @@ unsafe fn verify_gpu_sample_dims(
 
     let mut desc = Default::default();
     unsafe { texture.GetDesc(&mut desc) };
-    if desc.Format != DXGI_FORMAT_NV12 {
-        return Err(Fail::new(ErrorCode::UnsupportedProfile, "non-NV12 output"));
+    let expected_dxgi = dxgi_format_of(expected_format)?;
+    if desc.Format != expected_dxgi {
+        return Err(Fail::new(ErrorCode::UnsupportedProfile, "unexpected output format"));
     }
 
     let copy_w = max_w.min(desc.Width);
@@ -1350,9 +1456,17 @@ where
     Err(Fail::new(ErrorCode::DecoderFailed, "mft selection failed"))
 }
 
+fn dxgi_format_of(pixel_format: PixelFormat) -> Result<DXGI_FORMAT, Fail> {
+    match pixel_format {
+        PixelFormat::Nv12 => Ok(DXGI_FORMAT_NV12),
+        PixelFormat::P010 => Ok(DXGI_FORMAT_P010),
+        PixelFormat::Unknown => Err(Fail::new(ErrorCode::UnsupportedProfile, "unknown output format")),
+    }
+}
+
 /// Ouvre directement le decodeur H.264 Microsoft depuis `System32\msmpeg2vdec.dll`
 /// sans `MFTEnumEx`, sans registre COM et sans `IMFActivate::ActivateObject`.
-fn open_direct_h264_mft(gpu: &Gpu, width: u32, height: u32) -> Result<(MftInstance, u32, u32), Fail> {
+fn open_direct_h264_mft(gpu: &Gpu, width: u32, height: u32) -> Result<(MftInstance, u32, u32, PixelFormat), Fail> {
     let canonical_path = resolve_system_h264_dll()?;
     // SAFETY : DLL systeme canonique validee (`FOLDERID_System` + `is_allowed_system_h264_dll`),
     // drapeau `LOAD_LIBRARY_SEARCH_SYSTEM32` ; la poignee est liberee par `Drop` apres `IMFTransform`.
@@ -1364,7 +1478,7 @@ fn open_direct_h264_mft(gpu: &Gpu, width: u32, height: u32) -> Result<(MftInstan
             source: MftActivationSource::DirectSystemH264Dll { module, module_path: canonical_path },
             friendly_name: ALLOWED_H264_MFT.to_owned(),
         };
-        attach_d3d11_and_configure(gpu, instance, MFVideoFormat_H264, width, height)
+        attach_d3d11_and_configure(gpu, instance, MFVideoFormat_H264, width, height, PixelFormat::Nv12)
     }
 }
 
@@ -1374,7 +1488,8 @@ unsafe fn attach_d3d11_and_configure(
     subtype: GUID,
     width: u32,
     height: u32,
-) -> Result<(MftInstance, u32, u32), Fail> {
+    expected_format: PixelFormat,
+) -> Result<(MftInstance, u32, u32, PixelFormat), Fail> {
     let mft_ref = instance.mft()?;
     let d3d11_aware = unsafe { mft_ref.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)) }
         .map(|v| v != 0)
@@ -1388,7 +1503,7 @@ unsafe fn attach_d3d11_and_configure(
         at: "SET_D3D_MANAGER",
         hresult: Some(e.code().0),
     })?;
-    unsafe { configure_mft_streams(instance, subtype, width, height) }
+    unsafe { configure_mft_streams(instance, subtype, width, height, expected_format) }
 }
 
 fn open_mft_instance(
@@ -1397,7 +1512,8 @@ fn open_mft_instance(
     width: u32,
     height: u32,
     hevc_store_dir: Option<&Path>,
-) -> Result<(MftInstance, u32, u32), Fail> {
+    expected_format: PixelFormat,
+) -> Result<(MftInstance, u32, u32, PixelFormat), Fail> {
     if codec == Codec::H264 {
         return open_direct_h264_mft(gpu, width, height);
     }
@@ -1459,7 +1575,7 @@ fn open_mft_instance(
             let instance = MftInstance { mft: Some(mft), source, friendly_name: friendly_name.to_owned() };
             // Si la configuration D3D11 ou des flux echoue, `instance` est liberee proprement
             // par `Drop` et `open_first_matching_mft` passe au candidat suivant.
-            attach_d3d11_and_configure(gpu, instance, subtype, width, height)
+            attach_d3d11_and_configure(gpu, instance, subtype, width, height, expected_format)
         })
     }
 }
@@ -1471,7 +1587,8 @@ fn reactivate_and_configure_mft(
     friendly_name: String,
     width: u32,
     height: u32,
-) -> Result<(MftInstance, u32, u32), Fail> {
+    expected_format: PixelFormat,
+) -> Result<(MftInstance, u32, u32, PixelFormat), Fail> {
     let subtype = match codec {
         Codec::H264 => MFVideoFormat_H264,
         Codec::Hevc => MFVideoFormat_HEVC,
@@ -1488,7 +1605,14 @@ fn reactivate_and_configure_mft(
                 instantiate_mft_from_appx_module(module.0, module_path, install_dir, activatable_class_id)?
             }
         };
-        attach_d3d11_and_configure(gpu, MftInstance { mft: Some(mft), source, friendly_name }, subtype, width, height)
+        attach_d3d11_and_configure(
+            gpu,
+            MftInstance { mft: Some(mft), source, friendly_name },
+            subtype,
+            width,
+            height,
+            expected_format,
+        )
     }
 }
 
@@ -1497,7 +1621,8 @@ unsafe fn configure_mft_streams(
     subtype: GUID,
     width: u32,
     height: u32,
-) -> Result<(MftInstance, u32, u32), Fail> {
+    expected_format: PixelFormat,
+) -> Result<(MftInstance, u32, u32, PixelFormat), Fail> {
     // SAFETY : configuration COM/MF sur une instance active.
     unsafe {
         let mft = instance.mft()?;
@@ -1528,7 +1653,7 @@ unsafe fn configure_mft_streams(
             hresult: Some(e.code().0),
         })?;
 
-        let (out_w, out_h) = select_nv12_output(mft, width, height)?;
+        let (out_w, out_h, negotiated) = select_output_type(mft, expected_format, true, width, height)?;
 
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| Fail {
             code: ErrorCode::DecoderFailed,
@@ -1541,33 +1666,64 @@ unsafe fn configure_mft_streams(
             hresult: Some(e.code().0),
         })?;
 
-        Ok((instance, out_w, out_h))
+        Ok((instance, out_w, out_h, negotiated))
     }
 }
 
-unsafe fn select_nv12_output(mft: &IMFTransform, fallback_w: u32, fallback_h: u32) -> Result<(u32, u32), Fail> {
+unsafe fn select_output_type(
+    mft: &IMFTransform,
+    expected_format: PixelFormat,
+    allow_nv12_bootstrap: bool,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Result<(u32, u32, PixelFormat), Fail> {
+    let mut nv12: Option<IMFMediaType> = None;
+    let mut p010: Option<IMFMediaType> = None;
     let mut idx = 0u32;
-    loop {
-        let media_type = match unsafe { mft.GetOutputAvailableType(0, idx) } {
-            Ok(t) => t,
-            Err(_) => return Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type")),
-        };
+    while let Ok(media_type) = unsafe { mft.GetOutputAvailableType(0, idx) } {
         let subtype: GUID = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default() };
-        if subtype == MFVideoFormat_NV12 {
-            unsafe {
-                mft.SetOutputType(0, &media_type, 0).map_err(|e| Fail {
-                    code: ErrorCode::UnsupportedProfile,
-                    at: "SetOutputType NV12",
-                    hresult: Some(e.code().0),
-                })?;
-            }
-            let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
-            let w = (packed >> 32) as u32;
-            let h = (packed & 0xFFFF_FFFF) as u32;
-            return Ok((if w > 0 { w } else { fallback_w }, if h > 0 { h } else { fallback_h }));
+        if subtype == MFVideoFormat_NV12 && nv12.is_none() {
+            nv12 = Some(media_type);
+        } else if subtype == MFVideoFormat_P010 && p010.is_none() {
+            p010 = Some(media_type);
         }
         idx += 1;
     }
+    let (media_type, chosen_fmt) = match expected_format {
+        PixelFormat::Nv12 => {
+            (nv12.ok_or_else(|| Fail::new(ErrorCode::UnsupportedProfile, "no NV12 output type"))?, PixelFormat::Nv12)
+        }
+        PixelFormat::P010 => {
+            if let Some(mt) = p010 {
+                (mt, PixelFormat::P010)
+            } else if allow_nv12_bootstrap && let Some(mt) = nv12 {
+                // `HEVCVideoExtension` ne liste que NV12 avant le premier `STREAM_CHANGE` sur un flux Main 10.
+                (mt, PixelFormat::Nv12)
+            } else {
+                return Err(Fail::new(ErrorCode::UnsupportedProfile, "no P010 output type"));
+            }
+        }
+        PixelFormat::Unknown => {
+            if let Some(mt) = nv12 {
+                (mt, PixelFormat::Nv12)
+            } else if let Some(mt) = p010 {
+                (mt, PixelFormat::P010)
+            } else {
+                return Err(Fail::new(ErrorCode::UnsupportedProfile, "no NV12 or P010 output type"));
+            }
+        }
+    };
+    unsafe {
+        mft.SetOutputType(0, &media_type, 0).map_err(|e| Fail {
+            code: ErrorCode::UnsupportedProfile,
+            at: if chosen_fmt == PixelFormat::P010 { "SetOutputType P010" } else { "SetOutputType NV12" },
+            hresult: Some(e.code().0),
+        })?;
+    }
+    let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
+    let w = (packed >> 32) as u32;
+    let h = (packed & 0xFFFF_FFFF) as u32;
+    Ok((if w > 0 { w } else { fallback_w }, if h > 0 { h } else { fallback_h }, chosen_fmt))
 }
 
 unsafe fn read_mft_identity(act: &IMFActivate, friendly_name: &str) -> MftIdentity {
@@ -1901,7 +2057,8 @@ mod tests {
             assert_eq!(Arc::strong_count(&lib), 1);
 
             let before = refcount(&sample_probe);
-            let frame = verify_gpu_sample_dims(sample, 16, 16, Some(Arc::clone(&lib))).expect("verify_gpu_sample_dims");
+            let frame = verify_gpu_sample_dims(sample, 16, 16, PixelFormat::Nv12, Some(Arc::clone(&lib)))
+                .expect("verify_gpu_sample_dims");
             assert_eq!(frame.pts_us, 12_345);
             assert_eq!(Arc::strong_count(&lib), 2, "RawGpuFrame doit partager l'Arc<LoadedMftLibrary>");
             let during = refcount(&sample_probe);

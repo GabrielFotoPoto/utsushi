@@ -55,10 +55,14 @@ pub enum ErrorKind {
     UnsupportedChroma,
     /// Le processus audio confiné s'est arrêté ou a échoué pendant la lecture : la vidéo continue sans son (S.3).
     AudioStopped,
+    /// Le dossier ouvert ne contient aucun fichier vidéo lisible par cette version (S.7 vidéo).
+    FolderEmpty,
+    /// Le dossier ouvert est sur un partage réseau UNC, refusé par sécurité (CS23, C18).
+    FolderNetworkRefused,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 24] = [
+    pub const ALL: [ErrorKind; 26] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -83,6 +87,8 @@ impl ErrorKind {
         ErrorKind::UnsupportedBitDepth,
         ErrorKind::UnsupportedChroma,
         ErrorKind::AudioStopped,
+        ErrorKind::FolderEmpty,
+        ErrorKind::FolderNetworkRefused,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -113,6 +119,8 @@ impl ErrorKind {
             ErrorKind::UnsupportedBitDepth => "unsupported-bit-depth",
             ErrorKind::UnsupportedChroma => "unsupported-chroma",
             ErrorKind::AudioStopped => "audio-stopped",
+            ErrorKind::FolderEmpty => "folder-empty",
+            ErrorKind::FolderNetworkRefused => "folder-network-refused",
         }
     }
 
@@ -189,8 +197,8 @@ impl ErrorKind {
                 "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre.",
             ),
             ErrorKind::SandboxFolderUnreadable => (
-                "Confinement impossible depuis ce dossier",
-                "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier.",
+                "Utsushi ne peut pas démarrer depuis ce dossier",
+                "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files.",
             ),
             ErrorKind::UnsupportedAudioAc3 => (
                 "Format audio non pris en charge (AC-3 et E-AC-3)",
@@ -211,6 +219,13 @@ impl ErrorKind {
             ErrorKind::AudioStopped => (
                 "Le son s'est arrêté",
                 "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son.",
+            ),
+            ErrorKind::FolderEmpty => {
+                ("Dossier sans fichier lisible", "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire.")
+            }
+            ErrorKind::FolderNetworkRefused => (
+                "Dossier réseau refusé",
+                "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local.",
             ),
         }
     }

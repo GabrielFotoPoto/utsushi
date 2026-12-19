@@ -1,9 +1,10 @@
 # Audit des dependances de l'espace de travail (cargo deny check).
-# Windows d'abord (docs/CADRAGE.md) : seule la cible Windows est analysee.
+# Windows d'abord (docs/CADRAGE.md), puis macOS Apple Silicon (portage, sous-lot M.0) : les deux cibles sont analysees,
+# pour que les dependances propres a macOS (objc2, core-foundation...) passent aussi par le controle des licences.
 # Les spikes (spikes/*) ont chacun leur propre deny.toml.
 [graph]
 all-features = true
-targets = ["x86_64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [advisories]
 version = 2

@@ -146,7 +146,7 @@ impl std::fmt::Display for SpawnError {
             }
             SpawnError::ExecutableUnreadableByAppContainer => write!(
                 f,
-                "le dossier de l'application n'est pas lisible par le confinement Windows : installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible"
+                "le dossier de l'application n'est pas lisible par le confinement Windows : autorisez ce dossier depuis Utsushi ou déplacez-le dans Program Files"
             ),
             SpawnError::ExecutableAccessCheckFailed { .. } => {
                 write!(f, "impossible de vérifier les droits de l'exécutable pour le confinement Windows")

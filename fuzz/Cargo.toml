@@ -12,7 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-utsushi-fuzz = { path = "../crates/utsushi-fuzz", version = "0.0.0" }
+utsushi-fuzz = { path = "../crates/utsushi-fuzz", version = "0.2.0-rc.2" }
 
 [[bin]]
 name = "probe"
@@ -66,6 +66,13 @@ bench = false
 [[bin]]
 name = "sps"
 path = "fuzz_targets/sps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hvcc"
+path = "fuzz_targets/hvcc.rs"
 test = false
 doc = false
 bench = false

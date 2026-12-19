@@ -3,6 +3,7 @@
 //! - CF6-3 : AVI corrompu/tronque -> erreur typee, 0 plantage, 0 fuite.
 //! - CF6-4 : AVI DivX/Xvid (MPEG-4 Part 2) -> `UnsupportedFormat`, sans MFT tierce ni DirectShow.
 //! - CF6-5 : liste blanche MFT sur `IMFSourceReader`.
+#![cfg(windows)]
 
 mod commun;
 
@@ -334,12 +335,19 @@ fn cf6_1_cf6_5_given_h264_avi_when_decoded_in_confined_child_then_gpu_frames_see
         }
         assert!(count >= 30, "trop peu d'images decodees dans l'AVI : {count}");
 
-        // Seek precis a 1 s / 0.5 s + verification de zero fuite de poignees dans le fils confine.
-        // Echauffement sur les 2 premiers cycles (cycle 0 reouvre apres EOS, cycle 1 exerce le premier
-        // seek_in_place), puis mesure stricte `after <= before` sur 6 seeks consecutifs.
+        // Seek precis a 1 s / 0.5 s + verification de l'absence de fuite de poignees dans le fils confine.
+        // Echauffement sur 5 cycles (cycle 0 reouvre apres EOS, cycles 1..5 chauffent `seek_in_place`),
+        // puis 40 seeks mesures avec budget fixe (+8, meme principe que `SEEK_HANDLE_BUDGET` dans
+        // `decodage.rs`) pour absorber les allocations paresseuses uniques du threadpool Windows
+        // (`Semaphore`, `Timer`, `WaitCompletionPacket` dans `utsushi-decode`) tout en rejetant toute
+        // fuite lineaire par seek (+1/seek donnerait >= +40 > 8).
+        const WARMUP_SEEKS: u32 = 5;
+        const MEASURED_SEEKS: u32 = 40;
+        const AVI_SEEK_HANDLE_BUDGET: u32 = 8;
+
         let child_pid = player.child.pid();
         let mut handles_before = 0u32;
-        for (cycle, epoch_target) in (0..8u32).zip(2u32..) {
+        for (cycle, epoch_target) in (0..(WARMUP_SEEKS + MEASURED_SEEKS)).zip(2u32..) {
             let target_us = if cycle % 2 == 0 { 1_000_000 } else { 500_000 };
             player.seek(target_us).expect("seek AVI");
             let mut seek_pts = None;
@@ -358,22 +366,22 @@ fn cf6_1_cf6_5_given_h264_avi_when_decoded_in_confined_child_then_gpu_frames_see
             }
             let pts = seek_pts.expect("image attendue apres Seek AVI");
             assert!(pts >= target_us, "PTS apres seek precis doit etre >= {target_us} : {pts}");
-            if cycle == 1 {
+            if cycle == WARMUP_SEEKS - 1 {
                 handles_before = ProcessStats::of(child_pid).handles;
             }
         }
-        // Laisser jusqu'a 200 ms au nettoyage asynchrone WDDM/DXVA des poignees transitoires (comme CF2a-3).
+        // Laisser jusqu'a 200 ms au nettoyage asynchrone WDDM/DXVA des poignees transitoires.
         let mut handles_after = ProcessStats::of(child_pid).handles;
         for _ in 0..20 {
-            if handles_after <= handles_before {
+            if handles_after <= handles_before + AVI_SEEK_HANDLE_BUDGET {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
             handles_after = ProcessStats::of(child_pid).handles;
         }
         assert!(
-            handles_after <= handles_before,
-            "fuite de poignees dans utsushi-decode sur seeks AVI : debut={handles_before}, fin={handles_after}"
+            handles_after <= handles_before + AVI_SEEK_HANDLE_BUDGET,
+            "fuite de poignees dans utsushi-decode sur {MEASURED_SEEKS} seeks AVI : debut={handles_before}, fin={handles_after}, budget=+{AVI_SEEK_HANDLE_BUDGET}"
         );
     }
     let _ = fs::remove_file(&avi_path);
@@ -542,7 +550,7 @@ fn cf6_5_given_local_priority_fake_h264_mft_when_opening_avi_then_never_activate
         }
     }
     assert!(decoded >= 5, "la lecture AVI doit reussir malgre la MFT locale (decoded={decoded})");
-    assert!(source.seek_in_place(&gpu, 500_000).expect("seek_in_place AVI"));
+    source.seek_in_place(&gpu, 500_000).expect("seek_in_place AVI");
     assert_eq!(
         activations.load(Ordering::SeqCst),
         0,

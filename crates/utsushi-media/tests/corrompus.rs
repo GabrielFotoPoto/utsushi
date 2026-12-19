@@ -4,6 +4,7 @@
 //!
 //! Le décodeur ouvre ses fichiers par poignée avec le vrai Media Foundation : ces tests exigent donc un GPU et sont
 //! locaux (`scripts/verify.ps1`). Le principal (ce test) ne lit jamais le fichier : il n'ouvre que la poignée.
+#![cfg(windows)]
 
 mod commun;
 

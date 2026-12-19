@@ -4,6 +4,7 @@
 //!
 //! Le principal est ici un simple `std::process::Command` (tubes standard) : les politiques d'atténuation du
 //! superviseur sont éprouvées par les tests de `decodage.rs`.
+#![cfg(windows)]
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};

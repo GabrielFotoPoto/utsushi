@@ -557,11 +557,32 @@ msgid "Lecture vidéo"
 msgstr "Video playback"
 
 
-msgid "Confinement impossible depuis ce dossier"
-msgstr "Sandboxing unavailable from this folder"
+msgid "Utsushi ne peut pas démarrer depuis ce dossier"
+msgstr "Utsushi cannot start from this folder"
 
-msgid "Le dossier qui contient Utsushi n'est pas lisible par le confinement de sécurité Windows. Installez Utsushi via l'installateur ou déplacez le dossier dans un emplacement lisible, puis rouvrez le fichier."
-msgstr "The folder containing Utsushi cannot be read by the Windows security sandbox. Install Utsushi with the installer or move the folder to a readable location, then reopen the file."
+msgid "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."
+msgstr "Windows prevents Utsushi's isolated modules from starting in this folder. Click \"Authorize this folder\" to update the permissions of Utsushi's executables, or move the folder to Program Files."
+
+msgid "Autoriser ce dossier"
+msgstr "Authorize this folder"
+
+msgid "Cet emplacement ne peut pas être autorisé automatiquement (lien, lecteur réseau, dossier système ou dossier non empaqueté). Déplacez le paquet Utsushi dans un dossier local ordinaire."
+msgstr "This location cannot be authorized automatically (link, network drive, system folder, or non-packaged folder). Move the Utsushi package to a regular local folder."
+
+msgid "Impossible d'autoriser ce dossier : l'exécutable {} est manquant ou non conforme. Réextrayez le paquet complet."
+msgstr "Cannot authorize this folder: the executable {} is missing or invalid. Re-extract the complete package."
+
+msgid "Droits insuffisants pour modifier {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files ou consultez la notice de pré-version."
+msgstr "Insufficient permissions to update {}. Previous permissions were restored: move Utsushi to Program Files or see the pre-release guide."
+
+msgid "Après modification, {} reste illisible par le confinement. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "After updating permissions, {} is still unreadable by the sandbox. Previous permissions were restored: move Utsushi to Program Files."
+
+msgid "Échec de la modification sur {} et de la restauration des droits sur {}. Vérifiez les autorisations manuellement ou déplacez Utsushi dans Program Files."
+msgstr "Failed to update permissions on {} and to restore permissions on {}. Check permissions manually or move Utsushi to Program Files."
+
+msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
+msgstr "System error while repairing {}. Previous permissions were restored: move Utsushi to Program Files."
 
 msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
 msgstr "Unsupported audio format (AC-3 and E-AC-3)"
@@ -592,3 +613,84 @@ msgstr "Audio stopped"
 
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "The audio decoding module stopped unexpectedly. Video playback continues without sound."
+
+msgid "Ouvrir un dossier"
+msgstr "Open a folder"
+
+msgid "Ouvrir un autre dossier"
+msgstr "Open another folder"
+
+msgid "Dossier sans fichier lisible"
+msgstr "Folder has no playable files"
+
+msgid "Dossier réseau refusé"
+msgstr "Network folder refused"
+
+msgid "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+msgstr "This folder contains no video files that the player can read."
+
+msgid "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+msgstr "For security reasons, Utsushi does not open network folders. Copy the files to a local drive."
+
+msgid "Liste"
+msgstr "Playlist"
+
+msgid "Liste de lecture"
+msgstr "Playlist"
+
+msgid "Fermer la liste de lecture"
+msgstr "Close playlist"
+
+msgid "En cours"
+msgstr "Playing"
+
+msgid "Illisible"
+msgstr "Unreadable"
+
+msgid "Rien n'est enregistré sur le disque."
+msgstr "Nothing is saved to disk."
+
+msgid "Liste limitée aux 10 000 premières entrées."
+msgstr "Playlist capped at the first 10,000 entries."
+
+msgid "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+msgstr "Auto-advance stopped after 5 unreadable files in a row."
+
+msgid "Ouvrir un dossier comme liste de lecture"
+msgstr "Open a folder as a playlist"
+
+msgid "Dossier : {} - {} fichier, ordre naturel"
+msgstr "Folder: {} - {} file, natural order"
+
+msgid "Dossier : {} - {} fichiers, ordre naturel"
+msgstr "Folder: {} - {} files, natural order"
+
+msgid "Entrée {} sur {}."
+msgstr "Item {} of {}."
+
+msgid "1 fichier ignoré (format non pris en charge)."
+msgstr "1 file ignored (unsupported format)."
+
+msgid "{} fichiers ignorés (format non pris en charge)."
+msgstr "{} files ignored (unsupported format)."
+
+msgid "1 fichier avant"
+msgstr "1 file before"
+
+msgid "{} fichiers avant"
+msgstr "{} files before"
+
+msgid "1 fichier après"
+msgstr "1 file after"
+
+msgid "{} fichiers après"
+msgstr "{} files after"
+
+msgid "Focus : ligne {}."
+msgstr "Focus: row {}."
+
+msgid "1 fichier a été ignoré (format non pris en charge)."
+msgstr "1 file was ignored (unsupported format)."
+
+msgid "{} fichiers ont été ignorés (format non pris en charge)."
+msgstr "{} files were ignored (unsupported format)."

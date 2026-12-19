@@ -5,15 +5,21 @@
 //! (LUID inconnu, protocole, poignée invalide : fichier `protocole.rs`) tournent en CI.
 //!
 //! Les vidéos sont générées (encodeur de Media Foundation) ; aucun fichier du dépôt, aucun média réel.
+#![cfg(windows)]
 
 mod commun;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use commun::{Outcome, Player, ProcessStats, Step, WAIT, default_luid, run_to_outcome, video};
 use utsushi_ipc::{ColorMatrix, Message, SeekMode};
 use utsushi_media::synth::{Matrix, Spec, VideoCodec};
 use utsushi_process::{Event, Timeouts};
+
+/// Sérialise les deux tests de 1 000 seeks (mesure mémoire privée et poignées) et les isole chacun
+/// dans un sous-processus neuf à un seul thread (`--test-threads=1`) pour éviter la contention GPU/VRAM (#180).
+static SEEK_1000_LOCK: Mutex<()> = Mutex::new(());
 
 fn quick() -> Timeouts {
     Timeouts {
@@ -223,6 +229,12 @@ fn report(label: &str, run: &SeekRun) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat() {
+    if commun::run_isolated_if_parent(
+        &SEEK_1000_LOCK,
+        "given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_flat",
+    ) {
+        return;
+    }
     let run = seek_many(Spec::new(VideoCodec::H264, 1920, 1080, 60, 600), 1000);
     report("H.264 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;
@@ -242,6 +254,12 @@ fn given_1000_seeks_on_h264_when_memory_and_handles_are_measured_then_they_stay_
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped() {
+    if commun::run_isolated_if_parent(
+        &SEEK_1000_LOCK,
+        "given_1000_seeks_on_hevc_when_memory_is_measured_then_it_stays_flat_and_handles_are_capped",
+    ) {
+        return;
+    }
     let run = seek_many(Spec::new(VideoCodec::Hevc, 1920, 1080, 60, 600), 1000);
     report("HEVC 1080p60", &run);
     let last = run.samples.last().expect("mesure finale").1;

@@ -146,7 +146,7 @@ pub(crate) fn combine_dacl_checks(
     }
 }
 
-fn check_dacl_for_sid(dacl: *const ACL, sid: PSID) -> Result<bool, u32> {
+pub(crate) fn check_dacl_for_sid(dacl: *const ACL, sid: PSID) -> Result<bool, u32> {
     let trustee = TRUSTEE_W {
         TrusteeForm: TRUSTEE_IS_SID,
         TrusteeType: TRUSTEE_IS_UNKNOWN,
