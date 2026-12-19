@@ -145,6 +145,43 @@ pub fn make_video_track_entry(spec: &SynthVideoTrack<'_>) -> Vec<u8> {
     ebml_elem(0xAE, &body)
 }
 
+/// Options d'une piste audio synthétique ; un champ à `None` n'est pas écrit.
+pub struct SynthAudioTrack<'a> {
+    pub track_num: u64,
+    pub codec_id: &'a str,
+    pub language: Option<&'a [u8]>,
+    pub name: Option<&'a [u8]>,
+    pub flag_default: Option<u64>,
+    pub channels: Option<u64>,
+    pub sampling_frequency: Option<f64>,
+}
+
+/// Construit un élément `TrackEntry` audio.
+pub fn make_audio_track_entry(spec: &SynthAudioTrack<'_>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&ebml_uint(0xD7, spec.track_num));
+    body.extend_from_slice(&ebml_uint(0x83, 2)); // TrackType = audio
+    body.extend_from_slice(&ebml_elem(0x86, spec.codec_id.as_bytes()));
+    if let Some(language) = spec.language {
+        body.extend_from_slice(&ebml_elem(0x22_B59C, language));
+    }
+    if let Some(name) = spec.name {
+        body.extend_from_slice(&ebml_elem(0x536E, name));
+    }
+    if let Some(flag) = spec.flag_default {
+        body.extend_from_slice(&ebml_uint(0x88, flag));
+    }
+    let mut audio = Vec::new();
+    if let Some(frequency) = spec.sampling_frequency {
+        audio.extend_from_slice(&ebml_f64(0xB5, frequency));
+    }
+    if let Some(channels) = spec.channels {
+        audio.extend_from_slice(&ebml_uint(0x9F, channels));
+    }
+    body.extend_from_slice(&ebml_elem(0xE1, &audio));
+    ebml_elem(0xAE, &body)
+}
+
 /// Construit un `ContentEncodings` avec un seul `ContentEncoding` (`header stripping`).
 pub fn make_header_strip_encoding(prefix: &[u8]) -> Vec<u8> {
     let mut comp = Vec::new();

@@ -7,7 +7,10 @@
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
-use utsushi_ipc::limits::{MAX_DIMENSION, MAX_POSITION_US, MAX_TRACKS};
+use utsushi_ipc::limits::{
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_DIMENSION, MAX_POSITION_US, MAX_TITLE_LEN, MAX_TRACKS,
+    MIN_AUDIO_SAMPLE_RATE,
+};
 use utsushi_ipc::{Codec, ColorMatrix, Rotation, Title, TrackInfo, TrackKind};
 
 use super::{DemuxError, DemuxPacket, VideoTrackConfig};
@@ -37,6 +40,12 @@ const ID_TRACK_NUMBER: u32 = 0xD7;
 const ID_TRACK_TYPE: u32 = 0x83;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_FLAG_DEFAULT: u32 = 0x88;
+const ID_LANGUAGE: u32 = 0x22_B59C;
+const ID_NAME: u32 = 0x536E;
+const ID_AUDIO: u32 = 0xE1;
+const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
+const ID_CHANNELS: u32 = 0x9F;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
@@ -73,6 +82,10 @@ const TRACK_TYPE_SUBTITLE: u64 = 17;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_DOC_TYPE_BYTES: usize = 64;
 const MAX_CODEC_ID_BYTES: usize = 64;
+/// Octets lus d'un nom de piste : assez pour 64 octets de titre assaini, le reste est sauté (jamais un refus).
+const MAX_TRACK_NAME_READ: u64 = (MAX_TITLE_LEN * 4) as u64;
+/// Octets lus d'un code de langue ; un code plus long n'est pas de l'ISO 639-2.
+const MAX_LANGUAGE_READ: u64 = 16;
 
 #[derive(Debug, Clone, Copy)]
 struct RawCue {
@@ -1219,6 +1232,10 @@ fn parse_track_entry<R: Read + Seek>(
     let mut height: u32 = 0;
     let mut header_strip: Vec<u8> = Vec::new();
     let mut has_encoding_error: Option<DemuxError> = None;
+    let mut language: Option<[u8; 3]> = None;
+    let mut name = Title::default();
+    let mut flag_default: u64 = 1;
+    let mut audio = AudioSettings::default();
 
     while cursor.pos < end {
         tick_budget(budget)?;
@@ -1248,6 +1265,26 @@ fn parse_track_entry<R: Read + Seek>(
             ID_CODEC_PRIVATE => {
                 codec_private = cursor.read_bytes_bounded(elem_end - cursor.pos, MAX_CODEC_PRIVATE_BYTES, elem_end)?;
             }
+            ID_FLAG_DEFAULT if elem_end - cursor.pos <= 8 => {
+                let len = elem_end - cursor.pos;
+                flag_default = if len == 0 { 1 } else { cursor.read_uint(len, elem_end)? };
+            }
+            ID_LANGUAGE => {
+                let len = (elem_end - cursor.pos).min(MAX_LANGUAGE_READ);
+                let raw = cursor.read_bytes_bounded(len, MAX_LANGUAGE_READ as usize, elem_end)?;
+                language = language_of(&raw);
+            }
+            ID_NAME => {
+                let len = (elem_end - cursor.pos).min(MAX_TRACK_NAME_READ);
+                let raw = cursor.read_bytes_bounded(len, MAX_TRACK_NAME_READ as usize, elem_end)?;
+                let text = String::from_utf8_lossy(&raw);
+                name = Title::sanitized(text.trim_end_matches('\0'));
+            }
+            ID_AUDIO => match parse_audio_settings(cursor, elem_end, budget) {
+                Ok(settings) => audio = settings,
+                Err(error @ (DemuxError::Io(_) | DemuxError::LimitExceeded)) => return Err(error),
+                Err(_) => audio = AudioSettings::default(),
+            },
             ID_VIDEO => {
                 let (w, h) = parse_video_settings(cursor, elem_end, budget)?;
                 width = w;
@@ -1271,7 +1308,13 @@ fn parse_track_entry<R: Read + Seek>(
         Some(TRACK_TYPE_SUBTITLE) => TrackKind::Subtitle,
         _ => TrackKind::Other,
     };
-    let track_info = TrackInfo::basic(kind, None, Title::sanitized(""));
+    let mut track_info = TrackInfo::basic(kind, language, name);
+    track_info.default = flag_default != 0;
+    if kind == TrackKind::Audio {
+        track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
+        track_info.channels = audio.channels;
+        track_info.sample_rate = audio.sample_rate;
+    }
     if track_type != Some(TRACK_TYPE_VIDEO) {
         return Ok((track_info, None));
     }
@@ -1304,6 +1347,69 @@ fn parse_track_entry<R: Read + Seek>(
             header_strip,
         }),
     ))
+}
+
+/// Canaux et fréquence d'une piste audio, `0` quand le fichier ne les dit pas ou hors des bornes du contrat.
+#[derive(Default)]
+struct AudioSettings {
+    channels: u8,
+    sample_rate: u32,
+}
+
+/// Élément `Audio` : seules les valeurs plausibles sont retenues ; une valeur absurde est « inconnue ».
+/// L'appelant tolère une structure abîmée (métadonnées inconnues), sauf erreur d'E/S ou budget.
+fn parse_audio_settings<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<AudioSettings, DemuxError> {
+    let mut settings = AudioSettings::default();
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        let len = elem_end - cursor.pos;
+        match id {
+            ID_CHANNELS if len <= 8 => {
+                let channels = cursor.read_uint(len, elem_end)?;
+                settings.channels =
+                    u8::try_from(channels).ok().filter(|c| (1..=MAX_AUDIO_CHANNELS).contains(c)).unwrap_or(0);
+            }
+            ID_SAMPLING_FREQUENCY if len == 4 || len == 8 => {
+                let hertz = cursor.read_float(len, elem_end)?;
+                let plausible = hertz.is_finite()
+                    && hertz >= f64::from(MIN_AUDIO_SAMPLE_RATE)
+                    && hertz <= f64::from(MAX_AUDIO_SAMPLE_RATE);
+                settings.sample_rate = if plausible { hertz.round() as u32 } else { 0 };
+            }
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(settings)
+}
+
+/// Code de langue Matroska : trois lettres minuscules ASCII (ISO 639-2), `und` exclu. Tout le reste : aucune langue.
+fn language_of(raw: &[u8]) -> Option<[u8; 3]> {
+    let trimmed: Vec<u8> = raw.iter().copied().take_while(|&b| b != 0).collect();
+    let code: [u8; 3] = trimmed.as_slice().try_into().ok()?;
+    (code.iter().all(u8::is_ascii_lowercase) && code != *b"und").then_some(code)
+}
+
+/// Codec d'une piste audio d'après son `CodecID` ; DTS, TrueHD et tout autre : `Unknown`.
+fn audio_codec_of(codec_id: &[u8]) -> Codec {
+    match codec_id {
+        id if id.starts_with(b"A_AAC") => Codec::Aac,
+        b"A_FLAC" => Codec::Flac,
+        b"A_VORBIS" => Codec::Vorbis,
+        b"A_OPUS" => Codec::Opus,
+        b"A_MPEG/L3" => Codec::Mp3,
+        b"A_AC3" => Codec::Ac3,
+        b"A_EAC3" => Codec::Eac3,
+        b"A_ALAC" => Codec::Alac,
+        id if id.starts_with(b"A_PCM/") => Codec::Pcm,
+        _ => Codec::Unknown,
+    }
 }
 
 fn parse_video_settings<R: Read + Seek>(

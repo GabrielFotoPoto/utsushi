@@ -22,8 +22,9 @@ pub enum ProbeError {
     BoxOverflow,
     /// Une boîte est plus courte que les champs qu'on y lit.
     BoxTooShort,
-    /// Une boîte qui ne doit apparaître qu'une fois (`mvhd`, `mdia`, `hdlr`, `minf`, `stbl`, `stsd`) est répétée :
-    /// on refuse plutôt que de choisir une des deux en silence.
+    /// Une boîte qui ne doit apparaître qu'une fois (`mvhd`, `mdia`, `hdlr`, `minf`, et `stbl`/`stsd` d'une
+    /// piste vidéo) est répétée : on refuse plutôt que de choisir une des deux en silence. En audio, la
+    /// répétition rend seulement les métadonnées inconnues.
     DuplicateBox,
     /// Plus de `limits::MAX_BOXES` boîtes à examiner.
     TooManyBoxes,
