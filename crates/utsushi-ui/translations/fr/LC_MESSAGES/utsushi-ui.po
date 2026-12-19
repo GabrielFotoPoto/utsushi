@@ -694,3 +694,18 @@ msgstr "1 fichier a été ignoré (format non pris en charge)."
 
 msgid "{} fichiers ont été ignorés (format non pris en charge)."
 msgstr "{} fichiers ont été ignorés (format non pris en charge)."
+
+msgid "Menu contextuel"
+msgstr "Menu contextuel"
+
+msgid "Ouvrir un fichier..."
+msgstr "Ouvrir un fichier..."
+
+msgid "Ouvrir un dossier..."
+msgstr "Ouvrir un dossier..."
+
+msgid "Afficher la liste de lecture"
+msgstr "Afficher la liste de lecture"
+
+msgid "aucune liste : ouvrez un dossier"
+msgstr "aucune liste : ouvrez un dossier"

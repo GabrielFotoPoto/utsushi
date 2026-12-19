@@ -1,0 +1,166 @@
+// Fenetre du menu contextuel (lot M.0, maquette 8.1) : une fenetre Slint possedee par la fenetre du lecteur, creee sans
+// activation (`utsushi-app`, `menu_window.rs`), qui prend ensuite le premier plan pour recevoir le clavier. Elle doit etre
+// une fenetre a part : la video est une fenetre fille DX12 posee au-dessus de la scene Slint (docs/SUPERPOSITION.md), un
+// menu dessine dans la fenetre du lecteur passerait derriere elle.
+//
+// Le programme ne donne ni texte ni touche en dur : `kind` est le nom de l'action (`ActionId::name`), le texte vient de
+// `Texts`, la touche affichee de la table d'actions (`ContextMenu::open`).
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+
+export struct MenuRow {
+    kind: string,
+    shortcut: string,
+    checked: bool,
+    unavailable: bool,
+}
+
+export component MenuWindow inherits Window {
+    no-frame: true;
+    background: Theme.surface-raised;
+    title: Texts.menu-title;
+    preferred-width: root.content-width;
+    preferred-height: root.content-height;
+
+    in property <[MenuRow]> rows;
+    in property <int> selected: 0;
+
+    // Taille voulue de la fenetre (pixels logiques) : le programme la pose et la cale dans l'ecran.
+    out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size);
+    out property <length> content-height: layout.preferred-height + 2 * root.border-size;
+
+    property <length> border-size: 2px;
+    property <length> check-size: Theme.font-size * 1.25;
+    property <length> label-width: 15 * Theme.font-size;
+    property <length> shortcut-width: 7 * Theme.font-size;
+
+    // Un survol de la souris, un clic sur une ligne, une touche (texte, ctrl, alt, maj) : vrai si le menu l'a traitee.
+    callback hovered(int);
+    callback activated(int);
+    callback key-event(string, bool, bool, bool) -> bool;
+
+    pure function label-of(kind: string) -> string {
+        kind == "open" ? Texts.menu-open-file
+        : kind == "open-folder" ? Texts.menu-open-folder
+        : Texts.menu-show-playlist
+    }
+
+    public function take-focus() { scope.focus(); }
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            border-width: root.border-size;
+            border-color: Theme.border;
+            accessible-role: list;
+            accessible-label: Texts.menu-title;
+
+            layout := VerticalLayout {
+                padding: root.border-size;
+                for row[index] in root.rows : Rectangle {
+                    min-height: Theme.control-height;
+                    preferred-height: max(Theme.control-height, row-layout.preferred-height);
+                    background: index == root.selected ? Theme.accent : transparent;
+                    border-width: index == root.selected ? Theme.focus-width : 0px;
+                    border-color: Theme.focus;
+                    accessible-role: list-item;
+                    accessible-label: root.label-of(row.kind) + (row.unavailable ? ", " + Texts.menu-no-playlist : "");
+                    accessible-checkable: row.kind == "toggle-playlist";
+                    accessible-checked: row.checked;
+                    accessible-enabled: !row.unavailable;
+                    accessible-action-default => { root.activated(index); }
+
+                    property <color> ink: index == root.selected ? Theme.on-accent : row.unavailable ? Theme.text-muted : Theme.text;
+
+                    row-layout := VerticalLayout {
+                        padding-left: Theme.spacing;
+                        padding-right: Theme.spacing;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            alignment: stretch;
+
+                            // La case : cochee, vide, ou absente (les deux entrees d'ouverture n'en ont pas).
+                            Rectangle {
+                                width: root.check-size;
+                                if row.kind == "toggle-playlist" : Rectangle {
+                                    width: root.check-size;
+                                    height: root.check-size;
+                                    border-width: 2px;
+                                    border-color: ink;
+                                    border-radius: Theme.radius;
+                                    accessible-role: none;
+                                    if row.checked : Rectangle {
+                                        width: parent.width * 0.5;
+                                        height: parent.height * 0.5;
+                                        background: ink;
+                                        accessible-role: none;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: root.label-width;
+                                label := Text {
+                                    width: parent.width;
+                                    horizontal-alignment: left;
+                                    text: root.label-of(row.kind);
+                                    color: ink;
+                                    font-size: Theme.font-size;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+                                // Texte barre : Slint n'a pas de decoration de texte, un trait de la largeur du texte.
+                                if row.unavailable : Rectangle {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: min(label.preferred-width, parent.width);
+                                    height: 2px;
+                                    background: ink;
+                                    accessible-role: none;
+                                }
+                            }
+
+                            Text {
+                                text: row.shortcut;
+                                color: index == root.selected ? Theme.on-accent : Theme.text-muted;
+                                font-size: Theme.font-size;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                min-width: root.shortcut-width;
+                                accessible-role: none;
+                            }
+                        }
+
+                        if row.unavailable : Text {
+                            text: Texts.menu-no-playlist;
+                            color: ink;
+                            font-size: Theme.font-size * 0.875;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+
+                    TouchArea {
+                        mouse-cursor: MouseCursor.default;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.move) {
+                                root.hovered(index);
+                            }
+                        }
+                        clicked => { root.activated(index); }
+                    }
+                }
+            }
+        }
+    }
+}

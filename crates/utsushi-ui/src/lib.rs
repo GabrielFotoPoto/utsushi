@@ -12,6 +12,7 @@ pub mod cmdline;
 pub mod errors;
 pub mod i18n;
 pub mod idle;
+pub mod menu;
 pub mod model;
 pub mod osd;
 pub mod playlist;
@@ -38,7 +39,7 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, OsdWindow, PlaylistRow, RecentRow, Texts};
+pub use view::{BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Texts};
 
 use slint::{Color, ComponentHandle};
 
@@ -86,6 +87,11 @@ pub fn apply_theme_to_bar(window: &BarWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre de superposition des retours à l'écran (sous-lot 2.8).
 pub fn apply_theme_to_osd(window: &OsdWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre du menu contextuel (lot M.0).
+pub fn apply_theme_to_menu(window: &MenuWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 
