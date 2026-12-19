@@ -12,6 +12,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
   - Côté principal (`crates/utsushi-render`, `crates/utsushi-app/src/map.rs`) : sonde `probe_p010_nt_sharing`, activation conditionnelle de `TEXTURE_FORMAT_P010` + `TEXTURE_FORMAT_16BIT_NORM` sans casser les GPU NV12 seuls, validation `check_texture` (`DXGI_FORMAT_P010`, 2 plans), vues `R16Unorm`/`Rg16Unorm` et conversion BT.709 10 bits dans `shader.wgsl` (facteur `65535/65472`).
   - Tests : unitaires (`utsushi-ipc`, `utsushi-analyze`, `utsushi-media`, `utsushi-render`, `utsushi-app`, `utsushi-fuzz`) et GPU `#[ignore]` A1/A2/A3/A5/A7/A8 sur RTX 5070 Ti et Radeon intégrée (`max_diff = 0/255` sur 8 bandes de référence et bord droit `1916x1080`, 50 seeks consécutifs sans fuite d'emplacement ni écran figé). **Hors périmètre / non vérifié** : HDR10/BT.2020/PQ/HLG, HEVC 12 bits / 4:2:2 / 4:4:4, H.264 10 bits, MP4 HEVC côté moteur (F.2e), GPU Intel, sortie 10 bits vers l'écran.
 
+### Corrigé
+
+- Icône de l'installeur Windows : `installer/utsushi.iss` déclare `SetupIconFile={#IconFile}`, chemin passé par `scripts/build-installer.ps1` (`UTSUSHI_ICON_FILE`, par défaut `assets/icone/utsushi.ico`, l'icône de `utsushi.exe`, sans copie), au lieu de l'icône par défaut d'Inno Setup ; `UninstallDisplayIcon` pointait déjà `utsushi.exe`. Critère L4-32 (`docs/LOT-4-INSTALLEUR.md`), couvert par `scripts/tests/installeur.essai.ps1` (directive, fichier, icône 32x32 extraite de l'installeur identique à `utsushi.ico`). Aucune donnée ni dépendance ajoutée.
+
 ## [0.2.0-rc.1] - 2026-12-19
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
