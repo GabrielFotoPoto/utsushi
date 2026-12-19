@@ -1,6 +1,6 @@
 # Notice Windows (x64)
 
-Cette release fournit la **version 0.1.0** d'Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-0.1.0-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-0.1.0-windows-x64.zip`.
+Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.1.0` ou `0.1.0-rc.1`.
 **Windows 10 est non teste.**
 
 ## 1. Contenu du paquet
@@ -25,15 +25,15 @@ Le fichier `SHA256SUMS` est publie a cote du zip et de l'installateur sur la pag
 Avec PowerShell :
 
 ```powershell
-Get-FileHash .\utsushi-0.1.0-windows-x64-setup.exe -Algorithm SHA256
-Get-FileHash .\utsushi-0.1.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\utsushi-<version>-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\utsushi-<version>-windows-x64.zip -Algorithm SHA256
 ```
 
 Ou avec `certutil` :
 
 ```cmd
-certutil -hashfile utsushi-0.1.0-windows-x64-setup.exe SHA256
-certutil -hashfile utsushi-0.1.0-windows-x64.zip SHA256
+certutil -hashfile utsushi-<version>-windows-x64-setup.exe SHA256
+certutil -hashfile utsushi-<version>-windows-x64.zip SHA256
 ```
 
 Comparez la valeur obtenue avec la ligne correspondante dans `SHA256SUMS`. Vous pouvez aussi verifier l'attestation de provenance GitHub avec `gh attestation verify`.
@@ -96,7 +96,7 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 
 Les deux formats contiennent les memes quatre executables et `Nettoyer-Utsushi.ps1`.
 
-- **Installateur** : lancez `utsushi-0.1.0-windows-x64-setup.exe` apres avoir verifie son empreinte SHA-256. Il ne demande aucun droit administrateur et installe par utilisateur dans `%LOCALAPPDATA%\Programs\Utsushi` (dossier modifiable dans l'assistant). Il cree un raccourci dans le menu Demarrer, une entree de desinstallation et declare Utsushi comme lecteur possible dans « Ouvrir avec » pour `.mp4`, `.mov`, `.mkv` et `.avi` uniquement ; il ne change jamais le lecteur par defaut a votre place. A la fin de la desinstallation, une case decochee par defaut propose de lancer `Nettoyer-Utsushi.ps1`.
+- **Installateur** : lancez `utsushi-<version>-windows-x64-setup.exe` apres avoir verifie son empreinte SHA-256. Il ne demande aucun droit administrateur et installe par utilisateur dans `%LOCALAPPDATA%\Programs\Utsushi` (dossier modifiable dans l'assistant). Il cree un raccourci dans le menu Demarrer, une entree de desinstallation et declare Utsushi comme lecteur possible dans « Ouvrir avec » pour `.mp4`, `.mov`, `.mkv` et `.avi` uniquement ; il ne change jamais le lecteur par defaut a votre place. A la fin de la desinstallation, une case decochee par defaut propose de lancer `Nettoyer-Utsushi.ps1`.
 - **Zip portable** : extrayez les huit fichiers dans un dossier dedie et lancez `utsushi.exe`. Le zip n'ecrit aucune cle d'association ; a la suppression, effacez le dossier et, si besoin, lancez `Nettoyer-Utsushi.ps1`.
 - **SmartScreen et empreintes** : l'installateur et les executables ne sont pas signes ; SmartScreen avertit au premier lancement. Verifiez toujours l'empreinte SHA-256 du fichier telecharge avec `SHA256SUMS` (section 2) avant de l'ouvrir ou de le lancer ; si elle differe, ne lancez pas le fichier et signalez-le selon `SECURITY.md`.
 

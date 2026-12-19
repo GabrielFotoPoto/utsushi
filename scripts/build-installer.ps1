@@ -20,6 +20,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$') {
+    throw "Installeur : version invalide : $Version (attendu X.Y.Z ou X.Y.Z-rc.N, minuscules)"
+}
 
 if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
     $ReleaseDir = Join-Path $RepoRoot 'target\release'

@@ -45,10 +45,16 @@ try {
     Verifier 'L4-20 workflow : installeur et zip construits depuis les memes exe, script de nettoyage inclus' ($sameReleaseDir -and $buildInstallerStep -and $packageStep -and $installerArg -and $cleanupArg)
     Verifier 'L4-20 workflow : noms d''actifs stables et SHA256SUMS contient l''installateur' (($wfRaw -match 'installer_name=\$installerName') -and ($wfRaw -match 'installer_sha256=\$installerSha') -and ($wfRaw -match 'empreinte de l''installateur absente ou divergente dans SHA256SUMS'))
 
-    $uploadSetup = $wfRaw -match 'dist/\*-setup\.exe'
+    $noGlobs = ($wfRaw -notmatch 'dist/\*\.zip') -and ($wfRaw -notmatch 'dist/\*-setup\.exe')
+    $uploadExact = ($wfRaw -match 'dist/\$\{\{ steps\.package\.outputs\.zip_name \}\}') -and ($wfRaw -match 'dist/\$\{\{ steps\.package\.outputs\.installer_name \}\}') -and ($wfRaw -match 'dist/SHA256SUMS')
+    $attestExact = ($wfRaw -match 'dist/\$\{\{ needs\.build\.outputs\.zip_name \}\}') -and ($wfRaw -match 'dist/\$\{\{ needs\.build\.outputs\.installer_name \}\}') -and ($wfRaw -match 'dist/SHA256SUMS')
     $releaseAttachInstaller = $wfRaw -match '"dist/\$\{INSTALLER_NAME\}"'
     $releaseDraft = $wfRaw -match '--draft'
-    Verifier 'L4-21 workflow : upload, attestation et brouillon de release incluent l''installeur' ($uploadSetup -and $releaseAttachInstaller -and $releaseDraft -and ($wfRaw -match 'Attester la provenance du zip, de l''installateur et de SHA256SUMS'))
+    $exactDistChecks = ([regex]::Matches($wfRaw, 'find dist -mindepth 1 -maxdepth 1 -printf')).Count -ge 2
+    $exactDistMessages = ($wfRaw -match 'contenu de dist inattendu avant attestation') -and ($wfRaw -match 'contenu de dist inattendu avant creation du brouillon')
+    $verifyTag = $wfRaw -match '--verify-tag'
+    $noPortableOnly = $wfRaw -notmatch 'PortableOnly'
+    Verifier 'L4-21/L4-24 workflow : chemins exacts sans joker, trois fichiers exacts dans dist, --verify-tag' ($noGlobs -and $uploadExact -and $attestExact -and $exactDistChecks -and $exactDistMessages -and $verifyTag -and $noPortableOnly -and $releaseAttachInstaller -and $releaseDraft -and ($wfRaw -match 'Attester la provenance du zip, de l''installateur et de SHA256SUMS'))
     Verifier 'L4-21/L4-22 workflow : empreinte de l''installateur verifiee avant attestation et brouillon' (($wfRaw -match 'EXPECTED_INSTALLER_SHA') -and ($wfRaw -match 'empreinte de l''installateur divergente avant attestation') -and ($wfRaw -match 'empreinte de l''installateur divergente avant creation du brouillon'))
 
     $topPerm = $wfRaw -match "(?m)^permissions:\r?\n  contents: read\r?\n"
@@ -67,12 +73,12 @@ try {
     $readme = Get-Content -LiteralPath (Join-Path $RepoRoot 'README.md') -Raw -Encoding UTF8
     $notice = Get-Content -LiteralPath (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -Raw -Encoding UTF8
     $readmeOk = ($readme -match 'installateur Inno Setup') -and ($readme -match 'zip portable') -and ($readme -match 'SmartScreen') -and ($readme -match 'SHA256SUMS') -and ($readme -match 'ne lancez pas le fichier')
-    $noticeOk = ($notice -match 'utsushi-[0-9]+\.[0-9]+\.[0-9]+-windows-x64-setup\.exe') -and ($notice -match 'utsushi-[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.zip') -and ($notice -match 'SmartScreen') -and ($notice -match 'SHA256SUMS') -and ($notice -match "Si l'empreinte ne correspond pas") -and ($notice -match 'ne lancez pas le fichier') -and ($notice -match 'sans droits administrateur')
+    $noticeOk = ($notice -match 'utsushi-<version>-windows-x64-setup\.exe') -and ($notice -match 'utsushi-<version>-windows-x64\.zip') -and ($notice -notmatch 'utsushi-0\.1\.0-windows-x64') -and ($notice -match 'SmartScreen') -and ($notice -match 'SHA256SUMS') -and ($notice -match "Si l'empreinte ne correspond pas") -and ($notice -match 'ne lancez pas le fichier') -and ($notice -match 'sans droits administrateur')
     Verifier 'L4-23 README et notice : installateur, zip, SmartScreen, SHA256 et cas d''empreinte divergente' ($readmeOk -and $noticeOk)
     $cadrage = Get-Content -LiteralPath (Join-Path $RepoRoot 'docs\LOT-4-INSTALLEUR.md') -Raw -Encoding UTF8
     $cadrageOk = ($cadrage -match 'L4-20') -and ($cadrage -match 'L4-21') -and ($cadrage -match 'L4-22 \(partie d, cas d''erreur\)') -and ($cadrage -match 'L4-23') -and ($cadrage -match 'L4-24')
     $prevDoc = Get-Content -LiteralPath (Join-Path $RepoRoot 'docs\LOT-PREVERSION-WINDOWS.md') -Raw -Encoding UTF8
-    Verifier 'L4-22 cadrage : criteres GIVEN/WHEN/THEN de la partie d avec cas d''erreur et P7/P10 a jour' ($cadrageOk -and ($prevDoc -match 'SHA256SUMS.*installateur'))
+    Verifier 'L4-22 cadrage : criteres GIVEN/WHEN/THEN de la partie d avec cas d''erreur et P7/P10 a jour' ($cadrageOk -and ($prevDoc -match 'SHA256SUMS.*installateur') -and ($prevDoc -match 'quatre jobs distincts') -and ($prevDoc -match '--verify-tag'))
 
     $tmpOut = Join-Path $TmpRoot 'dist'
     $installerPath = Join-Path $tmpOut $installerName
@@ -145,30 +151,127 @@ try {
     }
     Verifier 'L4-20 zip : huit fichiers, quatre exe identiques a la release, Nettoyer-Utsushi.ps1 present' $zipOk
 
-    $missingOut = Join-Path $TmpRoot 'err-installer-manquant'
-    $throws = $false
-    try {
-        & (Join-Path $RepoRoot 'scripts\package-windows.ps1') -Version $version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -ReadmeFile (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -CleanupScript (Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1') -InstallerFile (Join-Path $TmpRoot 'absent-setup.exe') -OutDir $missingOut | Out-Null
-    } catch {
-        if ($_.Exception.Message -match 'L4-20 : installateur introuvable') { $throws = $true }
+    $pkgCommon = @{
+        ReleaseDir = $ReleaseDir
+        LicensesFile = $tmpLicenses
+        ReadmeFile = (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md')
+        CleanupScript = (Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1')
     }
-    Verifier 'L4-22 installateur manquant : refus avant production, aucun SHA256SUMS' ($throws -and -not (Test-Path -LiteralPath (Join-Path $missingOut 'SHA256SUMS')))
+    $pkgScript = Join-Path $RepoRoot 'scripts\package-windows.ps1'
+    $buildScript = Join-Path $RepoRoot 'scripts\build-installer.ps1'
 
-    $badInstaller = Join-Path $TmpRoot 'mauvais-nom.exe'
-    Copy-Item -LiteralPath $installerPath -Destination $badInstaller
-    $badOut = Join-Path $TmpRoot 'err-mauvais-nom'
+    # a) omission de -InstallerFile sans -PortableOnly
+    $omitOut = Join-Path $TmpRoot 'err-omission'
     $throws = $false
     try {
-        & (Join-Path $RepoRoot 'scripts\package-windows.ps1') -Version $version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -ReadmeFile (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -CleanupScript (Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1') -InstallerFile $badInstaller -OutDir $badOut | Out-Null
+        & $pkgScript -Version $version @pkgCommon -OutDir $omitOut | Out-Null
     } catch {
-        if ($_.Exception.Message -match "nom d'installateur inattendu") { $throws = $true }
+        if ($_.Exception.Message -match 'InstallerFile est obligatoire') { $throws = $true }
     }
-    Verifier 'L4-22 installateur mal nomme : refus avant production' ($throws -and -not (Test-Path -LiteralPath (Join-Path $badOut 'SHA256SUMS')))
+    Verifier 'L4-22 omission de -InstallerFile sans -PortableOnly : refus, aucun SHA256SUMS' ($throws -and -not (Test-Path -LiteralPath (Join-Path $omitOut 'SHA256SUMS')))
+
+    # b) combinaison -PortableOnly et -InstallerFile
+    $bothOut = Join-Path $TmpRoot 'err-portable-plus-installer'
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -PortableOnly -InstallerFile $installerPath -OutDir $bothOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'PortableOnly est incompatible') { $throws = $true }
+    }
+    Verifier 'L4-22 -PortableOnly avec -InstallerFile : refus' ($throws -and -not (Test-Path -LiteralPath (Join-Path $bothOut 'SHA256SUMS')))
+
+    # c) installateur vide de 0 octet dans OutDir
+    $emptyOut = Join-Path $TmpRoot 'err-vide'
+    New-Item -ItemType Directory -Path $emptyOut -Force | Out-Null
+    $emptyPath = Join-Path $emptyOut $installerName
+    [System.IO.File]::WriteAllBytes($emptyPath, [byte[]]@())
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile $emptyPath -OutDir $emptyOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'installateur vide') { $throws = $true }
+    }
+    Verifier 'L4-22 installateur vide de 0 octet : refus, aucun SHA256SUMS' ($throws -and -not (Test-Path -LiteralPath (Join-Path $emptyOut 'SHA256SUMS')))
+
+    # d) mauvaise casse du nom d'installateur
+    $caseOut = Join-Path $TmpRoot 'err-casse'
+    New-Item -ItemType Directory -Path $caseOut -Force | Out-Null
+    $casePath = Join-Path $caseOut ("utsushi-$version-windows-x64-SETUP.exe")
+    Copy-Item -LiteralPath $installerPath -Destination $casePath
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile $casePath -OutDir $caseOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "nom d'installateur inattendu|casse du nom d'installateur") { $throws = $true }
+    }
+    Verifier 'L4-22 mauvaise casse du nom d''installateur : refus' ($throws -and -not (Test-Path -LiteralPath (Join-Path $caseOut 'SHA256SUMS')))
+
+    # e) installateur correctement nomme mais hors de OutDir
+    $outsideDir = Join-Path $TmpRoot 'err-hors-dossier'
+    $outsideOut = Join-Path $TmpRoot 'err-hors-sortie'
+    New-Item -ItemType Directory -Path $outsideDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $outsideOut -Force | Out-Null
+    $outsidePath = Join-Path $outsideDir $installerName
+    Copy-Item -LiteralPath $installerPath -Destination $outsidePath
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile $outsidePath -OutDir $outsideOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'installateur hors du dossier de sortie') { $throws = $true }
+    }
+    Verifier 'L4-22 installateur hors de OutDir : refus' ($throws -and -not (Test-Path -LiteralPath (Join-Path $outsideOut 'SHA256SUMS')))
+
+    # f) echec reel d'ISCC via un .iss invalide
+    $badIss = Join-Path $TmpRoot 'invalide.iss'
+    Set-Content -LiteralPath $badIss -Value "[Setup]`r`nLigneInvalideSansEgale" -Encoding ASCII
+    $badIssOut = Join-Path $TmpRoot 'err-iscc'
+    $throws = $false
+    try {
+        & $buildScript -Version $version -ReleaseDir $ReleaseDir -LicenseFile (Join-Path $RepoRoot 'LICENSE') -LicensesFile $tmpLicenses -ReadmeFile (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -CleanupScript (Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1') -OutDir $badIssOut -IssPath $badIss | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'Error on line|echec de ISCC|ISCC') { $throws = $true }
+    }
+    Verifier 'L4-22 echec reel ISCC (fichier .iss invalide) : refus, aucun installeur cree' ($throws -and -not (Test-Path -LiteralPath (Join-Path $badIssOut $installerName)))
+
+    # g) versions invalides, dont casse RC
+    $versionsRejected = $true
+    foreach ($badVersion in @('0.1.0-beta.1', '0.1.0-RC.1')) {
+        $badVerOut = Join-Path $TmpRoot ("err-version-" + ($badVersion -replace '[^0-9A-Za-z]', '-'))
+        $throws = $false
+        try {
+            & $pkgScript -Version $badVersion @pkgCommon -PortableOnly -OutDir $badVerOut | Out-Null
+        } catch {
+            $throws = $true
+        }
+        if (-not $throws -or (Test-Path -LiteralPath (Join-Path $badVerOut 'SHA256SUMS'))) { $versionsRejected = $false }
+        $throws = $false
+        try {
+            & $buildScript -Version $badVersion -ReleaseDir $ReleaseDir -LicenseFile (Join-Path $RepoRoot 'LICENSE') -LicensesFile $tmpLicenses -OutDir (Join-Path $TmpRoot ("err-build-version-" + ($badVersion -replace '[^0-9A-Za-z]', '-'))) | Out-Null
+        } catch {
+            $throws = $true
+        }
+        if (-not $throws) { $versionsRejected = $false }
+    }
+    Verifier 'L4-22 versions invalides 0.1.0-beta.1 et 0.1.0-RC.1 : refusees' $versionsRejected
+
+    # h) fichier altere d'un octet : divergence detectee contre SHA256SUMS
+    $origInstallerHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $alteredPath = Join-Path $TmpRoot 'installateur-altere.bin'
+    Copy-Item -LiteralPath $installerPath -Destination $alteredPath
+    $alteredBytes = [System.IO.File]::ReadAllBytes($alteredPath)
+    $alteredBytes[$alteredBytes.Length - 1] = [byte]($alteredBytes[$alteredBytes.Length - 1] -bxor 1)
+    [System.IO.File]::WriteAllBytes($alteredPath, $alteredBytes)
+    $alteredHash = (Get-FileHash -LiteralPath $alteredPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumLinesNow = @([System.IO.File]::ReadAllLines($sumsPath))
+    $expectedLine = "$origInstallerHash  $installerName"
+    $alteredLine = "$alteredHash  $installerName"
+    $divergenceDetected = ($alteredHash -ne $origInstallerHash) -and ($sumLinesNow -contains $expectedLine) -and (-not ($sumLinesNow -contains $alteredLine))
+    Verifier 'L4-22 fichier altere d''un octet : divergence detectee contre SHA256SUMS' $divergenceDetected
 
     $noCleanupOut = Join-Path $TmpRoot 'err-sans-nettoyage'
     $throws = $false
     try {
-        & (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Version $version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $noCleanupOut -CleanupScript (Join-Path $TmpRoot 'absent-nettoyage.ps1') | Out-Null
+        & $buildScript -Version $version -ReleaseDir $ReleaseDir -LicensesFile $tmpLicenses -OutDir $noCleanupOut -CleanupScript (Join-Path $TmpRoot 'absent-nettoyage.ps1') | Out-Null
     } catch {
         if ($_.Exception.Message -match 'fichier requis manquant') { $throws = $true }
     }

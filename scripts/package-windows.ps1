@@ -1,7 +1,8 @@
 # Assemblage et verification du paquet zip portable Windows (lot pre-version Windows, P4 et P7).
 # Produit :
 # - <OutDir>/utsushi-<Version>-windows-x64.zip
-# - <OutDir>/SHA256SUMS (empreintes SHA-256 du zip, de l'installateur s'il est fourni et des quatre executables)
+# - <OutDir>/SHA256SUMS (empreintes SHA-256 du zip, de l'installateur et des quatre executables)
+# L'installateur est exige sauf avec -PortableOnly (zip portable seul, essai).
 #
 # Echoue si un fichier attendu manque, si un fichier en trop ou un .pdb est present,
 # si un binaire non livrable existe dans le dossier release ou si une chaine interdite
@@ -10,7 +11,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$')]
     [string]$Version,
 
     [string]$ReleaseDir = '',
@@ -18,12 +18,16 @@ param(
     [string]$ReadmeFile = '',
     [string]$CleanupScript = '',
     [string]$InstallerFile = '',
+    [switch]$PortableOnly,
     [string]$OutDir = '',
     [string[]]$ForbiddenSubstrings = @()
 )
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$') {
+    throw "L4-20 : version invalide : $Version (attendu X.Y.Z ou X.Y.Z-rc.N, minuscules)"
+}
 
 if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
     $ReleaseDir = Join-Path $RepoRoot 'target\release'
@@ -78,16 +82,34 @@ foreach ($req in @($LicensePath, $ReadmeFile, $LicensesFile, $CleanupScript)) {
 
 $InstallerName = "utsushi-$Version-windows-x64-setup.exe"
 $InstallerPath = ''
-if (-not [string]::IsNullOrWhiteSpace($InstallerFile)) {
+if ($PortableOnly -and -not [string]::IsNullOrWhiteSpace($InstallerFile)) {
+    throw 'L4-20 : -PortableOnly est incompatible avec -InstallerFile.'
+}
+if (-not $PortableOnly) {
+    if ([string]::IsNullOrWhiteSpace($InstallerFile)) {
+        throw 'L4-20 : -InstallerFile est obligatoire (ou passer -PortableOnly pour le zip portable seul).'
+    }
     $InstallerPath = $InstallerFile
     if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
         throw "L4-20 : installateur introuvable : $InstallerPath"
     }
-    if ([System.IO.Path]::GetFileName($InstallerPath) -ne $InstallerName) {
+    $installerItem = Get-Item -LiteralPath $InstallerPath -Force
+    if (($installerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "L4-20 : installateur est un point d'analyse ou un lien : $InstallerPath"
+    }
+    if ([System.IO.Path]::GetFileName($InstallerPath) -cne $InstallerName) {
         throw "L4-20 : nom d'installateur inattendu : $([System.IO.Path]::GetFileName($InstallerPath)) (attendu $InstallerName)"
     }
-    if ((Get-Item -LiteralPath $InstallerPath).Length -le 0) {
+    if ($installerItem.Name -cne $InstallerName) {
+        throw "L4-20 : casse du nom d'installateur inattendue : $($installerItem.Name) (attendu $InstallerName)"
+    }
+    if ($installerItem.Length -le 0) {
         throw "L4-20 : installateur vide : $InstallerPath"
+    }
+    $resolvedOutDir = [System.IO.Path]::GetFullPath($OutDir)
+    $resolvedInstaller = [System.IO.Path]::GetFullPath($InstallerPath)
+    if ([System.IO.Path]::GetDirectoryName($resolvedInstaller) -cne $resolvedOutDir) {
+        throw "L4-20 : installateur hors du dossier de sortie : $InstallerPath (attendu dans $resolvedOutDir)"
     }
 }
 

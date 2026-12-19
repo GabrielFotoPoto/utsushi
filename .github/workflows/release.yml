@@ -251,8 +251,8 @@ jobs:
         with:
           name: release-windows-artifacts
           path: |
-            dist/*.zip
-            dist/*-setup.exe
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/${{ steps.package.outputs.installer_name }}
             dist/SHA256SUMS
           retention-days: 7
           if-no-files-found: error
@@ -290,6 +290,18 @@ jobs:
             echo "P10 : nom d'installateur invalide." >&2
             exit 1
           fi
+          entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
+          expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
+          if [ "${entries}" != "${expected_entries}" ]; then
+            echo "P10 : contenu de dist inattendu avant attestation (attendu ${ZIP_NAME}, ${INSTALLER_NAME}, SHA256SUMS)." >&2
+            exit 1
+          fi
+          for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
+            if [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant ou non regulier dans dist : ${expected_file}" >&2
+              exit 1
+            fi
+          done
           actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
           actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
           actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
@@ -310,8 +322,8 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/*.zip
-            dist/*-setup.exe
+            dist/${{ needs.build.outputs.zip_name }}
+            dist/${{ needs.build.outputs.installer_name }}
             dist/SHA256SUMS
 
   draft-release:
@@ -359,6 +371,18 @@ jobs:
             echo "P10 : nom d'installateur invalide." >&2
             exit 1
           fi
+          entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
+          expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
+          if [ "${entries}" != "${expected_entries}" ]; then
+            echo "P10 : contenu de dist inattendu avant creation du brouillon (attendu ${ZIP_NAME}, ${INSTALLER_NAME}, SHA256SUMS)." >&2
+            exit 1
+          fi
+          for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
+            if [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant ou non regulier dans dist : ${expected_file}" >&2
+              exit 1
+            fi
+          done
           actual_zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
           actual_installer_sha="$(sha256sum "dist/${INSTALLER_NAME}" | awk '{print $1}')"
           actual_sums_sha="$(sha256sum "dist/SHA256SUMS" | awk '{print $1}')"
@@ -450,6 +474,7 @@ jobs:
             "dist/${INSTALLER_NAME}" \
             "dist/SHA256SUMS" \
             --draft \
+            --verify-tag \
             ${prerelease_flag} \
             --title "Utsushi ${RELEASE_TAG}" \
             --notes-file notes.md
