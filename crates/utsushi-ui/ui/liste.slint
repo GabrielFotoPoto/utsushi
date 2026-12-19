@@ -1,0 +1,254 @@
+// Panneau lateral de la liste de lecture d'un dossier (S.7 video, D20).
+// Place a droite de la zone video (jamais par-dessus : la video est une fenetre fille Win32).
+// Aucune touche n'est lue ici : toutes les touches remontent a `root-focus` puis a `actions.rs` (C39).
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Button, Focus, FocusRing } from "controles.slint";
+import { Scroller } from "preferences.slint";
+
+export struct PlaylistRow {
+    index: int,
+    number: int,
+    name: string,
+    is-current: bool,
+    is-focused: bool,
+    unreadable: bool,
+}
+
+export component PlaylistPanel inherits Rectangle {
+    in property <string> folder-name;
+    in property <int> total: 0;
+    in property <int> current-number: 0;
+    in property <int> focused-number: 0;
+    in property <int> ignored: 0;
+    in property <bool> truncated: false;
+    in property <int> hidden-before: 0;
+    in property <int> hidden-after: 0;
+    in property <bool> stopped-after-failures: false;
+    in property <[PlaylistRow]> rows;
+    in property <int> focus-tick: 0;
+
+    callback pick(int);
+    callback close();
+    callback focus-changed(bool);
+
+    out property <bool> list-has-focus: list-fs.has-focus;
+    changed focus-tick => { list-fs.focus(); }
+
+    width: 320px;
+    background: Theme.surface;
+
+    // Bordure gauche de separation avec la video (2px, maquette).
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 2px;
+        height: parent.height;
+        background: Theme.border;
+    }
+
+    VerticalLayout {
+        padding-left: 2px;
+
+        // --- En-tete ---
+        Rectangle {
+            border-width: 0px;
+            VerticalLayout {
+                padding-left: Theme.spacing;
+                padding-right: Theme.spacing;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Texts.playlist-title;
+                        color: Theme.text;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+                    Button {
+                        name: "close-playlist";
+                        text: Texts.close;
+                        label: Texts.playlist-close;
+                        clicked => { root.close(); }
+                    }
+                }
+                Text {
+                    text: Texts.playlist-meta(root.folder-name, root.total);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.88;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // --- Avis arret apres 5 echecs consecutifs ---
+        if root.stopped-after-failures : Rectangle {
+            background: Theme.surface-raised;
+            border-width: 2px;
+            border-color: Theme.error;
+            VerticalLayout {
+                padding: 8px;
+                Text {
+                    text: Texts.playlist-stopped-failures;
+                    color: Theme.error;
+                    font-size: Theme.font-size * 0.88;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // --- Liste defilante (fenetre bornee) ---
+        list-fs := FocusScope {
+            vertical-stretch: 1;
+            accessible-role: list;
+            accessible-label: Texts.playlist-title;
+            changed has-focus => {
+                if (self.has-focus) { Focus.current = "playlist-list"; }
+                else if (Focus.current == "playlist-list") { Focus.current = ""; }
+                root.focus-changed(self.has-focus);
+            }
+
+            list-scroll := Scroller {
+                width: parent.width;
+                height: parent.height;
+                content-height: rows-box.preferred-height;
+                rows-box := VerticalLayout {
+                    width: list-scroll.width;
+                    padding: 8px;
+                    spacing: 4px;
+
+                    if root.hidden-before > 0 : Text {
+                        text: Texts.playlist-hidden-before(root.hidden-before);
+                        color: Theme.text-muted;
+                        font-size: Theme.font-size * 0.82;
+                        horizontal-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    for row in root.rows : Rectangle {
+                        height: Theme.control-height;
+                        border-radius: Theme.radius;
+                        border-width: 2px;
+                        border-color: row.is-current ? Theme.accent : row.unreadable ? Theme.error : Theme.border;
+                        background: row.is-current ? Theme.surface-raised
+                            : row-ta.has-hover ? Theme.surface-raised
+                            : Theme.background;
+
+                        // Barre d'accentuation a gauche sur l'episode en cours (6px, maquette).
+                        if row.is-current : Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 6px;
+                            height: parent.height;
+                            background: Theme.accent;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: row.is-current ? 12px : 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Text {
+                                text: row.is-current ? Texts.play-mark + " " + row.number : "" + row.number;
+                                color: row.is-current ? Theme.accent : Theme.text-muted;
+                                font-size: Theme.font-size * 0.88;
+                                font-weight: row.is-current ? 600 : 400;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Text {
+                                text: row.name;
+                                color: row.unreadable ? Theme.text-muted : Theme.text;
+                                font-size: Theme.font-size;
+                                font-weight: row.is-current ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                accessible-role: none;
+                            }
+                            if row.is-current : Text {
+                                text: Texts.playlist-current;
+                                color: Theme.accent;
+                                font-size: Theme.font-size * 0.82;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            if !row.is-current && row.unreadable : Text {
+                                text: Texts.warn-mark + " " + Texts.playlist-unreadable;
+                                color: Theme.error;
+                                font-size: Theme.font-size * 0.82;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+
+                        row-ta := TouchArea {
+                            accessible-role: list-item;
+                            accessible-label: row.name;
+                            accessible-action-default => { root.pick(row.index); }
+                            clicked => { root.pick(row.index); }
+                        }
+
+                        FocusRing { shown: row.is-focused; }
+                    }
+
+                    if root.hidden-after > 0 : Text {
+                        text: Texts.playlist-hidden-after(root.hidden-after);
+                        color: Theme.text-muted;
+                        font-size: Theme.font-size * 0.82;
+                        horizontal-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+
+        // --- Pied ---
+        Rectangle { height: 1px; background: Theme.border; }
+        Rectangle {
+            VerticalLayout {
+                padding-left: Theme.spacing;
+                padding-right: Theme.spacing;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                Text {
+                    text: Texts.playlist-position(root.current-number, root.total);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.88;
+                    wrap: word-wrap;
+                }
+                if root.ignored > 0 : Text {
+                    text: Texts.playlist-ignored(root.ignored);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.85;
+                    wrap: word-wrap;
+                }
+                if root.truncated : Text {
+                    text: Texts.playlist-truncated;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.85;
+                    wrap: word-wrap;
+                }
+                if list-fs.has-focus && root.focused-number > 0 : Text {
+                    text: Texts.playlist-focus-line(root.focused-number);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.85;
+                }
+                if !list-fs.has-focus : Text {
+                    text: Texts.playlist-memory-only;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.82;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

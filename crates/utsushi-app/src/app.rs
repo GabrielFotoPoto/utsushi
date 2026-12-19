@@ -29,7 +29,8 @@ use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
-    BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
+    BarWindow, Language, MainWindow, PlaylistRow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main,
+    format_time,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -380,6 +381,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
         file: RefCell::default(),
         file_excluded: Cell::new(false),
         sandbox_retry_path: RefCell::default(),
+        playlist_paths: RefCell::default(),
+        playlist_opening_index: Cell::new(None),
+        playlist_auto_advance: Cell::new(false),
         opening: RefCell::default(),
         recent_paths: RefCell::default(),
         note: Cell::new(PanelNote::None),
@@ -539,6 +543,12 @@ struct App {
     file_excluded: Cell<bool>,
     /// Chemin du fichier en cours d'ouverture lors d'un echec `SandboxFolderUnreadable` (relance apres P1).
     sandbox_retry_path: RefCell<Option<PathBuf>>,
+    /// Chemins des entrees de la liste de lecture du dossier ouvert (en memoire seulement, jamais dans `utsushi-ui`).
+    playlist_paths: RefCell<Vec<PathBuf>>,
+    /// Indice de la liste de lecture actuellement en cours d'ouverture.
+    playlist_opening_index: Cell<Option<usize>>,
+    /// Vrai si un echec d'ouverture doit automatiquement sauter a l'entree suivante (jusqu'a 5 echecs de suite).
+    playlist_auto_advance: Cell<bool>,
 }
 
 /// `from_bar` : la touche vient de la barre du plein écran. Un menu ouvert dans la fenêtre principale ne bloque
@@ -636,6 +646,30 @@ impl App {
             move |index| {
                 if let Some(app) = with_app(&weak) {
                     app.on_end_choice_pick(index);
+                }
+            }
+        });
+        self.main.on_playlist_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_playlist_pick(index);
+                }
+            }
+        });
+        self.main.on_playlist_focus_changed({
+            let weak = weak.clone();
+            move |focused| {
+                if let Some(app) = with_app(&weak) {
+                    app.on_playlist_focus_changed(focused);
+                }
+            }
+        });
+        self.main.on_dismiss_folder_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with_app(&weak) {
+                    app.clear_folder_notice();
                 }
             }
         });
@@ -753,6 +787,23 @@ impl App {
         self.apply(effects);
     }
 
+    /// Clic sur une ligne de la liste de lecture (S.7 vidéo) : passe par le modèle et `open_path`.
+    fn on_playlist_pick(&self, index: i32) {
+        let Ok(index) = usize::try_from(index) else { return };
+        let effects = self.model.borrow_mut().pick_playlist_index(index);
+        self.apply(effects);
+    }
+
+    fn on_playlist_focus_changed(&self, focused: bool) {
+        self.model.borrow_mut().set_playlist_focused(focused);
+        self.refresh();
+    }
+
+    fn clear_folder_notice(&self) {
+        self.main.set_folder_notice_kind("".into());
+        self.main.set_folder_notice_ignored(0);
+    }
+
     fn on_drop(&self, path: PathBuf) {
         let mut last = self.last_drop.get();
         let accepted = accept_drop(&mut last, Instant::now(), path);
@@ -787,6 +838,10 @@ impl App {
                     self.schedule_volume_save();
                 }
                 Effect::OpenDialog => self.open_dialog(),
+                Effect::OpenFolderDialog => self.open_folder_dialog(),
+                Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
+                Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
+                Effect::FocusWindow => self.main.invoke_focus_window(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
                 Effect::StepFrame => self.send(EngineCommand::StepFrame),
@@ -837,9 +892,98 @@ impl App {
         }
     }
 
-    /// Ouvre un fichier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin. Le chemin va au
-    /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
+    fn open_folder_dialog(&self) {
+        let title = self.main.global::<Texts>().get_dialog_open_folder().to_string();
+        match dialog::pick_folder(Some(self.main_hwnd), &title) {
+            Ok(Some(dir)) => self.open_folder(dir),
+            Ok(None) => {}
+            Err(_) => {
+                let effects =
+                    self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::Internal));
+                self.apply(effects);
+            }
+        }
+    }
+
+    /// Ouvre un dossier comme liste de lecture vidéo (S.7 vidéo, D20).
+    /// Refuse les chemins réseau UNC avant tout accès disque ; en cas d'erreur, la lecture en cours continue.
+    fn open_folder(&self, dir: PathBuf) {
+        let Ok(dir) = checked_path(dir.into_os_string()) else {
+            self.report_folder_error(utsushi_ui::ErrorKind::FolderUnreadable, 0);
+            return;
+        };
+        match folder::list_folder(&dir) {
+            Ok(listing) => {
+                self.clear_folder_notice();
+                self.main.set_error_ignored_count(0);
+                let names: Vec<String> = listing
+                    .files
+                    .iter()
+                    .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                    .collect();
+                *self.playlist_paths.borrow_mut() = listing.files;
+                self.model.borrow_mut().playlist_mut().load(
+                    &listing.folder_name,
+                    names,
+                    listing.ignored,
+                    listing.truncated,
+                );
+                self.open_playlist_index(0, true);
+            }
+            Err(error) => {
+                self.report_folder_error(error.kind(), error.ignored_count());
+            }
+        }
+    }
+
+    fn report_folder_error(&self, kind: utsushi_ui::ErrorKind, ignored: usize) {
+        let ignored_i32 = i32::try_from(ignored).unwrap_or(i32::MAX);
+        if self.model.borrow().has_video() {
+            // La lecture en cours continue sans coupure ; aucune liste n'est créée.
+            self.main.set_folder_notice_kind(kind.id().into());
+            self.main.set_folder_notice_ignored(ignored_i32);
+        } else {
+            self.main.set_error_ignored_count(ignored_i32);
+            let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(kind));
+            self.apply(effects);
+        }
+    }
+
+    fn clear_playlist(&self) {
+        self.playlist_paths.borrow_mut().clear();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.model.borrow_mut().playlist_mut().clear();
+    }
+
+    fn open_playlist_index(&self, index: usize, auto_advance: bool) {
+        let Some(path) = self.playlist_paths.borrow().get(index).cloned() else { return };
+        self.playlist_opening_index.set(Some(index));
+        self.playlist_auto_advance.set(auto_advance);
+        self.open_file_path(path);
+    }
+
+    /// Ouvre un fichier ou un dossier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin.
+    /// Un dossier lance une liste de lecture ; un fichier seul vide toute liste active sans ouvrir le panneau.
     fn open_path(&self, path: PathBuf) {
+        // Chemin réseau UNC sans extension : traité comme ouverture de dossier et refusé sans accès réseau (CS23).
+        if folder::is_unc_path(&path) && path.extension().is_none() {
+            self.open_folder(path);
+            return;
+        }
+        if !folder::is_unc_path(&path) && path.is_dir() {
+            self.open_folder(path);
+            return;
+        }
+        self.clear_playlist();
+        self.open_file_path(path);
+    }
+
+    /// Ouvre un fichier média unique (utilisé aussi par chaque entrée de la liste de lecture). Le chemin va au
+    /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
+    fn open_file_path(&self, path: PathBuf) {
+        self.clear_folder_notice();
+        self.main.set_error_ignored_count(0);
         self.main.set_audio_notice_id("".into());
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -905,12 +1049,29 @@ impl App {
         self.apply(effects);
     }
 
-    /// Ouvre le voisin du fichier affiché dans son dossier : par le chemin d'ouverture ordinaire (C42, reprise,
-    /// récents, filtre d'exclusion de 2.7). Au bout de la liste, rien ne se passe (C81).
+    /// Ouvre le voisin du fichier affiché : suit la liste de lecture active si un dossier est ouvert, sinon le
+    /// dossier implicite (2.4, C81). Au bout de la liste, rien ne se passe.
     fn open_neighbor(&self, direction: Direction) {
+        if !self.playlist_paths.borrow().is_empty() {
+            let next = {
+                let mut model = self.model.borrow_mut();
+                let idx = match direction {
+                    Direction::Next => model.playlist().next_index(),
+                    Direction::Previous => model.playlist().previous_index(),
+                };
+                if let Some(i) = idx {
+                    model.playlist_mut().set_current(i);
+                }
+                idx
+            };
+            if let Some(idx) = next {
+                self.open_playlist_index(idx, direction == Direction::Next);
+            }
+            return;
+        }
         let Some(path) = self.shown_file() else { return };
         match folder::neighbor(&path, direction) {
-            Ok(Some(neighbor)) => self.open_path(neighbor),
+            Ok(Some(neighbor)) => self.open_file_path(neighbor),
             Ok(None) => {}
             Err(error) => self.report(error.kind()),
         }
@@ -930,6 +1091,10 @@ impl App {
         self.leave_current();
         self.file.borrow_mut().closed();
         self.file_excluded.set(false);
+        self.playlist_paths.borrow_mut().clear();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.clear_folder_notice();
         self.bitrate_timer.stop();
         self.send(EngineCommand::Close);
         let (effects, serial) = {
@@ -962,6 +1127,10 @@ impl App {
                     return;
                 };
                 self.model.borrow_mut().started(started.duration_us);
+                if let Some(idx) = self.playlist_opening_index.get() {
+                    self.model.borrow_mut().playlist_mut().mark_started(idx);
+                    self.playlist_auto_advance.set(false);
+                }
                 sizing::set_aspect(Some(started.aspect));
                 self.on_file_started(path);
                 if let Some(target_us) = resume {
@@ -998,6 +1167,17 @@ impl App {
             Event::Failed { error, serial } => {
                 if !self.opening.borrow().accepts_failure(serial) {
                     return;
+                }
+                if let Some(idx) = self.playlist_opening_index.take()
+                    && !self.playlist_paths.borrow().is_empty()
+                {
+                    let auto = self.playlist_auto_advance.replace(false);
+                    let next = self.model.borrow_mut().playlist_mut().mark_unreadable(idx, auto);
+                    if let Some(next_idx) = next {
+                        self.opening.borrow_mut().clear();
+                        self.open_playlist_index(next_idx, true);
+                        return;
+                    }
                 }
                 // Un fichier en échec n'entre ni dans les récents ni dans la reprise : l'ancienne position reste.
                 let retry_path = if error.kind == utsushi_ui::ErrorKind::SandboxFolderUnreadable {
@@ -1457,6 +1637,7 @@ impl App {
             bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
         }
         main.set_prefs_open(model.preferences_open());
+        self.sync_playlist(&model);
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
         let was_open = self.prefs_were_open.replace(covered);
@@ -1471,6 +1652,49 @@ impl App {
         self.guard.borrow_mut().update(model.is_playing());
         drop(model);
         self.sync_smtc();
+    }
+
+    fn sync_playlist(&self, model: &Model) {
+        let pl = model.playlist();
+        let main = &self.main;
+        main.set_playlist_open(pl.is_open());
+        main.set_playlist_folder_name(pl.folder_name().into());
+        main.set_playlist_total(i32::try_from(pl.len()).unwrap_or(i32::MAX));
+        main.set_playlist_current(if pl.is_empty() {
+            0
+        } else {
+            i32::try_from(pl.current_index() + 1).unwrap_or(i32::MAX)
+        });
+        main.set_playlist_focused_number(if pl.is_empty() {
+            0
+        } else {
+            i32::try_from(pl.focused_index() + 1).unwrap_or(i32::MAX)
+        });
+        main.set_playlist_ignored(i32::try_from(pl.ignored_count()).unwrap_or(i32::MAX));
+        main.set_playlist_truncated(pl.is_truncated());
+        main.set_playlist_stopped_failures(pl.stopped_after_failures());
+        if pl.is_open() {
+            let window = pl.window();
+            main.set_playlist_hidden_before(i32::try_from(window.hidden_before).unwrap_or(i32::MAX));
+            main.set_playlist_hidden_after(i32::try_from(window.hidden_after).unwrap_or(i32::MAX));
+            let rows: Vec<PlaylistRow> = window
+                .rows
+                .into_iter()
+                .map(|row| PlaylistRow {
+                    index: i32::try_from(row.index).unwrap_or(0),
+                    number: row.number,
+                    name: row.name.into(),
+                    is_current: row.is_current,
+                    is_focused: row.is_focused,
+                    unreadable: row.unreadable,
+                })
+                .collect();
+            main.set_playlist_rows(ModelRc::new(VecModel::from(rows)));
+        } else {
+            main.set_playlist_hidden_before(0);
+            main.set_playlist_hidden_after(0);
+            main.set_playlist_rows(ModelRc::new(VecModel::<PlaylistRow>::default()));
+        }
     }
 
     fn sync_smtc(&self) {

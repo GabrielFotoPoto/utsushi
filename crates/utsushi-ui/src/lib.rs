@@ -14,6 +14,7 @@ pub mod i18n;
 pub mod idle;
 pub mod model;
 pub mod osd;
+pub mod playlist;
 pub mod power;
 pub mod seek;
 pub mod temps;
@@ -25,6 +26,10 @@ pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
 pub use model::{Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status};
+pub use playlist::{
+    MAX_CONSECUTIVE_FAILURES, MAX_DISPLAY_NAME_CHARS, MAX_PLAYLIST_ENTRIES, PlaylistEntry, PlaylistState,
+    PlaylistWindow, PlaylistWindowRow, WINDOW_HALF_SPAN, sanitize_display_name,
+};
 pub use theme::{Theme, ThemeId};
 
 /// Les vues compilées depuis `ui/*.slint`.
@@ -33,7 +38,7 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, OsdWindow, RecentRow, Texts};
+pub use view::{BarWindow, MainWindow, OsdWindow, PlaylistRow, RecentRow, Texts};
 
 use slint::{Color, ComponentHandle};
 

@@ -613,3 +613,84 @@ msgstr "Audio stopped"
 
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "The audio decoding module stopped unexpectedly. Video playback continues without sound."
+
+msgid "Ouvrir un dossier"
+msgstr "Open a folder"
+
+msgid "Ouvrir un autre dossier"
+msgstr "Open another folder"
+
+msgid "Dossier sans fichier lisible"
+msgstr "Folder has no playable files"
+
+msgid "Dossier réseau refusé"
+msgstr "Network folder refused"
+
+msgid "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."
+msgstr "This folder contains no video files that the player can read."
+
+msgid "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."
+msgstr "For security reasons, Utsushi does not open network folders. Copy the files to a local drive."
+
+msgid "Liste"
+msgstr "Playlist"
+
+msgid "Liste de lecture"
+msgstr "Playlist"
+
+msgid "Fermer la liste de lecture"
+msgstr "Close playlist"
+
+msgid "En cours"
+msgstr "Playing"
+
+msgid "Illisible"
+msgstr "Unreadable"
+
+msgid "Rien n'est enregistré sur le disque."
+msgstr "Nothing is saved to disk."
+
+msgid "Liste limitée aux 10 000 premières entrées."
+msgstr "Playlist capped at the first 10,000 entries."
+
+msgid "Avance automatique arrêtée après 5 fichiers illisibles de suite."
+msgstr "Auto-advance stopped after 5 unreadable files in a row."
+
+msgid "Ouvrir un dossier comme liste de lecture"
+msgstr "Open a folder as a playlist"
+
+msgid "Dossier : {} - {} fichier, ordre naturel"
+msgstr "Folder: {} - {} file, natural order"
+
+msgid "Dossier : {} - {} fichiers, ordre naturel"
+msgstr "Folder: {} - {} files, natural order"
+
+msgid "Entrée {} sur {}."
+msgstr "Item {} of {}."
+
+msgid "1 fichier ignoré (format non pris en charge)."
+msgstr "1 file ignored (unsupported format)."
+
+msgid "{} fichiers ignorés (format non pris en charge)."
+msgstr "{} files ignored (unsupported format)."
+
+msgid "1 fichier avant"
+msgstr "1 file before"
+
+msgid "{} fichiers avant"
+msgstr "{} files before"
+
+msgid "1 fichier après"
+msgstr "1 file after"
+
+msgid "{} fichiers après"
+msgstr "{} files after"
+
+msgid "Focus : ligne {}."
+msgstr "Focus: row {}."
+
+msgid "1 fichier a été ignoré (format non pris en charge)."
+msgstr "1 file was ignored (unsupported format)."
+
+msgid "{} fichiers ont été ignorés (format non pris en charge)."
+msgstr "{} files were ignored (unsupported format)."

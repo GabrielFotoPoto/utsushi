@@ -6,10 +6,11 @@ import { Button, Focus, SeekBar } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
+import { PlaylistPanel, PlaylistRow } from "liste.slint";
 import { Texts } from "texts.slint";
 import { OsdWindow } from "osd.slint";
 
-export { Focus, OsdWindow, RecentRow, Theme, Texts }
+export { Focus, OsdWindow, PlaylistRow, RecentRow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -37,6 +38,11 @@ export component MainWindow inherits Window {
     in property <int> screen: 0;
     // Identifiant stable du genre d'erreur (`ErrorKind::id`) : les textes sont traduits ici, pas par Rust.
     in property <string> error-kind;
+    in property <int> error-ignored-count: 0;
+    // Avis non bloquant d'ouverture de dossier (la lecture en cours continue sans coupure).
+    in property <string> folder-notice-kind;
+    in property <int> folder-notice-ignored: 0;
+    callback dismiss-folder-notice();
     // Code d'echec de reparation du confinement (0 aucun, 1..6 selon la cause) et noms fixes des fichiers concernes.
     in property <int> sandbox-repair-error: 0;
     in property <string> sandbox-repair-file;
@@ -100,6 +106,23 @@ export component MainWindow inherits Window {
     in property <bool> end-choice-open: false;
     in property <int> end-choice-index: 0;
     callback end-choice-pick(int);
+
+    // --- Liste de lecture d'un dossier (S.7 video, D20) ---
+    in property <bool> playlist-open: false;
+    in property <string> playlist-folder-name;
+    in property <int> playlist-total: 0;
+    in property <int> playlist-current: 0;
+    in property <int> playlist-focused-number: 0;
+    in property <int> playlist-ignored: 0;
+    in property <bool> playlist-truncated: false;
+    in property <int> playlist-hidden-before: 0;
+    in property <int> playlist-hidden-after: 0;
+    in property <bool> playlist-stopped-failures: false;
+    in property <[PlaylistRow]> playlist-rows;
+    property <int> playlist-focus-tick: 0;
+    callback playlist-pick(int);
+    callback playlist-focus-changed(bool);
+    public function focus-playlist() { root.playlist-focus-tick += 1; }
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
     in property <bool> prefs-open: false;
@@ -187,12 +210,16 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
-            // --- Zone principale : etat vide, ouverture, erreur ou video ---
-            Rectangle {
+            // --- Zone principale : etat vide, ouverture, erreur ou video (+ panneau liste a droite) ---
+            HorizontalLayout {
                 vertical-stretch: 1;
                 min-height: 120px;
 
-                video-area := Rectangle {
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 200px;
+
+                    video-area := Rectangle {
                     background: root.screen == 2 ? black : Theme.background;
                     video-touch := TouchArea {
                         enabled: root.screen == 2 && !root.prefs-open;
@@ -238,11 +265,17 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                                 alignment: center;
+                                spacing: Theme.spacing;
                                 Button {
                                     name: "open-file";
                                     text: Texts.open-file;
                                     primary: true;
                                     clicked => { root.action("open"); }
+                                }
+                                Button {
+                                    name: "open-folder";
+                                    text: Texts.open-folder;
+                                    clicked => { root.action("open-folder"); }
                                 }
                             }
                         }
@@ -282,6 +315,9 @@ export component MainWindow inherits Window {
                                 accessible-role: AccessibleRole.text;
                             }
                             Body { text: Texts.error-detail(root.error-kind); }
+                            if root.error-kind == "folder-empty" && root.error-ignored-count > 0 : Body {
+                                text: Texts.folder-empty-ignored(root.error-ignored-count);
+                            }
                             if root.error-kind == "sandbox-folder-unreadable" && root.sandbox-repair-error != 0 : Body {
                                 text: Texts.sandbox-repair-error(root.sandbox-repair-error, root.sandbox-repair-file, root.sandbox-repair-rollback);
                                 color: Theme.error;
@@ -295,10 +331,16 @@ export component MainWindow inherits Window {
                                     primary: true;
                                     clicked => { root.authorize-folder(); }
                                 }
+                                if root.error-kind == "folder-empty" : Button {
+                                    name: "open-other-folder";
+                                    text: Texts.open-other-folder;
+                                    primary: true;
+                                    clicked => { root.action("open-folder"); }
+                                }
                                 Button {
                                     name: "open-other";
                                     text: Texts.open-other;
-                                    primary: root.error-kind != "sandbox-folder-unreadable";
+                                    primary: root.error-kind != "sandbox-folder-unreadable" && root.error-kind != "folder-empty";
                                     clicked => { root.action("open"); }
                                 }
                                 Button {
@@ -314,6 +356,24 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+                }
+
+                if root.playlist-open && !root.fullscreen && !root.prefs-open && !root.minimal : PlaylistPanel {
+                    folder-name: root.playlist-folder-name;
+                    total: root.playlist-total;
+                    current-number: root.playlist-current;
+                    focused-number: root.playlist-focused-number;
+                    ignored: root.playlist-ignored;
+                    truncated: root.playlist-truncated;
+                    hidden-before: root.playlist-hidden-before;
+                    hidden-after: root.playlist-hidden-after;
+                    stopped-after-failures: root.playlist-stopped-failures;
+                    rows: root.playlist-rows;
+                    focus-tick: root.playlist-focus-tick;
+                    pick(index) => { root.playlist-pick(index); }
+                    close => { root.action("close-playlist"); }
+                    focus-changed(has-focus) => { root.playlist-focus-changed(has-focus); }
                 }
             }
 
@@ -354,6 +414,14 @@ export component MainWindow inherits Window {
                 detail: Texts.error-detail(root.audio-notice-id);
                 primary-text: Texts.close;
                 primary => { root.dismiss-audio-notice(); }
+            }
+            if root.folder-notice-kind != "" && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
+                text: Texts.error-title(root.folder-notice-kind);
+                detail: root.folder-notice-kind == "folder-empty" && root.folder-notice-ignored > 0
+                    ? Texts.error-detail(root.folder-notice-kind) + " " + Texts.folder-empty-ignored(root.folder-notice-ignored)
+                    : Texts.error-detail(root.folder-notice-kind);
+                primary-text: Texts.close;
+                primary => { root.dismiss-folder-notice(); }
             }
             if root.fault-code != 0 && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.faulty-notice;
@@ -457,6 +525,13 @@ export component MainWindow inherits Window {
                         text: Texts.fullscreen;
                         enabled: root.screen == 2;
                         clicked => { root.action("toggle-fullscreen"); }
+                    }
+                    Button {
+                        name: "playlist";
+                        text: Texts.playlist;
+                        primary: root.playlist-open;
+                        enabled: root.playlist-total > 0;
+                        clicked => { root.action("toggle-playlist"); }
                     }
                 }
                 if root.screen == 2 : HorizontalLayout {

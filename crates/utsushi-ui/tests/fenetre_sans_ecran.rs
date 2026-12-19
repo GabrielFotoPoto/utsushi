@@ -159,7 +159,7 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
     // Aucun fichier : le bouton du centre, puis « Ouvrir » et « Préférences » de la barre du bas ; lecture, position
     // et plein écran sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
     main.set_screen(0);
-    assert_eq!(tab_cycle(main, 10), ["open-file", "open", "preferences"], "état vide");
+    assert_eq!(tab_cycle(main, 10), ["open-file", "open-folder", "open", "preferences"], "état vide");
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);

@@ -9,9 +9,9 @@
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
-use utsushi_ui::ErrorKind;
+use utsushi_ui::{ErrorKind, sanitize_display_name};
 
 /// Nombre d'entrées de dossier lues au plus (C85) : un dossier de 100 000 entrées ne fige pas l'interface. Au-delà, les
 /// entrées en trop sont ignorées, le fichier affiché restant toujours dans la liste.
@@ -40,6 +40,109 @@ impl FolderError {
             FolderError::Missing => ErrorKind::Missing,
         }
     }
+}
+
+/// Resultat de l'ouverture d'un dossier comme liste de lecture (S.7 video, D20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderListing {
+    /// Nom du dossier assaini (jamais un chemin complet).
+    pub folder_name: String,
+    /// Chemins des fichiers video pris en charge, tries dans l'ordre naturel.
+    pub files: Vec<PathBuf>,
+    /// Nombre de fichiers ordinaires ignores (format non pris en charge).
+    pub ignored: usize,
+    /// Vrai si le dossier contient plus de `MAX_ENTRIES` entrees.
+    pub truncated: bool,
+}
+
+/// Pourquoi un dossier n'a pas pu etre ouvert comme liste de lecture (jamais avec un chemin : C29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListError {
+    /// Chemin reseau UNC refuse par securite (CS23, C18).
+    NetworkPath,
+    /// Dossier illisible, absent ou sans droit d'acces.
+    Unreadable,
+    /// Dossier lisible mais sans aucun fichier video pris en charge.
+    Empty { ignored: usize },
+}
+
+impl ListError {
+    pub fn kind(self) -> ErrorKind {
+        match self {
+            ListError::NetworkPath => ErrorKind::FolderNetworkRefused,
+            ListError::Unreadable => ErrorKind::FolderUnreadable,
+            ListError::Empty { .. } => ErrorKind::FolderEmpty,
+        }
+    }
+
+    pub fn ignored_count(self) -> usize {
+        match self {
+            ListError::Empty { ignored } => ignored,
+            _ => 0,
+        }
+    }
+}
+
+/// Vrai si `path` designe un partage reseau UNC (`\\serveur\partage`, `\\?\UNC\...` ou `//serveur/partage`).
+/// Les chemins locaux etendus (`\\?\C:\...`) et de peripherique (`\\.\...`) ne sont pas des chemins reseau.
+pub fn is_unc_path(path: &Path) -> bool {
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    {
+        return true;
+    }
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\");
+    }
+    if text.starts_with(r"\\.\") {
+        return false;
+    }
+    text.starts_with(r"\\") || text.starts_with("//")
+}
+
+/// Liste les fichiers video pris en charge d'un dossier, dans l'ordre naturel, sans recursion ni lien symbolique.
+/// Refuse les chemins reseau UNC avant tout acces disque.
+pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
+    list_folder_within(dir, MAX_ENTRIES)
+}
+
+/// Comme [`list_folder`], en lisant au plus `limit` entrees du dossier.
+pub fn list_folder_within(dir: &Path, limit: usize) -> Result<FolderListing, ListError> {
+    if is_unc_path(dir) {
+        return Err(ListError::NetworkPath);
+    }
+    if dir.as_os_str().is_empty() {
+        return Err(ListError::Unreadable);
+    }
+    let mut entries = fs::read_dir(dir).map_err(|_| ListError::Unreadable)?;
+    let mut names: Vec<OsString> = Vec::new();
+    let mut ignored: usize = 0;
+    for entry in entries.by_ref().take(limit) {
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        // Pas de recursion, et les liens symboliques restent exclus (file_type ne les suit pas).
+        if kind.is_symlink() || !kind.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if is_playable_name(&name) {
+            names.push(name);
+        } else {
+            ignored = ignored.saturating_add(1);
+        }
+    }
+    let truncated = entries.next().is_some();
+    if names.is_empty() {
+        return Err(ListError::Empty { ignored });
+    }
+    names.sort_by(|a, b| {
+        let (a_text, b_text) = (a.to_string_lossy(), b.to_string_lossy());
+        natural_cmp(&a_text, &b_text).then_with(|| a_text.cmp(&b_text))
+    });
+    let folder_name = dir.file_name().map(|n| sanitize_display_name(&n.to_string_lossy())).unwrap_or_default();
+    let files = names.into_iter().map(|name| dir.join(name)).collect();
+    Ok(FolderListing { folder_name, files, ignored, truncated })
 }
 
 /// Le voisin de `current` dans son dossier : `Ok(None)` au bout de la liste (pas de boucle, pas d'erreur).
@@ -323,5 +426,111 @@ mod tests {
         let longer = format!("1{}", "0".repeat(5_000));
         assert_eq!(natural_cmp(&long, &longer), Ordering::Less);
         assert_eq!(natural_cmp(&format!("a{long}"), &format!("a{long}")), Ordering::Equal);
+    }
+
+    #[test]
+    fn given_24_demo_episodes_when_listed_then_all_are_returned_in_natural_order() {
+        let folder = Folder::new("demo-24");
+        for i in (1..=24).rev() {
+            folder.file(&format!("DEMO-Serie.S01E{i:03}.Titre.mkv"));
+        }
+        let listing = list_folder(&folder.0).expect("liste valide");
+        assert_eq!(listing.files.len(), 24);
+        assert_eq!(listing.ignored, 0);
+        assert!(!listing.truncated);
+        assert_eq!(listing.files[0].file_name().unwrap(), "DEMO-Serie.S01E001.Titre.mkv");
+        assert_eq!(listing.files[23].file_name().unwrap(), "DEMO-Serie.S01E024.Titre.mkv");
+    }
+
+    #[test]
+    fn given_e2_e10_e11_when_listed_then_order_is_natural() {
+        let folder = Folder::new("demo-naturel");
+        folder.file("DEMO-Serie.E11.mkv");
+        folder.file("DEMO-Serie.E2.mkv");
+        folder.file("DEMO-Serie.E10.mkv");
+        let listing = list_folder(&folder.0).expect("liste valide");
+        let names: Vec<_> =
+            listing.files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["DEMO-Serie.E2.mkv", "DEMO-Serie.E10.mkv", "DEMO-Serie.E11.mkv"]);
+    }
+
+    #[test]
+    fn given_unsupported_files_and_subfolders_when_listed_then_only_supported_files_are_kept_and_ignored_counted() {
+        let folder = Folder::new("demo-ignores");
+        folder.file("DEMO-E01.mkv");
+        folder.file("DEMO-notes.txt");
+        folder.file("DEMO-autre.webm");
+        let sub = folder.path("sous-dossier");
+        fs::create_dir(&sub).expect("sous-dossier");
+        fs::write(sub.join("DEMO-cache.mkv"), b"").expect("fichier dans sous-dossier");
+        let listing = list_folder(&folder.0).expect("liste valide");
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.files[0].file_name().unwrap(), "DEMO-E01.mkv");
+        assert_eq!(listing.ignored, 2, "txt et webm ignores, sous-dossier non parcouru");
+    }
+
+    #[test]
+    fn given_empty_or_unplayable_folder_when_listed_then_empty_error_reports_ignored_count() {
+        let folder = Folder::new("demo-vide");
+        assert_eq!(list_folder(&folder.0), Err(ListError::Empty { ignored: 0 }));
+        folder.file("DEMO-a.txt");
+        folder.file("DEMO-b.webm");
+        assert_eq!(list_folder(&folder.0), Err(ListError::Empty { ignored: 2 }));
+        assert_eq!(ListError::Empty { ignored: 2 }.kind(), ErrorKind::FolderEmpty);
+    }
+
+    #[test]
+    fn given_unreadable_or_missing_folder_when_listed_then_unreadable_error_is_returned() {
+        let folder = Folder::new("demo-absent");
+        let missing = folder.0.clone();
+        drop(folder);
+        assert_eq!(list_folder(&missing), Err(ListError::Unreadable));
+        assert_eq!(ListError::Unreadable.kind(), ErrorKind::FolderUnreadable);
+    }
+
+    #[test]
+    fn given_unc_paths_when_checked_or_listed_then_network_paths_are_refused_without_disk_access() {
+        for unc in
+            [r"\\serveur\partage", r"\\serveur\partage\DEMO-Serie", r"\\?\UNC\serveur\partage", "//serveur/partage"]
+        {
+            let path = Path::new(unc);
+            assert!(is_unc_path(path), "{unc}");
+            assert_eq!(list_folder(path), Err(ListError::NetworkPath));
+        }
+        for local in [r"C:\DEMO-Serie", r"\\?\C:\DEMO-Serie", r"D:\Videos\DEMO"] {
+            assert!(!is_unc_path(Path::new(local)), "{local}");
+        }
+        assert_eq!(ListError::NetworkPath.kind(), ErrorKind::FolderNetworkRefused);
+    }
+
+    #[test]
+    fn given_folder_over_limit_when_listed_then_entries_are_bounded_and_truncated_flagged() {
+        let folder = Folder::new("demo-limite");
+        for i in 1..=25 {
+            folder.file(&format!("DEMO-E{i:03}.mkv"));
+        }
+        let listing = list_folder_within(&folder.0, 10).expect("liste bornee");
+        assert_eq!(listing.files.len(), 10);
+        assert!(listing.truncated);
+    }
+
+    #[test]
+    fn given_a_symlink_file_in_folder_when_listed_then_symlink_is_excluded() {
+        let folder = Folder::new("demo-symlink");
+        let real = folder.file("DEMO-E01.mkv");
+        let target = folder.file("DEMO-cible.txt");
+        let link = folder.path("DEMO-E02.mkv");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link);
+        if created.is_err() {
+            // Sous Windows sans privilege de lien symbolique ni mode developpeur, on verifie au moins que
+            // le test ne casse pas sur un poste restreint ; le code filtre explicitement `kind.is_symlink()`.
+            return;
+        }
+        let listing = list_folder(&folder.0).expect("liste valide");
+        assert_eq!(listing.files, vec![real], "le lien symbolique est exclu de la liste");
+        assert_eq!(listing.ignored, 1, "seul DEMO-cible.txt est compte comme ignore");
     }
 }
