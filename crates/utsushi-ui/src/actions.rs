@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::menu::MenuPress;
+
 /// Les actions du lecteur. Un identifiant de plus ne se crée qu'ici (liste fermée de C39, plus `FocusBar`,
 /// nécessaire à C37 : la barre du plein écran doit être atteignable au clavier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,10 +98,12 @@ pub enum ActionId {
     PlaylistFirst,
     PlaylistLast,
     PlaylistPlay,
+    /// Ouvre le menu contextuel : clic droit, touche Menu, Maj+F10 (lot M.0).
+    OpenContextMenu,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 52] = [
+    pub const ALL: [ActionId; 53] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -152,6 +156,7 @@ impl ActionId {
         ActionId::PlaylistFirst,
         ActionId::PlaylistLast,
         ActionId::PlaylistPlay,
+        ActionId::OpenContextMenu,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -209,6 +214,7 @@ impl ActionId {
             ActionId::PlaylistFirst => "playlist-first",
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
+            ActionId::OpenContextMenu => "context-menu",
         }
     }
 
@@ -234,6 +240,8 @@ pub enum KeyCode {
     Tab,
     /// Retour arrière (2.5 : l'effacement des repères A-B, avec Ctrl).
     Backspace,
+    /// Touche Menu (applications) du clavier.
+    Menu,
     /// Touche de fonction, de 1 à 24.
     F(u8),
     /// Caractère imprimable, en minuscule.
@@ -270,6 +278,8 @@ pub enum Gesture {
     WheelRight,
     /// Un cran de molette horizontale vers la gauche (recule, comme Maj+molette sous Windows).
     WheelLeft,
+    /// Clic du bouton droit (menu contextuel, lot M.0).
+    RightClick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -321,6 +331,7 @@ fn parse_gesture(name: &str) -> Option<Gesture> {
         "wheelbackward" => Some(Gesture::WheelBackward),
         "wheelright" => Some(Gesture::WheelRight),
         "wheelleft" => Some(Gesture::WheelLeft),
+        "rightclick" => Some(Gesture::RightClick),
         _ => None,
     }
 }
@@ -341,6 +352,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "escape" => KeyCode::Escape,
         "tab" => KeyCode::Tab,
         "backspace" => KeyCode::Backspace,
+        "menu" => KeyCode::Menu,
         "comma" => KeyCode::Char(','),
         "plus" => KeyCode::Char('+'),
         _ => {
@@ -495,10 +507,13 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 62] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("RightClick", Context::Always, "context-menu"),
+    ("Menu", Context::Always, "context-menu"),
+    ("Shift+F10", Context::Always, "context-menu"),
     ("Escape", Context::PlaylistShown, "close-playlist"),
     ("Up", Context::PlaylistFocused, "playlist-up"),
     ("Down", Context::PlaylistFocused, "playlist-down"),
@@ -613,6 +628,25 @@ impl ActionTable {
     }
 }
 
+// --- Le clavier du menu contextuel (lot M.0) : les touches ne sont connues que d'ici ----------------------------
+
+impl MenuPress {
+    /// Réduit une touche de la table à ce que le menu comprend. Les touches qui l'ouvrent (Menu, Maj+F10) le ferment ;
+    /// tout le reste est sans effet, sans jamais agir sur le lecteur derrière (le menu a le clavier).
+    pub fn from_input(input: Input) -> MenuPress {
+        match input {
+            Input::Key(KeyCode::Up, Modifiers::NONE) => MenuPress::Up,
+            Input::Key(KeyCode::Down, Modifiers::NONE) => MenuPress::Down,
+            Input::Key(KeyCode::Home, Modifiers::NONE) => MenuPress::First,
+            Input::Key(KeyCode::End, Modifiers::NONE) => MenuPress::Last,
+            Input::Key(KeyCode::Enter | KeyCode::Space, Modifiers::NONE) => MenuPress::Activate,
+            Input::Key(KeyCode::Escape | KeyCode::Menu, Modifiers::NONE) => MenuPress::Close,
+            Input::Key(KeyCode::F(10), Modifiers { ctrl: false, alt: false, shift: true }) => MenuPress::Close,
+            _ => MenuPress::Other,
+        }
+    }
+}
+
 // --- Du texte de Slint vers une entrée -----------------------------------------------------------------------
 
 /// Convertit l'événement de touche de Slint (texte et modificateurs) en [`Input`]. `None` : touche sans effet
@@ -637,6 +671,7 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::Escape, KeyCode::Escape),
         (Key::Tab, KeyCode::Tab),
         (Key::Backspace, KeyCode::Backspace),
+        (Key::Menu, KeyCode::Menu),
     ];
     if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
         return Some(Input::Key(*code, modifiers));
@@ -1009,13 +1044,14 @@ mod tests {
             KeyCode::Enter,
             KeyCode::Escape,
             KeyCode::Tab,
+            KeyCode::Menu,
         ];
         let functions = (1..=24).map(KeyCode::F);
         let chars = ('a'..='z').chain('0'..='9').chain(",+-.<>/;'[]=`\\ß".chars()).map(KeyCode::Char);
         named.into_iter().chain(functions).chain(chars).collect()
     }
 
-    fn every_gesture() -> [Gesture; 6] {
+    fn every_gesture() -> [Gesture; 7] {
         [
             Gesture::Click,
             Gesture::DoubleClick,
@@ -1023,6 +1059,7 @@ mod tests {
             Gesture::WheelBackward,
             Gesture::WheelRight,
             Gesture::WheelLeft,
+            Gesture::RightClick,
         ]
     }
 

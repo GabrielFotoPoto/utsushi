@@ -2,7 +2,7 @@
 //!
 //! Windows seulement (lot 1). `engine` ne connaît ni Slint ni le clavier ; `map` traduit tout ce qui peut mal
 //! tourner en une erreur lisible ; l'interface (`utsushi-ui`) décide, ce crate exécute. Le code `unsafe` est
-//! confiné à `app`, `placement` et `sizing` (fenêtres et écrans Win32), `dialog` et `location` (COM, shell), chaque bloc avec sa justification.
+//! confiné à `app`, `menu_window`, `osd`, `placement` et `sizing` (fenêtres et écrans Win32), `dialog` et `location` (COM, shell), chaque bloc avec sa justification.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -24,6 +24,7 @@ pub mod folder;
 pub mod formats;
 pub mod location;
 pub mod map;
+pub mod menu_window;
 pub mod osd;
 pub mod placement;
 pub mod ratio;

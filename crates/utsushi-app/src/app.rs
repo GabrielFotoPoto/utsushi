@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::winit_030::WinitWindowAccessor;
-use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::WindowLevel;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
@@ -23,6 +23,7 @@ use utsushi_store::ColorChoice;
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
+use utsushi_ui::menu::{ContextMenu, MenuPress, MenuStep};
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
@@ -32,8 +33,9 @@ use utsushi_ui::{
     BarWindow, Language, MainWindow, PlaylistRow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main,
     format_time,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -47,6 +49,7 @@ use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Start
 use crate::factory::{self, Rect, WindowSpec};
 use crate::folder::{self, Direction};
 use crate::location;
+use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
 use crate::single::handoff::hand_over;
@@ -361,6 +364,13 @@ fn build(setup: Setup) -> Result<(), StartError> {
         bar_unavailable: Cell::new(false),
         overlay: RefCell::new(None),
         overlay_unavailable: Cell::new(false),
+        menu: RefCell::new(None),
+        menu_unavailable: Cell::new(false),
+        menu_state: RefCell::new(None),
+        menu_anchor: Cell::new(None),
+        menu_pending: Cell::new(None),
+        pointer: Cell::new((0.0, 0.0)),
+        menu_blurred_at: Cell::new(None),
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
@@ -494,6 +504,19 @@ struct App {
     /// La superposition des retours à l'écran (2.8) : créée au premier retour, jamais recréée (C62).
     overlay: RefCell<Option<Overlay>>,
     overlay_unavailable: Cell<bool>,
+    /// Le menu contextuel (M.0) : créé à la première ouverture, jamais recréé ; cache entre deux ouvertures.
+    menu: RefCell<Option<MenuPopup>>,
+    menu_unavailable: Cell<bool>,
+    /// Le menu ouvert : son contenu et sa ligne sélectionnée (`None` : fermé).
+    menu_state: RefCell<Option<ContextMenu>>,
+    /// Où le clic droit en cours a eu lieu (écran, pixels physiques) ; `None` : au centre (touche Menu, Maj+F10).
+    menu_anchor: Cell<Option<(i32, i32)>>,
+    /// L'ancrage du menu qui attend sa pose (après un tour de la boucle d'événements).
+    menu_pending: Cell<Option<Anchor>>,
+    /// Dernière position du pointeur dans la fenêtre du lecteur (pixels physiques).
+    pointer: Cell<(f64, f64)>,
+    /// Quand le menu a perdu le premier plan : le clic qui l'a fait perdre ne doit rien déclencher (M0.6).
+    menu_blurred_at: Cell<Option<Instant>>,
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
@@ -596,6 +619,9 @@ impl App {
                         "double-click" => Gesture::DoubleClick,
                         _ => return,
                     };
+                    if app.swallow_menu_click() {
+                        return;
+                    }
                     app.on_input(Input::gesture(gesture));
                 }
             }
@@ -718,6 +744,23 @@ impl App {
                 ) && let Some(app) = with_app(&weak)
                 {
                     app.sync_overlay();
+                    // Un menu resté ouvert ne suivrait plus ce qu'il montre : il se ferme.
+                    app.close_menu(false);
+                }
+                // Clic droit (M.0) : lu ici, sur la fenêtre système, pour qu'il agisse partout (accueil, erreur,
+                // vidéo) sans dépendre du contrôle Slint qui se trouve dessous.
+                match event {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        if let Some(app) = with_app(&weak) {
+                            app.pointer.set((position.x, position.y));
+                        }
+                    }
+                    WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => {
+                        if let Some(app) = with_app(&weak) {
+                            app.on_right_click();
+                        }
+                    }
+                    _ => {}
                 }
                 slint::winit_030::EventResult::Propagate
             }
@@ -863,6 +906,7 @@ impl App {
                 Effect::CloseFile => self.close_file(),
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
+                Effect::OpenContextMenu => self.open_context_menu(),
             }
         }
         self.refresh();
@@ -1519,6 +1563,9 @@ impl App {
             if let Some(overlay) = self.overlay.borrow().as_ref() {
                 overlay.set_theme(&theme);
             }
+            if let Some(menu) = self.menu.borrow().as_ref() {
+                menu.set_theme(&theme);
+            }
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
@@ -1891,7 +1938,14 @@ impl App {
             self.overlay.borrow_mut().take();
             self.overlay_failed();
         }
-        bar_failed || overlay_failed
+        // Le menu contextuel de même : le lecteur continue sans lui (les raccourcis et les boutons restent).
+        let menu_failed = self.menu.borrow().as_ref().is_some_and(MenuPopup::has_failed);
+        if menu_failed {
+            self.menu.borrow_mut().take();
+            self.menu_state.borrow_mut().take();
+            self.menu_unavailable.set(true);
+        }
+        bar_failed || overlay_failed || menu_failed
     }
 
     fn bar_hwnd(&self) -> Option<HWND> {
@@ -1947,6 +2001,226 @@ impl App {
         }
         if self.cursor_idle.borrow_mut().poll(now, false) {
             self.main.set_cursor_hidden(true);
+        }
+    }
+
+    // --- Menu contextuel (lot M.0) ----------------------------------------------------------------------------------------
+
+    /// Le clic droit : la table décide (`RightClick`), le point où il a eu lieu dit où poser le menu.
+    fn on_right_click(&self) {
+        let (x, y) = self.pointer.get();
+        let mut point = POINT { x: x.round() as i32, y: y.round() as i32 };
+        // SAFETY : fenêtre du lecteur, vivante ; `point` est locale.
+        if !unsafe { ClientToScreen(self.main_hwnd, &mut point) }.as_bool() {
+            return;
+        }
+        self.menu_anchor.set(Some((point.x, point.y)));
+        self.on_input(Input::gesture(Gesture::RightClick));
+        self.menu_anchor.set(None);
+    }
+
+    /// Vrai si ce clic gauche est celui qui a fait perdre le premier plan au menu : il ferme le menu, rien d'autre
+    /// (ni pause, ni plein écran). Une fenêtre courte : un menu fermé par Alt+Tab ne mange pas le clic suivant.
+    fn swallow_menu_click(&self) -> bool {
+        const WINDOW: Duration = Duration::from_millis(400);
+        self.menu_blurred_at.take().is_some_and(|at| at.elapsed() < WINDOW)
+    }
+
+    /// Le centre de la zone vidéo, ou de la zone cliente à l'accueil (touche Menu, Maj+F10).
+    fn menu_center(&self) -> Option<(i32, i32)> {
+        if let Some((x, y, width, height)) = self.video_screen_rect() {
+            return Some((x + i32::try_from(width / 2).ok()?, y + i32::try_from(height / 2).ok()?));
+        }
+        let size = self.main.window().size();
+        let mut point = POINT { x: i32::try_from(size.width / 2).ok()?, y: i32::try_from(size.height / 2).ok()? };
+        // SAFETY : fenêtre du lecteur, vivante ; `point` est locale.
+        unsafe { ClientToScreen(self.main_hwnd, &mut point) }.as_bool().then_some((point.x, point.y))
+    }
+
+    fn open_context_menu(&self) {
+        if self.menu_unavailable.get() {
+            return;
+        }
+        let menu = {
+            let model = self.model.borrow();
+            ContextMenu::open(model.playlist(), model.table())
+        };
+        if self.menu.borrow().is_none() && !self.create_menu() {
+            return;
+        }
+        let anchor = match self.menu_anchor.take() {
+            Some((x, y)) => Anchor::Corner(x, y),
+            None => match self.menu_center() {
+                Some((x, y)) => Anchor::Center(x, y),
+                None => return,
+            },
+        };
+        if let Some(popup) = self.menu.borrow().as_ref() {
+            popup.set_content(&menu);
+        }
+        *self.menu_state.borrow_mut() = Some(menu);
+        self.menu_pending.set(Some(anchor));
+        self.menu_blurred_at.set(None);
+        // Les lignes ne prennent leur taille qu'après un tour de la boucle d'événements : la pose se fait ensuite.
+        self.settle_menu(0);
+    }
+
+    /// La taille du menu connue, le menu se pose près de son ancrage, entièrement dans l'écran, et prend le clavier.
+    fn place_menu(&self, anchor: Anchor) -> bool {
+        let Some(rect) = self.menu.borrow().as_ref().map(|popup| {
+            let size = popup.physical_size(self.main.window().scale_factor());
+            let (x, y) = anchor.point();
+            let work = work_area_near((x, y, 1, 1)).unwrap_or((i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2));
+            let (left, top) = place_in(work, size, anchor);
+            (left, top, size.0, size.1)
+        }) else {
+            return false;
+        };
+        self.menu.borrow().as_ref().is_some_and(|popup| popup.place(rect, true))
+    }
+
+    fn create_menu(&self) -> bool {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        let blur = {
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.menu_lost_foreground();
+                }
+            }
+        };
+        match MenuPopup::create(self.main_hwnd, &self.theme.borrow(), blur) {
+            Ok(popup) => {
+                self.wire_menu(&popup, weak);
+                *self.menu.borrow_mut() = Some(popup);
+                true
+            }
+            Err(_) => {
+                self.menu_unavailable.set(true);
+                false
+            }
+        }
+    }
+
+    fn wire_menu(&self, popup: &MenuPopup, weak: Option<Weak<App>>) {
+        let window = popup.window();
+        window.on_key_event({
+            let weak = weak.clone();
+            move |text, ctrl, alt, shift| {
+                let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return false };
+                match input_from_slint(text.as_str(), Modifiers { ctrl, alt, shift }) {
+                    Some(input) => {
+                        app.menu_press(MenuPress::from_input(input));
+                        true
+                    }
+                    None => false,
+                }
+            }
+        });
+        window.on_hovered({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.menu_hover(usize::try_from(index).unwrap_or(0));
+                }
+            }
+        });
+        window.on_activated(move |index| {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.menu_activate(usize::try_from(index).unwrap_or(0));
+            }
+        });
+    }
+
+    /// Pose le menu dès que sa fenêtre système existe et que ses lignes ont leur taille, puis lui donne le clavier.
+    fn settle_menu(&self, tries: u32) {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_millis(u64::from(tries.min(10))), move || {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return };
+            if app.menu_state.borrow().is_none() {
+                return;
+            }
+            let Some(anchor) = app.menu_pending.get() else { return };
+            let ready =
+                app.menu.borrow().as_ref().is_some_and(|popup| popup.hwnd().is_some()) && app.place_menu(anchor);
+            if ready {
+                app.menu_pending.set(None);
+                app.focus_menu();
+            } else if tries < 200 {
+                app.settle_menu(tries + 1);
+            }
+        });
+    }
+
+    fn focus_menu(&self) {
+        if let Some(popup) = self.menu.borrow().as_ref() {
+            popup.take_foreground();
+        }
+    }
+
+    fn menu_press(&self, press: MenuPress) {
+        let step = self.menu_state.borrow_mut().as_mut().map(|menu| menu.on_key(press));
+        if let Some(step) = step {
+            self.apply_menu_step(step);
+        }
+    }
+
+    fn menu_hover(&self, index: usize) {
+        if let Some(menu) = self.menu_state.borrow_mut().as_mut() {
+            menu.select(index);
+            if let Some(popup) = self.menu.borrow().as_ref() {
+                popup.set_selected(menu.selected());
+            }
+        }
+    }
+
+    fn menu_activate(&self, index: usize) {
+        let step = self.menu_state.borrow_mut().as_mut().map(|menu| menu.activate(index));
+        if let Some(step) = step {
+            self.apply_menu_step(step);
+        }
+    }
+
+    fn apply_menu_step(&self, step: MenuStep) {
+        match step {
+            MenuStep::Stay => {}
+            MenuStep::Select(index) => {
+                if let Some(popup) = self.menu.borrow().as_ref() {
+                    popup.set_selected(index);
+                }
+            }
+            MenuStep::Close => self.close_menu(true),
+            // Le menu se ferme **avant** l'action : un sélecteur modal ne s'ouvre pas sous lui (M0.8).
+            MenuStep::Perform(action) => {
+                self.close_menu(true);
+                let effects = self.model.borrow_mut().perform(action);
+                self.apply(effects);
+            }
+        }
+    }
+
+    /// Cache le menu. `give_back` : le premier plan et le clavier reviennent à la fenêtre du lecteur.
+    fn close_menu(&self, give_back: bool) {
+        // L'état part d'abord : rendre le premier plan fait perdre le focus au menu, et ce rappel ne doit plus rien faire.
+        self.menu_pending.set(None);
+        if self.menu_state.borrow_mut().take().is_none() {
+            return;
+        }
+        if let Some(popup) = self.menu.borrow().as_ref() {
+            popup.hide();
+        }
+        if give_back {
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'agir dans ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            self.main.invoke_focus_window();
+        }
+    }
+
+    /// Le menu a perdu le premier plan (clic ailleurs, Alt+Tab) : il se ferme, et le clic gauche qui suit de près est avalé.
+    fn menu_lost_foreground(&self) {
+        if self.menu_state.borrow().is_some() {
+            self.menu_blurred_at.set(Some(Instant::now()));
+            self.close_menu(false);
         }
     }
 
@@ -2125,6 +2399,8 @@ impl App {
         self.guard.borrow_mut().update(false);
         self.smtc.borrow_mut().take();
         self.overlay.borrow_mut().take();
+        self.menu_state.borrow_mut().take();
+        self.menu.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();
         }
