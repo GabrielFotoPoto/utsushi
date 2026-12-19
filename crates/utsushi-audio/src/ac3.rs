@@ -21,6 +21,22 @@ pub const MAX_AC3_PACKET_BYTES: usize = 16 * 1024;
 /// Plafond d'échantillons f32 produits par un paquet (garde-fou après décodage).
 const MAX_OUTPUT_SAMPLES_PER_PACKET: usize = 8 * 1536 * 8 * 2;
 
+/// Nombre maximal de sorties du décodeur lues pour un seul paquet (trames audio ou non) : une trame AC-3 / E-AC-3
+/// donne au plus 6 blocs ; 64 laisse de la marge et interdit toute boucle sans fin si le décodeur émet des
+/// évènements non audio.
+pub const MAX_OUTPUTS_PER_PACKET: usize = 64;
+
+/// Échec de décodage d'un paquet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ac3Error {
+    /// Paquet illisible : ignoré par la session, qui échoue après plusieurs paquets consécutifs.
+    Recoverable,
+    /// La fréquence ou le nombre de canaux a changé en cours de flux : la session s'arrête en `CorruptMedia`.
+    StreamChanged,
+    /// Erreur typée qui arrête la session telle quelle.
+    Fatal(ErrorCode),
+}
+
 /// Décodeur AC-3 / E-AC-3 d'une session.
 pub struct Ac3Decoder {
     inner: Box<dyn Decoder>,
@@ -36,7 +52,13 @@ impl Ac3Decoder {
         let mut registry = CodecRegistry::new();
         oxideav_ac3::register_codecs(&mut registry);
         let inner = registry.first_decoder(&params).map_err(|_| ErrorCode::UnsupportedAudio)?;
-        Ok(Self { inner, sample_rate, channels: None })
+        Ok(Self::from_decoder(inner, sample_rate))
+    }
+
+    /// Enveloppe un décodeur déjà construit (tests avec un décodeur factice).
+    #[doc(hidden)]
+    pub fn from_decoder(inner: Box<dyn Decoder>, sample_rate: u32) -> Self {
+        Self { inner, sample_rate, channels: None }
     }
 
     /// Nombre de canaux de sortie (connu après la première trame décodée).
@@ -49,52 +71,56 @@ impl Ac3Decoder {
     }
 
     /// Décode un paquet du conteneur vers du PCM f32 entrelacé en ordre WAVE, ajouté à `out`.
-    pub fn decode_packet(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<(), ErrorCode> {
+    pub fn decode_packet(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<(), Ac3Error> {
         if data.len() > MAX_AC3_PACKET_BYTES {
-            return Err(ErrorCode::LimitExceeded);
+            return Err(Ac3Error::Fatal(ErrorCode::LimitExceeded));
         }
-        if packet_sample_rate(data) != Some(self.sample_rate) {
-            return Err(ErrorCode::CorruptMedia);
+        match packet_sample_rate(data) {
+            Some(rate) if rate == self.sample_rate => {}
+            Some(_) => return Err(Ac3Error::StreamChanged),
+            None => return Err(Ac3Error::Recoverable),
         }
         let packet = Packet::new(0, TimeBase::new(1, i64::from(self.sample_rate)), data.to_vec());
-        self.inner.send_packet(&packet).map_err(|_| ErrorCode::CorruptMedia)?;
+        self.inner.send_packet(&packet).map_err(|_| Ac3Error::Recoverable)?;
         let start = out.len();
-        loop {
+        for _ in 0..MAX_OUTPUTS_PER_PACKET {
             match self.inner.receive_frame() {
                 Ok(Frame::Audio(frame)) => self.append_frame(&frame, out)?,
                 Ok(_) => {}
                 Err(Error::NeedMore | Error::Eof) => return Ok(()),
-                Err(_) => return Err(ErrorCode::CorruptMedia),
+                Err(_) => return Err(Ac3Error::Recoverable),
             }
             if out.len() - start > MAX_OUTPUT_SAMPLES_PER_PACKET {
-                return Err(ErrorCode::LimitExceeded);
+                return Err(Ac3Error::Fatal(ErrorCode::LimitExceeded));
             }
         }
+        Err(Ac3Error::Fatal(ErrorCode::LimitExceeded))
     }
 
-    fn append_frame(&mut self, frame: &oxideav_core::AudioFrame, out: &mut Vec<f32>) -> Result<(), ErrorCode> {
+    fn append_frame(&mut self, frame: &oxideav_core::AudioFrame, out: &mut Vec<f32>) -> Result<(), Ac3Error> {
         let samples = frame.samples as usize;
-        let bytes = frame.data.first().ok_or(ErrorCode::CorruptMedia)?;
+        let bytes = frame.data.first().ok_or(Ac3Error::Recoverable)?;
         if samples == 0 || bytes.is_empty() || bytes.len() % (4 * samples) != 0 {
-            return Err(ErrorCode::CorruptMedia);
+            return Err(Ac3Error::Recoverable);
         }
-        let channels = u8::try_from(bytes.len() / 4 / samples).map_err(|_| ErrorCode::UnsupportedAudio)?;
+        let channels =
+            u8::try_from(bytes.len() / 4 / samples).map_err(|_| Ac3Error::Fatal(ErrorCode::UnsupportedAudio))?;
         let locked = match self.channels {
             Some(locked) => locked,
             None => {
-                let negotiated = negotiate_channels(channels, channels)?;
+                let negotiated = negotiate_channels(channels, channels).map_err(Ac3Error::Fatal)?;
                 self.channels = Some(negotiated);
                 negotiated
             }
         };
         if channels != locked {
-            return Err(ErrorCode::CorruptMedia);
+            return Err(Ac3Error::StreamChanged);
         }
         let first = out.len();
         out.extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
         if out[first..].iter().any(|s| !s.is_finite()) {
             out.truncate(first);
-            return Err(ErrorCode::CorruptMedia);
+            return Err(Ac3Error::Recoverable);
         }
         if channels == 8 {
             remap_71_to_wave(&mut out[first..]);

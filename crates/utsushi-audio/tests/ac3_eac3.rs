@@ -5,7 +5,9 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use utsushi_audio::ac3::{Ac3Decoder, MAX_AC3_PACKET_BYTES, negotiate_channels, packet_sample_rate, remap_71_to_wave};
+use utsushi_audio::ac3::{
+    Ac3Decoder, Ac3Error, MAX_AC3_PACKET_BYTES, negotiate_channels, packet_sample_rate, remap_71_to_wave,
+};
 use utsushi_audio::downmix::downmix_to_stereo;
 use utsushi_audio::{AudioDecoderSession, STREAM_BLOCK_FRAMES};
 use utsushi_ipc::ErrorCode;
@@ -111,6 +113,8 @@ fn given_71_declared_but_decoded_as_six_when_negotiating_then_follows_51_path() 
     assert_eq!(negotiate_channels(6, 8), Ok(8));
     assert_eq!(negotiate_channels(2, 6), Ok(6));
     assert_eq!(negotiate_channels(6, 3), Err(ErrorCode::UnsupportedAudio));
+    assert_eq!(negotiate_channels(6, 5), Err(ErrorCode::UnsupportedAudio));
+    assert_eq!(negotiate_channels(8, 7), Err(ErrorCode::UnsupportedAudio));
     assert_eq!(negotiate_channels(6, 0), Err(ErrorCode::UnsupportedAudio));
     assert_eq!(negotiate_channels(6, 9), Err(ErrorCode::UnsupportedAudio));
 }
@@ -138,7 +142,7 @@ fn given_packet_with_other_sample_rate_when_decoding_then_corrupt_media() {
     packet[1] = 0x77;
     packet[4] = 0x40; // 44,1 kHz
     packet[5] = 0x80; // bsid 16
-    assert_eq!(dec.decode_packet(&packet, &mut out), Err(ErrorCode::CorruptMedia));
+    assert_eq!(dec.decode_packet(&packet, &mut out), Err(Ac3Error::StreamChanged));
     assert!(out.is_empty());
 }
 
@@ -151,7 +155,7 @@ fn given_oversized_packet_when_decoding_then_limit_exceeded_without_decoding() {
     let mut big = vec![0u8; MAX_AC3_PACKET_BYTES + 1];
     big[0] = 0x0B;
     big[1] = 0x77;
-    assert_eq!(dec.decode_packet(&big, &mut out), Err(ErrorCode::LimitExceeded));
+    assert_eq!(dec.decode_packet(&big, &mut out), Err(Ac3Error::Fatal(ErrorCode::LimitExceeded)));
     assert!(out.is_empty());
 }
 

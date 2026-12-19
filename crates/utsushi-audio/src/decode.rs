@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-use crate::ac3::Ac3Decoder;
+use crate::ac3::{Ac3Decoder, Ac3Error};
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
     CODEC_ID_OPUS, CODEC_ID_VORBIS,
@@ -165,8 +165,9 @@ impl AudioDecoderSession {
         }
         let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
         let channels_usize = if is_ac3 {
-            // Le nombre réel est celui de la première trame décodée (7.1 décodé sur 6 canaux) ; le conteneur sert de repli.
-            params.channels.as_ref().map_or(2, |ch| ch.count())
+            // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
+            // conteneur (3, 5, 7, 8 ou absente) n'est pas retenue, ce nombre ne sert que de seuil de départ.
+            2
         } else if codec == CODEC_ID_AAC {
             let asc = params.extra_data.as_deref().unwrap_or(&[]);
             let declared = params.channels.as_ref().map(|ch| ch.count());
@@ -434,14 +435,16 @@ impl AudioDecoderSession {
                                     ch = usize::from(actual);
                                 }
                             }
-                            Err(ErrorCode::CorruptMedia) => {
+                            Err(Ac3Error::Recoverable) => {
                                 consecutive_errors += 1;
                                 if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 continue;
                             }
-                            Err(other) => return Err(other),
+                            // Fréquence ou canaux changés en cours de flux : arrêt immédiat, jamais ignoré.
+                            Err(Ac3Error::StreamChanged) => return Err(ErrorCode::CorruptMedia),
+                            Err(Ac3Error::Fatal(code)) => return Err(code),
                         },
                         #[cfg(windows)]
                         Backend::MftAac(mft) => {
