@@ -429,6 +429,7 @@ fn srt_seeds() -> Vec<Vec<u8>> {
         include_bytes!("../../../fuzz/seeds/srt/03-utf16le.srt").to_vec(),
         include_bytes!("../../../fuzz/seeds/srt/04-cp1252.srt").to_vec(),
         include_bytes!("../../../fuzz/seeds/srt/05-hostile.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/06-utf16-invalide.srt").to_vec(),
     ]
 }
 
@@ -460,7 +461,8 @@ pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
                     || (0x7F..=0x9F).contains(&(c as u32))
                     || (0x200B..=0x200D).contains(&(c as u32))
                     || (0x202A..=0x202E).contains(&(c as u32))
-                    || (0x2060..=0x2069).contains(&(c as u32))
+                    || (0x2066..=0x2069).contains(&(c as u32))
+                    || c == '\u{2060}'
                     || c == '\u{FEFF}'
             }) {
                 return Err("texte SRT accepte avec controle ou surcharge BiDi".to_owned());
