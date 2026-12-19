@@ -21,7 +21,7 @@ use utsushi_ipc::packet::{
     MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PacketError, PacketMessage, PacketSession,
     StreamInit, nal_length_size_from_codec_private, read_packet_message_with_scratch_budget, write_packet_message,
 };
-use utsushi_ipc::{Codec, ErrorCode, Message, PixelFormat, PoolInit, Role, read_message, write_message};
+use utsushi_ipc::{Codec, ErrorCode, Message, PoolInit, Role, read_message, write_message};
 
 use crate::annexb::{CodecConfig, HevcOpenGopFilter};
 use crate::decoder::{Exit, POOL_SLOTS, discard_threshold};
@@ -589,12 +589,13 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
         };
 
         let codec_config = CodecConfig::parse(init.codec, &init.codec_private)?;
-        let mft = MftDecoder::open_with_store_dir(
+        let mft = MftDecoder::open_with_store_dir_and_format(
             &gpu,
             init.codec,
             init.width,
             init.height,
             self.config.hevc_store_dir.as_deref(),
+            codec_config.pixel_format,
         )?;
         let pool_init = PoolInit {
             epoch,
@@ -603,7 +604,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             height: mft.pool().height,
             matrix: init.matrix,
             full_range: init.full_range,
-            pixel_format: PixelFormat::Nv12,
+            pixel_format: mft.pixel_format(),
             sar: init.sar,
             rotation: init.rotation,
             handles: mft.pool().handle_values(),
@@ -918,7 +919,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             match msg {
                 PacketMessage::StreamInit(init) => {
                     if init.epoch < active.epoch {
-                        credit_epoch = Some(init.epoch);
+                        credit_epoch = Some(active.epoch);
                         Ok(())
                     } else if init.epoch > active.epoch {
                         // Les deux tubes OS sont indépendants : on met en attente bornée (1 époque max,
@@ -931,7 +932,12 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                     }
                 }
                 PacketMessage::VideoPacket(pkt) => {
-                    if pkt.epoch < active.epoch || active.awaiting_epoch_init {
+                    if pkt.epoch < active.epoch {
+                        // La place libérée dans la file sert à l'époque courante (après `Seek`),
+                        // jamais à l'ancienne époque déjà abandonnée par le démultiplexeur.
+                        credit_epoch = Some(active.epoch);
+                        Ok(())
+                    } else if active.awaiting_epoch_init {
                         Ok(())
                     } else if pkt.epoch > active.epoch {
                         Err(Fail::new(ErrorCode::CorruptMedia, "packet future epoch").into())

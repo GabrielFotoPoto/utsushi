@@ -185,17 +185,20 @@ fn given_a_10_bit_or_422_h264_when_opened_then_a_typed_refusal_comes_and_an_8_bi
 
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
-fn given_a_10_bit_hevc_mkv_when_opened_then_the_bit_depth_refusal_comes_and_an_8_bit_file_plays_afterwards() {
+fn given_a_12_bit_or_422_hevc_mkv_when_opened_then_typed_refusal_comes_and_an_8_bit_file_plays_afterwards() {
     use utsushi_analyze::corpus_mkv::{build_reference_mkv, hvcc_synthetic};
-    let scratch = Scratch::new("hevc-10-bits");
+    let scratch = Scratch::new("hevc-a4");
     let mut harness = Harness::new();
-    let path = scratch.write(
-        "ZZ-TEST-hevc-main10.mkv",
-        &build_reference_mkv("V_MPEGH/ISO/HEVC", &hvcc_synthetic(1, 2, 2), None, &[], None),
-    );
-    harness.open(&path);
-    let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
-    assert_eq!(failure_kind(&events), Some(ErrorKind::UnsupportedBitDepth), "{events:?}");
+    for (name, hvcc, expected) in [
+        ("ZZ-TEST-hevc-12-bits.mkv", hvcc_synthetic(1, 4, 4), ErrorKind::UnsupportedBitDepth),
+        ("ZZ-TEST-hevc-422-10-bits.mkv", hvcc_synthetic(2, 2, 2), ErrorKind::UnsupportedChroma),
+        ("ZZ-TEST-hevc-444-10-bits.mkv", hvcc_synthetic(3, 2, 2), ErrorKind::UnsupportedChroma),
+    ] {
+        let path = scratch.write(name, &build_reference_mkv("V_MPEGH/ISO/HEVC", &hvcc, None, &[], None));
+        harness.open(&path);
+        let events = harness.wait_for(WAIT, |e| is_failed(e) || is_started(e));
+        assert_eq!(failure_kind(&events), Some(expected), "{name}: {events:?}");
+    }
     play(&mut harness, SHORT);
 }
 

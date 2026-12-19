@@ -105,8 +105,8 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
     if info.tracks.is_empty() {
         return Err(ErrorKind::Unsupported);
     }
-    // Le décodeur système ne sort que du NV12 8 bits : plus de 8 bits est refusé ici, avant tout processus de décodage.
-    if video.pixel_format == PixelFormat::P010 {
+    // Seul HEVC Main 10 4:2:0 est pris en charge en 10 bits (lot A) ; H.264 10 bits reste refusé avant tout décodeur.
+    if video.pixel_format == PixelFormat::P010 && video.codec != Codec::Hevc {
         return Err(ErrorKind::UnsupportedBitDepth);
     }
     match (info.container, video.codec) {
@@ -120,12 +120,12 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
     }
 }
 
-/// Le principal revalide l'annonce du pool avant de l'importer (C49) : le rendu ne lit que du NV12 8 bits. P010 (10
-/// bits) est une annonce valide du contrat mais n'est pas rendu : `Unsupported`, sans plantage.
+/// Le principal revalide l'annonce du pool avant de l'importer (C49 levé pour P010 au lot A) : NV12 (8 bits) et
+/// P010 (HEVC Main 10 4:2:0) sont acceptés ; `Unknown` reste refusé sans plantage.
 pub fn check_pool(pool: &PoolInit) -> Result<(), ErrorKind> {
     match pool.pixel_format {
-        PixelFormat::Nv12 => Ok(()),
-        PixelFormat::P010 | PixelFormat::Unknown => Err(ErrorKind::Unsupported),
+        PixelFormat::Nv12 | PixelFormat::P010 => Ok(()),
+        PixelFormat::Unknown => Err(ErrorKind::Unsupported),
     }
 }
 
@@ -204,11 +204,13 @@ mod tests {
     }
 
     #[test]
-    fn given_an_hevc_10_bit_mkv_probe_when_checked_then_the_bit_depth_error_replaces_the_generic_unsupported_one() {
-        let mut info = probe(Codec::Hevc, 1916, 1080, 1);
-        info.container = Container::Mkv;
-        info.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
-        assert_eq!(check_probe(&info), Err(ErrorKind::UnsupportedBitDepth));
+    fn given_an_hevc_10_bit_mkv_or_mov_probe_when_checked_then_accepted_for_main10_p010() {
+        for container in [Container::Mkv, Container::Mov] {
+            let mut info = probe(Codec::Hevc, 1916, 1080, 1);
+            info.container = container;
+            info.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
+            assert_eq!(check_probe(&info), Ok(()), "{container:?}");
+        }
     }
 
     #[test]
@@ -364,7 +366,7 @@ mod tests {
     #[test]
     fn given_a_p010_pool_when_checked_then_unsupported_and_nv12_is_accepted() {
         assert_eq!(check_pool(&pool(PixelFormat::Nv12)), Ok(()));
-        assert_eq!(check_pool(&pool(PixelFormat::P010)), Err(ErrorKind::Unsupported));
+        assert_eq!(check_pool(&pool(PixelFormat::P010)), Ok(()));
         assert_eq!(check_pool(&pool(PixelFormat::Unknown)), Err(ErrorKind::Unsupported));
         assert_eq!(Message::PoolInit(pool(PixelFormat::P010)).validate(), Ok(()), "le contrat porte P010");
     }
