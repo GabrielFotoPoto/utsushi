@@ -5002,6 +5002,7 @@ dependencies = [
  "utsushi-analyze",
  "utsushi-audio",
  "utsushi-ipc",
+ "utsushi-media",
  "utsushi-store",
 ]
 

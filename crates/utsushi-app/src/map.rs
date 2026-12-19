@@ -204,6 +204,14 @@ mod tests {
     }
 
     #[test]
+    fn given_an_hevc_10_bit_mkv_probe_when_checked_then_the_bit_depth_error_replaces_the_generic_unsupported_one() {
+        let mut info = probe(Codec::Hevc, 1916, 1080, 1);
+        info.container = Container::Mkv;
+        info.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
+        assert_eq!(check_probe(&info), Err(ErrorKind::UnsupportedBitDepth));
+    }
+
+    #[test]
     fn given_the_video_refusal_codes_when_mapped_then_each_has_its_own_kind() {
         assert_eq!(kind_of_code(ErrorCode::UnsupportedBitDepth), ErrorKind::UnsupportedBitDepth);
         assert_eq!(kind_of_code(ErrorCode::UnsupportedChroma), ErrorKind::UnsupportedChroma);
