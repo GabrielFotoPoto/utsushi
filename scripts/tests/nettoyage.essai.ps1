@@ -273,6 +273,48 @@ function Remove-TestRecycleItems {
         }
     }
 }
+function Show-RecycleDiagnostic([string]$Token, [string[]]$ExpectedNames) {
+    Write-Host '--- diagnostic Corbeille ---'
+    try {
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Write-Host ("user=" + $env:USERNAME + " sid=" + $sid + " interactive=" + [Environment]::UserInteractive + " session=" + [System.Diagnostics.Process]::GetCurrentProcess().SessionId)
+    } catch {
+        Write-Host ("identite: " + $_.Exception.Message)
+    }
+    try {
+        $all = Get-RecycleBinItems
+        if ($null -eq $all) {
+            Write-Host 'shell: Namespace(10) null ou erreur'
+        } else {
+            Write-Host ("shell: count=" + $all.Count)
+            foreach ($it in @($all | Select-Object -First 30)) {
+                Write-Host ("shell item: name=[" + $it.Name + "] path=[" + $it.Path + "] contentmatch=" + ($it.Content -like ("*" + $Token + "*")))
+            }
+        }
+    } catch {
+        Write-Host ("shell erreur: " + $_.Exception.Message)
+    }
+    $rbRoot = Join-Path ([System.IO.Path]::GetPathRoot($env:TEMP)) '$Recycle.Bin'
+    Write-Host ("rbRoot=" + $rbRoot + " exists=" + (Test-Path -LiteralPath $rbRoot))
+    try {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $rbRoot -Force -ErrorAction SilentlyContinue)) {
+            Write-Host ("rbdir: " + $dir.FullName + " attrs=" + $dir.Attributes)
+            foreach ($f in @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue)) {
+                $match = ''
+                if ($f.Name -like '$R*' -and $f.PSIsContainer -eq $false) {
+                    try {
+                        $text = [System.IO.File]::ReadAllText($f.FullName)
+                        if ($text -like ("*" + $Token + "*")) { $match = ' TOKEN_MATCH' }
+                    } catch { $match = ' readerr=' + $_.Exception.Message }
+                }
+                Write-Host ("rbfile: " + $f.FullName + " len=" + $f.Length + " dir=" + $f.PSIsContainer + $match)
+            }
+        }
+    } catch {
+        Write-Host ("rb filesystem erreur: " + $_.Exception.Message)
+    }
+    Write-Host ("attendu=" + ($ExpectedNames -join ','))
+}
 function Write-Utf16Bom([string]$Path, [string]$Text) {
     $enc = New-Object System.Text.UnicodeEncoding($false, $true)
     [System.IO.File]::WriteAllText($Path, $Text, $enc)
@@ -505,7 +547,13 @@ try {
         } else {
             $foundNames = @($rbItems | ForEach-Object { $_.Name } | Sort-Object -Unique)
             $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
-            Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille' ((@($expectedNames | Where-Object { $foundNames -notcontains $_ }).Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
+            $missing = @($expectedNames | Where-Object { $foundNames -notcontains $_ })
+            if ($missing.Count -gt 0) {
+                Write-Host ('--- sortie nettoyage nominal ---'); Write-Host $nominal.Output
+                Write-Host ('manquants=' + ($missing -join ','))
+                Show-RecycleDiagnostic $TokenNominal $expectedNames
+            }
+            Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
         }
     }
 
