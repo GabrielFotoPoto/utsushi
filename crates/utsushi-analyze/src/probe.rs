@@ -44,7 +44,7 @@ const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 /// La taille du fichier est celle de la fin du flux, lue une seule fois.
 pub fn probe<R: Read + Seek>(mut reader: R) -> Result<ProbeInfo> {
     let len = reader.seek(SeekFrom::End(0)).map_err(|e| ProbeError::Io(e.kind()))?;
-    Prober { reader, len, bytes_read: 0, boxes: 0 }.run()
+    Prober { reader, len, bytes_read: 0, cues_bytes: 0, boxes: 0 }.run()
 }
 
 /// Message de réponse du processus d'analyse : `Probe` si la sonde a réussi, sinon `Error` avec un
@@ -136,6 +136,8 @@ struct Prober<R> {
     reader: R,
     len: u64,
     bytes_read: u64,
+    /// Somme des tailles des `Cues` vus, exemptée de `MAX_BYTES_READ` (bornée par `MAX_INDEX_BYTES`).
+    cues_bytes: u64,
     boxes: u32,
 }
 
@@ -591,6 +593,7 @@ impl<R: Read + Seek> Prober<R> {
                 }
             }
         }
+        self.cues_bytes = cues_bytes;
         if container == Container::Mkv {
             return self.enrich_mkv_probe();
         }
@@ -599,7 +602,8 @@ impl<R: Read + Seek> Prober<R> {
 
     /// Complète la sonde MKV (`video`, `duration_ms`, `tracks`) via `MkvDemuxer` (F.2d.1),
     /// en passant par un lecteur compté afin que toutes les lectures (y compris `CodecPrivate`)
-    /// respectent le budget cumulé `MAX_BYTES_READ`.
+    /// respectent le budget cumulé `MAX_BYTES_READ` ; les octets des `Cues` en sont exemptés car
+    /// l'index est déjà borné par `MAX_INDEX_BYTES` et `MAX_INDEX_ENTRIES`.
     /// Un fichier Matroska minimal sans `Segment` ou sans piste vidéo reste reconnu comme `Container::Mkv`
     /// (`video: None`), tandis que toute anomalie ou limite hostile renvoie une erreur typée.
     fn enrich_mkv_probe(&mut self) -> Result<ProbeInfo> {
@@ -609,7 +613,7 @@ impl<R: Read + Seek> Prober<R> {
             let counted = BudgetedReader {
                 inner: &mut self.reader,
                 bytes_read: &mut self.bytes_read,
-                limit: MAX_BYTES_READ,
+                limit: MAX_BYTES_READ.saturating_add(self.cues_bytes),
                 exceeded: &mut exceeded,
             };
             match MkvDemuxer::open(counted) {

@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use utsushi_analyze::corpus_mkv::{
-    SynthVideoTrack, ebml_elem, ebml_elem_declared_size, ebml_header, ebml_uint, make_block_payload, make_info,
-    make_video_track_entry, reference_mkv_h264, reference_mkv_hevc, reference_mkv_with_attachments_and_ass,
+    SynthVideoTrack, avcc_high_8_bit, ebml_elem, ebml_elem_declared_size, ebml_header, ebml_uint, make_block_payload,
+    make_info, make_video_track_entry, reference_mkv_h264, reference_mkv_hevc, reference_mkv_with_attachments_and_ass,
 };
 use utsushi_analyze::corpus_mov::{fragmented_mov_moof, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::{DemuxStreamConfig, ProbeError, probe, serve_demux_stdio, serve_demux_stream};
@@ -179,6 +179,77 @@ fn cf2d1_2_probe_mkv_codec_private_respects_cumulative_read_budget() {
     let err = probe(Cursor::new(bytes))
         .expect_err("CodecPrivate de 64 Kio + en-tetes EBML doit depasser le budget cumule MAX_BYTES_READ");
     assert_eq!(err, ProbeError::ReadBudgetExceeded);
+}
+
+/// MKV valide avec beaucoup de clusters et un index `Cues` volumineux (structure d'un long métrage) :
+/// l'index est borné par `MAX_INDEX_BYTES`/`MAX_INDEX_ENTRIES`, pas par `MAX_BYTES_READ`.
+fn mkv_with_many_clusters_and_large_cues(clusters: usize, cue_points: usize) -> Vec<u8> {
+    let avcc = avcc_high_8_bit();
+    let info = make_info(1_000_000, 8_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &avcc,
+            width: 1920,
+            height: 1080,
+            content_encodings: None,
+        }),
+    );
+    let mut first_body = Vec::new();
+    first_body.extend_from_slice(&ebml_uint(0xE7, 0));
+    first_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0])));
+    let first_cluster = ebml_elem(0x1F43_B675, &first_body);
+    let empty_cluster = ebml_elem(0x1F43_B675, &[]);
+    let mut clusters_bytes = first_cluster;
+    for _ in 1..clusters {
+        clusters_bytes.extend_from_slice(&empty_cluster);
+    }
+    // Cues avant le premier Cluster (et référencé par SeekHead dans le fichier réel) : sa position
+    // se calcule en boucle car la longueur de l'index dépend de la taille encodée de cette position.
+    let base = (info.len() + tracks.len()) as u64;
+    let mut first_cluster_pos = base;
+    let cues = loop {
+        let mut track_positions = Vec::new();
+        track_positions.extend_from_slice(&ebml_uint(0xF7, 1));
+        track_positions.extend_from_slice(&ebml_uint(0xF1, first_cluster_pos));
+        let mut cue_body = Vec::new();
+        cue_body.extend_from_slice(&ebml_uint(0xB3, 0));
+        cue_body.extend_from_slice(&ebml_elem(0xB7, &track_positions));
+        let cue_point = ebml_elem(0xBB, &cue_body);
+        let mut cues_body = Vec::new();
+        for _ in 0..cue_points {
+            cues_body.extend_from_slice(&cue_point);
+        }
+        let cues = ebml_elem(0x1C53_BB6B, &cues_body);
+        let pos = base + cues.len() as u64;
+        if pos == first_cluster_pos {
+            break cues;
+        }
+        first_cluster_pos = pos;
+    };
+    let mut segment_body = Vec::new();
+    segment_body.extend_from_slice(&info);
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(&cues);
+    segment_body.extend_from_slice(&clusters_bytes);
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment_body));
+    out
+}
+
+#[test]
+fn given_un_mkv_valide_avec_cues_et_nombreux_clusters_when_on_sonde_then_accepte_hors_budget_cues() {
+    let bytes = mkv_with_many_clusters_and_large_cues(3_500, 3_500);
+    let info = probe(Cursor::new(bytes)).expect("MKV valide : l'index Cues n'est pas compté dans MAX_BYTES_READ");
+    assert_eq!(info.container, Container::Mkv);
+    assert_eq!(info.duration_ms, 8_000);
+    let video = info.video.as_ref().expect("vidéo décrite");
+    assert_eq!((video.codec, video.width, video.height), (Codec::H264, 1920, 1080));
+    assert_eq!(info.tracks.len(), 1);
+    assert_eq!(info.tracks[0].kind, TrackKind::Video);
+    Message::Probe(info).validate().expect("ProbeInfo valide au contrat IPC");
 }
 
 // --- CF2d.1-1 : Démultiplexage continu MOV et MKV sur le canal de paquets v1 ------------------------
