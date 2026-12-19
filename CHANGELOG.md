@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Sous-titres, étape T.1 (`docs/LOT-SOUS-TITRES.md`) : analyseur SRT pur dans `utsushi-analyze` (`subtitles::srt::parse_srt`), sans nouvelle dépendance ni réseau, avec encodages UTF-8 (BOM), UTF-16 (BOM) et repli Windows-1252, texte assaini (contrôles C0/C1, surcharges BiDi et invisibles retirés, marques U+200E/U+200F/U+061C conservées, U+FFFD conservé), balises limitées à `b`/`i`/`u` (script/style et autres balises retirés), bornes 8 Mio, 50 000 cues, 10 lignes et 2 048 octets par cue, 1 h par cue, 7 jours, 16 niveaux et 100 000 balises, erreurs typées `SrtError` et cible de fuzzing `srt` avec semences `fuzz/seeds/srt`. Aucune donnée personnelle ni écriture disque.
+
 ## [0.2.0-rc.2] - 2026-12-19
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
