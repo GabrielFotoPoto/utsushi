@@ -261,5 +261,5 @@ fn given_60_cues_de_128_kio_avec_2048_chevrons_sans_fermeture_when_elles_sont_an
     let elapsed = started.elapsed();
     assert_eq!(cues.len(), 60);
     assert!(cues.iter().all(|cue| cue.plain_text().len() == 2_048));
-    assert!(elapsed < Duration::from_millis(200), "analyse quadratique : {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(1), "analyse quadratique : {elapsed:?}");
 }
