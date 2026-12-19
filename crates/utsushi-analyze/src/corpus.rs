@@ -218,6 +218,32 @@ pub fn audio_trak_mp4a() -> Vec<u8> {
     trak(b"soun", Some(&boxed(b"stsd", &p)))
 }
 
+/// `stsd` d'une entrée audio (28 octets de champs, `fourcc`) : version du son, canaux et fréquence en 16.16.
+pub fn stsd_audio_with(fourcc: &[u8; 4], sound_version: u16, channels: u16, sample_rate: u32) -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(fourcc);
+    entry.extend_from_slice(&[0; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&sound_version.to_be_bytes());
+    entry.extend_from_slice(&[0; 6]);
+    entry.extend_from_slice(&channels.to_be_bytes());
+    entry.extend_from_slice(&16u16.to_be_bytes());
+    entry.extend_from_slice(&[0; 4]);
+    entry.extend_from_slice(&(sample_rate << 16).to_be_bytes());
+    let mut p = vec![0u8; 4];
+    p.extend_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(&(entry.len() as u32 + 4).to_be_bytes());
+    p.extend_from_slice(&entry);
+    boxed(b"stsd", &p)
+}
+
+/// `tkhd` version 0 dont les drapeaux (24 bits) valent `flags` ; le bit 0 est « piste activée ».
+pub fn tkhd_v0_flags(flags: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 84];
+    p[1..4].copy_from_slice(&flags.to_be_bytes()[1..]);
+    boxed(b"tkhd", &p)
+}
+
 /// 1,0 en virgule fixe 16.16 (matrice d'affichage de `tkhd`).
 pub const ONE: i32 = 0x1_0000;
 /// Matrices d'affichage (a, b, u, c, d, v, x, y, w) : identité et rotations horaires d'un, deux et trois quarts de tour.
