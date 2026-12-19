@@ -200,29 +200,28 @@ function Get-InheritedAclSignature([string]$Path) {
     } | Sort-Object)
     return ($rules -join "`n")
 }
-function Get-CanonicalExplicitAceLines([string]$Path) {
+function Get-CanonicalAceLines([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
     $sddl = $acl.GetSecurityDescriptorSddlForm('Access')
     $lines = @()
     foreach ($m in [regex]::Matches($sddl, '\(([^()]*)\)')) {
         $p = $m.Groups[1].Value -split ';'
         if ($p.Count -ge 6) {
-            if ($p[1] -notmatch 'ID') {
-                $r = $p[2]
-                if ($r -match '^(?i)(0x1200a9|GRGX|GXGR)$') { $r = 'RX' }
-                $sid = $p[5]
-                if ($sid -eq 'AC') { $sid = 'S-1-15-2-1' }
-                $lines += ($p[0] + '|' + $p[1] + '|' + $r + '|' + $p[3] + '|' + $p[4] + '|' + $sid)
-            }
+            $flags = $p[1] -replace 'ID', ''
+            $r = $p[2]
+            if ($r -match '^(?i)(0x1200a9|GRGX|GXGR)$') { $r = 'RX' }
+            $sid = $p[5]
+            if ($sid -eq 'AC') { $sid = 'S-1-15-2-1' }
+            $lines += ($p[0] + '|' + $flags + '|' + $r + '|' + $p[3] + '|' + $p[4] + '|' + $sid)
         }
     }
-    return @($lines | Sort-Object)
+    return @($lines | Sort-Object -Unique)
 }
 function Test-ExeContainerAce([string]$Path, [string]$ControlPath) {
     if ((Get-Acl -LiteralPath $Path).AreAccessRulesProtected) { return $false }
     if ((Get-Acl -LiteralPath $ControlPath).AreAccessRulesProtected) { return $false }
-    $exeLines = @(Get-CanonicalExplicitAceLines $Path)
-    $ctlLines = @(Get-CanonicalExplicitAceLines $ControlPath)
+    $exeLines = @(Get-CanonicalAceLines $Path)
+    $ctlLines = @(Get-CanonicalAceLines $ControlPath)
     if ($exeLines.Count -ne $ctlLines.Count + 1) { return $false }
     $remaining = New-Object System.Collections.ArrayList
     foreach ($x in $ctlLines) { [void]$remaining.Add($x) }
