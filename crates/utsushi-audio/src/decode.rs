@@ -1,4 +1,4 @@
-//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3 + MFT AAC <= 2 ch).
+//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3, MFT AAC <= 2 ch, `oxideav-ac3` AC-3 / E-AC-3).
 //!
 //! Exécuté exclusivement dans le processus fils confiné AppContainer `utsushi.audio` (D10, 0 capacité).
 //! - Aucun accès par chemin : lit uniquement la poignée RO reçue dans `Open` (C14).
@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
+use crate::ac3::{Ac3Decoder, Ac3Error};
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
     CODEC_ID_OPUS, CODEC_ID_VORBIS,
@@ -43,6 +44,7 @@ pub const STREAM_BLOCK_FRAMES: u32 = 960;
 
 enum Backend {
     Symphonia(Box<dyn AudioDecoder>),
+    Ac3(Ac3Decoder),
     #[cfg(windows)]
     MftAac(MftAacDecoder),
 }
@@ -153,9 +155,6 @@ impl AudioDecoderSession {
 
         let codec = params.codec;
         // Refus typé et explicite des codecs hors périmètre S.2 (CS5, Q2 : jamais de silence).
-        if codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3 {
-            return Err(ErrorCode::UnsupportedAudioAc3);
-        }
         if codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
             return Err(ErrorCode::UnsupportedAudio);
         }
@@ -164,7 +163,12 @@ impl AudioDecoderSession {
         if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
             return Err(ErrorCode::LimitExceeded);
         }
-        let channels_usize = if codec == CODEC_ID_AAC {
+        let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
+        let channels_usize = if is_ac3 {
+            // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
+            // conteneur (3, 5, 7, 8 ou absente) n'est pas retenue, ce nombre ne sert que de seuil de départ.
+            2
+        } else if codec == CODEC_ID_AAC {
             let asc = params.extra_data.as_deref().unwrap_or(&[]);
             let declared = params.channels.as_ref().map(|ch| ch.count());
             usize::from(aac_channels_for_decode(asc, declared)?)
@@ -203,6 +207,9 @@ impl AudioDecoderSession {
             {
                 return Err(ErrorCode::UnsupportedAudio);
             }
+        } else if is_ac3 {
+            let dec = Ac3Decoder::new(codec == CODEC_ID_EAC3, sample_rate, channels)?;
+            (Backend::Ac3(dec), "oxideav-ac3".to_string(), sample_rate, channels)
         } else {
             let dec = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -318,6 +325,7 @@ impl AudioDecoderSession {
         };
         match &mut self.backend {
             Backend::Symphonia(dec) => dec.reset(),
+            Backend::Ac3(dec) => dec.reset(),
             #[cfg(windows)]
             Backend::MftAac(mft) => mft.reset()?,
         }
@@ -384,7 +392,7 @@ impl AudioDecoderSession {
     }
 
     fn fill_until(&mut self, wanted_samples: usize) -> Result<(), ErrorCode> {
-        let ch = usize::from(self.channels);
+        let mut ch = usize::from(self.channels);
         let mut tmp = Vec::<f32>::new();
         let mut consecutive_errors = 0u32;
 
@@ -418,6 +426,25 @@ impl AudioDecoderSession {
                                 continue;
                             }
                             Err(_) => return Err(ErrorCode::CorruptMedia),
+                        },
+                        Backend::Ac3(dec) => match dec.decode_packet(&packet.data, &mut tmp) {
+                            Ok(()) => {
+                                consecutive_errors = 0;
+                                if let Some(actual) = dec.channels() {
+                                    self.channels = actual;
+                                    ch = usize::from(actual);
+                                }
+                            }
+                            Err(Ac3Error::Recoverable) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                    return Err(ErrorCode::CorruptMedia);
+                                }
+                                continue;
+                            }
+                            // Fréquence ou canaux changés en cours de flux : arrêt immédiat, jamais ignoré.
+                            Err(Ac3Error::StreamChanged) => return Err(ErrorCode::CorruptMedia),
+                            Err(Ac3Error::Fatal(code)) => return Err(code),
                         },
                         #[cfg(windows)]
                         Backend::MftAac(mft) => {

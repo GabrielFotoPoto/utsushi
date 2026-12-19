@@ -57,21 +57,21 @@ fn critere_1_h264_aac_plays_with_audio_child_and_stops_cleanly() {
     assert!(audio_children().is_empty());
 }
 
-/// Critère 2 : GIVEN une vidéo H.264 avec piste AC-3 (`ZZ-TEST-s3-h264-ac3.mkv`) WHEN on l'ouvre THEN la vidéo
-/// continue de se lire sans plantage et un avis `UnsupportedAudioAc3` s'affiche une fois.
+/// Critère 2 (lot AC-3) : GIVEN une vidéo H.264 avec piste AC-3 (`ZZ-TEST-s3-h264-ac3.mkv`) WHEN on l'ouvre THEN la
+/// vidéo se lit et le son est décodé : aucun avis audio n'est émis.
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
-fn critere_2_h264_ac3_plays_video_without_sound_and_emits_notice() {
+fn critere_2_h264_ac3_plays_video_with_sound_and_emits_no_notice() {
     let mut harness = Harness::new();
     harness.open(&fixture("ZZ-TEST-s3-h264-ac3.mkv"));
-    let events = harness.wait_for(WAIT, |e| matches!(e, Event::AudioNotice { .. }) || is_failed(e));
-    assert_eq!(audio_notices(&events), [ErrorKind::UnsupportedAudioAc3], "{events:?}");
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::AudioNotice { .. }) || is_failed(e) || is_started(e));
     assert!(failure_kind(&events).is_none(), "la vidéo ne doit pas échouer : {events:?}");
 
     let mut all = events;
     all.extend(harness.collect(Duration::from_millis(1200)));
+    assert!(audio_notices(&all).is_empty(), "l'AC-3 doit être décodé, sans avis : {all:?}");
     assert!(all.iter().any(is_started), "première image attendue : {all:?}");
-    assert!(!positions(&all).is_empty(), "la vidéo doit avancer malgré l'absence de son : {all:?}");
+    assert!(!positions(&all).is_empty(), "la vidéo doit avancer avec le son : {all:?}");
     assert!(failure_kind(&all).is_none(), "{all:?}");
 
     harness.engine.send(Command::Pause);
