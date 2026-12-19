@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
-- Sonde MKV : un fichier valide dont les en-têtes de clusters et l'index `Cues` dépassent 64 Kio était refusé par `ReadBudgetExceeded` (« ce fichier dépasse les limites de lecture »), alors que le démultiplexeur l'ouvrait. Les octets de l'index `Cues` sont désormais exemptés du budget `MAX_BYTES_READ` (l'index reste borné par `MAX_INDEX_BYTES` et `MAX_INDEX_ENTRIES`, et le reste des lectures par `MAX_BYTES_READ`) ; test synthétique `ZZ-TEST` dans `crates/utsushi-analyze/tests/demux_continu_f2d1.rs`.
+- Sonde MKV : un fichier valide dont les en-têtes de clusters et l'index `Cues` dépassent 64 Kio était refusé par `ReadBudgetExceeded` (« ce fichier dépasse les limites de lecture »), alors que le démultiplexeur l'ouvrait. Un budget séparé, borné par `MAX_INDEX_BYTES`, couvre désormais uniquement les octets réellement lus pendant l'analyse des `Cues` de niveau 1 du Segment (avant le premier Cluster ou référencés par le SeekHead) ; le plafond `MAX_BYTES_READ` de 64 Kio reste intact pour toutes les autres lectures (`CodecPrivate`, en-têtes, etc.). Tests synthétiques `ZZ-TEST` dans `crates/utsushi-analyze/tests/demux_continu_f2d1.rs` (nominal, faux Cues après cluster/Cues avec un seul `Void`, nombreux `CodecPrivate` avec vrais `Cues`, `Cues` imbriqué ignoré).
 
 ### Ajouté
 

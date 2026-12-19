@@ -181,6 +181,139 @@ fn cf2d1_2_probe_mkv_codec_private_respects_cumulative_read_budget() {
     assert_eq!(err, ProbeError::ReadBudgetExceeded);
 }
 
+/// MKV à plusieurs pistes vidéo (une par `CodecPrivate` fourni), avec des éléments arbitraires avant et après
+/// le premier Cluster.
+fn mkv_with_video_tracks_and_parts(codec_privates: &[Vec<u8>], before_cluster: &[u8], after_cluster: &[u8]) -> Vec<u8> {
+    let info = make_info(1_000_000, 4_000.0);
+    let mut tracks_body = Vec::new();
+    for (i, codec_private) in codec_privates.iter().enumerate() {
+        tracks_body.extend_from_slice(&make_video_track_entry(&SynthVideoTrack {
+            track_num: i as u64 + 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private,
+            width: 1920,
+            height: 1080,
+            content_encodings: None,
+        }));
+    }
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint(0xE7, 0));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+    let mut segment_body = Vec::new();
+    segment_body.extend_from_slice(&info);
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(before_cluster);
+    segment_body.extend_from_slice(&cluster);
+    segment_body.extend_from_slice(after_cluster);
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment_body));
+    out
+}
+
+#[test]
+fn given_un_faux_cues_apres_un_cluster_ou_un_cues_avec_un_seul_void_when_on_sonde_then_pas_d_exemption() {
+    let codec_private = vec![0x67u8; 64 * 1024];
+    let fake_cues = ebml_elem(0x1C53_BB6B, &ebml_elem(0xEC, &vec![0u8; 8_192]));
+    let empty: &[u8] = &[];
+    for (before, after) in [(empty, fake_cues.as_slice()), (fake_cues.as_slice(), empty)] {
+        let bytes = mkv_with_video_tracks_and_parts(std::slice::from_ref(&codec_private), before, after);
+        assert_eq!(probe(Cursor::new(bytes)).unwrap_err(), ProbeError::ReadBudgetExceeded);
+    }
+}
+
+/// MKV valide avec `codec_private_count` pistes vidéo à `CodecPrivate` de 64 Kio et de vrais `Cues` avant le
+/// premier Cluster.
+fn mkv_with_many_codec_private_and_real_cues(codec_private_count: usize, cue_points: usize) -> Vec<u8> {
+    let info = make_info(1_000_000, 4_000.0);
+    let codec_private = vec![0x67u8; 64 * 1024];
+    let mut tracks_body = Vec::new();
+    for i in 0..codec_private_count {
+        tracks_body.extend_from_slice(&make_video_track_entry(&SynthVideoTrack {
+            track_num: i as u64 + 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &codec_private,
+            width: 1920,
+            height: 1080,
+            content_encodings: None,
+        }));
+    }
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint(0xE7, 0));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+    let base = (info.len() + tracks.len()) as u64;
+    let mut first_cluster_pos = base;
+    let cues = loop {
+        let mut track_positions = Vec::new();
+        track_positions.extend_from_slice(&ebml_uint(0xF7, 1));
+        track_positions.extend_from_slice(&ebml_uint(0xF1, first_cluster_pos));
+        let mut cue_body = Vec::new();
+        cue_body.extend_from_slice(&ebml_uint(0xB3, 0));
+        cue_body.extend_from_slice(&ebml_elem(0xB7, &track_positions));
+        let cue_point = ebml_elem(0xBB, &cue_body);
+        let mut cues_body = Vec::new();
+        for _ in 0..cue_points {
+            cues_body.extend_from_slice(&cue_point);
+        }
+        let cues = ebml_elem(0x1C53_BB6B, &cues_body);
+        let pos = base + cues.len() as u64;
+        if pos == first_cluster_pos {
+            break cues;
+        }
+        first_cluster_pos = pos;
+    };
+    let mut segment_body = Vec::new();
+    segment_body.extend_from_slice(&info);
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(&cues);
+    segment_body.extend_from_slice(&cluster);
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment_body));
+    out
+}
+
+#[test]
+fn given_de_nombreux_codec_private_et_de_vrais_cues_when_on_sonde_then_refus_read_budget_inchange() {
+    let bytes = mkv_with_many_codec_private_and_real_cues(8, 100);
+    assert_eq!(probe(Cursor::new(bytes)).unwrap_err(), ProbeError::ReadBudgetExceeded);
+}
+
+#[test]
+fn given_un_cues_imbrique_a_une_profondeur_anormale_when_on_sonde_then_il_est_ignore() {
+    let avcc = avcc_high_8_bit();
+    let info = make_info(1_000_000, 8_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &avcc,
+            width: 1920,
+            height: 1080,
+            content_encodings: None,
+        }),
+    );
+    let nested_cues = ebml_elem(0x1C53_BB6B, &[0x00]);
+    let tags = ebml_elem(0x1254_C367, &nested_cues);
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint(0xE7, 0));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+    let mut segment_body = Vec::new();
+    segment_body.extend_from_slice(&info);
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(&tags);
+    segment_body.extend_from_slice(&cluster);
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment_body));
+    let info = probe(Cursor::new(out)).expect("Cues imbriqué ignoré");
+    assert_eq!(info.container, Container::Mkv);
+    assert_eq!(info.video.as_ref().map(|v| (v.codec, v.width, v.height)), Some((Codec::H264, 1920, 1080)));
+}
+
 /// MKV valide avec beaucoup de clusters et un index `Cues` volumineux (structure d'un long métrage) :
 /// l'index est borné par `MAX_INDEX_BYTES`/`MAX_INDEX_ENTRIES`, pas par `MAX_BYTES_READ`.
 fn mkv_with_many_clusters_and_large_cues(clusters: usize, cue_points: usize) -> Vec<u8> {
