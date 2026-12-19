@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$')]
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z')]
     [string]$Version,
 
     [string]$ReleaseDir = '',
@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$') {
+if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z') {
     throw "Installeur : version invalide : $Version (attendu X.Y.Z ou X.Y.Z-rc.N, minuscules)"
 }
 

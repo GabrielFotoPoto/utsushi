@@ -290,6 +290,10 @@ jobs:
             echo "P10 : nom d'installateur invalide." >&2
             exit 1
           fi
+          if [ -L dist ] || [ ! -d dist ]; then
+            echo "P10 : dossier dist absent ou lien symbolique avant attestation." >&2
+            exit 1
+          fi
           entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
           expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
           if [ "${entries}" != "${expected_entries}" ]; then
@@ -297,8 +301,8 @@ jobs:
             exit 1
           fi
           for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
-            if [ ! -f "${expected_file}" ]; then
-              echo "P10 : fichier attendu manquant ou non regulier dans dist : ${expected_file}" >&2
+            if [ -L "${expected_file}" ] || [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant, non regulier ou lien symbolique dans dist : ${expected_file}" >&2
               exit 1
             fi
           done
@@ -371,6 +375,10 @@ jobs:
             echo "P10 : nom d'installateur invalide." >&2
             exit 1
           fi
+          if [ -L dist ] || [ ! -d dist ]; then
+            echo "P10 : dossier dist absent ou lien symbolique avant creation du brouillon." >&2
+            exit 1
+          fi
           entries="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' '|')"
           expected_entries="$(printf '%s\n' "${ZIP_NAME}" "${INSTALLER_NAME}" "SHA256SUMS" | LC_ALL=C sort | tr '\n' '|')"
           if [ "${entries}" != "${expected_entries}" ]; then
@@ -378,8 +386,8 @@ jobs:
             exit 1
           fi
           for expected_file in "dist/${ZIP_NAME}" "dist/${INSTALLER_NAME}" "dist/SHA256SUMS"; do
-            if [ ! -f "${expected_file}" ]; then
-              echo "P10 : fichier attendu manquant ou non regulier dans dist : ${expected_file}" >&2
+            if [ -L "${expected_file}" ] || [ ! -f "${expected_file}" ]; then
+              echo "P10 : fichier attendu manquant, non regulier ou lien symbolique dans dist : ${expected_file}" >&2
               exit 1
             fi
           done

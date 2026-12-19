@@ -28,6 +28,7 @@ $version = $Matches[1]
 $installerName = "utsushi-$version-windows-x64-setup.exe"
 $zipName = "utsushi-$version-windows-x64.zip"
 $TmpRoot = Join-Path $env:TEMP ("ZZ-TEST-release-" + [guid]::NewGuid().ToString('N'))
+$JunctionsToRemove = New-Object System.Collections.Generic.List[string]
 New-Item -ItemType Directory -Path $TmpRoot -Force | Out-Null
 $tmpLicenses = Join-Path $TmpRoot 'THIRD-PARTY-LICENSES'
 Set-Content -LiteralPath $tmpLicenses -Value 'ZZ-TEST-LICENSES' -NoNewline
@@ -52,9 +53,11 @@ try {
     $releaseDraft = $wfRaw -match '--draft'
     $exactDistChecks = ([regex]::Matches($wfRaw, 'find dist -mindepth 1 -maxdepth 1 -printf')).Count -ge 2
     $exactDistMessages = ($wfRaw -match 'contenu de dist inattendu avant attestation') -and ($wfRaw -match 'contenu de dist inattendu avant creation du brouillon')
+    $symlinkDirChecks = ([regex]::Matches($wfRaw, '\[ -L dist \] \|\| \[ ! -d dist \]')).Count -ge 2
+    $symlinkFileChecks = ([regex]::Matches($wfRaw, '\[ -L "\$\{expected_file\}" \] \|\| \[ ! -f "\$\{expected_file\}" \]')).Count -ge 2
     $verifyTag = $wfRaw -match '--verify-tag'
     $noPortableOnly = $wfRaw -notmatch 'PortableOnly'
-    Verifier 'L4-21/L4-24 workflow : chemins exacts sans joker, trois fichiers exacts dans dist, --verify-tag' ($noGlobs -and $uploadExact -and $attestExact -and $exactDistChecks -and $exactDistMessages -and $verifyTag -and $noPortableOnly -and $releaseAttachInstaller -and $releaseDraft -and ($wfRaw -match 'Attester la provenance du zip, de l''installateur et de SHA256SUMS'))
+    Verifier 'L4-21/L4-24 workflow : chemins exacts sans joker, trois fichiers exacts dans dist, liens symboliques exclus, --verify-tag' ($noGlobs -and $uploadExact -and $attestExact -and $exactDistChecks -and $exactDistMessages -and $symlinkDirChecks -and $symlinkFileChecks -and $verifyTag -and $noPortableOnly -and $releaseAttachInstaller -and $releaseDraft -and ($wfRaw -match 'Attester la provenance du zip, de l''installateur et de SHA256SUMS'))
     Verifier 'L4-21/L4-22 workflow : empreinte de l''installateur verifiee avant attestation et brouillon' (($wfRaw -match 'EXPECTED_INSTALLER_SHA') -and ($wfRaw -match 'empreinte de l''installateur divergente avant attestation') -and ($wfRaw -match 'empreinte de l''installateur divergente avant creation du brouillon'))
 
     $topPerm = $wfRaw -match "(?m)^permissions:\r?\n  contents: read\r?\n"
@@ -206,6 +209,27 @@ try {
     }
     Verifier 'L4-22 mauvaise casse du nom d''installateur : refus' ($throws -and -not (Test-Path -LiteralPath (Join-Path $caseOut 'SHA256SUMS')))
 
+    # installateur manquant et nom incorrect hors casse
+    $missingOut = Join-Path $TmpRoot 'err-installer-manquant'
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile (Join-Path $TmpRoot 'absent-setup.exe') -OutDir $missingOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'installateur introuvable') { $throws = $true }
+    }
+    Verifier 'L4-22 installateur manquant : refus, aucun SHA256SUMS' ($throws -and -not (Test-Path -LiteralPath (Join-Path $missingOut 'SHA256SUMS')))
+
+    $badInstaller = Join-Path $TmpRoot 'mauvais-nom.exe'
+    Copy-Item -LiteralPath $installerPath -Destination $badInstaller
+    $badOut = Join-Path $TmpRoot 'err-mauvais-nom'
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile $badInstaller -OutDir $badOut | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "nom d'installateur inattendu") { $throws = $true }
+    }
+    Verifier 'L4-22 installateur mal nomme : refus, aucun SHA256SUMS' ($throws -and -not (Test-Path -LiteralPath (Join-Path $badOut 'SHA256SUMS')))
+
     # e) installateur correctement nomme mais hors de OutDir
     $outsideDir = Join-Path $TmpRoot 'err-hors-dossier'
     $outsideOut = Join-Path $TmpRoot 'err-hors-sortie'
@@ -268,6 +292,52 @@ try {
     $divergenceDetected = ($alteredHash -ne $origInstallerHash) -and ($sumLinesNow -contains $expectedLine) -and (-not ($sumLinesNow -contains $alteredLine))
     Verifier 'L4-22 fichier altere d''un octet : divergence detectee contre SHA256SUMS' $divergenceDetected
 
+    # a) jonction parente de l'installateur et du dossier de sortie
+    $junctionTarget = Join-Path $TmpRoot 'cible-jonction'
+    $junctionDir = Join-Path $TmpRoot 'jonction-parente'
+    New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+    Copy-Item -LiteralPath $installerPath -Destination (Join-Path $junctionTarget $installerName)
+    & cmd.exe /c mklink /J "$junctionDir" "$junctionTarget" | Out-Null
+    $junctionCreated = (Test-Path -LiteralPath $junctionDir) -and (((Get-Item -LiteralPath $junctionDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($junctionCreated) { [void]$JunctionsToRemove.Add($junctionDir) }
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile (Join-Path $junctionDir $installerName) -OutDir $junctionDir | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "point d'analyse|jonction|lien") { $throws = $true }
+    }
+    Verifier 'L4-22 jonction parente de l''installateur/OutDir : refus, aucun SHA256SUMS' ($junctionCreated -and $throws -and -not (Test-Path -LiteralPath (Join-Path $junctionDir 'SHA256SUMS')))
+
+    # b) OutDir avec separateur final accepte
+    $slashOut = Join-Path $TmpRoot 'dist-slash'
+    New-Item -ItemType Directory -Path $slashOut -Force | Out-Null
+    Copy-Item -LiteralPath $installerPath -Destination (Join-Path $slashOut $installerName)
+    $throws = $false
+    try {
+        & $pkgScript -Version $version @pkgCommon -InstallerFile (Join-Path $slashOut $installerName) -OutDir "$slashOut\" | Out-Null
+    } catch {
+        $throws = $true
+    }
+    Verifier 'L4-22 -OutDir avec separateur final : accepte' ((-not $throws) -and (Test-Path -LiteralPath (Join-Path $slashOut 'SHA256SUMS')))
+
+    # c) version avec saut de ligne final refusee dans package et build
+    $newlineVersion = "$version`n"
+    $newlinePkgOut = Join-Path $TmpRoot 'err-version-newline-pkg'
+    $throwsPkg = $false
+    try {
+        & $pkgScript -Version $newlineVersion @pkgCommon -PortableOnly -OutDir $newlinePkgOut | Out-Null
+    } catch {
+        $throwsPkg = $true
+    }
+    $newlineBuildOut = Join-Path $TmpRoot 'err-version-newline-build'
+    $throwsBuild = $false
+    try {
+        & $buildScript -Version $newlineVersion -ReleaseDir $ReleaseDir -LicenseFile (Join-Path $RepoRoot 'LICENSE') -LicensesFile $tmpLicenses -OutDir $newlineBuildOut | Out-Null
+    } catch {
+        $throwsBuild = $true
+    }
+    Verifier 'L4-22 version avec saut de ligne final : refusee dans package et build' ($throwsPkg -and $throwsBuild -and -not (Test-Path -LiteralPath (Join-Path $newlinePkgOut 'SHA256SUMS')) -and -not (Test-Path -LiteralPath (Join-Path $newlineBuildOut $installerName)))
+
     $noCleanupOut = Join-Path $TmpRoot 'err-sans-nettoyage'
     $throws = $false
     try {
@@ -277,6 +347,11 @@ try {
     }
     Verifier 'L4-22 script de nettoyage manquant : l''installeur n''est pas construit' ($throws -and -not (Test-Path -LiteralPath (Join-Path $noCleanupOut $installerName)))
 } finally {
+    foreach ($junction in $JunctionsToRemove) {
+        if (Test-Path -LiteralPath $junction) {
+            try { [System.IO.Directory]::Delete($junction, $false) } catch { }
+        }
+    }
     if (Test-Path -LiteralPath $TmpRoot) {
         Remove-Item -LiteralPath $TmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }

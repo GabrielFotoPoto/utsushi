@@ -25,8 +25,34 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$') {
+if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z') {
     throw "L4-20 : version invalide : $Version (attendu X.Y.Z ou X.Y.Z-rc.N, minuscules)"
+}
+
+function Get-NormalizedDirectoryPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $trimmed = $full.TrimEnd([char[]]@('\', '/'))
+    if ($trimmed -match '^[A-Za-z]:$') { return $trimmed + '\' }
+    return $trimmed
+}
+
+function Assert-NoReparseDirectoryChain([string]$DirectoryPath, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($DirectoryPath)) { return }
+    $current = $DirectoryPath
+    while ($true) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "L4-20 : $Label passe par un point d'analyse ou un lien : $current"
+            }
+            if (-not $item.PSIsContainer) {
+                throw "L4-20 : $Label n'est pas un dossier : $current"
+            }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) { break }
+        $current = Get-NormalizedDirectoryPath $parent
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
@@ -82,6 +108,8 @@ foreach ($req in @($LicensePath, $ReadmeFile, $LicensesFile, $CleanupScript)) {
 
 $InstallerName = "utsushi-$Version-windows-x64-setup.exe"
 $InstallerPath = ''
+$resolvedOutDir = Get-NormalizedDirectoryPath $OutDir
+Assert-NoReparseDirectoryChain $resolvedOutDir 'le dossier de sortie'
 if ($PortableOnly -and -not [string]::IsNullOrWhiteSpace($InstallerFile)) {
     throw 'L4-20 : -PortableOnly est incompatible avec -InstallerFile.'
 }
@@ -106,9 +134,10 @@ if (-not $PortableOnly) {
     if ($installerItem.Length -le 0) {
         throw "L4-20 : installateur vide : $InstallerPath"
     }
-    $resolvedOutDir = [System.IO.Path]::GetFullPath($OutDir)
     $resolvedInstaller = [System.IO.Path]::GetFullPath($InstallerPath)
-    if ([System.IO.Path]::GetDirectoryName($resolvedInstaller) -cne $resolvedOutDir) {
+    $installerParent = [System.IO.Path]::GetDirectoryName($resolvedInstaller)
+    Assert-NoReparseDirectoryChain $installerParent 'le parent de l''installateur'
+    if ($installerParent -cne $resolvedOutDir) {
         throw "L4-20 : installateur hors du dossier de sortie : $InstallerPath (attendu dans $resolvedOutDir)"
     }
 }
