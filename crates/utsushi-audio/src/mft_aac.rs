@@ -18,11 +18,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA,
-    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IClassFactory};
 use windows::Win32::System::LibraryLoader::{
@@ -233,7 +234,18 @@ impl Drop for MfRuntimeGuard {
     }
 }
 
-/// Decodeur AAC stereo/mono charge directement depuis `System32\MSAudDecMFT.dll`.
+/// Masques de canaux WAVE acceptes en sortie 5.1 (6 canaux, ordre FL FR FC LFE Ls Rs) :
+/// 5.1 back (`0x3F` = FL|FR|FC|LFE|BL|BR) et 5.1 side (`0x60F` = FL|FR|FC|LFE|SL|SR).
+const WAVE_MASK_51_BACK: u32 = 0x003F;
+const WAVE_MASK_51_SIDE: u32 = 0x060F;
+
+/// Decodeur AAC (1, 2 ou 6 canaux) charge directement depuis `System32\MSAudDecMFT.dll`.
+///
+/// Mesure empirique Windows 11 sur `CLSID_CMSAACDecMFT` :
+/// - 5.1 (6 ch, ASC `0x11 0xB0`) : `SetInputType` OK, `out[0]` = Float 48 kHz 6 ch `mask=0x3F`,
+///   `out[2]` = Float 2 ch (fold-down MFT, ecarte au profit de notre downmix BS.775).
+/// - 7.1 (8 ch, ASC `0x11 0xB8`) : `SetInputType` echoue avec `MF_E_INVALIDMEDIATYPE` (`0xC00D36B4`),
+///   et est refuse en amont par `ErrorCode::UnsupportedAudio` (B4).
 ///
 /// Ordre de destruction garanti par Rust (champs droppes dans l'ordre de declaration) :
 /// 1. `transform` (`IMFTransform` : arret + `Release` COM) ;
@@ -252,10 +264,22 @@ pub struct MftAacDecoder {
 
 impl MftAacDecoder {
     /// Cree et configure le decodeur AAC Microsoft par chargement direct depuis `System32\MSAudDecMFT.dll`
-    /// pour un flux 1 ou 2 canaux.
+    /// pour un flux 1, 2 ou 6 canaux (5.1). Les autres dispositions (dont 7.1 et PCE) sont refusees (B4, B5).
     pub fn new(sample_rate: u32, channels: u8, audio_specific_config: &[u8]) -> Result<Self, ErrorCode> {
-        if channels == 0 || channels > 2 {
-            return Err(ErrorCode::UnsupportedFormat);
+        if !matches!(channels, 1 | 2 | 6) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        if channels > 2 && audio_specific_config.is_empty() {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        if channels > 2 && crate::decode::is_he_aac_asc(audio_specific_config) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        if !audio_specific_config.is_empty() {
+            match crate::decode::aac_channels_from_asc(audio_specific_config) {
+                Some(asc_ch) if asc_ch == channels => {}
+                _ => return Err(ErrorCode::UnsupportedAudio),
+            }
         }
         let runtime = MfRuntimeGuard::init()?;
         let (module, module_path, transform) = load_direct_system_aac_mft()?;
@@ -494,7 +518,11 @@ fn configure_output_type(
     expected_rate: u32,
     expected_channels: u8,
 ) -> Result<(u32, u8), ErrorCode> {
-    // Recherche d'un type de sortie `MFAudioFormat_Float` (PCM f32) propose par la MFT.
+    if !matches!(expected_channels, 1 | 2 | 6) {
+        return Err(ErrorCode::UnsupportedAudio);
+    }
+    // Recherche d'un type de sortie `MFAudioFormat_Float` (PCM f32) correspondant exactement au nombre
+    // de canaux attendu (ecarte le fold-down stereo integre de la MFT en 5.1).
     for idx in 0..32u32 {
         // SAFETY : enumeration des types de sortie disponibles sur le flux 0.
         let Ok(mt) = (unsafe { transform.GetOutputAvailableType(0, idx) }) else {
@@ -506,8 +534,17 @@ fn configure_output_type(
         }
         let rate = unsafe { mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(expected_rate);
         let ch = unsafe { mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(u32::from(expected_channels));
-        if ch == 0 || ch > 2 {
-            return Err(ErrorCode::UnsupportedFormat);
+        if ch != u32::from(expected_channels) {
+            continue;
+        }
+        if ch == 6 {
+            let mask = unsafe { mt.GetUINT32(&MF_MT_AUDIO_CHANNEL_MASK) }.ok();
+            if let Some(m) = mask
+                && m != WAVE_MASK_51_BACK
+                && m != WAVE_MASK_51_SIDE
+            {
+                continue;
+            }
         }
         let block_align = ch * 4;
         unsafe {
@@ -519,7 +556,7 @@ fn configure_output_type(
             }
         }
     }
-    Err(ErrorCode::DecoderFailed)
+    Err(ErrorCode::UnsupportedAudio)
 }
 
 fn query_output_stream_info(transform: &IMFTransform) -> Result<(bool, u32), ErrorCode> {

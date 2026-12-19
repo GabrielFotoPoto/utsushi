@@ -162,13 +162,12 @@ impl AudioDecoderSession {
         if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
             return Err(ErrorCode::LimitExceeded);
         }
-        let channels_usize = if let Some(ch) = params.channels.as_ref() {
+        let channels_usize = if codec == CODEC_ID_AAC {
+            let asc = params.extra_data.as_deref().unwrap_or(&[]);
+            let declared = params.channels.as_ref().map(|ch| ch.count());
+            usize::from(aac_channels_for_decode(asc, declared)?)
+        } else if let Some(ch) = params.channels.as_ref() {
             ch.count()
-        } else if codec == CODEC_ID_AAC {
-            match aac_channels_from_asc(params.extra_data.as_deref().unwrap_or(&[])) {
-                Some(c) => usize::from(c),
-                None => return Err(ErrorCode::UnsupportedAudio),
-            }
         } else {
             return Err(ErrorCode::CorruptMedia);
         };
@@ -176,6 +175,10 @@ impl AudioDecoderSession {
             return Err(ErrorCode::UnsupportedAudio);
         }
         let channels = channels_usize as u8;
+        if !crate::downmix::is_supported_channel_count(channels) {
+            // 3, 4, 5 ou 7 canaux : refus type sans lecture trompeuse de L/R seuls (B5).
+            return Err(ErrorCode::UnsupportedAudio);
+        }
 
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
@@ -184,8 +187,8 @@ impl AudioDecoderSession {
         let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
             #[cfg(windows)]
             {
-                if channels > 2 {
-                    // AAC > 2 canaux (5.1 / 7.1) : refus typé jusqu'à F.5 (CS5).
+                if !matches!(channels, 1 | 2 | 6) {
+                    // AAC 7.1 (8 canaux) ou autre disposition hors {1, 2, 6} : refus type (B4, B5).
                     return Err(ErrorCode::UnsupportedAudio);
                 }
                 let asc = params.extra_data.as_deref().unwrap_or(&[]);
@@ -480,6 +483,31 @@ pub fn aac_channels_from_asc(asc: &[u8]) -> Option<u8> {
     }
 }
 
+/// Resout les canaux AAC depuis l'ASC ou, s'il est vide, depuis le conteneur.
+/// Un conteneur multicanal avec ASC vide est refuse (pas de MFT sans verification).
+fn aac_channels_for_decode(asc: &[u8], declared_channels: Option<usize>) -> Result<u8, ErrorCode> {
+    if asc.is_empty() {
+        return match declared_channels {
+            Some(ch @ (1 | 2)) => Ok(ch as u8),
+            _ => Err(ErrorCode::UnsupportedAudio),
+        };
+    }
+    let ch = aac_channels_from_asc(asc).ok_or(ErrorCode::UnsupportedAudio)?;
+    if ch > 2 && is_he_aac_asc(asc) {
+        return Err(ErrorCode::UnsupportedAudio);
+    }
+    Ok(ch)
+}
+
+/// Detecte un AudioSpecificConfig explicite HE-AAC (SBR = AOT 5 ou PS = AOT 29).
+pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
+    if asc.is_empty() {
+        return false;
+    }
+    let aot = asc[0] >> 3;
+    aot == 5 || aot == 29
+}
+
 fn map_unsupported_raw_error(raw_kind: &str) -> ErrorCode {
     if raw_kind == "ac3-raw" { ErrorCode::UnsupportedAudioAc3 } else { ErrorCode::UnsupportedAudio }
 }
@@ -517,7 +545,10 @@ mod tests {
     use symphonia::core::packet::Packet;
     use utsushi_ipc::ErrorCode;
 
-    use super::{AudioDecoderSession, aac_channels_from_asc, detect_unsupported_raw_header};
+    use super::{
+        AudioDecoderSession, aac_channels_for_decode, aac_channels_from_asc, detect_unsupported_raw_header,
+        is_he_aac_asc,
+    };
 
     struct SeekInjectingFormatReader {
         inner: Box<dyn FormatReader>,
@@ -599,6 +630,37 @@ mod tests {
         // AAC-LC (2), 48 kHz (idx=3), 7.1 (ch=7) -> 00010_001 1_0111_000 = 0x11, 0xB8
         assert_eq!(aac_channels_from_asc(&[0x11, 0xB8]), Some(8));
         assert_eq!(aac_channels_from_asc(&[]), None);
+    }
+
+    #[test]
+    fn asc_tronque_ou_hostile_est_refuse() {
+        // Longueurs 0 et 1 : en-tete incomplet.
+        assert_eq!(aac_channels_from_asc(&[]), None);
+        assert_eq!(aac_channels_from_asc(&[0x11]), None);
+        // AAC-LC (2), frequence explicite (idx=15), 4 octets : channelConfiguration absent.
+        assert_eq!(aac_channels_from_asc(&[0x17, 0x80, 0x5D, 0xC0]), None);
+        // Meme ASC complet sur 5 octets avec channelConfiguration = 6.
+        assert_eq!(aac_channels_from_asc(&[0x17, 0x80, 0x5D, 0xC0, 0x30]), Some(6));
+        // AOT 31 (en-tete etendu) refuse.
+        assert_eq!(aac_channels_from_asc(&[0xF8, 0x00]), None);
+    }
+
+    #[test]
+    fn is_he_aac_detecte_he_aac_51() {
+        assert!(is_he_aac_asc(&[0x29, 0xB0]), "HE-AAC 5.1 (AOT=5, 48 kHz, 6 canaux) doit etre detecte");
+        assert!(!is_he_aac_asc(&[0x11, 0xB0]), "AAC-LC 5.1 ne doit pas etre pris pour HE-AAC");
+        assert!(!is_he_aac_asc(&[]));
+    }
+
+    #[test]
+    fn asc_vide_avec_conteneur_multicanal_est_refuse_avant_le_mft() {
+        // Un conteneur qui declare 6 canaux ne doit pas faire passer un ASC vide au MFT.
+        assert_eq!(aac_channels_for_decode(&[], Some(6)), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[], Some(8)), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[], Some(2)), Ok(2));
+        assert_eq!(aac_channels_for_decode(&[], None), Err(ErrorCode::UnsupportedAudio));
+        assert_eq!(aac_channels_for_decode(&[0x11, 0xB0], Some(6)), Ok(6));
+        assert_eq!(aac_channels_for_decode(&[0x29, 0xB0], Some(6)), Err(ErrorCode::UnsupportedAudio));
     }
 
     /// GIVEN un `FormatReader::seek` qui renvoie `SeekError(OutOfRange)` sans passer par `reopen_demuxer`
