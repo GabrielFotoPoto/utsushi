@@ -14,7 +14,8 @@ param(
     [string]$LicensesFile = '',
     [string]$ReadmeFile = '',
     [string]$OutDir = '',
-    [string]$IssPath = ''
+    [string]$IssPath = '',
+    [string]$CleanupScript = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,9 @@ if ([string]::IsNullOrWhiteSpace($LicensesFile)) {
 }
 if ([string]::IsNullOrWhiteSpace($ReadmeFile)) {
     $ReadmeFile = Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md'
+}
+if ([string]::IsNullOrWhiteSpace($CleanupScript)) {
+    $CleanupScript = Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1'
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot 'dist'
@@ -52,7 +56,7 @@ foreach ($exe in $DeliverableExes) {
         throw "Installeur : executable livrable manquant : $exePath"
     }
 }
-foreach ($req in @($LicenseFile, $LicensesFile, $ReadmeFile)) {
+foreach ($req in @($LicenseFile, $LicensesFile, $ReadmeFile, $CleanupScript)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         throw "Installeur : fichier requis manquant : $req"
     }
@@ -99,6 +103,7 @@ $envValues = @{
     'UTSUSHI_LICENSE_FILE' = $LicenseFile
     'UTSUSHI_README_FILE' = $ReadmeFile
     'UTSUSHI_LICENSES_FILE' = $LicensesFile
+    'UTSUSHI_CLEANUP_SCRIPT' = $CleanupScript
 }
 $previous = @{}
 foreach ($name in $envValues.Keys) {

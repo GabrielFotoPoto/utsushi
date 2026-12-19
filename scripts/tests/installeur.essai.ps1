@@ -240,7 +240,7 @@ function Test-NoExplicitAce([string]$Path) {
 }
 function Test-NoOtherExplicitAces([string]$Dir) {
     if (-not (Test-NoExplicitAce $Dir)) { return $false }
-    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
+    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'Nettoyer-Utsushi.ps1', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
         $p = Join-Path $Dir $name
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             if (-not (Test-NoExplicitAce $p)) { return $false }
@@ -249,7 +249,7 @@ function Test-NoOtherExplicitAces([string]$Dir) {
     return $true
 }
 function Test-PathHasNoUtsushiFiles([string]$Dir) {
-    foreach ($name in @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe', 'LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES')) {
+    foreach ($name in @('utsushi.exe', 'utsushi-decode.exe', 'utsushi-analyze-child.exe', 'utsushi-audio.exe', 'LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'Nettoyer-Utsushi.ps1')) {
         if (Test-Path -LiteralPath (Join-Path $Dir $name)) { return $false }
     }
     if (Test-Path -LiteralPath (Join-Path $Dir 'Utsushi')) { return $false }
@@ -445,6 +445,8 @@ try {
     Verifier 'L4-1 script Inno : registre HKCU uniquement (aucun HKLM)' (($roots -join ',') -eq 'HKCU')
     Verifier 'L4-8 script Inno : droit S-1-15-2-1 par icacls, cible fichiers seulement' (($iss -match 'S-1-15-2-1') -and ($iss -match 'icacls') -and -not ($iss -match 'Permissions:') -and -not ($iss -match '\(OI\)') -and -not ($iss -match '\(CI\)'))
     Verifier 'L4-8 script Inno : refus des points d''analyse et chemins non locaux' (($iss -match 'FILE_ATTRIBUTE_REPARSE_POINT') -and ($iss -match 'GetDriveTypeW') -and ($iss -match 'ValidateInstallLocation') -and ($iss -match 'PrepareToInstall'))
+    $issCleanup = Get-Content -LiteralPath (Join-Path $RepoRoot 'installer\utsushi.iss') -Raw
+    Verifier 'L4-14 script Inno : Nettoyer-Utsushi.ps1 livre et case de desinstallation decochee par defaut' (($issCleanup -match 'Nettoyer-Utsushi\.ps1') -and ($issCleanup -match 'CheckBox\.Checked := False') -and ($issCleanup -match 'DeleteFile\(CleanupTempScript\)'))
     Verifier 'L4-3 script Inno : aucun appel SetAppAsDefault ni ecriture UserChoice' (-not ($iss -match 'SetAppAsDefault') -and -not ($iss -match 'UserChoice\\') -and -not ($iss -match '\[Run\]') -and -not ($iss -match 'Download'))
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })
     Verifier 'L4-2 script Inno : aucune suppression de cle .ext ni OpenWithProgids' (-not ($iss -match 'uninsdeletekeyifempty') -and (@($regDeletes | Where-Object { $_ -match 'Software\\Classes\\' }).Count -eq 0))
@@ -505,7 +507,7 @@ try {
     $installed = Test-Path -LiteralPath $InstallDir
     Verifier 'L4-1 installation silencieuse reussit (code 0, dossier utilisateur cree)' (($code -eq 0) -and $installed)
 
-    # Fichiers installes : les sept fichiers attendus, identiques aux sources, plus le desinstalleur Inno.
+    # Fichiers installes : les huit fichiers attendus, identiques aux sources, plus le desinstalleur Inno.
     $expectedHashes = [ordered]@{
         'utsushi.exe' = (Get-FileHash -LiteralPath (Join-Path $ReleaseDir 'utsushi.exe') -Algorithm SHA256).Hash
         'utsushi-decode.exe' = (Get-FileHash -LiteralPath (Join-Path $ReleaseDir 'utsushi-decode.exe') -Algorithm SHA256).Hash
@@ -514,6 +516,7 @@ try {
         'LICENSE' = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Algorithm SHA256).Hash
         'README-PREVERSION.md' = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -Algorithm SHA256).Hash
         'THIRD-PARTY-LICENSES' = (Get-FileHash -LiteralPath $tmpLicenses -Algorithm SHA256).Hash
+        'Nettoyer-Utsushi.ps1' = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1') -Algorithm SHA256).Hash
     }
     $filesOk = $true
     if ($installed) {
@@ -526,7 +529,7 @@ try {
         $unexpected = @(Get-ChildItem -LiteralPath $InstallDir -Force | Where-Object { $allowed -notcontains $_.Name })
         if ($unexpected.Count -ne 0) { $filesOk = $false }
     } else { $filesOk = $false }
-    Verifier 'L4-1 les sept fichiers installes sont identiques aux sources, sans fichier en trop' $filesOk
+    Verifier 'L4-1 les huit fichiers installes sont identiques aux sources, sans fichier en trop' $filesOk
     Verifier 'L4-1 raccourci du menu Demarrer cree' (Test-Path -LiteralPath $ShortcutPath -PathType Leaf)
     $uninstallEntries = Find-OurUninstallKeys
     Verifier 'L4-1 une seule entree de desinstallation, sous HKCU' (($uninstallEntries.Count -eq 1) -and (Test-RegKey $UninstallKey))
@@ -543,7 +546,7 @@ try {
     }
     Verifier 'L4-8 droit (RX) direct sans heritage pour S-1-15-2-1 sur les quatre exe' $containerAclOk
     $noOtherAceOk = Test-NoExplicitAce $InstallDir
-    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
+    foreach ($name in @('LICENSE', 'README-PREVERSION.md', 'THIRD-PARTY-LICENSES', 'Nettoyer-Utsushi.ps1', 'unins000.exe', 'unins000.dat', 'unins000.msg')) {
         $p = Join-Path $InstallDir $name
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             if (-not (Test-NoExplicitAce $p)) { $noOtherAceOk = $false }

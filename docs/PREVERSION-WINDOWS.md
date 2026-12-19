@@ -5,7 +5,7 @@ Cette archive est la **version 0.1.0** d'Utsushi pour **Windows 11 (64 bits)**.
 
 ## 1. Contenu du paquet
 
-Le zip contient exactement sept fichiers qui doivent rester dans le meme dossier :
+Le zip contient exactement huit fichiers qui doivent rester dans le meme dossier :
 
 - `utsushi.exe` (lecteur principal)
 - `utsushi-decode.exe` (module de decodage video confine)
@@ -14,6 +14,7 @@ Le zip contient exactement sept fichiers qui doivent rester dans le meme dossier
 - `LICENSE` (licence GPL-3.0-or-later)
 - `README-PREVERSION.md` (cette notice ; nom de fichier historique conserve pour la serie 0.1.x, comme `docs/PREVERSION-WINDOWS.md` dans le depot)
 - `THIRD-PARTY-LICENSES` (licences des dependances tierces)
+- `Nettoyer-Utsushi.ps1` (nettoyage complet optionnel des donnees locales, profils et cles restantes)
 
 ## 2. Verifier l'integrite avant le premier lancement
 
@@ -83,4 +84,14 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 - **Perte du GPU en lecture (TDR)** : une reinitialisation du pilote graphique pendant la lecture n'est pas recuperee automatiquement ; la lecture s'arrete avec un message lisible et rouvrir le fichier recree le rendu sans fermer le lecteur.
 - **Systeme** : Windows 11 64 bits officiellement ; Windows 10 non teste ; prerequis sur un poste neuf sans Visual Studio (runtime Visual C++) non encore verifie sur machine vierge.
 - **Vie privee** : aucune connexion reseau n'est ouverte par Utsushi, aucune telemetrie, aucun chemin de fichier ni donnee personnelle dans les journaux.
-- **Desinstallation** : supprimez simplement le dossier extrait. Les preferences locales eventuelles se trouvent dans `%LOCALAPPDATA%\Utsushi` (effacables depuis les Preferences du lecteur ou en supprimant ce dossier).
+- **Desinstallation** : supprimez simplement le dossier extrait. Les preferences locales eventuelles se trouvent dans `%LOCALAPPDATA%\Utsushi` (effacables depuis les Preferences du lecteur, par `Nettoyer-Utsushi.ps1` ou en supprimant ce dossier).
+
+## 8. Nettoyage complet des donnees
+
+Le script `Nettoyer-Utsushi.ps1` est fourni dans le zip et installe a cote d'`utsushi.exe`. A la fin de la desinstallation, une case **decochee par defaut** propose de le lancer. Il affiche d'abord toutes les cibles existantes, puis demande de taper `o` pour confirmer ; toute autre reponse annule sans rien modifier. Pour voir la liste sans rien supprimer :
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Nettoyer-Utsushi.ps1 -WhatIf
+```
+
+Retirez `-WhatIf` pour lancer le nettoyage apres confirmation. Les fichiers de donnees et le dossier `%LOCALAPPDATA%\Utsushi` vide partent a la Corbeille quand c'est possible ; les trois profils AppContainer sont retires par `DeleteAppContainerProfile` ; les cles HKCU propres a Utsushi sont retirees sans jamais supprimer les cles partagees `.ext` ni `UserChoice`. Un fichier etranger dans le dossier de donnees est signale et conserve. Le script refuse si Utsushi est ouvert, si un chemin est un lien ou sort de `%LOCALAPPDATA%`, et ne demande aucun droit administrateur, n'accede pas au reseau et n'ecrit aucun journal.

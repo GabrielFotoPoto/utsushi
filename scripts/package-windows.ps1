@@ -16,6 +16,7 @@ param(
     [string]$ReleaseDir = '',
     [string]$LicensesFile = '',
     [string]$ReadmeFile = '',
+    [string]$CleanupScript = '',
     [string]$OutDir = '',
     [string[]]$ForbiddenSubstrings = @()
 )
@@ -31,6 +32,9 @@ if ([string]::IsNullOrWhiteSpace($LicensesFile)) {
 }
 if ([string]::IsNullOrWhiteSpace($ReadmeFile)) {
     $ReadmeFile = Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md'
+}
+if ([string]::IsNullOrWhiteSpace($CleanupScript)) {
+    $CleanupScript = Join-Path $RepoRoot 'scripts\Nettoyer-Utsushi.ps1'
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot 'dist'
@@ -65,7 +69,7 @@ foreach ($exe in $DeliverableExes) {
 }
 
 $LicensePath = Join-Path $RepoRoot 'LICENSE'
-foreach ($req in @($LicensePath, $ReadmeFile, $LicensesFile)) {
+foreach ($req in @($LicensePath, $ReadmeFile, $LicensesFile, $CleanupScript)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         throw "P4 : fichier requis manquant : $req"
     }
@@ -102,9 +106,11 @@ try {
     Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $StagingDir 'LICENSE')
     Copy-Item -LiteralPath $ReadmeFile -Destination (Join-Path $StagingDir 'README-PREVERSION.md')
     Copy-Item -LiteralPath $LicensesFile -Destination (Join-Path $StagingDir 'THIRD-PARTY-LICENSES')
+    Copy-Item -LiteralPath $CleanupScript -Destination (Join-Path $StagingDir 'Nettoyer-Utsushi.ps1')
 
     $ExpectedFiles = @(
         'LICENSE',
+        'Nettoyer-Utsushi.ps1',
         'README-PREVERSION.md',
         'THIRD-PARTY-LICENSES',
         'utsushi-analyze-child.exe',
