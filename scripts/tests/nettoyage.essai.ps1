@@ -245,19 +245,44 @@ function Get-RecycleBinItems {
         return $null
     }
 }
+function Get-RecycleBinDirectEntries {
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $root = Join-Path ([System.IO.Path]::GetPathRoot($env:TEMP)) '$Recycle.Bin'
+    $dir = Join-Path $root $sid
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($iFile in @(Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction Stop | Where-Object { $_.Name -like '$I*' })) {
+        $bytes = $null
+        try { $bytes = [System.IO.File]::ReadAllBytes($iFile.FullName) } catch { continue }
+        if ($null -eq $bytes -or $bytes.Length -lt 28) { continue }
+        $pathLen = [BitConverter]::ToUInt32($bytes, 24)
+        if ((28 + ($pathLen * 2)) -gt $bytes.Length) { continue }
+        $raw = [System.Text.Encoding]::Unicode.GetString($bytes, 28, [int]($pathLen * 2))
+        $original = $raw.Split([char]0)[0]
+        $name = [System.IO.Path]::GetFileName($original)
+        $rPath = Join-Path $dir ('$R' + $iFile.Name.Substring(2))
+        $content = ''
+        if (Test-Path -LiteralPath $rPath -PathType Leaf) {
+            try { $content = [System.IO.File]::ReadAllText($rPath) } catch { $content = '' }
+        }
+        $entries.Add([pscustomobject]@{
+            Name = $name
+            OriginalPath = $original
+            Content = $content
+            RecycleContentPath = $rPath
+            MetadataPath = $iFile.FullName
+        })
+    }
+    return $entries.ToArray()
+}
 function Find-TestRecycleItems([string]$Token) {
-    $all = Get-RecycleBinItems
-    if ($null -eq $all) { return @() }
-    return @($all | Where-Object { $_.Name -in $OwnedDataNames -and $_.Content -like ("*" + $Token + "*") })
+    return @(Get-RecycleBinDirectEntries | Where-Object { $_.Content -like ("*" + $Token + "*") })
 }
 function Remove-TestRecycleItems {
     foreach ($token in $RecycleTokens) {
         foreach ($it in @(Find-TestRecycleItems $token)) {
-            if ($it.Path) {
-                Remove-Item -LiteralPath $it.Path -Force -ErrorAction SilentlyContinue
-                $iPath = $it.Path -replace '\$R', '$I'
-                if (Test-Path -LiteralPath $iPath) { Remove-Item -LiteralPath $iPath -Force -ErrorAction SilentlyContinue }
-            }
+            if ($it.RecycleContentPath -and (Test-Path -LiteralPath $it.RecycleContentPath)) { Remove-Item -LiteralPath $it.RecycleContentPath -Force -ErrorAction SilentlyContinue }
+            if ($it.MetadataPath -and (Test-Path -LiteralPath $it.MetadataPath)) { Remove-Item -LiteralPath $it.MetadataPath -Force -ErrorAction SilentlyContinue }
         }
     }
     $now = Get-RecycleBinItems
@@ -272,48 +297,6 @@ function Remove-TestRecycleItems {
             }
         }
     }
-}
-function Show-RecycleDiagnostic([string]$Token, [string[]]$ExpectedNames) {
-    Write-Host '--- diagnostic Corbeille ---'
-    try {
-        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        Write-Host ("user=" + $env:USERNAME + " sid=" + $sid + " interactive=" + [Environment]::UserInteractive + " session=" + [System.Diagnostics.Process]::GetCurrentProcess().SessionId)
-    } catch {
-        Write-Host ("identite: " + $_.Exception.Message)
-    }
-    try {
-        $all = Get-RecycleBinItems
-        if ($null -eq $all) {
-            Write-Host 'shell: Namespace(10) null ou erreur'
-        } else {
-            Write-Host ("shell: count=" + $all.Count)
-            foreach ($it in @($all | Select-Object -First 30)) {
-                Write-Host ("shell item: name=[" + $it.Name + "] path=[" + $it.Path + "] contentmatch=" + ($it.Content -like ("*" + $Token + "*")))
-            }
-        }
-    } catch {
-        Write-Host ("shell erreur: " + $_.Exception.Message)
-    }
-    $rbRoot = Join-Path ([System.IO.Path]::GetPathRoot($env:TEMP)) '$Recycle.Bin'
-    Write-Host ("rbRoot=" + $rbRoot + " exists=" + (Test-Path -LiteralPath $rbRoot))
-    try {
-        foreach ($dir in @(Get-ChildItem -LiteralPath $rbRoot -Force -ErrorAction SilentlyContinue)) {
-            Write-Host ("rbdir: " + $dir.FullName + " attrs=" + $dir.Attributes)
-            foreach ($f in @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue)) {
-                $match = ''
-                if ($f.Name -like '$R*' -and $f.PSIsContainer -eq $false) {
-                    try {
-                        $text = [System.IO.File]::ReadAllText($f.FullName)
-                        if ($text -like ("*" + $Token + "*")) { $match = ' TOKEN_MATCH' }
-                    } catch { $match = ' readerr=' + $_.Exception.Message }
-                }
-                Write-Host ("rbfile: " + $f.FullName + " len=" + $f.Length + " dir=" + $f.PSIsContainer + $match)
-            }
-        }
-    } catch {
-        Write-Host ("rb filesystem erreur: " + $_.Exception.Message)
-    }
-    Write-Host ("attendu=" + ($ExpectedNames -join ','))
 }
 function Write-Utf16Bom([string]$Path, [string]$Text) {
     $enc = New-Object System.Text.UnicodeEncoding($false, $true)
@@ -541,20 +524,11 @@ try {
         $nominalRecycleOk = ($nominal.Output -match 'Supprime definitivement') -and ($nominal.Output -notmatch 'Retire \(Corbeille\)') -and ((Find-TestRecycleItems $TokenNominal).Count -eq 0)
         Verifier 'L4-19 Corbeille indisponible sur le poste : avertissement definitif, suppression sans Corbeille' $nominalRecycleOk
     } else {
-        $rbItems = Find-TestRecycleItems $TokenNominal
-        if ($null -eq (Get-RecycleBinItems)) {
-            Verifier 'L4-19 la Corbeille reelle doit etre disponible pour verifier le cas nominal' $false
-        } else {
-            $foundNames = @($rbItems | ForEach-Object { $_.Name } | Sort-Object -Unique)
-            $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
-            $missing = @($expectedNames | Where-Object { $foundNames -notcontains $_ })
-            if ($missing.Count -gt 0) {
-                Write-Host ('--- sortie nettoyage nominal ---'); Write-Host $nominal.Output
-                Write-Host ('manquants=' + ($missing -join ','))
-                Show-RecycleDiagnostic $TokenNominal $expectedNames
-            }
-            Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
-        }
+        $rbEntries = @(Find-TestRecycleItems $TokenNominal | Where-Object { $_.Name -in $OwnedDataNames })
+        $foundNames = @($rbEntries | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
+        $missing = @($expectedNames | Where-Object { $foundNames -notcontains $_ })
+        Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille (paires $R/$I)' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
     }
 
     # Profils AppContainer : double qui enregistre les appels, succes / absent / echec.
