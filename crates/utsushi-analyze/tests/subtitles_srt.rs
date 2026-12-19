@@ -218,7 +218,7 @@ fn given_des_caracteres_de_controle_et_bidi_when_ils_sont_analyses_then_nettoyes
     srt.push('\n');
     let cues = parse_srt(srt.as_bytes()).expect("controles nettoyes");
     let text = cues[0].plain_text();
-    assert_eq!(text, "ZZ-TEST-\u{200E}\u{200F}\u{061C}مرحبا שלום\u{FFFD}");
+    assert_eq!(text, "ZZ-TEST- \u{200E}\u{200F}\u{061C}مرحبا שלום\u{FFFD}");
     assert!(!text.chars().any(|c| c <= '\u{001F}' || ('\u{007F}'..='\u{009F}').contains(&c)));
     assert!(!text.chars().any(|c| {
         matches!(
@@ -230,4 +230,36 @@ fn given_des_caracteres_de_controle_et_bidi_when_ils_sont_analyses_then_nettoyes
                 | '\u{FEFF}'
         )
     }));
+}
+
+#[test]
+fn given_des_caracteres_interdits_ct16_etendus_et_une_tabulation_when_ils_sont_analyses_then_retires_ou_espaces() {
+    let forbidden = concat!(
+        "\u{2028}\u{2029}\u{2061}\u{2062}\u{2063}\u{2064}",
+        "\u{E0000}\u{E0001}\u{E007F}\u{180E}\u{3164}\u{FFA0}"
+    );
+    let srt = format!("1\n00:00:00,000 --> 00:00:01,000\nZZ-TEST-mot\tmot{forbidden}fin\u{200E}\u{200F}\u{061C}\n");
+    let cues = parse_srt(srt.as_bytes()).expect("caracteres interdits retires");
+    let text = cues[0].plain_text();
+    assert_eq!(text, "ZZ-TEST-mot motfin\u{200E}\u{200F}\u{061C}");
+    for c in forbidden.chars() {
+        assert!(!text.contains(c), "caractere interdit restant U+{:04X}", c as u32);
+    }
+}
+
+#[test]
+fn given_60_cues_de_128_kio_avec_2048_chevrons_sans_fermeture_when_elles_sont_analysees_then_temps_lineaire() {
+    let mut srt = String::new();
+    let prefix = "<".repeat(2_048);
+    let filler = "\u{200B}".repeat((128 * 1024 - prefix.len()) / '\u{200B}'.len_utf8());
+    for cue in 0..60 {
+        srt.push_str(&format!("{cue}\n00:00:00,000 --> 00:00:01,000\n{prefix}{filler}\n\n"));
+    }
+    assert!(srt.len() < MAX_SRT_BYTES, "le cas hostile doit rester sous 8 Mio : {}", srt.len());
+    let started = Instant::now();
+    let cues = parse_srt(srt.as_bytes()).expect("le cas hostile lineaire reste valide");
+    let elapsed = started.elapsed();
+    assert_eq!(cues.len(), 60);
+    assert!(cues.iter().all(|cue| cue.plain_text().len() == 2_048));
+    assert!(elapsed < Duration::from_millis(200), "analyse quadratique : {elapsed:?}");
 }

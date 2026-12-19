@@ -460,9 +460,15 @@ pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
                 (c as u32) <= 0x1F
                     || (0x7F..=0x9F).contains(&(c as u32))
                     || (0x200B..=0x200D).contains(&(c as u32))
+                    || (0x2028..=0x2029).contains(&(c as u32))
                     || (0x202A..=0x202E).contains(&(c as u32))
+                    || (0x2061..=0x2064).contains(&(c as u32))
                     || (0x2066..=0x2069).contains(&(c as u32))
                     || c == '\u{2060}'
+                    || (0xE0000..=0xE007F).contains(&(c as u32))
+                    || c == '\u{180E}'
+                    || c == '\u{3164}'
+                    || c == '\u{FFA0}'
                     || c == '\u{FEFF}'
             }) {
                 return Err("texte SRT accepte avec controle ou surcharge BiDi".to_owned());

@@ -394,9 +394,12 @@ fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, SrtErro
                 index = end + 1;
                 continue;
             }
-            push_span(&mut spans, "<", &style_stack);
-            index += 1;
-            continue;
+            // Aucun '>' dans le reste de la ligne : tout est texte litteral, un seul scan lineaire.
+            let sanitized = sanitize_segment(&line[index..]);
+            if !sanitized.is_empty() {
+                push_span(&mut spans, &sanitized, &style_stack);
+            }
+            break;
         }
         let next_tag = line[index..].find('<').map_or(line.len(), |relative| index + relative);
         let segment = &line[index..next_tag];
@@ -443,13 +446,23 @@ fn push_span(spans: &mut Vec<CueSpan>, text: &str, style_stack: &[StyleTag]) {
 fn sanitize_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for c in segment.chars() {
+        if c == '\t' {
+            out.push(' ');
+            continue;
+        }
         let code = c as u32;
         let remove = code <= 0x1F
             || (0x7F..=0x9F).contains(&code)
+            || (0x2028..=0x2029).contains(&code)
             || (0x202A..=0x202E).contains(&code)
+            || (0x2061..=0x2064).contains(&code)
             || (0x2066..=0x2069).contains(&code)
             || (0x200B..=0x200D).contains(&code)
             || code == 0x2060
+            || (0xE0000..=0xE007F).contains(&code)
+            || code == 0x180E
+            || code == 0x3164
+            || code == 0xFFA0
             || code == 0xFEFF;
         if !remove {
             out.push(c);
