@@ -728,6 +728,12 @@ fn run_cf2a_1_on_track(ipc_codec: Codec, extracted: ExtractedTrack) {
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_leak_and_parent_survives",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
 
@@ -1006,6 +1012,12 @@ fn cf2a_2_given_blocked_decoder_when_queue_overflows_then_deterministic_limit_ex
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_reset_and_seek_succeeds",
+    ) {
+        return;
+    }
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let luid = default_luid();
     let mp4 = video(Spec::new(VideoCodec::Hevc, 1280, 720, 30, 180));
@@ -1133,6 +1145,12 @@ fn cf2a_3_given_hevc_child_over_handle_threshold_when_recycled_then_handles_rese
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek() {
+    if commun::run_isolated_if_parent(
+        &GPU_TEST_LOCK,
+        "cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_semaphore_per_seek",
+    ) {
+        return;
+    }
     run_cf2a_3(VideoCodec::Hevc, Codec::Hevc, true);
 }
 
@@ -1141,6 +1159,9 @@ fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_s
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak() {
+    if commun::run_isolated_if_parent(&GPU_TEST_LOCK, "cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak") {
+        return;
+    }
     run_cf2a_3(VideoCodec::H264, Codec::H264, false);
 }
 
