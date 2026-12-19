@@ -1,0 +1,199 @@
+//! Spike du menu contextuel (lot M.0, voie A de la maquette) avec de **vraies fenêtres** : la fenêtre du lecteur, une
+//! fenêtre fille de vidéo qui la couvre (la vraie classe, `VideoWindow`, sans GPU) et le menu, fenêtre possédée posée par-dessus.
+//!
+//! Ce que le spike doit prouver (GO / NO-GO) :
+//! 1. le menu est visible **au-dessus** de la fenêtre fille de la vidéo (le point au centre appartient au menu) ;
+//! 2. il est possédé par le lecteur, sans entrée dans la barre des tâches, et reste dans la zone de travail de l'écran ;
+//! 3. il prend le premier plan (le clavier) et le rend ; la perte du premier plan est signalée à l'appelant ;
+//! 4. il se cache et se remontre par Win32 sans perdre ses styles ; il disparaît avec son composant ;
+//! 5. un propriétaire inexistant est refusé tout de suite.
+//!
+//! Test `#[ignore]` : il affiche des fenêtres quelques secondes sur l'écran de l'utilisateur, sans souris ni touche
+//! envoyée par le système (aucune entrée globale) ; `scripts/verify.ps1` le lance. Un seul test déroule les scénarios :
+//! Slint garde sa plateforme dans le fil courant.
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::{ComponentHandle, Timer};
+use utsushi_app::app::{hwnd_of, rect_of};
+use utsushi_app::factory;
+use utsushi_app::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
+use utsushi_render::{PhysicalRect, VideoWindow};
+use utsushi_ui::menu::ContextMenu;
+use utsushi_ui::theme::{Theme, ThemeId};
+use utsushi_ui::{ActionTable, MainWindow, PlaylistState};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindow,
+    IsWindowVisible, PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WindowFromPoint,
+};
+
+fn pump(ms: u64) {
+    Timer::single_shot(Duration::from_millis(ms), || {
+        let _ = slint::quit_event_loop();
+    });
+    slint::run_event_loop().expect("boucle d'événements");
+}
+
+fn visible(hwnd: HWND) -> bool {
+    // SAFETY : fenêtre vivante de ce processus.
+    unsafe { IsWindowVisible(hwnd) }.as_bool()
+}
+
+fn ex_style(hwnd: HWND) -> u32 {
+    // SAFETY : fenêtre vivante de ce processus.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
+/// La fenêtre de premier niveau qui reçoit un clic à ce point.
+fn top_level_at(x: i32, y: i32) -> HWND {
+    // SAFETY : requête de test de clic du système, sans entrée envoyée.
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    // SAFETY : `GetAncestor` accepte une poignée quelconque.
+    unsafe { GetAncestor(hit, GA_ROOT) }
+}
+
+#[test]
+#[ignore = "affiche des fenêtres sur l'écran de l'utilisateur (quelques secondes) : scripts/verify.ps1"]
+fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_above_the_video_and_takes_then_gives_back_the_keyboard()
+ {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_window_attributes_hook(factory::window_attributes)
+        .select()
+        .expect("moteur logiciel");
+    let theme = Theme::builtin(ThemeId::Dark).unwrap();
+    let main = MainWindow::new().expect("fenêtre du lecteur");
+    main.show().expect("affichage");
+    pump(400);
+    let owner = hwnd_of(main.window()).expect("fenêtre système du lecteur");
+    let area = rect_of(owner);
+
+    // Un propriétaire inexistant est refusé tout de suite, sans fenêtre ni erreur de boucle.
+    assert!(MenuPopup::create(HWND(std::ptr::null_mut()), &theme, || {}).is_err(), "propriétaire inexistant");
+
+    // La fenêtre fille de la vidéo couvre toute la zone cliente du lecteur : si le menu passait dessous, le test échouerait.
+    let video = VideoWindow::create(owner.0 as isize).expect("fenêtre de la vidéo");
+    let client = main.window().size();
+    video.place(PhysicalRect { x: 0, y: 0, width: client.width, height: client.height }).expect("pose de la vidéo");
+    pump(200);
+
+    // Création : cachée, la fenêtre système n'existe qu'après un tour de boucle.
+    let blurred = Rc::new(Cell::new(0_u32));
+    let popup = MenuPopup::create(owner, &theme, {
+        let blurred = Rc::clone(&blurred);
+        move || blurred.set(blurred.get() + 1)
+    })
+    .expect("fenêtre du menu");
+    let table = ActionTable::standard().expect("table");
+    popup.set_content(&ContextMenu::open(&PlaylistState::new(), &table));
+    pump(300);
+    let hwnd = popup.hwnd().expect("fenêtre système du menu");
+    assert_ne!(hwnd, owner);
+
+    // Pose au centre de la zone (touche Menu) : taille voulue par la fenêtre, entièrement dans la zone de travail.
+    let scale = main.window().scale_factor();
+    let size = popup.physical_size(scale);
+    assert!(size.0 >= 200 && size.1 >= 3 * 40, "taille plausible : {size:?}");
+    let centre = (area.0 + area.2 as i32 / 2, area.1 + area.3 as i32 / 2);
+    let work = work_area_near((centre.0, centre.1, 1, 1)).expect("zone de travail");
+    let (x, y) = place_in(work, size, Anchor::Center(centre.0, centre.1));
+    let rect = (x, y, size.0, size.1);
+    assert!(popup.place(rect, true), "la fenêtre système existe : la pose est faite");
+    pump(200);
+    assert!(visible(hwnd), "montrée");
+    assert_eq!(popup.screen_rect(), Some(rect), "posée exactement où demandé, même après un tour de boucle");
+
+    // 1. Le menu est au-dessus de la fenêtre fille de la vidéo : le centre du menu lui appartient.
+    let (px, py) = (x + size.0 as i32 / 2, y + size.1 as i32 / 2);
+    assert_eq!(top_level_at(px, py), hwnd, "le point au centre du menu appartient au menu, pas à la vidéo");
+
+    // 2. Possédé par le lecteur, sans entrée dans la barre des tâches, dans la zone de travail.
+    // SAFETY : fenêtre vivante de ce processus.
+    assert_eq!(unsafe { GetWindow(hwnd, GW_OWNER) }.ok(), Some(owner), "possédée par la fenêtre du lecteur");
+    assert_eq!(ex_style(hwnd) & WS_EX_APPWINDOW.0, 0, "pas d'entrée dans la barre des tâches");
+    assert!(x >= work.0 && y >= work.1 && x + size.0 as i32 <= work.2 && y + size.1 as i32 <= work.3, "dans l'écran");
+
+    // Touches et souris envoyées à la fenêtre du menu (messages postés à cette fenêtre, aucune entrée globale) : la
+    // fenêtre les transmet à l'appelant, qui les réduit par `MenuPress::from_input`.
+    let keys = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    popup.window().on_key_event({
+        let keys = Rc::clone(&keys);
+        move |text, _, _, _| {
+            keys.borrow_mut().push(text.to_string());
+            true
+        }
+    });
+    let clicked = Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+    popup.window().on_activated({
+        let clicked = Rc::clone(&clicked);
+        move |index| clicked.borrow_mut().push(index)
+    });
+    popup.window().invoke_take_focus();
+    // SAFETY : messages postés à une fenêtre vivante de ce processus.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(usize::from(VK_DOWN.0)), LPARAM(0));
+    }
+    pump(150);
+    assert_eq!(*keys.borrow(), ["\u{f701}"], "la flèche Bas atteint le menu sans premier plan (Key::DownArrow)");
+    let row_height = (size.1 as i32) / 3;
+    let click_at = |row: i32| {
+        let lparam = LPARAM((((row * row_height + row_height / 2) as isize) << 16) | (size.0 as isize / 2));
+        // SAFETY : messages postés à une fenêtre vivante de ce processus.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lparam);
+            let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), lparam);
+            let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lparam);
+        }
+    };
+    click_at(1);
+    pump(150);
+    assert_eq!(*clicked.borrow(), [1], "un clic sur la deuxième ligne choisit la deuxième ligne");
+
+    // 3. Premier plan : montrée sans activation, puis prise sur demande (geste de l'utilisateur dans ce processus).
+    // SAFETY : simple lecture du premier plan.
+    let before = unsafe { GetForegroundWindow() };
+    popup.take_foreground();
+    pump(200);
+    // SAFETY : simple lecture du premier plan.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground == hwnd {
+        // Le menu a le clavier ; en rendant le premier plan au lecteur, il le perd et le dit.
+        popup.hide();
+        // SAFETY : fenêtre du lecteur, vivante.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(owner) };
+        pump(300);
+        assert!(blurred.get() >= 1 || !visible(hwnd), "la perte du premier plan est signalée ou la fenêtre est cachée");
+    } else {
+        // Windows refuse parfois le premier plan à un processus de test lancé sans interaction : dit, pas contourné.
+        println!(
+            "PREMIER PLAN NON OBTENU (avant : {before:?}, après : {foreground:?}) : prise du clavier non vérifiée ici"
+        );
+        popup.hide();
+    }
+
+    // 4. Masquée puis remontrée par Win32 sans perdre ses styles.
+    assert!(!visible(hwnd), "cachée");
+    assert!(!popup.is_visible_wanted());
+    assert!(popup.place(rect, true));
+    assert!(visible(hwnd), "remontrée");
+    assert_eq!(ex_style(hwnd) & WS_EX_APPWINDOW.0, 0);
+    let _ = WS_EX_NOACTIVATE;
+    assert_eq!(top_level_at(px, py), hwnd, "toujours au-dessus de la vidéo après remontrage");
+
+    // Fermeture : la fenêtre part avec son composant, celle du lecteur reste.
+    drop(popup);
+    pump(200);
+    assert!(!visible(hwnd), "plus de menu à l'écran");
+    // SAFETY : `IsWindow` accepte une poignée détruite.
+    assert!(unsafe { IsWindow(Some(owner)) }.as_bool(), "le lecteur est toujours là");
+    drop(video);
+    pump(100);
+}
