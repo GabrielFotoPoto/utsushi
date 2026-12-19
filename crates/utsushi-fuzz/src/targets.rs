@@ -108,9 +108,9 @@ pub fn hvcc_check(bytes: &[u8]) -> Result<(), String> {
             return Err("préfixe hvcC différent du format complet".to_owned());
         }
     }
-    let format = format.ok();
     #[cfg(windows)]
     {
+        let format = format.ok();
         let parsed = utsushi_media::annexb::CodecConfig::parse(utsushi_ipc::Codec::Hevc, bytes);
         match &parsed {
             Ok(_) => {
