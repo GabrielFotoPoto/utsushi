@@ -3,6 +3,12 @@
 Nettoyage complet des donnees locales et des cles HKCU d'Utsushi.
 Sans privilege administrateur, sans reseau, sans journal. Affiche toujours les cibles
 et demande une confirmation explicite (o) avant toute suppression. -WhatIf ne supprime rien.
+Le dossier local vient du dossier connu Windows (GetFolderPath), jamais de LOCALAPPDATA.
+Pour l'essai uniquement, le script est dot-source dans un processus qui remplace
+Get-LocalAppDataRoot, Test-RecycleBinAvailable et Invoke-DeleteAppContainerProfile
+par des doubles ; l'execution normale n'expose aucun moyen de detourner ces fonctions.
+Si la Corbeille est indisponible sur le volume, la suppression definitive demandee
+doit etre confirmee par le mot SUPPRIMER ; toute autre reponse annule.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param()
@@ -29,6 +35,7 @@ $ProfileNames = @('utsushi.analyze', 'utsushi.decode', 'utsushi.audio')
 $ProcessNames = @('utsushi', 'utsushi-decode', 'utsushi-analyze-child', 'utsushi-audio')
 $HKCU = [Microsoft.Win32.Registry]::CurrentUser
 $script:Failed = $false
+$script:NativeLoaded = $false
 
 function Stop-Cleanup([string]$Message) {
     Write-Host ("Refus : " + $Message)
@@ -120,40 +127,161 @@ function Refuse-IfReparse([string]$Path, [string]$Label) {
     }
 }
 
-$localAppData = $env:LOCALAPPDATA
-if ([string]::IsNullOrWhiteSpace($localAppData)) {
-    Stop-Cleanup "LOCALAPPDATA est absent."
+function Get-LocalAppDataRoot {
+    return [Environment]::GetFolderPath('LocalApplicationData')
 }
-if (-not [System.IO.Path]::IsPathRooted($localAppData)) {
-    Stop-Cleanup "LOCALAPPDATA est relatif."
-}
-if ($localAppData -match '^(\\\\|//|\\\?\\)') {
-    Stop-Cleanup "LOCALAPPDATA est un chemin reseau ou etendu."
-}
-try {
-    $localAppData = [System.IO.Path]::GetFullPath($localAppData).TrimEnd('\')
-} catch {
-    Stop-Cleanup "LOCALAPPDATA est invalide."
-}
-$root = [System.IO.Path]::GetPathRoot($localAppData)
-if ($root -notmatch '^[A-Za-z]:\\$' -or $localAppData -eq $root.TrimEnd('\')) {
-    Stop-Cleanup "LOCALAPPDATA n'est pas un dossier local valide."
-}
-try {
-    $drive = New-Object System.IO.DriveInfo($root)
-    if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) {
-        Stop-Cleanup "LOCALAPPDATA n'est pas sur un disque local fixe."
+
+function Ensure-CleanupNative {
+    if ($script:NativeLoaded) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class UtsushiCleanupNative {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SHQUERYRBINFO {
+        public int cbSize;
+        public long i64Size;
+        public long i64NumItems;
     }
-} catch {
-    Stop-Cleanup "LOCALAPPDATA est introuvable."
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    public static extern int DeleteAppContainerProfile(string pszAppContainerName);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHQueryRecycleBin(string pszRootPath, ref SHQUERYRBINFO pSHQueryRBInfo);
+    public static bool RecycleBinAvailable(string root) {
+        SHQUERYRBINFO info = new SHQUERYRBINFO();
+        info.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
+        return SHQueryRecycleBin(root, ref info) == 0;
+    }
 }
-$localItem = Get-ExistingItem $localAppData
-if ($null -eq $localItem -or -not $localItem.PSIsContainer) {
-    Stop-Cleanup "LOCALAPPDATA est introuvable."
+'@ -ErrorAction Stop
+    $script:NativeLoaded = $true
 }
-if (-not (Assert-NoReparseChain $localAppData)) {
-    Stop-Cleanup "LOCALAPPDATA ou un parent est un point d'analyse."
+
+function Invoke-DeleteAppContainerProfile([string]$Name) {
+    Ensure-CleanupNative
+    return [UtsushiCleanupNative]::DeleteAppContainerProfile($Name)
 }
+
+function Test-RecycleBinAvailable([string]$VolumeRoot) {
+    try {
+        $policy = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name NoRecycleFiles -ErrorAction SilentlyContinue
+        if ($null -ne $policy -and $policy.NoRecycleFiles -eq 1) { return $false }
+        Ensure-CleanupNative
+        return [bool][UtsushiCleanupNative]::RecycleBinAvailable($VolumeRoot)
+    } catch {
+        return $false
+    }
+}
+
+function Test-IsProfileAbsentCode([int]$Hr) {
+    return (($Hr -eq -2147023728) -or ($Hr -eq -2147024894) -or ($Hr -eq -2147024893))
+}
+
+function Resolve-SafeRoot([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        Stop-Cleanup "LOCALAPPDATA est absent."
+    }
+    if (-not [System.IO.Path]::IsPathRooted($Candidate)) {
+        Stop-Cleanup "LOCALAPPDATA est relatif."
+    }
+    if ($Candidate -match '^(\\\\|//|\\\?\\)') {
+        Stop-Cleanup "LOCALAPPDATA est un chemin reseau ou etendu."
+    }
+    try {
+        $normalized = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\')
+    } catch {
+        Stop-Cleanup "LOCALAPPDATA est invalide."
+    }
+    $root = [System.IO.Path]::GetPathRoot($normalized)
+    if ($root -notmatch '^[A-Za-z]:\\$' -or $normalized -eq $root.TrimEnd('\')) {
+        Stop-Cleanup "LOCALAPPDATA n'est pas un dossier local valide."
+    }
+    try {
+        $drive = New-Object System.IO.DriveInfo($root)
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) {
+            Stop-Cleanup "LOCALAPPDATA n'est pas sur un disque local fixe."
+        }
+    } catch {
+        Stop-Cleanup "LOCALAPPDATA est introuvable."
+    }
+    $item = Get-ExistingItem $normalized
+    if ($null -eq $item -or -not $item.PSIsContainer) {
+        Stop-Cleanup "LOCALAPPDATA est introuvable."
+    }
+    if (-not (Assert-NoReparseChain $normalized)) {
+        Stop-Cleanup "LOCALAPPDATA ou un parent est un point d'analyse."
+    }
+    return $normalized
+}
+
+function Assert-CleanupStillValid {
+    param(
+        [string]$ExpectedRoot,
+        [string]$DataDir,
+        [string]$PackagesDir,
+        [object[]]$DataFiles
+    )
+    $now = Resolve-SafeRoot (Get-LocalAppDataRoot)
+    if (-not $now.Equals($ExpectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Cleanup "LOCALAPPDATA a change pendant la confirmation."
+    }
+    if (-not (Test-IsUnderRoot $DataDir $ExpectedRoot) -or -not (Test-IsUnderRoot $PackagesDir $ExpectedRoot)) {
+        Stop-Cleanup "Chemin de nettoyage hors de LOCALAPPDATA."
+    }
+    Refuse-IfReparse $DataDir "Le dossier de donnees"
+    Refuse-IfReparse $PackagesDir "Le dossier Packages"
+    $dItem = Get-ExistingItem $DataDir
+    if ($null -ne $dItem -and -not $dItem.PSIsContainer) {
+        Stop-Cleanup ("Le chemin des donnees locales n'est pas un dossier : " + $DataDir)
+    }
+    $pItem = Get-ExistingItem $PackagesDir
+    if ($null -ne $pItem -and -not $pItem.PSIsContainer) {
+        Stop-Cleanup ("Le chemin Packages n'est pas un dossier : " + $PackagesDir)
+    }
+    if ($null -ne $dItem) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $DataDir -Force)) {
+            if (Test-IsReparseItem $child) {
+                Stop-Cleanup ("Lien ou point d'analyse dans le dossier de donnees : " + $child.FullName)
+            }
+        }
+    }
+    foreach ($file in @($DataFiles)) {
+        if ($null -eq $file) { continue }
+        $full = $file.FullName
+        if (-not (Test-IsUnderRoot $full $DataDir)) {
+            Stop-Cleanup ("Cible hors du dossier de donnees : " + $full)
+        }
+        $item = Get-ExistingItem $full
+        if ($null -ne $item) {
+            if ((Test-IsReparseItem $item) -or $item.PSIsContainer) {
+                Stop-Cleanup ("Cible devenue lien ou dossier : " + $full)
+            }
+        }
+    }
+    foreach ($name in $ProfileNames) {
+        $profilePath = Join-Path $PackagesDir $name
+        if (-not (Test-IsUnderRoot $profilePath $PackagesDir)) {
+            Stop-Cleanup ("Profil hors du dossier Packages : " + $name)
+        }
+        Refuse-IfReparse $profilePath ("Le profil " + $name)
+        $profileItem = Get-ExistingItem $profilePath
+        if ($null -ne $profileItem -and -not $profileItem.PSIsContainer) {
+            Stop-Cleanup ("Le chemin du profil n'est pas un dossier : " + $profilePath)
+        }
+    }
+    $running = @(Get-UtsushiProcesses)
+    if ($running.Count -gt 0) {
+        Stop-Cleanup "Utsushi est encore ouvert. Aucune suppression."
+    }
+}
+
+function Invoke-UtsushiCleanup {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    $script:Failed = $false
+    $script:NativeLoaded = $false
+    $localAppData = Resolve-SafeRoot (Get-LocalAppDataRoot)
 
 $dataDir = Join-Path $localAppData 'Utsushi'
 $packagesDir = Join-Path $localAppData 'Packages'
@@ -357,21 +485,42 @@ if ($answer -ne 'o') {
     exit 1
 }
 
-$running = @(Get-UtsushiProcesses)
-if ($running.Count -gt 0) {
-    Stop-Cleanup "Utsushi a ete ouvert pendant la confirmation. Aucune suppression."
+Assert-CleanupStillValid -ExpectedRoot $localAppData -DataDir $dataDir -PackagesDir $packagesDir -DataFiles $dataFiles.ToArray()
+
+$hasFileTargets = ($dataFiles.Count -gt 0) -or ($dataDirTarget -and ((Get-ExistingItem $dataDir) -ne $null))
+$rootVolume = [System.IO.Path]::GetPathRoot($localAppData)
+$useRecycle = $true
+if ($hasFileTargets) {
+    if (-not (Test-RecycleBinAvailable $rootVolume)) {
+        Write-Host ("Corbeille indisponible sur le volume " + $rootVolume + " : la suppression des fichiers et dossiers sera DEFINITIVE.")
+        $confirm = ''
+        try {
+            $confirm = Read-Host 'Taper SUPPRIMER pour confirmer la suppression definitive (toute autre reponse annule)'
+        } catch {
+            $confirm = ''
+        }
+        $confirm = ([string]$confirm).TrimStart([char]0xFEFF).Trim().ToLowerInvariant()
+        if ($confirm -ne 'supprimer') {
+            Write-Host 'Nettoyage annule : aucune modification.'
+            exit 1
+        }
+        $useRecycle = $false
+    }
 }
 
-$recycleAvailable = $true
-try {
-    Add-Type -AssemblyName Microsoft.VisualBasic
-} catch {
-    $recycleAvailable = $false
+Assert-CleanupStillValid -ExpectedRoot $localAppData -DataDir $dataDir -PackagesDir $packagesDir -DataFiles $dataFiles.ToArray()
+if ($useRecycle) {
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+    } catch {
+        Write-Host 'ECHEC : API Corbeille indisponible, aucune suppression.'
+        exit 1
+    }
 }
 
 foreach ($file in $dataFiles) {
     $full = $file.FullName
-    if ($recycleAvailable) {
+    if ($useRecycle) {
         try {
             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
                 $full,
@@ -386,15 +535,23 @@ foreach ($file in $dataFiles) {
             $script:Failed = $true
         }
     } else {
-        Write-Host ("ECHEC : Corbeille indisponible, cible laissee : " + $full)
-        $script:Failed = $true
+        try {
+            [System.IO.File]::Delete($full)
+            if (Test-Path -LiteralPath $full) {
+                throw 'fichier toujours present apres suppression definitive'
+            }
+            Write-Host ("Supprime definitivement : " + $full)
+        } catch {
+            Write-Host ("ECHEC : " + $full + " : " + $_.Exception.Message)
+            $script:Failed = $true
+        }
     }
 }
 
 if ($dataDirTarget -and ((Get-ExistingItem $dataDir) -ne $null)) {
     $remaining = @(Get-ChildItem -LiteralPath $dataDir -Force)
     if ($remaining.Count -eq 0) {
-        if ($recycleAvailable) {
+        if ($useRecycle) {
             try {
                 [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
                     $dataDir,
@@ -409,48 +566,45 @@ if ($dataDirTarget -and ((Get-ExistingItem $dataDir) -ne $null)) {
                 $script:Failed = $true
             }
         } else {
-            Write-Host ("ECHEC : Corbeille indisponible, cible laissee : " + $dataDir)
-            $script:Failed = $true
+            try {
+                [System.IO.Directory]::Delete($dataDir, $false)
+                if (Test-Path -LiteralPath $dataDir) {
+                    throw 'dossier toujours present apres suppression definitive'
+                }
+                Write-Host ("Supprime definitivement : " + $dataDir)
+            } catch {
+                Write-Host ("ECHEC : " + $dataDir + " : " + $_.Exception.Message)
+                $script:Failed = $true
+            }
         }
     } else {
         Write-Host ("Conserve (non vide) : " + $dataDir)
     }
 }
 
-if ($profileTargets.Count -gt 0) {
-    $nativeReady = $true
+foreach ($name in $ProfileNames) {
+    $dir = Join-Path $packagesDir $name
+    $hr = -1
     try {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class UtsushiCleanupNative {
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
-    public static extern int DeleteAppContainerProfile(string pszAppContainerName);
-}
-'@ -ErrorAction Stop
-    } catch {
-        Write-Host ("ECHEC : API DeleteAppContainerProfile indisponible : " + $_.Exception.Message)
-        $script:Failed = $true
-        $nativeReady = $false
-    }
-    if ($nativeReady) {
-        foreach ($profile in $profileTargets) {
-            $dir = $profile.Path
-            try {
-                $first = [UtsushiCleanupNative]::DeleteAppContainerProfile($profile.Name)
-                if (Test-Path -LiteralPath $dir) {
-                    [void][UtsushiCleanupNative]::DeleteAppContainerProfile($profile.Name)
-                }
-            } catch {
-                $first = -1
-            }
-            if (Test-Path -LiteralPath $dir) {
-                Write-Host ("ECHEC profil AppContainer laisse : " + $dir + " (code " + $first + ")")
-                $script:Failed = $true
-            } else {
-                Write-Host ("Retire (profil AppContainer) : " + $profile.Name)
-            }
+        $hr = [int](Invoke-DeleteAppContainerProfile $name)
+        if (Test-Path -LiteralPath $dir) {
+            $hr = [int](Invoke-DeleteAppContainerProfile $name)
         }
+    } catch {
+        Write-Host ("ECHEC profil AppContainer : " + $name + " : " + $_.Exception.Message)
+        $script:Failed = $true
+        continue
+    }
+    if (Test-Path -LiteralPath $dir) {
+        Write-Host ("ECHEC profil AppContainer laisse : " + $dir + " (code " + $hr + ")")
+        $script:Failed = $true
+    } elseif (Test-IsProfileAbsentCode $hr) {
+        Write-Host ("Profil AppContainer deja absent : " + $name)
+    } elseif ($hr -eq 0) {
+        Write-Host ("Retire (profil AppContainer) : " + $name)
+    } else {
+        Write-Host ("ECHEC profil AppContainer : " + $name + " (code " + $hr + ")")
+        $script:Failed = $true
     }
 }
 
@@ -502,3 +656,16 @@ if ($script:Failed) {
 }
 Write-Host 'Nettoyage termine.'
 exit 0
+
+}
+
+# Isolation des essais : le script peut etre dot-source dans un processus de test qui
+# remplace Get-LocalAppDataRoot, Test-RecycleBinAvailable et Invoke-DeleteAppContainerProfile.
+# En production, le dossier lu vient du dossier connu Windows, jamais d'une variable d'environnement.
+if ($MyInvocation.InvocationName -ne '.') {
+    if ($WhatIfPreference) {
+        Invoke-UtsushiCleanup -WhatIf
+    } else {
+        Invoke-UtsushiCleanup
+    }
+}

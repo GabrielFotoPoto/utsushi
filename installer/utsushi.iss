@@ -452,7 +452,7 @@ var
   W: Integer;
 begin
   Result := False;
-  Form := CreateCustomForm(ScaleX(470), ScaleY(190), False, True);
+  Form := CreateCustomForm(ScaleX(470), ScaleY(210), False, True);
   try
     Form.Caption := 'Desinstallation d''Utsushi';
     Label1 := TNewStaticText.Create(Form);
@@ -466,11 +466,13 @@ begin
     Label2.Left := ScaleX(16);
     Label2.Top := ScaleY(44);
     Label2.Width := Form.ClientWidth - ScaleX(32);
-    Label2.Caption := 'Le nettoyage complet est une action separee et optionnelle.';
+    Label2.Height := ScaleY(32);
+    Label2.Caption := 'Le nettoyage complet est optionnel. Le script n''est pas signe :' + #13#10 +
+      'PowerShell est lance avec -ExecutionPolicy Bypass pour ce seul processus.';
     CheckBox := TNewCheckBox.Create(Form);
     CheckBox.Parent := Form;
     CheckBox.Left := ScaleX(16);
-    CheckBox.Top := ScaleY(78);
+    CheckBox.Top := ScaleY(86);
     CheckBox.Width := Form.ClientWidth - ScaleX(32);
     CheckBox.Height := ScaleY(40);
     CheckBox.Caption := 'Lancer Nettoyer-Utsushi.ps1 pour retirer les donnees locales,' + #13#10 +
