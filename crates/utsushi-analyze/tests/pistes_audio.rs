@@ -8,7 +8,10 @@ use std::io::Cursor;
 
 use commun::assert_contract;
 use utsushi_analyze::corpus::*;
-use utsushi_analyze::corpus_mkv::{SynthAudioTrack, avcc_high_8_bit, build_reference_mkv, make_audio_track_entry};
+use utsushi_analyze::corpus_mkv::{
+    SynthAudioTrack, avcc_high_8_bit, build_reference_mkv, ebml_elem, ebml_id, ebml_size, ebml_uint,
+    make_audio_track_entry,
+};
 use utsushi_analyze::{ProbeError, probe};
 use utsushi_ipc::limits::{MAX_TITLE_LEN, MAX_TRACKS};
 use utsushi_ipc::{Codec, ProbeInfo, TrackInfo, TrackKind};
@@ -113,11 +116,40 @@ fn given_un_tkhd_absent_ou_non_active_when_on_sonde_then_la_piste_n_est_pas_par_
 fn given_un_stsd_absent_vide_ou_tronque_when_on_sonde_then_piste_audio_sans_detail_et_pas_d_erreur() {
     let vide = boxed(b"stsd", &[0; 16]);
     let tronque = boxed(b"stsd", &[0; 6]);
-    for stsd in [None, Some(vide), Some(tronque)] {
+    // En-tête `stsd` valide, mais l'entrée audio elle-même est coupée après le fourcc.
+    let mut entete_coupe = vec![0u8; 4];
+    entete_coupe.extend_from_slice(&1u32.to_be_bytes());
+    entete_coupe.extend_from_slice(&36u32.to_be_bytes());
+    entete_coupe.extend_from_slice(b"mp4a");
+    let entree_coupee = boxed(b"stsd", &entete_coupe);
+    // Taille d'entrée qui dépasse le reste de `stsd`.
+    let mut taille_trop_grande = stsd_audio_with(b"mp4a", 0, 2, 48_000);
+    taille_trop_grande[16..20].copy_from_slice(&100u32.to_be_bytes());
+    for stsd in [None, Some(vide), Some(tronque), Some(entree_coupee), Some(taille_trop_grande)] {
         let info = sonde_mp4(&[&piste_son(None, None, stsd.as_deref())]);
         let piste = &info.tracks[0];
         assert_eq!(piste.kind, TrackKind::Audio);
         assert_eq!((piste.codec, piste.channels, piste.sample_rate), (Codec::Unknown, 0, 0));
+    }
+}
+
+/// P8. GIVEN une langue MP4 invalide, indéterminée ou un `mdhd` tronqué WHEN on sonde THEN aucune langue, sans
+/// erreur, et les autres métadonnées audio restent lues.
+#[test]
+fn given_une_langue_mp4_invalide_ou_tronquee_when_on_sonde_then_aucune_langue_sans_erreur() {
+    let stsd = stsd_audio_with(b"mp4a", 0, 2, 48_000);
+    let mdhd_brut = |packed: u16| {
+        let mut p = vec![0u8; 24];
+        p[20..22].copy_from_slice(&packed.to_be_bytes());
+        boxed(b"mdhd", &p)
+    };
+    let mdhd_coupe = boxed(b"mdhd", &[0; 21]);
+    let mdhd_indetermine = mdhd_language(Some(b"und"));
+    for mdhd in [&mdhd_brut(0), &mdhd_brut(0x7FFF), &mdhd_coupe, &mdhd_indetermine] {
+        let info = sonde_mp4(&[&trak_described(None, mdhd, &hdlr(b"soun"), Some(&stsd))]);
+        let piste = &info.tracks[0];
+        assert_eq!(piste.language, None);
+        assert_eq!((piste.codec, piste.channels, piste.sample_rate), (Codec::Aac, 2, 48_000));
     }
 }
 
@@ -141,6 +173,41 @@ fn given_plus_de_soixante_quatre_pistes_audio_when_on_sonde_then_erreur_typee() 
     enfants.extend(std::iter::repeat_n(piste.as_slice(), usize::from(MAX_TRACKS) + 1));
     let film = concat(&[&ftyp(), &container(b"moov", &enfants)]);
     assert_eq!(probe(Cursor::new(film)).unwrap_err(), ProbeError::TooManyTracks);
+}
+
+/// P8. GIVEN un nombre énorme de pistes audio MKV WHEN on sonde THEN refus typé, sans panique : `TooManyTracks`
+/// au-delà de 64, et le budget global d'éléments EBML arrête aussi un millier de pistes avant le démultiplexeur.
+#[test]
+fn given_un_nombre_eleve_de_pistes_audio_mkv_when_on_sonde_then_erreur_typee() {
+    let piste = audio_mkv();
+    for (nombre, attendu) in [(u64::from(MAX_TRACKS) + 1, ProbeError::TooManyTracks), (1_000, ProbeError::TooManyBoxes)]
+    {
+        let entrees: Vec<Vec<u8>> =
+            (0..nombre).map(|i| make_audio_track_entry(&SynthAudioTrack { track_num: i + 2, ..piste })).collect();
+        let film = build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &entrees, None);
+        assert_eq!(probe(Cursor::new(film)).unwrap_err(), attendu, "{nombre} pistes");
+    }
+}
+
+/// P8. GIVEN une piste audio MKV tronquée (élément `TrackEntry` ou enfant `Audio` dont la taille dépasse le
+/// reste) WHEN on sonde THEN erreur typée, jamais de panique.
+#[test]
+fn given_une_piste_audio_mkv_tronquee_when_on_sonde_then_erreur_typee_sans_panique() {
+    let mut track_entry_tronque = ebml_id(0xAE);
+    track_entry_tronque.extend_from_slice(&ebml_size(2));
+    track_entry_tronque.push(0xD7);
+
+    let mut corps = ebml_uint(0xD7, 2);
+    corps.extend_from_slice(&ebml_uint(0x83, 2));
+    corps.extend_from_slice(&ebml_elem(0x86, b"A_FLAC"));
+    corps.extend_from_slice(&[0xE1, 0x85, 0x9F]);
+    let audio_tronque = ebml_elem(0xAE, &corps);
+
+    for piste in [track_entry_tronque, audio_tronque] {
+        let film = build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[piste], None);
+        let err = probe(Cursor::new(film)).unwrap_err();
+        assert_eq!(err, ProbeError::BoxOverflow);
+    }
 }
 
 // --- MKV --------------------------------------------------------------------------------------------

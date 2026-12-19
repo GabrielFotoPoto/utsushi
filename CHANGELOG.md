@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Ajouté
 
-- Sonde des pistes audio (sous-lot P.1 de `docs/LOT-PISTES-AUDIO.md`, issue #6) : pour MP4/MOV et MKV, `TrackInfo` porte maintenant le codec, le nombre de canaux (1 à 8), la fréquence (8 000 à 384 000 Hz), la piste par défaut et, pour MKV, la langue et le nom de la piste. Une valeur absente ou hors bornes vaut « inconnu » (0, `Unknown`, aucune langue) sans jamais refuser le fichier ; les noms sont assainis et bornés à 64 octets (C47). Aucun changement visible : le choix de piste vient avec P.2 et P.3. Aucune dépendance ni donnée écrite.
+- Sonde des pistes audio (sous-lot P.1 de `docs/LOT-PISTES-AUDIO.md`, issue #6) : pour MP4/MOV et MKV, `TrackInfo` porte maintenant le codec, le nombre de canaux (1 à 8), la fréquence (8 000 à 384 000 Hz), la piste par défaut et, pour MKV, la langue et le nom de la piste. Une valeur de métadonnée absente ou hors bornes vaut « inconnu » (0, `Unknown`, aucune langue) sans refuser le fichier ; une structure tronquée reste une erreur typée ; les noms sont assainis et bornés à 64 octets (C47). Aucun changement visible : le choix de piste vient avec P.2 et P.3. Aucune dépendance ni donnée écrite. Tests : `crates/utsushi-analyze/tests/pistes_audio.rs` (19 tests, dont piste tronquée, milliers de pistes et langue invalide).
 
 ## [0.2.0-rc.2] - 2026-12-19
 
