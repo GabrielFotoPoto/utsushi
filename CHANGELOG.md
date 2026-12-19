@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Lecture vidéo
+
+- Cadrage de la vitesse avec correction de hauteur du son (issue #69, `docs/LOT-VITESSE.md`, documentation seule) : état réel, critères V1 à V10, WSOLA écrit dans le projet après micro-spike, demandes à l'horloge maître #24, cinq sous-lots.
+
 ### Corrigé
 
 - Icône de l'installeur Windows : `installer/utsushi.iss` déclare `SetupIconFile={#IconFile}`, chemin passé par `scripts/build-installer.ps1` (`UTSUSHI_ICON_FILE`, par défaut `assets/icone/utsushi.ico`, l'icône de `utsushi.exe`, sans copie), au lieu de l'icône par défaut d'Inno Setup ; `UninstallDisplayIcon` pointait déjà `utsushi.exe`. Critère L4-32 (`docs/LOT-4-INSTALLEUR.md`), couvert par `scripts/tests/installeur.essai.ps1` (directive, fichier, icône 32x32 extraite de l'installeur identique à `utsushi.ico`). Aucune donnée ni dépendance ajoutée.
