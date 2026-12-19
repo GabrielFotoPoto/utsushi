@@ -964,8 +964,23 @@ impl<R: Read + Seek> Prober<R> {
         Ok(raw[3] & 1 == 1)
     }
 
-    /// Première entrée audio de `minf` > `stbl` > `stsd` (mêmes règles de doublons que pour la vidéo).
+    /// Métadonnées audio de `minf` > `stbl` > `stsd` : une structure abîmée ou ambiguë (doublon, boîte courte
+    /// ou mal formée) vaut « inconnu », sans refuser le fichier ; seules les erreurs d'E/S et les budgets
+    /// (`TooManyBoxes`, `ReadBudgetExceeded`, `TooManyTracks`) restent fatales.
     fn parse_audio_minf(&mut self, minf: &BoxHeader) -> Result<Option<AudioEntry>> {
+        match self.parse_audio_minf_strict(minf) {
+            Ok(entry) => Ok(entry),
+            Err(
+                error @ (ProbeError::Io(_)
+                | ProbeError::TooManyBoxes
+                | ProbeError::ReadBudgetExceeded
+                | ProbeError::TooManyTracks),
+            ) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn parse_audio_minf_strict(&mut self, minf: &BoxHeader) -> Result<Option<AudioEntry>> {
         let mut entry = None;
         let mut seen_stbl = false;
         let mut pos = minf.payload_start;
@@ -989,11 +1004,12 @@ impl<R: Read + Seek> Prober<R> {
     /// Première entrée audio de `stsd` : taille, type, 6 octets réservés, index de référence, version du son (2
     /// octets), 6 octets de révision et fabricant, canaux (2), 6 octets d'échantillon, puis fréquence en 16.16.
     /// Une entrée de version 2 (QuickTime) range ces valeurs ailleurs : inconnues. `None` quand l'entrée est
-    /// absente ou trop courte : ce sont des informations, jamais une raison de refuser le fichier.
+    /// absente ou trop courte (`BoxTooShort`) : ce sont des informations ; une erreur d'E/S ou de budget
+    /// remonte, et les autres erreurs de structure sont converties en « inconnu » par `parse_audio_minf`.
     fn parse_audio_stsd(&mut self, stsd: &BoxHeader) -> Result<Option<AudioEntry>> {
         const ENTRY_HEADER: u64 = 8;
         const AUDIO_ENTRY: u32 = 36;
-        let Ok(raw) = self.payload::<44>(stsd, 0) else { return Ok(None) };
+        let Some(raw) = lenient(self.payload::<44>(stsd, 0))? else { return Ok(None) };
         let mut f = Fields::new(&raw);
         f.skip(4)?;
         let count = f.u32()?;

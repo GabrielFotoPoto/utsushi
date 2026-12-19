@@ -1266,7 +1266,8 @@ fn parse_track_entry<R: Read + Seek>(
                 codec_private = cursor.read_bytes_bounded(elem_end - cursor.pos, MAX_CODEC_PRIVATE_BYTES, elem_end)?;
             }
             ID_FLAG_DEFAULT if elem_end - cursor.pos <= 8 => {
-                flag_default = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                let len = elem_end - cursor.pos;
+                flag_default = if len == 0 { 1 } else { cursor.read_uint(len, elem_end)? };
             }
             ID_LANGUAGE => {
                 let len = (elem_end - cursor.pos).min(MAX_LANGUAGE_READ);
@@ -1277,9 +1278,13 @@ fn parse_track_entry<R: Read + Seek>(
                 let len = (elem_end - cursor.pos).min(MAX_TRACK_NAME_READ);
                 let raw = cursor.read_bytes_bounded(len, MAX_TRACK_NAME_READ as usize, elem_end)?;
                 let text = String::from_utf8_lossy(&raw);
-                name = Title::sanitized(text.trim_end_matches(' '));
+                name = Title::sanitized(text.trim_end_matches('\0'));
             }
-            ID_AUDIO => audio = parse_audio_settings(cursor, elem_end, budget)?,
+            ID_AUDIO => match parse_audio_settings(cursor, elem_end, budget) {
+                Ok(settings) => audio = settings,
+                Err(error @ (DemuxError::Io(_) | DemuxError::LimitExceeded)) => return Err(error),
+                Err(_) => audio = AudioSettings::default(),
+            },
             ID_VIDEO => {
                 let (w, h) = parse_video_settings(cursor, elem_end, budget)?;
                 width = w;
@@ -1351,8 +1356,8 @@ struct AudioSettings {
     sample_rate: u32,
 }
 
-/// Élément `Audio` : seules les valeurs plausibles sont retenues ; une valeur absurde est « inconnue », jamais
-/// une raison de refuser le fichier (l'information sert à l'affichage).
+/// Élément `Audio` : seules les valeurs plausibles sont retenues ; une valeur absurde est « inconnue ».
+/// L'appelant tolère une structure abîmée (métadonnées inconnues), sauf erreur d'E/S ou budget.
 fn parse_audio_settings<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,

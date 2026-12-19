@@ -1,10 +1,11 @@
 //! Sonde des pistes audio (sous-lot P.1 de `docs/LOT-PISTES-AUDIO.md`, issue #6) : codec, canaux, fréquence,
-//! piste par défaut et langue pour MP4/MOV et MKV, avec des bornes qui ne refusent jamais le fichier.
+//! piste par défaut et langue pour MP4/MOV et MKV, avec des bornes qui ne refusent jamais le fichier ; une
+//! structure de fichiers invalide reste une erreur typée.
 //! Un comportement observable par test ; fichiers fabriqués par du code (aucun média réel).
 
 mod commun;
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use commun::assert_contract;
 use utsushi_analyze::corpus::*;
@@ -26,6 +27,27 @@ fn sonde_mp4(traks: &[&[u8]]) -> ProbeInfo {
     let info = probe(Cursor::new(film)).expect("film valide");
     assert_contract(&info);
     info
+}
+
+struct FailingReader {
+    inner: Cursor<Vec<u8>>,
+    fail_at: u64,
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pos = self.inner.position();
+        if pos <= self.fail_at && self.fail_at < pos.saturating_add(buf.len() as u64) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "erreur d'E/S de test"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for FailingReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
 
 fn piste_son(tkhd: Option<&[u8]>, langue: Option<&[u8; 3]>, stsd: Option<&[u8]>) -> Vec<u8> {
@@ -163,6 +185,40 @@ fn given_une_piste_video_et_une_piste_texte_when_on_sonde_then_aucun_detail_audi
     assert!(info.tracks.iter().all(|t| (t.codec, t.channels, t.sample_rate) == (Codec::Unknown, 0, 0)));
 }
 
+/// P1/P8. GIVEN un MP4 avec un `stsd` audio en double WHEN il est sondé THEN la vidéo est décrite et la piste
+/// audio reste inconnue, sans refuser le fichier.
+#[test]
+fn given_un_mp4_avec_un_stsd_audio_en_double_when_il_est_sonde_then_la_video_est_decrite_et_la_piste_audio_est_inconnue()
+ {
+    let stsd = stsd_audio_with(b"mp4a", 0, 2, 48_000);
+    let stbl = container(b"stbl", &[&stsd, &stsd]);
+    let minf = container(b"minf", &[&stbl]);
+    let mdia = container(b"mdia", &[&mdhd_language(None), &hdlr_named(b"soun", &[]), &minf]);
+    let audio = container(b"trak", &[&mdia]);
+    let video =
+        trak_described(None, &mdhd_language(None), &hdlr(b"vide"), Some(&stsd_video_with(b"avc1", 640, 480, &[])));
+    let info = sonde_mp4(&[&video, &audio]);
+    let video = info.video.expect("vidéo décrite");
+    assert_eq!((video.width, video.height), (640, 480));
+    let audio = info.tracks.iter().find(|t| t.kind == TrackKind::Audio).expect("piste audio");
+    assert_eq!((audio.codec, audio.channels, audio.sample_rate), (Codec::Unknown, 0, 0));
+    assert_eq!(audio.language, None);
+    assert_eq!(audio.title.as_str(), "");
+    assert!(!audio.default);
+}
+
+/// P8. GIVEN une erreur d'E/S pendant la lecture du `stsd` audio WHEN on sonde THEN l'erreur remonte, elle
+/// n'est pas convertie en métadonnées inconnues.
+#[test]
+fn given_une_erreur_d_es_sur_le_stsd_audio_when_on_sonde_then_elle_remonte() {
+    let stsd = stsd_audio_with(b"mp4a", 0, 2, 48_000);
+    let piste = piste_son(None, None, Some(&stsd));
+    let film = concat(&[&ftyp(), &container(b"moov", &[&mvhd_v0(1000, 60_000), &piste])]);
+    let stsd_pos = film.windows(4).rposition(|w| w == b"stsd").expect("stsd") as u64;
+    let lecteur = FailingReader { inner: Cursor::new(film), fail_at: stsd_pos + 4 };
+    assert_eq!(probe(lecteur).unwrap_err(), ProbeError::Io(io::ErrorKind::PermissionDenied));
+}
+
 /// P8. GIVEN 65 pistes audio WHEN on sonde THEN refus typé, jamais de panique (comportement existant conservé).
 #[test]
 fn given_plus_de_soixante_quatre_pistes_audio_when_on_sonde_then_erreur_typee() {
@@ -189,8 +245,8 @@ fn given_un_nombre_eleve_de_pistes_audio_mkv_when_on_sonde_then_erreur_typee() {
     }
 }
 
-/// P8. GIVEN une piste audio MKV tronquée (élément `TrackEntry` ou enfant `Audio` dont la taille dépasse le
-/// reste) WHEN on sonde THEN erreur typée, jamais de panique.
+/// P8. GIVEN une piste audio MKV dont la structure EBML n'est pas parcourable (taille déclarée au-delà du
+/// parent) WHEN on sonde THEN erreur typée, jamais de panique.
 #[test]
 fn given_une_piste_audio_mkv_tronquee_when_on_sonde_then_erreur_typee_sans_panique() {
     let mut track_entry_tronque = ebml_id(0xAE);
@@ -207,6 +263,27 @@ fn given_une_piste_audio_mkv_tronquee_when_on_sonde_then_erreur_typee_sans_paniq
         let film = build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[piste], None);
         let err = probe(Cursor::new(film)).unwrap_err();
         assert_eq!(err, ProbeError::BoxOverflow);
+    }
+}
+
+/// P1/P8. GIVEN un MKV parcourable avec une piste audio dont les métadonnées `Audio` sont tronquées WHEN on
+/// sonde THEN la vidéo est décrite et les métadonnées de la piste audio restent inconnues.
+#[test]
+fn given_un_mkv_parcourable_avec_une_piste_audio_tronquee_when_on_sonde_then_video_decrite_et_audio_inconnu() {
+    for audio_body in [&[0x9F, 0x85, 0x02][..], &[0x9F][..]] {
+        let mut corps = ebml_uint(0xD7, 2);
+        corps.extend_from_slice(&ebml_uint(0x83, 2));
+        corps.extend_from_slice(&ebml_elem(0xE1, audio_body));
+        let piste = ebml_elem(0xAE, &corps);
+        let film = build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[piste], None);
+        let info = probe(Cursor::new(film)).expect("MKV parcourable malgré Audio tronqué");
+        assert_contract(&info);
+        let video = info.video.expect("vidéo décrite");
+        assert_eq!((video.width, video.height), (1920, 1080));
+        let audio = info.tracks.iter().find(|t| t.kind == TrackKind::Audio).expect("piste audio");
+        assert_eq!((audio.codec, audio.channels, audio.sample_rate), (Codec::Unknown, 0, 0));
+        assert_eq!(audio.language, None);
+        assert_eq!(audio.title.as_str(), "");
     }
 }
 
@@ -253,6 +330,20 @@ fn given_une_piste_flac_mkv_when_on_sonde_then_ses_metadonnees_sont_renseignees(
 fn given_flagdefault_a_zero_when_on_sonde_then_la_piste_n_est_pas_par_defaut() {
     let piste = premiere_piste_audio_mkv(SynthAudioTrack { flag_default: Some(0), ..audio_mkv() });
     assert!(!piste.default);
+}
+
+#[test]
+fn given_un_flagdefault_mkv_de_taille_zero_when_on_sonde_then_la_piste_est_par_defaut() {
+    let mut corps = ebml_uint(0xD7, 2);
+    corps.extend_from_slice(&ebml_uint(0x83, 2));
+    corps.extend_from_slice(&ebml_elem(0x86, b"A_FLAC"));
+    corps.extend_from_slice(&ebml_elem(0x88, &[]));
+    let piste = ebml_elem(0xAE, &corps);
+    let film = build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[piste], None);
+    let info = probe(Cursor::new(film)).expect("mkv valide");
+    assert_contract(&info);
+    let audio = info.tracks.iter().find(|t| t.kind == TrackKind::Audio).expect("piste audio");
+    assert!(audio.default, "FlagDefault de taille 0 vaut la valeur par défaut EBML 1");
 }
 
 #[test]
