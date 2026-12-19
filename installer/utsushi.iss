@@ -9,6 +9,7 @@
 #define ReadmeFile GetEnv("UTSUSHI_README_FILE")
 #define LicensesFile GetEnv("UTSUSHI_LICENSES_FILE")
 #define CleanupScript GetEnv("UTSUSHI_CLEANUP_SCRIPT")
+#define IconFile GetEnv("UTSUSHI_ICON_FILE")
 
 #if AppVersion == ""
   #error UTSUSHI_VERSION manquant : utiliser scripts/build-installer.ps1
@@ -31,6 +32,9 @@
 #if CleanupScript == ""
   #error UTSUSHI_CLEANUP_SCRIPT manquant : utiliser scripts/build-installer.ps1
 #endif
+#if IconFile == ""
+  #error UTSUSHI_ICON_FILE manquant : utiliser scripts/build-installer.ps1
+#endif
 
 [Setup]
 ; GUID fixe de l'application (identite de desinstallation, jamais deux entrees).
@@ -52,8 +56,8 @@ Compression=lzma2
 SolidCompression=yes
 UninstallDisplayIcon={app}\utsushi.exe
 ; Icone de l'installeur et du desinstalleur : la meme que celle de utsushi.exe (crates/utsushi-app/build.rs).
-; Chemin relatif au dossier de ce script (SourceDir par defaut), donc valable en local et en CI sans copie.
-SetupIconFile=..\assets\icone\utsushi.ico
+; Chemin transmis par scripts/build-installer.ps1 (assets/icone/utsushi.ico du depot), valable quel que soit l'emplacement du .iss.
+SetupIconFile={#IconFile}
 CloseApplications=yes
 RestartApplications=no
 DisableWelcomePage=no

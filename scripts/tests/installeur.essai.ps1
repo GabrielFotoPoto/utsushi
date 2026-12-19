@@ -459,8 +459,10 @@ try {
     Verifier 'L4-14 script Inno : Nettoyer-Utsushi.ps1 livre et case de desinstallation decochee par defaut' (($issCleanup -match 'Nettoyer-Utsushi\.ps1') -and ($issCleanup -match 'CheckBox\.Checked := False') -and ($issCleanup -match 'DeleteFile\(CleanupTempScript\)'))
     $IconPath = Join-Path $RepoRoot 'assets\icone\utsushi.ico'
     $iconDirective = [regex]::Match($iss, '(?m)^SetupIconFile=(.+?)\s*$')
-    $iconResolved = if ($iconDirective.Success) { Join-Path (Join-Path $RepoRoot 'installer') $iconDirective.Groups[1].Value } else { '' }
-    Verifier 'L4-32 script Inno : SetupIconFile relatif vers l''icone de l''application, fichier present' ($iconDirective.Success -and ($iconDirective.Groups[1].Value -notmatch '^[A-Za-z]:|^\\\\|\{') -and $iconResolved -and (Test-Path -LiteralPath $iconResolved -PathType Leaf) -and ((Resolve-Path -LiteralPath $iconResolved).Path -eq (Resolve-Path -LiteralPath $IconPath).Path))
+    $buildInstaller = Get-Content -LiteralPath (Join-Path $RepoRoot 'scripts\build-installer.ps1') -Raw
+    $iconSetupDirective = $iconDirective.Success -and ($iconDirective.Groups[1].Value -eq '{#IconFile}') -and ($iss -match 'GetEnv\("UTSUSHI_ICON_FILE"\)')
+    $iconPassedByBuild = ($buildInstaller -match '''UTSUSHI_ICON_FILE''\s*=\s*\$IconFile') -and ($buildInstaller -match 'Join-Path \$RepoRoot ''assets\\icone\\utsushi\.ico''')
+    Verifier 'L4-32 script Inno : SetupIconFile transmis par build-installer.ps1 (UTSUSHI_ICON_FILE), icone du depot par defaut, fichier present' ($iconSetupDirective -and $iconPassedByBuild -and (Test-Path -LiteralPath $IconPath -PathType Leaf))
     Verifier 'L4-32 script Inno : UninstallDisplayIcon vers utsushi.exe' ($iss -match '(?m)^UninstallDisplayIcon=\{app\}\\utsushi\.exe(,0)?\s*$')
     Verifier 'L4-3 script Inno : aucun appel SetAppAsDefault ni ecriture UserChoice' (-not ($iss -match 'SetAppAsDefault') -and -not ($iss -match 'UserChoice\\') -and -not ($iss -match '\[Run\]') -and -not ($iss -match 'Download'))
     $regDeletes = @([regex]::Matches($iss, "RegDeleteKeyIfEmpty\(\s*HKCU\s*,\s*'([^']+)'\)") | ForEach-Object { $_.Groups[1].Value })

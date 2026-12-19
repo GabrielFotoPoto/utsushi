@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
-- Icône de l'installeur Windows : `installer/utsushi.iss` déclare `SetupIconFile=..\assets\icone\utsushi.ico` (l'icône de `utsushi.exe`, sans copie), au lieu de l'icône par défaut d'Inno Setup ; `UninstallDisplayIcon` pointait déjà `utsushi.exe`. Critère L4-32 (`docs/LOT-4-INSTALLEUR.md`), couvert par `scripts/tests/installeur.essai.ps1` (directive, fichier, icône 32x32 extraite de l'installeur identique à `utsushi.ico`). Aucune donnée ni dépendance ajoutée.
+- Icône de l'installeur Windows : `installer/utsushi.iss` déclare `SetupIconFile={#IconFile}`, chemin passé par `scripts/build-installer.ps1` (`UTSUSHI_ICON_FILE`, par défaut `assets/icone/utsushi.ico`, l'icône de `utsushi.exe`, sans copie), au lieu de l'icône par défaut d'Inno Setup ; `UninstallDisplayIcon` pointait déjà `utsushi.exe`. Critère L4-32 (`docs/LOT-4-INSTALLEUR.md`), couvert par `scripts/tests/installeur.essai.ps1` (directive, fichier, icône 32x32 extraite de l'installeur identique à `utsushi.ico`). Aucune donnée ni dépendance ajoutée.
 
 ## [0.2.0-rc.1] - 2026-12-19
 
