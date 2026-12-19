@@ -4,10 +4,18 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrigé
+
+- Sonde MKV : un fichier valide dont les en-têtes de clusters et l'index `Cues` dépassent 64 Kio était refusé par `ReadBudgetExceeded` (« ce fichier dépasse les limites de lecture »), alors que le démultiplexeur l'ouvrait. Un budget séparé, borné par `MAX_INDEX_BYTES`, couvre désormais uniquement les octets réellement lus pendant l'analyse des `Cues` de niveau 1 du Segment (avant le premier Cluster ou référencés par le SeekHead) ; le plafond `MAX_BYTES_READ` de 64 Kio reste intact pour toutes les autres lectures (`CodecPrivate`, en-têtes, etc.). Tests synthétiques `ZZ-TEST` dans `crates/utsushi-analyze/tests/demux_continu_f2d1.rs` (nominal, faux Cues après cluster/Cues avec un seul `Void`, nombreux `CodecPrivate` avec vrais `Cues`, `Cues` imbriqué ignoré).
+
 ### Ajouté
 
 - Sous-titres, étape T.1 (`docs/LOT-SOUS-TITRES.md`) : analyseur SRT pur dans `utsushi-analyze` (`subtitles::srt::parse_srt`), sans nouvelle dépendance ni réseau, avec encodages UTF-8 (BOM), UTF-16 (BOM) et repli Windows-1252, texte assaini (contrôles C0/C1, surcharges BiDi et invisibles retirés, marques U+200E/U+200F/U+061C conservées, U+FFFD conservé), balises limitées à `b`/`i`/`u` (script/style et autres balises retirés), bornes 8 Mio, 50 000 cues, 10 lignes et 2 048 octets par cue, 1 h par cue, 7 jours, 16 niveaux et 100 000 balises, erreurs typées `SrtError` et cible de fuzzing `srt` avec semences `fuzz/seeds/srt`. Aucune donnée personnelle ni écriture disque.
 - Sonde des pistes audio (sous-lot P.1 de `docs/LOT-PISTES-AUDIO.md`, issue #6) : pour MP4/MOV et MKV, `TrackInfo` porte maintenant le codec, le nombre de canaux (1 à 8), la fréquence (8 000 à 384 000 Hz), la piste par défaut et, pour MKV, la langue et le nom de la piste. Une valeur de métadonnée absente ou hors bornes vaut « inconnu » (0, `Unknown`, aucune langue) sans refuser le fichier ; une structure audio abîmée (doublon, `Audio` tronqué) rend seulement ses métadonnées inconnues, seules les erreurs d'E/S, les budgets et une structure EBML non parcourable restent des erreurs typées ; `FlagDefault` vide vaut 1 ; les noms sont assainis et bornés à 64 octets (C47). Aucun changement visible : le choix de piste vient avec P.2 et P.3. Aucune dépendance ni donnée écrite. Tests : `crates/utsushi-analyze/tests/pistes_audio.rs` (23 tests, dont piste tronquée, milliers de pistes, langue invalide, erreur d'E/S et `FlagDefault` vide).
+
+### Corrigé
+
+- Saut audio MKV : après un saut (ou une reprise avec `start_us > 0`), le son pouvait être décalé de plusieurs secondes par rapport à l'image, ou rester sur des trames périmées au saut arrière. Symphonia 0.6.1 MKV lit `CueTime` (en ms) comme des nanosecondes, ce qui annule l'horodatage du cluster quand `CueRelativePosition` saute le `Timestamp`, et sa file de trames n'est pas vidée par `seek`. `AudioDecoderSession::seek` rafraîchit désormais le démultiplexeur, contrôle `SeekedTo.actual_ts`, recule la cible tant que l'atterrissage la dépasse, jette les échantillons avant la cible et ancre `epoch_start_us` sur le premier échantillon conservé. Tests synthétiques ZZ-TEST (`crates/utsushi-audio/tests/saut_mkv.rs`, 6 critères dont saut 300 s, saut arrière, reprise, 5/20 min, sans Cues, non-régression MP4/AAC/FLAC) et test de pause/reprise de l'horloge audio (`crates/utsushi-app/src/audio.rs`). Aucune dépendance ni modification de Symphonia.
 
 ## [0.2.0-rc.2] - 2026-12-19
 
