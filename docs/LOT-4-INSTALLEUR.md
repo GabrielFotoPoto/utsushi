@@ -219,6 +219,173 @@ Toutes les recommandations sont retenues, avec D5 amendée : les données locale
 | **D6** | Extensions déclarées : seulement les quatre lisibles, ou aussi les formats reconnus non lisibles | **Seulement `.mp4`, `.mov`, `.mkv`, `.avi`** (celles de `FORMATS` avec `playable: true`) ; les ajouter au fil des lots qui rendent un format lisible | Décidé le 2026-12-18 |
 | **D7** | Mises à jour : nouvel installeur manuel, ou vérification/réseau | **Nouvel installeur manuel**, aucun réseau (C18) | Décidé le 2026-12-18 |
 
+## Partie (e) winget
+
+Décision de l'utilisateur du 2026-12-18 : publication sur `winget-pkgs`, `InstallerType: inno`, `Scope: user`, SHA256 de l'installeur de la release ; première soumission faite à la main avec `wingetcreate` pour la première version finale disposant d'un installeur ; automatisation ultérieure seulement si besoin ; le jeton GitHub nécessaire est créé par l'utilisateur lui-même, jamais par un bot. Cette partie est un cadrage : aucun manifeste, jeton ni PR winget-pkgs n'est créé dans ce lot.
+
+### Identifiant de paquet
+
+- `PackageIdentifier` : `Utsushi.Utsushi` (choix de l'utilisateur) ; `Publisher: Utsushi`, aligné sur `AppPublisher=Utsushi` (`installer/utsushi.iss:41`), pour que la fiche corresponde à l'entrée Ajout/Suppression de programmes (ARP) [S19].
+- Dossier et fichiers attendus (casse exacte, manifeste multi-fichiers obligatoire) : `manifests/u/Utsushi/Utsushi/<version>/` avec `Utsushi.Utsushi.yaml` (version), `Utsushi.Utsushi.locale.en-US.yaml` (defaultLocale), `Utsushi.Utsushi.locale.fr-FR.yaml` (locale fr-FR en plus) et `Utsushi.Utsushi.installer.yaml` (installeur) [S18][S19].
+- Avant la première soumission, vérifier `winget search Utsushi` et l'absence de PR ouverte sur winget-pkgs pour ce paquet [S18].
+
+### Champs du manifeste (schéma 1.28.0)
+
+Le schéma recommandé par le template de PR winget-pkgs est **1.28.0** (branche 1.x courante ; les manifestes singleton sont interdits dans le dépôt) [S18][S19]. Chaque fichier commence par l'en-tête `# yaml-language-server: $schema=...` de son type et porte `ManifestVersion: 1.28.0`. Les trois fichiers minimaux et le fichier locale fr-FR sont les suivants ; `<...>` marque une valeur à remplacer à la release.
+
+Fichier version (`Utsushi.Utsushi.yaml`) :
+
+```yaml
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
+PackageIdentifier: Utsushi.Utsushi
+PackageVersion: <version>
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.28.0
+```
+
+Fichier defaultLocale (`Utsushi.Utsushi.locale.en-US.yaml`) :
+
+```yaml
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+PackageIdentifier: Utsushi.Utsushi
+PackageVersion: <version>
+PackageLocale: en-US
+Publisher: Utsushi
+PublisherUrl: https://github.com/GabrielFotoPoto/utsushi
+PublisherSupportUrl: https://github.com/GabrielFotoPoto/utsushi/issues
+PackageName: Utsushi
+PackageUrl: https://github.com/GabrielFotoPoto/utsushi
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/GabrielFotoPoto/utsushi/blob/v<version>/LICENSE
+ShortDescription: Video player written in Rust for MP4, MOV, MKV and AVI, with no telemetry or network.
+Description: Utsushi plays MP4, MOV, MKV and AVI files in four confined processes, with no network socket and no telemetry.
+Moniker: utsushi
+Tags:
+  - video
+  - media-player
+  - mp4
+  - mkv
+  - avi
+  - rust
+ReleaseNotesUrl: https://github.com/GabrielFotoPoto/utsushi/releases/tag/v<version>
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0
+```
+
+Fichier locale fr-FR (`Utsushi.Utsushi.locale.fr-FR.yaml`) :
+
+```yaml
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.28.0.schema.json
+PackageIdentifier: Utsushi.Utsushi
+PackageVersion: <version>
+PackageLocale: fr-FR
+Publisher: Utsushi
+PublisherUrl: https://github.com/GabrielFotoPoto/utsushi
+PublisherSupportUrl: https://github.com/GabrielFotoPoto/utsushi/issues
+PackageName: Utsushi
+PackageUrl: https://github.com/GabrielFotoPoto/utsushi
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/GabrielFotoPoto/utsushi/blob/v<version>/LICENSE
+ShortDescription: Lecteur vidéo écrit en Rust pour MP4, MOV, MKV et AVI, sans télémétrie ni réseau.
+Description: Utsushi lit les fichiers MP4, MOV, MKV et AVI dans quatre processus confinés, sans socket réseau ni télémétrie.
+Tags:
+  - video
+  - media-player
+  - mp4
+  - mkv
+  - avi
+  - rust
+ReleaseNotesUrl: https://github.com/GabrielFotoPoto/utsushi/releases/tag/v<version>
+ManifestType: locale
+ManifestVersion: 1.28.0
+```
+
+Champs requis du defaultLocale : `PackageIdentifier`, `PackageVersion`, `PackageLocale`, `Publisher`, `PackageName`, `License`, `ShortDescription`, `ManifestType`, `ManifestVersion` [S19]. `License` vaut `GPL-3.0-or-later` (Cargo.toml) ; `LicenseUrl` vise la licence de la version publiée ; `ShortDescription` fait 3 à 256 caractères ; `Tags` accepte au plus 16 valeurs, en minuscules avec tirets [S19]. La locale par défaut est `en-US` (fichier `Utsushi.Utsushi.locale.en-US.yaml`) ; le fichier `Utsushi.Utsushi.locale.fr-FR.yaml` est un manifeste de locale supplémentaire (`ManifestType: locale`) avec au minimum `PackageIdentifier`, `PackageVersion`, `PackageLocale`, `ManifestType` et `ManifestVersion` [S19].
+
+Fichier installer (`Utsushi.Utsushi.installer.yaml`) :
+
+```yaml
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: Utsushi.Utsushi
+PackageVersion: <version>
+InstallerType: inno
+Scope: user
+ElevationRequirement: elevationProhibited
+MinimumOSVersion: 10.0.17763.0
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/GabrielFotoPoto/utsushi/releases/download/v<version>/utsushi-<version>-windows-x64-setup.exe
+    InstallerSha256: <SHA256_64_HEX_MINUSCULE>
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+      Upgrade: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+ManifestType: installer
+ManifestVersion: 1.28.0
+```
+
+- `Architecture: x64` correspond aux binaires x64 installés (l'architecture décrit les binaires, pas seulement l'installeur) [S18] ; `InstallerType: inno` et `Scope: user` sont les valeurs décidées [S19]. `ElevationRequirement: elevationProhibited` est décidé pour refuser explicitement une installation depuis un contexte élevé, conformément à `PrivilegesRequired=lowest` (`installer/utsushi.iss:46`) et à `Scope: user` [S19].
+- `InstallerUrl` est l'actif versionné de la release GitHub officielle. Le schéma du tag est `vX.Y.Z` ou `vX.Y.Z-rc.N` (`^v([0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$`, `.github/workflows/release.yml:71-74` ; première finale : `v<version>`) ; le nom de l'installeur est `utsushi-<version>-windows-x64-setup.exe` (`.github/workflows/release.yml:203,218` ; `scripts/package-windows.ps1:109`). Ne pas utiliser d'URL « latest », de redirection ou de miroir, sous peine d'échec de validation du domaine ou de hash [S20].
+- `InstallerSha256` contient exactement 64 chiffres hexadécimaux en minuscules, alignés sur `SHA256SUMS` publié avec la release : lignes `<sha256 minuscule>  <nom>` avec deux espaces (`scripts/package-windows.ps1:218-226,239` ; `.github/workflows/release.yml:231-239,442`). Prendre la ligne de `utsushi-<version>-windows-x64-setup.exe` et vérifier qu'elle correspond au fichier téléchargé [S19][S20].
+- `InstallerSwitches` : `Silent` et `SilentWithProgress` reposent sur les paramètres Inno Setup documentés `/VERYSILENT` ou `/SILENT`, `/SUPPRESSMSGBOXES` (sans effet hors mode silencieux), `/NORESTART` et `/SP-` (supprime la question « This will install... Do you wish to continue? » du début) [S22]. `Upgrade` reprend les mêmes paramètres pour les mises à jour manuelles ultérieures. Ne pas ajouter `/CURRENTUSER` ni `/ALLUSERS` : ces paramètres n'ont d'effet que si `PrivilegesRequiredOverridesAllowed=commandline` est déclaré, ce qui n'est pas le cas de l'installeur (`PrivilegesRequired=lowest`, `installer/utsushi.iss:46`, installation par utilisateur) ; `Scope: user` suffit [S22][S6]. Le nom du fichier d'installateur est fixé par `OutputBaseFilename=utsushi-{#AppVersion}-windows-x64-setup` (`installer/utsushi.iss:50`).
+- `MinimumOSVersion: 10.0.17763.0` (Windows 10 1809) applique la décision d'utilisateur du 2026-12-18 de déclarer Windows 10. L'installeur ne fixe pas de directive `MinVersion` (`installer/utsushi.iss:35-57`) et le README déclare « Windows 11 (64 bits) seulement pour l'instant (Windows 10 non testé ; macOS et Linux sont en préparation) » (`README.md:7`) ; la notice indique aussi Windows 11 avec Windows 10 non testé (`docs/PREVERSION-WINDOWS.md:3-4`). La notice et l'essai Windows 10 restent à harmoniser et à vérifier.
+- Si l'entrée ARP diffère du manifeste (nom affiché avec version, etc.), ajouter `AppsAndFeaturesEntries` (`DisplayName`, `Publisher`, `DisplayVersion` seulement si différent de `PackageVersion`) pour que `winget list` et `winget upgrade` corrèlent correctement [S18][S19].
+
+### Soumission manuelle avec wingetcreate
+
+La première soumission est faite à la main par l'utilisateur avec WingetCreate pour la première version finale disposant d'un installeur ; l'automatisation via la release ou la CI viendra plus tard si besoin. Aucun bot ne crée le jeton ni ne soumet à la place de l'utilisateur.
+
+1. Publier la release avec un tag conforme au schéma `vX.Y.Z` ou `vX.Y.Z-rc.N` (`.github/workflows/release.yml:4-5,71-74` ; première finale : `v<version>`) et les actifs `utsushi-<version>-windows-x64-setup.exe`, `utsushi-<version>-windows-x64.zip` et `SHA256SUMS` (`.github/workflows/release.yml:230-239,480-483` ; `scripts/package-windows.ps1:109,161-163`). Récupérer l'URL GitHub de l'installeur, vérifier que le fichier téléchargé redonne l'empreinte de sa ligne dans `SHA256SUMS` au format `<sha256 minuscule>  <nom>` (deux espaces, `scripts/package-windows.ps1:218-226,239`) avec `winget hash <fichier>` ou `Get-FileHash -Algorithm SHA256`.
+2. Compte et jeton (utilisateur uniquement) : utiliser le compte GitHub de l'utilisateur et accepter la CLA Microsoft de winget-pkgs à la première contribution [S18] ; créer soi-même un jeton d'accès personnel **classique** (PAT classic) avec la portée `public_repo` (facultativement `delete_repo` pour supprimer le fork en cas d'échec de soumission ; les jetons fine-grained ne sont pas supportés par WingetCreate) [S21]. Ne jamais écrire le jeton dans le dépôt, un fichier suivi, un journal, un message ou une sortie ; préférer le flux OAuth/jeton en cache (`wingetcreate token -s`) et éviter l'argument `--token`, qui peut journaliser le jeton ; pour une automatisation future en CI, utiliser la variable d'environnement `WINGET_CREATE_GITHUB_TOKEN` [S21].
+3. Installer WingetCreate (`winget install wingetcreate` ou release officielle) et préparer le test local : `winget settings --enable LocalManifestFiles` sur le poste de test (cette activation demande une invite administrateur, uniquement pour le test local) ou le bac à sable Windows avec `Tools/SandboxTest.ps1` [S18][S23].
+4. Générer le manifeste : `wingetcreate new https://github.com/GabrielFotoPoto/utsushi/releases/download/v<version>/utsushi-<version>-windows-x64-setup.exe -o <dossier>` puis renseigner les champs (ou éditer les quatre YAML selon le schéma 1.28.0 : version, defaultLocale en-US, locale fr-FR et installer) ; vérifier en particulier `PackageIdentifier`, `PackageVersion`, `Publisher`, `InstallerUrl`, `InstallerSha256`, `InstallerType: inno`, `Scope: user`, `ElevationRequirement: elevationProhibited`, `MinimumOSVersion` et `InstallerSwitches`. Valider avec `winget validate --manifest <dossier>`, tester `winget install --manifest <dossier>` sur Windows 11 non élevé puis `winget uninstall`, ou passer par `Tools/SandboxTest.ps1` [S18][S21][S23].
+5. Soumettre sous le compte de l'utilisateur : `wingetcreate submit --prtitle "New package: Utsushi.Utsushi version <version>" <dossier>` après authentification OAuth/jeton en cache (ne pas passer `--token` en clair) [S21]. La PR ne contient qu'un seul manifeste et une seule version, uniquement les fichiers YAML, avec l'en-tête `$schema` et sans aucun autre fichier ; suivre les 10 étapes de validation, répondre aux labels du bot et aux retours du modérateur ; après validation et approbation, la fusion est automatique et la publication apparaît dans la source winget en général en moins d'une heure [S20][S18].
+
+### Validation winget-pkgs d'un installeur non signé
+
+- Les 10 étapes documentées de la validation winget-pkgs ne demandent pas de signature Authenticode de l'installeur [S20]. Un installeur non signé doit néanmoins passer les contrôles suivants : URL HTTPS joignable et domaine officiel du projet (étape 03 et 04 ; l'URL d'une release du dépôt officiel et `PackageUrl`/`PublisherUrl` aident), conformité du manifeste au schéma 1.28.0 et aux politiques (étapes 01, 02 et 05), cohérence du catalogue (étape 06), analyse des binaires (étape 07), installation réelle (étape 08), métadonnées et icône (étape 09) [S20].
+- Étape 07 : `InstallerSha256` est comparé au fichier téléchargé ; un écart échoue immédiatement (`Error-Hash-Mismatch`). Le fichier est analysé par plusieurs moteurs antivirus pour les signatures malveillantes et les heuristiques, et contrôlé contre les critères PUA ; un paquet signalé malware ou PUA est refusé, même s'il est légitime. En cas de faux positif, l'utilisateur soumet le fichier à Microsoft Defender for Business/WDSI en indiquant l'URL de la PR, puis un modérateur peut relancer la validation avec `@wingetbot run` [S20][S24].
+- SmartScreen : l'étape 03 refuse les URL signalées par Microsoft Defender SmartScreen comme malveillantes ou de faible réputation ; côté utilisateur, un binaire non signé peut conserver l'avertissement SmartScreen selon sa réputation [S3][S20]. La signature Authenticode n'est pas listée comme condition de validation, mais elle reste recommandée (D4, SignPath Foundation si éligible) ; la première soumission ne l'attend pas.
+- Étape 08 : l'installation est exécutée dans un environnement isolé avec un compte utilisateur standard non élevé ; elle doit être silencieuse sans dialogue ni UAC, avec `InstallerType: inno` pour que winget applique les bons commutateurs silencieux, se terminer par un code de succès et laisser le scan Defender post-installation sans détection. Un échec d'installation, un mauvais `InstallerType` ou une invite bloquante fait échouer la validation [S20].
+- La signature de la CLA Microsoft est contrôlée séparément par le bot CLA de winget-pkgs et bloque la fusion tant qu'elle n'est pas faite par l'utilisateur ; elle est distincte de la validation du manifeste [S18].
+
+### Hors périmètre
+
+- Automatisation de la soumission ou des mises à jour winget via la release/CI (y compris jeton en secret GitHub Actions) : à faire plus tard seulement si besoin.
+- Création du jeton GitHub par un bot, soumission, fork ou acceptation de la CLA au nom d'un bot.
+- Signature Authenticode/SignPath et suppression de l'avertissement SmartScreen (D4, hors partie (e)).
+- Toute modification de documentation, d'outils ou d'autres paquets dans `microsoft/winget-pkgs` ; la PR de manifeste Utsushi décrite ci-dessus est soumise manuellement par l'utilisateur.
+- Autres types d'installeur (MSI, MSIX, portable, zip), autres architectures (arm64, x86), autres canaux de distribution (Microsoft Store, Chocolatey, Scoop) ou sources privées/REST d'entreprise.
+- Mises à jour automatiques ou réseau dans l'application, télémétrie.
+- Modification des scripts d'installation/désinstallation ou du workflow de release (parties (a) à (d), désormais sur main).
+
+### Critères GIVEN / WHEN / THEN
+
+- **L4-25 (identité et structure du manifeste)** GIVEN la première version finale avec installeur et `Utsushi.Utsushi` WHEN le manifeste est préparé THEN `PackageIdentifier`, `PackageVersion`, `Publisher` (`Utsushi`), `PackageName`, `License`, `DefaultLocale: en-US`, `PackageLocale` et `LicenseUrl` sont renseignés, les fichiers multi-fichiers 1.28.0 avec en-tête `$schema` (`Utsushi.Utsushi.yaml`, `Utsushi.Utsushi.locale.en-US.yaml` en defaultLocale, `Utsushi.Utsushi.locale.fr-FR.yaml` en locale et `Utsushi.Utsushi.installer.yaml`) sont placés dans `manifests/u/Utsushi/Utsushi/<version>/` avec la casse exacte, `winget search Utsushi` et la recherche de PR ne montrent ni doublon ni PR ouverte, et `winget validate --manifest <dossier>` sort sans erreur [S18][S19][S21].
+- **L4-26 (manifeste Inno par utilisateur)** GIVEN le fichier installer WHEN on le relit THEN `InstallerType: inno`, `Scope: user`, `Architecture: x64`, `ElevationRequirement: elevationProhibited`, `MinimumOSVersion: 10.0.17763.0`, `InstallerUrl` HTTPS avec tag `v<version>` et nom `utsushi-<version>-windows-x64-setup.exe`, `InstallerSha256` de 64 chiffres hexadécimaux minuscules, `InstallerSwitches.Silent` et `SilentWithProgress` contiennent les commutateurs définis ci-dessus ; aucun `/CURRENTUSER`, `/ALLUSERS`, `InstallerType: exe` ni `ElevationRequirement: elevationRequired` ; `winget list` reconnaît l'entrée ARP ou `AppsAndFeaturesEntries` corrèle le paquet [S19][S22].
+- **L4-27 (installation silencieuse utilisateur standard)** GIVEN un Windows 11 propre et un compte standard (Windows 10 est déclaré dans `MinimumOSVersion` mais reste non testé, `README.md:7`) WHEN `winget install --manifest <dossier>` s'exécute THEN aucune invite UAC ni boîte de dialogue ne bloque, l'installation se termine dans `%LOCALAPPDATA%\Programs\Utsushi`, l'entrée ARP ou `AppsAndFeaturesEntries` corrèle le paquet (`Utsushi`, éditeur `Utsushi`, version `PackageVersion`), `winget list` reconnaît le paquet, puis `winget uninstall` retire l'application [S20][S23].
+- **L4-28 (SHA256 exact)** GIVEN l'URL d'actif de la release WHEN `winget hash` ou `Get-FileHash -Algorithm SHA256` est calculé sur le fichier téléchargé THEN la valeur de 64 chiffres hexadécimaux en minuscules est égale à `InstallerSha256` et à la ligne `<sha256 minuscule>  utsushi-<version>-windows-x64-setup.exe` de `SHA256SUMS` publié avec la release [S20].
+- **L4-29 (erreur, SHA256 qui ne correspond pas)** GIVEN un manifeste dont `InstallerSha256` ne correspond pas au fichier servi par `InstallerUrl` (actif remplacé, mauvaise version ou hash erroné) WHEN la validation winget-pkgs s'exécute THEN l'étape 07 échoue immédiatement avec `Error-Hash-Mismatch`, l'installation et la fusion sont bloquées, et le manifeste doit être corrigé avec le hash du fichier téléchargé sans jamais remplacer l'actif sous la même URL [S20].
+- **L4-30 (soumission manuelle et responsabilités)** GIVEN la release vérifiée WHEN l'utilisateur soumet avec WingetCreate THEN la PR est ouverte sous son compte GitHub avec un seul manifeste/version, uniquement les fichiers YAML avec en-tête `$schema`, la CLA Microsoft signée par lui et un jeton classique `public_repo` (ou `delete_repo` facultatif) créé par lui, jamais par un bot ; aucun jeton n'est écrit dans le dépôt, les fichiers, les journaux ou les arguments transmis à un bot ; la PR suit les 10 étapes de validation, les labels du bot et la revue du modérateur [S18][S21][S20].
+- **L4-31 (validation d'un installeur non signé)** GIVEN l'installeur non signé soumis WHEN les étapes 03, 07 et 08 de validation s'exécutent THEN les étapes documentées ne demandent pas de signature Authenticode, l'URL HTTPS officielle est joignable et non signalée par SmartScreen comme malveillante ou de faible réputation, les scans antivirus multiples et PUA ne détectent rien, l'installation silencieuse en utilisateur standard réussit et le scan Defender post-installation ne détecte rien ; en cas de faux positif antivirus/PUA, l'utilisateur soumet le fichier à Microsoft Defender for Business/WDSI avec l'URL de la PR puis un modérateur relance `@wingetbot run` ; l'avertissement SmartScreen côté utilisateur reste possible tant que l'installeur n'est pas signé [S20][S3].
+
+### Alternatives écartées
+
+- **Ne pas publier sur winget** : installation et mise à jour manuelles uniquement, pas de découverte ni de gestion par winget ; la décision est de publier.
+- **Manifeste singleton** : interdit dans le dépôt communauté ; le schéma 1.28.0 impose le multi-fichiers [S18][S19].
+- **`InstallerType: exe` générique** : risque de mauvais commutateurs silencieux et d'échec de l'étape 08 ; `inno` est le type documenté pour cet installeur [S19][S20].
+- **Ajouter `/CURRENTUSER` ou `/ALLUSERS` aux commutateurs** : inopérant sans `PrivilegesRequiredOverridesAllowed=commandline` ; `Scope: user` et `PrivilegesRequired=lowest` suffisent [S22].
+- **URL « latest », CDN, redirection ou miroir** : hash instable et validation du domaine/URL en échec ; URL versionnée de la release officielle [S20].
+- **Attendre une signature Authenticode avant la première soumission** : non exigée par les 10 étapes documentées ; la signature reste suivie par D4 et réduit SmartScreen à terme [S20][S3].
+- **Automatiser la soumission dès la première version** : la décision est une première soumission manuelle avec jeton utilisateur ; l'automatisation est hors périmètre pour l'instant.
+- **Faire créer le jeton ou soumettre par un bot** : contraire à la décision de sécurité ; le jeton et le compte restent ceux de l'utilisateur [S21].
+- **Autres canaux (Microsoft Store, Chocolatey, Scoop, source privée)** : hors périmètre de la publication winget.
+
+### Points ouverts restants
+
+- Compte GitHub de l'utilisateur, jeton PAT classic `public_repo` créé par lui-même et CLA Microsoft signée par lui au moment de la première soumission, jamais par un bot [S18][S21].
+
 ## 5. Non vérifié
 
 - Le fonctionnement réel sur un Windows 11 neuf de l'installation, de « Ouvrir avec », de Réglages > Applications > Applications par défaut et de la désinstallation : à éprouver par L4-2, L4-3 et L4-12 (aucun essai n'a été fait dans ce cadrage, qui est documentation seule).
@@ -252,3 +419,10 @@ Toutes les recommandations sont retenues, avec D5 amendée : les données locale
 - [S15] AppContainer for legacy apps, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-for-legacy-applications-
 - [S16] Inno Setup (version et demande de licence commerciale) : https://jrsoftware.org/inno-setup
 - [S17] DeleteAppContainerProfile function, Microsoft Learn : https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteappcontainerprofile
+- [S18] Windows Package Manager community repository (winget-pkgs) : Authoring Manifests https://github.com/microsoft/winget-pkgs/blob/master/doc/Authoring.md ; First-time contributor checklist https://github.com/microsoft/winget-pkgs/blob/master/doc/FirstContribution.md ; test et soumission https://github.com/microsoft/winget-pkgs/blob/master/doc/README.md ; template de PR https://github.com/microsoft/winget-pkgs/blob/master/.github/PULL_REQUEST_TEMPLATE.md ; CLA https://cla.opensource.microsoft.com/
+- [S19] WinGet manifest schema 1.28.0 : documentation https://github.com/microsoft/winget-pkgs/tree/master/doc/manifest/schema/1.28.0 ; JSON Schemas https://github.com/microsoft/winget-cli/tree/master/schemas/JSON/manifests/v1.28.0 ; versions prises en charge https://github.com/microsoft/winget-pkgs/blob/master/doc/manifest/README.md
+- [S20] winget-pkgs validation et politiques : Validation https://github.com/microsoft/winget-pkgs/blob/master/doc/Validation.md ; Policies https://github.com/microsoft/winget-pkgs/blob/master/doc/Policies.md ; FAQ sécurité https://github.com/microsoft/winget-pkgs/blob/master/doc/FAQ.md#how-do-i-know-the-packages-in-the-community-repository-are-safe ; politiques Microsoft Learn https://learn.microsoft.com/en-us/windows/package-manager/package/windows-package-manager-policies
+- [S21] WingetCreate : dépôt et installation https://github.com/microsoft/winget-create ; commande new https://github.com/microsoft/winget-create/blob/main/doc/new.md ; commande submit https://github.com/microsoft/winget-create/blob/main/doc/submit.md ; jeton et permissions https://github.com/microsoft/winget-create/blob/main/doc/token.md
+- [S22] Inno Setup, paramètres de ligne de commande : https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm ; PrivilegesRequiredOverridesAllowed : https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequiredoverridesallowed.htm
+- [S23] winget-pkgs, test local et bac à sable Windows : https://github.com/microsoft/winget-pkgs/blob/master/doc/README.md ; https://github.com/microsoft/winget-pkgs/blob/master/doc/Authoring.md
+- [S24] Microsoft Defender for Business/WDSI, soumission d'un faux positif : https://www.microsoft.com/wdsi/filesubmission
