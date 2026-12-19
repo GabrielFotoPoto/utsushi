@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrigé
+
+- Sonde MKV : un fichier valide dont les en-têtes de clusters et l'index `Cues` dépassent 64 Kio était refusé par `ReadBudgetExceeded` (« ce fichier dépasse les limites de lecture »), alors que le démultiplexeur l'ouvrait. Un budget séparé, borné par `MAX_INDEX_BYTES`, couvre désormais uniquement les octets réellement lus pendant l'analyse des `Cues` de niveau 1 du Segment (avant le premier Cluster ou référencés par le SeekHead) ; le plafond `MAX_BYTES_READ` de 64 Kio reste intact pour toutes les autres lectures (`CodecPrivate`, en-têtes, etc.). Tests synthétiques `ZZ-TEST` dans `crates/utsushi-analyze/tests/demux_continu_f2d1.rs` (nominal, faux Cues après cluster/Cues avec un seul `Void`, nombreux `CodecPrivate` avec vrais `Cues`, `Cues` imbriqué ignoré).
+
 ### Ajouté
 
 - Sonde des pistes audio (sous-lot P.1 de `docs/LOT-PISTES-AUDIO.md`, issue #6) : pour MP4/MOV et MKV, `TrackInfo` porte maintenant le codec, le nombre de canaux (1 à 8), la fréquence (8 000 à 384 000 Hz), la piste par défaut et, pour MKV, la langue et le nom de la piste. Une valeur de métadonnée absente ou hors bornes vaut « inconnu » (0, `Unknown`, aucune langue) sans refuser le fichier ; une structure audio abîmée (doublon, `Audio` tronqué) rend seulement ses métadonnées inconnues, seules les erreurs d'E/S, les budgets et une structure EBML non parcourable restent des erreurs typées ; `FlagDefault` vide vaut 1 ; les noms sont assainis et bornés à 64 octets (C47). Aucun changement visible : le choix de piste vient avec P.2 et P.3. Aucune dépendance ni donnée écrite. Tests : `crates/utsushi-analyze/tests/pistes_audio.rs` (23 tests, dont piste tronquée, milliers de pistes, langue invalide, erreur d'E/S et `FlagDefault` vide).

@@ -353,6 +353,14 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     /// `Segment`, lit `Info`, `Tracks`, `SeekHead` et `Cues`, puis positionne le lecteur sur le
     /// premier `Cluster`.
     pub fn open(reader: R) -> Result<Self, DemuxError> {
+        let mut noop = |_: bool| {};
+        Self::open_with_cues_hook(reader, &mut noop)
+    }
+
+    /// Variante utilisée par la sonde : `cues_hook(true/false)` signale les lectures qui analysent
+    /// réellement un élément `Cues` de niveau 1 du Segment (avant le premier Cluster ou référencé
+    /// par le SeekHead).
+    pub(crate) fn open_with_cues_hook(reader: R, cues_hook: &mut dyn FnMut(bool)) -> Result<Self, DemuxError> {
         let mut cursor = EbmlCursor::new(reader)?;
         parse_ebml_header(&mut cursor)?;
         let (segment_data_start, segment_end) = locate_segment(&mut cursor)?;
@@ -412,14 +420,17 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         return Err(DemuxError::IndexTooLarge);
                     }
                     let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-                    parse_cues(
+                    cues_hook(true);
+                    let parsed = parse_cues(
                         &mut cursor,
                         end,
                         segment_data_start,
                         segment_end,
                         &mut total_cue_points,
                         &mut raw_cues,
-                    )?;
+                    );
+                    cues_hook(false);
+                    parsed?;
                     parsed_cues = true;
                 }
                 _ => {}
@@ -496,7 +507,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     return Err(DemuxError::IndexTooLarge);
                 }
                 let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-                parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues)?;
+                cues_hook(true);
+                let parsed =
+                    parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues);
+                cues_hook(false);
+                parsed?;
             }
         }
 

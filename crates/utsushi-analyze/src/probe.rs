@@ -13,6 +13,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{
@@ -532,7 +533,7 @@ impl<R: Read + Seek> Prober<R> {
             }
             match size {
                 Some(sz) => {
-                    if id == 0x1C53_BB6B {
+                    if id == 0x1C53_BB6B && depth == 1 && in_segment {
                         cues_bytes = cues_bytes.saturating_add(sz);
                         if cues_bytes > MAX_INDEX_BYTES {
                             return Err(ProbeError::IndexTooLarge);
@@ -599,20 +600,26 @@ impl<R: Read + Seek> Prober<R> {
 
     /// Complète la sonde MKV (`video`, `duration_ms`, `tracks`) via `MkvDemuxer` (F.2d.1),
     /// en passant par un lecteur compté afin que toutes les lectures (y compris `CodecPrivate`)
-    /// respectent le budget cumulé `MAX_BYTES_READ`.
+    /// respectent le budget cumulé `MAX_BYTES_READ`. Un budget séparé, borné par `MAX_INDEX_BYTES`,
+    /// ne couvre que les octets réellement lus pendant l'analyse des `Cues` de niveau 1 du Segment.
     /// Un fichier Matroska minimal sans `Segment` ou sans piste vidéo reste reconnu comme `Container::Mkv`
     /// (`video: None`), tandis que toute anomalie ou limite hostile renvoie une erreur typée.
     fn enrich_mkv_probe(&mut self) -> Result<ProbeInfo> {
         self.reader.seek(SeekFrom::Start(0)).map_err(|e| ProbeError::Io(e.kind()))?;
-        let mut exceeded = false;
+        let mut budget_error = None;
         let result = {
+            let in_cues = Cell::new(false);
             let counted = BudgetedReader {
                 inner: &mut self.reader,
                 bytes_read: &mut self.bytes_read,
                 limit: MAX_BYTES_READ,
-                exceeded: &mut exceeded,
+                in_cues: &in_cues,
+                cues_bytes: 0,
+                cues_limit: MAX_INDEX_BYTES,
+                exceeded: &mut budget_error,
             };
-            match MkvDemuxer::open(counted) {
+            let mut cues_hook = |active: bool| in_cues.set(active);
+            match MkvDemuxer::open_with_cues_hook(counted, &mut cues_hook) {
                 Ok(demux) => {
                     let cfg = demux.video_config();
                     let duration_ms = cfg.duration_us.checked_div(1_000).unwrap_or(0);
@@ -639,8 +646,8 @@ impl<R: Read + Seek> Prober<R> {
                 Err(err) => Err(map_mkv_demux_error(err)),
             }
         };
-        if exceeded {
-            return Err(ProbeError::ReadBudgetExceeded);
+        if let Some(error) = budget_error {
+            return Err(error);
         }
         result
     }
@@ -1354,13 +1361,17 @@ fn is_ebml_master(id: u64) -> bool {
     )
 }
 
-/// Lecteur compté partagé avec `MkvDemuxer::open` lors de l'enrichissement de la sonde MKV :
-/// chaque octet lu alimente le budget cumulé `MAX_BYTES_READ` du `Prober`.
+/// Lecteur compté partagé avec `MkvDemuxer::open` lors de l'enrichissement de la sonde MKV : chaque
+/// octet lu alimente `MAX_BYTES_READ`, sauf pendant l'analyse d'un `Cues` où il alimente le budget
+/// séparé `MAX_INDEX_BYTES`.
 struct BudgetedReader<'a, R> {
     inner: &'a mut R,
     bytes_read: &'a mut u64,
     limit: u64,
-    exceeded: &'a mut bool,
+    in_cues: &'a Cell<bool>,
+    cues_bytes: u64,
+    cues_limit: u64,
+    exceeded: &'a mut Option<ProbeError>,
 }
 
 impl<R: Read> Read for BudgetedReader<'_, R> {
@@ -1368,8 +1379,32 @@ impl<R: Read> Read for BudgetedReader<'_, R> {
         if buf.is_empty() {
             return Ok(0);
         }
+        if self.in_cues.get() {
+            if self.cues_bytes >= self.cues_limit {
+                if self.exceeded.is_none() {
+                    *self.exceeded = Some(ProbeError::IndexTooLarge);
+                }
+                return Err(std::io::Error::other("cues index budget exceeded"));
+            }
+            let remaining = self.cues_limit.saturating_sub(self.cues_bytes);
+            let want = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len()).min(buf.len());
+            let Some(slice) = buf.get_mut(..want) else {
+                return Ok(0);
+            };
+            let n = self.inner.read(slice)?;
+            self.cues_bytes = self.cues_bytes.saturating_add(n as u64);
+            if self.cues_bytes > self.cues_limit {
+                if self.exceeded.is_none() {
+                    *self.exceeded = Some(ProbeError::IndexTooLarge);
+                }
+                return Err(std::io::Error::other("cues index budget exceeded"));
+            }
+            return Ok(n);
+        }
         if *self.bytes_read >= self.limit {
-            *self.exceeded = true;
+            if self.exceeded.is_none() {
+                *self.exceeded = Some(ProbeError::ReadBudgetExceeded);
+            }
             return Err(std::io::Error::other("read budget exceeded"));
         }
         let remaining = self.limit.saturating_sub(*self.bytes_read);
@@ -1380,7 +1415,9 @@ impl<R: Read> Read for BudgetedReader<'_, R> {
         let n = self.inner.read(slice)?;
         *self.bytes_read = self.bytes_read.saturating_add(n as u64);
         if *self.bytes_read > self.limit {
-            *self.exceeded = true;
+            if self.exceeded.is_none() {
+                *self.exceeded = Some(ProbeError::ReadBudgetExceeded);
+            }
             return Err(std::io::Error::other("read budget exceeded"));
         }
         Ok(n)
