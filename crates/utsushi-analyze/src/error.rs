@@ -59,8 +59,10 @@ pub enum ProbeError {
     InvalidCodecConfig,
     /// Un SPS H.264 d'un MP4 ou MOV commence au-delà des `AVCC_PREFIX_LEN` premiers octets de `avcC` : non contrôlé.
     CodecConfigBeyondLimit,
-    /// H.264 dont la chrominance n'est pas du 4:2:0 en 8 bits (4:2:2, 4:4:4, monochrome) : non décodable.
+    /// Chrominance autre que 4:2:0 (4:2:2, 4:4:4, monochrome) : non décodable.
     UnsupportedChroma,
+    /// Profondeur de bits non prise en charge (ex. HEVC 12 bits ou profondeur asymétrique).
+    UnsupportedBitDepth,
 }
 
 impl ProbeError {
@@ -93,6 +95,7 @@ impl ProbeError {
             | ProbeError::InvalidCodecConfig
             | ProbeError::InvalidDimensions => ErrorCode::CorruptMedia,
             ProbeError::UnsupportedChroma => ErrorCode::UnsupportedChroma,
+            ProbeError::UnsupportedBitDepth => ErrorCode::UnsupportedBitDepth,
         }
     }
 }
@@ -132,6 +135,7 @@ impl fmt::Display for ProbeError {
             | ProbeError::InvalidCodecConfig
             | ProbeError::InvalidDimensions => "ce fichier est abîmé ou incomplet",
             ProbeError::UnsupportedChroma => "cette chrominance vidéo n'est pas prise en charge",
+            ProbeError::UnsupportedBitDepth => "cette profondeur de bits vidéo n'est pas prise en charge",
         };
         f.write_str(text)
     }

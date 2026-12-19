@@ -291,7 +291,7 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
 #### F.2e : MP4 HEVC
 
 - **Intention** : activer la lecture vidéo HEVC dans le conteneur MP4 en réutilisant la pré-vérification AppX HEVC et le décodage matériel GPU NV12 (D2) sous confinement AppContainer D10, sans régression sur MP4 H.264.
-- **Hors périmètre** : cadrage détaillé et critères GIVEN/WHEN/THEN (à rédiger avant codage), piste audio (F.3), flux 10 bits P010 (C49), décodage logiciel (D2), nouvelle dépendance Cargo.
+- **Hors périmètre** : cadrage détaillé et critères GIVEN/WHEN/THEN (à rédiger avant codage), piste audio (F.3), décodage logiciel (D2), nouvelle dépendance Cargo. *(Note lot A : C49 est levé pour **HEVC Main 10 4:2:0 SDR BT.709 en P010** sur MKV et MOV ; HDR10/BT.2020/PQ/HLG, HEVC 12 bits, 4:2:2, 4:4:4 et H.264 10 bits restent refusés.)*
 
 ### F.3 : Articulation Lot Son (D9) - MP4, fichiers audio seuls et pistes audio (socle S1)
 
