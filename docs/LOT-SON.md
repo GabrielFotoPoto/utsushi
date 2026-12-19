@@ -164,6 +164,8 @@ flowchart LR
 
 ### S.2b : Activation AC-3 et E-AC-3 (`oxideav-ac3` + `oxideav-core`, repoussé par Q2)
 
+> **Livré par le lot `docs/LOT-AC3.md`** (décision de l'utilisateur du 19/12 : forks miroirs figés, revue ciblée du décodeur, intégration). Le texte ci-dessous est le cadrage d'origine ; les écarts (réserves Q2) sont listés dans `docs/LOT-AC3.md`.
+
 - **Déclenchement** : ce sous-lot est **repoussé** tant que les trois réserves de Q2 ne sont pas levées : (1) avis juridique #15 obtenu, (2) cause de l'écart de 22 dB sur bruit rose/voix (`spikes/s1-audio/RAPPORT.md:22`) élucidée et corrigée, (3) fuzzing préalable de `oxideav-ac3` et `oxideav-core` exécuté dans le fils confiné D10 sans crash ni fuite.
 - **Comportement d'ici S.2b** : tout fichier ou piste AC-3 / E-AC-3 est refusé proprement (`UnsupportedFormat`) avec un **message clair traduit FR/EN** affiché à l'utilisateur (ex. « Format audio AC-3 / E-AC-3 pas encore pris en charge »), **jamais un silence**. Si un conteneur vidéo comporte une autre piste audio prise en charge, l'utilisateur peut la choisir et la lecture reste utilisable.
 - **Résultat observable** : une fois les trois réserves levées, les flux AC-3 et E-AC-3 sont décodés dans le fils audio confiné D10 via `oxideav-ac3` + `oxideav-core` (crates acceptées en Q1), avec retrait du délai d'amorçage (256 échantillons) et sans écart de niveau anormal.
