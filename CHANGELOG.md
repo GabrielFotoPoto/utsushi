@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Audio multicanal 5.1 / 7.1 ramené en stéréo (lot B, `docs/LOT-SON.md` S.3a/S.4, `docs/LOT-FORMATS.md` F.5) :
+  - Downmix ITU-R BS.775 pur (`crates/utsushi-audio/src/downmix.rs`, repris de `spikes/s1-audio/src/downmix.rs`, `#![forbid(unsafe_code)]`, ordre `FL FR FC LFE BL BR [SL SR]`) exécuté dans le processus principal avant `rubato` (`crates/utsushi-app/src/audio.rs`) : 5.1 (`L`, `R`, `C` à `0,707`, `Ls`/`Rs` à `0,707`, LFE écarté) et 7.1 (`BL`/`BR`/`SL`/`SR` à `0,5`, LFE écarté), avec écrêtage doux au-delà du coude `0,9` en attendant le limiteur vraie crête S.4 ; mono et stéréo restent inchangés au bit près (B6).
+  - Décodeur MFT AAC Microsoft (`crates/utsushi-audio/src/mft_aac.rs`, `decode.rs`) configuré pour sortir 6 canaux en ordre WAVE (`0x3F`/`0x60F`, fold-down stéréo MFT écarté) pour AAC-LC 5.1 ; refus typé `UnsupportedAudio` pour AAC 7.1 (confirmé empiriquement : `SetInputType` échoue avec `MF_E_INVALIDMEDIATYPE`), HE-AAC multicanal, PCE (`channelConfiguration == 0`) et les dispositions à 3, 4, 5 ou 7 canaux (B4, B5).
+  - Anneau PCM partagé porté à 512 Kio (sous la borne IPC de 4 Mio) et revalidation stricte côté principal (rejet et arrêt du fils sur `NaN`/`Inf` ou canaux hors `1..=8`, B7).
+  - Tests B1 à B8 (`crates/utsushi-audio/tests/multicanal.rs`, `crates/utsushi-app/src/audio.rs`, `crates/utsushi-app/tests/son_s3.rs` et `moteur_son.rs`), aucune dépendance nouvelle, aucune donnée personnelle ni écriture disque ajoutée.
+
 ### Corrigé
 
 - Icône de l'installeur Windows : `installer/utsushi.iss` déclare `SetupIconFile={#IconFile}`, chemin passé par `scripts/build-installer.ps1` (`UTSUSHI_ICON_FILE`, par défaut `assets/icone/utsushi.ico`, l'icône de `utsushi.exe`, sans copie), au lieu de l'icône par défaut d'Inno Setup ; `UninstallDisplayIcon` pointait déjà `utsushi.exe`. Critère L4-32 (`docs/LOT-4-INSTALLEUR.md`), couvert par `scripts/tests/installeur.essai.ps1` (directive, fichier, icône 32x32 extraite de l'installeur identique à `utsushi.ico`). Aucune donnée ni dépendance ajoutée.

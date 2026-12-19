@@ -53,6 +53,14 @@ try {
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
         (Join-Path $Dir "ZZ-TEST-s2-aac71.mp4")
     )
+
+    # Lot B (multicanal -> stereo BS.775) : un sinus par canal a amplitude 0.25 (FL=300, FR=500, FC=700, LFE=90, BL=1100, BR=1300, SL=1700, SR=1900).
+    $Src51 = "aevalsrc=0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*90*t)|0.25*sin(2*PI*1100*t)|0.25*sin(2*PI*1300*t):s=48000:d=0.5:c=5.1"
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $Src51, "-map_metadata", "-1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", (Join-Path $Dir "ZZ-TEST-51.m4a"))
+    $Src51Short = "aevalsrc=0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*90*t)|0.25*sin(2*PI*1100*t)|0.25*sin(2*PI*1300*t):s=48000:d=0.15:c=5.1"
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $Src51Short, "-map_metadata", "-1", "-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "8", (Join-Path $Dir "ZZ-TEST-51.flac"))
+    $Src71Short = "aevalsrc=0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*90*t)|0.25*sin(2*PI*1100*t)|0.25*sin(2*PI*1300*t)|0.25*sin(2*PI*1700*t)|0.25*sin(2*PI*1900*t):s=48000:d=0.15:c=7.1"
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $Src71Short, "-map_metadata", "-1", "-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "8", (Join-Path $Dir "ZZ-TEST-71.flac"))
 }
 finally {
     if (Test-Path $TempWav) {

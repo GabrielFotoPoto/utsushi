@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use utsushi_audio::{
     AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
-    ValidatedPcmBlock, WasapiOutput,
+    ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Peer, SeekMode};
 use utsushi_process::{
@@ -31,8 +31,8 @@ use utsushi_process::{
 use utsushi_ui::ErrorKind;
 use utsushi_ui::seek::SeekGate;
 
-/// Capacité de la section mémoire partagée PCM (256 Kio, bornée sous `MAX_AUDIO_RING_BYTES` = 4 Mio).
-pub const AUDIO_RING_CAPACITY_BYTES: u32 = 256 * 1024;
+/// Capacité de la section mémoire partagée PCM (512 Kio pour la marge 5.1/7.1, bornée sous `MAX_AUDIO_RING_BYTES` = 4 Mio).
+pub const AUDIO_RING_CAPACITY_BYTES: u32 = 512 * 1024;
 
 #[cfg(feature = "test-hooks")]
 static INJECT_REOPEN_FAILURE: AtomicBool = AtomicBool::new(false);
@@ -160,9 +160,13 @@ pub fn audio_spawn_error_kind(error: &SpawnError) -> ErrorKind {
 }
 
 /// Adapte le nombre de canaux d'un flux PCM f32 entrelacé vers le format de la sortie WASAPI (1 ou 2 canaux).
+///
+/// - Mono et stéréo (`1` ou `2` canaux) : inchangés au bit près vers stéréo/mono identique (B6).
+/// - 5.1 (`6` canaux) et 7.1 (`8` canaux) : downmix ITU-R BS.775 avec écrêtage doux (`downmix_to_stereo`).
+/// - Dispositions non prises en charge (`3`, `4`, `5`, `7` canaux) : refusées (aucune copie silencieuse de L/R seuls, B5).
 pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>) {
     dst.clear();
-    if in_ch == 0 || out_ch == 0 {
+    if !is_supported_channel_count(in_ch) || out_ch == 0 {
         return;
     }
     if in_ch == out_ch {
@@ -185,20 +189,24 @@ pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>
                 dst.push(0.5 * (frame[0] + frame[1]));
             }
         }
-        (_, 2) => {
-            for frame in samples[..frames * in_c].chunks_exact(in_c) {
-                dst.push(frame[0]);
-                dst.push(frame[1]);
-            }
+        (6 | 8, 2) => {
+            let _ = downmix_to_stereo(&samples[..frames * in_c], in_ch, dst);
         }
-        (_, 1) => {
-            for frame in samples[..frames * in_c].chunks_exact(in_c) {
-                let sum: f32 = frame.iter().copied().sum();
-                dst.push(sum / (in_c as f32));
+        (6 | 8, 1) => {
+            let mut stereo = Vec::new();
+            if downmix_to_stereo(&samples[..frames * in_c], in_ch, &mut stereo).is_ok() {
+                for frame in stereo.as_chunks::<2>().0 {
+                    dst.push(0.5 * (frame[0] + frame[1]));
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Nombre de canaux traités par `rubato` après downmix BS.775 éventuel (1 pour mono, 2 pour stéréo/5.1/7.1).
+fn resampler_channels(input_channels: u8) -> u8 {
+    if input_channels > 2 { 2 } else { input_channels }
 }
 
 /// Applique le volume (0 à 100 pour cent) aux échantillons PCM déjà adaptés au format de sortie (2.13).
@@ -419,6 +427,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     pending_pcm: Vec<f32>,
     pending_pos: usize,
     scratch: Vec<f32>,
+    downmix_scratch: Vec<f32>,
     blocks_received: u64,
     output_state: AudioOutputState,
     /// Volume courant en pour cent, borné à [0, 100] ; conservé après un saut ou une pause (2.13).
@@ -538,6 +547,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             pending_pcm: Vec::new(),
             pending_pos: 0,
             scratch: Vec::new(),
+            downmix_scratch: Vec::new(),
             blocks_received: 0,
             output_state: AudioOutputState::Pending,
             volume: initial_volume.clamp(0, 100),
@@ -781,8 +791,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     }
                     let output_rate = self.output.as_ref().map_or(0, AudioOutput::sample_rate);
                     if let Some(fmt) = self.input_format {
-                        let resampler = PcmResampler::new(fmt.sample_rate(), output_rate, fmt.channels())
-                            .map_err(|_| ErrorKind::AudioStopped)?;
+                        let resampler =
+                            PcmResampler::new(fmt.sample_rate(), output_rate, resampler_channels(fmt.channels()))
+                                .map_err(|_| ErrorKind::AudioStopped)?;
                         self.resampler = Some(resampler);
                     }
                     self.reset_clock();
@@ -873,7 +884,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     fn on_ring_init(&mut self, init: &AudioRingInit) -> Result<(), ErrorKind> {
-        let format = self.ring.accept_init(init, self.expected_handle).map_err(|_| ErrorKind::AudioStopped)?;
+        let format = match self.ring.accept_init(init, self.expected_handle) {
+            Ok(f) => f,
+            Err(_) => {
+                self.child.stop();
+                return Err(ErrorKind::AudioStopped);
+            }
+        };
+        if !is_supported_channel_count(format.channels()) {
+            self.child.stop();
+            return Err(ErrorKind::UnsupportedAudio);
+        }
         self.input_format = Some(format);
         self.ring_ready = true;
 
@@ -886,8 +907,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                         output.stop();
                         return Ok(());
                     }
-                    let resampler = PcmResampler::new(format.sample_rate(), output.sample_rate(), format.channels())
-                        .map_err(|_| ErrorKind::AudioStopped)?;
+                    // Downmix BS.775 exécuté avant `rubato` : le rééchantillonneur tourne en 1 ou 2 canaux.
+                    let resampler = PcmResampler::new(
+                        format.sample_rate(),
+                        output.sample_rate(),
+                        resampler_channels(format.channels()),
+                    )
+                    .map_err(|_| ErrorKind::AudioStopped)?;
                     if self.stop_gate.is_stopped() {
                         output.stop();
                         return Ok(());
@@ -927,10 +953,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     fn on_block_ready(&mut self, offset_bytes: u32, frames: u32, pts_us: i64) -> Result<(), ErrorKind> {
         self.finish_deadline.set(None);
-        let block = self
-            .ring
-            .read_block(offset_bytes, frames, pts_us, &mut self.scratch)
-            .map_err(|_| ErrorKind::AudioStopped)?;
+        let block = match self.ring.read_block(offset_bytes, frames, pts_us, &mut self.scratch) {
+            Ok(b) => b,
+            Err(_) => {
+                self.child.stop();
+                return Err(ErrorKind::AudioStopped);
+            }
+        };
         self.blocks_received = self.blocks_received.saturating_add(1);
         #[cfg(feature = "test-hooks")]
         {
@@ -944,11 +973,23 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             if self.resampler_first_pts.is_none() {
                 self.resampler_first_pts = Some(pts_us);
             }
-            let resampled = resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?;
-            let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let in_ch = block.format().channels();
+            let (resampled, resampled_ch) = if in_ch > 2 {
+                if downmix_to_stereo(block.samples(), in_ch, &mut self.downmix_scratch).is_err() {
+                    self.child.stop();
+                    return Err(ErrorKind::AudioStopped);
+                }
+                let stereo_fmt =
+                    PcmFormat::new(block.format().sample_rate(), 2).map_err(|_| ErrorKind::AudioStopped)?;
+                let stereo_block = ValidatedPcmBlock::validate(stereo_fmt, &self.downmix_scratch)
+                    .map_err(|_| ErrorKind::AudioStopped)?;
+                (resampler.process_validated(stereo_block).map_err(|_| ErrorKind::AudioStopped)?, 2u8)
+            } else {
+                (resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?, in_ch)
+            };
+            let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let out_ch = output.channels();
-            adapt_channels(&resampled, in_ch, out_ch, &mut self.pending_pcm);
+            adapt_channels(&resampled, resampled_ch, out_ch, &mut self.pending_pcm);
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_clock_pts = block_clock_pts;
@@ -3957,5 +3998,121 @@ mod tests {
         let samples = captured.lock().expect("samples").clone();
         assert_eq!(samples.len(), 64 * 2);
         assert!(samples.iter().all(|s| *s == 0.125), "commande SetVolume appliquée : {samples:?}");
+    }
+
+    /// B6 (non-regression) : GIVEN un flux mono ou stereo WHEN il passe par adapt_channels THEN sortie inchangee au bit pres.
+    #[test]
+    fn b6_mono_and_stereo_are_bit_exact() {
+        let mut dst = Vec::new();
+        let stereo = [1.0f32, -1.0, 0.999_999, -0.999_999, 0.0, -0.0, 1e-30, -1e-30, 0.123_456, -0.654_321];
+        adapt_channels(&stereo, 2, 2, &mut dst);
+        assert_eq!(dst.len(), stereo.len());
+        for (a, b) in dst.iter().zip(stereo.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "B6 : stereo doit etre inchange au bit pres");
+        }
+
+        let mono = [1.0f32, -1.0, 0.95, -0.0, 1e-30, 0.42];
+        adapt_channels(&mono, 1, 1, &mut dst);
+        for (a, b) in dst.iter().zip(mono.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "B6 : mono->mono doit etre inchange au bit pres");
+        }
+
+        adapt_channels(&mono, 1, 2, &mut dst);
+        assert_eq!(dst.len(), mono.len() * 2);
+        for (i, &s) in mono.iter().enumerate() {
+            assert_eq!(dst[i * 2].to_bits(), s.to_bits(), "B6 : mono->stereo L bit-exact");
+            assert_eq!(dst[i * 2 + 1].to_bits(), s.to_bits(), "B6 : mono->stereo R bit-exact");
+        }
+    }
+
+    /// B5 (principal) : GIVEN AudioRingInit avec 3, 4, 5 ou 7 canaux WHEN le principal le recoit
+    /// THEN refus type UnsupportedAudio, arret du fils audio, aucune copie trompeuse L/R seuls.
+    #[test]
+    fn b5_unsupported_channel_counts_are_rejected_by_pipeline() {
+        let mut dst = Vec::new();
+        for ch in [3u8, 4, 5, 7] {
+            adapt_channels(&vec![0.5; usize::from(ch) * 4], ch, 2, &mut dst);
+            assert!(dst.is_empty(), "B5 : adapt_channels ne doit pas copier L/R seuls pour {ch} canaux");
+
+            let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+                sample_rate: 48_000,
+                channels: ch,
+                decoder: "mock".to_string(),
+            }));
+            let peer = MockAudioPeer::new([init]);
+            let stopped = Arc::clone(&peer.stopped);
+            let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+            let err = pipeline.poll(&dummy_file()).expect_err("B5 : canaux non pris en charge doivent echouer");
+            assert_eq!(err, ErrorKind::UnsupportedAudio);
+            assert!(stopped.load(Ordering::Acquire), "B5 : le fils audio doit etre arrete");
+        }
+    }
+
+    /// B7 (securite) : GIVEN un bloc PCM avec NaN, Inf ou nombre de canaux hors 1..=8
+    /// WHEN le principal le recoit THEN rejet, arret du fils audio, principal vivant.
+    #[test]
+    fn b7_nan_inf_or_invalid_channels_reject_and_stop_child() {
+        struct BadBlockRing {
+            format: Option<PcmFormat>,
+            bad_sample: f32,
+        }
+        impl AudioRing for BadBlockRing {
+            fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+                let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::InvalidParam("ch"))?;
+                self.format = Some(fmt);
+                Ok(fmt)
+            }
+            fn read_block<'a>(
+                &mut self,
+                _offset_bytes: u32,
+                _frames: u32,
+                _pts_us: i64,
+                out: &'a mut Vec<f32>,
+            ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+                let fmt = self.format.expect("init");
+                out.clear();
+                out.resize(usize::from(fmt.channels()) * 4, 0.1);
+                out[0] = self.bad_sample;
+                ValidatedPcmBlock::validate(fmt, out).map_err(|_| RingError::NonFiniteSample)
+            }
+            fn reset_pts(&mut self) {}
+        }
+
+        // 1. Canaux hors 1..=8 (0 et 9) dans AudioRingInit.
+        for bad_ch in [0u8, 9] {
+            let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+                sample_rate: 48_000,
+                channels: bad_ch,
+                decoder: "mock".to_string(),
+            }));
+            let peer = MockAudioPeer::new([init]);
+            let stopped = Arc::clone(&peer.stopped);
+            let ring = BadBlockRing { format: None, bad_sample: 0.0 };
+            let mut pipeline = AudioPipeline::from_parts(peer, ring, 42, open_mock_output, 0, false);
+            assert_eq!(pipeline.poll(&dummy_file()), Err(ErrorKind::AudioStopped));
+            assert!(stopped.load(Ordering::Acquire), "B7 : fils arrete pour canaux={bad_ch}");
+        }
+
+        // 2. Blocs PCM avec NaN, +Inf, -Inf.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let peer = MockAudioPeer::new([ring_init(1), block_ready(1, 0, 4, 0)]);
+            let stopped = Arc::clone(&peer.stopped);
+            let ring = BadBlockRing { format: None, bad_sample: bad };
+            let mut pipeline = AudioPipeline::from_parts(peer, ring, 42, open_mock_output, 0, false);
+            assert_eq!(pipeline.poll(&dummy_file()), Err(ErrorKind::AudioStopped));
+            assert!(stopped.load(Ordering::Acquire), "B7 : fils arrete pour echantillon {bad:?}");
+        }
+
+        // 3. Le principal reste vivant et peut reouvrir un pipeline sain.
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut healthy = recording_pipeline([ring_init(1), block_ready(1, 0, 8, 0)], &captured);
+        healthy.poll(&dummy_file()).expect("B7 : principal reste vivant");
+        assert_eq!(captured.lock().expect("samples").len(), 16);
     }
 }
