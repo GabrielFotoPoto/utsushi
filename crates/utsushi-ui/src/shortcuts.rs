@@ -116,6 +116,7 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::Properties
         | ActionId::CloseProperties
         | ActionId::TogglePlaylist
+        | ActionId::TogglePlaylistShuffle
         | ActionId::ClosePlaylist
         | ActionId::PlaylistUp
         | ActionId::PlaylistDown

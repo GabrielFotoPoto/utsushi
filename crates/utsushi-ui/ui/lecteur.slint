@@ -121,6 +121,8 @@ export component MainWindow inherits Window {
     in property <int> playlist-hidden-before: 0;
     in property <int> playlist-hidden-after: 0;
     in property <bool> playlist-stopped-failures: false;
+    in property <bool> playlist-shuffle: false;
+    in property <int> playlist-shuffle-position: 0;
     in property <[PlaylistRow]> playlist-rows;
     property <int> playlist-focus-tick: 0;
     callback playlist-pick(int);
@@ -383,6 +385,8 @@ export component MainWindow inherits Window {
                     hidden-before: root.playlist-hidden-before;
                     hidden-after: root.playlist-hidden-after;
                     stopped-after-failures: root.playlist-stopped-failures;
+                    shuffle: root.playlist-shuffle;
+                    shuffle-position: root.playlist-shuffle-position;
                     rows: root.playlist-rows;
                     focus-tick: root.playlist-focus-tick;
                     pick(index) => { root.playlist-pick(index); }
@@ -603,6 +607,14 @@ export component MainWindow inherits Window {
                         enabled: root.screen == 2;
                         clicked => { root.action("open-end-choice"); }
                     }
+                    Button {
+                        name: "playlist-shuffle";
+                        text: Texts.playlist-shuffle;
+                        label: Texts.playlist-shuffle-label;
+                        primary: root.playlist-shuffle;
+                        enabled: root.screen == 2 && root.playlist-total > 0;
+                        clicked => { root.action("toggle-playlist-shuffle"); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.end-choice-open : EndChoiceRow {
@@ -642,6 +654,13 @@ export component MainWindow inherits Window {
                     }
                     if root.file-loop : Text {
                         text: Texts.file-loop-badge;
+                        color: Theme.accent;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.playlist-shuffle && root.playlist-total > 0 : Text {
+                        text: Texts.playlist-shuffle-progress(root.playlist-shuffle-position, root.playlist-total);
                         color: Theme.accent;
                         font-size: Theme.font-size;
                         font-weight: 600;
