@@ -61,3 +61,24 @@ pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
 pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;
 
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.
+
+/// Cues d'une piste de sous-titres MKV lues au plus (ST.7).
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+
+/// Bloc d'une piste de sous-titres MKV en texte, en octets (ST.7).
+pub const MAX_SUBTITLE_TEXT_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Total d'octets de blocs lus pour une piste de sous-titres MKV en texte (ST.7).
+pub const MAX_SUBTITLE_TEXT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bloc d'une piste de sous-titres MKV en images (PGS, VobSub), en octets (ST.7).
+pub const MAX_SUBTITLE_IMAGE_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Total d'octets de blocs lus pour une piste de sous-titres MKV en images (ST.7).
+pub const MAX_SUBTITLE_IMAGE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Éléments EBML parcourus au plus pour lire une piste de sous-titres MKV (ST.7 ; valeur provisoire, voir 7.5).
+pub const MAX_SUBTITLE_SCAN_ELEMENTS: u32 = 2_000_000;
+
+/// Durée de lecture d'une piste de sous-titres MKV au plus, en millisecondes (ST.7 ; valeur provisoire, voir 7.5).
+pub const MAX_SUBTITLE_SCAN_TIME_MS: u64 = 10_000;

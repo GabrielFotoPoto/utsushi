@@ -1,0 +1,353 @@
+//! Lecture des blocs de sous-titres d'un MKV (lot ST.7), en sous-module de `mkv` pour réutiliser son curseur EBML.
+//!
+//! Pistes : codec (d'après le `CodecID`, jamais cru au-delà), `CodecPrivate` (64 Kio au plus), compression de
+//! contenu (suppression d'en-tête reconstituée, zlib refusée sans décompression). Blocs : `SimpleBlock` et
+//! `BlockGroup` (avec `BlockDuration`) d'une seule piste, les autres sont sautés par `seek`. Les pièces jointes
+//! restent sautées (CF2c-3). L'interprétation d'un bloc (SRT, ASS, PGS...) revient aux analyseurs des lots suivants.
+//!
+//! Lecture bornée : plafonds d'éléments et de temps, 64 Kio (texte) ou 1 Mio (image) par bloc, 50 000 cues, 8 Mio
+//! (texte) ou 64 Mio (image) au total. Une anomalie (fichier tronqué, bloc trop gros, horodatage hors bornes, bloc
+//! lacé, piste 0) garde les blocs déjà lus et marque la lecture « partielle » ; seules les erreurs d'entrée-sortie
+//! remontent.
+
+use std::io::{Read, Seek};
+use std::time::{Duration, Instant};
+
+use utsushi_ipc::TrackInfo;
+
+use super::{
+    DemuxError, ID_ATTACHMENTS, ID_BLOCK, ID_BLOCK_DURATION, ID_BLOCK_GROUP, ID_CHAPTERS, ID_CLUSTER,
+    ID_CLUSTER_TIMESTAMP, ID_CUES, ID_INFO, ID_SEEK_HEAD, ID_SIMPLE_BLOCK, ID_TAGS, ID_TRACKS, MkvDemuxer, ticks_to_us,
+};
+use crate::limits::{
+    MAX_SUBTITLE_CUES, MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES, MAX_SUBTITLE_SCAN_ELEMENTS,
+    MAX_SUBTITLE_SCAN_TIME_MS, MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES,
+};
+
+/// Durée d'une cue au plus : une heure, en microsecondes.
+const MAX_BLOCK_DURATION_US: i64 = 3_600_000_000;
+
+/// Nature d'une piste de sous-titres d'après son `CodecID` (information, jamais une promesse de lecture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleCodec {
+    Srt,
+    Ass,
+    WebVtt,
+    Pgs,
+    VobSub,
+    Unknown,
+}
+
+impl SubtitleCodec {
+    pub(super) fn of(codec_id: &[u8]) -> Self {
+        match codec_id {
+            b"S_TEXT/UTF8" => Self::Srt,
+            b"S_TEXT/ASS" | b"S_TEXT/SSA" | b"S_ASS" | b"S_SSA" => Self::Ass,
+            b"S_TEXT/WEBVTT" => Self::WebVtt,
+            b"S_HDMV/PGS" => Self::Pgs,
+            b"S_VOBSUB" => Self::VobSub,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Les images (PGS, VobSub) ont des blocs plus gros que le texte.
+    pub fn is_image(self) -> bool {
+        matches!(self, Self::Pgs | Self::VobSub)
+    }
+}
+
+/// `ContentEncodings` d'une piste de sous-titres.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleCompression {
+    /// Aucune.
+    None,
+    /// Suppression d'en-tête : ces octets précèdent chaque bloc (64 octets au plus).
+    HeaderStrip(Vec<u8>),
+    /// zlib, chiffrement ou autre : refusé à la lecture, jamais décompressé.
+    Unsupported,
+}
+
+/// Une piste de sous-titres d'un MKV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvSubtitleTrack {
+    /// Numéro de piste du conteneur (celui des blocs).
+    pub track_number: u64,
+    pub codec: SubtitleCodec,
+    pub codec_private: Vec<u8>,
+    pub compression: SubtitleCompression,
+    /// Langue, titre assaini, `default`, `forced`, `hearing_impaired` (le codec du contrat IPC viendra avec ST.0).
+    pub info: TrackInfo,
+}
+
+/// Un bloc lu : début, durée (`None` pour un `SimpleBlock`, sans `BlockDuration`) et octets bruts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvSubtitleBlock {
+    pub start_us: i64,
+    pub duration_us: Option<i64>,
+    pub data: Vec<u8>,
+}
+
+/// Résultat d'une lecture : blocs triés par début, et `partial` si la lecture est incomplète.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleScan {
+    pub blocks: Vec<MkvSubtitleBlock>,
+    pub partial: bool,
+}
+
+/// Plafonds de la lecture (réglables pour les tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    pub max_elements: u32,
+    pub max_duration: Duration,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_elements: MAX_SUBTITLE_SCAN_ELEMENTS,
+            max_duration: Duration::from_millis(MAX_SUBTITLE_SCAN_TIME_MS),
+        }
+    }
+}
+
+/// Une anomalie du fichier garde ce qui est lu ; une erreur d'entrée-sortie ou une annulation remonte.
+fn is_file_anomaly(error: DemuxError) -> bool {
+    !matches!(error, DemuxError::Io(_) | DemuxError::Cancelled)
+}
+
+/// État d'une lecture en cours.
+struct Scan {
+    track: MkvSubtitleTrack,
+    limits: ScanLimits,
+    started: Instant,
+    elements: u32,
+    blocks: Vec<MkvSubtitleBlock>,
+    total_bytes: usize,
+    partial: bool,
+}
+
+/// Pourquoi la lecture s'arrête.
+enum Stop {
+    /// Plafond ou anomalie : on garde ce qui est lu.
+    Partial,
+    /// Erreur d'entrée-sortie ou annulation.
+    Fatal(DemuxError),
+}
+
+impl Stop {
+    fn from_error(error: DemuxError) -> Self {
+        if is_file_anomaly(error) { Self::Partial } else { Self::Fatal(error) }
+    }
+}
+
+type Flow<T> = Result<T, Stop>;
+
+impl<R: Read + Seek> MkvDemuxer<R> {
+    /// Les pistes de sous-titres déclarées dans `Tracks`, dans l'ordre du fichier.
+    pub fn subtitle_tracks(&self) -> &[MkvSubtitleTrack] {
+        &self.subtitle_tracks
+    }
+
+    /// Lit les blocs de la piste `track_number` avec les plafonds par défaut.
+    pub fn read_subtitle_blocks(&mut self, track_number: u64) -> Result<SubtitleScan, DemuxError> {
+        self.read_subtitle_blocks_with(track_number, ScanLimits::default())
+    }
+
+    /// Lit les blocs de la piste `track_number` depuis le premier `Cluster`, puis repositionne le démultiplexeur
+    /// au début (la lecture vidéo reste utilisable). Piste absente, vidéo ou de codec inconnu : `UnsupportedCodec` ;
+    /// piste compressée (zlib) ou chiffrée : `UnsupportedEncoding`.
+    pub fn read_subtitle_blocks_with(
+        &mut self,
+        track_number: u64,
+        limits: ScanLimits,
+    ) -> Result<SubtitleScan, DemuxError> {
+        let track = self
+            .subtitle_tracks
+            .iter()
+            .find(|t| t.track_number == track_number)
+            .cloned()
+            .ok_or(DemuxError::UnsupportedCodec)?;
+        if track.codec == SubtitleCodec::Unknown {
+            return Err(DemuxError::UnsupportedCodec);
+        }
+        if track.compression == SubtitleCompression::Unsupported {
+            return Err(DemuxError::UnsupportedEncoding);
+        }
+        self.cursor.check_usable()?;
+        let mut scan = Scan {
+            track,
+            limits,
+            started: Instant::now(),
+            elements: 0,
+            blocks: Vec::new(),
+            total_bytes: 0,
+            partial: false,
+        };
+        let outcome = self.scan_segment(&mut scan);
+        let restored = self.rewind_to_first_cluster();
+        match outcome {
+            Ok(()) => {}
+            Err(Stop::Partial) => scan.partial = true,
+            Err(Stop::Fatal(error)) => return Err(error),
+        }
+        restored?;
+        scan.blocks.sort_by_key(|b| b.start_us);
+        Ok(SubtitleScan { blocks: scan.blocks, partial: scan.partial })
+    }
+
+    fn rewind_to_first_cluster(&mut self) -> Result<(), DemuxError> {
+        self.current_cluster_end = None;
+        self.current_cluster_unknown_size = false;
+        self.current_cluster_ts = 0;
+        self.pending_discontinuity = false;
+        self.at_eos = self.first_cluster_pos.is_none();
+        let target = self.first_cluster_pos.unwrap_or(self.segment_end);
+        self.cursor.seek_to(target)
+    }
+
+    fn tick(&self, scan: &mut Scan) -> Flow<()> {
+        scan.elements = scan.elements.checked_add(1).ok_or(Stop::Partial)?;
+        if scan.elements > scan.limits.max_elements || scan.started.elapsed() >= scan.limits.max_duration {
+            return Err(Stop::Partial);
+        }
+        Ok(())
+    }
+
+    fn scan_segment(&mut self, scan: &mut Scan) -> Flow<()> {
+        let Some(first) = self.first_cluster_pos else { return Ok(()) };
+        self.cursor.seek_to(first).map_err(Stop::from_error)?;
+        while self.cursor.pos < self.segment_end {
+            self.tick(scan)?;
+            let (id, size) = self.cursor.read_header(self.segment_end).map_err(Stop::from_error)?;
+            let end = self.cursor.resolve_end(size, self.segment_end, id == ID_CLUSTER).map_err(Stop::from_error)?;
+            if id == ID_CLUSTER {
+                self.current_cluster_ts = 0;
+                self.scan_cluster(scan, end, size.is_none())?;
+            } else {
+                self.cursor.seek_to(end).map_err(Stop::from_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_cluster(&mut self, scan: &mut Scan, cluster_end: u64, unknown_size: bool) -> Flow<()> {
+        while self.cursor.pos < cluster_end {
+            self.tick(scan)?;
+            let elem_start = self.cursor.pos;
+            let (id, size) = self.cursor.read_header(cluster_end).map_err(Stop::from_error)?;
+            if unknown_size
+                && matches!(
+                    id,
+                    ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_CHAPTERS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS
+                )
+            {
+                return self.cursor.seek_to(elem_start).map_err(Stop::from_error);
+            }
+            let end = self.cursor.resolve_end(size, cluster_end, false).map_err(Stop::from_error)?;
+            match id {
+                ID_CLUSTER_TIMESTAMP => {
+                    let len = end.saturating_sub(self.cursor.pos);
+                    self.current_cluster_ts = self.cursor.read_uint(len, end).map_err(Stop::from_error)?;
+                }
+                ID_SIMPLE_BLOCK => self.scan_block(scan, end, None)?,
+                ID_BLOCK_GROUP => self.scan_group(scan, end)?,
+                _ => {}
+            }
+            self.cursor.seek_to(end).map_err(Stop::from_error)?;
+        }
+        Ok(())
+    }
+
+    fn scan_group(&mut self, scan: &mut Scan, group_end: u64) -> Flow<()> {
+        let mut block: Option<(u64, u64)> = None;
+        let mut duration_ticks: Option<u64> = None;
+        while self.cursor.pos < group_end {
+            self.tick(scan)?;
+            let (id, size) = self.cursor.read_header(group_end).map_err(Stop::from_error)?;
+            let end = self.cursor.resolve_end(size, group_end, false).map_err(Stop::from_error)?;
+            match id {
+                ID_BLOCK => block = Some((self.cursor.pos, end)),
+                ID_BLOCK_DURATION => {
+                    let len = end.saturating_sub(self.cursor.pos);
+                    duration_ticks = Some(self.cursor.read_uint(len, end).map_err(Stop::from_error)?);
+                }
+                _ => {}
+            }
+            self.cursor.seek_to(end).map_err(Stop::from_error)?;
+        }
+        if let Some((start, end)) = block {
+            self.cursor.seek_to(start).map_err(Stop::from_error)?;
+            self.scan_block(scan, end, Some(duration_ticks))?;
+        }
+        Ok(())
+    }
+
+    /// `duration` : `None` pour un `SimpleBlock` ; `Some(ticks)` (éventuellement absentes) pour un `Block`.
+    fn scan_block(&mut self, scan: &mut Scan, block_end: u64, duration: Option<Option<u64>>) -> Flow<()> {
+        let track_number = self.cursor.read_vint(block_end, true).map_err(Stop::from_error)?.ok_or(Stop::Partial)?;
+        if track_number == 0 {
+            return Err(Stop::Partial);
+        }
+        let mut header = [0u8; 3];
+        self.cursor.read_exact_bounded(&mut header, block_end).map_err(Stop::from_error)?;
+        if track_number != scan.track.track_number {
+            return Ok(());
+        }
+        let [hi, lo, flags] = header;
+        if flags & 0x06 != 0 {
+            scan.partial = true;
+            return Ok(());
+        }
+        let strip: &[u8] = match &scan.track.compression {
+            SubtitleCompression::HeaderStrip(prefix) => prefix,
+            _ => &[],
+        };
+        let strip_len = strip.len();
+        let payload_len = usize::try_from(block_end.saturating_sub(self.cursor.pos)).map_err(|_| Stop::Partial)?;
+        let (block_cap, total_cap) = if scan.track.codec.is_image() {
+            (MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES)
+        } else {
+            (MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES)
+        };
+        let size = strip_len.checked_add(payload_len).ok_or(Stop::Partial)?;
+        let new_total = scan.total_bytes.checked_add(size).ok_or(Stop::Partial)?;
+        if size > block_cap || new_total > total_cap || scan.blocks.len() >= MAX_SUBTITLE_CUES {
+            return Err(Stop::Partial);
+        }
+        let rel_ts = i16::from_be_bytes([hi, lo]);
+        let timing = self.block_timing(rel_ts, duration);
+        let mut data = Vec::with_capacity(size);
+        data.extend_from_slice(strip);
+        data.resize(size, 0);
+        let payload = data.get_mut(strip_len..).ok_or(Stop::Partial)?;
+        self.cursor.read_exact_bounded(payload, block_end).map_err(Stop::from_error)?;
+        match timing {
+            Some((start_us, duration_us)) => {
+                scan.total_bytes = new_total;
+                scan.blocks.push(MkvSubtitleBlock { start_us, duration_us, data });
+            }
+            None => scan.partial = true,
+        }
+        Ok(())
+    }
+
+    /// Début et durée en microsecondes ; `None` si l'un est négatif, hors des bornes du contrat ou trop long.
+    fn block_timing(&self, rel_ts: i16, duration: Option<Option<u64>>) -> Option<(i64, Option<i64>)> {
+        let ticks = i128::from(self.current_cluster_ts).checked_add(i128::from(rel_ts))?;
+        let start_us = ticks_to_us(ticks, self.timestamp_scale_ns).ok()?;
+        if start_us < 0 {
+            return None;
+        }
+        let duration_us = match duration.flatten() {
+            Some(ticks) => {
+                let us = ticks_to_us(i128::from(ticks), self.timestamp_scale_ns).ok()?;
+                if us > MAX_BLOCK_DURATION_US {
+                    return None;
+                }
+                Some(us)
+            }
+            None => None,
+        };
+        Some((start_us, duration_us))
+    }
+}
