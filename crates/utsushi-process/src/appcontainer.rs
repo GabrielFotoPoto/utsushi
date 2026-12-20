@@ -213,6 +213,13 @@ pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Res
     verdict
 }
 
+/// Verifie en lecture seule (sans modifier aucune ACL) si `exe` est lisible et executable par `profile`
+/// ou par `ALL APPLICATION PACKAGES` (`S-1-15-2-1`).
+pub fn is_exe_readable_by_appcontainer(exe: &Path, profile: &AppContainerProfile) -> Result<bool, SpawnError> {
+    let sid = AppContainerSid::ensure(profile)?;
+    Ok(exe_readable_by_appcontainer(exe, sid.0)? == DaclVerdict::Allowed)
+}
+
 /// Dossier `AC` nativement cree par Windows pour le profil AppContainer (`%LOCALAPPDATA%\Packages\<profil>\AC`).
 pub fn profile_ac_dir(profile: &AppContainerProfile) -> Result<PathBuf, SpawnError> {
     let local_app_data =
