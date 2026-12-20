@@ -23,11 +23,12 @@ use utsushi_store::ColorChoice;
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
-use utsushi_ui::menu::{AudioMenuEntry, ContextMenu, MenuPress, MenuStep};
+use utsushi_ui::menu::{AudioMenuEntry, ContextMenu, MenuPress, MenuStep, SubtitleMenuEntry};
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::shortcuts::ShortcutsPress;
+use utsushi_ui::subtitles::SubtitleTrack;
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
@@ -45,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
 use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code, starts_fullscreen};
-use crate::dialog::{self, FilterNames};
+use crate::dialog::{self, FilterNames, SubtitleFilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
 use crate::folder::{self, Direction};
@@ -60,6 +61,7 @@ use crate::single::{Commit, Listener, Server};
 use crate::sizing;
 use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 use crate::snapping;
+use crate::subtitles::{SubtitleConfig, SubtitleError, analyse_file, open_subtitle_file, timed_text};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -324,6 +326,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
     sizing::install(main_hwnd, video.hwnd());
     snapping::install(main_hwnd, data.preferences().magnetic_edges);
 
+    let subtitle_config =
+        SubtitleConfig { analyze_exe: analyze_exe.clone(), timeouts: utsushi_process::Timeouts::default() };
     let size = main.window().size();
     let queue: Arc<Mutex<VecDeque<Event>>> = Arc::default();
     let sink_queue = queue.clone();
@@ -376,6 +380,11 @@ fn build(setup: Setup) -> Result<(), StartError> {
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
+        subtitle_track: RefCell::new(None),
+        subtitle_enabled: Cell::new(false),
+        subtitle_shown: RefCell::new(String::new()),
+        subtitle_serial: Cell::new(0),
+        subtitle_config,
         menu_last_anchor: Cell::new(None),
         menu_anchor: Cell::new(None),
         menu_pending: Cell::new(None),
@@ -530,6 +539,14 @@ struct App {
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Sous-titres externes (T.2b) : au plus une piste, jamais mémorisée ; `subtitle_enabled` la montre ou la cache.
+    subtitle_track: RefCell<Option<SubtitleTrack>>,
+    subtitle_enabled: Cell<bool>,
+    /// Le texte actuellement posé dans la superposition (pour ne la toucher que si elle change).
+    subtitle_shown: RefCell<String>,
+    /// Numéro du dernier chargement demandé : un résultat d'un chargement périmé est jeté.
+    subtitle_serial: Cell<u32>,
+    subtitle_config: SubtitleConfig,
     /// Dernier ancrage du menu, pour le reposer quand son contenu change de niveau.
     menu_last_anchor: Cell<Option<Anchor>>,
     /// Où le clic droit en cours a eu lieu (écran, pixels physiques) ; `None` : au centre (touche Menu, Maj+F10).
@@ -939,6 +956,7 @@ impl App {
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
+                Effect::OpenSubtitleDialog => self.open_subtitle_dialog(),
             }
         }
         self.refresh();
@@ -1058,6 +1076,7 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
         self.main.set_sandbox_repair_rollback("".into());
@@ -1184,6 +1203,7 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        self.clear_subtitles();
         self.sync_data();
         self.apply(effects);
     }
@@ -1242,6 +1262,7 @@ impl App {
                     self.sync_data();
                 }
                 effects.extend(self.model.borrow_mut().position(us, serial));
+                self.refresh_subtitle(us);
             }
             Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
             Event::Ended => {
@@ -2145,7 +2166,12 @@ impl App {
         }
         let menu = {
             let model = self.model.borrow();
+            let track = self.subtitle_track.borrow().as_ref().map(|track| SubtitleMenuEntry {
+                label: track.label().to_owned(),
+                enabled: self.subtitle_enabled.get(),
+            });
             ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
+                .with_subtitles(model.has_video(), track)
         };
         if self.menu.borrow().is_none() && !self.create_menu() {
             return;
@@ -2436,6 +2462,10 @@ impl App {
                     self.settle_menu(0);
                 }
             }
+            MenuStep::ToggleSubtitles => {
+                self.close_menu(true);
+                self.set_subtitles_enabled(!self.subtitle_enabled.get());
+            }
             MenuStep::SelectAudioTrack(track_id) => {
                 self.close_menu(true);
                 self.send(EngineCommand::SelectAudioTrack { track_id });
@@ -2588,6 +2618,14 @@ impl App {
                 }
             }
         });
+        self.main.on_dismiss_subtitle_notice({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.main.set_subtitle_notice_id("".into());
+                }
+            }
+        });
         self.main.on_dismiss_audio_notice({
             let weak = weak.clone();
             move || {
@@ -2596,6 +2634,127 @@ impl App {
                 }
             }
         });
+    }
+
+    // --- Sous-titres externes (lot T.2b) ----------------------------------------------------------------------------------
+
+    /// « Ouvrir un fichier de sous-titres... » : le sélecteur, puis l'analyse dans le fils confiné, sur un fil de travail.
+    fn open_subtitle_dialog(&self) {
+        let texts = self.main.global::<Texts>();
+        let names = SubtitleFilterNames {
+            subtitles: texts.get_dialog_subtitles().to_string(),
+            all_files: texts.get_dialog_all_files().to_string(),
+        };
+        match dialog::pick_subtitle_file(Some(self.main_hwnd), &names) {
+            Ok(Some(path)) => self.load_subtitles(&path),
+            Ok(None) => {}
+            Err(_) => self.subtitle_notice(SubtitleError::Failed),
+        }
+    }
+
+    /// Vérifie le fichier (local, ordinaire, d'au plus 8 Mio) puis le fait analyser hors du fil de l'interface : la lecture
+    /// ne s'arrête jamais pour cela. Le chemin ne sert qu'à ouvrir et à nommer la piste : il n'est ni mémorisé, ni journalisé,
+    /// ni transmis au fils (qui ne reçoit qu'une poignée en lecture seule).
+    fn load_subtitles(&self, path: &Path) {
+        self.main.set_subtitle_notice_id("".into());
+        let file = match open_subtitle_file(path) {
+            Ok(file) => file,
+            Err(error) => return self.subtitle_notice(error),
+        };
+        let serial = self.subtitle_serial.get().wrapping_add(1);
+        self.subtitle_serial.set(serial);
+        let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let config = self.subtitle_config.clone();
+        std::thread::spawn(move || {
+            let result = analyse_file(&config, &file);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                    app.subtitles_loaded(serial, &label, result);
+                }
+            });
+        });
+    }
+
+    /// Le fils a répondu : la piste s'affiche (un seul fichier externe à la fois) ou un avis dit pourquoi pas. Un résultat
+    /// d'un chargement périmé (autre fichier choisi depuis, ou fichier vidéo changé) est jeté.
+    fn subtitles_loaded(&self, serial: u32, label: &str, result: Result<Vec<utsushi_ipc::SubtitleCue>, SubtitleError>) {
+        if serial != self.subtitle_serial.get() {
+            return;
+        }
+        match result {
+            Ok(cues) => {
+                let timed = timed_text(&cues);
+                *self.subtitle_track.borrow_mut() = Some(SubtitleTrack::new(label, timed));
+                self.set_subtitles_enabled(true);
+            }
+            Err(error) => self.subtitle_notice(error),
+        }
+    }
+
+    /// Un seul avis traduit, sans chemin ni texte du fichier ; la lecture continue.
+    fn subtitle_notice(&self, error: SubtitleError) {
+        let kind = match error {
+            SubtitleError::Unreadable => utsushi_ui::ErrorKind::SubtitlesUnreadable,
+            SubtitleError::Network => utsushi_ui::ErrorKind::SubtitlesNetwork,
+            SubtitleError::TooLarge => utsushi_ui::ErrorKind::SubtitlesTooLarge,
+            SubtitleError::Invalid => utsushi_ui::ErrorKind::SubtitlesInvalid,
+            SubtitleError::Failed => utsushi_ui::ErrorKind::SubtitlesFailed,
+        };
+        self.main.set_subtitle_notice_id(kind.id().into());
+    }
+
+    fn set_subtitles_enabled(&self, enabled: bool) {
+        self.subtitle_enabled.set(enabled);
+        self.refresh_subtitle(self.model.borrow().position_us());
+    }
+
+    /// Oublie la piste externe (autre fichier, fermeture) : rien n'est gardé d'un fichier à l'autre.
+    fn clear_subtitles(&self) {
+        self.subtitle_serial.set(self.subtitle_serial.get().wrapping_add(1));
+        *self.subtitle_track.borrow_mut() = None;
+        self.subtitle_enabled.set(false);
+        self.main.set_subtitle_notice_id("".into());
+        self.refresh_subtitle(0);
+    }
+
+    /// Met la superposition d'accord avec la position `position_us` : le texte de la cue courante, ou rien. Ne touche à la
+    /// fenêtre que si le texte change ; la superposition reste montrée tant qu'un sous-titre ou un retour est à l'écran.
+    fn refresh_subtitle(&self, position_us: i64) {
+        let wanted = if self.subtitle_enabled.get() {
+            self.subtitle_track.borrow().as_ref().and_then(|track| track.text_at(position_us / 1000))
+        } else {
+            None
+        };
+        let text = wanted.unwrap_or_default();
+        if *self.subtitle_shown.borrow() == text {
+            return;
+        }
+        if self.overlay_unavailable.get() {
+            return;
+        }
+        if !text.is_empty() {
+            let Some(rect) = self.video_screen_rect() else { return };
+            if self.overlay.borrow().is_none() && !self.create_overlay(rect) {
+                return;
+            }
+            *self.subtitle_shown.borrow_mut() = text.clone();
+            let ready = self.overlay.borrow().as_ref().is_some_and(|overlay| {
+                overlay.set_subtitle(Some(&text));
+                overlay.place(rect, true)
+            });
+            if !ready {
+                self.settle_overlay(0);
+            }
+        } else {
+            self.subtitle_shown.borrow_mut().clear();
+            if let Some(overlay) = self.overlay.borrow().as_ref() {
+                overlay.set_subtitle(None);
+            }
+            // La fenêtre ne se cache que si aucun retour (volume, saut...) n'est à l'écran.
+            if !self.osd.borrow().current(self.now()).is_some() {
+                self.hide_overlay();
+            }
+        }
     }
 
     /// Le rectangle d'écran de la fenêtre fille de la vidéo, que la superposition couvre exactement (lu sur la fenêtre,
@@ -2696,7 +2855,9 @@ impl App {
     fn hide_overlay(&self) {
         if let Some(overlay) = self.overlay.borrow().as_ref() {
             overlay.set_message(None);
-            overlay.hide();
+            if self.subtitle_shown.borrow().is_empty() {
+                overlay.hide();
+            }
         }
     }
 
