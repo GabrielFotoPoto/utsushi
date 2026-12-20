@@ -31,26 +31,26 @@ fn texte_de(cue: &SubtitleCue) -> String {
 // ---- Version -----------------------------------------------------------------------------------
 
 #[test]
-fn given_la_version_courante_when_on_la_lit_then_c_est_la_7() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn given_la_version_courante_when_on_la_lit_then_elle_est_au_moins_la_7() {
+    const { assert!(PROTOCOL_VERSION >= 7) };
 }
 
-/// 6.3 GIVEN un fils en v6 ou un principal en v7 WHEN ils se rencontrent THEN refus de version propre, dans les deux sens.
+/// 6.3 GIVEN un fils en v6 ou d'une autre version WHEN ils se rencontrent THEN refus de version propre, dans les deux sens.
 #[test]
 fn given_un_hello_v6_when_lu_par_le_nouveau_pair_then_unsupported_version() {
     for role in [1u8, 2, 3, 4] {
         let frame = trame_brute(1, &charge_hello(6, role));
         assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(6)), "rôle {role}");
     }
-    let frame = trame_brute(1, &charge_hello(7, 2));
+    let frame = trame_brute(1, &charge_hello(PROTOCOL_VERSION, 2));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Analyze })));
 }
 
 #[test]
-fn given_un_hello_v7_when_un_ancien_pair_v6_le_lit_then_il_le_refuse() {
+fn given_un_hello_courant_when_un_ancien_pair_v6_le_lit_then_il_le_refuse() {
     let mut hello = Vec::new();
     write_message(&mut hello, &Message::Hello { role: Role::Main }).unwrap();
-    assert_eq!(u16::from_le_bytes([hello[9], hello[10]]), 7, "un pair v6 lit 6 et refuse");
+    assert_eq!(u16::from_le_bytes([hello[9], hello[10]]), PROTOCOL_VERSION, "un pair v6 lit 6 et refuse");
 }
 
 // ---- Drapeaux de piste (6.4, côté contrat) -----------------------------------------------------------

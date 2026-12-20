@@ -1485,10 +1485,16 @@ fn parse_track_entry<R: Read + Seek>(
     track_info.track_id = track_number.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     track_info.forced = forced.get();
     track_info.hearing_impaired = hearing_impaired.get();
-    if kind == TrackKind::Audio {
-        track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
-        track_info.channels = audio.channels;
-        track_info.sample_rate = audio.sample_rate;
+    match kind {
+        TrackKind::Audio => {
+            track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
+            track_info.channels = audio.channels;
+            track_info.sample_rate = audio.sample_rate;
+        }
+        TrackKind::Subtitle => {
+            track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, subtitle_codec_of);
+        }
+        _ => {}
     }
     if track_type != Some(TRACK_TYPE_VIDEO) {
         return Ok((track_info, None));
@@ -1501,6 +1507,7 @@ fn parse_track_entry<R: Read + Seek>(
         Some(b"V_MPEGH/ISO/HEVC") => Codec::Hevc,
         _ => return Err(DemuxError::UnsupportedCodec),
     };
+    track_info.codec = codec;
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(DemuxError::InvalidDimensions);
     }
@@ -1604,6 +1611,14 @@ fn audio_codec_of(codec_id: &[u8]) -> Codec {
         b"A_EAC3" => Codec::Eac3,
         b"A_ALAC" => Codec::Alac,
         id if id.starts_with(b"A_PCM/") => Codec::Pcm,
+        _ => Codec::Unknown,
+    }
+}
+
+/// Codec d'une piste de sous-titres d'apres son `CodecID` ; tout autre que PGS : `Unknown`.
+fn subtitle_codec_of(codec_id: &[u8]) -> Codec {
+    match codec_id {
+        b"S_HDMV/PGS" => Codec::Pgs,
         _ => Codec::Unknown,
     }
 }
