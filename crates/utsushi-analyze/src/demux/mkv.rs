@@ -41,6 +41,8 @@ const ID_TRACK_TYPE: u32 = 0x83;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_FLAG_DEFAULT: u32 = 0x88;
+const ID_FLAG_FORCED: u32 = 0x55AA;
+const ID_FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
 const ID_LANGUAGE: u32 = 0x22_B59C;
 const ID_NAME: u32 = 0x536E;
 const ID_AUDIO: u32 = 0xE1;
@@ -1397,6 +1399,8 @@ fn parse_track_entry<R: Read + Seek>(
     let mut language: Option<[u8; 3]> = None;
     let mut name = Title::default();
     let mut flag_default: u64 = 1;
+    let mut forced = StrictFlag::default();
+    let mut hearing_impaired = StrictFlag::default();
     let mut audio = AudioSettings::default();
 
     while cursor.pos < end {
@@ -1430,6 +1434,11 @@ fn parse_track_entry<R: Read + Seek>(
             ID_FLAG_DEFAULT if elem_end - cursor.pos <= 8 => {
                 let len = elem_end - cursor.pos;
                 flag_default = if len == 0 { 1 } else { cursor.read_uint(len, elem_end)? };
+            }
+            ID_FLAG_FORCED | ID_FLAG_HEARING_IMPAIRED => {
+                let len = elem_end - cursor.pos;
+                let value = if (1..=8).contains(&len) { Some(cursor.read_uint(len, elem_end)?) } else { None };
+                if id == ID_FLAG_FORCED { forced.set(value) } else { hearing_impaired.set(value) }
             }
             ID_LANGUAGE => {
                 let len = (elem_end - cursor.pos).min(MAX_LANGUAGE_READ);
@@ -1474,6 +1483,8 @@ fn parse_track_entry<R: Read + Seek>(
     track_info.default = flag_default != 0;
     // Identifiant du conteneur : `0` (inconnu) s'il ne tient pas dans un u32.
     track_info.track_id = track_number.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    track_info.forced = forced.get();
+    track_info.hearing_impaired = hearing_impaired.get();
     if kind == TrackKind::Audio {
         track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
         track_info.channels = audio.channels;
@@ -1511,6 +1522,27 @@ fn parse_track_entry<R: Read + Seek>(
             header_strip,
         }),
     ))
+}
+
+/// Drapeau booléen lu sans indulgence (`FlagForced`, `FlagHearingImpaired`) : seule la valeur 1, écrite une seule fois,
+/// vaut vrai. Un élément vide, de valeur autre que 0 et 1, ou répété (donc ambigu) vaut faux, sans refuser le fichier.
+#[derive(Default)]
+struct StrictFlag {
+    value: bool,
+    seen: bool,
+    doubtful: bool,
+}
+
+impl StrictFlag {
+    fn set(&mut self, read: Option<u64>) {
+        self.doubtful |= self.seen || !matches!(read, Some(0 | 1));
+        self.seen = true;
+        self.value = read == Some(1);
+    }
+
+    fn get(&self) -> bool {
+        self.value && !self.doubtful
+    }
 }
 
 /// Canaux et fréquence d'une piste audio, `0` quand le fichier ne les dit pas ou hors des bornes du contrat.

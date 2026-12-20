@@ -109,8 +109,8 @@ pub(crate) fn main() {
         "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
-    // C44 : un fils d'une autre livraison, plus ancien (version 4, la dernière avant le H.264 10 bits) ou plus récent (version 6).
-    for (kind, version) in [("version", 4u8), ("version-future", 7)] {
+    // C44 : un fils d'une autre livraison, plus ancien (version 6, celle d'avant les sous-titres) ou plus récent (version 8).
+    for (kind, version) in [("version", 6u8), ("version-future", 8)] {
         if options.mode == "hostile" && options.kind == kind {
             raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
             park();

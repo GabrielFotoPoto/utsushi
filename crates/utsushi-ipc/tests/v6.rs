@@ -22,6 +22,8 @@ fn audio_track(track_id: u32) -> TrackInfo {
         sample_rate: 48_000,
         default: true,
         track_id,
+        forced: false,
+        hearing_impaired: false,
     }
 }
 
@@ -48,8 +50,9 @@ fn streaming_audio_session_with(channels: u8) -> Session {
 
 #[test]
 fn given_v6_when_hello_of_another_version_then_refused() {
-    assert_eq!(PROTOCOL_VERSION, 6);
-    for bad in [0u16, 1, 4, 5, 7, u16::MAX] {
+    // Le contrat v6 (P.2b) vit toujours ; la version courante est la 7 (T.2a), qui refuse donc un Hello v6.
+    const { assert!(PROTOCOL_VERSION >= 6) };
+    for bad in [0u16, 1, 4, 5, 6, PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = vec![1];
         frame.extend_from_slice(b"UTSU");
         frame.extend_from_slice(&bad.to_le_bytes());
@@ -257,6 +260,7 @@ fn peer_role(peer: Peer) -> Role {
         Peer::Analyze => Role::Analyze,
         Peer::Decode => Role::Decode,
         Peer::Audio => Role::Audio,
+        Peer::Subtitles => Role::Analyze,
     }
 }
 

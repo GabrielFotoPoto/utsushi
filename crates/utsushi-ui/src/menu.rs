@@ -1,13 +1,14 @@
 //! Menu contextuel (lot M.0) : le contenu et la navigation clavier, sans fenêtre.
 //!
-//! Les trois entrées appellent des actions existantes de la table (`Model::perform` reste le seul chemin
+//! Les quatre entrées appellent des actions existantes de la table (`Model::perform` reste le seul chemin
 //! d'exécution) ; les touches affichées sont lues dans la table, jamais écrites ici.
 
 use crate::actions::{ActionId, ActionTable};
 use crate::playlist::PlaylistState;
 
 /// Les entrées du menu, dans l'ordre d'affichage.
-const ENTRIES: [ActionId; 3] = [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist];
+const ENTRIES: [ActionId; 5] =
+    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
 
 /// Une ligne du menu.
 #[derive(Debug, Clone, PartialEq, Eq)]

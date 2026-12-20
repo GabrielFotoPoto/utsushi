@@ -10,8 +10,11 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
-use crate::message::{Kind, Message, Role};
+use crate::limits::{
+    MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES,
+    MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS,
+};
+use crate::message::{Kind, Message, Role, SubtitleCue};
 
 /// Le fils que la session surveille.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,12 +22,14 @@ pub enum Peer {
     Analyze,
     Decode,
     Audio,
+    /// Analyse d'un fichier de sous-titres (lot T.2a) : `Open`, puis des lots de cues jusqu'à `last`.
+    Subtitles,
 }
 
 impl Peer {
     fn role(self) -> Role {
         match self {
-            Peer::Analyze => Role::Analyze,
+            Peer::Analyze | Peer::Subtitles => Role::Analyze,
             Peer::Decode => Role::Decode,
             Peer::Audio => Role::Audio,
         }
@@ -40,7 +45,9 @@ pub enum State {
     Idle,
     /// Analyse : `Open` envoyé, la sonde est attendue.
     AwaitProbe,
-    /// Analyse : sonde reçue, session terminée.
+    /// Analyse de sous-titres : `Open` envoyé, des lots de cues sont attendus jusqu'à `last`.
+    AwaitCues,
+    /// Analyse : sonde reçue (ou dernier lot de cues), session terminée.
     Done,
     /// Décodage : `Open` envoyé, le pool est attendu.
     AwaitPoolInit,
@@ -80,6 +87,11 @@ pub struct Session {
     /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
     /// Blocs audio en attente de libération : (décalage, trames, canaux du format en vigueur à leur arrivée).
     audio_pending: Vec<(u32, u32, u8)>,
+    /// Cues de sous-titres reçues dans la session (borné à `MAX_SUBTITLE_CUES`).
+    cue_total: usize,
+    batch_total: usize,
+    byte_total: usize,
+    span_total: usize,
 }
 
 impl Session {
@@ -96,6 +108,10 @@ impl Session {
             audio_channels: 0,
             audio_select_pending: None,
             audio_pending: Vec::new(),
+            cue_total: 0,
+            batch_total: 0,
+            byte_total: 0,
+            span_total: 0,
         }
     }
 
@@ -178,7 +194,8 @@ impl Session {
             | Message::StatsReply { .. }
             | Message::AudioRingInit(_)
             | Message::AudioTrackReply { .. }
-            | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::AudioBlockReady { .. }
+            | Message::SubtitleCues { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -209,6 +226,13 @@ impl Session {
             }
             Message::Probe(_) if self.peer == Peer::Analyze && self.state == State::AwaitProbe => {
                 self.state = State::Done;
+                Ok(Verdict::Deliver)
+            }
+            Message::SubtitleCues { last, cues } if self.peer == Peer::Subtitles && self.state == State::AwaitCues => {
+                self.accept_cues(cues)?;
+                if *last {
+                    self.state = State::Done;
+                }
                 Ok(Verdict::Deliver)
             }
             Message::PoolInit(pool) if self.peer == Peer::Decode && self.state == State::AwaitPoolInit => {
@@ -301,6 +325,28 @@ impl Session {
         }
     }
 
+    /// Plafonds globaux de la session de sous-titres : cues, lots, octets de texte et fragments cumulés.
+    fn accept_cues(&mut self, cues: &[SubtitleCue]) -> Result<(), IpcError> {
+        let spans: usize = cues.iter().flat_map(|cue| &cue.lines).map(|line| line.spans.len()).sum();
+        let bytes: usize =
+            cues.iter().flat_map(|cue| &cue.lines).flat_map(|line| &line.spans).map(|span| span.text.len()).sum();
+        self.batch_total += 1;
+        self.cue_total += cues.len();
+        self.byte_total += bytes;
+        self.span_total += spans;
+        for (over, field) in [
+            (self.batch_total > MAX_SUBTITLE_BATCHES, "batches"),
+            (self.cue_total > MAX_SUBTITLE_CUES, "cues"),
+            (self.byte_total > MAX_SUBTITLE_BYTES, "bytes"),
+            (self.span_total > MAX_SUBTITLE_SPANS, "spans"),
+        ] {
+            if over {
+                return Err(IpcError::InvalidField(field));
+            }
+        }
+        Ok(())
+    }
+
     fn is_streaming(&self) -> bool {
         matches!(self.state, State::Streaming | State::EndOfStream)
     }
@@ -352,6 +398,7 @@ impl Session {
                     Peer::Analyze => State::AwaitProbe,
                     Peer::Decode => State::AwaitPoolInit,
                     Peer::Audio => State::AwaitAudioRingInit,
+                    Peer::Subtitles => State::AwaitCues,
                 };
                 Ok(())
             }

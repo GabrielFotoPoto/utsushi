@@ -142,6 +142,10 @@ pub enum Effect {
     OpenContextMenu,
     /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
     NextAudioTrack,
+    /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
+    SetShortcutsOpen(bool),
+    /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
+    OpenProperties,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -237,6 +241,7 @@ pub struct Model {
     /// Indicateur de débit montré ou non (2.16, C74). Jamais retenu d'un fichier à l'autre.
     bitrate_shown: bool,
     preferences_open: bool,
+    shortcuts_open: bool,
     bar_focused: bool,
     control_focused: bool,
     seek_serial: u32,
@@ -282,6 +287,7 @@ impl Model {
             minimal: false,
             bitrate_shown: false,
             preferences_open: false,
+            shortcuts_open: false,
             bar_focused: false,
             control_focused: false,
             seek_serial: 0,
@@ -496,6 +502,15 @@ impl Model {
         self.preferences_open
     }
 
+    pub fn shortcuts_open(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    /// Marque le panneau des raccourcis comme fermé (bouton Fermer ou fenêtre indisponible).
+    pub fn close_shortcuts(&mut self) {
+        self.shortcuts_open = false;
+    }
+
     /// Un contrôle de la barre du plein écran a (ou n'a plus) le focus clavier : Tab y parcourt alors ses contrôles
     /// au lieu d'y entrer (C21, C37).
     pub fn set_bar_focused(&mut self, focused: bool) {
@@ -521,6 +536,8 @@ impl Model {
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
         ContextState {
+            shortcuts_shown: self.shortcuts_open,
+            properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
@@ -757,6 +774,19 @@ impl Model {
                 }
             }
             ActionId::OpenContextMenu => vec![Effect::OpenContextMenu],
+            ActionId::Shortcuts => {
+                // La vidéo continue derrière, sans pause.
+                self.shortcuts_open = !self.shortcuts_open;
+                vec![Effect::SetShortcutsOpen(self.shortcuts_open)]
+            }
+            ActionId::CloseShortcuts => {
+                if self.shortcuts_open {
+                    self.shortcuts_open = false;
+                    vec![Effect::SetShortcutsOpen(false)]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::ClosePlaylist => {
                 if self.playlist.close_panel() {
                     vec![Effect::FocusWindow]
@@ -784,6 +814,8 @@ impl Model {
                 let index = self.playlist.focused_index();
                 self.pick_playlist_index(index)
             }
+            ActionId::Properties => vec![Effect::OpenProperties],
+            ActionId::CloseProperties => Vec::new(),
         }
     }
 
@@ -1588,6 +1620,9 @@ mod tests {
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
                 ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
                 ActionId::OpenContextMenu => assert_eq!(effects, [Effect::OpenContextMenu]),
+                ActionId::Shortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(true)]),
+                ActionId::CloseShortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(false)]),
+                ActionId::Properties => assert_eq!(effects, [Effect::OpenProperties]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }

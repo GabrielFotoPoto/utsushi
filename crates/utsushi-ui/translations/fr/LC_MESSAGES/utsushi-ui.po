@@ -725,8 +725,221 @@ msgstr "Afficher la liste de lecture"
 msgid "aucune liste : ouvrez un dossier"
 msgstr "aucune liste : ouvrez un dossier"
 
+msgid "Raccourcis clavier"
+msgstr "Raccourcis clavier"
+
+msgid "Fermer (Échap)"
+msgstr "Fermer (Échap)"
+
+msgid "LECTURE"
+msgstr "LECTURE"
+
+msgid "NAVIGATION"
+msgstr "NAVIGATION"
+
+msgid "SON"
+msgstr "SON"
+
+msgid "AFFICHAGE"
+msgstr "AFFICHAGE"
+
+msgid "FICHIERS"
+msgstr "FICHIERS"
+
+msgid "Lecture / Pause"
+msgstr "Lecture / Pause"
+
+msgid "Reculer de 5 s"
+msgstr "Reculer de 5 s"
+
+msgid "Avancer de 5 s"
+msgstr "Avancer de 5 s"
+
+msgid "Reculer de 30 s"
+msgstr "Reculer de 30 s"
+
+msgid "Avancer de 30 s"
+msgstr "Avancer de 30 s"
+
+msgid "Reculer de 5 min"
+msgstr "Reculer de 5 min"
+
+msgid "Avancer de 5 min"
+msgstr "Avancer de 5 min"
+
+msgid "Aller au début"
+msgstr "Aller au début"
+
+msgid "Aller à la fin"
+msgstr "Aller à la fin"
+
+msgid "Aller à un temps"
+msgstr "Aller à un temps"
+
+msgid "Fermer « Aller à un temps »"
+msgstr "Fermer « Aller à un temps »"
+
+msgid "Basculer durée / temps restant"
+msgstr "Basculer durée / temps restant"
+
+msgid "Image suivante"
+msgstr "Image suivante"
+
+msgid "Accélérer la lecture"
+msgstr "Accélérer la lecture"
+
+msgid "Ralentir la lecture"
+msgstr "Ralentir la lecture"
+
+msgid "Vitesse normale (1x)"
+msgstr "Vitesse normale (1x)"
+
+msgid "Effacer les repères A-B"
+msgstr "Effacer les repères A-B"
+
+msgid "Changer l'action de fin"
+msgstr "Changer l'action de fin"
+
+msgid "Choisir l'action de fin"
+msgstr "Choisir l'action de fin"
+
+msgid "Action de fin précédente"
+msgstr "Action de fin précédente"
+
+msgid "Action de fin suivante"
+msgstr "Action de fin suivante"
+
+msgid "Valider l'action de fin"
+msgstr "Valider l'action de fin"
+
+msgid "Fermer le choix de fin"
+msgstr "Fermer le choix de fin"
+
+msgid "Augmenter le volume"
+msgstr "Augmenter le volume"
+
+msgid "Diminuer le volume"
+msgstr "Diminuer le volume"
+
+msgid "Couper / rétablir le son"
+msgstr "Couper / rétablir le son"
+
+msgid "Toujours au-dessus"
+msgstr "Toujours au-dessus"
+
+msgid "Vue minimale"
+msgstr "Vue minimale"
+
+msgid "Afficher le débit vidéo"
+msgstr "Afficher le débit vidéo"
+
+msgid "Accéder à la barre en plein écran"
+msgstr "Accéder à la barre en plein écran"
+
+msgid "Fermer le message d'erreur"
+msgstr "Fermer le message d'erreur"
+
+msgid "Afficher les raccourcis clavier"
+msgstr "Afficher les raccourcis clavier"
+
+msgid "Fermer les raccourcis clavier"
+msgstr "Fermer les raccourcis clavier"
+
+msgid "Fichier précédent"
+msgstr "Fichier précédent"
+
+msgid "Ouvrir l'emplacement du fichier"
+msgstr "Ouvrir l'emplacement du fichier"
+
+msgid "Entrée précédente de la liste"
+msgstr "Entrée précédente de la liste"
+
+msgid "Entrée suivante de la liste"
+msgstr "Entrée suivante de la liste"
+
+msgid "Première entrée de la liste"
+msgstr "Première entrée de la liste"
+
+msgid "Dernière entrée de la liste"
+msgstr "Dernière entrée de la liste"
+
+msgid "Lire l'entrée sélectionnée"
+msgstr "Lire l'entrée sélectionnée"
+
+msgid "Poser le repère A"
+msgstr "Poser le repère A"
+
+msgid "Poser le repère B"
+msgstr "Poser le repère B"
+
+msgid "Chapitre suivant"
+msgstr "Chapitre suivant"
+
+msgid "Chapitre précédent"
+msgstr "Chapitre précédent"
+
+msgid "Propriétés..."
+msgstr "Propriétés..."
+
+msgid "Propriétés"
+msgstr "Propriétés"
+
+msgid "Fichier"
+msgstr "Fichier"
+
+msgid "Taille"
+msgstr "Taille"
+
+msgid "Conteneur"
+msgstr "Conteneur"
+
+msgid "Durée"
+msgstr "Durée"
+
+msgid "Vidéo"
+msgstr "Vidéo"
+
+msgid "Pistes"
+msgstr "Pistes"
+
+msgid "Sous-titres"
+msgstr "Sous-titres"
+
+msgid "Autre"
+msgstr "Autre"
+
+msgid "Canaux"
+msgstr "Canaux"
+
+msgid "Fréquence"
+msgstr "Fréquence"
+
+msgid "par défaut"
+msgstr "par défaut"
+
+msgid "Chapitres"
+msgstr "Chapitres"
+
+msgid "Copier"
+msgstr "Copier"
+
+msgid "Copié"
+msgstr "Copié"
+
+msgid "Copie impossible"
+msgstr "Copie impossible"
+
+msgid "Propriétés du fichier"
+msgstr "Propriétés du fichier"
+
+msgid "Fermer les propriétés"
+msgstr "Fermer les propriétés"
+
 msgid "Une seule piste audio lisible"
 msgstr "Une seule piste audio lisible"
 
 msgid "Audio : {} ({}/{})"
 msgstr "Audio : {} ({}/{})"
+
+msgid "Piste audio suivante"
+msgstr "Piste audio suivante"
