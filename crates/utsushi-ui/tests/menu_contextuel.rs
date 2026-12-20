@@ -36,9 +36,12 @@ fn given_the_home_screen_when_the_menu_opens_then_it_has_the_four_entries_with_t
     let m = model();
     assert_eq!(*m.screen(), Screen::Empty);
     let menu = menu_of(&m);
-    assert_eq!(actions(&menu), [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties]);
+    assert_eq!(
+        actions(&menu),
+        [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts]
+    );
     let shortcuts: Vec<&str> = menu.items().iter().map(|item| item.shortcut.as_str()).collect();
-    assert_eq!(shortcuts, ["Ctrl+O", "Ctrl+Maj+O", "Ctrl+Maj+P", "Ctrl+P"]);
+    assert_eq!(shortcuts, ["Ctrl+O", "Ctrl+Maj+O", "Ctrl+Maj+P", "Ctrl+P", "F1"]);
 }
 
 /// M0.1 : « Ouvrir un dossier... » appelle l'action existante, donc le même sélecteur que le bouton.
@@ -122,11 +125,12 @@ fn given_a_moved_binding_when_the_menu_opens_then_the_new_key_is_shown() {
         ("Ctrl+Shift+D", utsushi_ui::Context::Always, "open-folder"),
         ("Alt+P", utsushi_ui::Context::Always, "toggle-playlist"),
         ("Ctrl+I", utsushi_ui::Context::Always, "properties"),
+        ("F2", utsushi_ui::Context::Always, "shortcuts"),
     ])
     .expect("table d'essai");
     let menu = ContextMenu::open(&PlaylistState::new(), &table);
     let shortcuts: Vec<&str> = menu.items().iter().map(|item| item.shortcut.as_str()).collect();
-    assert_eq!(shortcuts, ["Ctrl+L", "Ctrl+Maj+D", "Alt+P", "Ctrl+I"]);
+    assert_eq!(shortcuts, ["Ctrl+L", "Ctrl+Maj+D", "Alt+P", "Ctrl+I", "F2"]);
 }
 
 /// Une action sans touche liée : la ligne n'affiche aucun raccourci, sans plantage.
@@ -144,9 +148,9 @@ fn given_the_open_menu_when_the_arrows_home_end_and_escape_are_used_then_the_sel
     let m = with_folder();
     let mut menu = menu_of(&m);
     assert_eq!(menu.selected(), 0, "la première entrée est sélectionnée à l'ouverture");
-    assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(3), "Haut depuis la première boucle sur la dernière");
+    assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(4), "Haut depuis la première boucle sur la dernière");
     assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(0), "Bas depuis la dernière boucle sur la première");
-    assert_eq!(menu.on_key(MenuPress::Last), MenuStep::Select(3));
+    assert_eq!(menu.on_key(MenuPress::Last), MenuStep::Select(4));
     assert_eq!(menu.on_key(MenuPress::First), MenuStep::Select(0));
     assert_eq!(menu.on_key(MenuPress::Other), MenuStep::Stay);
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Close);
@@ -206,7 +210,7 @@ fn given_ctrl_p_and_ctrl_shift_p_when_resolved_then_properties_and_playlist_stay
     assert_eq!(m.playlist().is_open(), !playlist_was_open, "Ctrl+Maj+P bascule toujours la liste de lecture");
 
     let mut menu = menu_of(&m);
-    assert_eq!(menu.on_key(MenuPress::Last), MenuStep::Select(3));
+    menu.select(3);
     let MenuStep::Perform(action) = menu.on_key(MenuPress::Activate) else { panic!("une action était attendue") };
     assert_eq!(action, ActionId::Properties);
     assert_eq!(m.perform(action), [Effect::OpenProperties]);

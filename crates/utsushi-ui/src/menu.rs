@@ -7,7 +7,8 @@ use crate::actions::{ActionId, ActionTable};
 use crate::playlist::PlaylistState;
 
 /// Les entrées du menu, dans l'ordre d'affichage.
-const ENTRIES: [ActionId; 4] = [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties];
+const ENTRIES: [ActionId; 5] =
+    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
 
 /// Une ligne du menu.
 #[derive(Debug, Clone, PartialEq, Eq)]

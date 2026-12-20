@@ -159,18 +159,23 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
     // Aucun fichier : le bouton du centre, puis « Ouvrir » et « Préférences » de la barre du bas ; lecture, position
     // et plein écran sont désactivés, donc hors de l'ordre (jamais un arrêt qui ne fait rien).
     main.set_screen(0);
-    assert_eq!(tab_cycle(main, 10), ["open-file", "open-folder", "open", "preferences"], "état vide");
+    assert_eq!(
+        tab_cycle(main, 10),
+        ["open-file", "open-folder", "home-shortcuts", "open", "preferences", "shortcuts"],
+        "état vide"
+    );
 
     // Une vidéo : l'ordre de lecture, de haut en bas puis de gauche à droite.
     main.set_screen(2);
     assert_eq!(
-        tab_cycle(main, 12),
+        tab_cycle(main, 14),
         [
             "position",
             "open",
             "play-pause",
             "preferences",
             "fullscreen",
+            "shortcuts",
             "speed",
             "marker-a",
             "marker-b",
@@ -187,15 +192,15 @@ fn focus_order_of_the_main_window(main: &MainWindow) {
         press_back_tab(main.window());
         backwards.push(focused_main(main));
     }
-    assert_eq!(backwards, ["end-action", "file-loop", "marker-b", "marker-a", "speed", "fullscreen"], "Maj+Tab");
+    assert_eq!(backwards, ["end-action", "file-loop", "marker-b", "marker-a", "speed", "shortcuts"], "Maj+Tab");
 
     // Une erreur : les deux boutons de l'erreur, puis la barre du bas.
     main.set_screen(3);
-    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open", "preferences"], "erreur");
+    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open", "preferences", "shortcuts"], "erreur");
 
     // L'ordre est stable : deux tours donnent la même suite.
     main.set_screen(2);
-    assert_eq!(tab_cycle(main, 10), tab_cycle(main, 10));
+    assert_eq!(tab_cycle(main, 14), tab_cycle(main, 14));
     main.set_screen(0);
 }
 
@@ -548,6 +553,7 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
             "play-pause",
             "preferences",
             "fullscreen",
+            "shortcuts",
             "speed",
             "marker-a",
             "marker-b",
@@ -571,13 +577,14 @@ fn the_goto_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wiring: 
     main.set_goto_open(false);
     assert_eq!(focused_main(main), "position", "le focus revient à la position");
     assert_eq!(
-        tab_cycle(main, 12),
+        tab_cycle(main, 14),
         [
             "position",
             "open",
             "play-pause",
             "preferences",
             "fullscreen",
+            "shortcuts",
             "speed",
             "marker-a",
             "marker-b",
@@ -617,6 +624,7 @@ fn the_end_choice_row_takes_the_keyboard_and_gives_it_back(main: &MainWindow, wi
             "play-pause",
             "preferences",
             "fullscreen",
+            "shortcuts",
             "speed",
             "marker-a",
             "marker-b",
@@ -777,13 +785,13 @@ fn the_fullscreen_bar_is_walkable_by_tab(main: &MainWindow, wiring: &Wiring) {
     bar.invoke_focus_first();
     assert_eq!(focused_bar(&bar), "bar-play-pause");
     let mut stops = vec![focused_bar(&bar)];
-    for _ in 0..2 {
+    for _ in 0..3 {
         press(bar.window(), Key::Tab);
         stops.push(focused_bar(&bar));
     }
-    assert_eq!(stops, ["bar-play-pause", "bar-position", "bar-exit-fullscreen"], "Tab dans la barre");
+    assert_eq!(stops, ["bar-play-pause", "bar-position", "bar-shortcuts", "bar-exit-fullscreen"], "Tab dans la barre");
     press_back_tab(bar.window());
-    assert_eq!(focused_bar(&bar), "bar-position", "Maj+Tab dans la barre");
+    assert_eq!(focused_bar(&bar), "bar-shortcuts", "Maj+Tab dans la barre");
 
     press(bar.window(), Key::Escape);
     assert!(!model.borrow().is_fullscreen(), "Échap dans la barre quitte le plein écran");
@@ -829,7 +837,11 @@ fn the_minimal_view_shows_the_video_alone_and_keeps_the_error_reachable(main: &M
     );
 
     main.set_minimal(false);
-    assert_eq!(tab_cycle(main, 10), ["open-other", "dismiss-error", "open", "preferences"], "vue normale rétablie");
+    assert_eq!(
+        tab_cycle(main, 10),
+        ["open-other", "dismiss-error", "open", "preferences", "shortcuts"],
+        "vue normale rétablie"
+    );
     main.set_screen(0);
 }
 
