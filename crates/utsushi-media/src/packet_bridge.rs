@@ -64,6 +64,15 @@ fn is_peer_channel_closed(err: &PacketError) -> bool {
     )
 }
 
+fn is_before_epoch(msg: &PacketMessage, epoch: u32) -> bool {
+    match msg {
+        PacketMessage::VideoPacket(pkt) => pkt.epoch < epoch,
+        PacketMessage::StreamInit(init) => init.epoch < epoch,
+        PacketMessage::Eos { epoch: eos_epoch } => *eos_epoch < epoch,
+        _ => false,
+    }
+}
+
 fn is_counted_packet(msg: &PacketMessage) -> bool {
     matches!(msg, PacketMessage::StreamInit(_) | PacketMessage::VideoPacket(_))
 }
@@ -91,6 +100,13 @@ struct BridgeShared {
     packet_err: Option<PacketError>,
     packet_eof: bool,
     stopped: bool,
+    /// Plus petite époque encore utile : un message d'une époque antérieure (avant le dernier `Seek`) est écarté à
+    /// la lecture, sans entrer dans la file ni rendre de crédit.
+    min_epoch: u32,
+    /// Messages et octets écartés depuis le dernier `Seek` (bornés comme la file : un producteur ne peut pas en
+    /// envoyer plus que sa fenêtre de crédit d'avant le `Seek`).
+    stale_items: usize,
+    stale_bytes: usize,
 }
 
 impl BridgeShared {
@@ -103,7 +119,81 @@ impl BridgeShared {
             packet_err: None,
             packet_eof: false,
             stopped: false,
+            min_epoch: 0,
+            stale_items: 0,
+            stale_bytes: 0,
         }
+    }
+
+    /// Range un message lu sur le tube : écarté s'il vient d'une époque abandonnée par un `Seek` (jamais décodé, ni
+    /// compté ni crédité), sinon compté dans la file bornée (trames de données) ou limité (trames de contrôle).
+    fn admit(&mut self, msg: PacketMessage, bytes: usize) -> Result<(), PacketError> {
+        if self.is_stale(&msg) {
+            return self.note_stale(bytes);
+        }
+        if is_counted_packet(&msg) {
+            self.queued_items = self.queued_items.saturating_add(1);
+            self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        } else if self.packet_queue.len().saturating_sub(self.queued_items) >= MAX_CONTROL_QUEUE_ITEMS {
+            return Err(PacketError::QueueLimitExceeded {
+                queued_packets: self.packet_queue.len(),
+                queued_bytes: self.queued_bytes,
+            });
+        }
+        self.packet_queue.push_back(QueuedPacket { msg, bytes, received_at: Instant::now() });
+        Ok(())
+    }
+
+    /// Vrai si `msg` appartient à une époque abandonnée par un `Seek`.
+    fn is_stale(&self, msg: &PacketMessage) -> bool {
+        is_before_epoch(msg, self.min_epoch)
+    }
+
+    /// Note un message écarté ; refuse (`QueueLimitExceeded`) un producteur qui en envoie plus que la capacité de la
+    /// file depuis le dernier `Seek`, ce que son crédit d'avant le `Seek` ne permettait pas.
+    fn note_stale(&mut self, bytes: usize) -> Result<(), PacketError> {
+        self.stale_items = self.stale_items.saturating_add(1);
+        self.stale_bytes = self.stale_bytes.saturating_add(bytes);
+        if self.stale_items > MAX_PACKET_QUEUE_ITEMS || self.stale_bytes > MAX_PACKET_QUEUE_BYTES {
+            return Err(PacketError::QueueLimitExceeded {
+                queued_packets: self.stale_items,
+                queued_bytes: self.stale_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fenêtre de crédit `(paquets, octets)` à ouvrir au producteur pour l'époque `epoch` d'un `Seek`.
+    ///
+    /// Les messages d'une époque antérieure encore en file sont écartés d'abord, et ceux qui arriveront encore du
+    /// tube le seront à la lecture (`min_epoch`) : ils ne seront jamais décodés, n'occupent aucune place et ne
+    /// rendent aucun crédit. La fenêtre est donc exactement la place libre de la file, sans compter deux fois.
+    /// Sans cela, elle était nulle quand la file était pleine, et le producteur ne recevait en retour que les octets
+    /// de ces paquets : plus petits que l'image clé de la cible, ils laissaient le canal muet jusqu'au délai de
+    /// silence (`CorruptMedia`, « fichier abîmé »).
+    /// `released_deferred_bytes` : octets du `StreamInit` différé que ce `Seek` libère (compté une fois).
+    fn seek_window(&mut self, epoch: u32, released_deferred_bytes: Option<usize>) -> (usize, usize) {
+        self.min_epoch = epoch;
+        self.stale_items = 0;
+        self.stale_bytes = 0;
+        let mut kept = VecDeque::with_capacity(self.packet_queue.len());
+        for queued in self.packet_queue.drain(..) {
+            if !is_before_epoch(&queued.msg, epoch) {
+                kept.push_back(queued);
+            } else if is_counted_packet(&queued.msg) {
+                self.queued_items = self.queued_items.saturating_sub(1);
+                self.queued_bytes = self.queued_bytes.saturating_sub(queued.bytes);
+            }
+        }
+        self.packet_queue = kept;
+        if let Some(released_bytes) = released_deferred_bytes {
+            self.queued_items = self.queued_items.saturating_sub(1);
+            self.queued_bytes = self.queued_bytes.saturating_sub(released_bytes);
+        }
+        (
+            MAX_PACKET_QUEUE_ITEMS.saturating_sub(self.queued_items),
+            MAX_PACKET_QUEUE_BYTES.saturating_sub(self.queued_bytes),
+        )
     }
 }
 
@@ -151,24 +241,16 @@ fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<Bri
                     } else if matches!(msg, PacketMessage::Cancel { .. }) {
                         nal_length_size = None;
                     }
-                    let counted = is_counted_packet(&msg);
                     let bytes = msg.queued_bytes();
                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     if st.stopped {
                         return;
                     }
-                    if counted {
-                        st.queued_items = st.queued_items.saturating_add(1);
-                        st.queued_bytes = st.queued_bytes.saturating_add(bytes);
-                    } else if st.packet_queue.len().saturating_sub(st.queued_items) >= MAX_CONTROL_QUEUE_ITEMS {
-                        st.packet_err = Some(PacketError::QueueLimitExceeded {
-                            queued_packets: st.packet_queue.len(),
-                            queued_bytes: st.queued_bytes,
-                        });
+                    if let Err(err) = st.admit(msg, bytes) {
+                        st.packet_err = Some(err);
                         shared.1.notify_one();
                         return;
                     }
-                    st.packet_queue.push_back(QueuedPacket { msg, bytes, received_at: Instant::now() });
                     shared.1.notify_one();
                 }
                 Ok(None) => {
@@ -742,7 +824,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             Message::Open { .. } => Err(Fail::new(ErrorCode::Internal, "open after the first open").into()),
             Message::Rate { .. } => Err(Fail::new(ErrorCode::NotSupported, "reserved message").into()),
             Message::Seek { epoch, mode, target_us } => {
-                let (credit_to_send, released_deferred_bytes) = {
+                let released_deferred_bytes = {
                     let Some(active) = self.active.as_mut() else {
                         return Err(Fail::new(ErrorCode::Internal, "seek before open").into());
                     };
@@ -767,33 +849,23 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                         Some(dep) if dep == epoch => {
                             let deferred = active.deferred_init.take().unwrap();
                             active.apply_stream_init(deferred.init)?;
-                            ((deferred.bytes > 0).then_some((epoch, deferred.bytes)), Some(deferred.bytes))
+                            Some(deferred.bytes)
                         }
                         Some(dep) if dep < epoch => {
                             let deferred = active.deferred_init.take().unwrap();
                             active.awaiting_epoch_init = true;
-                            ((deferred.bytes > 0).then_some((dep, deferred.bytes)), Some(deferred.bytes))
+                            Some(deferred.bytes)
                         }
                         _ => {
                             active.awaiting_epoch_init = true;
-                            (None, None)
+                            None
                         }
                     }
                 };
                 let (free_items, free_bytes) = {
                     let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(released_bytes) = released_deferred_bytes {
-                        st.queued_items = st.queued_items.saturating_sub(1);
-                        st.queued_bytes = st.queued_bytes.saturating_sub(released_bytes);
-                    }
-                    (
-                        MAX_PACKET_QUEUE_ITEMS.saturating_sub(st.queued_items),
-                        MAX_PACKET_QUEUE_BYTES.saturating_sub(st.queued_bytes),
-                    )
+                    st.seek_window(epoch, released_deferred_bytes)
                 };
-                if let Some((ep, bytes)) = credit_to_send {
-                    self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
-                }
                 // Ouvre la fenêtre de crédits de la nouvelle époque pour le producteur réel
                 // (`demux_stream` remet son crédit à 0 sur `Seek`, sans dépasser la capacité libre).
                 if free_items > 0 && free_bytes > 0 {
@@ -919,7 +991,8 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             match msg {
                 PacketMessage::StreamInit(init) => {
                     if init.epoch < active.epoch {
-                        credit_epoch = Some(active.epoch);
+                        // Déjà écarté à la lecture et au `Seek` (`min_epoch`) : jamais de crédit pour une place
+                        // que la fenêtre du `Seek` a déjà rendue.
                         Ok(())
                     } else if init.epoch > active.epoch {
                         // Les deux tubes OS sont indépendants : on met en attente bornée (1 époque max,
@@ -933,9 +1006,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 }
                 PacketMessage::VideoPacket(pkt) => {
                     if pkt.epoch < active.epoch {
-                        // La place libérée dans la file sert à l'époque courante (après `Seek`),
-                        // jamais à l'ancienne époque déjà abandonnée par le démultiplexeur.
-                        credit_epoch = Some(active.epoch);
+                        credit_epoch = None;
                         Ok(())
                     } else if active.awaiting_epoch_init {
                         Ok(())
@@ -992,5 +1063,187 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
         }
         result
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use utsushi_ipc::packet::VideoPacket;
+
+    fn video(epoch: u32, len: usize) -> PacketMessage {
+        PacketMessage::VideoPacket(VideoPacket {
+            epoch,
+            pts_us: 0,
+            dts_us: None,
+            is_keyframe: false,
+            discontinuity: false,
+            data: vec![0x65; len],
+        })
+    }
+
+    fn init(epoch: u32) -> PacketMessage {
+        PacketMessage::StreamInit(StreamInit {
+            epoch,
+            codec: Codec::H264,
+            width: 64,
+            height: 64,
+            matrix: utsushi_ipc::ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: utsushi_ipc::Rotation::Deg0,
+            codec_private: vec![1, 2, 3],
+        })
+    }
+
+    fn admit(shared: &mut BridgeShared, msg: PacketMessage) -> Result<(), PacketError> {
+        let bytes = msg.queued_bytes();
+        shared.admit(msg, bytes)
+    }
+
+    /// Dépile tout ce qui est en file vers la session, comme la boucle principale.
+    fn deliver_all(shared: &mut BridgeShared, session: &mut PacketSession) -> usize {
+        let mut delivered = 0;
+        while let Some(queued) = shared.packet_queue.pop_front() {
+            if is_counted_packet(&queued.msg) {
+                shared.queued_items -= 1;
+                shared.queued_bytes -= queued.bytes;
+            }
+            session.receive(&queued.msg).expect("la session accepte tout ce qui lui parvient");
+            delivered += 1;
+        }
+        delivered
+    }
+
+    /// GIVEN une file pleine de 64 petits paquets de l'époque 1 (moins de 100 Kio au total, donc moins que l'image
+    /// clé d'un film 1080p) WHEN le `Seek` de l'époque 2 est pris THEN la fenêtre ouverte au producteur est toute
+    /// la capacité de la file, et non celle des seuls octets des paquets abandonnés.
+    #[test]
+    fn given_a_full_queue_of_stale_packets_when_a_seek_is_handled_then_the_whole_window_is_opened() {
+        let mut shared = BridgeShared::new();
+        for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+            admit(&mut shared, video(1, 1_500)).unwrap();
+        }
+        assert_eq!(shared.queued_items, MAX_PACKET_QUEUE_ITEMS);
+        assert!(shared.queued_bytes < 100 * 1024);
+
+        let window = shared.seek_window(2, None);
+
+        assert_eq!(window, (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+        assert!(shared.packet_queue.is_empty());
+        assert_eq!((shared.queued_items, shared.queued_bytes), (0, 0));
+    }
+
+    /// GIVEN des paquets des époques 1 et 2 en file WHEN le `Seek` de l'époque 2 est pris THEN seuls ceux de
+    /// l'époque 1 sont écartés, les autres restent comptés et la fenêtre exclut leur place.
+    #[test]
+    fn given_packets_of_both_epochs_when_a_seek_is_handled_then_only_the_stale_ones_are_dropped() {
+        let mut shared = BridgeShared::new();
+        for msg in [video(1, 1_000), video(1, 2_000), init(2), video(2, 4_000)] {
+            admit(&mut shared, msg).unwrap();
+        }
+
+        let window = shared.seek_window(2, None);
+
+        assert_eq!(shared.packet_queue.len(), 2);
+        assert_eq!((shared.queued_items, shared.queued_bytes), (2, 3 + 4_000));
+        assert_eq!(window, (MAX_PACKET_QUEUE_ITEMS - 2, MAX_PACKET_QUEUE_BYTES - 4_003));
+    }
+
+    /// GIVEN un `StreamInit` différé libéré par le `Seek` WHEN la fenêtre est calculée THEN sa place n'est rendue
+    /// qu'une fois, sans jamais dépasser la capacité de la file (et plus aucun crédit à part pour lui).
+    #[test]
+    fn given_a_released_deferred_init_when_a_seek_is_handled_then_its_slot_is_returned_once() {
+        let mut shared = BridgeShared::new();
+        shared.queued_items = 1;
+        shared.queued_bytes = 300;
+
+        assert_eq!(shared.seek_window(2, Some(300)), (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+        assert_eq!(shared.seek_window(3, Some(300)), (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+    }
+
+    /// GIVEN `StreamInit(2)` en file puis écarté par le `Seek(3)` WHEN `VideoPacket(2)` et `Eos(2)` arrivent encore
+    /// du tube THEN ils sont écartés à la lecture et la session de paquets ne voit jamais d'époque 2 sans son
+    /// `StreamInit` : `StreamInit(3)` puis `VideoPacket(3)` passent sans `EpochMismatch`.
+    #[test]
+    fn given_a_purged_stream_init_when_its_packets_still_come_then_the_session_never_sees_them() {
+        let mut shared = BridgeShared::new();
+        let mut session = PacketSession::new();
+        session.receive(&PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        admit(&mut shared, init(1)).unwrap();
+        assert_eq!(deliver_all(&mut shared, &mut session), 1);
+        admit(&mut shared, init(2)).unwrap();
+        shared.seek_window(3, None);
+
+        admit(&mut shared, video(2, 500)).expect("écarté, pas refusé");
+        admit(&mut shared, PacketMessage::Eos { epoch: 2 }).expect("écarté, pas refusé");
+        assert!(shared.packet_queue.is_empty());
+        admit(&mut shared, init(3)).unwrap();
+        admit(&mut shared, video(3, 500)).unwrap();
+
+        assert_eq!(deliver_all(&mut shared, &mut session), 2);
+        assert_eq!(session.epoch(), Some(3));
+    }
+
+    /// GIVEN des paquets périmés encore dans le tube WHEN ils sont lus après le `Seek` THEN ils n'occupent aucune
+    /// place et ne rendent aucun crédit : toute la fenêtre reste pour la nouvelle époque, sans débordement, y
+    /// compris avec un `StreamInit` différé libéré.
+    #[test]
+    fn given_stale_packets_in_the_pipe_when_they_are_read_then_they_take_no_slot() {
+        let mut shared = BridgeShared::new();
+        let window = shared.seek_window(2, Some(300));
+        assert_eq!(window, (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+
+        for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+            admit(&mut shared, video(1, 1_000)).unwrap();
+        }
+        assert_eq!((shared.queued_items, shared.queued_bytes), (0, 0));
+        assert!(shared.packet_queue.is_empty());
+        for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+            admit(&mut shared, video(2, 1_000)).unwrap();
+        }
+        assert_eq!(shared.queued_items, MAX_PACKET_QUEUE_ITEMS);
+    }
+
+    /// GIVEN la borne en octets WHEN de gros paquets de la nouvelle époque remplissent la fenêtre THEN les octets
+    /// comptés atteignent exactement la capacité, sans la dépasser, après un `Seek` qui a écarté de gros paquets.
+    #[test]
+    fn given_big_packets_when_a_seek_is_handled_then_the_byte_window_is_exact() {
+        let mut shared = BridgeShared::new();
+        let big = 4 * 1024 * 1024;
+        for _ in 0..4 {
+            admit(&mut shared, video(1, big)).unwrap();
+        }
+        let window = shared.seek_window(2, None);
+        assert_eq!(window, (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+        for _ in 0..(MAX_PACKET_QUEUE_BYTES / big) {
+            admit(&mut shared, video(2, big)).unwrap();
+        }
+        assert_eq!(shared.queued_bytes, MAX_PACKET_QUEUE_BYTES);
+    }
+
+    /// GIVEN un producteur hostile WHEN il envoie après un `Seek` plus de messages périmés que la capacité de la
+    /// file (ce que son crédit d'avant le `Seek` ne permettait pas), en nombre ou en octets, THEN il est refusé
+    /// aussitôt (`QueueLimitExceeded`), sans attente, et rien n'entre en file.
+    #[test]
+    fn given_a_hostile_producer_when_it_floods_stale_packets_then_it_is_refused_at_once() {
+        let mut shared = BridgeShared::new();
+        shared.seek_window(2, None);
+        for _ in 0..MAX_PACKET_QUEUE_ITEMS {
+            admit(&mut shared, video(1, 10)).unwrap();
+        }
+        let started = Instant::now();
+        let refused = admit(&mut shared, video(1, 10));
+        assert!(matches!(refused, Err(PacketError::QueueLimitExceeded { .. })), "{refused:?}");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(shared.packet_queue.is_empty());
+
+        let mut shared = BridgeShared::new();
+        shared.seek_window(2, None);
+        let big = 16 * 1024 * 1024;
+        admit(&mut shared, video(1, big)).unwrap();
+        admit(&mut shared, video(1, big)).unwrap();
+        assert!(matches!(admit(&mut shared, video(1, 1)), Err(PacketError::QueueLimitExceeded { .. })));
     }
 }
