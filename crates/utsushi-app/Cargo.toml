@@ -58,6 +58,8 @@ windows = { version = "0.62", features = [
   # Ratio au redimensionnement (#128) : état de Maj lu sans rien envoyer.
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Graphics_Gdi",
+  # Bords magnetiques (T2) : marges d'ombre DWM et filtrage des fenetres cloaked.
+  "Win32_Graphics_Dwm",
   # Contrôles système (2.10) : SMTC sur le HWND existant, sans nouvelle crate.
   "Media",
   "Win32_System_WinRT",

@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Bords magnétiques Windows (lot T2) : pendant le déplacement à la souris, la fenêtre s'aimante aux bords des zones de travail (`rcWork`, hors barre des tâches) de chaque écran (seuil logique de 12 px mis à l'échelle par DPI) et aux bords adjacents ou alignés des fenêtres tierces visibles, avec compensation des marges d'ombre DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`, repli propre sur `GetWindowRect`). Instantané unique à `WM_ENTERSIZEMOVE` vidé à `WM_EXITSIZEMOVE` / `WM_NCDESTROY`, filtrant les fenêtres invisibles, réduites, `WS_EX_TOOLWINDOW`, `DWMWA_CLOAKED` et de même PID ; aucun titre ni texte de fenêtre tierce n'est lu. Désactivé en plein écran, quand la touche `Alt` est maintenue (`Maj` reste réservée au ratio), ou via la case « Bords magnétiques » / « Magnetic edges » dans les Préférences (`magnetic_edges` dans `preferences.toml`, cochée par défaut, migration propre depuis v1/v2 sans la clé). Aucune nouvelle crate ajoutée (seule fonctionnalité Win32 `Win32_Graphics_Dwm` sur `windows` 0.62 existant). Tests : `crates/utsushi-app/src/snap.rs`, `crates/utsushi-store/tests/fenetre.rs`, `crates/utsushi-ui/tests/traductions.rs`.
+
 ## [0.2.0] - 2026-12-20
 
 Version finale Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé. Cette version finale regroupe les apports des pré-versions 0.2.0-rc.1 à 0.2.0-rc.4.
