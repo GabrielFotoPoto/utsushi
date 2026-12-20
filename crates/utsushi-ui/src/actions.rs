@@ -109,10 +109,14 @@ pub enum ActionId {
     Shortcuts,
     /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
     CloseShortcuts,
+    /// Ouvre la fenêtre Propriétés du fichier (lot T2, Ctrl+P).
+    Properties,
+    /// Ferme la fenêtre Propriétés (Échap, lot T2).
+    CloseProperties,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 57] = [
+    pub const ALL: [ActionId; 59] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -170,6 +174,8 @@ impl ActionId {
         ActionId::OpenContextMenu,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
+        ActionId::Properties,
+        ActionId::CloseProperties,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -232,6 +238,8 @@ impl ActionId {
             ActionId::OpenContextMenu => "context-menu",
             ActionId::Shortcuts => "shortcuts",
             ActionId::CloseShortcuts => "close-shortcuts",
+            ActionId::Properties => "properties",
+            ActionId::CloseProperties => "close-properties",
         }
     }
 
@@ -425,6 +433,8 @@ pub enum Context {
     Always,
     /// Le panneau « Raccourcis clavier » est ouvert : Échap et F1 le ferment en priorité.
     ShortcutsShown,
+    /// La fenêtre Propriétés est ouverte (lot T2) : Échap la ferme.
+    PropertiesShown,
     PreferencesShown,
     ErrorShown,
     /// La boîte « Aller à un temps » est ouverte (2.3) : Échap la ferme.
@@ -448,6 +458,7 @@ pub enum Context {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
     pub shortcuts_shown: bool,
+    pub properties_shown: bool,
     pub preferences_shown: bool,
     pub error_shown: bool,
     pub goto_shown: bool,
@@ -470,6 +481,7 @@ impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
             self.shortcuts_shown.then_some(Context::ShortcutsShown),
+            self.properties_shown.then_some(Context::PropertiesShown),
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
@@ -530,9 +542,10 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 73] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 75] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("RightClick", Context::Always, "context-menu"),
     ("Menu", Context::Always, "context-menu"),
@@ -582,6 +595,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 73] = [
     ("Ctrl+T", Context::Always, "goto-time"),
     ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
     ("Ctrl+Right", Context::Always, "step-frame"),
+    ("Escape", Context::PropertiesShown, "close-properties"),
     ("Escape", Context::GotoShown, "close-goto"),
     ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
@@ -782,6 +796,13 @@ mod tests {
         assert_eq!(table.resolve(key(KeyCode::Enter, Modifiers::ALT), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(Input::gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(key(KeyCode::Char(','), Modifiers::CTRL), none), Some(ActionId::Preferences));
+        assert_eq!(table.resolve(key(KeyCode::Char('p'), Modifiers::CTRL), none), Some(ActionId::Properties));
+        assert_eq!(
+            table.resolve(key(KeyCode::Char('p'), Modifiers { ctrl: true, alt: false, shift: true }), none),
+            Some(ActionId::TogglePlaylist)
+        );
+        let props_open = ContextState { properties_shown: true, ..ContextState::default() };
+        assert_eq!(table.resolve(key(KeyCode::Escape, Modifiers::NONE), props_open), Some(ActionId::CloseProperties));
     }
 
     #[test]

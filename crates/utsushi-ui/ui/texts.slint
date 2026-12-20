@@ -344,6 +344,28 @@ export global Texts {
     out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
     out property <string> menu-shortcuts: @tr("" => "Raccourcis clavier");
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
+    out property <string> menu-properties: @tr("" => "Propriétés...");
+
+    // --- Fenetre Proprietes (lot T2) ---
+    out property <string> properties-title: @tr("" => "Propriétés");
+    out property <string> properties-file: @tr("" => "Fichier");
+    out property <string> properties-size: @tr("" => "Taille");
+    out property <string> properties-container: @tr("" => "Conteneur");
+    out property <string> properties-duration: @tr("" => "Durée");
+    out property <string> properties-video: @tr("" => "Vidéo");
+    out property <string> properties-tracks: @tr("" => "Pistes");
+    out property <string> properties-track-video: @tr("" => "Vidéo");
+    out property <string> properties-track-audio: "Audio";
+    out property <string> properties-track-subtitle: @tr("" => "Sous-titres");
+    out property <string> properties-track-other: @tr("" => "Autre");
+    out property <string> properties-track-language: @tr("" => "Langue");
+    out property <string> properties-track-channels: @tr("" => "Canaux");
+    out property <string> properties-track-sample-rate: @tr("" => "Fréquence");
+    out property <string> properties-track-default: @tr("" => "par défaut");
+    out property <string> properties-chapters: @tr("" => "Chapitres");
+    out property <string> properties-copy: @tr("" => "Copier");
+    out property <string> properties-copied: @tr("" => "Copié");
+    out property <string> properties-copy-failed: @tr("" => "Copie impossible");
 
     // --- Ecran Raccourcis clavier ---
     out property <string> shortcuts-button: "?";
@@ -409,6 +431,8 @@ export global Texts {
         if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
         if (kind == "open-location") { return @tr("" => "Ouvrir l'emplacement du fichier"); }
         if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
+        if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
+        if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
         if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
         if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
         if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }

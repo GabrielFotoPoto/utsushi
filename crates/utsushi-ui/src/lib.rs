@@ -17,6 +17,7 @@ pub mod model;
 pub mod osd;
 pub mod playlist;
 pub mod power;
+pub mod properties;
 pub mod seek;
 pub mod shortcuts;
 pub mod temps;
@@ -43,7 +44,8 @@ pub mod view {
 }
 
 pub use view::{
-    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, ShortcutRow, ShortcutsWindow, Texts,
+    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow,
+    PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, Texts,
 };
 
 use slint::{Color, ComponentHandle};
@@ -122,6 +124,11 @@ pub fn apply_theme_to_menu(window: &MenuWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre flottante des raccourcis clavier.
 pub fn apply_theme_to_shortcuts(window: &ShortcutsWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre Propriétés (lot T2).
+pub fn apply_theme_to_properties(window: &PropertiesWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 

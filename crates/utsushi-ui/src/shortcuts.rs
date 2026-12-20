@@ -111,6 +111,8 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::PreviousFile
         | ActionId::OpenLocation
         | ActionId::CloseFile
+        | ActionId::Properties
+        | ActionId::CloseProperties
         | ActionId::TogglePlaylist
         | ActionId::ClosePlaylist
         | ActionId::PlaylistUp

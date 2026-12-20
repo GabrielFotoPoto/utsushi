@@ -877,3 +877,60 @@ msgstr "Next chapter"
 
 msgid "Chapitre précédent"
 msgstr "Previous chapter"
+
+msgid "Propriétés..."
+msgstr "Properties..."
+
+msgid "Propriétés"
+msgstr "Properties"
+
+msgid "Fichier"
+msgstr "File"
+
+msgid "Taille"
+msgstr "Size"
+
+msgid "Conteneur"
+msgstr "Container"
+
+msgid "Durée"
+msgstr "Duration"
+
+msgid "Vidéo"
+msgstr "Video"
+
+msgid "Pistes"
+msgstr "Tracks"
+
+msgid "Sous-titres"
+msgstr "Subtitles"
+
+msgid "Autre"
+msgstr "Other"
+
+msgid "Canaux"
+msgstr "Channels"
+
+msgid "Fréquence"
+msgstr "Sample rate"
+
+msgid "par défaut"
+msgstr "default"
+
+msgid "Chapitres"
+msgstr "Chapters"
+
+msgid "Copier"
+msgstr "Copy"
+
+msgid "Copié"
+msgstr "Copied"
+
+msgid "Copie impossible"
+msgstr "Copy failed"
+
+msgid "Propriétés du fichier"
+msgstr "File properties"
+
+msgid "Fermer les propriétés"
+msgstr "Close properties"
