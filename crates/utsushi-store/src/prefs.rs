@@ -93,6 +93,8 @@ pub struct Preferences {
     pub always_on_top: bool,
     /// Le lecteur s'ouvre en plein écran ; `--fullscreen` y mène aussi (C89).
     pub start_fullscreen: bool,
+    /// Aimantation aux bords des écrans et des autres fenêtres lors du déplacement.
+    pub magnetic_edges: bool,
     /// Position et taille retenues à la fermeture, sans case à cocher (D18) ; `None` : le système place la fenêtre.
     /// Le zoom n'est jamais retenu (C105).
     pub window: Option<WindowPlacement>,
@@ -110,6 +112,7 @@ impl Default for Preferences {
             private_mode: false,
             always_on_top: false,
             start_fullscreen: false,
+            magnetic_edges: true,
             window: None,
         }
     }
@@ -417,11 +420,12 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("private_mode", Value::Flag(b)) => prefs.private_mode = *b,
             ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
             ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
+            ("magnetic_edges", Value::Flag(b)) => prefs.magnetic_edges = *b,
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
                 "version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode"
-                | "always_on_top" | "start_fullscreen",
+                | "always_on_top" | "start_fullscreen" | "magnetic_edges",
                 _,
             ) => {
                 return Err(PrefsFault::OutOfRange);
@@ -470,7 +474,14 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          private_mode = {}\n\
          always_on_top = {}\n\
          start_fullscreen = {}\n\
+         magnetic_edges = {}\n\
          {window}",
-        prefs.resume, prefs.recents, prefs.volume, prefs.private_mode, prefs.always_on_top, prefs.start_fullscreen
+        prefs.resume,
+        prefs.recents,
+        prefs.volume,
+        prefs.private_mode,
+        prefs.always_on_top,
+        prefs.start_fullscreen,
+        prefs.magnetic_edges
     )
 }

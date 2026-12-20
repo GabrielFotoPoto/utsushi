@@ -259,6 +259,8 @@ pub enum KeyCode {
 /// Code Windows de la touche Maj, pour lire son état pendant un glissement (un modificateur, pas un raccourci) :
 /// la table reste le seul endroit qui nomme des touches.
 pub const SHIFT_CODE: i32 = 0x10;
+/// Code Windows de la touche Alt, pour suspendre temporairement l'aimantation pendant un déplacement.
+pub const ALT_CODE: i32 = 0x12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {

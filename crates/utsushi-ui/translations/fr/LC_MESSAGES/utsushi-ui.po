@@ -262,6 +262,9 @@ msgstr "Toujours au-dessus des autres fenêtres"
 msgid "Ouvrir en plein écran au démarrage"
 msgstr "Ouvrir en plein écran au démarrage"
 
+msgid "Bords magnétiques"
+msgstr "Bords magnétiques"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 
