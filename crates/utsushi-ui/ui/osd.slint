@@ -19,6 +19,7 @@ export component OsdWindow inherits Window {
     in property <string> kind;
     in property <int> requested;
     in property <int> amount: 0;
+    in property <string> detail;
 
     // Valeurs de la maquette : 12 px des bords de l'image, au plus 62 % de sa largeur, police 26 px pour un theme de
     // 16 px (donc plus grande avec le theme a contraste eleve).
@@ -27,7 +28,9 @@ export component OsdWindow inherits Window {
     property <length> pad-x: 16px;
     property <length> pad-y: 6px;
     property <float> max-width-ratio: 0.62;
-    property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested) : Texts.osd(root.kind, root.amount);
+    property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested)
+        : root.kind == "chapter" ? Texts.chapter(root.amount, root.requested, root.detail)
+        : Texts.osd(root.kind, root.amount);
 
     if root.text != "" : Rectangle {
         x: root.margin;

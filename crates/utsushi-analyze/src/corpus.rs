@@ -244,6 +244,16 @@ pub fn tkhd_v0_flags(flags: u32) -> Vec<u8> {
     boxed(b"tkhd", &p)
 }
 
+/// `tkhd` de version `version` (0 ou 1), activé, d'identifiant de piste `track_id` (champ `track_ID`).
+pub fn tkhd_with_track_id(version: u8, track_id: u32) -> Vec<u8> {
+    let (len, id_offset) = if version == 0 { (84, 12) } else { (96, 20) };
+    let mut p = vec![0u8; len];
+    p[0] = version;
+    p[3] = 1;
+    p[id_offset..id_offset + 4].copy_from_slice(&track_id.to_be_bytes());
+    boxed(b"tkhd", &p)
+}
+
 /// 1,0 en virgule fixe 16.16 (matrice d'affichage de `tkhd`).
 pub const ONE: i32 = 0x1_0000;
 /// Matrices d'affichage (a, b, u, c, d, v, x, y, w) : identité et rotations horaires d'un, deux et trois quarts de tour.

@@ -26,7 +26,9 @@ pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, 
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
-pub use model::{Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status};
+pub use model::{
+    CHAPTER_PREV_THRESHOLD_US, Chapter, Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status,
+};
 pub use playlist::{
     MAX_CONSECUTIVE_FAILURES, MAX_DISPLAY_NAME_CHARS, MAX_PLAYLIST_ENTRIES, PlaylistEntry, PlaylistState,
     PlaylistWindow, PlaylistWindowRow, WINDOW_HALF_SPAN, sanitize_display_name,
@@ -73,6 +75,26 @@ macro_rules! apply_theme_to {
         tokens.set_control_height(px(sizes.control_height));
         tokens.set_focus_width(px(sizes.focus_width));
     }};
+}
+
+/// Branche les calculs de la barre de position (temps visé, texte de la bulle de survol) à une fenêtre : le survol et
+/// le clic passent par les mêmes fonctions de `temps.rs`.
+macro_rules! wire_seek_time_to {
+    ($window:expr) => {{
+        let seek = $window.global::<view::SeekTime>();
+        seek.on_target_at(temps::seek_target_seconds);
+        seek.on_label(|seconds| temps::seek_time_label(seconds).into());
+    }};
+}
+
+/// Branche le temps visé et la bulle de survol de la barre de position du lecteur.
+pub fn wire_seek_time_main(window: &MainWindow) {
+    wire_seek_time_to!(window);
+}
+
+/// Branche le temps visé et la bulle de survol de la barre du plein écran.
+pub fn wire_seek_time_bar(window: &BarWindow) {
+    wire_seek_time_to!(window);
 }
 
 /// Applique `theme` à la fenêtre du lecteur.

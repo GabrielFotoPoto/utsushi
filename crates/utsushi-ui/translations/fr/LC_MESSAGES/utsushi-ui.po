@@ -97,6 +97,12 @@ msgstr "Volume {} %"
 msgid "Muet"
 msgstr "Muet"
 
+msgid "Chap. {}/{}"
+msgstr "Chap. {}/{}"
+
+msgid "Chap. {}/{} : {}"
+msgstr "Chap. {}/{} : {}"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 

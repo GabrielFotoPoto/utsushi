@@ -112,6 +112,10 @@ export global Texts {
     public pure function limited(rate: int, requested: int) -> string {
         return @tr("" => "Vitesse réelle {}x ({}x demandée)", speed-number(rate), speed-number(requested));
     }
+    public pure function chapter(index: int, total: int, title: string) -> string {
+        if (title == "") { return @tr("" => "Chap. {}/{}", index, total); }
+        return @tr("" => "Chap. {}/{} : {}", index, total, title);
+    }
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "rate") { return speed(amount); }
         if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
