@@ -149,7 +149,7 @@ pub enum Event {
     Bitrate(Option<u32>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Started {
     pub serial: u32,
     pub duration_us: i64,
@@ -160,6 +160,8 @@ pub struct Started {
     pub matrix: Matrix,
     /// La matrice est une supposition (aucune dans le flux) : l'interface le signale (C5).
     pub matrix_guessed: bool,
+    /// Chapitres validés par la sonde (MP4 ou MKV, #76).
+    pub chapters: Vec<utsushi_ipc::ChapterInfo>,
 }
 
 pub struct Engine {
@@ -487,6 +489,7 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     /// Ratio d'affichage calculé une seule fois à l'import du pool.
     aspect: (u32, u32),
     /// État de l'horloge audio maître et de son repli sans saut.
+    chapters: Vec<utsushi_ipc::ChapterInfo>,
     audio_sync: AudioSyncState,
 }
 
@@ -768,6 +771,7 @@ impl Worker {
             matrix: None,
             sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
             aspect: (0, 0),
+            chapters: info.chapters.clone(),
             audio_sync: AudioSyncState::default(),
         }));
         Ok(())
@@ -1501,6 +1505,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 aspect: self.aspect,
                 matrix,
                 matrix_guessed,
+                chapters: self.chapters.clone(),
             }));
         }
     }
@@ -1711,8 +1716,8 @@ mod repli_de_vitesse_tests {
         // L'interface rend la vitesse appliquée et l'OSD dit « limited » avec la vitesse réelle et la demande.
         let effects = model.limited(*percent, *asked);
         assert_eq!(i64::from(model.rate), i64::from(run.pacer.rate_percent()), "affichée = appliquée");
-        let [Effect::Osd(message)] = effects[..] else { panic!("effets : {effects:?}") };
-        assert_eq!(message, OsdMessage::Limited { percent: *percent, requested: 400 });
+        let [Effect::Osd(ref message)] = effects[..] else { panic!("effets : {effects:?}") };
+        assert_eq!(*message, OsdMessage::Limited { percent: *percent, requested: 400 });
         assert_eq!((message.kind(), message.amount()), ("limited", *percent));
 
         // Après le repli, la lecture avance à la vitesse appliquée, à 5 % près, sans autre repli.
@@ -1965,6 +1970,7 @@ mod recyclage_fils_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -2121,6 +2127,7 @@ mod recyclage_fils_tests {
             aspect: (16, 9),
             matrix: Matrix::Bt709,
             matrix_guessed: false,
+            chapters: Vec::new(),
         });
         assert_eq!(
             *events.lock().expect("events"),
@@ -2325,6 +2332,7 @@ mod recyclage_fils_tests {
             matrix: None,
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -2957,6 +2965,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -3324,6 +3333,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -3521,6 +3531,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
@@ -3594,6 +3605,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };

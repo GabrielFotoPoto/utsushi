@@ -317,7 +317,7 @@ fn measure_confined_iter(
     let started_ev = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
     let open_dur = open_t0.elapsed();
     let started = match started_ev.last() {
-        Some(Event::Started(s)) => *s,
+        Some(Event::Started(s)) => s.clone(),
         other => panic!("lecture {label} (iter {iter}) non démarrée : {other:?}"),
     };
     assert_eq!((started.width, started.height), (640, 360));
