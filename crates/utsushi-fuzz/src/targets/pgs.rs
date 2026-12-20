@@ -2,7 +2,7 @@
 
 use crate::harness::Target;
 
-pub const PGS: Target = Target { name: "pgs", seeds: pgs_seeds, check: pgs_check };
+pub const PGS: Target = Target { name: "pgs", seeds: pgs_seeds, check: pgs_check, skeleton: true };
 
 fn pgs_seeds() -> Vec<Vec<u8>> {
     vec![Vec::new()]

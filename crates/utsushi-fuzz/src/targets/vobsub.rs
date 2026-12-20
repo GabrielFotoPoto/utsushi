@@ -2,7 +2,7 @@
 
 use crate::harness::Target;
 
-pub const VOBSUB: Target = Target { name: "vobsub", seeds: vobsub_seeds, check: vobsub_check };
+pub const VOBSUB: Target = Target { name: "vobsub", seeds: vobsub_seeds, check: vobsub_check, skeleton: true };
 
 fn vobsub_seeds() -> Vec<Vec<u8>> {
     vec![Vec::new()]

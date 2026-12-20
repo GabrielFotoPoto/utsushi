@@ -50,7 +50,7 @@ fn decode_bytes(bytes: &[u8]) -> String {
 }
 
 /// Decode une tranche UTF-16 (sans BOM) ; les unites non appairees et l'octet impair final deviennent U+FFFD.
-pub fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+pub(crate) fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let (chunks, remainder) = bytes.as_chunks::<2>();
     let mut out: String = char::decode_utf16(chunks.iter().map(|chunk| {
         if little_endian { u16::from_le_bytes([chunk[0], chunk[1]]) } else { u16::from_be_bytes([chunk[0], chunk[1]]) }
@@ -99,7 +99,7 @@ const CP1252_80_9F: [Option<char>; 32] = [
 ];
 
 /// Decode des octets selon la table Windows-1252 ; les positions non definies deviennent U+FFFD.
-pub fn decode_windows_1252(bytes: &[u8]) -> String {
+pub(crate) fn decode_windows_1252(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {
         let c = match byte {

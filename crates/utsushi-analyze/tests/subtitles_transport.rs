@@ -1,4 +1,4 @@
-//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v6 (trames, session
+//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v7 (trames, session
 //! de sous-titres) et la revalidation du principal sans rien perdre ; un fichier piégé reste borné de bout en bout.
 //! Données fictives `ZZ-TEST-*`.
 

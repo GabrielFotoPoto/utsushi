@@ -6,7 +6,7 @@ use utsushi_analyze::subtitles::cue::{Alignment, Color, Cue, CueLine, CueSpan};
 use utsushi_analyze::subtitles::image::{ImageCue, ImageError, MAX_PALETTE_ENTRIES, PalettedImage, Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::text::{MAX_TEXT_BYTES, TextError, decode_text, normalize_newlines, sanitize_segment};
 use utsushi_analyze::subtitles::transport::cue_messages;
-use utsushi_ipc::Message;
+use utsushi_ipc::{Message, encode_frame};
 
 fn utf16_bytes(text: &str, little_endian: bool) -> Vec<u8> {
     let mut out = if little_endian { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
@@ -75,7 +75,7 @@ fn given_cues_avec_et_sans_style_etendu_when_transportees_then_transmises_inchan
         }],
         alignment: Some(Alignment::TopCenter),
     };
-    let messages = cue_messages(&[sans, avec]);
+    let messages = cue_messages(&[sans.clone(), avec]);
     let [Message::SubtitleCues { last: true, cues }] = &messages[..] else {
         panic!("un seul lot attendu");
     };
@@ -86,6 +86,19 @@ fn given_cues_avec_et_sans_style_etendu_when_transportees_then_transmises_inchan
     assert_eq!((cues[1].start_ms, cues[1].end_ms), (3_000, 4_000));
     assert_eq!(cues[1].lines[0].spans[0].text, "ZZ-TEST-style");
     assert!(cues[1].lines[0].spans[0].italic && cues[1].lines[0].spans[0].underline);
+
+    // M7 : couleur et alignement ne sont pas transmis sur le fil IPC v7 (identite octet a octet).
+    let meme_sans_style = sans.clone();
+    let mut meme_avec_style = sans;
+    meme_avec_style.lines[0].spans[0].color = Some(Color { r: 255, g: 200, b: 0 });
+    meme_avec_style.alignment = Some(Alignment::TopCenter);
+    let mut fil_sans = Vec::new();
+    let mut fil_avec = Vec::new();
+    encode_frame(&cue_messages(&[meme_sans_style])[0], &mut fil_sans).expect("encodage sans style");
+    encode_frame(&cue_messages(&[meme_avec_style])[0], &mut fil_avec).expect("encodage avec style");
+    assert_eq!(fil_sans, fil_avec, "couleur et alignement ne doivent pas changer la trame IPC v7");
+    // Prefixe(4) + kind(1) + last(1) + count(2) + start(8) + end(8) + lines(1) + spans(1) + flags(1) + len(2) + text(14)
+    assert_eq!(fil_sans.len(), 4 + 1 + 1 + 2 + 8 + 8 + 1 + 1 + 1 + 2 + "ZZ-TEST-neutre".len());
 }
 
 #[test]

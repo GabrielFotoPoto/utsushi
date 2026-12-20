@@ -2,7 +2,7 @@
 
 use crate::harness::Target;
 
-pub const ASS: Target = Target { name: "ass", seeds: ass_seeds, check: ass_check };
+pub const ASS: Target = Target { name: "ass", seeds: ass_seeds, check: ass_check, skeleton: true };
 
 fn ass_seeds() -> Vec<Vec<u8>> {
     vec![Vec::new()]

@@ -21,7 +21,10 @@ use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
 use utsushi_audio::ac3::Ac3Decoder;
 use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
-use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
+use utsushi_ipc::{
+    Codec, ColorMatrix, Container, ErrorCode, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, SeekMode,
+    SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
@@ -61,16 +64,18 @@ pub const ALL: &[Target] = &[
     vobsub::VOBSUB,
 ];
 
-const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
-const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
-const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
-const DECODE_MP3: Target = Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check };
-const DECODE_AC3: Target = Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check };
-const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
-const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
-const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
-const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
-const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check };
+const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check, skeleton: false };
+const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check, skeleton: false };
+const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check, skeleton: false };
+const DECODE_MP3: Target =
+    Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check, skeleton: false };
+const DECODE_AC3: Target =
+    Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check, skeleton: false };
+const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
+const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
+const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
+const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
+const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -473,6 +478,37 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));
     }
+    // Cues de sous-titres (protocole v7, lot T.2a) : un lot courant et un lot final vide.
+    let cue = |start_ms: i64, end_ms: i64, texte: &str| SubtitleCue {
+        start_ms,
+        end_ms,
+        lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(texte)] }],
+    };
+    messages.push(Message::SubtitleCues {
+        last: false,
+        cues: vec![cue(0, 2_000, "Bonjour"), cue(2_000, 4_000, "Au revoir")],
+    });
+    messages.push(Message::SubtitleCues { last: true, cues: vec![] });
+    // Sonde avec drapeaux forced/SDH (protocole v7) : une piste de sous-titres forcés et une piste audio SDH.
+    let piste = |kind: TrackKind, track_id: u32, forced: bool, hearing_impaired: bool| TrackInfo {
+        kind,
+        language: Some(*b"fre"),
+        title: Title::sanitized("Piste"),
+        codec: Codec::Unknown,
+        channels: 0,
+        sample_rate: 0,
+        default: false,
+        track_id,
+        forced,
+        hearing_impaired,
+    };
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Mkv,
+        duration_ms: 120_000,
+        video: None,
+        tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
+        chapters: vec![],
+    }));
     messages
         .iter()
         .filter_map(|message| {
@@ -578,8 +614,11 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
+        let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
+        assert!(!srt.skeleton);
         for skeleton in ["webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
+            assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
             assert_eq!((target.check)(&[]), Ok(()));
         }

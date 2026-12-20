@@ -3,11 +3,11 @@
 use utsushi_analyze::subtitles::srt::{
     MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS, parse_srt,
 };
-use utsushi_analyze::subtitles::text::is_forbidden_char;
+use utsushi_ipc::subtitle::revalider_texte_cue;
 
 use crate::harness::Target;
 
-pub const SRT: Target = Target { name: "srt", seeds: srt_seeds, check: srt_check };
+pub const SRT: Target = Target { name: "srt", seeds: srt_seeds, check: srt_check, skeleton: false };
 
 fn srt_seeds() -> Vec<Vec<u8>> {
     vec![
@@ -43,8 +43,8 @@ pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
                 return Err("ligne SRT acceptee vide".to_owned());
             }
             text_bytes += text.len();
-            if text.chars().any(is_forbidden_char) {
-                return Err("texte SRT accepte avec controle ou surcharge BiDi".to_owned());
+            if revalider_texte_cue(&text) != text {
+                return Err("texte SRT accepte rejete par la revalidation IPC".to_owned());
             }
         }
         if text_bytes > MAX_CUE_TEXT_BYTES {

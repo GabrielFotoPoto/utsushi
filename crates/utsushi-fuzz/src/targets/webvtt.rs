@@ -2,7 +2,7 @@
 
 use crate::harness::Target;
 
-pub const WEBVTT: Target = Target { name: "webvtt", seeds: webvtt_seeds, check: webvtt_check };
+pub const WEBVTT: Target = Target { name: "webvtt", seeds: webvtt_seeds, check: webvtt_check, skeleton: true };
 
 fn webvtt_seeds() -> Vec<Vec<u8>> {
     vec![Vec::new()]

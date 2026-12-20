@@ -2,7 +2,7 @@
 
 use crate::harness::Target;
 
-pub const TX3G: Target = Target { name: "tx3g", seeds: tx3g_seeds, check: tx3g_check };
+pub const TX3G: Target = Target { name: "tx3g", seeds: tx3g_seeds, check: tx3g_check, skeleton: true };
 
 fn tx3g_seeds() -> Vec<Vec<u8>> {
     vec![Vec::new()]
