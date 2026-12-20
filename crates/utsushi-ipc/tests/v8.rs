@@ -275,7 +275,8 @@ fn given_image_messages_when_encoded_then_headers_fit_the_control_frame_and_chun
 fn given_hostile_image_headers_when_validated_then_they_are_refused() {
     let ok = header(1, 0, 1000, 100, 50, 16);
     assert!(Message::SubtitleImage(ok.clone()).validate().is_ok());
-    let mut cases = Vec::new();
+    let mut cases: Vec<(&str, SubtitleImageHeader)> = Vec::with_capacity(12);
+    assert!(cases.is_empty());
     cases.push(("grande", SubtitleImageHeader { width: 60_000, height: 60_000, data_len: 100, ..ok.clone() }));
     cases.push(("palette", SubtitleImageHeader { palette_len: 300, ..ok.clone() }));
     cases.push(("palette vide", SubtitleImageHeader { palette_len: 0, ..ok.clone() }));

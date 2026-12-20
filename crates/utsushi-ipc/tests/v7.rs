@@ -34,7 +34,7 @@ fn texte_de(cue: &SubtitleCue) -> String {
 
 #[test]
 fn given_la_version_courante_when_on_la_lit_then_c_est_la_7() {
-    assert!(PROTOCOL_VERSION >= 7);
+    const { assert!(PROTOCOL_VERSION >= 7) };
 }
 
 /// 6.3 GIVEN un fils en v6 ou un principal en v7 WHEN ils se rencontrent THEN refus de version propre, dans les deux sens.

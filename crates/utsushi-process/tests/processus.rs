@@ -255,17 +255,17 @@ fn hostile_frames_kill_the_child() {
     hostile_case("trailing", IpcError::TrailingBytes(Kind::Eos));
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
-    hostile_case("version", IpcError::UnsupportedVersion(6));
-    hostile_case("version-future", IpcError::UnsupportedVersion(8));
+    hostile_case("version", IpcError::UnsupportedVersion(7));
+    hostile_case("version-future", IpcError::UnsupportedVersion(9));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
-// C44. GIVEN un décodeur d'une autre livraison (version 6, ou 8) WHEN la poignée de main a lieu THEN la version est
+// C44. GIVEN un décodeur d'une autre livraison (version 7, ou 9) WHEN la poignée de main a lieu THEN la version est
 // refusée (`UnsupportedVersion`), le fils est arrêté, l'erreur est reconnue comme « composant incompatible » et le
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 6u16), ("version-future", 8)] {
+    for (kind, version) in [("version", 7u16), ("version-future", 9)] {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());
