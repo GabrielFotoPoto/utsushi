@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn given_overlong_or_invalid_codec_label_when_formatted_then_it_is_bounded_and_sanitized() {
         assert_eq!(format_codec_label("HEVC"), "HEVC");
-        assert_eq!(format_codec_label("PGS"), "PGS");
+        assert_eq!(format_codec_label("H.264"), "H.264");
         assert_eq!(format_codec_label(""), "-");
         assert_eq!(format_codec_label("   "), "-");
         assert_eq!(format_codec_label("\0\u{202E}\n\r"), "-");

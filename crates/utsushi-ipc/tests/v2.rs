@@ -21,7 +21,7 @@ fn refuse(msg: &Message, champ: &'static str) {
 /// WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
+    for version in [0u16, 1, 2, 3, 4, 5, 6, 8, u16::MAX] {
         for role in [1u8, 2, 3, 4] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");

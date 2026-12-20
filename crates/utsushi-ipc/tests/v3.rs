@@ -11,7 +11,7 @@ fn lire(octets: &[u8]) -> Result<Option<Message>, IpcError> {
 
 #[test]
 fn given_la_version_courante_when_on_la_lit_then_elle_est_au_moins_la_4() {
-    for version in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
+    for version in [0u16, 1, 2, 3, 4, 5, 6, 8, u16::MAX] {
         let frame = trame_brute(1, &charge_hello(version, 2));
         assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}");
     }

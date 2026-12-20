@@ -96,7 +96,6 @@ wire_enum! {
         Alac = 13,
         Ac3 = 14,
         Eac3 = 15,
-        Pgs = 16,
     }
 }
 

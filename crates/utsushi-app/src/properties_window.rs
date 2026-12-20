@@ -66,7 +66,6 @@ pub fn codec_label(codec: Codec) -> &'static str {
         Codec::Alac => "ALAC",
         Codec::Ac3 => "AC-3",
         Codec::Eac3 => "E-AC-3",
-        Codec::Pgs => "PGS",
     }
 }
 
@@ -433,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn given_hevc_video_and_pgs_subtitle_tracks_when_converted_then_codecs_are_hevc_and_pgs() {
+    fn given_hevc_video_and_unknown_subtitle_tracks_when_converted_then_codecs_are_hevc_and_dash() {
         let mut info = sample_probe(true);
         info.tracks.push(TrackInfo {
             kind: TrackKind::Video,
@@ -451,7 +450,7 @@ mod tests {
             kind: TrackKind::Subtitle,
             language: Some(*b"fra"),
             title: Title::default(),
-            codec: Codec::Pgs,
+            codec: Codec::Unknown,
             channels: 0,
             sample_rate: 0,
             default: false,
@@ -463,10 +462,9 @@ mod tests {
         assert_eq!(props.tracks[0].codec, "FLAC");
         assert_eq!(props.tracks[1].codec, "-");
         assert_eq!(props.tracks[2].codec, "HEVC");
-        assert_eq!(props.tracks[3].codec, "PGS");
+        assert_eq!(props.tracks[3].codec, "-");
         let text = props.format_clipboard_text(Language::French);
         assert!(text.contains("codec=HEVC"));
-        assert!(text.contains("codec=PGS"));
         assert!(text.contains("codec=-"));
     }
 }
