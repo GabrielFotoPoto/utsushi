@@ -26,7 +26,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
   "isomp4",
   "mp3",
 ] }
-utsushi-ipc = { version = "0.2.0-rc.4", path = "../utsushi-ipc" }
+utsushi-ipc = { version = "0.2.0", path = "../utsushi-ipc" }
 # AC-3 / E-AC-3 : fork miroir figé (aucune modification) de OxideAV, épinglé par révision complète (docs/LOT-AC3.md).
 oxideav-ac3 = { version = "0.0.13", git = "https://github.com/GabrielFotoPoto/oxideav-ac3", rev = "a1aee47e354975cd557a0d72517a567157a704ba" }
 oxideav-core = { version = "0.1.44", git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }
@@ -34,7 +34,7 @@ oxideav-core = { version = "0.1.44", git = "https://github.com/GabrielFotoPoto/o
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"
 rubato = "5.1.1"
-utsushi-process = { version = "0.2.0-rc.4", path = "../utsushi-process" }
+utsushi-process = { version = "0.2.0", path = "../utsushi-process" }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Media_MediaFoundation",
@@ -50,8 +50,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-audio = { path = ".", version = "0.2.0-rc.4", features = ["test-hooks"] }
-utsushi-ui = { version = "0.2.0-rc.4", path = "../utsushi-ui" }
+utsushi-audio = { path = ".", version = "0.2.0", features = ["test-hooks"] }
+utsushi-ui = { version = "0.2.0", path = "../utsushi-ui" }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
