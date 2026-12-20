@@ -998,12 +998,7 @@ impl App {
                     .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
                     .collect();
                 *self.playlist_paths.borrow_mut() = listing.files;
-                self.model.borrow_mut().playlist_mut().load(
-                    &listing.folder_name,
-                    names,
-                    listing.ignored,
-                    listing.truncated,
-                );
+                self.model.borrow_mut().load_playlist(&listing.folder_name, names, listing.ignored, listing.truncated);
                 self.open_playlist_index(0, true);
             }
             Err(error) => {
@@ -1811,6 +1806,10 @@ impl App {
         main.set_playlist_ignored(i32::try_from(pl.ignored_count()).unwrap_or(i32::MAX));
         main.set_playlist_truncated(pl.is_truncated());
         main.set_playlist_stopped_failures(pl.stopped_after_failures());
+        main.set_playlist_shuffle(pl.is_shuffled());
+        main.set_playlist_shuffle_position(
+            pl.shuffle_position().map_or(0, |pos| i32::try_from(pos + 1).unwrap_or(i32::MAX)),
+        );
         if pl.is_open() {
             let window = pl.window();
             main.set_playlist_hidden_before(i32::try_from(window.hidden_before).unwrap_or(i32::MAX));

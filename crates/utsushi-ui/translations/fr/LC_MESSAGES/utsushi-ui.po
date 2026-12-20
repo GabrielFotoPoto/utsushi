@@ -964,3 +964,18 @@ msgstr "piste non désignable"
 
 msgid "Piste audio suivante"
 msgstr "Piste audio suivante"
+
+msgid "Aléatoire"
+msgstr "Aléatoire"
+
+msgid "Lecture aléatoire de la liste"
+msgstr "Lecture aléatoire de la liste"
+
+msgid "Aléatoire : {} / {}"
+msgstr "Aléatoire : {} / {}"
+
+msgid "Ordre : Aléatoire"
+msgstr "Ordre : Aléatoire"
+
+msgid "Ordre : Séquentiel"
+msgstr "Ordre : Séquentiel"

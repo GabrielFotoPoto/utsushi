@@ -24,7 +24,10 @@ use utsushi_analyze::subtitles::srt::{
 };
 use utsushi_audio::ac3::Ac3Decoder;
 use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
-use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
+use utsushi_ipc::{
+    Codec, ColorMatrix, Container, ErrorCode, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, SeekMode,
+    SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
@@ -447,6 +450,37 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));
     }
+    // Cues de sous-titres (protocole v7, lot T.2a) : un lot courant et un lot final vide.
+    let cue = |start_ms: i64, end_ms: i64, texte: &str| SubtitleCue {
+        start_ms,
+        end_ms,
+        lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(texte)] }],
+    };
+    messages.push(Message::SubtitleCues {
+        last: false,
+        cues: vec![cue(0, 2_000, "Bonjour"), cue(2_000, 4_000, "Au revoir")],
+    });
+    messages.push(Message::SubtitleCues { last: true, cues: vec![] });
+    // Sonde avec drapeaux forced/SDH (protocole v7) : une piste de sous-titres forcés et une piste audio SDH.
+    let piste = |kind: TrackKind, track_id: u32, forced: bool, hearing_impaired: bool| TrackInfo {
+        kind,
+        language: Some(*b"fre"),
+        title: Title::sanitized("Piste"),
+        codec: Codec::Unknown,
+        channels: 0,
+        sample_rate: 0,
+        default: false,
+        track_id,
+        forced,
+        hearing_impaired,
+    };
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Mkv,
+        duration_ms: 120_000,
+        video: None,
+        tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
+        chapters: vec![],
+    }));
     messages
         .iter()
         .filter_map(|message| {

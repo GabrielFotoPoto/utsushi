@@ -56,7 +56,7 @@ pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
 /// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
 pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
 
-/// Bornes du transport des cues de sous-titres (contrat IPC v6, lot T.2a ; mêmes valeurs que l'analyseur SRT).
+/// Bornes du transport des cues de sous-titres (contrat IPC v7, lot T.2a ; mêmes valeurs que l'analyseur SRT).
 /// Lignes de texte d'une cue.
 pub const MAX_CUE_LINES: usize = 10;
 /// Fragments de style (gras, italique, souligné) d'une cue, toutes lignes confondues.

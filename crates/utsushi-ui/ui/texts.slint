@@ -126,6 +126,8 @@ export global Texts {
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
         if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
+        if (kind == "playlist-shuffle-on") { return @tr("" => "Ordre : Aléatoire"); }
+        if (kind == "playlist-shuffle-off") { return @tr("" => "Ordre : Séquentiel"); }
         return "";
     }
     // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
@@ -440,6 +442,7 @@ export global Texts {
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
         if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
         if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
+        if (kind == "toggle-playlist-shuffle") { return @tr("" => "Lecture aléatoire de la liste"); }
         if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
         if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }
         if (kind == "playlist-down") { return @tr("" => "Entrée suivante de la liste"); }
@@ -463,6 +466,8 @@ export global Texts {
     out property <string> playlist: @tr("" => "Liste");
     out property <string> playlist-title: @tr("" => "Liste de lecture");
     out property <string> playlist-close: @tr("" => "Fermer la liste de lecture");
+    out property <string> playlist-shuffle: @tr("" => "Aléatoire");
+    out property <string> playlist-shuffle-label: @tr("" => "Lecture aléatoire de la liste");
     out property <string> playlist-current: @tr("" => "En cours");
     out property <string> playlist-unreadable: @tr("" => "Illisible");
     out property <string> playlist-memory-only: @tr("" => "Rien n'est enregistré sur le disque.");
@@ -477,6 +482,10 @@ export global Texts {
 
     public pure function playlist-position(current: int, total: int) -> string {
         return @tr("" => "Entrée {} sur {}.", current, total);
+    }
+
+    public pure function playlist-shuffle-progress(pos: int, total: int) -> string {
+        return @tr("" => "Aléatoire : {} / {}", pos, total);
     }
 
     public pure function playlist-ignored(count: int) -> string {

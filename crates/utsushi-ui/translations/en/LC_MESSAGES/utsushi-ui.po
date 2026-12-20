@@ -964,3 +964,18 @@ msgstr "track cannot be selected"
 
 msgid "Piste audio suivante"
 msgstr "Next audio track"
+
+msgid "Aléatoire"
+msgstr "Shuffle"
+
+msgid "Lecture aléatoire de la liste"
+msgstr "Shuffle playlist"
+
+msgid "Aléatoire : {} / {}"
+msgstr "Shuffle: {} / {}"
+
+msgid "Ordre : Aléatoire"
+msgstr "Order: Shuffle"
+
+msgid "Ordre : Séquentiel"
+msgstr "Order: Sequential"
