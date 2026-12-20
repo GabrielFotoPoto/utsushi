@@ -70,10 +70,10 @@ Note : la reparation automatique refuse par securite les liens symboliques, jonc
 
 ## 5. Codecs, formats pris en charge et formats refuses
 
-- **Codecs fournis par le systeme** : les codecs H.264, HEVC et AAC sont fournis par le systeme Windows (HEVC : extension du Microsoft Store a installer soi-meme) ; Utsushi n'en embarque aucun.
-- **Decodage audio en Rust** : `symphonia` 0.6.1 (licence MPL-2.0) decode PCM, FLAC, Vorbis et MP3. Le decodage AAC (fourni par Windows) est limite a deux canaux (stereo).
-- **Formats pris en charge** : video H.264 (MP4, AVI, MOV, MKV) et HEVC (MOV, MKV, si l'extension HEVC Microsoft est installee) ; audio PCM, FLAC, Vorbis, MP3 et AAC stereo.
-- **Formats refuses avec message** (jamais de silence) : audio AC-3, E-AC-3, Opus, ALAC et AAC multicanal ; tout autre codec video (AV1, VP9, MPEG-2, VC-1, etc.).
+- **Codecs fournis par le systeme** : les codecs H.264, HEVC (8 bits et Main 10 4:2:0 SDR BT.709 en P010) et AAC-LC (mono, stereo et 5.1) sont fournis par le systeme Windows (HEVC : extension du Microsoft Store a installer soi-meme) ; Utsushi n'en embarque aucun.
+- **Decodage audio en Rust** : `symphonia` 0.6.1 (licence MPL-2.0) decode PCM, FLAC, Vorbis et MP3 (mono, stereo, 5.1 et 7.1) ; `oxideav-ac3` 0.0.13 et `oxideav-core` 0.1.44 (licence MIT, forks miroirs epingles) decodent AC-3 et E-AC-3 (Dolby Digital et Digital Plus, stereo, 5.1 et 7.1 ; coeur 5.1 pour Atmos) dans MKV et MP4. Les flux 5.1 et 7.1 sont ramenes en stereo par downmix ITU-R BS.775.
+- **Formats pris en charge** : video H.264 8 bits (MP4, AVI, MOV, MKV) et HEVC 8 bits ou Main 10 4:2:0 SDR (MOV, MKV, si l'extension HEVC Microsoft est installee) ; audio PCM, FLAC, Vorbis, MP3, AC-3, E-AC-3 (en conteneur MKV/MP4) et AAC-LC (mono, stereo, 5.1).
+- **Formats refuses avec message** (jamais de silence) : audio Opus, ALAC, AAC 7.1, AAC en PCE, HE-AAC multicanal, AC-3 brut hors conteneur et dispositions a 3, 4, 5 ou 7 canaux ; video MP4 HEVC, H.264 10 bits, HEVC 12 bits / 4:2:2 / 4:4:4, HDR10/BT.2020 et tout autre codec (AV1, VP9, MPEG-2, VC-1, etc.).
 
 L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique. Utsushi n'affirme aucune certification ni partenariat.
 
