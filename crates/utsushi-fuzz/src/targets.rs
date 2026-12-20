@@ -19,6 +19,9 @@ use utsushi_analyze::corpus_mkv::{
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
+use utsushi_analyze::subtitles::pgs::{
+    MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PALETTE_ENTRIES, PgsDecoder, parse_pgs_sup,
+};
 use utsushi_analyze::subtitles::srt::{
     MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS, parse_srt,
 };
@@ -32,7 +35,7 @@ use utsushi_store::recent::RecentList;
 use crate::harness::Target;
 
 pub const ALL: &[Target] =
-    &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, DECODE_AC3, IPC, PREFERENCES, RECENT, SPS, HVCC, SRT];
+    &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, DECODE_AC3, IPC, PREFERENCES, RECENT, SPS, HVCC, SRT, PGS];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
@@ -45,6 +48,7 @@ const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: rece
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check };
 const SRT: Target = Target { name: "srt", seeds: srt_seeds, check: srt_check };
+const PGS: Target = Target { name: "pgs", seeds: pgs_seeds, check: pgs_check };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -571,6 +575,77 @@ pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// --- Sous-titres PGS ------------------------------------------------------------------------------
+
+fn pgs_seeds() -> Vec<Vec<u8>> {
+    vec![
+        include_bytes!("../../../fuzz/seeds/pgs/01-two-epochs.sup").to_vec(),
+        include_bytes!("../../../fuzz/seeds/pgs/02-multi-object-crop.sup").to_vec(),
+        include_bytes!("../../../fuzz/seeds/pgs/03-hostile-dimensions.sup").to_vec(),
+        include_bytes!("../../../fuzz/seeds/pgs/04-hostile-rle.sup").to_vec(),
+        include_bytes!("../../../fuzz/seeds/pgs/05-invalid-palette.sup").to_vec(),
+        include_bytes!("../../../fuzz/seeds/pgs/06-truncated.sup").to_vec(),
+    ]
+}
+
+fn check_pgs_cues(cues: &[utsushi_analyze::subtitles::pgs::SubtitleImageCue]) -> Result<(), String> {
+    if cues.len() > MAX_IMAGE_CUES {
+        return Err("nombre de cues PGS accepte hors bornes".to_owned());
+    }
+    for cue in cues {
+        if cue.start_ms >= cue.end_ms || cue.end_ms > MAX_TIME_MS || cue.end_ms - cue.start_ms > MAX_CUE_DURATION_MS {
+            return Err("minutage PGS accepte hors bornes".to_owned());
+        }
+        if cue.width == 0
+            || cue.height == 0
+            || cue.width > MAX_IMAGE_DIM
+            || cue.height > MAX_IMAGE_DIM
+            || cue.canvas_width == 0
+            || cue.canvas_height == 0
+            || cue.canvas_width > MAX_IMAGE_DIM
+            || cue.canvas_height > MAX_IMAGE_DIM
+        {
+            return Err("dimensions PGS acceptees hors bornes".to_owned());
+        }
+        if usize::from(cue.width) * usize::from(cue.height) > MAX_IMAGE_PIXELS {
+            return Err("aire d'image PGS acceptee hors bornes".to_owned());
+        }
+        if cue.x.checked_add(cue.width).is_none_or(|end| end > cue.canvas_width)
+            || cue.y.checked_add(cue.height).is_none_or(|end| end > cue.canvas_height)
+        {
+            return Err("position d'image PGS hors canevas".to_owned());
+        }
+        if cue.palette.is_empty() || cue.palette.len() > MAX_PALETTE_ENTRIES {
+            return Err("taille de palette PGS hors bornes".to_owned());
+        }
+        if cue.pixels.len() != usize::from(cue.width) * usize::from(cue.height) {
+            return Err("taille du tampon de pixels PGS incoherente".to_owned());
+        }
+        for &[r, g, b, a] in &cue.palette {
+            if r > a || g > a || b > a {
+                return Err("entree de palette PGS non premultipliee".to_owned());
+            }
+        }
+        if cue.pixels.iter().any(|&px| usize::from(px) >= cue.palette.len()) {
+            return Err("pixel PGS referencant un index hors palette".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Une entree PGS (`.sup` ou bloc MKV brut) ne panique jamais et toute cue acceptee respecte les bornes.
+pub fn pgs_check(bytes: &[u8]) -> Result<(), String> {
+    if let Ok(cues) = parse_pgs_sup(bytes) {
+        check_pgs_cues(&cues)?;
+    }
+    let mut dec = PgsDecoder::new();
+    if dec.push_mkv_block(1_000, bytes).is_ok() {
+        let cues = dec.finish();
+        check_pgs_cues(&cues)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +674,7 @@ mod tests {
             assert_eq!(recent_check(input), Ok(()));
             assert_eq!(hvcc_check(input), Ok(()));
             assert_eq!(srt_check(input), Ok(()));
+            assert_eq!(pgs_check(input), Ok(()));
         }
     }
 
