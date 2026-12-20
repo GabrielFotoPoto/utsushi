@@ -19,16 +19,17 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetDesktopWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
 use utsushi_ui::actions::ALT_CODE;
 
 use crate::snap::{
-    Edges, Margins, MonitorArea, SnapContext, WindowCandidate, is_valid_target, shadow_margins, snap_rect,
-    visible_rect_or_fallback,
+    Edges, Margins, MonitorArea, SnapContext, WindowCandidate, is_valid_target, shadow_margins, should_refresh_margins,
+    snap_rect, visible_rect_or_fallback,
 };
 
 /// Identifiant de notre sous-classe, distinct de `sizing::SUBCLASS_ID` (0x0128).
@@ -37,7 +38,11 @@ const SUBCLASS_ID: usize = 0x0129;
 /// Borne superieure sur le nombre de fenetres cibles retenues dans un instantane.
 const MAX_TARGET_WINDOWS: usize = 256;
 
+/// Borne superieure sur le nombre de fenetres visitees lors d'un `EnumWindows` (temps borne).
+const MAX_VISITED_WINDOWS: usize = 2048;
+
 struct Snapshot {
+    window_dpi: u32,
     margins: Margins,
     monitors: Vec<MonitorArea>,
     targets: Vec<Edges>,
@@ -135,7 +140,19 @@ unsafe fn on_moving(hwnd: HWND, lparam: LPARAM) -> bool {
     // SAFETY : lecture de l'etat de Alt, sans effet de bord.
     let alt_held = unsafe { GetKeyState(ALT_CODE) } < 0;
     // SAFETY : fenetre vivante de ce processus ; 0 est traite comme 96 DPI par `snap`.
-    let fallback_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let current_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let needs_refresh = STATE.with(|cell| {
+        cell.borrow().snapshot.as_ref().is_some_and(|snapshot| should_refresh_margins(snapshot.window_dpi, current_dpi))
+    });
+    if needs_refresh {
+        let refreshed_margins = read_window_margins(hwnd);
+        STATE.with(|cell| {
+            if let Some(snapshot) = cell.borrow_mut().snapshot.as_mut() {
+                snapshot.margins = refreshed_margins;
+                snapshot.window_dpi = current_dpi;
+            }
+        });
+    }
     // SAFETY : voir la section Safety de la fonction.
     let rect = unsafe { &mut *proposed_ptr };
 
@@ -147,7 +164,7 @@ unsafe fn on_moving(hwnd: HWND, lparam: LPARAM) -> bool {
             fullscreen: state.fullscreen,
             alt_held,
             margins: snapshot.margins,
-            fallback_dpi,
+            fallback_dpi: current_dpi,
             monitors: &snapshot.monitors,
             targets: &snapshot.targets,
         };
@@ -162,18 +179,23 @@ unsafe fn on_moving(hwnd: HWND, lparam: LPARAM) -> bool {
     changed
 }
 
-fn capture_snapshot(hwnd: HWND) -> Snapshot {
+fn read_window_margins(hwnd: HWND) -> Margins {
     let mut win_rect = RECT::default();
     // SAFETY : `hwnd` est la fenetre principale vivante ; `win_rect` est local.
-    let margins = if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
         shadow_margins(rect_to_edges(win_rect), dwm_extended_frame_bounds(hwnd))
     } else {
         Margins::default()
-    };
+    }
+}
 
+fn capture_snapshot(hwnd: HWND) -> Snapshot {
+    // SAFETY : `hwnd` est la fenetre principale vivante de ce processus.
+    let window_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let margins = read_window_margins(hwnd);
     let monitors = collect_monitors();
     let targets = collect_target_windows(hwnd);
-    Snapshot { margins, monitors, targets }
+    Snapshot { window_dpi, margins, monitors, targets }
 }
 
 fn collect_monitors() -> Vec<MonitorArea> {
@@ -208,14 +230,20 @@ unsafe extern "system" fn enum_monitor_proc(hmon: HMONITOR, _hdc: HDC, _rect: *m
 
 struct WindowCollector {
     self_hwnd: HWND,
+    shell_hwnd: HWND,
+    desktop_hwnd: HWND,
     self_pid: u32,
+    visited: usize,
     targets: Vec<Edges>,
 }
 
 fn collect_target_windows(self_hwnd: HWND) -> Vec<Edges> {
-    // SAFETY : lecture du PID courant, sans effet de bord.
+    // SAFETY : lecture du PID courant et des poignees du bureau/shell, sans effet de bord.
     let self_pid = unsafe { GetCurrentProcessId() };
-    let mut collector = WindowCollector { self_hwnd, self_pid, targets: Vec::new() };
+    let shell_hwnd = unsafe { GetShellWindow() };
+    let desktop_hwnd = unsafe { GetDesktopWindow() };
+    let mut collector =
+        WindowCollector { self_hwnd, shell_hwnd, desktop_hwnd, self_pid, visited: 0, targets: Vec::new() };
     let param = LPARAM((&raw mut collector) as isize);
     // SAFETY : `EnumWindows` est synchrone ; `collector` vit pendant toute l'enumeration.
     let _ = unsafe { EnumWindows(Some(enum_window_proc), param) };
@@ -229,10 +257,17 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     // SAFETY : `lparam` pointe sur le `WindowCollector` local de `collect_target_windows`.
     let collector = unsafe { &mut *ptr };
-    if collector.targets.len() >= MAX_TARGET_WINDOWS {
+    if collector.visited >= MAX_VISITED_WINDOWS || collector.targets.len() >= MAX_TARGET_WINDOWS {
         return FALSE;
     }
+    collector.visited += 1;
+
     if hwnd == collector.self_hwnd {
+        return TRUE;
+    }
+    let shell_or_desktop = (!collector.shell_hwnd.0.is_null() && hwnd == collector.shell_hwnd)
+        || (!collector.desktop_hwnd.0.is_null() && hwnd == collector.desktop_hwnd);
+    if shell_or_desktop {
         return TRUE;
     }
     // SAFETY : lecture en lecture seule de la visibilite, de l'etat reduit, du style et du PID.
@@ -246,11 +281,16 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     let tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-    if tool_window {
+    let no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    let transparent = (ex_style & WS_EX_TRANSPARENT.0) != 0;
+    if tool_window || no_activate || transparent {
         return TRUE;
     }
     let mut pid = 0_u32;
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread_id == 0 || pid == 0 {
+        return TRUE;
+    }
     let same_pid = pid == collector.self_pid;
     if same_pid {
         return TRUE;
@@ -265,7 +305,17 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
     let visible_edges = visible_rect_or_fallback(rect_to_edges(win_rect), dwm_extended_frame_bounds(hwnd));
-    let candidate = WindowCandidate { visible, iconic, tool_window, cloaked, same_pid, rect: visible_edges };
+    let candidate = WindowCandidate {
+        visible,
+        iconic,
+        tool_window,
+        no_activate,
+        transparent,
+        shell_or_desktop,
+        cloaked,
+        same_pid,
+        rect: visible_edges,
+    };
     if is_valid_target(candidate) {
         collector.targets.push(visible_edges);
     }

@@ -32,6 +32,9 @@ pub struct WindowCandidate {
     pub visible: bool,
     pub iconic: bool,
     pub tool_window: bool,
+    pub no_activate: bool,
+    pub transparent: bool,
+    pub shell_or_desktop: bool,
     pub cloaked: bool,
     pub same_pid: bool,
     pub rect: Edges,
@@ -68,10 +71,18 @@ pub fn is_valid_target(candidate: WindowCandidate) -> bool {
     candidate.visible
         && !candidate.iconic
         && !candidate.tool_window
+        && !candidate.no_activate
+        && !candidate.transparent
+        && !candidate.shell_or_desktop
         && !candidate.cloaked
         && !candidate.same_pid
         && candidate.rect.2 > candidate.rect.0
         && candidate.rect.3 > candidate.rect.1
+}
+
+/// Indique si les marges d'ombre DWM doivent etre relues suite a un changement de DPI de la fenetre.
+pub fn should_refresh_margins(snapshot_dpi: u32, current_dpi: u32) -> bool {
+    current_dpi != 0 && current_dpi != snapshot_dpi
 }
 
 /// Rectangle visible d'une fenetre : `dwm_rect` s'il est disponible et non vide, sinon repli sur `window_rect`.
@@ -309,6 +320,9 @@ mod tests {
             visible: true,
             iconic: false,
             tool_window: false,
+            no_activate: false,
+            transparent: false,
+            shell_or_desktop: false,
             cloaked: false,
             same_pid: false,
             rect: (100, 100, 600, 500),
@@ -317,6 +331,9 @@ mod tests {
         assert!(!is_valid_target(WindowCandidate { visible: false, ..valid }), "invisible");
         assert!(!is_valid_target(WindowCandidate { iconic: true, ..valid }), "reduite");
         assert!(!is_valid_target(WindowCandidate { tool_window: true, ..valid }), "WS_EX_TOOLWINDOW");
+        assert!(!is_valid_target(WindowCandidate { no_activate: true, ..valid }), "WS_EX_NOACTIVATE");
+        assert!(!is_valid_target(WindowCandidate { transparent: true, ..valid }), "WS_EX_TRANSPARENT");
+        assert!(!is_valid_target(WindowCandidate { shell_or_desktop: true, ..valid }), "bureau / shell");
         assert!(!is_valid_target(WindowCandidate { cloaked: true, ..valid }), "cloaked");
         assert!(!is_valid_target(WindowCandidate { same_pid: true, ..valid }), "meme PID");
         assert!(!is_valid_target(WindowCandidate { rect: (100, 100, 100, 500), ..valid }), "largeur nulle");
@@ -339,5 +356,22 @@ mod tests {
         let ctx = base_ctx(&monitors, &targets);
         let proposed = (505, 600, 905, 900);
         assert_eq!(snap_rect(proposed, &ctx), proposed);
+    }
+
+    #[test]
+    fn given_dpi_change_during_drag_when_checked_then_margins_refresh_and_snap_without_gap() {
+        assert!(!should_refresh_margins(96, 96), "meme DPI : pas de rafraichissement");
+        assert!(!should_refresh_margins(96, 0), "DPI inconnu (0) : pas de rafraichissement");
+        assert!(should_refresh_margins(96, 144), "passage 96 -> 144 DPI : rafraichir les marges DWM");
+
+        // Ecran 2 a 144 DPI (marges d'ombre passees de 7 px a 11 px).
+        let monitors = [monitor((1920, 0, 3840, 1040), 144)];
+        let refreshed_margins = shadow_margins((1909, 0, 2731, 611), Some((1920, 0, 2720, 600)));
+        assert_eq!(refreshed_margins, Margins { left: 11, top: 0, right: 11, bottom: 11 });
+
+        // Bord visible gauche a 1930 (10 px a droite de 1920, <= seuil 18 px) -> exterieur propose 1919.
+        let ctx = SnapContext { margins: refreshed_margins, fallback_dpi: 144, ..base_ctx(&monitors, &[]) };
+        let snapped = snap_rect((1919, 100, 2741, 711), &ctx);
+        assert_eq!(snapped, (1909, 100, 2731, 711), "visible gauche aligne exactement sur 1920");
     }
 }
