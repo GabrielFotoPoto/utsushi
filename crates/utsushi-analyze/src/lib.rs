@@ -32,6 +32,7 @@ pub mod corpus_mkv;
 pub mod corpus_mov;
 pub mod demux;
 pub mod demux_mov;
+pub mod demux_mov_text;
 pub mod demux_stream;
 mod error;
 mod isobmff;

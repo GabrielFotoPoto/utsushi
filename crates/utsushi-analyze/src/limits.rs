@@ -61,3 +61,12 @@ pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
 pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;
 
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.
+
+/// Echantillons d une piste de sous-titres MP4 lus au plus (ST.8).
+pub const MAX_TEXT_SAMPLES: usize = 50_000;
+
+/// Taille d un echantillon de sous-titres MP4 au plus, en octets (ST.8).
+pub const MAX_TEXT_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Total d octets d echantillons lus pour une piste de sous-titres MP4 (ST.8).
+pub const MAX_TEXT_TOTAL_BYTES: usize = 8 * 1024 * 1024;

@@ -184,19 +184,19 @@ impl DemuxPacket {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SampleIndex {
-    offset: u64,
-    size: u32,
-    pts_us: i64,
-    dts_us: i64,
-    keyframe: bool,
+pub(crate) struct SampleIndex {
+    pub(crate) offset: u64,
+    pub(crate) size: u32,
+    pub(crate) pts_us: i64,
+    pub(crate) dts_us: i64,
+    pub(crate) keyframe: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StscEntry {
-    first_chunk: u32,
-    samples_per_chunk: u32,
-    sample_description_index: u32,
+pub(crate) struct StscEntry {
+    pub(crate) first_chunk: u32,
+    pub(crate) samples_per_chunk: u32,
+    pub(crate) sample_description_index: u32,
 }
 
 enum TrackCandidate {
@@ -288,15 +288,15 @@ impl<R: Read + Seek> MovDemuxer<R> {
     }
 }
 
-struct Parser<R> {
-    reader: R,
-    file_len: u64,
-    boxes: u32,
-    mdat_ranges: Vec<(u64, u64)>,
+pub(crate) struct Parser<R> {
+    pub(crate) reader: R,
+    pub(crate) file_len: u64,
+    pub(crate) boxes: u32,
+    pub(crate) mdat_ranges: Vec<(u64, u64)>,
 }
 
 impl<R: Read + Seek> Parser<R> {
-    fn read_fixed<const N: usize>(&mut self, offset: u64) -> Result<[u8; N]> {
+    pub(crate) fn read_fixed<const N: usize>(&mut self, offset: u64) -> Result<[u8; N]> {
         let count = u64::try_from(N).map_err(|_| DemuxError::Truncated)?;
         let end = offset.checked_add(count).ok_or(DemuxError::Truncated)?;
         if end > self.file_len {
@@ -311,7 +311,12 @@ impl<R: Read + Seek> Parser<R> {
         Ok(buf)
     }
 
-    fn read_box_bytes(&mut self, header: &BoxHeader, max_bytes: usize, too_large: DemuxError) -> Result<Vec<u8>> {
+    pub(crate) fn read_box_bytes(
+        &mut self,
+        header: &BoxHeader,
+        max_bytes: usize,
+        too_large: DemuxError,
+    ) -> Result<Vec<u8>> {
         let len_u64 = header.payload_len();
         let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if len_u64 > max_u64 {
@@ -331,7 +336,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(buf)
     }
 
-    fn next_box(&mut self, pos: &mut u64, end: u64) -> Result<Option<BoxHeader>> {
+    pub(crate) fn next_box(&mut self, pos: &mut u64, end: u64) -> Result<Option<BoxHeader>> {
         if *pos >= end {
             return Ok(None);
         }
@@ -360,6 +365,13 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_file(&mut self) -> Result<(DemuxTrackInfo, Vec<SampleIndex>)> {
+        let moov = self.locate_moov()?;
+        self.check_container_depth(&moov)?;
+        self.parse_moov(&moov)
+    }
+
+    /// Vérifie `ftyp`, parcourt les boîtes de premier niveau (collecte les `mdat`) et renvoie `moov`.
+    pub(crate) fn locate_moov(&mut self) -> Result<BoxHeader> {
         let head8 = self.read_fixed::<8>(0)?;
         let mut head_fields = Fields(&head8);
         head_fields.skip(4).ok_or(DemuxError::Truncated)?;
@@ -394,13 +406,11 @@ impl<R: Read + Seek> Parser<R> {
             }
         }
 
-        let moov = moov.ok_or(DemuxError::MissingMoov)?;
-        self.check_container_depth(&moov)?;
-        self.parse_moov(&moov)
+        moov.ok_or(DemuxError::MissingMoov)
     }
 
     /// Vérifie de manière itérative qu'aucune boîte conteneur dans `moov` ne dépasse `MAX_BOX_DEPTH` (32).
-    fn check_container_depth(&mut self, root: &BoxHeader) -> Result<()> {
+    pub(crate) fn check_container_depth(&mut self, root: &BoxHeader) -> Result<()> {
         let mut stack: Vec<(u64, u64, usize)> = Vec::with_capacity(MAX_BOX_DEPTH);
         stack.push((root.payload_start, root.end, 1));
         while let Some((mut pos, end, depth)) = stack.pop() {
@@ -802,7 +812,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(Some((DemuxTrackInfo { codec, width, height, duration_us: 0, codec_private }, entry_count)))
     }
 
-    fn parse_stts(&mut self, stts: &BoxHeader) -> Result<Vec<(u32, u32)>> {
+    pub(crate) fn parse_stts(&mut self, stts: &BoxHeader) -> Result<Vec<(u32, u32)>> {
         let raw = self.read_box_bytes(stts, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
@@ -862,7 +872,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(out)
     }
 
-    fn parse_stsc(&mut self, stsc: &BoxHeader) -> Result<Vec<StscEntry>> {
+    pub(crate) fn parse_stsc(&mut self, stsc: &BoxHeader) -> Result<Vec<StscEntry>> {
         let raw = self.read_box_bytes(stsc, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
@@ -881,7 +891,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(out)
     }
 
-    fn parse_stsz(&mut self, stsz: &BoxHeader) -> Result<Vec<u32>> {
+    pub(crate) fn parse_stsz(&mut self, stsz: &BoxHeader) -> Result<Vec<u32>> {
         let raw = self.read_box_bytes(stsz, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
@@ -912,7 +922,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(out)
     }
 
-    fn parse_stco(&mut self, stco: &BoxHeader) -> Result<Vec<u64>> {
+    pub(crate) fn parse_stco(&mut self, stco: &BoxHeader) -> Result<Vec<u64>> {
         let raw = self.read_box_bytes(stco, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
@@ -928,7 +938,7 @@ impl<R: Read + Seek> Parser<R> {
         Ok(out)
     }
 
-    fn parse_co64(&mut self, co64: &BoxHeader) -> Result<Vec<u64>> {
+    pub(crate) fn parse_co64(&mut self, co64: &BoxHeader) -> Result<Vec<u64>> {
         let raw = self.read_box_bytes(co64, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
@@ -946,7 +956,7 @@ impl<R: Read + Seek> Parser<R> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_sample_index(
+pub(crate) fn build_sample_index(
     stsz: &[u32],
     stts: &[(u32, u32)],
     ctts: Option<&[(u32, i64)]>,
@@ -1118,7 +1128,7 @@ fn in_any_mdat(start: u64, end: u64, mdat_ranges: &[(u64, u64)]) -> bool {
     mdat_ranges.iter().any(|&(m_start, m_end)| start >= m_start && end <= m_end)
 }
 
-fn ticks_to_us(ticks: i128, timescale: i128) -> Result<i64> {
+pub(crate) fn ticks_to_us(ticks: i128, timescale: i128) -> Result<i64> {
     let scaled = ticks.checked_mul(1_000_000).ok_or(DemuxError::TimestampOutOfRange)?;
     let us_i128 = scaled.checked_div(timescale).ok_or(DemuxError::ZeroTimescale)?;
     let us = i64::try_from(us_i128).map_err(|_| DemuxError::TimestampOutOfRange)?;
@@ -1128,7 +1138,7 @@ fn ticks_to_us(ticks: i128, timescale: i128) -> Result<i64> {
     Ok(us)
 }
 
-fn only_once(seen: &mut bool) -> Result<()> {
+pub(crate) fn only_once(seen: &mut bool) -> Result<()> {
     if std::mem::replace(seen, true) { Err(DemuxError::DuplicateBox) } else { Ok(()) }
 }
 
