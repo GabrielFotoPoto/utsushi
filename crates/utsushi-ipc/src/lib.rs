@@ -17,6 +17,7 @@ pub mod hevc;
 pub mod limits;
 mod message;
 pub mod packet;
+mod readable;
 mod session;
 
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
@@ -25,6 +26,7 @@ pub use message::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
     ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
 };
+pub use readable::{Readability, Unreadable, audio_readability, is_supported_channel_count};
 pub use session::{Peer, Session, State, Verdict};
 
 /// Version du protocole annoncée dans la poignée de main. Une autre valeur, plus ancienne ou plus récente, est
