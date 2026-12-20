@@ -3,7 +3,7 @@
 //!   liste blanche), SNR de référence, rééchantillonnage `rubato`, sortie WASAPI (`cpal`) à 0 underrun et
 //!   CPU <= 5 % d'un cœur.
 //! - CS5 : refus typé (`UnsupportedFormat` ou `CorruptMedia`) avec message clair traduit FR/EN, jamais de silence,
-//!   pour AC-3, E-AC-3 (repoussés en S.2b par Q2), DTS, TrueHD, Opus, AAC 7.1 et FLAC tronqué/corrompu ;
+//!   pour DTS, TrueHD, Opus, AAC 7.1 et FLAC tronqué/corrompu (AC-3 et E-AC-3 sont décodés depuis le lot AC-3) ;
 //!   le principal reste utilisable.
 //! - CS6 : corpus de flux malformés soumis au fils confiné AppContainer D10 : 0 accès disque/réseau,
 //!   budget mémoire <= 32 Mo, 0 fuite de poignée côté principal.
@@ -365,8 +365,6 @@ fn cs5_refus_type_ac3_eac3_dts_truehd_opus_aac71_et_flac_corrompu() {
     let staged = StagedExe::stage_audio("cs5");
 
     let unsupported_cases = [
-        ("AC-3", &ac3, ErrorCode::UnsupportedAudioAc3),
-        ("E-AC-3", &eac3, ErrorCode::UnsupportedAudioAc3),
         ("DTS", &dts_raw, ErrorCode::UnsupportedAudio),
         ("TrueHD", &truehd_raw, ErrorCode::UnsupportedAudio),
         ("Opus", &opus, ErrorCode::UnsupportedAudio),
@@ -378,6 +376,13 @@ fn cs5_refus_type_ac3_eac3_dts_truehd_opus_aac71_et_flac_corrompu() {
             Err(Failure::Reported(code)) if code == expected_code => {}
             other => panic!("CS5 ({label}) : {expected_code:?} attendu, reçu {other:?}"),
         }
+    }
+
+    // AC-3 et E-AC-3 sont décodés depuis le lot AC-3 (oxideav-ac3) : plus de refus.
+    for (label, path) in [("AC-3", &ac3), ("E-AC-3", &eac3)] {
+        let ok = decode_via_confined_child(staged.path(), path)
+            .unwrap_or_else(|err| panic!("CS5 ({label}) : décodage attendu, reçu {err:?}"));
+        assert!(!ok.samples.is_empty(), "CS5 ({label}) : aucun échantillon");
     }
 
     match decode_via_confined_child(staged.path(), &flac_corrupt) {

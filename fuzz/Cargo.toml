@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_ac3"
+path = "fuzz_targets/decode_ac3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc"
 path = "fuzz_targets/ipc.rs"
 test = false
@@ -76,3 +83,14 @@ path = "fuzz_targets/hvcc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "srt"
+path = "fuzz_targets/srt.rs"
+test = false
+doc = false
+bench = false
+
+# oxideav-ac3 dépend de oxideav-core "0.1" (crates.io) : même révision du fork que l'espace de travail principal.
+[patch.crates-io]
+oxideav-core = { git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }

@@ -37,6 +37,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+O | ouvrir | toujours |
 | Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) | toujours |
 | Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
+| Clic droit, Menu, Maj+F10 | ouvrir le menu contextuel (`context-menu`, lot M.0) | toujours, y compris à l'accueil, pendant l'ouverture et sur une erreur |
 | Haut, Bas, Début, Fin | parcourir la liste de lecture sans changer la lecture | focus dans la liste |
 | Entrée | lire l'épisode focalisé dans la liste de lecture | focus dans la liste |
 | Échap | fermer le panneau de liste de lecture et rendre le focus à la fenêtre | panneau liste ouvert |
@@ -111,6 +112,15 @@ Langue source : le français. Tous les textes sont dans `ui/texts.slint` (`@tr("
 - **Identifiant sans traduction** : Slint affiche le texte source français, jamais un texte vide (vérifié, voir plus bas). Un genre d'erreur inconnu retombe sur l'erreur interne, un état inconnu sur « Erreur ».
 - **Ajouter un texte** : l'écrire dans `texts.slint`, ajouter le même `msgid` dans les deux `.po` ; les tests de `tests/traductions.rs` échouent sinon (texte sans traduction, traduction orpheline, `@tr` sans contexte vide, nombre de `{}` différent, texte français écrit en dur dans un `.slint`, texte d'erreur de `ErrorKind::texts` absent du catalogue).
 - Les textes de `ErrorKind::texts` (français) restent dans Rust pour `Display` et les journaux : un test les compare au catalogue.
+
+## Menu contextuel (lot M.0)
+
+Clic droit n'importe où dans la fenêtre du lecteur, touche Menu ou Maj+F10 : trois entrées, « Ouvrir un fichier... » (`open`), « Ouvrir un dossier... » (`open-folder`) et la case « Afficher la liste de lecture » (`toggle-playlist`, cochée quand le panneau est ouvert ; barrée avec « aucune liste : ouvrez un dossier » sans liste, atteignable au clavier, Entrée ne fait rien). Les touches affichées viennent de `ActionTable::inputs_of`, jamais d'un texte écrit à la main ; chaque entrée passe par `Model::perform`, donc aucun comportement d'ouverture n'est dupliqué.
+
+- **Contenu et clavier** : `crates/utsushi-ui/src/menu.rs` (`ContextMenu`, `MenuPress`, `MenuStep`), sans fenêtre : Haut, Bas (qui bouclent), Début, Fin, Entrée ou Espace, Échap ; Menu et Maj+F10 referment. Un clic ou Entrée ferme le menu **avant** l'action, donc avant un sélecteur modal.
+- **Fenêtre** : `crates/utsushi-ui/ui/menu.slint` et `crates/utsushi-app/src/menu_window.rs`. Le menu est une fenêtre possédée par le lecteur (voie A, `docs/SUPERPOSITION.md`) : la vidéo est une fenêtre fille au-dessus de la scène Slint, un menu dessiné dans la fenêtre du lecteur passerait derrière. Elle est créée sans activation par la fabrique commune, posée et montrée par Win32, puis prend le premier plan pour recevoir le clavier. Elle se pose au pointeur (bascule de l'autre côté si elle déborde) ou au centre de la zone vidéo ou de l'accueil (touche), toujours dans la zone de travail de l'écran. Cibles de `control-height` (44 px, 56 px en contraste élevé), couleurs du thème.
+- **Fermeture** : Échap, un choix, un clic ailleurs ou la perte du premier plan, un déplacement ou un redimensionnement du lecteur. Le clic gauche qui ferme le menu (au plus 400 ms après la perte du premier plan) ne déclenche ni pause ni plein écran.
+- Le clic droit est lu sur la fenêtre système (`WindowEvent::MouseInput`) et résolu par la table (`RightClick`) : il agit sur tout écran, sans la règle C40 des autres gestes.
 
 ## Souris (C40)
 

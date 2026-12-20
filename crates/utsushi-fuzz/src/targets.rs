@@ -17,6 +17,10 @@ use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
+use utsushi_analyze::subtitles::srt::{
+    MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS, parse_srt,
+};
+use utsushi_audio::ac3::Ac3Decoder;
 use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
@@ -25,17 +29,20 @@ use utsushi_store::recent::RecentList;
 
 use crate::harness::Target;
 
-pub const ALL: &[Target] = &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, IPC, PREFERENCES, RECENT, SPS, HVCC];
+pub const ALL: &[Target] =
+    &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, DECODE_AC3, IPC, PREFERENCES, RECENT, SPS, HVCC, SRT];
 
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
 const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
 const DECODE_MP3: Target = Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check };
+const DECODE_AC3: Target = Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check };
+const SRT: Target = Target { name: "srt", seeds: srt_seeds, check: srt_check };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -320,6 +327,70 @@ pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// --- AC-3 / E-AC-3 (oxideav-ac3 dans le fils confiné) -----------------------------------------------
+
+/// Format d'entrée : octet 0 (bit 0 = E-AC-3, bits 1 et 2 = fréquence du décodeur : 48, 44,1, 32 ou 24 kHz), puis des
+/// paquets `[longueur sur 2 octets, modulo 20 000, plus 1][octets]` (le dernier peut être tronqué). La longueur peut
+/// dépasser le plafond de 16 Kio de `Ac3Decoder`.
+const AC3_FUZZ_RATES: [u32; 4] = [48_000, 44_100, 32_000, 24_000];
+
+fn ac3_packet(header: [u8; 6], len: usize) -> Vec<u8> {
+    let mut packet = u16::try_from(len - 1).expect("longueur").to_be_bytes().to_vec();
+    let mut body = header.to_vec();
+    body.resize(len, 0);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+fn decode_ac3_seeds() -> Vec<Vec<u8>> {
+    let eac3_48 = [0x0B, 0x77, 0x00, 0x00, 0x00, 0x80]; // fscod 48 kHz, bsid 16
+    let ac3_48 = [0x0B, 0x77, 0x00, 0x00, 0x00, 0x40]; // fscod 48 kHz, bsid 8
+    let eac3_441 = [0x0B, 0x77, 0x00, 0x00, 0x40, 0x80]; // fscod 44,1 kHz
+    let eac3_24 = [0x0B, 0x77, 0x00, 0x00, 0xC0, 0x80]; // fscod 3, fscod2 0 : 24 kHz
+    let join = |flags: u8, parts: Vec<Vec<u8>>| {
+        let mut all = vec![flags];
+        parts.into_iter().for_each(|p| all.extend(p));
+        all
+    };
+    vec![
+        join(1, vec![ac3_packet(eac3_48, 1025), ac3_packet(eac3_48, 1025)]),
+        join(0, vec![ac3_packet(ac3_48, 769), ac3_packet(ac3_48, 769)]),
+        join(1, vec![ac3_packet(eac3_48, 513), ac3_packet(eac3_441, 513)]),
+        join(1, vec![ac3_packet(eac3_48, 16 * 1024)]),
+        join(1, vec![ac3_packet(eac3_48, 17_000)]),
+        join(1 | (1 << 1), vec![ac3_packet(eac3_441, 1025), ac3_packet(eac3_441, 1025)]),
+        join(1 | (3 << 1), vec![ac3_packet(eac3_24, 1025), ac3_packet(eac3_24, 1025)]),
+        vec![1],
+    ]
+}
+
+pub fn decode_ac3_check(bytes: &[u8]) -> Result<(), String> {
+    use utsushi_audio::ac3::{Ac3Error, MAX_AC3_PACKET_BYTES};
+    let Some((&flags, mut rest)) = bytes.split_first() else { return Ok(()) };
+    let rate = AC3_FUZZ_RATES[usize::from(flags >> 1) & 3];
+    let Ok(mut decoder) = Ac3Decoder::new(flags & 1 == 1, rate, 6) else { return Ok(()) };
+    let mut out = Vec::new();
+    while rest.len() >= 2 {
+        let wanted = usize::from(u16::from_be_bytes([rest[0], rest[1]])) % 20_000 + 1;
+        let tail = &rest[2..];
+        let (packet, next) = tail.split_at(wanted.min(tail.len()));
+        rest = next;
+        out.clear();
+        let result = decoder.decode_packet(packet, &mut out);
+        if packet.len() > MAX_AC3_PACKET_BYTES && result != Err(Ac3Error::Fatal(ErrorCode::LimitExceeded)) {
+            return Err(format!("paquet de {} octets non refusé : {result:?}", packet.len()));
+        }
+        if out.iter().any(|s| !s.is_finite()) {
+            return Err("échantillon non fini émis par decode_ac3".to_string());
+        }
+        let channels = usize::from(decoder.channels().unwrap_or(1));
+        if !out.len().is_multiple_of(channels) {
+            return Err(format!("{} échantillons pour {channels} canaux", out.len()));
+        }
+    }
+    Ok(())
+}
+
 // --- Trames IPC (principal et fils) ----------------------------------------------------------------
 
 fn ipc_seeds() -> Vec<Vec<u8>> {
@@ -416,6 +487,67 @@ pub fn recent_check(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+// --- Sous-titres SRT ------------------------------------------------------------------------------
+
+fn srt_seeds() -> Vec<Vec<u8>> {
+    vec![
+        include_bytes!("../../../fuzz/seeds/srt/01-valid.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/02-bom-utf8.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/03-utf16le.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/04-cp1252.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/05-hostile.srt").to_vec(),
+        include_bytes!("../../../fuzz/seeds/srt/06-utf16-invalide.srt").to_vec(),
+    ]
+}
+
+/// Une entree SRT acceptee reste dans les bornes, sans controle, surcharge BiDi ni balise executable.
+pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
+    let Ok(cues) = parse_srt(bytes) else { return Ok(()) };
+    if cues.is_empty() || cues.len() > MAX_CUES {
+        return Err("nombre de cues SRT accepte hors bornes".to_owned());
+    }
+    for cue in &cues {
+        if cue.start_ms >= cue.end_ms || cue.end_ms > MAX_TIME_MS || cue.end_ms - cue.start_ms > MAX_CUE_DURATION_MS {
+            return Err("minutage SRT accepte hors bornes".to_owned());
+        }
+        if cue.lines.is_empty() || cue.lines.len() > MAX_CUE_LINES {
+            return Err("lignes d'une cue SRT acceptee hors bornes".to_owned());
+        }
+        let mut text_bytes = 0usize;
+        for line in &cue.lines {
+            if line.spans.is_empty() {
+                return Err("ligne SRT acceptee sans texte".to_owned());
+            }
+            let text = line.plain_text();
+            if text.is_empty() {
+                return Err("ligne SRT acceptee vide".to_owned());
+            }
+            text_bytes += text.len();
+            if text.chars().any(|c| {
+                (c as u32) <= 0x1F
+                    || (0x7F..=0x9F).contains(&(c as u32))
+                    || (0x200B..=0x200D).contains(&(c as u32))
+                    || (0x2028..=0x2029).contains(&(c as u32))
+                    || (0x202A..=0x202E).contains(&(c as u32))
+                    || (0x2061..=0x2064).contains(&(c as u32))
+                    || (0x2066..=0x2069).contains(&(c as u32))
+                    || c == '\u{2060}'
+                    || (0xE0000..=0xE007F).contains(&(c as u32))
+                    || c == '\u{180E}'
+                    || c == '\u{3164}'
+                    || c == '\u{FFA0}'
+                    || c == '\u{FEFF}'
+            }) {
+                return Err("texte SRT accepte avec controle ou surcharge BiDi".to_owned());
+            }
+        }
+        if text_bytes > MAX_CUE_TEXT_BYTES {
+            return Err("texte d'une cue SRT acceptee hors bornes".to_owned());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,10 +570,12 @@ mod tests {
             assert_eq!(demux_mov_check(input), Ok(()));
             assert_eq!(demux_mkv_check(input), Ok(()));
             assert_eq!(decode_mp3_check(input), Ok(()));
+            assert_eq!(decode_ac3_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));
             assert_eq!(recent_check(input), Ok(()));
             assert_eq!(hvcc_check(input), Ok(()));
+            assert_eq!(srt_check(input), Ok(()));
         }
     }
 
@@ -463,6 +597,29 @@ mod tests {
             ["01-valid.bin", "02-nested-id3.bin", "03-complex-id3.bin", "04-fake-headers.bin", "05-giant-id3.bin"];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
+        }
+    }
+
+    #[test]
+    fn given_graines_ac3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = decode_ac3_seeds();
+        let names = [
+            "01-eac3.bin",
+            "02-ac3.bin",
+            "03-changement-frequence.bin",
+            "04-paquet-maximal.bin",
+            "05-paquet-trop-gros.bin",
+            "06-eac3-44100.bin",
+            "07-eac3-24000.bin",
+            "08-minimal.bin",
+        ];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines AC-3 différent des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_ac3");
         for (name, expected) in names.iter().zip(seeds.iter()) {
             let path = dir.join(name);
             let actual = std::fs::read(&path)

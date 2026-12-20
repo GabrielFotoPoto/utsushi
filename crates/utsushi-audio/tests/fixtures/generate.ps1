@@ -61,6 +61,11 @@ try {
     Invoke-Ffmpeg @("-f", "lavfi", "-i", $Src51Short, "-map_metadata", "-1", "-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "8", (Join-Path $Dir "ZZ-TEST-51.flac"))
     $Src71Short = "aevalsrc=0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*90*t)|0.25*sin(2*PI*1100*t)|0.25*sin(2*PI*1300*t)|0.25*sin(2*PI*1700*t)|0.25*sin(2*PI*1900*t):s=48000:d=0.15:c=7.1"
     Invoke-Ffmpeg @("-f", "lavfi", "-i", $Src71Short, "-map_metadata", "-1", "-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "8", (Join-Path $Dir "ZZ-TEST-71.flac"))
+    # Lot AC-3 (tests/ac3_eac3.rs) : 5.1 avec sinus 440 Hz sur FL et 880 Hz sur FC, et stereo E-AC-3.
+    $SrcAc3 = "aevalsrc=0.5*sin(2*PI*440*t)|0|0.5*sin(2*PI*880*t)|0|0|0:s=48000:d=0.5:c=5.1"
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $SrcAc3, "-map_metadata", "-1", "-c:a", "ac3", "-b:a", "384k", (Join-Path $Dir "ZZ-TEST-lotac3-ac3-51.mkv"))
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", $SrcAc3, "-map_metadata", "-1", "-c:a", "eac3", "-b:a", "384k", (Join-Path $Dir "ZZ-TEST-lotac3-eac3-51.mkv"))
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)|0.25*sin(2*PI*880*t):s=48000:d=0.5:c=stereo", "-map_metadata", "-1", "-c:a", "eac3", "-b:a", "128k", (Join-Path $Dir "ZZ-TEST-lotac3-eac3-stereo.mkv"))
 }
 finally {
     if (Test-Path $TempWav) {

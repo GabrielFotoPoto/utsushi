@@ -31,7 +31,7 @@ use crate::factory::{self, Rect, WindowError, WindowSpec};
 
 /// Pose la fenêtre sur `rect` si elle n'y est pas déjà (ce que le système en dit, jamais une mémoire de la dernière
 /// pose : Slint peut avoir changé la taille depuis). Ni activation ni changement d'ordre Z.
-fn fit(hwnd: HWND, rect: Rect) {
+pub(crate) fn fit(hwnd: HWND, rect: Rect) {
     if rect_of(hwnd) == rect {
         return;
     }

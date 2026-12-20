@@ -330,6 +330,13 @@ export global Texts {
         return matrix-notice(matrix, lines) + " " + resume-notice(resume);
     }
 
+    // --- Menu contextuel (lot M.0) ---
+    out property <string> menu-title: @tr("" => "Menu contextuel");
+    out property <string> menu-open-file: @tr("" => "Ouvrir un fichier...");
+    out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
+    out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
+    out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
+
     // --- Liste de lecture d'un dossier (S.7 video, D20) ---
     out property <string> playlist: @tr("" => "Liste");
     out property <string> playlist-title: @tr("" => "Liste de lecture");

@@ -1,4 +1,4 @@
-//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3 + MFT AAC <= 2 ch).
+//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3, MFT AAC <= 2 ch, `oxideav-ac3` AC-3 / E-AC-3).
 //!
 //! Exécuté exclusivement dans le processus fils confiné AppContainer `utsushi.audio` (D10, 0 capacité).
 //! - Aucun accès par chemin : lit uniquement la poignée RO reçue dans `Open` (C14).
@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
+use crate::ac3::{Ac3Decoder, Ac3Error};
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
     CODEC_ID_OPUS, CODEC_ID_VORBIS,
@@ -20,7 +21,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use utsushi_ipc::ErrorCode;
 use utsushi_ipc::limits::{
     MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US, MIN_AUDIO_SAMPLE_RATE,
@@ -43,6 +44,7 @@ pub const STREAM_BLOCK_FRAMES: u32 = 960;
 
 enum Backend {
     Symphonia(Box<dyn AudioDecoder>),
+    Ac3(Ac3Decoder),
     #[cfg(windows)]
     MftAac(MftAacDecoder),
 }
@@ -51,11 +53,12 @@ enum Backend {
 pub struct AudioDecoderSession {
     format: Option<Box<dyn FormatReader>>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     backend: Backend,
     decoder_name: String,
     sample_rate: u32,
     channels: u8,
-    /// Trames d'amorçage restantes à écarter en début de flux (priming codec).
+    /// Trames à écarter en début de flux (amorçage codec ou échantillons avant la cible d'un saut).
     priming_remaining: u64,
     /// Tampon FIFO d'échantillons f32 entrelacés prêts à être découpés en blocs fixes.
     pending: VecDeque<f32>,
@@ -147,13 +150,11 @@ impl AudioDecoderSession {
 
         let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?;
         let track_id = track.id;
+        let time_base = track.time_base;
         let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
 
         let codec = params.codec;
         // Refus typé et explicite des codecs hors périmètre S.2 (CS5, Q2 : jamais de silence).
-        if codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3 {
-            return Err(ErrorCode::UnsupportedAudioAc3);
-        }
         if codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
             return Err(ErrorCode::UnsupportedAudio);
         }
@@ -162,7 +163,12 @@ impl AudioDecoderSession {
         if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
             return Err(ErrorCode::LimitExceeded);
         }
-        let channels_usize = if codec == CODEC_ID_AAC {
+        let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
+        let channels_usize = if is_ac3 {
+            // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
+            // conteneur (3, 5, 7, 8 ou absente) n'est pas retenue, ce nombre ne sert que de seuil de départ.
+            2
+        } else if codec == CODEC_ID_AAC {
             let asc = params.extra_data.as_deref().unwrap_or(&[]);
             let declared = params.channels.as_ref().map(|ch| ch.count());
             usize::from(aac_channels_for_decode(asc, declared)?)
@@ -201,6 +207,9 @@ impl AudioDecoderSession {
             {
                 return Err(ErrorCode::UnsupportedAudio);
             }
+        } else if is_ac3 {
+            let dec = Ac3Decoder::new(codec == CODEC_ID_EAC3, sample_rate, channels)?;
+            (Backend::Ac3(dec), "oxideav-ac3".to_string(), sample_rate, channels)
         } else {
             let dec = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -215,6 +224,7 @@ impl AudioDecoderSession {
         let mut session = Self {
             format: Some(format),
             track_id,
+            time_base,
             backend,
             decoder_name,
             sample_rate: actual_rate,
@@ -262,28 +272,68 @@ impl AudioDecoderSession {
 
     /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
     pub fn seek(&mut self, target_us: i64) -> Result<(), ErrorCode> {
-        let clamped = target_us.clamp(0, MAX_POSITION_US);
-        if self.eof {
+        let cible_initiale = target_us.clamp(0, MAX_POSITION_US);
+        if self.eof || self.reopen.is_some() {
             self.reopen_demuxer()?;
         }
-        let time = Time::try_new(clamped / 1_000_000, ((clamped % 1_000_000) * 1_000) as u32)
-            .ok_or(ErrorCode::LimitExceeded)?;
-        let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
-        let out_of_range = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
-            Ok(_) => false,
-            Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => true,
-            Err(_) => return Err(ErrorCode::CorruptMedia),
+        let cible_ns = i128::from(cible_initiale) * 1_000;
+        let mut cible = cible_initiale;
+        let mut atterrissage_ns = None;
+        let mut out_of_range = false;
+        for tentative in 0..16 {
+            let time = Time::try_new(cible / 1_000_000, ((cible % 1_000_000) * 1_000) as u32)
+                .ok_or(ErrorCode::LimitExceeded)?;
+            let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
+            let seeked = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
+                Ok(seeked) => seeked,
+                Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => {
+                    out_of_range = true;
+                    break;
+                }
+                Err(_) => return Err(ErrorCode::CorruptMedia),
+            };
+            let arrivee_ns = self.time_base.and_then(|tb| tb.calc_time(seeked.actual_ts)).map(|t| t.as_nanos());
+            atterrissage_ns = arrivee_ns;
+            if let Some(actual_ns) = arrivee_ns
+                && actual_ns > cible_ns
+                && cible > 0
+                && tentative + 1 < 16
+                && self.reopen.is_some()
+            {
+                let depassement_us = i64::try_from((actual_ns - cible_ns) / 1_000).unwrap_or(i64::MAX);
+                let pas = depassement_us.max(1_000_000);
+                cible = cible.saturating_sub(pas).max(0);
+                self.reopen_demuxer()?;
+                continue;
+            }
+            break;
+        }
+        let (epoch_start_us, frames_a_jeter) = match atterrissage_ns {
+            Some(actual_ns) if actual_ns <= cible_ns => {
+                let sr = i128::from(self.sample_rate);
+                let frames = ((cible_ns - actual_ns) * sr + 500_000_000) / 1_000_000_000;
+                let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+                let premier_ns = actual_ns + (i128::from(frames) * 1_000_000_000) / sr;
+                let premier_us = ((premier_ns + 500) / 1_000).clamp(0, i128::from(MAX_POSITION_US));
+                (premier_us as i64, frames)
+            }
+            Some(actual_ns) => {
+                let us = ((actual_ns + 500) / 1_000).clamp(0, i128::from(MAX_POSITION_US));
+                (us as i64, 0)
+            }
+            None => (cible_initiale, 0),
         };
         match &mut self.backend {
             Backend::Symphonia(dec) => dec.reset(),
+            Backend::Ac3(dec) => dec.reset(),
             #[cfg(windows)]
             Backend::MftAac(mft) => mft.reset()?,
         }
         self.pending.clear();
         self.emitted_frames = 0;
-        self.epoch_start_us = clamped;
+        self.epoch_start_us = epoch_start_us;
         self.eof = out_of_range;
-        self.priming_remaining = 0;
+        self.priming_remaining = frames_a_jeter;
         Ok(())
     }
 
@@ -303,6 +353,7 @@ impl AudioDecoderSession {
         if track.id != self.track_id {
             return Err(ErrorCode::CorruptMedia);
         }
+        self.time_base = track.time_base;
         self.format = Some(format);
         Ok(())
     }
@@ -341,7 +392,7 @@ impl AudioDecoderSession {
     }
 
     fn fill_until(&mut self, wanted_samples: usize) -> Result<(), ErrorCode> {
-        let ch = usize::from(self.channels);
+        let mut ch = usize::from(self.channels);
         let mut tmp = Vec::<f32>::new();
         let mut consecutive_errors = 0u32;
 
@@ -375,6 +426,25 @@ impl AudioDecoderSession {
                                 continue;
                             }
                             Err(_) => return Err(ErrorCode::CorruptMedia),
+                        },
+                        Backend::Ac3(dec) => match dec.decode_packet(&packet.data, &mut tmp) {
+                            Ok(()) => {
+                                consecutive_errors = 0;
+                                if let Some(actual) = dec.channels() {
+                                    self.channels = actual;
+                                    ch = usize::from(actual);
+                                }
+                            }
+                            Err(Ac3Error::Recoverable) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                    return Err(ErrorCode::CorruptMedia);
+                                }
+                                continue;
+                            }
+                            // Fréquence ou canaux changés en cours de flux : arrêt immédiat, jamais ignoré.
+                            Err(Ac3Error::StreamChanged) => return Err(ErrorCode::CorruptMedia),
+                            Err(Ac3Error::Fatal(code)) => return Err(code),
                         },
                         #[cfg(windows)]
                         Backend::MftAac(mft) => {

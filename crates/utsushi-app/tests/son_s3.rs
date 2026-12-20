@@ -24,7 +24,7 @@ use utsushi_app::audio::{
     last_audio_block_telemetry, reset_audio_block_telemetry,
 };
 use utsushi_process::{AppContainerProfile, Supervisor, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
-use utsushi_ui::{ErrorKind, UserError};
+use utsushi_ui::ErrorKind;
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -202,30 +202,23 @@ fn critere_1_given_aac_fixture_when_played_then_confined_audio_child_receives_bl
     );
 }
 
-/// Critère 2 : GIVEN une vraie vidéo H.264 avec piste AC-3 fictive (`ZZ-TEST-s3-h264-ac3.mkv`)
-/// WHEN on l'ouvre THEN le fil audio renvoie `UnsupportedAudioAc3` avec un message clair traduit, sans plantage.
+/// Critère 2 (lot AC-3) : GIVEN une vraie vidéo H.264 avec piste AC-3 fictive (`ZZ-TEST-s3-h264-ac3.mkv`)
+/// WHEN on l'ouvre THEN le fil audio la décode : aucune erreur remontée pendant la lecture, sans plantage.
 #[test]
-fn critere_2_given_ac3_fixture_when_opened_then_unsupported_audio_message_without_crash() {
+fn critere_2_given_ac3_fixture_when_opened_then_audio_is_decoded_without_error() {
     let _shared = handle_measure_lock().read().expect("verrou");
     let staged = StagedAudioExe::stage("c2-ac3");
     let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-ac3.mkv")).expect("ouverture fixture H.264+AC-3");
     let mut pipeline = AudioPipeline::spawn(supervisor(), staged.path.clone(), Timeouts::default(), 0, false)
         .expect("lancement utsushi-audio confiné");
 
-    let deadline = Instant::now() + WAIT;
-    let mut reported = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        match pipeline.poll(&file) {
-            Ok(()) => std::thread::sleep(Duration::from_millis(5)),
-            Err(kind) => {
-                reported = Some(kind);
-                break;
-            }
+        if let Err(kind) = pipeline.poll(&file) {
+            panic!("l'AC-3 doit être décodé, erreur remontée : {kind:?}");
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(reported, Some(ErrorKind::UnsupportedAudioAc3));
-    let err = UserError::new(ErrorKind::UnsupportedAudioAc3);
-    assert!(err.title().contains("non pris en charge"), "titre inattendu : {}", err.title());
     drop(pipeline);
     assert!(
         wait_no_process(&staged.file_name, Duration::from_secs(5)).expect("énumération des processus"),
