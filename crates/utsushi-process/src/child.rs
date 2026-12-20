@@ -631,7 +631,24 @@ impl Child {
     /// Premier `Open` : duplique la poignée de `file` dans le fils en lecture seule (C14), puis envoie
     /// l'`Open` avec sa valeur. Aucun chemin n'est transmis, ni dans la ligne de commande ni dans l'IPC.
     pub fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
-        self.open_inner(file, epoch, start_us, false)
+        self.open_inner(file, epoch, start_us, false, None)
+    }
+
+    /// Variante sans attente de [`Child::open_audio`] (utilisable sous barrière courte).
+    pub fn open_audio_nowait(
+        &mut self,
+        file: &File,
+        epoch: u32,
+        start_us: i64,
+        track_id: u32,
+    ) -> Result<(), SendError> {
+        self.open_inner(file, epoch, start_us, true, Some(track_id))
+    }
+
+    /// Comme [`Child::open`] pour le fils audio, en désignant la piste `track_id` du conteneur (`OpenAudio`, P.2b) :
+    /// le fils n'ouvre jamais la piste par défaut avant de pouvoir en choisir une autre.
+    pub fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
+        self.open_inner(file, epoch, start_us, false, Some(track_id))
     }
 
     /// Variante sans attente de [`Child::open`] (utilisable sous barriere courte) : ne fait que dupliquer
@@ -639,10 +656,17 @@ impl Child {
     /// independant avant la barriere via [`crate::reopen_read_only`]), et en cas d'echec d'envoi tue le fils
     /// avec `terminate(..., 0)` sans attendre sa fin.
     pub fn open_nowait(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
-        self.open_inner(file, epoch, start_us, true)
+        self.open_inner(file, epoch, start_us, true, None)
     }
 
-    fn open_inner(&mut self, file: &File, epoch: u32, start_us: i64, nowait: bool) -> Result<(), SendError> {
+    fn open_inner(
+        &mut self,
+        file: &File,
+        epoch: u32,
+        start_us: i64,
+        nowait: bool,
+        track_id: Option<u32>,
+    ) -> Result<(), SendError> {
         self.check_running()?;
         if self.remote_file.is_some() {
             return Err(SendError::Refused(IpcError::DifferentFile));
@@ -650,17 +674,22 @@ impl Child {
         // Tout refus prévisible se décide AVANT de dupliquer : une poignée dupliquée dans le fils n'est
         // jamais reprise, un refus suivi d'un nouvel essai en laisserait une de plus.
         let state = self.session.state();
-        if state != State::Idle {
-            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state }));
+        let kind = if track_id.is_some() { Kind::OpenAudio } else { Kind::Open };
+        if state != State::Idle || (track_id.is_some() && self.session.peer() != Peer::Audio) {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: kind, state }));
         }
-        Message::Open { epoch, file_handle: 1, start_us }.validate().map_err(SendError::Refused)?;
+        let build = |file_handle: u64| match track_id {
+            Some(track_id) => Message::OpenAudio { epoch, file_handle, start_us, track_id },
+            None => Message::Open { epoch, file_handle, start_us },
+        };
+        build(1).validate().map_err(SendError::Refused)?;
         let handle = if nowait {
             launch::duplicate_existing_read_only(file, &self.process)
         } else {
             launch::duplicate_read_only(file, &self.process)
         }
         .map_err(SendError::Handoff)?;
-        let msg = Message::Open { epoch, file_handle: handle, start_us };
+        let msg = build(handle);
         let sent = if nowait { self.send_nowait(msg) } else { self.send(msg) };
         if sent.is_ok() {
             self.remote_file = Some(handle);

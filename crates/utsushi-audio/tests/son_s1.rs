@@ -333,7 +333,7 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
         }
         other => panic!("StatsReply attendu, reçu {other:?}"),
     }
-    child.send(Message::SelectAudioTrack { epoch: 1, track_index: 0 }).expect("SelectAudioTrack");
+    child.send(Message::SelectAudioTrack { epoch: 1, track_id: 1 }).expect("SelectAudioTrack");
     reader.reset_pts();
     child.send(Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 100_000 }).expect("Seek");
 

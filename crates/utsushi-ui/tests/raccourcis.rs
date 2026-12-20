@@ -54,6 +54,14 @@ fn given_standard_table_when_shortcuts_built_then_every_bound_action_appears_onc
         g
     };
     assert_eq!(groups, ShortcutGroup::ALL);
+
+    // Les actions de chapitres (#76/#234) apparaissent bien dans NAVIGATION avec leurs touches lues dans la table.
+    let next_ch = entries.iter().find(|e| e.action == ActionId::NextChapter).expect("next-chapter présent");
+    assert_eq!(next_ch.group, ShortcutGroup::Navigation);
+    assert!(next_ch.keys.contains("PageDown") && next_ch.keys.contains("Alt+Right"), "{}", next_ch.keys);
+    let prev_ch = entries.iter().find(|e| e.action == ActionId::PreviousChapter).expect("previous-chapter présent");
+    assert_eq!(prev_ch.group, ShortcutGroup::Navigation);
+    assert!(prev_ch.keys.contains("PageUp") && prev_ch.keys.contains("Alt+Left"), "{}", prev_ch.keys);
 }
 
 #[test]

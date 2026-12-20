@@ -75,7 +75,8 @@ pub struct Session {
     audio_ring_bytes: u32,
     audio_channels: u8,
     /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
-    audio_pending: Vec<(u32, u32)>,
+    /// Blocs audio en attente de libération : (décalage, trames, canaux du format en vigueur à leur arrivée).
+    audio_pending: Vec<(u32, u32, u8)>,
 }
 
 impl Session {
@@ -112,6 +113,11 @@ impl Session {
         self.held.iter().flatten().count()
     }
 
+    /// Le fils auquel cette session parle.
+    pub fn peer(&self) -> Peer {
+        self.peer
+    }
+
     /// Nombre de blocs PCM audio actuellement en attente de `AudioBlockRelease`.
     pub fn audio_pending_count(&self) -> usize {
         self.audio_pending.len()
@@ -135,6 +141,8 @@ impl Session {
                 Ok(())
             }
             Message::Open { epoch, .. } => self.send_open(*epoch),
+            Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
+            Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
             Message::Seek { epoch, .. } => self.send_seek(*epoch),
             Message::Step { epoch } if self.peer == Peer::Decode => self.send_in_epoch(msg, *epoch),
             Message::Step { .. } => Err(self.out_of_sequence(msg)),
@@ -158,6 +166,7 @@ impl Session {
             | Message::Error { .. }
             | Message::StatsReply { .. }
             | Message::AudioRingInit(_)
+            | Message::AudioTrackReply { .. }
             | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
@@ -224,6 +233,19 @@ impl Session {
                 }
                 self.accept_audio_block(*offset_bytes, *frames)
             }
+            Message::AudioTrackReply { epoch, code, channels, .. }
+                if self.peer == Peer::Audio && self.is_streaming() =>
+            {
+                if self.is_stale(*epoch)? {
+                    return self.count_stale();
+                }
+                // Une bascule réussie change le format des blocs suivants : les bornes se calculent avec les
+                // nouveaux canaux ; les blocs déjà en vol gardent les leurs (voir `audio_pending`).
+                if code.is_none() {
+                    self.audio_channels = *channels;
+                }
+                Ok(Verdict::Deliver)
+            }
             Message::Eos { epoch } if self.is_streaming() => {
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
@@ -241,6 +263,7 @@ impl Session {
                 Ok(Verdict::Deliver)
             }
             Message::Open { .. }
+            | Message::OpenAudio { .. }
             | Message::FrameRelease { .. }
             | Message::Seek { .. }
             | Message::Step { .. }
@@ -367,11 +390,11 @@ impl Session {
         if self.state == State::EndOfStream {
             return Err(IpcError::OutOfSequence { message: Kind::AudioBlockReady, state: self.state });
         }
-        self.check_audio_block(offset_bytes, frames)?;
+        self.check_audio_block(offset_bytes, frames, self.audio_channels)?;
         if self.audio_pending.len() >= MAX_AUDIO_PENDING_BLOCKS {
             return Err(IpcError::AudioQueueFull);
         }
-        self.audio_pending.push((offset_bytes, frames));
+        self.audio_pending.push((offset_bytes, frames, self.audio_channels));
         Ok(Verdict::Deliver)
     }
 
@@ -383,16 +406,18 @@ impl Session {
         if epoch != current {
             return Err(IpcError::EpochMismatch { expected: current, got: epoch });
         }
-        self.check_audio_block(offset_bytes, frames)?;
-        let Some(pos) = self.audio_pending.iter().position(|&b| b == (offset_bytes, frames)) else {
+        let Some(pos) = self.audio_pending.iter().position(|&(o, f, _)| (o, f) == (offset_bytes, frames)) else {
             return Err(IpcError::AudioBlockNotPending { offset_bytes, frames });
         };
+        // Les bornes sont celles du format du bloc, pas du format courant (bascule de piste en cours).
+        let (_, _, channels) = self.audio_pending[pos];
+        self.check_audio_block(offset_bytes, frames, channels)?;
         self.audio_pending.remove(pos);
         Ok(())
     }
 
-    fn check_audio_block(&self, offset_bytes: u32, frames: u32) -> Result<(), IpcError> {
-        let bytes = u64::from(frames).checked_mul(u64::from(self.audio_channels)).and_then(|n| n.checked_mul(4));
+    fn check_audio_block(&self, offset_bytes: u32, frames: u32, channels: u8) -> Result<(), IpcError> {
+        let bytes = u64::from(frames).checked_mul(u64::from(channels)).and_then(|n| n.checked_mul(4));
         let end = bytes.and_then(|n| u64::from(offset_bytes).checked_add(n));
         match end {
             Some(end) if end <= u64::from(self.audio_ring_bytes) => Ok(()),

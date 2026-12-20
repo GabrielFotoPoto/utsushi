@@ -19,7 +19,7 @@ fn aller_retour(msg: &Message) -> Message {
 #[test]
 fn version_v4_sans_negociation() {
     // Une trame Hello annonçant la version 3 (ancienne) ou 5 (future) est refusée (CS2).
-    for bad_ver in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
+    for bad_ver in [0u16, 1, 2, 3, 4, 5, 7, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(1); // Kind::Hello
         frame.extend_from_slice(b"UTSU");
@@ -44,7 +44,7 @@ fn aller_retour_messages_audio_v4() {
         }),
         Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 },
         Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 },
-        Message::SelectAudioTrack { epoch: 1, track_index: 1 },
+        Message::SelectAudioTrack { epoch: 1, track_id: 2 },
         Message::Probe(ProbeInfo {
             container: Container::Flac,
             duration_ms: 120_000,
@@ -57,6 +57,7 @@ fn aller_retour_messages_audio_v4() {
                 channels: 6,
                 sample_rate: 48_000,
                 default: true,
+                track_id: 0,
             }],
             chapters: vec![],
         }),
@@ -105,6 +106,7 @@ fn cs2_bornes_audio_rejetees() {
             channels: 9,
             sample_rate: 48_000,
             default: false,
+            track_id: 0,
         }],
         chapters: vec![],
     };
@@ -122,16 +124,14 @@ fn cs2_bornes_audio_rejetees() {
             channels: 2,
             sample_rate: 4_000,
             default: false,
+            track_id: 0,
         }],
         chapters: vec![],
     };
     assert_eq!(Message::Probe(bad_track_sr).validate(), Err(IpcError::InvalidField("sample_rate")));
 
     // SelectAudioTrack hors MAX_TRACKS
-    assert_eq!(
-        Message::SelectAudioTrack { epoch: 1, track_index: MAX_TRACKS }.validate(),
-        Err(IpcError::InvalidField("track_index"))
-    );
+    assert_eq!(Message::SelectAudioTrack { epoch: 1, track_id: 0 }.validate(), Err(IpcError::InvalidField("track_id")));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn session_peer_audio_cycle_complet() {
         Ok(Verdict::Deliver)
     );
     s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }).unwrap();
-    s.send(&Message::SelectAudioTrack { epoch: 1, track_index: 0 }).unwrap();
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 1 }).unwrap();
     s.send(&Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 500_000 }).unwrap();
     // Message d'époque 1 périmé après seek
     assert_eq!(

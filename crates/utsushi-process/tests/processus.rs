@@ -255,16 +255,16 @@ fn hostile_frames_kill_the_child() {
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
     hostile_case("version", IpcError::UnsupportedVersion(4));
-    hostile_case("version-future", IpcError::UnsupportedVersion(6));
+    hostile_case("version-future", IpcError::UnsupportedVersion(7));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
-// C44. GIVEN un décodeur d'une autre livraison (version 4, ou 6) WHEN la poignée de main a lieu THEN la version est
+// C44. GIVEN un décodeur d'une autre livraison (version 4, ou 7) WHEN la poignée de main a lieu THEN la version est
 // refusée (`UnsupportedVersion`), le fils est arrêté, l'erreur est reconnue comme « composant incompatible » et le
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 4u16), ("version-future", 6)] {
+    for (kind, version) in [("version", 4u16), ("version-future", 7)] {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());
@@ -790,6 +790,23 @@ fn handle_count_reads_running_child_and_rejects_stopped_child() {
     assert!(count > 0, "un fils vivant tient au moins ses poignées standards ({count})");
     child.stop();
     assert!(child.handle_count().is_err(), "un fils arrêté ne renvoie plus de compte");
+}
+
+// GIVEN un fils qui n'est pas le fils audio WHEN `open_audio` est appelé THEN refus avant toute duplication : aucune
+// poignée de plus dans le fils.
+#[test]
+fn open_audio_on_a_non_audio_child_is_refused_without_duplicating_the_handle() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let before = child.handle_count().expect("poignées avant");
+    let file = File::open(std::env::current_exe().expect("exe")).expect("ouverture");
+    let result = child.open_audio(&file, 1, 0, 2);
+    assert!(
+        matches!(result, Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::OpenAudio, .. }))),
+        "{result:?}"
+    );
+    assert_eq!(child.handle_count().expect("poignées après"), before, "poignée dupliquée à tort");
+    child.stop();
 }
 
 // GIVEN un fichier ouvert sans partage (ReOpenFile echoue avec ERROR_SHARING_VIOLATION)

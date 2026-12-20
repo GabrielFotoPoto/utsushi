@@ -69,6 +69,23 @@ impl Status {
     }
 }
 
+/// Seuil pour « Chapitre précédent » (#76) : au-delà de 3 s dans le chapitre courant, revient au début de ce chapitre.
+pub const CHAPTER_PREV_THRESHOLD_US: i64 = 3_000_000;
+
+/// Chapitre d'un fichier vidéo transmis au modèle UI (#76) : temps de début en microsecondes et titre déjà assaini.
+/// `Debug` masque le texte du titre (donnée issue du fichier, règle C29).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub start_us: i64,
+    pub title: String,
+}
+
+impl std::fmt::Debug for Chapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter").field("start_us", &self.start_us).field("title_bytes", &self.title.len()).finish()
+    }
+}
+
 /// Ce que le programme doit faire en réponse à une action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -249,6 +266,8 @@ pub struct Model {
     muted: bool,
     /// Liste de lecture du dossier ouvert, en mémoire seulement (S.7 vidéo, D20).
     playlist: PlaylistState,
+    /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
+    chapters: Vec<Chapter>,
 }
 
 impl Model {
@@ -285,6 +304,7 @@ impl Model {
             volume: 100,
             muted: false,
             playlist: PlaylistState::new(),
+            chapters: Vec::new(),
         }
     }
 
@@ -292,6 +312,18 @@ impl Model {
 
     pub fn screen(&self) -> &Screen {
         &self.screen
+    }
+
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
+    /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
+    pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
+        chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
+        chapters.sort_by_key(|c| c.start_us);
+        chapters.dedup_by_key(|c| c.start_us);
+        self.chapters = chapters;
     }
 
     pub fn has_video(&self) -> bool {
@@ -655,6 +687,8 @@ impl Model {
             }
             ActionId::NextFile => self.on_video(Effect::NextFile),
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
+            ActionId::NextChapter => self.next_chapter(),
+            ActionId::PreviousChapter => self.previous_chapter(),
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
@@ -900,6 +934,7 @@ impl Model {
         self.marker_a_us = None;
         self.marker_b_us = None;
         self.marker_error = None;
+        self.chapters.clear();
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -1064,6 +1099,54 @@ impl Model {
             && let Some(message) = OsdMessage::skip(delta_us)
         {
             effects.push(Effect::Osd(message));
+        }
+        effects
+    }
+
+    /// Chapitre suivant (PageDown / Alt+Right, #76) : sans chapitre ou déjà au dernier, rien ne se passe.
+    fn next_chapter(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() || self.chapters.is_empty() {
+            return Vec::new();
+        }
+        let next = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        if next >= self.chapters.len() {
+            return Vec::new();
+        }
+        self.jump_to_chapter(next)
+    }
+
+    /// Chapitre précédent (PageUp / Alt+Left, #76) : au-delà de `CHAPTER_PREV_THRESHOLD_US` (3 s) dans le chapitre
+    /// courant, revient au début de ce chapitre ; sinon va au chapitre précédent (ou début du premier).
+    /// Avant le premier chapitre (`position_us < chapters[0].start_us`), ne fait rien (n'avance jamais).
+    fn previous_chapter(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() || self.chapters.is_empty() {
+            return Vec::new();
+        }
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        if after == 0 {
+            return Vec::new();
+        }
+        let cur = after - 1;
+        let cur_start = self.chapters[cur].start_us;
+        let target = if self.position_us >= cur_start.saturating_add(CHAPTER_PREV_THRESHOLD_US) {
+            cur
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.jump_to_chapter(target)
+    }
+
+    fn jump_to_chapter(&mut self, index: usize) -> Vec<Effect> {
+        let Some(chapter) = self.chapters.get(index) else {
+            return Vec::new();
+        };
+        let target_us = chapter.start_us;
+        let title = chapter.title.clone();
+        let total = u16::try_from(self.chapters.len()).unwrap_or(u16::MAX);
+        let display_index = u16::try_from(index + 1).unwrap_or(u16::MAX);
+        let mut effects = self.seek_to(target_us);
+        if !effects.is_empty() {
+            effects.push(Effect::Osd(OsdMessage::Chapter { index: display_index, total, title }));
         }
         effects
     }
@@ -1888,7 +1971,7 @@ mod tests {
     // --- 2.8 : retours à l'écran (C63) ---
 
     fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
-        effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+        effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(message.clone()) } else { None }).collect()
     }
 
     #[test]

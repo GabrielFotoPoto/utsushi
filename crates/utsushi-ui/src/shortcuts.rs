@@ -81,6 +81,8 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::ForwardMedium
         | ActionId::BackLong
         | ActionId::ForwardLong
+        | ActionId::NextChapter
+        | ActionId::PreviousChapter
         | ActionId::Start
         | ActionId::End
         | ActionId::GotoTime

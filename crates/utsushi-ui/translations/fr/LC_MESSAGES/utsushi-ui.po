@@ -97,6 +97,12 @@ msgstr "Volume {} %"
 msgid "Muet"
 msgstr "Muet"
 
+msgid "Chap. {}/{}"
+msgstr "Chap. {}/{}"
+
+msgid "Chap. {}/{} : {}"
+msgstr "Chap. {}/{} : {}"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 
@@ -255,6 +261,9 @@ msgstr "Toujours au-dessus des autres fenêtres"
 
 msgid "Ouvrir en plein écran au démarrage"
 msgstr "Ouvrir en plein écran au démarrage"
+
+msgid "Bords magnétiques"
+msgstr "Bords magnétiques"
 
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
@@ -614,6 +623,12 @@ msgstr "Le son s'est arrêté"
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 
+msgid "Une autre piste audio est lue"
+msgstr "Une autre piste audio est lue"
+
+msgid "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."
+msgstr "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."
+
 msgid "Ouvrir un dossier"
 msgstr "Ouvrir un dossier"
 
@@ -856,3 +871,9 @@ msgstr "Poser le repère A"
 
 msgid "Poser le repère B"
 msgstr "Poser le repère B"
+
+msgid "Chapitre suivant"
+msgstr "Chapitre suivant"
+
+msgid "Chapitre précédent"
+msgstr "Chapitre précédent"

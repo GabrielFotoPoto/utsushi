@@ -485,6 +485,10 @@ mod tests {
         let missing = folder.0.clone();
         drop(folder);
         assert_eq!(list_folder(&missing), Err(ListError::Unreadable));
+        assert_eq!(list_folder(Path::new("")), Err(ListError::Unreadable));
+        let file_folder = Folder::new("demo-fichier-comme-dossier");
+        let not_a_dir = file_folder.file("ZZ-TEST-pas-un-dossier.mp4");
+        assert_eq!(list_folder(&not_a_dir), Err(ListError::Unreadable));
         assert_eq!(ListError::Unreadable.kind(), ErrorKind::FolderUnreadable);
     }
 
@@ -515,6 +519,30 @@ mod tests {
     }
 
     #[test]
+    fn given_ignored_entries_filling_the_limit_when_listed_then_they_count_toward_the_limit() {
+        // Documente le comportement de #216 point 2 : la borne s'applique a toutes les entrees lues,
+        // y compris les sous-dossiers et fichiers ignores, sans dependre de l'ordre de read_dir.
+        let folder = Folder::new("demo-limite-ignores");
+        folder.file("ZZ-TEST-z-video.mkv");
+        for i in 1..=6 {
+            folder.file(&format!("ZZ-TEST-{i:02}.txt"));
+        }
+        fs::create_dir(folder.path("ZZ-TEST-sous-dossier")).expect("sous-dossier");
+        match list_folder_within(&folder.0, 4) {
+            Ok(listing) => {
+                assert!(listing.truncated);
+                assert!(listing.files.len() + listing.ignored <= 4);
+            }
+            Err(ListError::Empty { ignored }) => {
+                // Quand la borne est atteinte avant de voir une video, Empty est retourne sans drapeau truncated.
+                assert!(ignored <= 4);
+            }
+            Err(other) => panic!("resultat inattendu : {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "exige le privilege de lien symbolique ou le mode developpeur sous Windows"]
     fn given_a_symlink_file_in_folder_when_listed_then_symlink_is_excluded() {
         let folder = Folder::new("demo-symlink");
         let real = folder.file("DEMO-E01.mkv");
@@ -524,13 +552,61 @@ mod tests {
         let created = std::os::windows::fs::symlink_file(&target, &link);
         #[cfg(unix)]
         let created = std::os::unix::fs::symlink(&target, &link);
-        if created.is_err() {
-            // Sous Windows sans privilege de lien symbolique ni mode developpeur, on verifie au moins que
-            // le test ne casse pas sur un poste restreint ; le code filtre explicitement `kind.is_symlink()`.
-            return;
-        }
+        created.expect("creation du lien symbolique (lancer avec --ignored sur un poste autorise)");
         let listing = list_folder(&folder.0).expect("liste valide");
         assert_eq!(listing.files, vec![real], "le lien symbolique est exclu de la liste");
         assert_eq!(listing.ignored, 1, "seul DEMO-cible.txt est compte comme ignore");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_junction_to_another_folder_when_listed_then_junction_is_excluded() {
+        let folder = Folder::new("demo-jonction");
+        let target_folder = Folder::new("demo-jonction-cible");
+        let target_file = target_folder.file("ZZ-TEST-cache.mkv");
+        let real = folder.file("ZZ-TEST-E01.mkv");
+        let junction = folder.path("ZZ-TEST-E02.mkv");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_folder.0)
+            .output()
+            .expect("execution de mklink /J");
+        assert!(status.status.success(), "mklink /J a echoue : {}", String::from_utf8_lossy(&status.stderr));
+        let listing = list_folder(&folder.0).expect("liste valide");
+        assert_eq!(listing.files, vec![real], "la jonction est exclue meme avec une extension video");
+        assert_eq!(listing.ignored, 0, "la jonction n'est pas comptee comme fichier ignore");
+        drop(folder);
+        assert!(target_file.exists(), "la suppression du dossier de test ne doit pas supprimer la cible");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_non_utf8_file_name_when_checked_or_listed_then_it_is_refused_without_panic() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut units: Vec<u16> = "ZZ-TEST-".encode_utf16().collect();
+        units.push(0xD800); // surrogate isole invalide en UTF-8
+        let mut mp4_units = units.clone();
+        mp4_units.extend(".mp4".encode_utf16());
+        let mp4_name = OsString::from_wide(&mp4_units);
+        let mut txt_units = units;
+        txt_units.extend(".txt".encode_utf16());
+        let txt_name = OsString::from_wide(&txt_units);
+
+        // `formats::extract_clean_extension` exige un nom UTF-8 valide (`to_str()?`) : refus propre.
+        assert!(!is_playable_name(&mp4_name));
+        assert!(!is_playable_name(&txt_name));
+        assert!(same_name(&mp4_name, &mp4_name));
+
+        let folder = Folder::new("demo-non-utf8");
+        let real = folder.file("ZZ-TEST-ok.mp4");
+        let non_utf8_mp4 = folder.0.join(&mp4_name);
+        let non_utf8_txt = folder.0.join(&txt_name);
+        if fs::write(&non_utf8_mp4, b"").is_ok() && fs::write(&non_utf8_txt, b"").is_ok() {
+            let listing = list_folder(&folder.0).expect("liste valide");
+            assert_eq!(listing.files, vec![real], "les noms non UTF-8 sont exclus sans panique");
+            assert_eq!(listing.ignored, 2, "les deux fichiers non UTF-8 sont comptes comme ignores");
+        }
     }
 }

@@ -21,7 +21,7 @@ fn refuse(msg: &Message, champ: &'static str) {
 /// WHEN le principal la lit THEN `UnsupportedVersion` ; et dans l'autre sens.
 #[test]
 fn given_une_poignee_de_main_d_une_autre_version_when_lue_then_unsupported_version_dans_les_deux_sens() {
-    for version in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
+    for version in [0u16, 1, 2, 3, 4, 5, 7, u16::MAX] {
         for role in [1u8, 2, 3, 4] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "version {version}, rôle {role}");
@@ -86,7 +86,7 @@ fn sonde_forgee(pistes: u8, chapitres: u8, titre: &[u8]) -> Vec<u8> {
     for _ in 0..pistes {
         charge.extend_from_slice(&[2, b'f', b'r', b'a', titre.len() as u8]);
         charge.extend_from_slice(titre);
-        charge.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // codec, channels, sample_rate(4), default
+        charge.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // codec, channels, sample_rate(4), default, track_id(4)
     }
     charge.push(chapitres);
     for _ in 0..chapitres {
