@@ -715,3 +715,9 @@ msgstr "Show the playlist"
 
 msgid "aucune liste : ouvrez un dossier"
 msgstr "no playlist: open a folder"
+
+msgid "Une seule piste audio lisible"
+msgstr "One audio track only"
+
+msgid "Audio : {} ({}/{})"
+msgstr "Audio: {} ({}/{})"

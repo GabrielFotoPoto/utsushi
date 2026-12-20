@@ -116,6 +116,12 @@ impl Overlay {
 
     /// Le retour à montrer, ou rien. Le texte se compose dans la fenêtre (`Texts.osd`), dans la langue courante.
     pub fn set_message(&self, message: Option<OsdMessage>) {
+        self.set_message_labeled(message, "");
+    }
+
+    /// Comme [`Self::set_message`], avec l'intitulé brut d'une piste audio (lot M.1), déjà assaini.
+    pub fn set_message_labeled(&self, message: Option<OsdMessage>, label: &str) {
+        self.window.set_label(label.into());
         self.window.set_kind(message.map_or("", OsdMessage::kind).into());
         self.window.set_requested(match message {
             Some(OsdMessage::Limited { requested, .. }) => requested,

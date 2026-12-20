@@ -19,6 +19,8 @@ export component OsdWindow inherits Window {
     in property <string> kind;
     in property <int> requested;
     in property <int> amount: 0;
+    // Intitulé de la piste audio choisie (`audio-track`) : texte brut déjà assaini et tronqué, affiché tel quel.
+    in property <string> label;
 
     // Valeurs de la maquette : 12 px des bords de l'image, au plus 62 % de sa largeur, police 26 px pour un theme de
     // 16 px (donc plus grande avec le theme a contraste eleve).
@@ -27,7 +29,7 @@ export component OsdWindow inherits Window {
     property <length> pad-x: 16px;
     property <length> pad-y: 6px;
     property <float> max-width-ratio: 0.62;
-    property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested) : Texts.osd(root.kind, root.amount);
+    property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested) : root.kind == "audio-track" ? Texts.audio-track(root.label, root.amount) : Texts.osd(root.kind, root.amount);
 
     if root.text != "" : Rectangle {
         x: root.margin;

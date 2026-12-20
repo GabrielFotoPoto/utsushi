@@ -121,7 +121,12 @@ export global Texts {
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
+        if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
         return "";
+    }
+    // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini ; `amount` = rang x 1000 + total.
+    public pure function audio-track(label: string, amount: int) -> string {
+        return @tr("" => "Audio : {} ({}/{})", label, Math.floor(amount / 1000), Math.mod(amount, 1000));
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.
     out property <string> osd-unavailable: @tr("" => "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement.");

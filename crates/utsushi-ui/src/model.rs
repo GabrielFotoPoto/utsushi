@@ -123,6 +123,8 @@ pub enum Effect {
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
     OpenContextMenu,
+    /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
+    NextAudioTrack,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -644,6 +646,7 @@ impl Model {
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
+            ActionId::NextAudioTrack => self.on_video(Effect::NextAudioTrack),
             ActionId::ToggleMinimal => {
                 // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
                 if self.minimal {
@@ -1482,6 +1485,13 @@ mod tests {
         assert_eq!(effects, [Effect::SetFullscreen(false)]);
         assert_eq!((m.position_us(), m.duration_us()), (0, 0));
         assert_eq!(*m.screen(), Screen::Opening);
+    }
+
+    /// 4.6 : sans fichier ou sur une erreur affichée, l'action ne fait rien ; sur une vidéo, elle va au moteur.
+    #[test]
+    fn given_the_next_audio_track_action_when_performed_then_only_a_playing_video_forwards_it() {
+        assert!(model().perform(ActionId::NextAudioTrack).is_empty());
+        assert_eq!(playing_model().perform(ActionId::NextAudioTrack), [Effect::NextAudioTrack]);
     }
 
     #[test]

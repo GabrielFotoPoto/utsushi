@@ -75,11 +75,12 @@ pub struct AudioRetry<S> {
     remaining: VecDeque<AudioCandidate>,
     notice_due: bool,
     spawn: Spawner<S>,
+    last_rank: Option<usize>,
 }
 
 impl<S> AudioRetry<S> {
     pub fn new(remaining: VecDeque<AudioCandidate>, notice_due: bool, spawn: Spawner<S>) -> Self {
-        Self { remaining, notice_due, spawn }
+        Self { remaining, notice_due, spawn, last_rank: None }
     }
 
     /// Essaie les pistes restantes dans l'ordre jusqu'à ce qu'un fils démarre ; l'avis devient dû. `None` : plus rien
@@ -88,6 +89,7 @@ impl<S> AudioRetry<S> {
         while let Some(candidate) = self.remaining.pop_front() {
             if let Ok(audio) = (self.spawn)(AudioStart { track_id: candidate.track_id, start_us, paused, volume }) {
                 self.notice_due = true;
+                self.last_rank = Some(candidate.rank);
                 return Some(audio);
             }
         }
@@ -104,9 +106,136 @@ impl<S> AudioRetry<S> {
         self.notice_due = false;
     }
 
+    /// Rang de sonde de la dernière piste lancée par la bascule.
+    pub fn last_rank(&self) -> Option<usize> {
+        self.last_rank
+    }
+
     pub fn remaining(&self) -> usize {
         self.remaining.len()
     }
+}
+
+/// Une piste audio du fichier telle que le moteur la connaît pour la bascule (M.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackEntry {
+    /// Rang parmi toutes les pistes de la sonde (les candidats de R4 le désignent).
+    pub rank: usize,
+    pub track_id: Option<u32>,
+    /// Intitulé affichable : langue et titre assainis, texte brut, tronqué.
+    pub label: String,
+    /// Lisible selon la règle partagée ; passe à faux si le fils la refuse à l'exécution.
+    pub readable: bool,
+}
+
+impl AudioTrackEntry {
+    /// On ne peut choisir qu'une piste lisible et désignable (identifiant de conteneur connu).
+    pub fn selectable(&self) -> bool {
+        self.readable && self.track_id.is_some()
+    }
+}
+
+/// Où va « piste suivante ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextTrack {
+    /// Aucune autre piste lisible : rien ne change.
+    Single,
+    /// La piste d'index `index` (dans la liste des pistes audio).
+    To(usize),
+}
+
+/// Les pistes audio d'un fichier et celle qui joue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioTracks {
+    entries: Vec<AudioTrackEntry>,
+    active: Option<usize>,
+}
+
+/// Longueur maximale (en caractères) de l'intitulé montré à l'écran.
+const MAX_LABEL_CHARS: usize = 40;
+
+impl AudioTracks {
+    pub fn from_probe(tracks: &[TrackInfo]) -> Self {
+        let entries = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == TrackKind::Audio)
+            .map(|(rank, t)| AudioTrackEntry {
+                rank,
+                track_id: (t.track_id != 0).then_some(t.track_id),
+                label: audio_label(t),
+                readable: !matches!(audio_readability(t.codec, t.channels, t.sample_rate), Readability::Unreadable(_)),
+            })
+            .collect();
+        Self { entries, active: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[AudioTrackEntry] {
+        &self.entries
+    }
+
+    pub fn active(&self) -> Option<usize> {
+        self.active
+    }
+
+    /// La piste de rang de sonde `rank` joue.
+    pub fn set_active_rank(&mut self, rank: usize) {
+        self.active = self.entries.iter().position(|e| e.rank == rank);
+    }
+
+    /// La piste d'index `index` joue.
+    pub fn set_active(&mut self, index: usize) {
+        self.active = (index < self.entries.len()).then_some(index);
+    }
+
+    /// Le fils a refusé cette piste à l'exécution : elle ne sera plus proposée pour la suite du fichier (4.4).
+    pub fn mark_unreadable(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.readable = false;
+        }
+    }
+
+    /// La piste lisible suivante en cycle ; `Single` s'il n'y en a pas d'autre que celle qui joue.
+    pub fn next(&self) -> NextTrack {
+        let n = self.entries.len();
+        let start = self.active.map_or(0, |a| a + 1);
+        (0..n)
+            .map(|offset| (start + offset) % n.max(1))
+            .find(|&i| Some(i) != self.active && self.entries[i].selectable())
+            .map_or(NextTrack::Single, NextTrack::To)
+    }
+}
+
+/// Intitulé affichable : « langue - titre » (ou l'un des deux), sans caractère de contrôle ni de sens d'écriture,
+/// tronqué avec « ... ». Le titre est déjà assaini par le producteur (C47) : ceci est une seconde barrière.
+fn audio_label(track: &TrackInfo) -> String {
+    let language = track.language.map(|code| String::from_utf8_lossy(&code).into_owned());
+    let title = track.title.as_str().to_owned();
+    let raw = match (language, title.is_empty()) {
+        (Some(language), false) => format!("{language} - {title}"),
+        (Some(language), true) => language,
+        (None, false) => title,
+        (None, true) => String::from("-"),
+    };
+    let clean: String = raw.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
+    if clean.chars().count() > MAX_LABEL_CHARS {
+        let kept: String = clean.chars().take(MAX_LABEL_CHARS - 3).collect();
+        format!("{kept}...")
+    } else {
+        clean
+    }
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
@@ -212,6 +341,82 @@ mod tests {
         let plan = plan_audio(&[video, audio(Codec::Mp3, 2, false, 2)]);
         assert_eq!(ranks(&plan), [1]);
         assert!(!plan.default_skipped, "la piste par défaut est la première piste AUDIO");
+    }
+
+    fn tracks3() -> Vec<TrackInfo> {
+        vec![audio(Codec::Flac, 2, true, 2), audio(Codec::Opus, 2, false, 3), audio(Codec::Mp3, 2, false, 4)]
+    }
+
+    /// 4.1/4.2 GIVEN trois pistes dont la 2 est illisible WHEN piste suivante THEN 1 -> 3 -> 1, la 2 est sautée.
+    #[test]
+    fn given_an_unreadable_middle_track_when_cycling_then_it_is_skipped() {
+        let mut tracks = AudioTracks::from_probe(&tracks3());
+        tracks.set_active(0);
+        assert_eq!(tracks.next(), NextTrack::To(2));
+        tracks.set_active(2);
+        assert_eq!(tracks.next(), NextTrack::To(0));
+    }
+
+    /// 4.3 GIVEN une seule piste lisible WHEN piste suivante THEN rien ne change.
+    #[test]
+    fn given_a_single_readable_track_when_cycling_then_single() {
+        let mut tracks = AudioTracks::from_probe(&[audio(Codec::Flac, 2, true, 2), audio(Codec::Opus, 2, false, 3)]);
+        tracks.set_active(0);
+        assert_eq!(tracks.next(), NextTrack::Single);
+        let mut alone = AudioTracks::from_probe(&[audio(Codec::Flac, 2, true, 2)]);
+        alone.set_active(0);
+        assert_eq!(alone.next(), NextTrack::Single);
+        assert_eq!(AudioTracks::from_probe(&[]).next(), NextTrack::Single);
+    }
+
+    /// 4.4 GIVEN une piste refusée à l'exécution WHEN on la marque THEN elle n'est plus proposée.
+    #[test]
+    fn given_a_track_refused_at_runtime_when_marked_then_it_is_no_longer_offered() {
+        let mut tracks = AudioTracks::from_probe(&tracks3());
+        tracks.set_active(0);
+        tracks.mark_unreadable(2);
+        assert_eq!(tracks.next(), NextTrack::Single);
+        tracks.mark_unreadable(99);
+    }
+
+    /// Une piste sans identifiant de conteneur n'est pas désignable : elle n'est jamais proposée.
+    #[test]
+    fn given_a_track_without_container_id_when_cycling_then_it_is_not_selectable() {
+        let mut tracks = AudioTracks::from_probe(&[audio(Codec::Flac, 2, true, 2), audio(Codec::Mp3, 2, false, 0)]);
+        tracks.set_active(0);
+        assert_eq!(tracks.next(), NextTrack::Single);
+    }
+
+    /// 4.5 Hostile : titre avec U+202E et contrôles : texte brut sans caractère de contrôle ni de sens d'écriture,
+    /// tronqué à 40 caractères avec « ... ».
+    #[test]
+    fn given_a_hostile_title_when_labelled_then_it_is_clean_and_truncated() {
+        let mut track = audio(Codec::Flac, 2, true, 2);
+        track.language = Some(*b"fra");
+        let hostile = format!("\u{202E}{}\u{7}\u{200F}{}", "a".repeat(30), "b".repeat(30));
+        track.title = Title::sanitized(&hostile);
+        let label = AudioTracks::from_probe(&[track]).entries()[0].label.clone();
+        assert!(label.chars().count() <= 40, "{label}");
+        assert!(label.ends_with("..."), "{label}");
+        assert!(!label.chars().any(|c| c.is_control() || is_bidi_control(c)), "{label:?}");
+        assert!(label.starts_with("fra - "), "{label}");
+        // Sans langue ni titre : un tiret.
+        let mut bare = audio(Codec::Flac, 2, true, 2);
+        bare.language = None;
+        assert_eq!(AudioTracks::from_probe(&[bare]).entries()[0].label, "-");
+    }
+
+    /// Les pistes vidéo ne comptent pas, le rang de sonde est conservé.
+    #[test]
+    fn given_mixed_tracks_when_listed_then_only_audio_with_probe_ranks() {
+        let mut video = audio(Codec::H264, 0, false, 1);
+        video.kind = TrackKind::Video;
+        let mut tracks =
+            AudioTracks::from_probe(&[video, audio(Codec::Flac, 2, true, 2), audio(Codec::Mp3, 2, false, 3)]);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.entries().iter().map(|e| e.rank).collect::<Vec<_>>(), [1, 2]);
+        tracks.set_active_rank(2);
+        assert_eq!(tracks.active(), Some(1));
     }
 
     fn retry(candidates: &[(usize, u32)], fail_ids: &'static [u32]) -> AudioRetry<u32> {

@@ -27,6 +27,11 @@ pub enum OsdMessage {
     Volume { percent: i32 },
     /// Son coupé par la touche muet (2.13, #70).
     Muted,
+    /// Piste audio choisie, `index` sur `total` (rangs à partir de 1, lot M.1). L'intitulé de la piste, venu du fichier,
+    /// est assaini avant d'arriver ici et accompagne le retour hors de ce type (texte brut, jamais interprété).
+    AudioTrack { index: u8, total: u8 },
+    /// Une seule piste audio lisible : rien ne change (lot M.1).
+    SingleAudioTrack,
 }
 
 impl OsdMessage {
@@ -53,6 +58,8 @@ impl OsdMessage {
             OsdMessage::Debit { kbps: None } => "debit-unknown",
             Self::Volume { .. } => "volume",
             Self::Muted => "muted",
+            Self::AudioTrack { .. } => "audio-track",
+            Self::SingleAudioTrack => "audio-single",
         }
     }
 
@@ -63,7 +70,9 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => percent,
-            Self::Muted => 0,
+            Self::Muted | Self::SingleAudioTrack => 0,
+            // Rang et total dans un seul entier : rang x 1000 + total (les deux tiennent dans un octet).
+            Self::AudioTrack { index, total } => i32::from(index) * 1000 + i32::from(total),
         }
     }
 }
@@ -151,6 +160,16 @@ mod tests {
     fn given_a_known_bitrate_when_described_then_it_is_debit_in_kbps() {
         let message = OsdMessage::debit(Some(2_500_000));
         assert_eq!((message.kind(), message.amount()), ("debit", 2500));
+    }
+
+    #[test]
+    fn given_an_audio_track_choice_when_described_then_rank_and_total_are_packed_in_the_amount() {
+        let message = OsdMessage::AudioTrack { index: 2, total: 3 };
+        assert_eq!((message.kind(), message.amount()), ("audio-track", 2003));
+        let extreme = OsdMessage::AudioTrack { index: u8::MAX, total: u8::MAX };
+        assert_eq!(extreme.amount(), 255_255);
+        let single = OsdMessage::SingleAudioTrack;
+        assert_eq!((single.kind(), single.amount()), ("audio-single", 0));
     }
 
     #[test]

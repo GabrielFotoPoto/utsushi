@@ -715,3 +715,9 @@ msgstr "Afficher la liste de lecture"
 
 msgid "aucune liste : ouvrez un dossier"
 msgstr "aucune liste : ouvrez un dossier"
+
+msgid "Une seule piste audio lisible"
+msgstr "Une seule piste audio lisible"
+
+msgid "Audio : {} ({}/{})"
+msgstr "Audio : {} ({}/{})"
