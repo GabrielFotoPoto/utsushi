@@ -54,6 +54,7 @@ fn window_of(pid: u32) -> Option<HWND> {
 
 struct Env {
     root: PathBuf,
+    bin: PathBuf,
     local: PathBuf,
     video: PathBuf,
     /// `%LOCALAPPDATA%` absent : le dossier des données est introuvable.
@@ -62,14 +63,35 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
-        let _ = (commun::child_exe("utsushi-decode"), commun::child_exe("utsushi-analyze-child"));
+        let decode_src = commun::child_exe("utsushi-decode");
+        let analyze_src = commun::child_exe("utsushi-analyze-child");
+        let audio_src = commun::child_exe("utsushi-audio");
         let root = std::env::temp_dir().join(format!("utsushi-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
         let local = root.join("local");
+        std::fs::create_dir_all(&bin).expect("dossier bin");
         std::fs::create_dir_all(&local).expect("dossier");
+        // Copie `utsushi.exe` et ses 3 fils dans un dossier temporaire portant l'ACL AppContainer `*S-1-15-2-1:(RX)` :
+        // sur un clone neuf, un worktree ou une jonction `D:\cargo-target`, `target\debug` ne porte pas cette ACL,
+        // ce qui faisait echouer le lancement des fils en `SandboxFolderUnreadable`.
+        for (name, src) in [
+            ("utsushi.exe", PathBuf::from(env!("CARGO_BIN_EXE_utsushi"))),
+            ("utsushi-decode.exe", decode_src),
+            ("utsushi-analyze-child.exe", analyze_src),
+            ("utsushi-audio.exe", audio_src),
+        ] {
+            std::fs::copy(&src, bin.join(name)).unwrap_or_else(|e| panic!("copie {name}: {e}"));
+        }
+        let acl = Command::new("icacls")
+            .arg(&bin)
+            .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX"])
+            .output()
+            .expect("icacls sur dossier bin temporaire");
+        assert!(acl.status.success(), "icacls a echoue : {}", String::from_utf8_lossy(&acl.stderr));
         let video = root.join(format!("{MARKER}.mp4"));
         std::fs::copy(commun::video(commun::LONG), &video).expect("copie de la vidéo de synthèse");
-        Env { root, local, video, without_data_dir: false }
+        Env { root, bin, local, video, without_data_dir: false }
     }
 
     fn data(&self) -> PathBuf {
@@ -95,7 +117,7 @@ impl Env {
 
     /// Lance le lecteur sur la vidéo, la laisse jouer `secs` secondes, ferme sa fenêtre et attend sa sortie.
     fn session(&self, secs: u64) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
+        let mut command = Command::new(self.bin.join("utsushi.exe"));
         command.arg(&self.video).current_dir(&self.root);
         // Canal d'instance unique à part (versions de développement seulement) : jamais celui du lecteur de l'utilisateur.
         command.env("UTSUSHI_TEST_PIPE_TAG", format!("donnees{}", std::process::id()));
