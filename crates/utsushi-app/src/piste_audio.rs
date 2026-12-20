@@ -302,6 +302,8 @@ mod tests {
             sample_rate: 48_000,
             default,
             track_id,
+            forced: false,
+            hearing_impaired: false,
         }
     }
 

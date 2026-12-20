@@ -47,7 +47,9 @@ export component MenuWindow inherits Window {
         kind == "open" ? Texts.menu-open-file
         : kind == "open-folder" ? Texts.menu-open-folder
         : kind == "audio-submenu" ? Texts.menu-audio
-        : Texts.menu-show-playlist
+        : kind == "toggle-playlist" ? Texts.menu-show-playlist
+        : kind == "properties" ? Texts.menu-properties
+        : Texts.menu-shortcuts
     }
 
     // Texte de la ligne : l'intitule brut d'une piste (jamais interprete), sinon le texte de l'action.

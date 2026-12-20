@@ -140,8 +140,10 @@ impl std::fmt::Debug for Command {
 }
 
 /// Ce que le moteur annonce à l'interface.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Event {
+    /// Résultat de la sonde déjà effectuée pour le fichier ouvert (lot T2, sans re-sonder).
+    Probed { serial: u32, info: Box<ProbeInfo>, file_size: Option<u64> },
     /// La première image est prête (la lecture démarre).
     Started(Started),
     /// Le décodeur ne tient pas la vitesse demandée (C72) : le moteur lit désormais à `percent`. `requested` est la
@@ -166,6 +168,50 @@ pub enum Event {
     /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
     /// piste refusée à l'exécution).
     AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
+}
+
+/// Debug sans langue ni titre de piste/chapitre (C29).
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Probed { serial, info, file_size } => f
+                .debug_struct("Probed")
+                .field("serial", serial)
+                .field("container", &info.container)
+                .field("duration_ms", &info.duration_ms)
+                .field("tracks_count", &info.tracks.len())
+                .field("chapters_count", &info.chapters.len())
+                .field("file_size", file_size)
+                .finish(),
+            Self::Started(started) => f.debug_tuple("Started").field(started).finish(),
+            Self::Limited { percent, requested } => {
+                f.debug_struct("Limited").field("percent", percent).field("requested", requested).finish()
+            }
+            Self::Position { us, serial } => {
+                f.debug_struct("Position").field("us", us).field("serial", serial).finish()
+            }
+            Self::Ended => f.write_str("Ended"),
+            Self::Failed { error, serial } => {
+                f.debug_struct("Failed").field("error", error).field("serial", serial).finish()
+            }
+            Self::AudioNotice { error, serial } => {
+                f.debug_struct("AudioNotice").field("error", error).field("serial", serial).finish()
+            }
+            Self::Bitrate(bitrate) => f.debug_tuple("Bitrate").field(bitrate).finish(),
+            // Sans l'intitulé de la piste (texte venu du fichier, C29).
+            Self::AudioTrack { index, total, label, serial } => f
+                .debug_struct("AudioTrack")
+                .field("index", index)
+                .field("total", total)
+                .field("label", label)
+                .field("serial", serial)
+                .finish(),
+            Self::AudioTrackSingle { serial } => f.debug_struct("AudioTrackSingle").field("serial", serial).finish(),
+            Self::AudioTracks { entries, serial } => {
+                f.debug_struct("AudioTracks").field("entries", entries).field("serial", serial).finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -736,6 +782,8 @@ impl Worker {
             (child, None)
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
+        let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
+        (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
         // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
         // les suivantes sont essayées (quatre essais au plus), un seul avis.
         let mut plan = plan_audio(&info.tracks);
@@ -3247,6 +3295,8 @@ mod son_s3_tests {
             sample_rate: 48_000,
             default,
             track_id,
+            forced: false,
+            hearing_impaired: false,
         }
     }
 

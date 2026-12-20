@@ -1,0 +1,126 @@
+// Fenetre flottante « Raccourcis clavier » : possedee par la fenetre du lecteur (`utsushi-app`, `shortcuts_window.rs`)
+// afin de rester au-dessus de la video (fenetre fille DX12), y compris en plein ecran. La video continue derriere.
+// Les lignes sont generees depuis la table d'actions (`utsushi_ui::shortcuts`), jamais recopiees a la main.
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Button } from "controles.slint";
+import { Scroller } from "preferences.slint";
+
+export struct ShortcutRow {
+    is-header: bool,
+    group: string,
+    action: string,
+    keys: string,
+}
+
+export component ShortcutsWindow inherits Window {
+    no-frame: true;
+    background: Theme.surface-raised;
+    title: Texts.shortcuts-title;
+    preferred-width: 600px;
+    preferred-height: 520px;
+
+    in property <[ShortcutRow]> rows;
+
+    callback close-requested();
+    callback key-event(string, bool, bool, bool) -> bool;
+
+    public function take-focus() { close-btn.take-focus(); }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            border-width: 2px;
+            border-color: Theme.border;
+            border-radius: Theme.radius;
+            background: Theme.surface-raised;
+
+            VerticalLayout {
+                padding: Theme.spacing * 1.5;
+                spacing: Theme.spacing;
+
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: Texts.shortcuts-title;
+                        color: Theme.text;
+                        font-size: Theme.font-size * 1.25;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                    }
+                    close-btn := Button {
+                        name: "shortcuts-close";
+                        text: Texts.shortcuts-close;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                    accessible-role: none;
+                }
+
+                list-scroll := Scroller {
+                    vertical-stretch: 1;
+                    content-height: list-body.preferred-height;
+
+                    list-body := VerticalLayout {
+                        width: list-scroll.width;
+                        spacing: Theme.spacing * 0.4;
+                        padding-right: Theme.spacing;
+
+                        for row in root.rows : VerticalLayout {
+                            if row.is-header : VerticalLayout {
+                                padding-top: Theme.spacing * 0.6;
+                                padding-bottom: 2px;
+                                Text {
+                                    text: Texts.shortcut-group(row.group);
+                                    color: Theme.accent;
+                                    font-size: Theme.font-size * 0.85;
+                                    font-weight: 700;
+                                    letter-spacing: 0.8px;
+                                    accessible-role: text;
+                                }
+                            }
+
+                            if !row.is-header : HorizontalLayout {
+                                spacing: Theme.spacing;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
+
+                                Text {
+                                    width: 14 * Theme.font-size;
+                                    text: row.keys;
+                                    color: Theme.text;
+                                    font-size: Theme.font-size * 0.92;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    accessible-role: text;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: Texts.action-label(row.action);
+                                    color: Theme.text;
+                                    font-size: Theme.font-size * 0.92;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    accessible-role: text;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

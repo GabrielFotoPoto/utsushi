@@ -51,6 +51,7 @@ wire_enum! {
         AudioBlockRelease = 17,
         OpenAudio = 18,
         AudioTrackReply = 19,
+        SubtitleCues = 20,
     }
 }
 
@@ -262,13 +263,66 @@ pub struct TrackInfo {
     /// Identifiant de la piste dans le conteneur (`tkhd` en MP4, `TrackNumber` en MKV) ; `0` = inconnu. C'est lui,
     /// et non le rang dans `tracks`, que `OpenAudio` et `SelectAudioTrack` désignent.
     pub track_id: u32,
+    /// Piste de sous-titres « forcés » (dialogues étrangers seulement) ; `false` quand le fichier ne le dit pas ou le
+    /// dit de travers (drapeau vide, valeur autre que 0 et 1, élément répété). Information : rien ne l'active d'office.
+    pub forced: bool,
+    /// Piste pour sourds et malentendants (SDH) ; mêmes règles que `forced`.
+    pub hearing_impaired: bool,
 }
 
 impl TrackInfo {
     /// Construit une piste sans métadonnées audio détaillées (utilisé par les pistes vidéo/autres).
     pub fn basic(kind: TrackKind, language: Option<[u8; 3]>, title: Title) -> Self {
-        Self { kind, language, title, codec: Codec::Unknown, channels: 0, sample_rate: 0, default: false, track_id: 0 }
+        Self {
+            kind,
+            language,
+            title,
+            codec: Codec::Unknown,
+            channels: 0,
+            sample_rate: 0,
+            default: false,
+            track_id: 0,
+            forced: false,
+            hearing_impaired: false,
+        }
     }
+}
+
+/// Fragment de texte d'une ligne de sous-titre, avec ses attributs minimaux. Le texte vient d'un fichier non fiable :
+/// `Debug` n'écrit jamais son contenu (C29), et le principal le revalide avant tout usage (`subtitle::revalidate_cues`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubtitleSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl SubtitleSpan {
+    /// Un fragment sans attribut.
+    pub fn plain(text: &str) -> SubtitleSpan {
+        SubtitleSpan { text: text.to_string(), bold: false, italic: false, underline: false }
+    }
+}
+
+impl std::fmt::Debug for SubtitleSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SubtitleSpan({} octets)", self.text.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubtitleLine {
+    pub spans: Vec<SubtitleSpan>,
+}
+
+/// Une cue de sous-titre : minutage en millisecondes (signé : une valeur négative est un défaut que le principal
+/// écarte à la revalidation, il n'est pas un champ interdit) et lignes de texte brut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleCue {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub lines: Vec<SubtitleLine>,
 }
 
 /// Un chapitre du fichier : un repère nommé, en millisecondes depuis le début.
@@ -442,6 +496,12 @@ pub enum Message {
         offset_bytes: u32,
         frames: u32,
     },
+    /// Analyse de sous-titres vers principal (T.2a) : un lot de cues déjà assainies par l'analyseur. `last` marque le
+    /// dernier lot de la session ; le principal revalide tout (`subtitle::revalidate_cues`).
+    SubtitleCues {
+        last: bool,
+        cues: Vec<SubtitleCue>,
+    },
 }
 
 impl Message {
@@ -466,6 +526,7 @@ impl Message {
             Message::AudioTrackReply { .. } => Kind::AudioTrackReply,
             Message::AudioBlockReady { .. } => Kind::AudioBlockReady,
             Message::AudioBlockRelease { .. } => Kind::AudioBlockRelease,
+            Message::SubtitleCues { .. } => Kind::SubtitleCues,
         }
     }
 
@@ -487,6 +548,7 @@ impl Message {
                 check((MIN_RATE_PERMILLE..=MAX_RATE_PERMILLE).contains(rate_permille), "rate")
             }
             Message::Probe(p) => validate_probe(p),
+            Message::SubtitleCues { last, cues } => validate_cues(*last, cues),
             Message::PoolInit(p) => validate_pool(p),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
                 check((*slot as usize) < MAX_POOL_SLOTS, "slot")?;
@@ -536,6 +598,25 @@ pub fn forget_duplicate_track_ids(tracks: &mut [TrackInfo]) {
             track.track_id = 0;
         }
     }
+}
+
+/// Bornes de forme d'un lot de cues. Le contenu du texte n'est pas jugé ici (le principal le revalide) : seules les
+/// tailles le sont, avant toute réservation par le décodeur.
+fn validate_cues(last: bool, cues: &[SubtitleCue]) -> Result<(), IpcError> {
+    check(cues.len() <= MAX_CUES_PER_FRAME, "cues")?;
+    // Un lot vide n'a de sens que comme fin d'une session sans cue : sinon il ne servirait qu'à faire durer la session.
+    check(last || !cues.is_empty(), "cues")?;
+    for cue in cues {
+        check(cue.lines.len() <= MAX_CUE_LINES, "cue_lines")?;
+        check(cue.lines.iter().map(|line| line.spans.len()).sum::<usize>() <= MAX_CUE_SPANS, "cue_spans")?;
+        let mut bytes = 0usize;
+        for span in cue.lines.iter().flat_map(|line| &line.spans) {
+            check(!span.text.is_empty() && span.text.len() <= MAX_CUE_TEXT_BYTES, "cue_text")?;
+            bytes += span.text.len();
+        }
+        check(bytes <= MAX_CUE_TEXT_BYTES, "cue_text")?;
+    }
+    Ok(())
 }
 
 fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {

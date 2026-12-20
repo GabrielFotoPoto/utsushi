@@ -10,8 +10,10 @@ import { PlaylistPanel, PlaylistRow } from "liste.slint";
 import { Texts } from "texts.slint";
 import { OsdWindow } from "osd.slint";
 import { MenuRow, MenuWindow } from "menu.slint";
+import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
+import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -283,6 +285,12 @@ export component MainWindow inherits Window {
                                     text: Texts.open-folder;
                                     clicked => { root.action("open-folder"); }
                                 }
+                                Button {
+                                    name: "home-shortcuts";
+                                    text: Texts.shortcuts-button;
+                                    label: Texts.shortcuts-title;
+                                    clicked => { root.action("shortcuts"); }
+                                }
                             }
                         }
                     }
@@ -540,6 +548,12 @@ export component MainWindow inherits Window {
                         enabled: root.playlist-total > 0;
                         clicked => { root.action("toggle-playlist"); }
                     }
+                    Button {
+                        name: "shortcuts";
+                        text: Texts.shortcuts-button;
+                        label: Texts.shortcuts-title;
+                        clicked => { root.action("shortcuts"); }
+                    }
                 }
                 if root.screen == 2 : HorizontalLayout {
                     Button {
@@ -708,7 +722,7 @@ export component BarWindow inherits Window {
     callback pointer-moved();
 
     // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
-    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || leave.has-focus;
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || shortcuts.has-focus || leave.has-focus;
     public function focus-first() { play.take-focus(); }
 
     root-focus := FocusScope {
@@ -770,6 +784,12 @@ export component BarWindow inherits Window {
                     font-size: Theme.font-size;
                     vertical-alignment: center;
                     accessible-role: text;
+                }
+                shortcuts := Button {
+                    name: "bar-shortcuts";
+                    text: Texts.shortcuts-button;
+                    label: Texts.shortcuts-title;
+                    clicked => { root.action("shortcuts"); }
                 }
                 leave := Button {
                     name: "bar-exit-fullscreen";

@@ -139,7 +139,7 @@ fn given_chaque_message_when_encode_then_la_taille_de_trame_est_celle_du_documen
 fn given_la_plus_grosse_sonde_possible_when_encode_then_la_trame_tient_dans_la_borne_et_revient_identique() {
     let sonde = sonde_pleine();
     let frame = trame(&Message::Probe(sonde.clone()));
-    let attendu = 1 + 1 + 8 + 1 + 15 + 1 + 64 * (1 + 3 + 1 + 64 + 1 + 1 + 4 + 1 + 4) + 1 + 128 * (8 + 1 + 64);
+    let attendu = 1 + 1 + 8 + 1 + 15 + 1 + 64 * (1 + 3 + 1 + 64 + 1 + 1 + 4 + 1 + 4 + 1 + 1) + 1 + 128 * (8 + 1 + 64);
     assert_eq!(frame.len() - 4, attendu);
     assert!(attendu > MAX_CONTROL_FRAME_LEN && attendu <= MAX_FRAME_LEN);
     assert_eq!(decode_frame(&frame[4..]).unwrap(), Message::Probe(sonde.clone()));

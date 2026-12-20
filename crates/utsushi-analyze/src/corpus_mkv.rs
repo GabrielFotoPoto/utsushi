@@ -182,6 +182,40 @@ pub fn make_audio_track_entry(spec: &SynthAudioTrack<'_>) -> Vec<u8> {
     ebml_elem(0xAE, &body)
 }
 
+/// Options d'une piste de sous-titres synthétique ; un champ à `None` n'est pas écrit. `raw_flags` reçoit des éléments déjà
+/// encodés (drapeau vide, répété, hors bornes) pour les essais hostiles.
+pub struct SynthSubtitleTrack<'a> {
+    pub track_num: u64,
+    pub codec_id: &'a str,
+    pub language: Option<&'a [u8]>,
+    pub name: Option<&'a [u8]>,
+    pub flag_default: Option<u64>,
+    pub flag_forced: Option<u64>,
+    pub flag_hearing_impaired: Option<u64>,
+    pub raw_flags: Vec<u8>,
+}
+
+/// Construit un élément `TrackEntry` de sous-titres (`TrackType` 17).
+pub fn make_subtitle_track_entry(spec: &SynthSubtitleTrack<'_>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&ebml_uint(0xD7, spec.track_num));
+    body.extend_from_slice(&ebml_uint(0x83, 17));
+    body.extend_from_slice(&ebml_elem(0x86, spec.codec_id.as_bytes()));
+    if let Some(language) = spec.language {
+        body.extend_from_slice(&ebml_elem(0x22_B59C, language));
+    }
+    if let Some(name) = spec.name {
+        body.extend_from_slice(&ebml_elem(0x536E, name));
+    }
+    for (id, flag) in [(0x88, spec.flag_default), (0x55AA, spec.flag_forced), (0x55AB, spec.flag_hearing_impaired)] {
+        if let Some(flag) = flag {
+            body.extend_from_slice(&ebml_uint(id, flag));
+        }
+    }
+    body.extend_from_slice(&spec.raw_flags);
+    ebml_elem(0xAE, &body)
+}
+
 /// Construit un `ContentEncodings` avec un seul `ContentEncoding` (`header stripping`).
 pub fn make_header_strip_encoding(prefix: &[u8]) -> Vec<u8> {
     let mut comp = Vec::new();

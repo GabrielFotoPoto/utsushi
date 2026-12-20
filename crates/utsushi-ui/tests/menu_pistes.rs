@@ -34,9 +34,9 @@ fn menu_with(audio: Vec<AudioMenuEntry>) -> ContextMenu {
     ContextMenu::open_with_audio(m.playlist(), m.table(), audio)
 }
 
-/// 5.1 GIVEN un fichier avec trois pistes audio WHEN le menu s'ouvre THEN une entrée « Audio » suit les trois d'avant.
+/// 5.1 GIVEN un fichier avec trois pistes audio WHEN le menu s'ouvre THEN une entrée « Audio » suit les actions.
 #[test]
-fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_three_actions() {
+fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_actions() {
     let menu = menu_with(three_tracks());
     let targets: Vec<MenuTarget> = menu.items().iter().map(|i| i.target).collect();
     assert_eq!(
@@ -45,6 +45,8 @@ fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_three_
             MenuTarget::Action(ActionId::Open),
             MenuTarget::Action(ActionId::OpenFolder),
             MenuTarget::Action(ActionId::TogglePlaylist),
+            MenuTarget::Action(ActionId::Properties),
+            MenuTarget::Action(ActionId::Shortcuts),
             MenuTarget::AudioSubmenu
         ]
     );
@@ -54,7 +56,7 @@ fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_three_
 /// 4.6 GIVEN aucun fichier ou aucune piste audio WHEN le menu s'ouvre THEN pas d'entrée « Audio ».
 #[test]
 fn given_no_audio_tracks_when_the_menu_opens_then_there_is_no_audio_entry() {
-    assert_eq!(menu_with(Vec::new()).items().len(), 3);
+    assert_eq!(menu_with(Vec::new()).items().len(), 5);
 }
 
 /// 5.2/5.3 GIVEN le menu WHEN Droite sur « Audio » THEN le sous-menu liste les trois pistes (la piste active cochée,
@@ -69,7 +71,7 @@ fn given_the_audio_entry_when_right_then_the_submenu_opens_and_left_or_escape_go
     assert_eq!(menu.selected(), 0, "la piste active est sélectionnée");
     assert!(menu.items()[0].checked && !menu.items()[1].checked);
     assert_eq!(menu.on_key(MenuPress::Left), MenuStep::Reshape);
-    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, 3), "retour sur « Audio »");
+    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, 5), "retour sur « Audio »");
     menu.on_key(MenuPress::Right);
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Reshape, "Échap revient d'un niveau");
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Close, "Échap au premier niveau ferme");
@@ -109,7 +111,7 @@ fn given_the_submenu_when_enter_then_a_readable_track_is_selected_and_an_unreada
 #[test]
 fn given_the_main_menu_when_the_audio_row_is_clicked_then_the_submenu_opens() {
     let mut menu = menu_with(three_tracks());
-    assert_eq!(menu.activate(3), MenuStep::Reshape);
+    assert_eq!(menu.activate(5), MenuStep::Reshape);
     assert_eq!(menu.level(), MenuLevel::Audio);
 }
 

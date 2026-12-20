@@ -1,6 +1,6 @@
 //! Menu contextuel (lots M.0 et M.2) : le contenu et la navigation clavier, sans fenêtre.
 //!
-//! Les trois premières entrées appellent des actions existantes de la table (`Model::perform` reste le seul chemin
+//! Les entrées d'action appellent des actions existantes de la table (`Model::perform` reste le seul chemin
 //! d'exécution) ; les touches affichées sont lues dans la table, jamais écrites ici. La section « Audio » (M.2) est un
 //! sous-menu : une ligne par piste audio du fichier, la piste jouée cochée, les pistes illisibles barrées, atteignables
 //! au clavier mais non activables, avec leur raison.
@@ -36,8 +36,9 @@ pub fn display_label(raw: &str) -> String {
     }
 }
 
-/// Les entrées d'action du premier niveau, dans l'ordre d'affichage.
-const ENTRIES: [ActionId; 3] = [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist];
+/// Les entrées d'action du premier niveau, dans l'ordre d'affichage (la ligne « Audio » vient après).
+const ENTRIES: [ActionId; 5] =
+    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
 
 /// Pourquoi une piste audio n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

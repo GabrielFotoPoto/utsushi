@@ -5,7 +5,8 @@
 use utsushi_ipc::limits::*;
 use utsushi_ipc::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
-    ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo, encode_frame,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+    VideoInfo, encode_frame,
 };
 
 /// Générateur SplitMix64 : une graine, toujours la même suite (aucune dépendance).
@@ -95,6 +96,8 @@ pub fn exemple_sonde() -> ProbeInfo {
                 sample_rate: 48_000,
                 default: true,
                 track_id: 0,
+                forced: false,
+                hearing_impaired: false,
             },
         ],
         chapters: vec![ChapterInfo { start_ms: 0, title: titre("Début") }],
@@ -144,6 +147,14 @@ pub fn exemple(kind: Kind) -> Message {
         Kind::AudioTrackReply => {
             Message::AudioTrackReply { epoch: 1, track_id: 2, code: None, sample_rate: 48_000, channels: 6 }
         }
+        Kind::SubtitleCues => Message::SubtitleCues {
+            last: true,
+            cues: vec![SubtitleCue {
+                start_ms: 1_000,
+                end_ms: 2_500,
+                lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("ZZ-TEST")] }],
+            }],
+        },
     }
 }
 
@@ -256,6 +267,8 @@ pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
                 sample_rate,
                 default: rng.coin(),
                 track_id: 0,
+                forced: rng.coin(),
+                hearing_impaired: rng.coin(),
             }
         })
         .collect();
