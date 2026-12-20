@@ -181,7 +181,8 @@ fn one_file_loop(harness: &mut Harness, m: &mut Model) {
             | Event::Limited { .. }
             | Event::AudioNotice { .. }
             | Event::AudioTrack { .. }
-            | Event::AudioTrackSingle { .. } => {}
+            | Event::AudioTrackSingle { .. }
+            | Event::AudioTracks { .. } => {}
         }
     }
     assert_eq!(seeks(&restart), [0], "la boucle du fichier reprend à 0");

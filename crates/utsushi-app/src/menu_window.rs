@@ -149,10 +149,13 @@ impl MenuPopup {
             .items()
             .iter()
             .map(|item| MenuRow {
-                kind: item.action.name().into(),
+                kind: item.kind().into(),
                 shortcut: item.shortcut.as_str().into(),
                 checked: item.checked,
                 unavailable: item.unavailable,
+                label: item.label.as_str().into(),
+                reason: item.reason.map_or("", |reason| reason.id()).into(),
+                detail: item.detail.as_str().into(),
             })
             .collect();
         self.window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));

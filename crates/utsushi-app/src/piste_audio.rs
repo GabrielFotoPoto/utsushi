@@ -7,8 +7,9 @@
 //! essais au plus. Un seul avis dit qu'une autre piste que celle par défaut joue ; rien n'est écrit sur disque.
 use std::collections::VecDeque;
 
-use utsushi_ipc::{Readability, TrackInfo, TrackKind, audio_readability};
+use utsushi_ipc::{Codec, Readability, TrackInfo, TrackKind, Unreadable, audio_readability};
 use utsushi_ui::ErrorKind;
+use utsushi_ui::menu::{AudioMenuEntry, AudioReason, display_label};
 
 /// Nombre maximal d'essais d'ouverture (la première piste comprise) : borne le coût d'un fichier piégé.
 pub const MAX_AUDIO_ATTEMPTS: usize = 4;
@@ -126,6 +127,10 @@ pub struct AudioTrackEntry {
     pub label: String,
     /// Lisible selon la règle partagée ; passe à faux si le fils la refuse à l'exécution.
     pub readable: bool,
+    /// Pourquoi elle n'est pas lisible (menu M.2).
+    pub reason: Option<AudioReason>,
+    /// Nom du codec, pour la raison affichée.
+    pub codec: &'static str,
 }
 
 impl std::fmt::Debug for AudioTrackEntry {
@@ -136,6 +141,7 @@ impl std::fmt::Debug for AudioTrackEntry {
             .field("track_id", &self.track_id)
             .field("label_bytes", &self.label.len())
             .field("readable", &self.readable)
+            .field("reason", &self.reason)
             .finish()
     }
 }
@@ -163,9 +169,6 @@ pub struct AudioTracks {
     active: Option<usize>,
 }
 
-/// Longueur maximale (en caractères) de l'intitulé montré à l'écran.
-const MAX_LABEL_CHARS: usize = 40;
-
 impl AudioTracks {
     pub fn from_probe(tracks: &[TrackInfo]) -> Self {
         let entries = tracks
@@ -177,6 +180,13 @@ impl AudioTracks {
                 track_id: (t.track_id != 0).then_some(t.track_id),
                 label: audio_label(t),
                 readable: !matches!(audio_readability(t.codec, t.channels, t.sample_rate), Readability::Unreadable(_)),
+                reason: match audio_readability(t.codec, t.channels, t.sample_rate) {
+                    Readability::Unreadable(Unreadable::Codec) => Some(AudioReason::Codec),
+                    Readability::Unreadable(Unreadable::ChannelLayout) => Some(AudioReason::Layout),
+                    Readability::Unreadable(Unreadable::SampleRate) => Some(AudioReason::Rate),
+                    _ => None,
+                },
+                codec: codec_name(t.codec),
             })
             .collect();
         Self { entries, active: None }
@@ -212,7 +222,23 @@ impl AudioTracks {
     pub fn mark_unreadable(&mut self, index: usize) {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.readable = false;
+            entry.reason = Some(AudioReason::Refused);
         }
+    }
+
+    /// Les pistes telles que le menu les montre (M.2) : l'active cochée, les illisibles avec leur raison.
+    pub fn menu_entries(&self) -> Vec<AudioMenuEntry> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| AudioMenuEntry {
+                track_id: entry.track_id,
+                label: entry.label.clone(),
+                active: self.active == Some(index),
+                reason: entry.reason,
+                codec: entry.codec.to_owned(),
+            })
+            .collect()
     }
 
     /// La piste lisible suivante en cycle ; `Single` s'il n'y en a pas d'autre que celle qui joue.
@@ -223,6 +249,22 @@ impl AudioTracks {
             .map(|offset| (start + offset) % n.max(1))
             .find(|&i| Some(i) != self.active && self.entries[i].selectable())
             .map_or(NextTrack::Single, NextTrack::To)
+    }
+}
+
+/// Nom d'affichage du codec dans la raison d'une piste illisible (vide si inconnu).
+fn codec_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Aac => "AAC",
+        Codec::Flac => "FLAC",
+        Codec::Vorbis => "Vorbis",
+        Codec::Opus => "Opus",
+        Codec::Mp3 => "MP3",
+        Codec::Pcm => "PCM",
+        Codec::Alac => "ALAC",
+        Codec::Ac3 => "AC-3",
+        Codec::Eac3 => "E-AC-3",
+        _ => "",
     }
 }
 
@@ -237,26 +279,7 @@ fn audio_label(track: &TrackInfo) -> String {
         (None, false) => title,
         (None, true) => String::from("-"),
     };
-    let clean: String = raw.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
-    if clean.chars().count() > MAX_LABEL_CHARS {
-        let kept: String = clean.chars().take(MAX_LABEL_CHARS - 3).collect();
-        format!("{kept}...")
-    } else {
-        clean
-    }
-}
-
-fn is_bidi_control(c: char) -> bool {
-    // Même ensemble que `Title` (`is_forbidden_in_title`) : sens d'écriture, espaces de largeur nulle, séparateurs.
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    display_label(&raw)
 }
 
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
@@ -265,6 +288,7 @@ pub const SKIPPED_NOTICE: ErrorKind = ErrorKind::AudioTrackSkipped;
 #[cfg(test)]
 mod tests {
     use utsushi_ipc::{Codec, Title};
+    use utsushi_ui::menu::is_invisible_char;
 
     use super::*;
 
@@ -421,7 +445,7 @@ mod tests {
         let label = AudioTracks::from_probe(&[track]).entries()[0].label.clone();
         assert!(label.chars().count() <= 40, "{label}");
         assert!(label.ends_with("..."), "{label}");
-        assert!(!label.chars().any(|c| c.is_control() || is_bidi_control(c)), "{label:?}");
+        assert!(!label.chars().any(|c| c.is_control() || is_invisible_char(c)), "{label:?}");
         assert!(label.starts_with("fra - "), "{label}");
         // Sans langue ni titre : un tiret.
         let mut bare = audio(Codec::Flac, 2, true, 2);
@@ -439,7 +463,7 @@ mod tests {
         track.title = Title::sanitized(&noisy);
         let tracks = AudioTracks::from_probe(&[track]);
         let entry = &tracks.entries()[0];
-        assert!(!entry.label.chars().any(is_bidi_control), "{:?}", entry.label);
+        assert!(!entry.label.chars().any(is_invisible_char), "{:?}", entry.label);
         assert!(entry.label.starts_with('a') && entry.label.ends_with('i'));
         // Même un intitulé qui contiendrait ces caractères (hors `Title`) est nettoyé par la seconde barrière.
         let mut raw = audio(Codec::Flac, 2, true, 2);
@@ -447,6 +471,21 @@ mod tests {
         raw.title = Title::sanitized("secret-DEMO");
         let debug = format!("{:?}", AudioTracks::from_probe(&[raw]).entries()[0]);
         assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    /// M.2 GIVEN trois pistes dont une Opus WHEN le menu les liste THEN l'active est cochée, l'Opus porte sa raison et
+    /// son codec, et une piste refusée à l'exécution passe en « refusée ».
+    #[test]
+    fn given_tracks_when_listed_for_the_menu_then_active_reason_and_codec_are_reported() {
+        let mut tracks = AudioTracks::from_probe(&tracks3());
+        tracks.set_active(0);
+        let entries = tracks.menu_entries();
+        assert_eq!(entries.iter().map(|e| e.active).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!((entries[1].reason, entries[1].codec.as_str()), (Some(AudioReason::Codec), "Opus"));
+        assert_eq!(entries[0].reason, None);
+        tracks.mark_unreadable(2);
+        assert_eq!(tracks.menu_entries()[2].reason, Some(AudioReason::Refused));
+        assert_eq!(entries[2].track_id, Some(4));
     }
 
     /// Les pistes vidéo ne comptent pas, le rang de sonde est conservé.

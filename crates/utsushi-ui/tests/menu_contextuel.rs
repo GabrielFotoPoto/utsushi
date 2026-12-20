@@ -27,12 +27,18 @@ fn menu_of(m: &Model) -> ContextMenu {
 }
 
 fn actions(menu: &ContextMenu) -> Vec<ActionId> {
-    menu.items().iter().map(|item| item.action).collect()
+    menu.items()
+        .iter()
+        .filter_map(|item| match item.target {
+            utsushi_ui::menu::MenuTarget::Action(a) => Some(a),
+            _ => None,
+        })
+        .collect()
 }
 
 /// M0.1 : l'écran d'accueil montre les quatre entrées, dans l'ordre, avec leurs touches lues dans la table.
 #[test]
-fn given_the_home_screen_when_the_menu_opens_then_it_has_the_four_entries_with_their_shortcuts() {
+fn given_the_home_screen_when_the_menu_opens_then_it_has_the_five_entries_with_their_shortcuts() {
     let m = model();
     assert_eq!(*m.screen(), Screen::Empty);
     let menu = menu_of(&m);
@@ -66,7 +72,7 @@ fn given_an_open_playlist_when_the_menu_opens_then_the_box_is_checked_and_enter_
     assert!(m.playlist().is_open());
     let mut menu = menu_of(&m);
     let toggle = menu.items()[2].clone();
-    assert_eq!(toggle.action, ActionId::TogglePlaylist);
+    assert_eq!(toggle.target, utsushi_ui::menu::MenuTarget::Action(ActionId::TogglePlaylist));
     assert!(toggle.checked && !toggle.unavailable);
     assert_eq!(toggle.shortcut, "Ctrl+Maj+P");
     menu.on_key(MenuPress::Down);
@@ -181,6 +187,8 @@ fn given_the_keys_of_the_menu_when_reduced_then_each_maps_to_its_press_and_the_r
     let key = |code| MenuPress::from_input(Input::key(code));
     assert_eq!(key(KeyCode::Up), MenuPress::Up);
     assert_eq!(key(KeyCode::Down), MenuPress::Down);
+    assert_eq!(key(KeyCode::Left), MenuPress::Left);
+    assert_eq!(key(KeyCode::Right), MenuPress::Right);
     assert_eq!(key(KeyCode::Home), MenuPress::First);
     assert_eq!(key(KeyCode::End), MenuPress::Last);
     assert_eq!(key(KeyCode::Enter), MenuPress::Activate);
@@ -193,6 +201,11 @@ fn given_the_keys_of_the_menu_when_reduced_then_each_maps_to_its_press_and_the_r
     );
     assert_eq!(key(KeyCode::Char('m')), MenuPress::Other, "M ne coupe pas le son pendant que le menu a le clavier");
     assert_eq!(MenuPress::from_input(Input::Key(KeyCode::Enter, Modifiers::CTRL)), MenuPress::Other);
+    assert_eq!(
+        MenuPress::from_input(Input::Key(KeyCode::Right, Modifiers::CTRL)),
+        MenuPress::Other,
+        "Ctrl+Droite (image suivante) ne navigue pas dans le menu"
+    );
 }
 
 /// T2 : Ctrl+P ouvre les Propriétés, Ctrl+Maj+P garde la liste de lecture, et l'entrée du menu appelle la même action.
