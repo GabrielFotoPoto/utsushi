@@ -1309,6 +1309,7 @@ impl App {
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
                 self.main.set_audio_notice_id("".into());
+                self.clear_subtitles();
             }
             // Avis audio non bloquant (AC-3, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
             Event::AudioNotice { error, serial } => {
@@ -2721,7 +2722,7 @@ impl App {
     /// fenêtre que si le texte change ; la superposition reste montrée tant qu'un sous-titre ou un retour est à l'écran.
     fn refresh_subtitle(&self, position_us: i64) {
         let wanted = if self.subtitle_enabled.get() {
-            self.subtitle_track.borrow().as_ref().and_then(|track| track.text_at(position_us / 1000))
+            self.subtitle_track.borrow().as_ref().and_then(|track| track.text_at(position_us.div_euclid(1000)))
         } else {
             None
         };
@@ -3055,6 +3056,28 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
 
 #[cfg(test)]
 mod tests {
+    /// Une erreur fatale d'ouverture ou de lecture efface les sous-titres externes comme la fermeture et l'ouverture d'un
+    /// fichier : aucune cue ne reste affichée après `Event::Failed`. Garde de régression sur la source du bras
+    /// `Event::Failed` (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_failed_event_arm_when_read_then_it_clears_the_subtitles_like_open_and_close() {
+        let source = include_str!("app.rs");
+        let start = source.find("Event::Failed { error, serial } => {").expect("bras Failed");
+        let end = start + source[start..].find("Event::AudioNotice").expect("bras suivant");
+        assert!(source[start..end].contains("self.clear_subtitles();"), "un sous-titre resterait après une erreur");
+        for needle in ["fn open_file_path", "fn close_file"] {
+            let from = source.find(needle).expect(needle);
+            assert!(source[from..from + 2500].contains("self.clear_subtitles();"), "{needle}");
+        }
+    }
+
+    #[test]
+    fn given_a_negative_position_when_converted_to_milliseconds_then_it_rounds_down_not_toward_zero() {
+        assert_eq!((-1i64).div_euclid(1000), -1);
+        assert_eq!((-1_000i64).div_euclid(1000), -1);
+        assert_eq!(1_999i64.div_euclid(1000), 1);
+    }
+
     use super::*;
     use utsushi_render::Matrix;
 

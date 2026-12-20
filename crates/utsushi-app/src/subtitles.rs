@@ -8,7 +8,8 @@
 //! [`SubtitleError::Failed`] : la lecture continue, un avis est affiché.
 
 use std::fs::File;
-use std::path::Path;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use utsushi_ipc::limits::MAX_SUBTITLE_BYTES;
@@ -16,6 +17,9 @@ use utsushi_ipc::subtitle::revalidate_cues;
 use utsushi_ipc::{ErrorCode, Message, Peer, SubtitleCue};
 use utsushi_process::{AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts};
 use utsushi_ui::subtitles::TimedText;
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{FILE_NAME_OPENED, GetFinalPathNameByHandleW};
 
 use crate::folder::is_unc_path;
 
@@ -75,6 +79,13 @@ pub fn open_subtitle_file(path: &Path) -> Result<File, SubtitleError> {
         return Err(SubtitleError::Network);
     }
     let file = File::open(path).map_err(|_| SubtitleError::Unreadable)?;
+    // Le chemin écrit peut être local alors que le fichier ouvert est sur le réseau (lien symbolique, jonction) : on
+    // contrôle aussi le chemin **final** de la poignée ouverte. Un chemin final illisible est refusé.
+    match final_path(&file) {
+        Some(final_path) if is_unc_path(&final_path) => return Err(SubtitleError::Network),
+        Some(_) => {}
+        None => return Err(SubtitleError::Unreadable),
+    }
     let meta = file.metadata().map_err(|_| SubtitleError::Unreadable)?;
     if !meta.is_file() {
         return Err(SubtitleError::Unreadable);
@@ -83,6 +94,17 @@ pub fn open_subtitle_file(path: &Path) -> Result<File, SubtitleError> {
         return Err(SubtitleError::TooLarge);
     }
     Ok(file)
+}
+
+/// Le chemin réel du fichier ouvert (liens suivis), tel que le système le donne pour la poignée ; `None` s'il est illisible
+/// ou plus long que le tampon.
+#[allow(unsafe_code)]
+pub fn final_path(file: &File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY : `file` est une poignée de fichier valide pour la durée de l'appel ; `buf` est un tampon de sortie local.
+    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_OPENED) } as usize;
+    (len > 0 && len < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -173,6 +195,21 @@ mod tests {
         for (failure, expected) in cases {
             assert_eq!(error_of(&failure), expected, "{failure:?}");
         }
+    }
+
+    #[test]
+    fn given_a_local_file_when_its_final_path_is_read_then_it_is_a_local_verbatim_path() {
+        let dir = std::env::temp_dir().join(format!("utsushi-final-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ZZ-TEST.srt");
+        std::fs::write(&path, b"x").unwrap();
+        let file = File::open(&path).unwrap();
+        let resolved = final_path(&file).expect("chemin final");
+        assert!(resolved.to_string_lossy().starts_with(r"\\?\"), "{resolved:?}");
+        assert!(!is_unc_path(&resolved));
+        // Le chemin final d'un partage réseau est `\\?\UNC\...` : reconnu comme réseau.
+        assert!(is_unc_path(Path::new(r"\\?\UNC\serveur\partage\ZZ-TEST.srt")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
