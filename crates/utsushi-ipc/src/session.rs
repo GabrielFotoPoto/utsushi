@@ -236,8 +236,11 @@ impl Session {
             Message::AudioTrackReply { epoch, code, channels, .. }
                 if self.peer == Peer::Audio && self.is_streaming() =>
             {
-                if self.is_stale(*epoch)? {
-                    return self.count_stale();
+                // Le fils a répondu sous l'époque où il a reçu la sélection : un saut survenu depuis ne change rien au
+                // format du tampon, la réponse reste donc livrée ; seule une époque future est refusée.
+                let current = self.epoch.unwrap_or_default();
+                if *epoch > current {
+                    return Err(IpcError::EpochFromFuture { current, got: *epoch });
                 }
                 // Une bascule réussie change le format des blocs suivants : les bornes se calculent avec les
                 // nouveaux canaux ; les blocs déjà en vol gardent les leurs (voir `audio_pending`).

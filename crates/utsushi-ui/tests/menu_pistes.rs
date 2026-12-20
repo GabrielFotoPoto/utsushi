@@ -145,3 +145,14 @@ fn given_a_hostile_label_when_listed_then_it_is_kept_as_plain_text() {
     menu.on_key(MenuPress::Right);
     assert_eq!(menu.items()[0].label, "{\\rtf \u{202E}%s}");
 }
+
+/// Revue #236 (C29) : le `Debug` du menu et de ses pistes ne recopie jamais un intitulé de piste.
+#[test]
+fn given_a_track_label_when_debug_printed_then_it_is_never_copied() {
+    let menu = menu_with(vec![entry(1, "secret-DEMO-titre", true)]);
+    let mut menu = menu;
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Right);
+    assert!(!format!("{menu:?}").contains("secret"));
+    assert!(!format!("{:?}", entry(1, "secret-DEMO-titre", true)).contains("secret"));
+}

@@ -118,7 +118,7 @@ impl<S> AudioRetry<S> {
 }
 
 /// Une piste audio du fichier telle que le moteur la connaît pour la bascule (M.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AudioTrackEntry {
     /// Rang parmi toutes les pistes de la sonde (les candidats de R4 le désignent).
     pub rank: usize,
@@ -131,6 +131,19 @@ pub struct AudioTrackEntry {
     pub reason: Option<AudioReason>,
     /// Nom du codec, pour la raison affichée.
     pub codec: &'static str,
+}
+
+impl std::fmt::Debug for AudioTrackEntry {
+    /// Sans l'intitulé, venu du fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioTrackEntry")
+            .field("rank", &self.rank)
+            .field("track_id", &self.track_id)
+            .field("label_bytes", &self.label.len())
+            .field("readable", &self.readable)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 impl AudioTrackEntry {
@@ -279,7 +292,16 @@ fn audio_label(track: &TrackInfo) -> String {
 }
 
 fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    // Même ensemble que `Title` (`is_forbidden_in_title`) : sens d'écriture, espaces de largeur nulle, séparateurs.
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
@@ -448,6 +470,26 @@ mod tests {
         let mut bare = audio(Codec::Flac, 2, true, 2);
         bare.language = None;
         assert_eq!(AudioTracks::from_probe(&[bare]).entries()[0].label, "-");
+    }
+
+    /// Revue #236 : tous les caractères invisibles ou de sens d'écriture sont retirés de l'intitulé, et le `Debug` des
+    /// pistes ne montre pas l'intitulé (C29).
+    #[test]
+    fn given_invisible_characters_when_labelled_then_they_are_removed_and_debug_hides_the_label() {
+        let mut track = audio(Codec::Flac, 2, true, 2);
+        track.language = None;
+        let noisy = "a\u{061C}b\u{200B}c\u{200D}d\u{2028}e\u{2029}f\u{2060}g\u{2064}h\u{FEFF}i".to_owned();
+        track.title = Title::sanitized(&noisy);
+        let tracks = AudioTracks::from_probe(&[track]);
+        let entry = &tracks.entries()[0];
+        assert!(!entry.label.chars().any(is_bidi_control), "{:?}", entry.label);
+        assert!(entry.label.starts_with('a') && entry.label.ends_with('i'));
+        // Même un intitulé qui contiendrait ces caractères (hors `Title`) est nettoyé par la seconde barrière.
+        let mut raw = audio(Codec::Flac, 2, true, 2);
+        raw.language = None;
+        raw.title = Title::sanitized("secret-DEMO");
+        let debug = format!("{:?}", AudioTracks::from_probe(&[raw]).entries()[0]);
+        assert!(!debug.contains("secret"), "{debug}");
     }
 
     /// M.2 GIVEN trois pistes dont une Opus WHEN le menu les liste THEN l'active est cochée, l'Opus porte sa raison et

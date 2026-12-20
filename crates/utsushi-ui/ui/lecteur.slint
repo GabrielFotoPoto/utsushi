@@ -135,6 +135,7 @@ export component MainWindow inherits Window {
     in property <bool> private-mode: false;
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
+    in property <bool> pref-magnetic-edges: true;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -606,7 +607,7 @@ export component MainWindow inherits Window {
                     Text {
                         text: (root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
                             (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status))
-                            + (root.audio-track-index > 0 ? "   " + Texts.audio-track(root.audio-track-label, root.audio-track-index * 1000 + root.audio-track-total) : "");
+                            + (root.audio-track-index > 0 ? "   " + Texts.audio-track(root.audio-track-label, root.audio-track-index, root.audio-track-total) : "");
                         color: Theme.text-muted;
                         font-size: Theme.font-size;
                         accessible-role: none;
@@ -661,6 +662,7 @@ export component MainWindow inherits Window {
             private-mode: root.private-mode;
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
+            magnetic-edges: root.pref-magnetic-edges;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;

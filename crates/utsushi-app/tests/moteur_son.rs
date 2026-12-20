@@ -109,7 +109,7 @@ fn m1_next_audio_track_cycles_and_skips_the_unreadable_one() {
     harness.engine.send(Command::NextAudioTrack);
     let (event, elapsed) = wait_audio_track_event(&mut harness);
     assert!(
-        matches!(&event, Event::AudioTrack { index: 3, total: 3, label, .. } if label == "eng - Commentary"),
+        matches!(&event, Event::AudioTrack { index: 3, total: 3, label, .. } if label.0 == "eng - Commentary"),
         "{event:?}"
     );
     eprintln!("bascule piste suivante : {elapsed:?}");
@@ -117,7 +117,7 @@ fn m1_next_audio_track_cycles_and_skips_the_unreadable_one() {
     harness.engine.send(Command::NextAudioTrack);
     let (event, _) = wait_audio_track_event(&mut harness);
     assert!(
-        matches!(&event, Event::AudioTrack { index: 1, total: 3, label, .. } if label == "eng - Original"),
+        matches!(&event, Event::AudioTrack { index: 1, total: 3, label, .. } if label.0 == "eng - Original"),
         "{event:?}"
     );
     let after = harness.collect(Duration::from_millis(800));

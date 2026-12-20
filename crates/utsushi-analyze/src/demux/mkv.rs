@@ -8,10 +8,10 @@
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use utsushi_ipc::limits::{
-    MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_DIMENSION, MAX_POSITION_US, MAX_TITLE_LEN, MAX_TRACKS,
-    MIN_AUDIO_SAMPLE_RATE,
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_CHAPTERS, MAX_DIMENSION, MAX_DURATION_MS, MAX_POSITION_US,
+    MAX_TITLE_LEN, MAX_TRACKS, MIN_AUDIO_SAMPLE_RATE,
 };
-use utsushi_ipc::{Codec, ColorMatrix, Rotation, Title, TrackInfo, TrackKind};
+use utsushi_ipc::{ChapterInfo, Codec, ColorMatrix, Rotation, Title, TrackInfo, TrackKind};
 
 use super::{DemuxError, DemuxPacket, VideoTrackConfig};
 use crate::limits::{
@@ -74,6 +74,12 @@ const ID_BLOCK: u32 = 0xA1;
 const ID_REFERENCE_BLOCK: u32 = 0xFB;
 
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
+const ID_CHAPTERS: u32 = 0x1043_A770;
+const ID_EDITION_ENTRY: u32 = 0x45B9;
+const ID_CHAPTER_ATOM: u32 = 0xB6;
+const ID_CHAPTER_TIME_START: u32 = 0x91;
+const ID_CHAPTER_DISPLAY: u32 = 0x80;
+const ID_CHAPTER_STRING: u32 = 0x85;
 const ID_TAGS: u32 = 0x1254_C367;
 
 const TRACK_TYPE_VIDEO: u64 = 1;
@@ -105,6 +111,7 @@ struct SeekTargets {
     info: Option<u64>,
     tracks: Option<u64>,
     cues: Option<u64>,
+    chapters: Option<u64>,
     extra_seekheads: Vec<u64>,
 }
 
@@ -332,6 +339,7 @@ pub struct MkvDemuxer<R> {
     cursor: EbmlCursor<R>,
     config: VideoTrackConfig,
     tracks: Vec<TrackInfo>,
+    chapters: Vec<ChapterInfo>,
     video_track_number: u64,
     header_strip: Vec<u8>,
     timestamp_scale_ns: u64,
@@ -377,6 +385,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut duration_ticks: Option<f64> = None;
         let mut video_track: Option<ParsedVideoTrack> = None;
         let mut parsed_tracks: Vec<TrackInfo> = Vec::new();
+        let mut parsed_chapters: Vec<ChapterInfo> = Vec::new();
+        let mut chapters_seen = false;
         let mut raw_cues: Vec<RawCue> = Vec::new();
         let mut total_cues_bytes: u64 = 0;
         let mut total_cue_points: u32 = 0;
@@ -432,6 +442,13 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     cues_hook(false);
                     parsed?;
                     parsed_cues = true;
+                }
+                ID_CHAPTERS if !chapters_seen => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
+                    let end = cursor.resolve_end(size, segment_end, false)?;
+                    parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
+                    chapters_seen = true;
                 }
                 _ => {}
             }
@@ -514,6 +531,24 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 parsed?;
             }
         }
+        if !chapters_seen {
+            let chapters_pos = if let Some(pos) = seek_targets.chapters
+                && !is_unverifiable_offset(&seg_index, pos)
+            {
+                if lookup_top_level(&seg_index.top_level, pos) != Some(ID_CHAPTERS) {
+                    return Err(DemuxError::MalformedData);
+                }
+                Some(pos)
+            } else {
+                seg_index.top_level.iter().find(|&&(_, id)| id == ID_CHAPTERS).map(|&(pos, _)| pos)
+            };
+            if let Some(pos) = chapters_pos {
+                cursor.seek_to(pos)?;
+                let (_, size) = cursor.read_header(segment_end)?;
+                let end = cursor.resolve_end(size, segment_end, false)?;
+                parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
+            }
+        }
 
         let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
         let scale_ns = timestamp_scale_ns.unwrap_or(DEFAULT_TIMESTAMP_SCALE_NS);
@@ -560,6 +595,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             cursor,
             config: track.config,
             tracks: parsed_tracks,
+            chapters: parsed_chapters,
             video_track_number: track.track_number,
             header_strip: track.header_strip,
             timestamp_scale_ns: scale_ns,
@@ -585,6 +621,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     /// Liste bornée des pistes déclarées dans `Tracks` (au plus `MAX_TRACKS`).
     pub fn tracks(&self) -> &[TrackInfo] {
         &self.tracks
+    }
+
+    /// Liste bornée des chapitres de la première édition de `Chapters` (au plus `MAX_CHAPTERS`, triés par temps).
+    pub fn chapters(&self) -> &[ChapterInfo] {
+        &self.chapters
     }
 
     /// Nombre d'entrées d'index (`Cues`) retenues pour la piste vidéo.
@@ -617,7 +658,14 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 if self.current_cluster_unknown_size
                     && matches!(
                         id,
-                        ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS
+                        ID_CLUSTER
+                            | ID_CUES
+                            | ID_ATTACHMENTS
+                            | ID_CHAPTERS
+                            | ID_TAGS
+                            | ID_SEEK_HEAD
+                            | ID_INFO
+                            | ID_TRACKS
                     )
                 {
                     self.cursor.seek_to(elem_start)?;
@@ -944,7 +992,10 @@ fn probe_first_video_block_lacing<R: Read + Seek>(
             let elem_start = cursor.pos;
             let (id, size) = cursor.read_header(cluster_end)?;
             if current_cluster_unknown
-                && matches!(id, ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS)
+                && matches!(
+                    id,
+                    ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_CHAPTERS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS
+                )
             {
                 cursor.seek_to(elem_start)?;
                 current_cluster_end = None;
@@ -1166,6 +1217,7 @@ fn parse_seek_head<R: Read + Seek>(
                     ID_INFO => targets.info = Some(abs),
                     ID_TRACKS => targets.tracks = Some(abs),
                     ID_CUES => targets.cues = Some(abs),
+                    ID_CHAPTERS => targets.chapters = Some(abs),
                     ID_SEEK_HEAD => targets.extra_seekheads.push(abs),
                     _ => {}
                 }
@@ -1174,6 +1226,101 @@ fn parse_seek_head<R: Read + Seek>(
         cursor.seek_to(elem_end)?;
     }
     Ok(())
+}
+
+/// Lit les chapitres de la première `EditionEntry` d'un bloc `Chapters` (0x1043A770), sans imbrication :
+/// au plus `MAX_CHAPTERS` chapitres, titres assainis par `Title`, bornés par le budget d'éléments et d'octets.
+fn parse_chapters<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Vec<ChapterInfo>, DemuxError> {
+    let mut chapters = Vec::new();
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_EDITION_ENTRY {
+            parse_edition_entry(cursor, elem_end, budget, &mut chapters)?;
+            // Première édition seulement : on s'arrête sans consommer de budget sur les éditions suivantes.
+            break;
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    chapters.sort_by_key(|c| c.start_ms);
+    Ok(chapters)
+}
+
+fn parse_edition_entry<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+    chapters: &mut Vec<ChapterInfo>,
+) -> Result<(), DemuxError> {
+    while cursor.pos < end && chapters.len() < MAX_CHAPTERS {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_CHAPTER_ATOM
+            && let Some(chapter) = parse_chapter_atom(cursor, elem_end, budget)?
+        {
+            chapters.push(chapter);
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(())
+}
+
+fn parse_chapter_atom<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Option<ChapterInfo>, DemuxError> {
+    let mut start_ms: Option<u64> = None;
+    let mut title = Title::default();
+    let mut display_seen = false;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        match id {
+            ID_CHAPTER_TIME_START => {
+                let ns = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                start_ms = Some(ns / 1_000_000);
+            }
+            ID_CHAPTER_DISPLAY if !display_seen => {
+                display_seen = true;
+                title = parse_chapter_display(cursor, elem_end, budget)?;
+            }
+            // Les ChapterAtom imbriqués et autres éléments ne sont pas descendus (hors périmètre, profondeur bornée).
+            _ => {}
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(start_ms.filter(|&ms| ms <= MAX_DURATION_MS).map(|start_ms| ChapterInfo { start_ms, title }))
+}
+
+fn parse_chapter_display<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Title, DemuxError> {
+    let mut title = Title::default();
+    let mut string_seen = false;
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_CHAPTER_STRING && !string_seen {
+            string_seen = true;
+            let len = (elem_end - cursor.pos).min(MAX_TRACK_NAME_READ);
+            let raw = cursor.read_bytes_bounded(len, MAX_TRACK_NAME_READ as usize, elem_end)?;
+            let text = String::from_utf8_lossy(&raw);
+            title = Title::sanitized(text.trim_end_matches('\0'));
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(title)
 }
 
 fn parse_info<R: Read + Seek>(

@@ -927,7 +927,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 }
                 ChildEvent::Message(Message::StatsReply { .. }) => {}
                 ChildEvent::Message(Message::AudioTrackReply { epoch, track_id, code, sample_rate, channels }) => {
-                    if epoch == self.epoch && self.pending_select == Some(track_id) {
+                    // La réponse peut venir d'avant un saut : le format du tampon a changé quand même.
+                    if epoch <= self.epoch && self.pending_select == Some(track_id) {
                         self.pending_select = None;
                         self.track_result = Some(match code {
                             None => self.adopt_track_format(sample_rate, channels).map(|()| track_id),
@@ -1049,7 +1050,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.input_format = Some(format);
         self.pending_pcm.clear();
         self.pending_pos = 0;
-        self.pending_release = None;
+        // Le bloc de l'ancienne piste tenu (pause, sortie pleine) est rendu : le fils l'attend pour continuer.
+        if let Some((offset_bytes, frames)) = self.pending_release.take() {
+            self.release_block(offset_bytes, frames)?;
+        }
         if let Some(output) = self.output.as_mut() {
             output.clear();
             self.resampler = Some(
@@ -2089,6 +2093,48 @@ mod tests {
         let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
         pipeline.select_track(3);
         assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::AudioStopped)));
+    }
+
+    /// Revue #236 GIVEN une bascule réussie alors que le principal tient un bloc (pause) WHEN la réponse arrive THEN le bloc
+    /// est rendu au fils (sans quoi il attend sa libération pour toujours).
+    #[test]
+    fn given_a_track_switch_with_a_held_block_when_the_child_agrees_then_the_block_is_released() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ring_init(1),
+            ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }),
+        ]);
+        let sent = Arc::clone(&peer.sent);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, true);
+        pipeline.poll(&file).expect("poll");
+        assert!(pipeline.pending_release.is_some(), "bloc tenu en pause");
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert!(pipeline.pending_release.is_none());
+        assert!(
+            sent.lock().expect("sent").contains(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }),
+            "le bloc de l'ancienne piste doit être rendu"
+        );
+    }
+
+    /// Revue #236 GIVEN une sélection puis un seek en vol WHEN la réponse d'avant le saut arrive THEN elle est prise en
+    /// compte (format adopté, bascule terminée) et une nouvelle sélection reste possible.
+    #[test]
+    fn given_a_seek_in_flight_during_a_track_switch_when_the_old_reply_arrives_then_it_still_completes() {
+        let (mut pipeline, _sent, file) = started_pipeline();
+        pipeline.select_track(3);
+        pipeline.seek(5_000_000).expect("seek");
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert_eq!(pipeline.input_format.expect("format").channels(), 1);
+        pipeline.select_track(4);
+        assert_eq!(pipeline.take_track_result(), None, "nouvelle demande acceptée, pas de refus immédiat");
     }
 
     /// GIVEN un seek vers l'époque 2

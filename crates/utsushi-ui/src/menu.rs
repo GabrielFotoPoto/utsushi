@@ -40,7 +40,7 @@ impl AudioReason {
 }
 
 /// Une piste audio telle que le menu la reçoit du moteur. L'intitulé est un texte brut déjà assaini.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AudioMenuEntry {
     /// Identifiant de piste du conteneur ; `None` : non désignable.
     pub track_id: Option<u32>,
@@ -51,6 +51,19 @@ pub struct AudioMenuEntry {
     pub reason: Option<AudioReason>,
     /// Nom du codec, pour la raison « non prise en charge (DTS) » ; vide si inconnu.
     pub codec: String,
+}
+
+impl std::fmt::Debug for AudioMenuEntry {
+    /// Sans l'intitulé, venu du fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioMenuEntry")
+            .field("track_id", &self.track_id)
+            .field("label_bytes", &self.label.len())
+            .field("active", &self.active)
+            .field("reason", &self.reason)
+            .field("codec", &self.codec)
+            .finish()
+    }
 }
 
 /// Ce qu'une ligne déclenche.
@@ -64,7 +77,7 @@ pub enum MenuTarget {
 }
 
 /// Une ligne du menu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub target: MenuTarget,
     /// Intitulé brut d'une piste audio ; vide pour les lignes d'action (leur texte vient de la fenêtre).
@@ -79,6 +92,19 @@ pub struct MenuItem {
     pub reason: Option<AudioReason>,
     /// Détail de la raison (nom du codec).
     pub detail: String,
+}
+
+impl std::fmt::Debug for MenuItem {
+    /// Sans l'intitulé, venu du fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuItem")
+            .field("target", &self.target)
+            .field("label_bytes", &self.label.len())
+            .field("checked", &self.checked)
+            .field("unavailable", &self.unavailable)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 impl MenuItem {
