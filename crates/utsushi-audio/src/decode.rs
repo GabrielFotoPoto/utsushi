@@ -22,10 +22,8 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Tr
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
-use utsushi_ipc::ErrorCode;
-use utsushi_ipc::limits::{
-    MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US, MIN_AUDIO_SAMPLE_RATE,
-};
+use utsushi_ipc::limits::{MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_POSITION_US};
+use utsushi_ipc::{Codec, ErrorCode, Readability, Unreadable, audio_readability};
 
 #[cfg(windows)]
 use crate::mft_aac::MftAacDecoder;
@@ -154,15 +152,13 @@ impl AudioDecoderSession {
         let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
 
         let codec = params.codec;
-        // Refus typé et explicite des codecs hors périmètre S.2 (CS5, Q2 : jamais de silence).
-        if codec == CODEC_ID_OPUS || codec == CODEC_ID_ALAC {
-            return Err(ErrorCode::UnsupportedAudio);
-        }
+        // Refus typé et explicite (CS5, jamais de silence) : la règle « lisible » est celle d'`utsushi-ipc`, la même
+        // que le principal applique à la sonde. Les refus propres au flux (ASC, HE-AAC) viennent plus bas.
+        let ipc_codec = ipc_codec_of(codec);
+        refuse_if_unreadable(ipc_codec, 0, 0)?;
 
         let sample_rate = params.sample_rate.ok_or(ErrorCode::CorruptMedia)?;
-        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
-            return Err(ErrorCode::LimitExceeded);
-        }
+        refuse_if_unreadable(ipc_codec, 0, sample_rate)?;
         let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
         let channels_usize = if is_ac3 {
             // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
@@ -181,10 +177,9 @@ impl AudioDecoderSession {
             return Err(ErrorCode::UnsupportedAudio);
         }
         let channels = channels_usize as u8;
-        if !crate::downmix::is_supported_channel_count(channels) {
-            // 3, 4, 5 ou 7 canaux : refus type sans lecture trompeuse de L/R seuls (B5).
-            return Err(ErrorCode::UnsupportedAudio);
-        }
+        // 3, 4, 5 ou 7 canaux (et AAC 7.1) : refus typé sans lecture trompeuse de L/R seuls (B4, B5). Pour l'AC-3 le
+        // nombre de canaux ne vient pas du conteneur : il est négocié à la première trame décodée.
+        refuse_if_unreadable(ipc_codec, if is_ac3 { 0 } else { channels }, sample_rate)?;
 
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
@@ -193,10 +188,6 @@ impl AudioDecoderSession {
         let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
             #[cfg(windows)]
             {
-                if !matches!(channels, 1 | 2 | 6) {
-                    // AAC 7.1 (8 canaux) ou autre disposition hors {1, 2, 6} : refus type (B4, B5).
-                    return Err(ErrorCode::UnsupportedAudio);
-                }
                 let asc = params.extra_data.as_deref().unwrap_or(&[]);
                 let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
                 let r = mft.sample_rate();
@@ -576,6 +567,39 @@ pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
     }
     let aot = asc[0] >> 3;
     aot == 5 || aot == 29
+}
+
+/// Codec Symphonia vers le codec de la règle partagée ; les familles PCM et autres passent par `Pcm` (le décodeur
+/// Symphonia refuse lui-même ce qu'il ne connaît pas).
+fn ipc_codec_of(codec: AudioCodecId) -> Codec {
+    if codec == CODEC_ID_FLAC {
+        Codec::Flac
+    } else if codec == CODEC_ID_VORBIS {
+        Codec::Vorbis
+    } else if codec == CODEC_ID_MP3 || codec == CODEC_ID_MP2 || codec == CODEC_ID_MP1 {
+        Codec::Mp3
+    } else if codec == CODEC_ID_AAC {
+        Codec::Aac
+    } else if codec == CODEC_ID_AC3 {
+        Codec::Ac3
+    } else if codec == CODEC_ID_EAC3 {
+        Codec::Eac3
+    } else if codec == CODEC_ID_OPUS {
+        Codec::Opus
+    } else if codec == CODEC_ID_ALAC {
+        Codec::Alac
+    } else {
+        Codec::Pcm
+    }
+}
+
+/// Applique la règle « lisible » : `Unreadable` donne le même code d'erreur que les refus d'origine.
+fn refuse_if_unreadable(codec: Codec, channels: u8, sample_rate: u32) -> Result<(), ErrorCode> {
+    match audio_readability(codec, channels, sample_rate) {
+        Readability::Unreadable(Unreadable::SampleRate) => Err(ErrorCode::LimitExceeded),
+        Readability::Unreadable(_) => Err(ErrorCode::UnsupportedAudio),
+        Readability::Readable | Readability::Unknown => Ok(()),
+    }
 }
 
 fn map_unsupported_raw_error(raw_kind: &str) -> ErrorCode {

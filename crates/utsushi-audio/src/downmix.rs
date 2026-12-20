@@ -17,11 +17,7 @@ pub const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// puis compression douce `tanh` vers `1.0` sans jamais depasser `[-1.0, 1.0]`.
 pub const SOFT_CLIP_KNEE: f32 = 0.9;
 
-/// Indique si un nombre de canaux d'entree est pris en charge (mono, stereo, 5.1 ou 7.1).
-/// Les dispositions intermediaires (3, 4, 5, 7 canaux) sont refusees (B5).
-pub fn is_supported_channel_count(channels: u8) -> bool {
-    matches!(channels, 1 | 2 | 6 | 8)
-}
+pub use utsushi_ipc::is_supported_channel_count;
 
 /// Ecretage doux simple pour les sommes multicanal BS.775 (en attendant le limiteur vraie crete S.4).
 ///
