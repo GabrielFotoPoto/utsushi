@@ -2,7 +2,8 @@
 //! fenêtre fille de vidéo qui la couvre (la vraie classe, `VideoWindow`, sans GPU) et le menu, fenêtre possédée posée par-dessus.
 //!
 //! Ce que le spike doit prouver (GO / NO-GO) :
-//! 1. le menu est visible **au-dessus** de la fenêtre fille de la vidéo (le point au centre appartient au menu) ;
+//! 1. le menu est visible **au-dessus** de la fenêtre propriétaire et donc de la fenêtre fille de la vidéo dans la
+//!    pile z (indépendamment des fenêtres des autres processus) ;
 //! 2. il est possédé par le lecteur, sans entrée dans la barre des tâches, et reste dans la zone de travail de l'écran ;
 //! 3. il prend le premier plan (le clavier) et le rend ; la perte du premier plan est signalée à l'appelant ;
 //! 4. il se cache et se remontre par Win32 sans perdre ses styles ; il disparaît avec son composant ;
@@ -26,12 +27,12 @@ use utsushi_render::{PhysicalRect, VideoWindow};
 use utsushi_ui::menu::ContextMenu;
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::{ActionTable, MainWindow, PlaylistState};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindow,
-    IsWindowVisible, PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WindowFromPoint,
+    GA_ROOT, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    IsWindow, IsWindowVisible, PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE,
 };
 
 fn pump(ms: u64) {
@@ -51,12 +52,35 @@ fn ex_style(hwnd: HWND) -> u32 {
     unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
 }
 
-/// La fenêtre de premier niveau qui reçoit un clic à ce point.
-fn top_level_at(x: i32, y: i32) -> HWND {
-    // SAFETY : requête de test de clic du système, sans entrée envoyée.
-    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
-    // SAFETY : `GetAncestor` accepte une poignée quelconque.
-    unsafe { GetAncestor(hit, GA_ROOT) }
+/// Vrai si `upper` est au-dessus de `lower` dans la pile des fenêtres de premier niveau. Ne dépend pas des
+/// fenêtres des autres processus : seule la chaîne z entre les deux est parcourue.
+fn is_above_in_z_order(upper: HWND, lower: HWND) -> bool {
+    let mut current = upper;
+    loop {
+        // SAFETY : `GetWindow` accepte une poignée de fenêtre vivante de ce processus ; `GW_HWNDNEXT` lit la z-order.
+        let next = match unsafe { GetWindow(current, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() => next,
+            _ => return false,
+        };
+        if next == lower {
+            return true;
+        }
+        if next == current {
+            return false;
+        }
+        current = next;
+    }
+}
+
+/// Vérifie que le menu est visible et au-dessus de sa fenêtre propriétaire (donc de la vidéo enfant) dans la z-order,
+/// sans supposer que le processus de test soit au premier plan ni qu'aucune autre fenêtre ne couvre l'écran.
+fn assert_menu_above_video(menu: HWND, owner: HWND, video: HWND) {
+    assert!(visible(owner), "fenêtre du lecteur visible");
+    assert!(visible(video), "fenêtre vidéo visible");
+    assert!(visible(menu), "menu visible");
+    // SAFETY : `GetAncestor` accepte une poignée de fenêtre vivante de ce processus.
+    assert_eq!(unsafe { GetAncestor(video, GA_ROOT) }, owner, "la vidéo est dans la fenêtre du lecteur");
+    assert!(is_above_in_z_order(menu, owner), "le menu est au-dessus du lecteur et de sa vidéo dans la z-order");
 }
 
 #[test]
@@ -79,11 +103,13 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     // Un propriétaire inexistant est refusé tout de suite, sans fenêtre ni erreur de boucle.
     assert!(MenuPopup::create(HWND(std::ptr::null_mut()), &theme, || {}).is_err(), "propriétaire inexistant");
 
-    // La fenêtre fille de la vidéo couvre toute la zone cliente du lecteur : si le menu passait dessous, le test échouerait.
+    // La fenêtre fille de la vidéo couvre toute la zone cliente du lecteur : si le menu passait dessous, le test
+    // échouerait par l'ordre z.
     let video = VideoWindow::create(owner.0 as isize).expect("fenêtre de la vidéo");
     let client = main.window().size();
     video.place(PhysicalRect { x: 0, y: 0, width: client.width, height: client.height }).expect("pose de la vidéo");
     pump(200);
+    let video_hwnd = HWND(video.hwnd() as *mut std::ffi::c_void);
 
     // Création : cachée, la fenêtre système n'existe qu'après un tour de boucle.
     let blurred = Rc::new(Cell::new(0_u32));
@@ -111,9 +137,8 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     assert!(visible(hwnd), "montrée");
     assert_eq!(popup.screen_rect(), Some(rect), "posée exactement où demandé, même après un tour de boucle");
 
-    // 1. Le menu est au-dessus de la fenêtre fille de la vidéo : le centre du menu lui appartient.
-    let (px, py) = (x + size.0 as i32 / 2, y + size.1 as i32 / 2);
-    assert_eq!(top_level_at(px, py), hwnd, "le point au centre du menu appartient au menu, pas à la vidéo");
+    // 1. Le menu est au-dessus de la fenêtre propriétaire et de sa fenêtre fille de vidéo dans la z-order.
+    assert_menu_above_video(hwnd, owner, video_hwnd);
 
     // 2. Possédé par le lecteur, sans entrée dans la barre des tâches, dans la zone de travail.
     // SAFETY : fenêtre vivante de ce processus.
@@ -186,7 +211,7 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     assert!(visible(hwnd), "remontrée");
     assert_eq!(ex_style(hwnd) & WS_EX_APPWINDOW.0, 0);
     let _ = WS_EX_NOACTIVATE;
-    assert_eq!(top_level_at(px, py), hwnd, "toujours au-dessus de la vidéo après remontrage");
+    assert_menu_above_video(hwnd, owner, video_hwnd);
 
     // Fermeture : la fenêtre part avec son composant, celle du lecteur reste.
     drop(popup);
