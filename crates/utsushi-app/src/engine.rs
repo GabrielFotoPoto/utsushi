@@ -152,7 +152,7 @@ pub enum Event {
     Bitrate(Option<u32>),
     /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
     /// et tronqué (lot M.1).
-    AudioTrack { index: u8, total: u8, label: String, serial: u32 },
+    AudioTrack { index: u8, total: u8, label: utsushi_ui::osd::HiddenText, serial: u32 },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
     AudioTrackSingle { serial: u32 },
 }
@@ -1082,12 +1082,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                             if let Some(entry) = self.audio_tracks.entries().get(index) {
                                 let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
                                 let total = u8::try_from(self.audio_tracks.len()).unwrap_or(u8::MAX);
-                                sink(Event::AudioTrack { index: position, total, label: entry.label.clone(), serial });
+                                sink(Event::AudioTrack {
+                                    index: position,
+                                    total,
+                                    label: utsushi_ui::osd::HiddenText(entry.label.clone()),
+                                    serial,
+                                });
                             }
                         }
                         Err(kind) => {
-                            // Refus à l'exécution : la piste précédente continue, celle-ci n'est plus proposée (4.4).
-                            self.audio_tracks.mark_unreadable(index);
+                            // Refus typé du décodeur : la piste précédente continue, celle-ci n'est plus proposée (4.4).
+                            // Un échec de transport (`AudioStopped`) ne dit rien de la piste : elle reste proposée.
+                            if kind == ErrorKind::UnsupportedAudio {
+                                self.audio_tracks.mark_unreadable(index);
+                            }
                             sink(Event::AudioNotice { error: UserError::new(kind), serial });
                         }
                     }
@@ -1104,6 +1112,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             Err(kind) => {
                 let played = audio.blocks_received() > 0;
                 self.audio = None;
+                self.pending_switch = None;
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
@@ -1312,7 +1321,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             NextTrack::Single => sink(Event::AudioTrackSingle { serial }),
             NextTrack::To(index) => {
                 let track_id = self.audio_tracks.entries()[index].track_id;
-                if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id) {
+                // Avant le premier bloc, le tampon n'est pas prêt : la demande serait refusée et bannirait une bonne piste.
+                if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id)
+                    && audio.blocks_received() > 0
+                {
                     audio.select_track(track_id);
                     self.pending_switch = Some(index);
                 }
@@ -1393,6 +1405,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             && let Err(kind) = audio.seek(target_us)
         {
             self.audio = None;
+            self.pending_switch = None;
             self.pending_audio_notice = Some(kind);
         }
         self.queue.clear();
@@ -3199,7 +3212,8 @@ mod son_s3_tests {
 
     /// Un `Play` avec trois pistes (FLAC par défaut, Opus illisible, MP3), la première jouant.
     fn play_with_three_tracks() -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
-        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        // Le son joue déjà (au moins un bloc reçu) : le tampon est prêt à une bascule.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 1, ..Default::default() });
         play.audio_tracks = AudioTracks::from_probe(&[
             audio_info(Codec::Flac, true, 2, "Original"),
             audio_info(Codec::Opus, false, 3, "Opus"),
@@ -3235,11 +3249,41 @@ mod son_s3_tests {
         play.poll_audio(&sink, 1);
         assert_eq!(
             track_events(&events),
-            [Event::AudioTrack { index: 3, total: 3, label: "eng - Commentary".to_owned(), serial: 1 }]
+            [Event::AudioTrack {
+                index: 3,
+                total: 3,
+                label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                serial: 1
+            }]
         );
         assert_eq!(play.audio_tracks.active(), Some(2));
         play.request_next_audio_track(&sink, 1);
         assert_eq!(play.audio.as_ref().expect("audio").selected, [4, 2]);
+    }
+
+    /// Revue #236 GIVEN « piste suivante » avant le premier bloc (tampon pas prêt) THEN rien n'est demandé et rien n'est
+    /// banni ; GIVEN un son tombé en panne pendant une bascule THEN la bascule en attente est oubliée ; GIVEN un échec de
+    /// transport (`AudioStopped`) THEN la piste reste proposée.
+    #[test]
+    fn given_a_switch_before_the_first_block_or_a_transport_failure_when_requested_then_no_track_is_banned() {
+        let mut play = play_with_three_tracks();
+        play.audio.as_mut().expect("audio").blocks = 0;
+        let (sink, _events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, None, "avant le premier bloc : ignoré");
+        assert!(play.audio.as_ref().expect("audio").selected.is_empty());
+        play.audio.as_mut().expect("audio").blocks = 1;
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::AudioStopped));
+        play.poll_audio(&sink, 1);
+        assert!(play.audio_tracks.entries()[2].readable, "un échec de transport ne bannit pas la piste");
+        assert_eq!(play.pending_switch, None);
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, Some(2));
+        play.audio.as_mut().expect("audio").fail_poll = true;
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none());
+        assert_eq!(play.pending_switch, None, "panne du son : la bascule en attente est oubliée");
     }
 
     /// 4.3 GIVEN une seule piste lisible WHEN piste suivante THEN « une seule piste », aucune sélection.

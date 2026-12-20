@@ -77,6 +77,8 @@ impl Watchdog {
                 // Un seek rend tous les emplacements et quitte le mode pas à pas : les fences de l'ancienne époque ne comptent plus.
                 self.fences.clear();
                 self.stepping = false;
+                // Une réponse de sélection d'une époque antérieure est jetée par la session : l'attente est caduque.
+                self.select_pending = false;
                 match self.peer {
                     Peer::Analyze => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
@@ -129,7 +131,13 @@ impl Watchdog {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
             }
-            Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
+            // Après `Eos` le fils répond encore à une sélection en attente (refus typé) : le délai de la réponse reste.
+            Trigger::Received(Message::Eos { .. }) => {
+                if !self.select_pending {
+                    self.phase = None;
+                }
+            }
+            Trigger::Received(Message::Hello { .. } | Message::Probe(_)) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
                 self.select_pending = false;
                 self.phase = None;
@@ -553,6 +561,40 @@ mod tests {
         assert_eq!(rig.failure_at(secs(30)), Some(Failure::NoFrame), "le bloc en vol n'a pas levé le délai");
         let reply = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 2 };
         rig.receive(reply, secs(12));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN une sélection de piste en attente WHEN un seek change d'époque (la réponse ancienne sera jetée) THEN le délai de
+    // la réponse est caduc : un bloc de la nouvelle époque tenu longtemps (pause) ne provoque aucun faux NoFrame.
+    #[test]
+    fn audio_seek_during_a_select_clears_the_pending_reply_wait() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(10));
+        rig.send(Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }, secs(11));
+        rig.receive(Message::AudioBlockReady { epoch: 2, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(12));
+        assert_eq!(rig.failure_at(secs(3600)), None, "bloc tenu par le principal : jamais de faux NoFrame");
+    }
+
+    // GIVEN une sélection de piste en attente WHEN `Eos` arrive THEN le fils répond encore : le délai de la réponse
+    // reste armé ; la réponse le lève.
+    #[test]
+    fn audio_end_of_stream_during_a_select_keeps_the_reply_wait() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(4));
+        rig.receive(Message::Eos { epoch: 1 }, secs(5));
+        assert_eq!(rig.failure_at(secs(23)), None);
+        assert_eq!(rig.failure_at(secs(24)), Some(Failure::NoFrame), "la réponse n'est jamais venue");
+        let reply = Message::AudioTrackReply {
+            epoch: 1,
+            track_id: 3,
+            code: Some(utsushi_ipc::ErrorCode::NotSupported),
+            sample_rate: 0,
+            channels: 0,
+        };
+        rig.receive(reply, secs(6));
         assert_eq!(rig.failure_at(secs(3600)), None);
     }
 

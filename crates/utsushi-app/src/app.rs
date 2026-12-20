@@ -1269,8 +1269,8 @@ impl App {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.main.set_audio_track_index(i32::from(index));
                     self.main.set_audio_track_total(i32::from(total));
-                    self.main.set_audio_track_label(label.as_str().into());
-                    self.show_osd(OsdMessage::AudioTrack { index, total, label });
+                    self.main.set_audio_track_label(label.0.as_str().into());
+                    self.show_osd(OsdMessage::AudioTrack { index, total, label: label.0 });
                 }
             }
             Event::AudioTrackSingle { serial } => {

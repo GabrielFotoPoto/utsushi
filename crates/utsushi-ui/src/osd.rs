@@ -37,6 +37,16 @@ pub enum OsdMessage {
     SingleAudioTrack,
 }
 
+/// Texte brut venu d'un fichier (intitulé de piste) : son `Debug` n'en montre que la taille (C29).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HiddenText(pub String);
+
+impl std::fmt::Debug for HiddenText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HiddenText({} octets)", self.0.len())
+    }
+}
+
 impl std::fmt::Debug for OsdMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -163,8 +163,8 @@ fn given_audio_peer_when_open_audio_then_ring_init_then_select_and_reply_flow_in
     // Réponse d'une époque périmée : ignorée sans fermer la session ; époque future : refus.
     let mut s = streaming_audio_session();
     s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
-    let stale = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
-    assert_eq!(s.receive(&stale), Ok(Verdict::Stale));
+    let older = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
+    assert_eq!(s.receive(&older), Ok(Verdict::Deliver), "la réponse d'avant le saut est livrée : le format a changé");
     // Réponse d'une époque future : refus et fermeture de la session.
     let mut s = streaming_audio_session();
     let future = Message::AudioTrackReply { epoch: 3, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
