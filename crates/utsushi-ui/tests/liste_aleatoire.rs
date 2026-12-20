@@ -229,3 +229,30 @@ fn shortcuts_screen_lists_toggle_playlist_shuffle_under_files_with_ctrl_shift_s(
     assert_eq!(entry.group, ShortcutGroup::Files);
     assert_eq!(entry.keys, "Ctrl+Maj+S");
 }
+
+#[test]
+fn given_10_files_and_fixed_seeds_when_shuffled_then_order_differs_from_sequential_and_varies_by_seed() {
+    let sequential: Vec<usize> = (0..10).collect();
+
+    let mut pl_a = PlaylistState::new();
+    pl_a.load("DEMO-Serie", demo_series(10), 0, false);
+    assert!(pl_a.set_shuffle_with_seed(true, FIXED_SEED));
+    let order_a = pl_a.shuffle_order().to_vec();
+
+    let mut pl_b = PlaylistState::new();
+    pl_b.load("DEMO-Serie", demo_series(10), 0, false);
+    assert!(pl_b.set_shuffle_with_seed(true, FIXED_SEED ^ 0xA5A5_5A5A_F0F0_0F0F));
+    let order_b = pl_b.shuffle_order().to_vec();
+
+    assert_ne!(order_a, sequential, "la permutation doit differer de l'ordre sequentiel");
+    assert_ne!(order_b, sequential, "la seconde permutation doit aussi differer de l'ordre sequentiel");
+    assert_ne!(order_a, order_b, "deux graines differentes doivent donner deux ordres differents");
+
+    for (label, order) in [("graine A", &order_a), ("graine B", &order_b)] {
+        assert_eq!(order.len(), 10, "{label} : 10 entrees attendues");
+        assert_eq!(order[0], 0, "{label} : l'entree en cours reste en position 0");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, sequential, "{label} : chaque index 0..10 doit apparaitre exactement une fois");
+    }
+}
