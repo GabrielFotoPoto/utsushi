@@ -375,6 +375,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu_blurred_at: Cell::new(None),
         properties: RefCell::new(None),
         properties_unavailable: Cell::new(false),
+        properties_pending: Cell::new(false),
         last_probe: RefCell::new(None),
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
@@ -527,6 +528,7 @@ struct App {
     /// Fenêtre Propriétés (lot T2) : créée à la première ouverture, au-dessus de la vidéo DX12.
     properties: RefCell<Option<PropertiesPopup>>,
     properties_unavailable: Cell<bool>,
+    properties_pending: Cell<bool>,
     /// Dernière sonde reçue du moteur (`serial`, `ProbeInfo`, taille en octets), sans re-sonder le fichier.
     last_probe: RefCell<Option<LastProbe>>,
     osd_notice_hidden: Cell<bool>,
@@ -1055,6 +1057,8 @@ impl App {
         // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
         self.leave_current();
         self.file.borrow_mut().opening();
+        self.last_probe.borrow_mut().take();
+        self.refresh_properties();
         self.file_excluded.set(false);
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
@@ -1267,8 +1271,15 @@ impl App {
                 }
             }
             Event::Probed { serial, info, file_size } => {
-                *self.last_probe.borrow_mut() = Some((serial, info, file_size));
-                self.refresh_properties();
+                if store_probe_if_current(
+                    &self.opening.borrow(),
+                    &mut self.last_probe.borrow_mut(),
+                    serial,
+                    info,
+                    file_size,
+                ) {
+                    self.refresh_properties();
+                }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
             Event::Bitrate(value) => {
@@ -1319,6 +1330,7 @@ impl App {
         self.file.borrow_mut().started(path.clone());
         self.refresh_file_excluded();
         *self.current.borrow_mut() = Some(path);
+        self.refresh_properties();
         self.sync_data();
     }
 
@@ -1587,6 +1599,9 @@ impl App {
             if let Some(menu) = self.menu.borrow().as_ref() {
                 menu.set_theme(&theme);
             }
+            if let Some(properties) = self.properties.borrow().as_ref() {
+                properties.set_theme(&theme);
+            }
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
@@ -1594,6 +1609,7 @@ impl App {
         if Language::resolve(language_of(prefs.language), system_language()).apply().is_err() {
             self.data.borrow_mut().language_not_applied();
         }
+        self.refresh_properties();
     }
 
     /// Recopie l'état des données dans la fenêtre : réglages du panneau, mode privé, messages, liste des récents.
@@ -2161,10 +2177,8 @@ impl App {
 
     fn current_properties(&self) -> Option<utsushi_ui::properties::FileProperties> {
         let language = Language::resolve(language_of(self.data.borrow().preferences().language), system_language());
-        let guard = self.last_probe.borrow();
-        let (_, info, file_size) = guard.as_ref()?;
-        let path_owned = self.current.borrow().as_ref().map(|p| p.to_string_lossy().into_owned());
-        Some(from_probe(path_owned.as_deref(), *file_size, info, language))
+        let shown = self.shown_file();
+        build_properties(self.last_probe.borrow().as_ref(), shown.as_deref(), language)
     }
 
     fn refresh_properties(&self) {
@@ -2184,17 +2198,55 @@ impl App {
         let props = self.current_properties();
         let owner_rect = rect_of(self.main_hwnd);
         let scale = self.main.window().scale_factor();
-        if let Some(popup) = self.properties.borrow().as_ref() {
+        self.properties_pending.set(true);
+        let settled = if let Some(popup) = self.properties.borrow().as_ref() {
             popup.set_theme(&self.theme.borrow());
             popup.set_content(props.as_ref());
-            popup.show_centered(owner_rect, scale);
-            popup.take_foreground();
+            if popup.show_centered(owner_rect, scale) {
+                popup.take_foreground();
+                true
+            } else {
+                false
+            }
+        } else {
+            return;
+        };
+        if settled {
+            self.properties_pending.set(false);
+        } else {
+            self.settle_properties(0);
         }
     }
 
+    /// Pose et montre la fenêtre Propriétés dès que sa fenêtre système existe, puis lui donne le clavier.
+    fn settle_properties(&self, tries: u32) {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_millis(u64::from(tries.min(10))), move || {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return };
+            if !app.properties_pending.get() {
+                return;
+            }
+            let owner_rect = rect_of(app.main_hwnd);
+            let scale = app.main.window().scale_factor();
+            let ready = app.properties.borrow().as_ref().is_some_and(|popup| popup.show_centered(owner_rect, scale));
+            if ready {
+                app.properties_pending.set(false);
+                if let Some(popup) = app.properties.borrow().as_ref() {
+                    popup.take_foreground();
+                }
+            } else if tries < 200 {
+                app.settle_properties(tries + 1);
+            }
+        });
+    }
+
     fn close_properties(&self) {
+        self.properties_pending.set(false);
         if let Some(popup) = self.properties.borrow().as_ref() {
             popup.hide();
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient de fermer Propriétés dans ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            self.main.invoke_focus_window();
         }
     }
 
@@ -2525,6 +2577,8 @@ impl App {
         self.overlay.borrow_mut().take();
         self.menu_state.borrow_mut().take();
         self.menu.borrow_mut().take();
+        self.properties_pending.set(false);
+        self.properties.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();
         }
@@ -2577,6 +2631,10 @@ impl Opening {
         serial >= self.session_serial
     }
 
+    fn accepts_probe(&self, serial: u32) -> bool {
+        serial == self.session_serial
+    }
+
     fn pending_path(&self) -> Option<PathBuf> {
         self.pending.as_ref().map(|(path, _)| path.clone())
     }
@@ -2590,6 +2648,30 @@ impl Opening {
         self.pending = None;
         self.pending_recent = None;
     }
+}
+
+fn store_probe_if_current(
+    opening: &Opening,
+    slot: &mut Option<LastProbe>,
+    serial: u32,
+    info: Box<utsushi_ipc::ProbeInfo>,
+    file_size: Option<u64>,
+) -> bool {
+    if !opening.accepts_probe(serial) {
+        return false;
+    }
+    *slot = Some((serial, info, file_size));
+    true
+}
+
+fn build_properties(
+    probe: Option<&LastProbe>,
+    shown_file: Option<&Path>,
+    language: Language,
+) -> Option<utsushi_ui::properties::FileProperties> {
+    let (_, info, file_size) = probe?;
+    let path_owned = shown_file.map(|p| p.to_string_lossy().into_owned());
+    Some(from_probe(path_owned.as_deref(), *file_size, info, language))
 }
 
 fn seconds(us: i64) -> f32 {
@@ -2836,5 +2918,47 @@ mod tests {
         assert!(!schedule.take_due(due - Duration::from_millis(1)));
         assert!(schedule.take_due(due), "écrit une fois le calme revenu");
         assert!(!schedule.take_due(due + Duration::from_secs(1)), "pas de seconde écriture");
+    }
+
+    #[test]
+    fn given_stale_probe_and_ended_file_then_probe_is_filtered_and_filename_stays_visible() {
+        let probe = |duration_ms| {
+            Box::new(utsushi_ipc::ProbeInfo {
+                container: utsushi_ipc::Container::Mkv,
+                duration_ms,
+                video: None,
+                tracks: Vec::new(),
+                chapters: Vec::new(),
+            })
+        };
+        let mut opening = Opening::default();
+        let mut last_probe: Option<LastProbe> = None;
+        let mut file = CurrentFile::default();
+
+        opening.begin(PathBuf::from(r"C:\Videos\ZZ-TEST-a.mkv"), 1);
+        assert!(store_probe_if_current(&opening, &mut last_probe, 1, probe(10_000), Some(100)));
+
+        // Changement vers B (serial 2) : la sonde tardive de A (serial 1) est ignoree.
+        file.opening();
+        last_probe.take();
+        opening.begin(PathBuf::from(r"C:\Videos\ZZ-TEST-b.mkv"), 2);
+        assert!(!store_probe_if_current(&opening, &mut last_probe, 1, probe(10_000), Some(100)));
+        assert!(last_probe.is_none());
+
+        // Sonde de B acceptee avant Started, puis demarrage de B.
+        assert!(store_probe_if_current(&opening, &mut last_probe, 2, probe(20_000), Some(200)));
+        file.started(PathBuf::from(r"C:\Videos\ZZ-TEST-b.mkv"));
+
+        // Fin de lecture (`Ended`) : `current` se vide, mais `CurrentFile` garde le chemin.
+        let mut current: Option<PathBuf> = Some(PathBuf::from(r"C:\Videos\ZZ-TEST-b.mkv"));
+        current.take();
+        assert!(current.is_none());
+        let props = build_properties(last_probe.as_ref(), file.path(), Language::French).expect("proprietes attendues");
+        assert_eq!(props.file_name, "ZZ-TEST-b.mkv");
+        assert_eq!(props.duration, "00:20");
+
+        // Apres fermeture (serial 3), une sonde tardive de B (serial 2) est ignoree.
+        opening.close(3);
+        assert!(!store_probe_if_current(&opening, &mut last_probe, 2, probe(20_000), Some(200)));
     }
 }
