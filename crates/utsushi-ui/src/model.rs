@@ -73,10 +73,17 @@ impl Status {
 pub const CHAPTER_PREV_THRESHOLD_US: i64 = 3_000_000;
 
 /// Chapitre d'un fichier vidéo transmis au modèle UI (#76) : temps de début en microsecondes et titre déjà assaini.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` masque le texte du titre (donnée issue du fichier, règle C29).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Chapter {
     pub start_us: i64,
     pub title: String,
+}
+
+impl std::fmt::Debug for Chapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter").field("start_us", &self.start_us).field("title_bytes", &self.title.len()).finish()
+    }
 }
 
 /// Ce que le programme doit faire en réponse à une action.
@@ -307,10 +314,11 @@ impl Model {
         &self.chapters
     }
 
-    /// Définit les chapitres du fichier ouvert (triés par `start_us`, filtrés sur la durée si connue).
+    /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
     pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
         chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
         chapters.sort_by_key(|c| c.start_us);
+        chapters.dedup_by_key(|c| c.start_us);
         self.chapters = chapters;
     }
 
@@ -1082,11 +1090,16 @@ impl Model {
 
     /// Chapitre précédent (PageUp / Alt+Left, #76) : au-delà de `CHAPTER_PREV_THRESHOLD_US` (3 s) dans le chapitre
     /// courant, revient au début de ce chapitre ; sinon va au chapitre précédent (ou début du premier).
+    /// Avant le premier chapitre (`position_us < chapters[0].start_us`), ne fait rien (n'avance jamais).
     fn previous_chapter(&mut self) -> Vec<Effect> {
         if !self.video_interactive() || self.chapters.is_empty() {
             return Vec::new();
         }
-        let cur = self.chapters.partition_point(|c| c.start_us <= self.position_us).saturating_sub(1);
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        if after == 0 {
+            return Vec::new();
+        }
+        let cur = after - 1;
         let cur_start = self.chapters[cur].start_us;
         let target = if self.position_us >= cur_start.saturating_add(CHAPTER_PREV_THRESHOLD_US) {
             cur

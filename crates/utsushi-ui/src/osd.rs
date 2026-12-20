@@ -1,8 +1,9 @@
 //! Retours à l'écran (sous-lot 2.8, C63) : ce que la superposition montre et pendant combien de temps.
 //!
 //! Le texte lui-même n'est jamais fabriqué ici : le modèle ne donne que le **genre** et la **valeur** du retour
-//! (`forward` et 5 pour « +5 s »), et l'interface (`ui/texts.slint`) les met en phrase dans la langue courante. Aucun
-//! texte venu d'un fichier ne passe par ce module : il n'y a rien à interpréter, ni à journaliser.
+//! (`forward` et 5 pour « +5 s »), et l'interface (`ui/texts.slint`) les met en phrase dans la langue courante.
+//! Seul `OsdMessage::Chapter` transporte un titre issu du fichier (déjà assaini par `Title`) ; son `Debug` masque ce
+//! contenu (règle C29) pour éviter toute fuite en journal.
 //!
 //! Un seul retour est montré à la fois : un second **remplace** le premier (pas d'empilement) et repart pour toute la
 //! durée. Le module ne connaît ni l'horloge ni la fenêtre : l'appelant donne `now` et pose un minuteur.
@@ -13,7 +14,7 @@ use std::time::Duration;
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
 /// Un retour à l'écran. D'autres genres s'ajoutent ici (volume : sous-lot 2.13, chapitres : #76).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OsdMessage {
     /// Vitesse choisie, en pour cent ; `bounded` quand la demande a été ramenée à 25 ou 400 (C71).
     Rate { percent: i32, bounded: bool },
@@ -29,6 +30,29 @@ pub enum OsdMessage {
     Muted,
     /// Saut de chapitre (#76) : index 1..=total, nombre total, titre déjà assaini par `Title`.
     Chapter { index: u16, total: u16, title: String },
+}
+
+impl std::fmt::Debug for OsdMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rate { percent, bounded } => {
+                f.debug_struct("Rate").field("percent", percent).field("bounded", bounded).finish()
+            }
+            Self::Limited { percent, requested } => {
+                f.debug_struct("Limited").field("percent", percent).field("requested", requested).finish()
+            }
+            Self::Skip { seconds } => f.debug_struct("Skip").field("seconds", seconds).finish(),
+            Self::Debit { kbps } => f.debug_struct("Debit").field("kbps", kbps).finish(),
+            Self::Volume { percent } => f.debug_struct("Volume").field("percent", percent).finish(),
+            Self::Muted => write!(f, "Muted"),
+            Self::Chapter { index, total, title } => f
+                .debug_struct("Chapter")
+                .field("index", index)
+                .field("total", total)
+                .field("title_bytes", &title.len())
+                .finish(),
+        }
+    }
 }
 
 impl OsdMessage {

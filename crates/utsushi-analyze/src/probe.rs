@@ -1364,9 +1364,6 @@ fn is_ebml_master(id: u64) -> bool {
             | 0x1654_AE6B // Tracks
             | 0xAE // TrackEntry
             | 0x1043_A770 // Chapters
-            | 0x45B9 // EditionEntry
-            | 0xB6 // ChapterAtom
-            | 0x80 // ChapterDisplay
             | 0x1254_C367 // Tags
     )
 }

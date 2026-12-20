@@ -100,3 +100,49 @@ fn given_chapter_osd_message_when_inspected_then_kind_amount_total_and_title_mat
     assert_eq!(msg.requested(), 3);
     assert_eq!(msg.detail(), "Acte 1");
 }
+
+#[test]
+fn given_duplicate_chapter_timestamps_when_pageup_then_deduped_and_not_stuck() {
+    let mut model = Model::new(ActionTable::standard().expect("table"));
+    model.opening();
+    model.started(90_000_000);
+    model.set_chapters(vec![
+        Chapter { start_us: 0, title: "Intro".into() },
+        Chapter { start_us: 30_000_000, title: "Acte 1a".into() },
+        Chapter { start_us: 30_000_000, title: "Acte 1b".into() },
+        Chapter { start_us: 60_000_000, title: "Final".into() },
+    ]);
+    assert_eq!(model.chapters().len(), 3);
+    // À 30 s, PageUp et Alt+Left reculent bien à 0 s sans rester bloqués sur le doublon.
+    let _ = model.position(30_000_000, 1);
+    let back = model.handle(key(KeyCode::PageUp), T0);
+    assert!(matches!(back.first(), Some(Effect::Seek { target_us: 0, .. })), "{back:?}");
+    let _ = model.position(30_000_000, 2);
+    let back_alt = model.handle(alt(KeyCode::Left), T0);
+    assert!(matches!(back_alt.first(), Some(Effect::Seek { target_us: 0, .. })), "{back_alt:?}");
+}
+
+#[test]
+fn given_position_before_first_chapter_when_pageup_then_noop_without_jumping_forward() {
+    let mut model = Model::new(ActionTable::standard().expect("table"));
+    model.opening();
+    model.started(90_000_000);
+    model.set_chapters(vec![
+        Chapter { start_us: 10_000_000, title: "Chap 1".into() },
+        Chapter { start_us: 40_000_000, title: "Chap 2".into() },
+    ]);
+    let _ = model.position(5_000_000, 1);
+    assert!(model.handle(key(KeyCode::PageUp), T0).is_empty());
+    assert!(model.handle(alt(KeyCode::Left), T0).is_empty());
+}
+
+#[test]
+fn given_chapter_and_osd_when_formatted_with_debug_then_title_is_redacted() {
+    let secret = "ZZ-TEST-TITRE-CONFIDENTIEL";
+    let chapter = Chapter { start_us: 30_000_000, title: secret.into() };
+    let osd = OsdMessage::Chapter { index: 1, total: 2, title: secret.into() };
+    let dbg_chapter = format!("{chapter:?}");
+    let dbg_osd = format!("{osd:?}");
+    assert!(!dbg_chapter.contains(secret), "fuite Debug sur Chapter: {dbg_chapter}");
+    assert!(!dbg_osd.contains(secret), "fuite Debug sur OsdMessage::Chapter: {dbg_osd}");
+}

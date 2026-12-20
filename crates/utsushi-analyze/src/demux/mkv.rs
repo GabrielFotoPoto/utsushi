@@ -1236,14 +1236,14 @@ fn parse_chapters<R: Read + Seek>(
     budget: &mut u32,
 ) -> Result<Vec<ChapterInfo>, DemuxError> {
     let mut chapters = Vec::new();
-    let mut edition_seen = false;
     while cursor.pos < end {
         tick_budget(budget)?;
         let (id, size) = cursor.read_header(end)?;
         let elem_end = cursor.resolve_end(size, end, false)?;
-        if id == ID_EDITION_ENTRY && !edition_seen {
-            edition_seen = true;
+        if id == ID_EDITION_ENTRY {
             parse_edition_entry(cursor, elem_end, budget, &mut chapters)?;
+            // Première édition seulement : on s'arrête sans consommer de budget sur les éditions suivantes.
+            break;
         }
         cursor.seek_to(elem_end)?;
     }
@@ -1257,12 +1257,11 @@ fn parse_edition_entry<R: Read + Seek>(
     budget: &mut u32,
     chapters: &mut Vec<ChapterInfo>,
 ) -> Result<(), DemuxError> {
-    while cursor.pos < end {
+    while cursor.pos < end && chapters.len() < MAX_CHAPTERS {
         tick_budget(budget)?;
         let (id, size) = cursor.read_header(end)?;
         let elem_end = cursor.resolve_end(size, end, false)?;
         if id == ID_CHAPTER_ATOM
-            && chapters.len() < MAX_CHAPTERS
             && let Some(chapter) = parse_chapter_atom(cursor, elem_end, budget)?
         {
             chapters.push(chapter);
