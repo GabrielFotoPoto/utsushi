@@ -10,7 +10,8 @@ use crate::error::IpcError;
 use crate::limits::*;
 use crate::message::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
-    ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+    VideoInfo,
 };
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
@@ -23,7 +24,7 @@ impl Kind {
 
     /// Taille maximale de la trame de ce message (étiquette et charge).
     fn max_frame_len(self) -> usize {
-        if self == Kind::Probe { MAX_FRAME_LEN } else { MAX_CONTROL_FRAME_LEN }
+        if matches!(self, Kind::Probe | Kind::SubtitleCues) { MAX_FRAME_LEN } else { MAX_CONTROL_FRAME_LEN }
     }
 }
 
@@ -127,11 +128,34 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&offset_bytes.to_le_bytes());
             out.extend_from_slice(&frames.to_le_bytes());
         }
+        Message::SubtitleCues { last, cues } => encode_cues(*last, cues, out),
     }
     let len = out.len() - start - 4;
-    debug_assert!(len <= msg.kind().max_frame_len(), "les bornes de validate() garantissent la taille");
+    // Les bornes de `validate()` garantissent la taille, sauf pour un lot de cues : sa taille dépend du texte.
+    if len > msg.kind().max_frame_len() {
+        out.truncate(start);
+        return Err(IpcError::FrameTooLarge(len));
+    }
     out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(())
+}
+
+fn encode_cues(last: bool, cues: &[SubtitleCue], out: &mut Vec<u8>) {
+    out.push(last as u8);
+    out.extend_from_slice(&(cues.len() as u16).to_le_bytes());
+    for cue in cues {
+        out.extend_from_slice(&cue.start_ms.to_le_bytes());
+        out.extend_from_slice(&cue.end_ms.to_le_bytes());
+        out.push(cue.lines.len() as u8);
+        for line in &cue.lines {
+            out.push(line.spans.len() as u8);
+            for span in &line.spans {
+                out.push(u8::from(span.bold) | u8::from(span.italic) << 1 | u8::from(span.underline) << 2);
+                out.extend_from_slice(&(span.text.len() as u16).to_le_bytes());
+                out.extend_from_slice(span.text.as_bytes());
+            }
+        }
+    }
 }
 
 fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
@@ -158,6 +182,8 @@ fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
         out.extend_from_slice(&track.sample_rate.to_le_bytes());
         out.push(track.default as u8);
         out.extend_from_slice(&track.track_id.to_le_bytes());
+        out.push(track.forced as u8);
+        out.push(track.hearing_impaired as u8);
     }
     out.push(p.chapters.len() as u8);
     for chapter in &p.chapters {
@@ -244,6 +270,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
         Kind::AudioBlockRelease => {
             Message::AudioBlockRelease { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()? }
         }
+        Kind::SubtitleCues => decode_cues(&mut r)?,
     };
     r.finish(kind)?;
     msg.validate()?;
@@ -287,7 +314,20 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
             _ => return Err(IpcError::InvalidField("default")),
         };
         let track_id = r.u32()?;
-        tracks.push(TrackInfo { kind, language, title, codec, channels, sample_rate, default, track_id });
+        let forced = decode_flag(r, "forced")?;
+        let hearing_impaired = decode_flag(r, "hearing_impaired")?;
+        tracks.push(TrackInfo {
+            kind,
+            language,
+            title,
+            codec,
+            channels,
+            sample_rate,
+            default,
+            track_id,
+            forced,
+            hearing_impaired,
+        });
     }
     let chapter_count = usize::from(r.u8()?);
     if chapter_count > MAX_CHAPTERS {
@@ -298,6 +338,64 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
         chapters.push(ChapterInfo { start_ms: r.u64()?, title: decode_title(r)? });
     }
     Ok(ProbeInfo { container, duration_ms, video, tracks, chapters })
+}
+
+/// Un octet 0 ou 1 ; toute autre valeur est refusée (la sonde du fils ramène un drapeau douteux à `false` avant l'envoi).
+fn decode_flag(r: &mut Cursor, field: &'static str) -> Result<bool, IpcError> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(IpcError::InvalidField(field)),
+    }
+}
+
+/// Les nombres (cues, lignes, fragments, octets) sont bornés avant toute réservation ou lecture qui en dépend ; le
+/// texte doit être de l'UTF-8. Son contenu n'est pas jugé ici : le principal le revalide.
+fn decode_cues(r: &mut Cursor) -> Result<Message, IpcError> {
+    let last = decode_flag(r, "last")?;
+    let count = usize::from(r.u16()?);
+    if count > MAX_CUES_PER_FRAME {
+        return Err(IpcError::InvalidField("cues"));
+    }
+    let mut cues = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (start_ms, end_ms) = (r.i64()?, r.i64()?);
+        let line_count = usize::from(r.u8()?);
+        if line_count > MAX_CUE_LINES {
+            return Err(IpcError::InvalidField("cue_lines"));
+        }
+        let (mut spans_total, mut bytes_total) = (0usize, 0usize);
+        let mut lines = Vec::with_capacity(line_count);
+        for _ in 0..line_count {
+            let span_count = usize::from(r.u8()?);
+            spans_total += span_count;
+            if spans_total > MAX_CUE_SPANS {
+                return Err(IpcError::InvalidField("cue_spans"));
+            }
+            let mut spans = Vec::with_capacity(span_count);
+            for _ in 0..span_count {
+                let style = r.u8()?;
+                if style & !0b111 != 0 {
+                    return Err(IpcError::InvalidField("style"));
+                }
+                let len = usize::from(r.u16()?);
+                bytes_total += len;
+                if len == 0 || bytes_total > MAX_CUE_TEXT_BYTES {
+                    return Err(IpcError::InvalidField("cue_text"));
+                }
+                let text = std::str::from_utf8(r.take(len)?).map_err(|_| IpcError::InvalidField("cue_text"))?;
+                spans.push(SubtitleSpan {
+                    text: text.to_string(),
+                    bold: style & 1 != 0,
+                    italic: style & 2 != 0,
+                    underline: style & 4 != 0,
+                });
+            }
+            lines.push(SubtitleLine { spans });
+        }
+        cues.push(SubtitleCue { start_ms, end_ms, lines });
+    }
+    Ok(Message::SubtitleCues { last, cues })
 }
 
 fn decode_sar(r: &mut Cursor) -> Result<Option<Sar>, IpcError> {
