@@ -3217,6 +3217,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-ac3"
+version = "0.0.13"
+source = "git+https://github.com/GabrielFotoPoto/oxideav-ac3?rev=a1aee47e354975cd557a0d72517a567157a704ba#a1aee47e354975cd557a0d72517a567157a704ba"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "git+https://github.com/GabrielFotoPoto/oxideav-core?rev=698fa021dab5b67eaceec1b1d02ccb957833b429#698fa021dab5b67eaceec1b1d02ccb957833b429"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4986,6 +5004,8 @@ name = "utsushi-audio"
 version = "0.2.0-rc.2"
 dependencies = [
  "cpal",
+ "oxideav-ac3",
+ "oxideav-core",
  "rubato",
  "symphonia",
  "utsushi-audio",

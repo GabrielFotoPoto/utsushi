@@ -49,3 +49,9 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# AC-3 / E-AC-3 (docs/LOT-AC3.md) : deux forks miroirs figes, epingles par revision complete dans Cargo.toml.
+# Aucune autre source git n'est autorisee.
+allow-git = [
+  "https://github.com/GabrielFotoPoto/oxideav-ac3",
+  "https://github.com/GabrielFotoPoto/oxideav-core",
+]
