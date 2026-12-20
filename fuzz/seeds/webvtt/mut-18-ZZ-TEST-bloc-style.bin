@@ -1,0 +1,7 @@
+WEBVTT
+
+STYLE
+::cue { color: #fff; }
+
+00:00:01.000 --> 00:00:02.000
+ZZ-TEST-apres-style

@@ -1,0 +1,23 @@
+WEBVTT - ZZ-TEST
+
+NOTE
+ZZ-TEST-note ignoree
+
+STYLE
+::cue { color: #ffffff; }
+
+REGION
+id:zz-test
+width:50%
+lines:3
+regionanchor:0%,100%
+viewportanchor:10%,90%
+scroll:up
+
+cue-z-test
+00:01.000 --> 00:02.500 line:0 align:start
+<b>ZZ-TEST-gras</b> <i>ital</i> <u>soul</u>
+<v ZZ-TEST-Voix>bonjour</v>
+
+00:00:03.000 --> 00:00:04.250
+ZZ-TEST-suite

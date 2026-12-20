@@ -12,6 +12,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
   - À l'ouverture d'un dossier (`Ctrl+Maj+O`, glisser-déposer ou ligne de commande), « Fin : Fichier suivant » (`EndAction::NextFile`) est activé d'office tout en restant modifiable ; l'ouverture d'un fichier seul laisse l'action de fin inchangée.
   - Traductions FR/EN complètes, aucune dépendance nouvelle, aucune donnée personnelle ni écriture disque. Tests : `crates/utsushi-ui/tests/liste_aleatoire.rs`.
 
+### Code, tests et cadrage
+
+- Sous-titres, corpus de régression et graines de fuzz (lot ST.20) : 6 graines par format (dont 6 paires `.idx`/`.sub` pour VobSub) et 50 fichiers mutés synthétiques par format dans `fuzz/seeds/{srt,webvtt,ass,tx3g,pgs,vobsub}/`, tous fictifs `ZZ-TEST-*` et sans donnée personnelle ; `crates/utsushi-analyze/tests/corpus_sous_titres.rs` vérifie l'inventaire et l'absence de données personnelles, rejoue SRT activement, et garde WebVTT, ASS, tx3g, PGS et VobSub ignorés avec le lot attendu (ST.2 à ST.6) jusqu'à la fusion de leur analyseur. Aucune dépendance, aucun fichier existant modifié hors ce journal.
+
 ## [0.3.0-rc.1] - 2026-12-20
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
