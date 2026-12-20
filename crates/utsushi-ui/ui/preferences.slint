@@ -200,6 +200,7 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> private-mode;
     in property <bool> always-on-top;
     in property <bool> start-fullscreen;
+    in property <bool> magnetic-edges;
     // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
@@ -211,7 +212,7 @@ export component PreferencesPanel inherits Rectangle {
     in-out property <bool> asking-erase: false;
 
     // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private", "always-on-top",
-    // "start-fullscreen") et valeur (0 ou 1 pour les cases).
+    // "start-fullscreen", "magnetic-edges") et valeur (0 ou 1 pour les cases).
     callback set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -328,6 +329,12 @@ export component PreferencesPanel inherits Rectangle {
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Hint { text: Texts.start-fullscreen-hint; }
+                        Toggle {
+                            text: Texts.pref-magnetic-edges;
+                            checked: root.magnetic-edges;
+                            toggled => { root.set("magnetic-edges", root.magnetic-edges ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
                         Hint { text: Texts.window-hint; }
                     }
                 }

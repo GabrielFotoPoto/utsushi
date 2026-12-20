@@ -97,6 +97,12 @@ msgstr "Volume {}%"
 msgid "Muet"
 msgstr "Muted"
 
+msgid "Chap. {}/{}"
+msgstr "Ch. {}/{}"
+
+msgid "Chap. {}/{} : {}"
+msgstr "Ch. {}/{}: {}"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "On-screen messages (+5 sec, speed, bit rate) are unavailable on this computer. Playback continues normally."
 
@@ -255,6 +261,9 @@ msgstr "Always on top of other windows"
 
 msgid "Ouvrir en plein écran au démarrage"
 msgstr "Open in full screen at startup"
+
+msgid "Bords magnétiques"
+msgstr "Magnetic edges"
 
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "The --fullscreen command-line option overrides this setting."
