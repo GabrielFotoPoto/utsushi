@@ -431,6 +431,63 @@ pub fn hvcc_synthetic(chroma_format_idc: u8, bit_depth_luma_minus8: u8, bit_dept
     hvcc
 }
 
+/// Construit un bloc EBML `Chapters` (0x1043A770) contenant une `EditionEntry` plate.
+pub fn chapters_element(chapters: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut edition = Vec::new();
+    for &(start_ms, title) in chapters {
+        let mut atom = Vec::new();
+        atom.extend_from_slice(&ebml_uint(0x91, start_ms.saturating_mul(1_000_000)));
+        if !title.is_empty() {
+            let display = ebml_elem(0x80, &ebml_elem(0x85, title));
+            atom.extend_from_slice(&display);
+        }
+        edition.extend_from_slice(&ebml_elem(0xB6, &atom));
+    }
+    ebml_elem(0x1043_A770, &ebml_elem(0x45B9, &edition))
+}
+
+/// Fichier de référence `ZZ-TEST-chapitres.mkv` en H.264 avec 3 chapitres (0 s, 30 s, 60 s, durée 90 s).
+pub fn reference_mkv_with_chapters() -> Vec<u8> {
+    let ch = chapters_element(&[(0, b"Intro"), (30_000, b"Acte 1"), (60_000, b"Final")]);
+    build_mkv_with_chapters(90_000.0, &ch, false)
+}
+
+/// Construit un MKV minimal H.264 de durée `duration_ms` avec un bloc `Chapters` avant ou après `Cluster`.
+pub fn build_mkv_with_chapters(duration_ms: f64, chapters: &[u8], after_cluster: bool) -> Vec<u8> {
+    let info = ebml_elem(0x1549_A966, &[ebml_uint(0x2A_D7B1, 1_000_000), ebml_f64(0x4489, duration_ms)].concat());
+    let video = ebml_elem(0xE0, &[ebml_uint(0xB0, 1280), ebml_uint(0xBA, 720)].concat());
+    let track_entry = ebml_elem(
+        0xAE,
+        &[
+            ebml_uint(0xD7, 1),
+            ebml_uint(0x83, 1),
+            ebml_elem(0x86, b"V_MPEG4/ISO/AVC"),
+            ebml_elem(0x63A2, &avcc_high_8_bit()),
+            video,
+        ]
+        .concat(),
+    );
+    let tracks = ebml_elem(0x1654_AE6B, &track_entry);
+    let mut sb = vec![0x81, 0x00, 0x00, 0x80];
+    sb.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0x65, 0x88]);
+    let cluster = ebml_elem(0x1F43_B675, &[ebml_uint(0xE7, 0), ebml_elem(0xA3, &sb)].concat());
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    if !after_cluster {
+        seg_body.extend_from_slice(chapters);
+    }
+    seg_body.extend_from_slice(&cluster);
+    if after_cluster {
+        seg_body.extend_from_slice(chapters);
+    }
+
+    let mut out = ebml_header("matroska");
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &seg_body));
+    out
+}
+
 /// Fichier de référence `ZZ-TEST-1080p.mkv` en H.264.
 pub fn reference_mkv_h264() -> Vec<u8> {
     build_reference_mkv("V_MPEG4/ISO/AVC", &avcc_high_8_bit(), None, &[], None)

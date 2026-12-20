@@ -13,7 +13,9 @@ use std::path::Path;
 
 use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_avi_file, reference_file, samples};
-use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc};
+use utsushi_analyze::corpus_mkv::{
+    mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc, reference_mkv_with_chapters,
+};
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
@@ -202,7 +204,8 @@ pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
 
 fn demux_mkv_seeds() -> Vec<Vec<u8>> {
     const MAX_SEED_LEN: usize = 64 * 1024;
-    let mut seeds = vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip()];
+    let mut seeds =
+        vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip(), reference_mkv_with_chapters()];
     seeds.extend(mkv_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
     seeds
 }
@@ -224,6 +227,16 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
     }
     if cfg.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
         return Err("CodecPrivate dépasse 64 Kio".to_owned());
+    }
+    let chapters = demux.chapters();
+    if chapters.len() > utsushi_ipc::limits::MAX_CHAPTERS {
+        return Err("chapitres MKV dépassent MAX_CHAPTERS".to_owned());
+    }
+    if !chapters.windows(2).all(|w| w[0].start_ms <= w[1].start_ms) {
+        return Err("chapitres MKV non triés par temps".to_owned());
+    }
+    if chapters.iter().any(|c| c.start_ms > utsushi_ipc::limits::MAX_DURATION_MS) {
+        return Err("chapitre MKV au-delà de MAX_DURATION_MS".to_owned());
     }
     for _ in 0..64 {
         match demux.next_packet() {
@@ -420,6 +433,16 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         Message::Step { epoch: 2 },
         Message::Rate { epoch: 2, rate_permille: 1500 },
         Message::Stats { epoch: 2 },
+        Message::OpenAudio { epoch: 1, file_handle: 0x1C8, start_us: 0, track_id: 2 },
+        Message::SelectAudioTrack { epoch: 1, track_id: 3 },
+        Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 6 },
+        Message::AudioTrackReply {
+            epoch: 1,
+            track_id: 3,
+            code: Some(ErrorCode::UnsupportedAudio),
+            sample_rate: 0,
+            channels: 0,
+        },
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));

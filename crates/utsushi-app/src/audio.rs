@@ -120,6 +120,10 @@ pub trait AudioControl {
     fn clock_finished(&self) -> bool {
         false
     }
+    /// Nombre de blocs PCM reçus du fils audio : zéro tant que rien n'a joué (l'ouverture a pu échouer).
+    fn blocks_received(&self) -> u64 {
+        0
+    }
 }
 
 /// Descripteur de lancement du fils audio : profil AppContainer dédié `utsushi.audio`, `Policies::STRICT`,
@@ -230,6 +234,11 @@ pub trait AudioPeer {
     fn next_event(&mut self, wait: Duration) -> Option<ChildEvent>;
     /// Ne jamais attendre, appelé sous barrière.
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError>;
+    /// Ouvre directement la piste `track_id` du conteneur (`OpenAudio`) ; par défaut, la piste par défaut.
+    /// Ne jamais attendre, appelé sous barrière.
+    fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, _track_id: u32) -> Result<(), SendError> {
+        self.open(file, epoch, start_us)
+    }
     /// Ne jamais attendre, appelé sous barrière.
     fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError>;
     /// Ne jamais attendre, appelé sous barrière.
@@ -244,6 +253,10 @@ impl AudioPeer for Child {
 
     fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
         Child::open_nowait(self, file, epoch, start_us)
+    }
+
+    fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
+        Child::open_audio_nowait(self, file, epoch, start_us, track_id)
     }
 
     fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
@@ -421,6 +434,8 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     /// Époque propre au fils audio : reste strictement croissante même si le décodeur vidéo est recyclé.
     epoch: u32,
     open_start_us: i64,
+    /// Piste du conteneur à ouvrir (`OpenAudio`) ; `None` : piste par défaut (`Open`).
+    track_id: Option<u32>,
     ring_ready: bool,
     paused: bool,
     eos: bool,
@@ -541,6 +556,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             input_format: None,
             epoch: 1,
             open_start_us: start_us.max(0),
+            track_id: None,
             ring_ready: false,
             paused,
             eos: false,
@@ -564,6 +580,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             recovery_started_at: None,
             recovery_retry_after: None,
         }
+    }
+
+    /// Fixe la piste du conteneur ouverte au `Hello` (avant le premier `poll`).
+    pub fn with_track(mut self, track_id: Option<u32>) -> Self {
+        self.track_id = track_id;
+        self
     }
 
     pub fn blocks_received(&self) -> u64 {
@@ -851,7 +873,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     }
                     let epoch = self.epoch;
                     let start_us = self.open_start_us;
-                    self.child.open(file, epoch, start_us).map_err(|e| audio_send_error_kind(&e))?;
+                    match self.track_id {
+                        Some(track_id) => self.child.open_audio(file, epoch, start_us, track_id),
+                        None => self.child.open(file, epoch, start_us),
+                    }
+                    .map_err(|e| audio_send_error_kind(&e))?;
                 }
                 ChildEvent::Message(Message::AudioRingInit(init)) => {
                     self.on_ring_init(&init)?;
@@ -1232,6 +1258,35 @@ impl AudioThread {
         )
     }
 
+    /// Comme [`Self::spawn_with_volume`], en ouvrant directement la piste `track_id` du conteneur (`None` : piste par
+    /// défaut). Sert à la bascule automatique à l'ouverture (R4) et aux reprises sur la piste suivante.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_track(
+        supervisor: Arc<Supervisor>,
+        audio_exe: PathBuf,
+        timeouts: Timeouts,
+        file: &File,
+        start_us: i64,
+        paused: bool,
+        volume: i32,
+        track_id: Option<u32>,
+    ) -> Result<Self, ErrorKind> {
+        let cloned_file = file.try_clone().map_err(|_| ErrorKind::AudioStopped)?;
+        let stop_gate = Arc::new(StopGate::new());
+        let output_stop = Arc::clone(&stop_gate);
+        Self::spawn_inner_with_reopen(
+            cloned_file,
+            start_us,
+            paused,
+            stop_gate,
+            Box::new(move || WasapiOutput::open_default_with_stop(Arc::clone(&output_stop))),
+            move || Self::start_real_child(&supervisor, audio_exe, timeouts),
+            volume,
+            reopen_audio_file,
+            track_id,
+        )
+    }
+
     fn start_real_child(
         supervisor: &Supervisor,
         audio_exe: PathBuf,
@@ -1297,6 +1352,7 @@ impl AudioThread {
             move || Self::start_real_child(&supervisor, audio_exe, timeouts),
             100,
             |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected audio reopen failure")),
+            None,
         )
     }
 
@@ -1407,6 +1463,7 @@ impl AudioThread {
             starter,
             initial_volume,
             reopen_audio_file,
+            None,
         )
     }
 
@@ -1420,6 +1477,7 @@ impl AudioThread {
         starter: F,
         initial_volume: i32,
         reopen: G,
+        track_id: Option<u32>,
     ) -> Result<Self, ErrorKind>
     where
         A: AudioPeer + Send + 'static,
@@ -1487,7 +1545,8 @@ impl AudioThread {
                         paused,
                         Arc::clone(&thread_stop),
                         initial_volume,
-                    );
+                    )
+                    .with_track(track_id);
                     run_audio_thread(pipeline, &file, &cmd_rx, &notice_tx, &thread_stop, &thread_telemetry);
                 }
             })
@@ -1645,6 +1704,10 @@ impl AudioControl for AudioThread {
     fn clock_finished(&self) -> bool {
         self.telemetry.clock_position_us.load(Ordering::Acquire) != AUDIO_CLOCK_INVALID
             && self.telemetry.clock_finished.load(Ordering::Acquire)
+    }
+
+    fn blocks_received(&self) -> u64 {
+        self.telemetry.blocks_received.load(Ordering::Acquire)
     }
 }
 

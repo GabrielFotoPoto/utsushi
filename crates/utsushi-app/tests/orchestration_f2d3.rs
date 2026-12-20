@@ -299,7 +299,7 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_res
         let started_events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
         let open_elapsed = open_t0.elapsed();
         let started = match started_events.last() {
-            Some(Event::Started(s)) => *s,
+            Some(Event::Started(s)) => s.clone(),
             other => panic!("lecture {} non démarrée : {other:?}", path.display()),
         };
         assert_eq!((started.width, started.height), (640, 360));

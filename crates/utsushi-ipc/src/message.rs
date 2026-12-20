@@ -49,7 +49,9 @@ wire_enum! {
         SelectAudioTrack = 15,
         AudioBlockReady = 16,
         AudioBlockRelease = 17,
-        SubtitleCues = 18,
+        OpenAudio = 18,
+        AudioTrackReply = 19,
+        SubtitleCues = 20,
     }
 }
 
@@ -258,6 +260,9 @@ pub struct TrackInfo {
     pub sample_rate: u32,
     /// Piste marquée par défaut dans le conteneur.
     pub default: bool,
+    /// Identifiant de la piste dans le conteneur (`tkhd` en MP4, `TrackNumber` en MKV) ; `0` = inconnu. C'est lui,
+    /// et non le rang dans `tracks`, que `OpenAudio` et `SelectAudioTrack` désignent.
+    pub track_id: u32,
     /// Piste de sous-titres « forcés » (dialogues étrangers seulement) ; `false` quand le fichier ne le dit pas ou le
     /// dit de travers (drapeau vide, valeur autre que 0 et 1, élément répété). Information : rien ne l'active d'office.
     pub forced: bool,
@@ -276,6 +281,7 @@ impl TrackInfo {
             channels: 0,
             sample_rate: 0,
             default: false,
+            track_id: 0,
             forced: false,
             hearing_impaired: false,
         }
@@ -453,10 +459,29 @@ pub enum Message {
     },
     /// Audio vers principal (S.1) : annonce du tampon circulaire PCM f32 anonyme.
     AudioRingInit(AudioRingInit),
-    /// Principal vers audio (S.1/S.5) : sélection d'une piste audio par son indice dans `ProbeInfo::tracks`.
+    /// Principal vers audio (P.2b) : bascule en cours de lecture vers la piste audio `track_id` du conteneur (jamais
+    /// `0`). Le fils répond par `AudioTrackReply` ; un refus laisse la lecture inchangée.
     SelectAudioTrack {
         epoch: u32,
-        track_index: u8,
+        track_id: u32,
+    },
+    /// Principal vers audio (P.2b), une seule fois par session, à la place de `Open` : ouvre directement la piste
+    /// `track_id` du conteneur (jamais `0` ; `Open` ouvre la piste par défaut). Le fils ne décode donc jamais une
+    /// piste par défaut illisible avant de pouvoir en choisir une autre.
+    OpenAudio {
+        epoch: u32,
+        file_handle: u64,
+        start_us: i64,
+        track_id: u32,
+    },
+    /// Audio vers principal (P.2b) : issue d'un `SelectAudioTrack`. `code` vide : la piste joue désormais, au format
+    /// annoncé (le principal l'adopte) ; sinon refus typé, format à 0, lecture inchangée, fils vivant.
+    AudioTrackReply {
+        epoch: u32,
+        track_id: u32,
+        code: Option<ErrorCode>,
+        sample_rate: u32,
+        channels: u8,
     },
     /// Audio vers principal (S.1) : un bloc PCM f32 est disponible dans le tampon circulaire partagé.
     AudioBlockReady {
@@ -497,6 +522,8 @@ impl Message {
             Message::StatsReply { .. } => Kind::StatsReply,
             Message::AudioRingInit(_) => Kind::AudioRingInit,
             Message::SelectAudioTrack { .. } => Kind::SelectAudioTrack,
+            Message::OpenAudio { .. } => Kind::OpenAudio,
+            Message::AudioTrackReply { .. } => Kind::AudioTrackReply,
             Message::AudioBlockReady { .. } => Kind::AudioBlockReady,
             Message::AudioBlockRelease { .. } => Kind::AudioBlockRelease,
             Message::SubtitleCues { .. } => Kind::SubtitleCues,
@@ -533,7 +560,22 @@ impl Message {
                 check(*fence_val != 0, "fence_val")
             }
             Message::AudioRingInit(r) => validate_audio_ring(r),
-            Message::SelectAudioTrack { track_index, .. } => check(*track_index < MAX_TRACKS, "track_index"),
+            Message::SelectAudioTrack { track_id, .. } => check(*track_id != 0, "track_id"),
+            Message::OpenAudio { file_handle, start_us, track_id, .. } => {
+                check(is_handle(*file_handle), "file_handle")?;
+                check((0..=MAX_POSITION_US).contains(start_us), "start_us")?;
+                check(*track_id != 0, "track_id")
+            }
+            Message::AudioTrackReply { track_id, code, sample_rate, channels, .. } => {
+                check(*track_id != 0, "track_id")?;
+                match code {
+                    None => {
+                        check((MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(sample_rate), "sample_rate")?;
+                        check((1..=MAX_AUDIO_CHANNELS).contains(channels), "channels")
+                    }
+                    Some(_) => check(*sample_rate == 0 && *channels == 0, "format"),
+                }
+            }
             Message::AudioBlockReady { offset_bytes, frames, pts_us, .. } => {
                 check(*offset_bytes < MAX_AUDIO_RING_BYTES && offset_bytes.is_multiple_of(4), "offset_bytes")?;
                 check((1..=MAX_AUDIO_BLOCK_FRAMES).contains(frames), "frames")?;
@@ -543,6 +585,17 @@ impl Message {
                 check(*offset_bytes < MAX_AUDIO_RING_BYTES && offset_bytes.is_multiple_of(4), "offset_bytes")?;
                 check((1..=MAX_AUDIO_BLOCK_FRAMES).contains(frames), "frames")
             }
+        }
+    }
+}
+
+/// Remet à `0` (inconnu) tout identifiant de piste non nul porté par plusieurs pistes (fichier abîmé ou hostile) : la
+/// sonde reste valide, aucune de ces pistes n'est désignable.
+pub fn forget_duplicate_track_ids(tracks: &mut [TrackInfo]) {
+    let ids: Vec<u32> = tracks.iter().map(|t| t.track_id).collect();
+    for track in tracks.iter_mut() {
+        if track.track_id != 0 && ids.iter().filter(|&&id| id == track.track_id).count() > 1 {
+            track.track_id = 0;
         }
     }
 }
@@ -574,6 +627,10 @@ fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
         check(video.sar.is_none_or(|sar| sar.is_valid()), "sar")?;
     }
     check(p.tracks.len() <= usize::from(MAX_TRACKS), "tracks")?;
+    // Un identifiant de piste désigne une seule piste : un doublon non nul rendrait la sélection ambiguë.
+    for (i, t) in p.tracks.iter().enumerate() {
+        check(t.track_id == 0 || p.tracks[..i].iter().all(|other| other.track_id != t.track_id), "track_id")?;
+    }
     for t in &p.tracks {
         check(t.language.is_none_or(is_language), "language")?;
         check(t.channels <= MAX_AUDIO_CHANNELS, "channels")?;

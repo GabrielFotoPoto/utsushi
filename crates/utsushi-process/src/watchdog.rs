@@ -71,7 +71,7 @@ impl Watchdog {
     pub(crate) fn observe(&mut self, trigger: Trigger<'_>, session: &Session, now: Instant) {
         match trigger {
             Trigger::Sent(Message::Hello { .. }) => self.arm(now, self.timeouts.handshake, Failure::HandshakeTimeout),
-            Trigger::Sent(Message::Open { .. } | Message::Seek { .. }) => {
+            Trigger::Sent(Message::Open { .. } | Message::OpenAudio { .. } | Message::Seek { .. }) => {
                 // Un seek rend tous les emplacements et quitte le mode pas à pas : les fences de l'ancienne époque ne comptent plus.
                 self.fences.clear();
                 self.stepping = false;
@@ -98,6 +98,16 @@ impl Watchdog {
             Trigger::Received(Message::PoolInit(_)) => self.rearm_for_frames(session, now),
             Trigger::Received(Message::AudioRingInit(_)) => {
                 if session.state() == State::Streaming {
+                    self.arm(now, self.timeouts.frame, Failure::NoFrame);
+                }
+            }
+            // Sélection de piste : le fils doit répondre (même si le principal tient un bloc en pause, il lit la
+            // sélection en attendant sa libération) ; sans réponse il est bloqué.
+            Trigger::Sent(Message::SelectAudioTrack { .. }) => self.arm(now, self.timeouts.frame, Failure::NoFrame),
+            Trigger::Received(Message::AudioTrackReply { .. }) => {
+                self.phase = None;
+                // Aucun bloc tenu par le principal : le fils doit livrer le suivant.
+                if session.state() == State::Streaming && session.audio_pending_count() == 0 {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
             }
@@ -518,6 +528,44 @@ mod tests {
         });
         rig.receive(init, secs(1));
         rig
+    }
+
+    // GIVEN un `OpenAudio` WHEN le fils ne répond rien pendant 20 s THEN NoFrame.
+    #[test]
+    fn audio_child_silent_after_open_audio_expires() {
+        let mut rig = Rig::new(Peer::Audio);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Audio }, secs(0));
+        rig.send(Message::OpenAudio { epoch: 1, file_handle: 77, start_us: 0, track_id: 2 }, secs(0));
+        assert_eq!(rig.failure_at(secs(19)), None);
+        assert_eq!(rig.failure_at(secs(20)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN une sélection de piste envoyée pendant une pause (bloc tenu) WHEN le fils ne répond pas THEN NoFrame ;
+    // GIVEN sa réponse WHEN le bloc reste tenu THEN plus aucun délai.
+    #[test]
+    fn audio_select_track_during_a_pause_is_watched_until_the_reply() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(100));
+        assert_eq!(rig.failure_at(secs(119)), None);
+        assert_eq!(rig.failure_at(secs(120)), Some(Failure::NoFrame));
+        let reply = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 2 };
+        rig.receive(reply, secs(101));
+        assert_eq!(rig.failure_at(secs(3600)), None, "bloc tenu par le principal : pas d'attente du fils");
+    }
+
+    // GIVEN une réponse alors que le principal ne tient aucun bloc WHEN le fils ne livre plus THEN NoFrame.
+    #[test]
+    fn audio_reply_without_a_held_block_restarts_the_frame_delay() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(4));
+        let reply = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 2 };
+        rig.receive(reply, secs(5));
+        assert_eq!(rig.failure_at(secs(24)), None);
+        assert_eq!(rig.failure_at(secs(25)), Some(Failure::NoFrame));
     }
 
     // GIVEN un bloc PCM tenu par le principal pendant une pause WHEN plus de 20 s passent THEN aucun NoFrame.

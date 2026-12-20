@@ -66,6 +66,8 @@ pub enum Change {
     AlwaysOnTop(bool),
     /// Plein écran au démarrage (sous-lot 2.6, C89).
     StartFullscreen(bool),
+    /// Aimantation aux bords des écrans et des fenêtres.
+    MagneticEdges(bool),
 }
 
 impl Change {
@@ -100,6 +102,7 @@ impl Change {
             "private" => flag().map(Change::Private),
             "always-on-top" => flag().map(Change::AlwaysOnTop),
             "start-fullscreen" => flag().map(Change::StartFullscreen),
+            "magnetic-edges" => flag().map(Change::MagneticEdges),
             _ => None,
         }
     }
@@ -114,6 +117,7 @@ impl Change {
             Change::Private(on) => prefs.private_mode = on,
             Change::AlwaysOnTop(on) => prefs.always_on_top = on,
             Change::StartFullscreen(on) => prefs.start_fullscreen = on,
+            Change::MagneticEdges(on) => prefs.magnetic_edges = on,
         }
     }
 }
@@ -751,6 +755,9 @@ mod tests {
         assert_eq!(Change::from_panel("always-on-top", 1), Some(Change::AlwaysOnTop(true)));
         assert_eq!(Change::from_panel("always-on-top", 0), Some(Change::AlwaysOnTop(false)));
         assert_eq!(Change::from_panel("start-fullscreen", 1), Some(Change::StartFullscreen(true)));
+        assert_eq!(Change::from_panel("magnetic-edges", 0), Some(Change::MagneticEdges(false)));
+        assert_eq!(Change::from_panel("magnetic-edges", 1), Some(Change::MagneticEdges(true)));
+        assert_eq!(Change::from_panel("magnetic-edges", 2), None);
         for (name, value) in [("always-on-top", 2), ("start-fullscreen", -1), ("window-zoom", 1), ("zoom", 1)] {
             assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
         }

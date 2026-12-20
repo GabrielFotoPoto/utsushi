@@ -23,6 +23,7 @@ fn c91_un_fichier_v1_est_lu_sans_perte_par_le_lecteur_v2() {
     assert_eq!(parsed.color_matrix, utsushi_store::ColorChoice::Bt709);
     assert!(!parsed.resume && parsed.recents && !parsed.private_mode);
     assert!(!parsed.always_on_top && !parsed.start_fullscreen, "les réglages nouveaux prennent leur valeur par défaut");
+    assert!(parsed.magnetic_edges, "bords magnétiques activés par défaut lors de la migration v1");
     assert_eq!(parsed.window, None, "aucune position connue : le système place la fenêtre");
 }
 
@@ -71,7 +72,12 @@ fn la_position_la_taille_et_les_deux_cases_font_l_aller_retour_y_compris_negativ
 fn sans_position_retenue_le_fichier_n_ecrit_aucune_cle_de_fenetre() {
     let text = prefs::render(&Preferences::default());
     assert!(!text.contains("window_"), "{text}");
-    assert!(text.contains("always_on_top = false\n") && text.contains("start_fullscreen = false\n"), "{text}");
+    assert!(
+        text.contains("always_on_top = false\n")
+            && text.contains("start_fullscreen = false\n")
+            && text.contains("magnetic_edges = true\n"),
+        "{text}"
+    );
 }
 
 // ----- Fichiers hostiles ou incomplets (cas d'erreur) -----
@@ -204,6 +210,7 @@ fn le_fichier_ecrit_ne_contient_ni_chemin_ni_identifiant_d_ecran() {
                 "private_mode",
                 "always_on_top",
                 "start_fullscreen",
+                "magnetic_edges",
                 "window_x",
                 "window_y",
                 "window_w",
@@ -213,4 +220,18 @@ fn le_fichier_ecrit_ne_contient_ni_chemin_ni_identifiant_d_ecran() {
             "clé inattendue : {key}"
         );
     }
+}
+
+#[test]
+fn given_v2_prefs_without_magnetic_edges_when_parsed_then_it_defaults_to_true() {
+    let old_v2 = b"version = 2\nlanguage = \"fr\"\ntheme = \"dark\"\nalways_on_top = false\nstart_fullscreen = false\n";
+    let parsed = prefs::parse(old_v2).expect("v2 sans magnetic_edges reste valide");
+    assert!(parsed.magnetic_edges, "migration propre : cochee par defaut");
+
+    let disabled = Preferences { magnetic_edges: false, ..Preferences::default() };
+    let rendered = prefs::render(&disabled);
+    assert!(rendered.contains("magnetic_edges = false\n"), "{rendered}");
+    assert_eq!(prefs::parse(rendered.as_bytes()), Ok(disabled));
+
+    assert_eq!(prefs::parse(&v2("magnetic_edges = \"yes\"\n")), Err(PrefsFault::OutOfRange));
 }

@@ -10,6 +10,21 @@ export global Focus {
     in-out property <string> current;
 }
 
+// Calculs de la barre de position faits par le programme (`temps.rs`) : le temps vise par un point de la barre (le meme
+// pour la bulle de survol et pour le clic, donc ce qui est lu est ce qui est atteint) et son texte. Un global par fenetre.
+export global SeekTime {
+    // (part de la largeur de 0 a 1, duree en secondes) -> temps vise en secondes entieres.
+    pure callback target-at(float, float) -> float;
+    pure callback label(float) -> string;
+    // Etat de la bulle de survol, recopie par la barre de position pour les tests (texte vide : bulle cachee ; rectangle
+    // de la bulle dans la fenetre). Aucune autre logique ne les lit.
+    in-out property <string> hover-text;
+    in-out property <length> bubble-x;
+    in-out property <length> bubble-y;
+    in-out property <length> bubble-width;
+    in-out property <length> bubble-height;
+}
+
 export component FocusRing inherits Rectangle {
     in property <bool> shown;
     border-width: root.shown ? Theme.focus-width : 0px;
@@ -84,10 +99,40 @@ export component SeekBar inherits Rectangle {
     // Reperes A et B en secondes, -1 quand ils ne sont pas poses.
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
+    // Limite haute (coordonnee de la fenetre) sous laquelle on peut dessiner : la fenetre fille de la video recouvre
+    // tout ce qui depasse au-dessus de la barre (elle est au-dessus de Slint), la bulle de survol s'y tient.
+    in property <length> top-limit: 0px;
     callback seek-to(float);
     out property <bool> has-focus: fs.has-focus;
     changed has-focus => { Focus.current = root.has-focus ? root.name : (Focus.current == root.name ? "" : Focus.current); }
     public function take-focus() { fs.focus(); }
+
+    // La bulle de survol est visible : souris sur la barre (ou glisser en cours), barre active, duree connue.
+    property <bool> pointed: (ta.has-hover || ta.pressed) && root.enabled && root.maximum > 0;
+    // Lus par les tests : texte de la bulle (vide si elle est cachee) et son rectangle dans la fenetre.
+    out property <string> hover-text: root.pointed ? bubble-text.text : "";
+    out property <length> bubble-x: root.absolute-position.x + bubble.x;
+    out property <length> bubble-y: root.absolute-position.y + bubble.y;
+    out property <length> bubble-width: bubble.width;
+    out property <length> bubble-height: bubble.height;
+    // Un changement observe recopie tout : une valeur deja stable a la creation (la hauteur) ne declenche jamais le sien.
+    function publish() {
+        SeekTime.hover-text = root.hover-text;
+        SeekTime.bubble-x = root.bubble-x;
+        SeekTime.bubble-y = root.bubble-y;
+        SeekTime.bubble-width = root.bubble-width;
+        SeekTime.bubble-height = root.bubble-height;
+    }
+    changed hover-text => { root.publish(); }
+    changed bubble-x => { root.publish(); }
+    changed bubble-y => { root.publish(); }
+    changed bubble-width => { root.publish(); }
+    changed bubble-height => { root.publish(); }
+
+    // Le temps vise par la position x de la souris sur la barre : survol et clic passent par la meme fonction.
+    function target-at(x: length) -> float {
+        return SeekTime.target-at(root.width > 0 ? x / root.width : 0, root.maximum);
+    }
 
     function ratio(time: float) -> float {
         return root.maximum > 0 ? Math.clamp(time / root.maximum, 0, 1) : 0;
@@ -159,9 +204,47 @@ export component SeekBar inherits Rectangle {
         enabled: root.enabled;
         pointer-event(event) => {
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.maximum > 0) {
-                root.seek-to(Math.clamp(self.mouse-x / root.width, 0, 1) * root.maximum);
+                root.seek-to(root.target-at(self.mouse-x));
             }
         }
     }
     FocusRing { shown: fs.has-focus; }
+
+    // Bulle de survol : le temps vise sous la souris (aussi pendant un glisser). Au-dessus de la piste ; si la place manque
+    // au-dessus (grande police), sous la piste. Jamais avec une barre inactive ou une duree inconnue (le clic l'ignore aussi).
+    bubble := Rectangle {
+        visible: root.pointed;
+        property <length> gap: 2px;
+        property <length> track-top: root.height / 2 - 4px;
+        property <bool> above: self.height + gap <= track-top + root.absolute-position.y - root.top-limit;
+        width: bubble-text.preferred-width + 16px;
+        height: bubble-text.preferred-height + 4px;
+        x: Math.clamp(ta.mouse-x - self.width / 2, 0px, Math.max(root.width - self.width, 0px));
+        y: self.above ? track-top - self.gap - self.height : root.height / 2 + 4px + self.gap;
+        background: Theme.surface-raised;
+        border-width: 1px;
+        border-color: Theme.text-muted;
+        border-radius: Theme.radius;
+        bubble-text := Text {
+            text: SeekTime.label(root.target-at(ta.mouse-x));
+            color: Theme.text;
+            font-size: Theme.font-size;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        // Petite pointe vers la piste, sous le curseur (bornee a la bulle).
+        Path {
+            x: Math.clamp(ta.mouse-x - bubble.x - 5px, 3px, Math.max(bubble.width - 13px, 3px));
+            y: bubble.above ? bubble.height : -5px;
+            width: 10px;
+            height: 5px;
+            viewbox-width: 10;
+            viewbox-height: 5;
+            fill: Theme.surface-raised;
+            stroke: Theme.text-muted;
+            stroke-width: 1px;
+            commands: bubble.above ? "M 0 0 L 5 5 L 10 0" : "M 0 5 L 5 0 L 10 5";
+        }
+    }
 }

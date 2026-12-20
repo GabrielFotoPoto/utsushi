@@ -113,7 +113,7 @@ pub fn run() -> ExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
-    // 1. Poignée de main IPC v4.
+    // 1. Poignée de main IPC (version exacte, voir `PROTOCOL_VERSION`).
     let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
         return ExitCode::from(2);
     };
@@ -121,9 +121,13 @@ pub fn run() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    // 2. Réception de Open (poignée de fichier en lecture seule uniquement, C14).
-    let (mut epoch, file_handle, start_us) = match read_message(&mut stdin) {
-        Ok(Some(Message::Open { epoch, file_handle, start_us })) => (epoch, file_handle, start_us),
+    // 2. Réception de Open (piste par défaut) ou d'OpenAudio (piste désignée) : poignée de fichier en lecture seule
+    // uniquement (C14). La piste est connue avant l'ouverture du décodeur : jamais de piste par défaut ouverte à tort.
+    let (mut epoch, file_handle, start_us, wanted_track) = match read_message(&mut stdin) {
+        Ok(Some(Message::Open { epoch, file_handle, start_us })) => (epoch, file_handle, start_us, None),
+        Ok(Some(Message::OpenAudio { epoch, file_handle, start_us, track_id })) => {
+            (epoch, file_handle, start_us, Some(track_id))
+        }
         _ => return ExitCode::from(2),
     };
 
@@ -145,7 +149,7 @@ pub fn run() -> ExitCode {
     };
 
     // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou MFT AAC <= 2 ch) sur la poignée RO.
-    let mut session = match AudioDecoderSession::open(file, start_us) {
+    let mut session = match AudioDecoderSession::open_track(file, start_us, wanted_track) {
         Ok(s) => s,
         Err(code) => {
             let _ = write_message(&mut stdout, &Message::Error { code });
@@ -258,13 +262,35 @@ fn stream_decoded_epoch(
                         return StreamOutcome::Error;
                     }
                 }
-                Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep == epoch => {}
+                Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, track_id })) if tr_ep == epoch => {
+                    // Refus ou échec : réponse typée, lecture inchangée, le fils continue (jamais fatal).
+                    let reply = select_track_reply(session, epoch, track_id);
+                    if write_message(stdout, &reply).is_err() {
+                        return StreamOutcome::Error;
+                    }
+                }
+                // Réponse attendue d'une époque déjà dépassée (un saut a eu lieu entre-temps) : ignorée.
+                Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep < epoch => {}
                 Ok(Some(Message::Seek { epoch: new_epoch, target_us, .. })) => {
                     return StreamOutcome::Seek { new_epoch, target_us };
                 }
                 _ => return StreamOutcome::Error,
             }
         }
+    }
+}
+
+/// Exécute une sélection de piste et construit la réponse : format de la nouvelle piste, ou code de refus.
+fn select_track_reply(session: &mut AudioDecoderSession, epoch: u32, track_id: u32) -> Message {
+    match session.select_track(track_id) {
+        Ok(()) => Message::AudioTrackReply {
+            epoch,
+            track_id,
+            code: None,
+            sample_rate: session.sample_rate(),
+            channels: session.channels(),
+        },
+        Err(code) => Message::AudioTrackReply { epoch, track_id, code: Some(code), sample_rate: 0, channels: 0 },
     }
 }
 
@@ -384,7 +410,20 @@ fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32
                     return AfterEos::Error;
                 }
             }
-            Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep == epoch => {}
+            // Plus rien à lire après la fin du flux : la bascule est refusée (typé), le fils reste vivant.
+            Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, track_id })) if tr_ep == epoch => {
+                let reply = Message::AudioTrackReply {
+                    epoch,
+                    track_id,
+                    code: Some(ErrorCode::NotSupported),
+                    sample_rate: 0,
+                    channels: 0,
+                };
+                if write_message(stdout, &reply).is_err() {
+                    return AfterEos::Error;
+                }
+            }
+            Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep < epoch => {}
             _ => return AfterEos::Error,
         }
     }

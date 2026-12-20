@@ -100,9 +100,22 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.push(r.decoder.len() as u8);
             out.extend_from_slice(r.decoder.as_bytes());
         }
-        Message::SelectAudioTrack { epoch, track_index } => {
+        Message::SelectAudioTrack { epoch, track_id } => {
             out.extend_from_slice(&epoch.to_le_bytes());
-            out.push(*track_index);
+            out.extend_from_slice(&track_id.to_le_bytes());
+        }
+        Message::OpenAudio { epoch, file_handle, start_us, track_id } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&file_handle.to_le_bytes());
+            out.extend_from_slice(&start_us.to_le_bytes());
+            out.extend_from_slice(&track_id.to_le_bytes());
+        }
+        Message::AudioTrackReply { epoch, track_id, code, sample_rate, channels } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&track_id.to_le_bytes());
+            out.push(code.map_or(0, ErrorCode::to_wire));
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            out.push(*channels);
         }
         Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us } => {
             out.extend_from_slice(&epoch.to_le_bytes());
@@ -168,6 +181,7 @@ fn encode_probe(p: &ProbeInfo, out: &mut Vec<u8>) {
         out.push(track.channels);
         out.extend_from_slice(&track.sample_rate.to_le_bytes());
         out.push(track.default as u8);
+        out.extend_from_slice(&track.track_id.to_le_bytes());
         out.push(track.forced as u8);
         out.push(track.hearing_impaired as u8);
     }
@@ -236,7 +250,20 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
             Message::StatsReply { epoch: r.u32()?, video_bitrate_bps: r.u32()?, audio_bitrate_bps: r.u32()? }
         }
         Kind::AudioRingInit => Message::AudioRingInit(decode_audio_ring(&mut r)?),
-        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: r.u32()?, track_index: r.u8()? },
+        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: r.u32()?, track_id: r.u32()? },
+        Kind::OpenAudio => {
+            Message::OpenAudio { epoch: r.u32()?, file_handle: r.u64()?, start_us: r.i64()?, track_id: r.u32()? }
+        }
+        Kind::AudioTrackReply => Message::AudioTrackReply {
+            epoch: r.u32()?,
+            track_id: r.u32()?,
+            code: match r.u8()? {
+                0 => None,
+                raw => Some(ErrorCode::from_wire(raw).ok_or(IpcError::InvalidField("code"))?),
+            },
+            sample_rate: r.u32()?,
+            channels: r.u8()?,
+        },
         Kind::AudioBlockReady => {
             Message::AudioBlockReady { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()?, pts_us: r.i64()? }
         }
@@ -286,6 +313,7 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
             1 => true,
             _ => return Err(IpcError::InvalidField("default")),
         };
+        let track_id = r.u32()?;
         let forced = decode_flag(r, "forced")?;
         let hearing_impaired = decode_flag(r, "hearing_impaired")?;
         tracks.push(TrackInfo {
@@ -296,6 +324,7 @@ fn decode_probe(r: &mut Cursor) -> Result<ProbeInfo, IpcError> {
             channels,
             sample_rate,
             default,
+            track_id,
             forced,
             hearing_impaired,
         });

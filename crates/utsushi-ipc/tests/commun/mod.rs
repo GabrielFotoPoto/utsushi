@@ -95,6 +95,7 @@ pub fn exemple_sonde() -> ProbeInfo {
                 channels: 2,
                 sample_rate: 48_000,
                 default: true,
+                track_id: 0,
                 forced: false,
                 hearing_impaired: false,
             },
@@ -139,9 +140,13 @@ pub fn exemple(kind: Kind) -> Message {
             channels: 2,
             decoder: "synth-pcm".into(),
         }),
-        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: 1, track_index: 0 },
+        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: 1, track_id: 1 },
         Kind::AudioBlockReady => Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 },
         Kind::AudioBlockRelease => Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 },
+        Kind::OpenAudio => Message::OpenAudio { epoch: 1, file_handle: 0x1A4, start_us: 0, track_id: 2 },
+        Kind::AudioTrackReply => {
+            Message::AudioTrackReply { epoch: 1, track_id: 2, code: None, sample_rate: 48_000, channels: 6 }
+        }
         Kind::SubtitleCues => Message::SubtitleCues {
             last: true,
             cues: vec![SubtitleCue {
@@ -261,6 +266,7 @@ pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
                 channels,
                 sample_rate,
                 default: rng.coin(),
+                track_id: 0,
                 forced: rng.coin(),
                 hearing_impaired: rng.coin(),
             }
