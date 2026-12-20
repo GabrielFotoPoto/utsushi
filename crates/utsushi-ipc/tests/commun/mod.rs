@@ -94,6 +94,7 @@ pub fn exemple_sonde() -> ProbeInfo {
                 channels: 2,
                 sample_rate: 48_000,
                 default: true,
+                track_id: 0,
             },
         ],
         chapters: vec![ChapterInfo { start_ms: 0, title: titre("Début") }],
@@ -136,9 +137,13 @@ pub fn exemple(kind: Kind) -> Message {
             channels: 2,
             decoder: "synth-pcm".into(),
         }),
-        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: 1, track_index: 0 },
+        Kind::SelectAudioTrack => Message::SelectAudioTrack { epoch: 1, track_id: 1 },
         Kind::AudioBlockReady => Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 },
         Kind::AudioBlockRelease => Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 },
+        Kind::OpenAudio => Message::OpenAudio { epoch: 1, file_handle: 0x1A4, start_us: 0, track_id: 2 },
+        Kind::AudioTrackReply => {
+            Message::AudioTrackReply { epoch: 1, track_id: 2, code: None, sample_rate: 48_000, channels: 6 }
+        }
     }
 }
 
@@ -250,6 +255,7 @@ pub fn sonde_aleatoire(rng: &mut Rng) -> ProbeInfo {
                 channels,
                 sample_rate,
                 default: rng.coin(),
+                track_id: 0,
             }
         })
         .collect();

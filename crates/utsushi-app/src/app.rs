@@ -31,7 +31,7 @@ use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
     BarWindow, Language, MainWindow, PlaylistRow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main,
-    format_time,
+    format_time, wire_seek_time_bar, wire_seek_time_main,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -245,6 +245,7 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
     // La langue se choisit après la première fenêtre (exigence de Slint) : celle du réglage, sinon celle du système.
     apply_language(&data)?;
     apply_theme_to_main(&main, &theme);
+    wire_seek_time_main(&main);
     main.show().map_err(|e| StartError::Window(e.to_string()))?;
     // Slint reprend la taille préférée de la fenêtre à l'affichage : la taille retenue se pose après.
     if let Some((_, _, width, height)) = place {
@@ -1892,6 +1893,7 @@ impl App {
             return;
         };
         apply_theme_to_bar(&bar, &self.theme.borrow());
+        wire_seek_time_bar(&bar);
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         bar.on_key_event({
             let weak = weak.clone();

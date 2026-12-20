@@ -433,6 +433,16 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         Message::Step { epoch: 2 },
         Message::Rate { epoch: 2, rate_permille: 1500 },
         Message::Stats { epoch: 2 },
+        Message::OpenAudio { epoch: 1, file_handle: 0x1C8, start_us: 0, track_id: 2 },
+        Message::SelectAudioTrack { epoch: 1, track_id: 3 },
+        Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 6 },
+        Message::AudioTrackReply {
+            epoch: 1,
+            track_id: 3,
+            code: Some(ErrorCode::UnsupportedAudio),
+            sample_rate: 0,
+            channels: 0,
+        },
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));
