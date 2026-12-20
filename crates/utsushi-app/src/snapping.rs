@@ -193,26 +193,31 @@ fn capture_snapshot(hwnd: HWND) -> Snapshot {
     // SAFETY : `hwnd` est la fenetre principale vivante de ce processus.
     let window_dpi = unsafe { GetDpiForWindow(hwnd) };
     let margins = read_window_margins(hwnd);
-    let monitors = collect_monitors();
-    let targets = collect_target_windows(hwnd);
+    let (monitors, monitor_rects) = collect_monitors();
+    let targets = collect_target_windows(hwnd, &monitor_rects);
     Snapshot { window_dpi, margins, monitors, targets }
 }
 
-fn collect_monitors() -> Vec<MonitorArea> {
-    let mut monitors = Vec::new();
-    let param = LPARAM((&raw mut monitors) as isize);
-    // SAFETY : `EnumDisplayMonitors` est synchrone ; `monitors` vit pendant toute l'enumeration.
+struct MonitorCollector {
+    areas: Vec<MonitorArea>,
+    bounds: Vec<Edges>,
+}
+
+fn collect_monitors() -> (Vec<MonitorArea>, Vec<Edges>) {
+    let mut collector = MonitorCollector { areas: Vec::new(), bounds: Vec::new() };
+    let param = LPARAM((&raw mut collector) as isize);
+    // SAFETY : `EnumDisplayMonitors` est synchrone ; `collector` vit pendant toute l'enumeration.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_monitor_proc), param) };
-    monitors
+    (collector.areas, collector.bounds)
 }
 
 unsafe extern "system" fn enum_monitor_proc(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
-    let ptr = lparam.0 as *mut Vec<MonitorArea>;
+    let ptr = lparam.0 as *mut MonitorCollector;
     if ptr.is_null() {
         return FALSE;
     }
-    // SAFETY : `lparam` pointe sur le `Vec<MonitorArea>` local de `collect_monitors`.
-    let monitors = unsafe { &mut *ptr };
+    // SAFETY : `lparam` pointe sur le `MonitorCollector` local de `collect_monitors`.
+    let collector = unsafe { &mut *ptr };
     let Ok(cb_size) = u32::try_from(size_of::<MONITORINFO>()) else { return TRUE };
     let mut info = MONITORINFO { cbSize: cb_size, ..Default::default() };
     // SAFETY : `hmon` vient de `EnumDisplayMonitors`, `info` est local avec sa taille exacte.
@@ -224,26 +229,35 @@ unsafe extern "system" fn enum_monitor_proc(hmon: HMONITOR, _hdc: HDC, _rect: *m
     if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() || dpi_x == 0 {
         dpi_x = 96;
     }
-    monitors.push(MonitorArea { work: rect_to_edges(info.rcWork), dpi: dpi_x });
+    collector.areas.push(MonitorArea { work: rect_to_edges(info.rcWork), dpi: dpi_x });
+    collector.bounds.push(rect_to_edges(info.rcMonitor));
     TRUE
 }
 
-struct WindowCollector {
+struct WindowCollector<'a> {
     self_hwnd: HWND,
     shell_hwnd: HWND,
     desktop_hwnd: HWND,
     self_pid: u32,
+    monitor_rects: &'a [Edges],
     visited: usize,
     targets: Vec<Edges>,
 }
 
-fn collect_target_windows(self_hwnd: HWND) -> Vec<Edges> {
+fn collect_target_windows(self_hwnd: HWND, monitor_rects: &[Edges]) -> Vec<Edges> {
     // SAFETY : lecture du PID courant et des poignees du bureau/shell, sans effet de bord.
     let self_pid = unsafe { GetCurrentProcessId() };
     let shell_hwnd = unsafe { GetShellWindow() };
     let desktop_hwnd = unsafe { GetDesktopWindow() };
-    let mut collector =
-        WindowCollector { self_hwnd, shell_hwnd, desktop_hwnd, self_pid, visited: 0, targets: Vec::new() };
+    let mut collector = WindowCollector {
+        self_hwnd,
+        shell_hwnd,
+        desktop_hwnd,
+        self_pid,
+        monitor_rects,
+        visited: 0,
+        targets: Vec::new(),
+    };
     let param = LPARAM((&raw mut collector) as isize);
     // SAFETY : `EnumWindows` est synchrone ; `collector` vit pendant toute l'enumeration.
     let _ = unsafe { EnumWindows(Some(enum_window_proc), param) };
@@ -251,7 +265,7 @@ fn collect_target_windows(self_hwnd: HWND) -> Vec<Edges> {
 }
 
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ptr = lparam.0 as *mut WindowCollector;
+    let ptr = lparam.0 as *mut WindowCollector<'_>;
     if ptr.is_null() {
         return FALSE;
     }
@@ -316,7 +330,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         same_pid,
         rect: visible_edges,
     };
-    if is_valid_target(candidate) {
+    if is_valid_target(candidate, collector.monitor_rects) {
         collector.targets.push(visible_edges);
     }
     TRUE

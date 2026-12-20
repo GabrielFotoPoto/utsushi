@@ -67,17 +67,29 @@ pub fn threshold_for_dpi(dpi: u32) -> i32 {
 }
 
 /// Indique si une fenetre candidate peut servir de cible d'aimantation.
-pub fn is_valid_target(candidate: WindowCandidate) -> bool {
-    candidate.visible
-        && !candidate.iconic
-        && !candidate.tool_window
-        && !candidate.no_activate
-        && !candidate.transparent
-        && !candidate.shell_or_desktop
-        && !candidate.cloaked
-        && !candidate.same_pid
-        && candidate.rect.2 > candidate.rect.0
-        && candidate.rect.3 > candidate.rect.1
+/// Ecarte aussi toute cible englobant un `rcMonitor` entier (ex. `WorkerW` en diaporama).
+pub fn is_valid_target(candidate: WindowCandidate, monitor_rects: &[Edges]) -> bool {
+    if !candidate.visible
+        || candidate.iconic
+        || candidate.tool_window
+        || candidate.no_activate
+        || candidate.transparent
+        || candidate.shell_or_desktop
+        || candidate.cloaked
+        || candidate.same_pid
+        || candidate.rect.2 <= candidate.rect.0
+        || candidate.rect.3 <= candidate.rect.1
+    {
+        return false;
+    }
+    !monitor_rects.iter().any(|&m| {
+        m.2 > m.0
+            && m.3 > m.1
+            && candidate.rect.0 <= m.0
+            && candidate.rect.1 <= m.1
+            && candidate.rect.2 >= m.2
+            && candidate.rect.3 >= m.3
+    })
 }
 
 /// Indique si les marges d'ombre DWM doivent etre relues suite a un changement de DPI de la fenetre.
@@ -327,17 +339,17 @@ mod tests {
             same_pid: false,
             rect: (100, 100, 600, 500),
         };
-        assert!(is_valid_target(valid));
-        assert!(!is_valid_target(WindowCandidate { visible: false, ..valid }), "invisible");
-        assert!(!is_valid_target(WindowCandidate { iconic: true, ..valid }), "reduite");
-        assert!(!is_valid_target(WindowCandidate { tool_window: true, ..valid }), "WS_EX_TOOLWINDOW");
-        assert!(!is_valid_target(WindowCandidate { no_activate: true, ..valid }), "WS_EX_NOACTIVATE");
-        assert!(!is_valid_target(WindowCandidate { transparent: true, ..valid }), "WS_EX_TRANSPARENT");
-        assert!(!is_valid_target(WindowCandidate { shell_or_desktop: true, ..valid }), "bureau / shell");
-        assert!(!is_valid_target(WindowCandidate { cloaked: true, ..valid }), "cloaked");
-        assert!(!is_valid_target(WindowCandidate { same_pid: true, ..valid }), "meme PID");
-        assert!(!is_valid_target(WindowCandidate { rect: (100, 100, 100, 500), ..valid }), "largeur nulle");
-        assert!(!is_valid_target(WindowCandidate { rect: (100, 500, 600, 500), ..valid }), "hauteur nulle");
+        assert!(is_valid_target(valid, &[]));
+        assert!(!is_valid_target(WindowCandidate { visible: false, ..valid }, &[]), "invisible");
+        assert!(!is_valid_target(WindowCandidate { iconic: true, ..valid }, &[]), "reduite");
+        assert!(!is_valid_target(WindowCandidate { tool_window: true, ..valid }, &[]), "WS_EX_TOOLWINDOW");
+        assert!(!is_valid_target(WindowCandidate { no_activate: true, ..valid }, &[]), "WS_EX_NOACTIVATE");
+        assert!(!is_valid_target(WindowCandidate { transparent: true, ..valid }, &[]), "WS_EX_TRANSPARENT");
+        assert!(!is_valid_target(WindowCandidate { shell_or_desktop: true, ..valid }, &[]), "bureau / shell");
+        assert!(!is_valid_target(WindowCandidate { cloaked: true, ..valid }, &[]), "cloaked");
+        assert!(!is_valid_target(WindowCandidate { same_pid: true, ..valid }, &[]), "meme PID");
+        assert!(!is_valid_target(WindowCandidate { rect: (100, 100, 100, 500), ..valid }, &[]), "largeur nulle");
+        assert!(!is_valid_target(WindowCandidate { rect: (100, 500, 600, 500), ..valid }, &[]), "hauteur nulle");
     }
 
     #[test]
@@ -373,5 +385,30 @@ mod tests {
         let ctx = SnapContext { margins: refreshed_margins, fallback_dpi: 144, ..base_ctx(&monitors, &[]) };
         let snapped = snap_rect((1919, 100, 2741, 711), &ctx);
         assert_eq!(snapped, (1909, 100, 2731, 711), "visible gauche aligne exactement sur 1920");
+    }
+
+    #[test]
+    fn given_target_covering_full_rc_monitor_when_filtered_then_rejected_while_rc_work_window_is_kept() {
+        let monitor_rects = [(0, 0, 1920, 1080)];
+        let base = WindowCandidate {
+            visible: true,
+            iconic: false,
+            tool_window: false,
+            no_activate: false,
+            transparent: false,
+            shell_or_desktop: false,
+            cloaked: false,
+            same_pid: false,
+            rect: (0, 0, 1920, 1040),
+        };
+        assert!(is_valid_target(base, &monitor_rects), "fenetre sur rcWork conservee");
+        assert!(
+            !is_valid_target(WindowCandidate { rect: (0, 0, 1920, 1080), ..base }, &monitor_rects),
+            "cible couvrant tout rcMonitor (ex. WorkerW diaporama) rejetee"
+        );
+        assert!(
+            !is_valid_target(WindowCandidate { rect: (-10, 0, 1930, 1080), ..base }, &monitor_rects),
+            "cible englobant tout rcMonitor rejetee"
+        );
     }
 }
