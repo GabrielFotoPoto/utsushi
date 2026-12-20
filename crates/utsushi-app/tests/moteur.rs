@@ -121,15 +121,109 @@ fn given_20_seeks_in_a_burst_when_they_settle_then_the_last_target_is_the_one_sh
     assert!(positions.iter().filter(|p| **p < last_target).count() <= 2, "{positions:?}");
 }
 
-/// Sauts de 5 s enchaînés sans arrêt (touche flèche maintenue) : aucune erreur ne doit apparaître, et la lecture
-/// reprend après le dernier. Le défaut vivait dans le crédit du canal de paquets : un `Seek` pris alors que la file
-/// du décodeur était pleine de paquets de l'époque précédente ne rendait au producteur que les octets de ces
+/// Remuxe une vidéo de synthèse MP4 en MKV (clusters d'environ 1 s, un `CuePoint` par cluster) : le moteur ne passe
+/// par le pont de paquets que pour MKV et MOV, pas pour MP4.
+fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::path::PathBuf {
+    use utsushi_analyze::MovDemuxer;
+    use utsushi_analyze::corpus_mkv::{
+        SynthVideoTrack, ebml_elem, ebml_header, ebml_uint, make_block_payload, make_info, make_video_track_entry,
+    };
+
+    let mut demuxer = MovDemuxer::open(std::fs::File::open(video(spec)).expect("vidéo de synthèse")).expect("MP4");
+    let track = demuxer.track().clone();
+    let mut packets = Vec::new();
+    while let Some(packet) = demuxer.next_packet().expect("paquet") {
+        packets.push(packet);
+    }
+    // Un cluster commence à la première image clé qui suit au moins 1 s du cluster courant.
+    let mut groups: Vec<Vec<&utsushi_analyze::DemuxPacket>> = Vec::new();
+    for packet in &packets {
+        let starts = groups
+            .last()
+            .and_then(|g| g.first())
+            .is_none_or(|first| packet.keyframe && packet.pts_us - first.pts_us >= 1_000_000);
+        if starts {
+            groups.push(Vec::new());
+        }
+        groups.last_mut().expect("groupe").push(packet);
+    }
+    let clusters: Vec<(u64, Vec<u8>)> = groups
+        .iter()
+        .map(|group| {
+            let start_ms = group.iter().map(|p| p.pts_us).min().expect("paquet").max(0) as u64 / 1_000;
+            let mut body = ebml_uint(0xE7, start_ms);
+            for packet in group {
+                let rel = i16::try_from(packet.pts_us.max(0) / 1_000 - start_ms as i64).expect("décalage");
+                let flags = if packet.keyframe { 0x80 } else { 0x00 };
+                body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, rel, flags, &packet.data)));
+            }
+            (start_ms, ebml_elem(0x1F43_B675, &body))
+        })
+        .collect();
+
+    let info = make_info(1_000_000, track.duration_us as f64 / 1_000.0);
+    let tracks = ebml_elem(
+        0x1654_AE6B,
+        &make_video_track_entry(&SynthVideoTrack {
+            track_num: 1,
+            codec_id: "V_MPEG4/ISO/AVC",
+            codec_private: &track.codec_private,
+            width: u64::from(track.width),
+            height: u64::from(track.height),
+            content_encodings: None,
+        }),
+    );
+    let seekhead_len = 128usize;
+    let info_pos = seekhead_len as u64;
+    let tracks_pos = info_pos + info.len() as u64;
+    let mut cursor = tracks_pos + tracks.len() as u64;
+    let mut cues_body = Vec::new();
+    for (start_ms, cluster) in &clusters {
+        let mut position = ebml_uint(0xF7, 1);
+        position.extend_from_slice(&ebml_uint(0xF1, cursor));
+        let mut point = ebml_uint(0xB3, *start_ms);
+        point.extend_from_slice(&ebml_elem(0xB7, &position));
+        cues_body.extend_from_slice(&ebml_elem(0xBB, &point));
+        cursor += cluster.len() as u64;
+    }
+    let cues = ebml_elem(0x1C53_BB6B, &cues_body);
+    let mut seekhead_body = Vec::new();
+    for (id, pos) in [(0x1549_A966u32, info_pos), (0x1654_AE6Bu32, tracks_pos), (0x1C53_BB6Bu32, cursor)] {
+        let mut entry = ebml_elem(0x53AB, &id.to_be_bytes());
+        entry.extend_from_slice(&ebml_uint(0x53AC, pos));
+        seekhead_body.extend_from_slice(&ebml_elem(0x4DBB, &entry));
+    }
+    let mut seekhead = ebml_elem(0x114D_9B74, &seekhead_body);
+    let pad = seekhead_len - seekhead.len() - 2;
+    seekhead.push(0xEC);
+    seekhead.push((pad as u8) | 0x80);
+    seekhead.resize(seekhead_len, 0);
+
+    let mut segment = seekhead;
+    segment.extend_from_slice(&info);
+    segment.extend_from_slice(&tracks);
+    for (_, cluster) in &clusters {
+        segment.extend_from_slice(cluster);
+    }
+    segment.extend_from_slice(&cues);
+    let mut file = ebml_header("matroska");
+    file.extend_from_slice(&ebml_elem(0x1853_8067, &segment));
+    scratch.write("ZZ-TEST-sauts.mkv", &file)
+}
+
+/// Sauts de 5 s enchaînés sans arrêt (touche flèche maintenue) sur un MKV : aucune erreur ne doit apparaître, et la
+/// lecture reprend après le dernier. Le défaut vivait dans le crédit du canal de paquets : un `Seek` pris alors que
+/// la file du décodeur était pleine de paquets de l'époque précédente ne rendait au producteur que les octets de ces
 /// paquets, parfois moins que l'image clé de la cible, et le canal restait muet jusqu'au délai de 4 s.
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
-fn given_300_successive_seeks_when_they_follow_each_other_then_no_error_comes_and_playback_resumes() {
+fn given_300_successive_seeks_in_an_mkv_when_they_follow_each_other_then_no_error_comes_and_playback_resumes() {
+    let scratch = Scratch::new("sauts-mkv");
+    let path = synthetic_mkv(&scratch, LONG);
     let mut harness = Harness::new();
-    play(&mut harness, LONG);
+    harness.open(&path);
+    let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(_))), "lecture non démarrée : {events:?}");
     harness.collect(Duration::from_millis(300));
     for notch in 0..300_i64 {
         harness.seek(seconds(notch * 5 % 18));
