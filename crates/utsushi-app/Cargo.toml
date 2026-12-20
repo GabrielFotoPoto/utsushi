@@ -28,12 +28,12 @@ required-features = ["test-hooks"]
 test-hooks = []
 
 [target.'cfg(windows)'.dependencies]
-utsushi-audio = { path = "../utsushi-audio", version = "0.2.0-rc.3" }
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0-rc.3" }
-utsushi-process = { path = "../utsushi-process", version = "0.2.0-rc.3" }
-utsushi-render = { path = "../utsushi-render", version = "0.2.0-rc.3" }
-utsushi-store = { path = "../utsushi-store", version = "0.2.0-rc.3" }
-utsushi-ui = { path = "../utsushi-ui", version = "0.2.0-rc.3" }
+utsushi-audio = { path = "../utsushi-audio", version = "0.2.0" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0" }
+utsushi-process = { path = "../utsushi-process", version = "0.2.0" }
+utsushi-render = { path = "../utsushi-render", version = "0.2.0" }
+utsushi-store = { path = "../utsushi-store", version = "0.2.0" }
+utsushi-ui = { path = "../utsushi-ui", version = "0.2.0" }
 # Mêmes versions et fonctionnalités que utsushi-ui ; `unstable-winit-030` : fenêtre winit (fenêtre possédée, dépôt).
 slint = { version = "=1.19.1", default-features = false, features = [
   "std", "backend-winit", "accessibility", "compat-1-2", "renderer-software", "unstable-winit-030",
@@ -65,8 +65,8 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 # Vidéos de synthèse des tests (aucun fichier personnel) : le générateur de utsushi-media, derrière sa fonctionnalité.
-utsushi-media = { path = "../utsushi-media", version = "0.2.0-rc.3", features = ["synth"] }
-utsushi-analyze = { path = "../utsushi-analyze", version = "0.2.0-rc.3", features = ["corpus"] }
+utsushi-media = { path = "../utsushi-media", version = "0.2.0", features = ["synth"] }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.2.0", features = ["corpus"] }
 windows = { version = "0.62", features = [
   "Win32_System_Threading",
   "Win32_System_ProcessStatus",
