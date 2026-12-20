@@ -38,7 +38,7 @@ fn actions(menu: &ContextMenu) -> Vec<ActionId> {
 
 /// M0.1 : l'écran d'accueil montre les quatre entrées, dans l'ordre, avec leurs touches lues dans la table.
 #[test]
-fn given_the_home_screen_when_the_menu_opens_then_it_has_the_four_entries_with_their_shortcuts() {
+fn given_the_home_screen_when_the_menu_opens_then_it_has_the_five_entries_with_their_shortcuts() {
     let m = model();
     assert_eq!(*m.screen(), Screen::Empty);
     let menu = menu_of(&m);

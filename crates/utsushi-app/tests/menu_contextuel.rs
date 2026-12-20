@@ -246,6 +246,7 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     assert!(submenu.0 >= 200 && submenu.1 >= 3 * 40, "sous-menu plausible : {submenu:?}");
     popup.set_content(&ContextMenu::open(&PlaylistState::new(), &table));
     pump(200);
+    assert_eq!(popup.physical_size(scale), size, "retour au menu de départ");
 
     drop(popup);
     pump(200);
