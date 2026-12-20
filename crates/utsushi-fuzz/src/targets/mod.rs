@@ -639,9 +639,11 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
-        assert!(!srt.skeleton);
-        for skeleton in ["webvtt", "ass", "tx3g", "pgs", "vobsub"] {
+        for active in ["srt", "vobsub"] {
+            let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
+            assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+        }
+        for skeleton in ["webvtt", "ass", "tx3g", "pgs"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
             assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);

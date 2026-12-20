@@ -5,3 +5,4 @@ pub mod image;
 pub mod srt;
 pub mod text;
 pub mod transport;
+pub mod vobsub;
