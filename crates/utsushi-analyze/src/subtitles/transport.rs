@@ -1,14 +1,15 @@
-//! Du côté du processus d'analyse : les cues de l'analyseur SRT en messages du contrat IPC v6 (lot T.2a).
+//! Du côté du processus d'analyse : les cues des analyseurs en messages du contrat IPC v7 (lot T.2a).
 //!
 //! Les bornes de l'analyseur et celles du contrat sont les mêmes (10 lignes, 2 048 octets, 50 000 cues), sauf le
 //! nombre de fragments de style par cue, que le contrat plafonne à `MAX_CUE_SPANS` : un excédent est fusionné dans le
-//! dernier fragment gardé (le texte reste entier, seul le style de la fin se perd). Le principal revalide tout.
+//! dernier fragment gardé (le texte reste entier, seul le style de la fin se perd). Tant que ST.0 (IPC v8) n'est pas
+//! fusionné, les champs optionnels `color` et `alignment` de [`Cue`] restent côté analyseur. Le principal revalide tout.
 
 use utsushi_ipc::limits::MAX_CUE_SPANS;
 use utsushi_ipc::subtitle::pack_cues;
 use utsushi_ipc::{Message, SubtitleCue, SubtitleLine, SubtitleSpan};
 
-use super::srt::Cue;
+use super::cue::Cue;
 
 /// Les messages à envoyer au principal pour ces cues, dans l'ordre, le dernier portant `last`.
 pub fn cue_messages(cues: &[Cue]) -> Vec<Message> {
