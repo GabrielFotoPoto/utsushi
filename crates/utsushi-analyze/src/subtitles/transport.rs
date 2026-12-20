@@ -35,13 +35,14 @@ fn to_wire(cue: &Cue) -> SubtitleCue {
                 bold: span.bold,
                 italic: span.italic,
                 underline: span.underline,
+                color: None,
             });
         }
         if !spans.is_empty() {
             lines.push(SubtitleLine { spans });
         }
     }
-    SubtitleCue { start_ms: signed(cue.start_ms), end_ms: signed(cue.end_ms), lines }
+    SubtitleCue::new(signed(cue.start_ms), signed(cue.end_ms), lines)
 }
 
 fn signed(ms: u64) -> i64 {

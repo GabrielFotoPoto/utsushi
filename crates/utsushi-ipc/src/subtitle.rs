@@ -10,9 +10,18 @@ use crate::message::{Message, SubtitleCue, SubtitleLine, SubtitleSpan};
 
 /// Octets de la charge d'une cue sur le fil (minutage, nombres de lignes et de fragments, style, longueurs et texte).
 pub(crate) fn cue_wire_len(cue: &SubtitleCue) -> usize {
-    let lines: usize =
-        cue.lines.iter().map(|line| 1 + line.spans.iter().map(|span| 3 + span.text.len()).sum::<usize>()).sum();
-    8 + 8 + 1 + lines
+    let lines: usize = cue
+        .lines
+        .iter()
+        .map(|line| {
+            1 + line
+                .spans
+                .iter()
+                .map(|span| 3 + if span.color.is_some() { 3 } else { 0 } + span.text.len())
+                .sum::<usize>()
+        })
+        .sum();
+    8 + 8 + 1 + 1 + lines
 }
 
 /// Étiquette, drapeau `last` et nombre de cues d'un lot.
@@ -113,7 +122,7 @@ pub fn revalidate_cues(cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
 }
 
 fn revalidate_cue(cue: SubtitleCue) -> Option<SubtitleCue> {
-    let SubtitleCue { start_ms, end_ms, lines } = cue;
+    let SubtitleCue { start_ms, end_ms, alignment, truncated, lines } = cue;
     let timing_ok = (0..=MAX_TIME_MS).contains(&start_ms)
         && end_ms <= MAX_TIME_MS
         && end_ms > start_ms
@@ -137,13 +146,20 @@ fn revalidate_cue(cue: SubtitleCue) -> Option<SubtitleCue> {
             }
             bytes_left -= text.len();
             spans_left -= 1;
-            spans.push(SubtitleSpan { text, ..span });
+            let color = span.color.filter(|c| *c <= 0xFF_FFFF);
+            spans.push(SubtitleSpan { text, color, ..span });
         }
         if spans.iter().any(|span| !span.text.trim().is_empty()) {
             kept.push(SubtitleLine { spans });
         }
     }
-    (!kept.is_empty()).then_some(SubtitleCue { start_ms, end_ms, lines: kept })
+    (!kept.is_empty()).then_some(SubtitleCue {
+        start_ms,
+        end_ms,
+        alignment: if alignment <= 9 { alignment } else { 0 },
+        truncated,
+        lines: kept,
+    })
 }
 
 fn truncate_on_char_boundary(text: &mut String, max: usize) {
