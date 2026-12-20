@@ -83,9 +83,20 @@ impl ListError {
     }
 }
 
-/// Vrai si `path` designe un partage reseau UNC (`\\serveur\partage`, `\\?\UNC\...` ou `//serveur/partage`).
-/// Les chemins locaux etendus (`\\?\C:\...`) et de peripherique (`\\.\...`) ne sont pas des chemins reseau.
+/// Vrai si `path` designe un partage reseau ou un chemin de peripherique/WebDAV :
+/// UNC (`\\serveur\partage`, `\\?\UNC\...`, `//serveur/partage`, WebDAV `\\serveur@SSL\...`),
+/// peripherique (`\\.\...`, `//./...`, `\\?\GLOBALROOT\...`) ou URL WebDAV (`http(s)://`, `dav(s)://`).
+/// Les chemins locaux etendus (`\\?\C:\...`) restent acceptes.
 pub fn is_unc_path(path: &Path) -> bool {
+    is_network_path_with(path, |_| false)
+}
+
+/// Comme [`is_unc_path`], en refusant aussi les lecteurs reseau mappes (`GetDriveTypeW == DRIVE_REMOTE`).
+pub fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, drive_is_remote)
+}
+
+fn is_network_path_with(path: &Path, drive_is_remote: impl Fn(&str) -> bool) -> bool {
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
     {
@@ -93,23 +104,62 @@ pub fn is_unc_path(path: &Path) -> bool {
     }
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\");
+        if starts_with_ignore_ascii_case(rest, r"UNC\") || starts_with_ignore_ascii_case(rest, r"GLOBALROOT\") {
+            return true;
+        }
+        return drive_root_of(rest).is_some_and(|root| drive_is_remote(&root));
     }
-    if text.starts_with(r"\\.\") {
-        return false;
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return true;
     }
-    text.starts_with(r"\\") || text.starts_with("//")
+    if ["http://", "https://", "dav://", "davs://"].iter().any(|scheme| starts_with_ignore_ascii_case(&text, scheme)) {
+        return true;
+    }
+    drive_root_of(&text).is_some_and(|root| drive_is_remote(&root))
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn drive_root_of(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{}:\\", bytes[0].to_ascii_uppercase() as char));
+    }
+    None
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn drive_is_remote(root: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::{HSTRING, PCWSTR};
+    // Constante Win32 `DRIVE_REMOTE` (identique a `utsushi-process::acl_repair`).
+    const DRIVE_REMOTE: u32 = 4;
+    let wide_root = HSTRING::from(root);
+    // SAFETY : lecture seule du type de volume pour une racine locale (ex. "C:\").
+    unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn drive_is_remote(_root: &str) -> bool {
+    false
 }
 
 /// Liste les fichiers video pris en charge d'un dossier, dans l'ordre naturel, sans recursion ni lien symbolique.
-/// Refuse les chemins reseau UNC avant tout acces disque.
+/// Refuse les chemins reseau (UNC, WebDAV, peripherique, lecteur mappe) avant tout acces disque.
 pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
     list_folder_within(dir, MAX_ENTRIES)
 }
 
 /// Comme [`list_folder`], en lisant au plus `limit` entrees du dossier.
 pub fn list_folder_within(dir: &Path, limit: usize) -> Result<FolderListing, ListError> {
-    if is_unc_path(dir) {
+    list_folder_impl(dir, limit, is_network_path)
+}
+
+fn list_folder_impl(dir: &Path, limit: usize, is_network: impl Fn(&Path) -> bool) -> Result<FolderListing, ListError> {
+    if is_network(dir) {
         return Err(ListError::NetworkPath);
     }
     if dir.as_os_str().is_empty() {
@@ -485,22 +535,72 @@ mod tests {
         let missing = folder.0.clone();
         drop(folder);
         assert_eq!(list_folder(&missing), Err(ListError::Unreadable));
+        assert_eq!(list_folder(Path::new("")), Err(ListError::Unreadable));
+        let file_folder = Folder::new("demo-fichier-comme-dossier");
+        let not_a_dir = file_folder.file("ZZ-TEST-pas-un-dossier.mp4");
+        assert_eq!(list_folder(&not_a_dir), Err(ListError::Unreadable));
         assert_eq!(ListError::Unreadable.kind(), ErrorKind::FolderUnreadable);
     }
 
     #[test]
-    fn given_unc_paths_when_checked_or_listed_then_network_paths_are_refused_without_disk_access() {
-        for unc in
-            [r"\\serveur\partage", r"\\serveur\partage\DEMO-Serie", r"\\?\UNC\serveur\partage", "//serveur/partage"]
-        {
-            let path = Path::new(unc);
-            assert!(is_unc_path(path), "{unc}");
-            assert_eq!(list_folder(path), Err(ListError::NetworkPath));
+    fn given_unc_webdav_and_device_paths_when_checked_or_listed_then_network_paths_are_refused_without_disk_access() {
+        for network in [
+            r"\\serveur\partage",
+            r"\\serveur\partage\DEMO-Serie",
+            r"\\?\UNC\serveur\partage",
+            "//serveur/partage",
+            r"\\serveur@SSL\DavWWWRoot\DEMO",
+            r"\\serveur@8080\DEMO\film.mp4",
+            r"\\?\UNC\serveur@SSL\DavWWWRoot\DEMO",
+            "http://serveur.exemple.test/DEMO/",
+            "https://serveur.exemple.test/DEMO/film.mp4",
+            "dav://serveur.exemple.test/DEMO",
+            "DAVS://serveur.exemple.test/DEMO",
+            r"\\.\pipe\DEMO",
+            r"\\.\C:\DEMO-Serie",
+            "//./C:/DEMO-Serie",
+            r"\\?\GLOBALROOT\Device\Mup\serveur\partage",
+        ] {
+            let path = Path::new(network);
+            assert!(is_unc_path(path), "{network}");
+            assert!(is_network_path_with(path, |_| false), "{network}");
+            assert_eq!(
+                list_folder_impl(path, MAX_ENTRIES, |p| is_network_path_with(p, |_| false)),
+                Err(ListError::NetworkPath)
+            );
         }
         for local in [r"C:\DEMO-Serie", r"\\?\C:\DEMO-Serie", r"D:\Videos\DEMO"] {
             assert!(!is_unc_path(Path::new(local)), "{local}");
+            assert!(!is_network_path_with(Path::new(local), |_| false), "{local}");
         }
         assert_eq!(ListError::NetworkPath.kind(), ErrorKind::FolderNetworkRefused);
+    }
+
+    #[test]
+    fn given_a_mapped_network_drive_when_checked_or_listed_then_it_is_refused_without_network_access() {
+        let fake_remote = |root: &str| root.eq_ignore_ascii_case("Z:\\");
+        let check = |p: &Path| is_network_path_with(p, fake_remote);
+        for mapped in [
+            r"Z:",
+            r"Z:\",
+            r"Z:\DEMO-Serie",
+            r"Z:\DEMO-Serie\film.mp4",
+            "z:/DEMO-Serie",
+            r"\\?\Z:\DEMO-Serie",
+            r"\\?\z:\DEMO-Serie\film.mp4",
+        ] {
+            let path = Path::new(mapped);
+            assert!(check(path), "{mapped}");
+            assert_eq!(list_folder_impl(path, MAX_ENTRIES, check), Err(ListError::NetworkPath));
+        }
+        for local in [
+            r"C:\DEMO-Serie",
+            r"\\?\C:\DEMO-Serie",
+            r"D:\Videos\DEMO",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\DEMO",
+        ] {
+            assert!(!check(Path::new(local)), "{local}");
+        }
     }
 
     #[test]
@@ -515,6 +615,30 @@ mod tests {
     }
 
     #[test]
+    fn given_ignored_entries_filling_the_limit_when_listed_then_they_count_toward_the_limit() {
+        // Documente le comportement de #216 point 2 : la borne s'applique a toutes les entrees lues,
+        // y compris les sous-dossiers et fichiers ignores, sans dependre de l'ordre de read_dir.
+        let folder = Folder::new("demo-limite-ignores");
+        folder.file("ZZ-TEST-z-video.mkv");
+        for i in 1..=6 {
+            folder.file(&format!("ZZ-TEST-{i:02}.txt"));
+        }
+        fs::create_dir(folder.path("ZZ-TEST-sous-dossier")).expect("sous-dossier");
+        match list_folder_within(&folder.0, 4) {
+            Ok(listing) => {
+                assert!(listing.truncated);
+                assert!(listing.files.len() + listing.ignored <= 4);
+            }
+            Err(ListError::Empty { ignored }) => {
+                // Quand la borne est atteinte avant de voir une video, Empty est retourne sans drapeau truncated.
+                assert!(ignored <= 4);
+            }
+            Err(other) => panic!("resultat inattendu : {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "exige le privilege de lien symbolique ou le mode developpeur sous Windows"]
     fn given_a_symlink_file_in_folder_when_listed_then_symlink_is_excluded() {
         let folder = Folder::new("demo-symlink");
         let real = folder.file("DEMO-E01.mkv");
@@ -524,13 +648,61 @@ mod tests {
         let created = std::os::windows::fs::symlink_file(&target, &link);
         #[cfg(unix)]
         let created = std::os::unix::fs::symlink(&target, &link);
-        if created.is_err() {
-            // Sous Windows sans privilege de lien symbolique ni mode developpeur, on verifie au moins que
-            // le test ne casse pas sur un poste restreint ; le code filtre explicitement `kind.is_symlink()`.
-            return;
-        }
+        created.expect("creation du lien symbolique (lancer avec --ignored sur un poste autorise)");
         let listing = list_folder(&folder.0).expect("liste valide");
         assert_eq!(listing.files, vec![real], "le lien symbolique est exclu de la liste");
         assert_eq!(listing.ignored, 1, "seul DEMO-cible.txt est compte comme ignore");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_junction_to_another_folder_when_listed_then_junction_is_excluded() {
+        let folder = Folder::new("demo-jonction");
+        let target_folder = Folder::new("demo-jonction-cible");
+        let target_file = target_folder.file("ZZ-TEST-cache.mkv");
+        let real = folder.file("ZZ-TEST-E01.mkv");
+        let junction = folder.path("ZZ-TEST-E02.mkv");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_folder.0)
+            .output()
+            .expect("execution de mklink /J");
+        assert!(status.status.success(), "mklink /J a echoue : {}", String::from_utf8_lossy(&status.stderr));
+        let listing = list_folder(&folder.0).expect("liste valide");
+        assert_eq!(listing.files, vec![real], "la jonction est exclue meme avec une extension video");
+        assert_eq!(listing.ignored, 0, "la jonction n'est pas comptee comme fichier ignore");
+        drop(folder);
+        assert!(target_file.exists(), "la suppression du dossier de test ne doit pas supprimer la cible");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_non_utf8_file_name_when_checked_or_listed_then_it_is_refused_without_panic() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut units: Vec<u16> = "ZZ-TEST-".encode_utf16().collect();
+        units.push(0xD800); // surrogate isole invalide en UTF-8
+        let mut mp4_units = units.clone();
+        mp4_units.extend(".mp4".encode_utf16());
+        let mp4_name = OsString::from_wide(&mp4_units);
+        let mut txt_units = units;
+        txt_units.extend(".txt".encode_utf16());
+        let txt_name = OsString::from_wide(&txt_units);
+
+        // `formats::extract_clean_extension` exige un nom UTF-8 valide (`to_str()?`) : refus propre.
+        assert!(!is_playable_name(&mp4_name));
+        assert!(!is_playable_name(&txt_name));
+        assert!(same_name(&mp4_name, &mp4_name));
+
+        let folder = Folder::new("demo-non-utf8");
+        let real = folder.file("ZZ-TEST-ok.mp4");
+        let non_utf8_mp4 = folder.0.join(&mp4_name);
+        let non_utf8_txt = folder.0.join(&txt_name);
+        if fs::write(&non_utf8_mp4, b"").is_ok() && fs::write(&non_utf8_txt, b"").is_ok() {
+            let listing = list_folder(&folder.0).expect("liste valide");
+            assert_eq!(listing.files, vec![real], "les noms non UTF-8 sont exclus sans panique");
+            assert_eq!(listing.ignored, 2, "les deux fichiers non UTF-8 sont comptes comme ignores");
+        }
     }
 }
