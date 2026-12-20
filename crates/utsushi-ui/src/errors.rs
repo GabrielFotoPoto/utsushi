@@ -55,6 +55,8 @@ pub enum ErrorKind {
     UnsupportedChroma,
     /// Le processus audio confiné s'est arrêté ou a échoué pendant la lecture : la vidéo continue sans son (S.3).
     AudioStopped,
+    /// La piste audio par défaut est illisible : une autre piste du fichier est lue à sa place (R4, avis unique).
+    AudioTrackSkipped,
     /// Le dossier ouvert ne contient aucun fichier vidéo lisible par cette version (S.7 vidéo).
     FolderEmpty,
     /// Le dossier ouvert est sur un partage réseau UNC, refusé par sécurité (CS23, C18).
@@ -62,7 +64,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 26] = [
+    pub const ALL: [ErrorKind; 27] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -87,6 +89,7 @@ impl ErrorKind {
         ErrorKind::UnsupportedBitDepth,
         ErrorKind::UnsupportedChroma,
         ErrorKind::AudioStopped,
+        ErrorKind::AudioTrackSkipped,
         ErrorKind::FolderEmpty,
         ErrorKind::FolderNetworkRefused,
     ];
@@ -119,6 +122,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedBitDepth => "unsupported-bit-depth",
             ErrorKind::UnsupportedChroma => "unsupported-chroma",
             ErrorKind::AudioStopped => "audio-stopped",
+            ErrorKind::AudioTrackSkipped => "audio-track-skipped",
             ErrorKind::FolderEmpty => "folder-empty",
             ErrorKind::FolderNetworkRefused => "folder-network-refused",
         }
@@ -219,6 +223,10 @@ impl ErrorKind {
             ErrorKind::AudioStopped => (
                 "Le son s'est arrêté",
                 "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son.",
+            ),
+            ErrorKind::AudioTrackSkipped => (
+                "Une autre piste audio est lue",
+                "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place.",
             ),
             ErrorKind::FolderEmpty => {
                 ("Dossier sans fichier lisible", "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire.")
