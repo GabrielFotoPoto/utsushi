@@ -393,3 +393,134 @@ fn given_une_cue_when_formatee_en_debug_then_son_texte_n_apparait_pas() {
     assert!(!format!("{message:?}").contains("secret"), "{message:?}");
     assert!(!format!("{:?}", cue(0, 1, "ZZ-TEST-secret-de-dialogue")).contains("secret"));
 }
+
+// ---- Second avis T2 : plafonds globaux, lots vides, revalidation (points 1 à 4) ---------------------------------
+
+#[test]
+fn given_un_lot_vide_non_final_when_valide_then_refuse_immediatement() {
+    let vide = Message::SubtitleCues { last: false, cues: vec![] };
+    assert_eq!(vide.validate(), Err(IpcError::InvalidField("cues")));
+    let mut s = session_sous_titres();
+    assert_eq!(s.receive(&vide), Err(IpcError::InvalidField("cues")));
+    assert_eq!(s.state(), State::Closed);
+    // Un lot vide final reste la fin d'une session sans cue.
+    assert!(Message::SubtitleCues { last: true, cues: vec![] }.validate().is_ok());
+}
+
+#[test]
+fn given_trop_de_lots_when_ils_s_enchainent_then_la_session_est_fermee_sur_batches() {
+    let mut s = session_sous_titres();
+    let lot = Message::SubtitleCues { last: false, cues: vec![cue(0, 1, "a")] };
+    for _ in 0..MAX_SUBTITLE_BATCHES {
+        assert_eq!(s.receive(&lot), Ok(Verdict::Deliver));
+    }
+    assert_eq!(s.receive(&lot), Err(IpcError::InvalidField("batches")));
+    assert_eq!(s.state(), State::Closed);
+}
+
+#[test]
+fn given_trop_d_octets_de_texte_cumules_when_les_lots_s_enchainent_then_la_session_est_fermee_sur_bytes() {
+    let mut s = session_sous_titres();
+    let grosse = "a".repeat(MAX_CUE_TEXT_BYTES);
+    let lot = Message::SubtitleCues { last: false, cues: vec![cue(0, 1, &grosse); 7] };
+    let mut octets = 0;
+    let erreur = loop {
+        match s.receive(&lot) {
+            Ok(_) => octets += 7 * MAX_CUE_TEXT_BYTES,
+            Err(e) => break e,
+        }
+        assert!(octets <= MAX_SUBTITLE_BYTES, "la session aurait dû refuser avant");
+    };
+    assert_eq!(erreur, IpcError::InvalidField("bytes"));
+}
+
+#[test]
+fn given_trop_de_fragments_cumules_when_les_lots_s_enchainent_then_la_session_est_fermee_sur_spans() {
+    let mut s = session_sous_titres();
+    let fragments = SubtitleCue {
+        start_ms: 0,
+        end_ms: 1,
+        lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("a"); MAX_CUE_SPANS] }],
+    };
+    let lot = Message::SubtitleCues { last: false, cues: vec![fragments; 100] };
+    let mut recus = 0;
+    let erreur = loop {
+        match s.receive(&lot) {
+            Ok(_) => recus += 100 * MAX_CUE_SPANS,
+            Err(e) => break e,
+        }
+        assert!(recus <= MAX_SUBTITLE_SPANS + 100 * MAX_CUE_SPANS, "la session aurait dû refuser avant");
+    };
+    assert!(matches!(erreur, IpcError::InvalidField("spans" | "cues")), "{erreur:?}");
+}
+
+#[test]
+fn given_un_fragment_saut_de_ligne_seul_when_revalide_then_il_n_est_pas_un_texte() {
+    let blanc = SubtitleCue {
+        start_ms: 0,
+        end_ms: 1_000,
+        lines: vec![
+            SubtitleLine { spans: vec![SubtitleSpan::plain("\n")] },
+            SubtitleLine { spans: vec![SubtitleSpan::plain("  \u{200B} ")] },
+        ],
+    };
+    assert!(revalidate_cues(vec![blanc]).is_empty());
+    // Une espace entre deux fragments stylés d'une ligne qui a du texte reste : « gras italique » ne perd pas son espace.
+    let mixte = SubtitleCue {
+        start_ms: 0,
+        end_ms: 1_000,
+        lines: vec![SubtitleLine {
+            spans: vec![SubtitleSpan::plain("a"), SubtitleSpan::plain(" "), SubtitleSpan::plain("b")],
+        }],
+    };
+    assert_eq!(texte_de(&revalidate_cues(vec![mixte])[0]), "a b");
+}
+
+/// Point 3 : les sauts de ligne sont normalisés avant la borne de 10 lignes, donc aucun texte n'est perdu.
+#[test]
+fn given_un_fragment_a_plus_de_dix_sauts_de_ligne_when_revalide_then_le_texte_n_est_pas_tronque_au_dixieme() {
+    let mots: Vec<String> = (0..15).map(|i| format!("m{i}")).collect();
+    let c = SubtitleCue {
+        start_ms: 0,
+        end_ms: 1_000,
+        lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(&mots.join("\n"))] }],
+    };
+    let sortie = revalidate_cues(vec![c]);
+    assert_eq!(texte_de(&sortie[0]), mots.join(" "));
+}
+
+#[test]
+fn given_des_cues_desordonnees_when_revalidees_then_elles_sont_triees_par_debut_puis_fin() {
+    let sortie = revalidate_cues(vec![
+        cue(5_000, 6_000, "c"),
+        cue(1_000, 3_000, "b"),
+        cue(1_000, 2_000, "a"),
+        cue(9_000, 9_500, "d"),
+    ]);
+    let ordre: Vec<String> = sortie.iter().map(texte_de).collect();
+    assert_eq!(ordre, ["a", "b", "c", "d"]);
+}
+
+/// Point 4 : un fils qui superpose des milliers de cues ne fait pas travailler le rendu pour rien.
+#[test]
+fn given_des_milliers_de_cues_simultanees_when_revalidees_then_au_plus_seize_sont_actives_en_meme_temps() {
+    let cues: Vec<SubtitleCue> = (0..5_000).map(|i| cue(1_000, 2_000 + i, "ZZ")).collect();
+    assert_eq!(revalidate_cues(cues).len(), MAX_SIMULTANEOUS_CUES);
+    // Une fois les premières finies, la place revient.
+    let mut suite: Vec<SubtitleCue> = (0..100).map(|_| cue(0, 1_000, "avant")).collect();
+    suite.push(cue(1_000, 2_000, "apres"));
+    let sortie = revalidate_cues(suite);
+    assert_eq!(sortie.len(), MAX_SIMULTANEOUS_CUES + 1);
+    assert_eq!(texte_de(sortie.last().unwrap()), "apres");
+}
+
+/// Défense en profondeur : même sans l'automate, les plafonds globaux tiennent à la revalidation.
+#[test]
+fn given_plus_de_cues_que_le_plafond_global_when_revalidees_sans_automate_then_le_total_est_borne() {
+    let cues: Vec<SubtitleCue> = (0..(MAX_SUBTITLE_CUES as i64 + 500)).map(|i| cue(i * 10, i * 10 + 5, "ZZ")).collect();
+    assert_eq!(revalidate_cues(cues).len(), MAX_SUBTITLE_CUES);
+    let grosse = "é".repeat(MAX_CUE_TEXT_BYTES / 2);
+    let lourdes: Vec<SubtitleCue> = (0..6_000).map(|i| cue(i * 10, i * 10 + 5, &grosse)).collect();
+    let octets: usize = revalidate_cues(lourdes).iter().map(|c| texte_de(c).len()).sum();
+    assert!(octets <= MAX_SUBTITLE_BYTES, "{octets}");
+}

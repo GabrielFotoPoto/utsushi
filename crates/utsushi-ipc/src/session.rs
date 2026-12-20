@@ -10,8 +10,11 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES, MAX_SUBTITLE_CUES};
-use crate::message::{Kind, Message, Role};
+use crate::limits::{
+    MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES,
+    MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS,
+};
+use crate::message::{Kind, Message, Role, SubtitleCue};
 
 /// Le fils que la session surveille.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,9 @@ pub struct Session {
     audio_pending: Vec<(u32, u32)>,
     /// Cues de sous-titres reçues dans la session (borné à `MAX_SUBTITLE_CUES`).
     cue_total: usize,
+    batch_total: usize,
+    byte_total: usize,
+    span_total: usize,
 }
 
 impl Session {
@@ -98,6 +104,9 @@ impl Session {
             audio_channels: 0,
             audio_pending: Vec::new(),
             cue_total: 0,
+            batch_total: 0,
+            byte_total: 0,
+            span_total: 0,
         }
     }
 
@@ -200,10 +209,7 @@ impl Session {
                 Ok(Verdict::Deliver)
             }
             Message::SubtitleCues { last, cues } if self.peer == Peer::Subtitles && self.state == State::AwaitCues => {
-                self.cue_total += cues.len();
-                if self.cue_total > MAX_SUBTITLE_CUES {
-                    return Err(IpcError::InvalidField("cues"));
-                }
+                self.accept_cues(cues)?;
                 if *last {
                     self.state = State::Done;
                 }
@@ -268,6 +274,28 @@ impl Session {
             | Message::AudioBlockRelease { .. } => Err(IpcError::WrongDirection(msg.kind())),
             _ => Err(self.out_of_sequence(msg)),
         }
+    }
+
+    /// Plafonds globaux de la session de sous-titres : cues, lots, octets de texte et fragments cumulés.
+    fn accept_cues(&mut self, cues: &[SubtitleCue]) -> Result<(), IpcError> {
+        let spans: usize = cues.iter().flat_map(|cue| &cue.lines).map(|line| line.spans.len()).sum();
+        let bytes: usize =
+            cues.iter().flat_map(|cue| &cue.lines).flat_map(|line| &line.spans).map(|span| span.text.len()).sum();
+        self.batch_total += 1;
+        self.cue_total += cues.len();
+        self.byte_total += bytes;
+        self.span_total += spans;
+        for (over, field) in [
+            (self.batch_total > MAX_SUBTITLE_BATCHES, "batches"),
+            (self.cue_total > MAX_SUBTITLE_CUES, "cues"),
+            (self.byte_total > MAX_SUBTITLE_BYTES, "bytes"),
+            (self.span_total > MAX_SUBTITLE_SPANS, "spans"),
+        ] {
+            if over {
+                return Err(IpcError::InvalidField(field));
+            }
+        }
+        Ok(())
     }
 
     fn is_streaming(&self) -> bool {

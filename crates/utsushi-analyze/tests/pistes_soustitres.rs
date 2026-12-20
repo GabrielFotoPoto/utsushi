@@ -97,3 +97,14 @@ fn given_une_piste_video_when_on_sonde_then_les_drapeaux_de_sous_titres_restent_
     let info = probe(Cursor::new(film)).expect("film valide");
     assert!(info.tracks.iter().all(|t| !t.forced && !t.hearing_impaired));
 }
+
+/// Second avis : un drapeau de 9 octets (trop long pour un entier de 8) vaut faux, sans refuser le fichier.
+#[test]
+fn given_un_drapeau_de_9_octets_when_on_sonde_then_il_vaut_faux_sans_refuser_le_fichier() {
+    let neuf = [0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut raw = ebml_elem(0x55AA, &neuf);
+    raw.extend(ebml_elem(0x55AB, &neuf));
+    let pistes = pistes_sous_titres(sonde_mkv(&[SynthSubtitleTrack { raw_flags: raw, ..piste(b"fra", 2) }]));
+    assert_eq!((pistes[0].forced, pistes[0].hearing_impaired), (false, false));
+    assert_eq!(pistes[0].language, Some(*b"fra"));
+}

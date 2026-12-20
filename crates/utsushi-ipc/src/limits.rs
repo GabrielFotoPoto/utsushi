@@ -70,3 +70,13 @@ pub const MAX_SUBTITLE_CUES: usize = 50_000;
 /// Durée maximale d'une cue (1 heure) et position maximale d'un horodatage (7 jours), en millisecondes.
 pub const MAX_CUE_DURATION_MS: i64 = 60 * 60 * 1_000;
 pub const MAX_TIME_MS: i64 = MAX_DURATION_MS as i64;
+/// Plafonds **globaux** d'une session de sous-titres, tenus par l'automate et repris par la revalidation (défense en
+/// profondeur) : les bornes par cue ne suffisent pas, 50 000 cues pleines feraient plus de 100 Mio.
+/// Lots d'une session (un lot compte au moins une cue et tient dans 16 Kio : le légitime en fait au plus un millier).
+pub const MAX_SUBTITLE_BATCHES: usize = 2_048;
+/// Octets de texte cumulés (même borne que l'analyseur SRT, 8 Mio).
+pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
+/// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
+pub const MAX_SUBTITLE_SPANS: usize = 200_000;
+/// Cues affichées en même temps au plus : une cue de plus à l'instant de son début est écartée (le rendu reste borné).
+pub const MAX_SIMULTANEOUS_CUES: usize = 16;

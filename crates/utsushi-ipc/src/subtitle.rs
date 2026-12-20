@@ -76,11 +76,40 @@ pub fn revalider_texte_cue(text: &str) -> String {
 }
 
 /// Revalide des cues reçues d'un fils. Écarte celles dont le minutage est hors bornes (négatif, fin non postérieure au
-/// début, plus d'une heure, au-delà de 7 jours) ou qui n'ont plus de texte après assainissement ; borne les autres à
-/// 10 lignes, 64 fragments et 2 048 octets. Un saut de ligne dans un fragment devient une espace (les lignes sont
-/// déjà séparées). Les attributs de style sont conservés.
+/// début, plus d'une heure, au-delà de 7 jours) ou qui n'ont plus de texte visible après assainissement ; borne les
+/// autres à 10 lignes, 64 fragments et 2 048 octets. Un saut de ligne dans un fragment devient une espace **avant** tout
+/// filtre et toute borne (les lignes sont déjà séparées) ; une ligne qui ne contient que des blancs est écartée. Les
+/// attributs de style sont conservés.
+///
+/// Défense en profondeur côté principal, indépendante de l'automate : les cues sont **triées** par (début, fin) ;
+/// au plus `MAX_SIMULTANEOUS_CUES` sont affichées en même temps (une de plus à l'instant de son début est écartée, ce
+/// qui borne le travail du rendu) ; le total garde les plafonds de la session (50 000 cues, 8 Mio de texte, 200 000
+/// fragments), le reste est jeté.
 pub fn revalidate_cues(cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
-    cues.into_iter().filter_map(revalidate_cue).collect()
+    let mut valid: Vec<SubtitleCue> = cues.into_iter().filter_map(revalidate_cue).collect();
+    valid.sort_by_key(|cue| (cue.start_ms, cue.end_ms));
+    let mut kept: Vec<SubtitleCue> = Vec::new();
+    let mut active_ends: Vec<i64> = Vec::new();
+    let (mut bytes, mut spans) = (0usize, 0usize);
+    for cue in valid {
+        active_ends.retain(|end| *end > cue.start_ms);
+        if active_ends.len() >= MAX_SIMULTANEOUS_CUES {
+            continue;
+        }
+        let cue_spans = cue.lines.iter().map(|line| line.spans.len()).sum::<usize>();
+        let cue_bytes: usize = cue.lines.iter().flat_map(|line| &line.spans).map(|span| span.text.len()).sum();
+        if kept.len() >= MAX_SUBTITLE_CUES
+            || bytes + cue_bytes > MAX_SUBTITLE_BYTES
+            || spans + cue_spans > MAX_SUBTITLE_SPANS
+        {
+            break;
+        }
+        bytes += cue_bytes;
+        spans += cue_spans;
+        active_ends.push(cue.end_ms);
+        kept.push(cue);
+    }
+    kept
 }
 
 fn revalidate_cue(cue: SubtitleCue) -> Option<SubtitleCue> {
@@ -101,7 +130,7 @@ fn revalidate_cue(cue: SubtitleCue) -> Option<SubtitleCue> {
             if bytes_left == 0 || spans_left == 0 {
                 break;
             }
-            let mut text = revalider_texte_cue(&span.text).replace('\n', " ");
+            let mut text = revalider_texte_cue(&span.text.replace('\n', " "));
             truncate_on_char_boundary(&mut text, bytes_left);
             if text.is_empty() {
                 continue;
@@ -110,7 +139,7 @@ fn revalidate_cue(cue: SubtitleCue) -> Option<SubtitleCue> {
             spans_left -= 1;
             spans.push(SubtitleSpan { text, ..span });
         }
-        if !spans.is_empty() {
+        if spans.iter().any(|span| !span.text.trim().is_empty()) {
             kept.push(SubtitleLine { spans });
         }
     }

@@ -110,15 +110,9 @@ impl Watchdog {
                 }
             }
             Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
-            // Lots de cues : le délai de la sonde est réarmé tant que le dernier n'est pas arrivé (un fils qui s'arrête en
-            // route est arrêté), levé au lot `last`.
-            Trigger::Received(Message::SubtitleCues { last, .. }) => {
-                if *last {
-                    self.phase = None;
-                } else {
-                    self.arm(now, self.timeouts.probe, Failure::ProbeTimeout);
-                }
-            }
+            // Lots de cues : l'échéance est **globale** (posée à l'`Open`, jamais réarmée par un lot : un fils qui envoie des
+            // lots au compte-gouttes ne la prolonge pas) ; elle est levée au dernier lot.
+            Trigger::Received(Message::SubtitleCues { last: true, .. }) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
                 self.phase = None;
                 self.fences.clear();
@@ -285,20 +279,38 @@ mod tests {
         assert_eq!(rig.dog.next_deadline(), None);
     }
 
-    // GIVEN une analyse de sous-titres WHEN des lots arrivent THEN le délai est réarmé à chacun, levé au dernier (`last`) ;
-    // un fils qui s'arrête en route expire (ProbeTimeout).
+    // GIVEN une analyse de sous-titres WHEN des lots arrivent au compte-gouttes THEN l'échéance posée à l'Open expire quand
+    // même (jamais réarmée par un lot) ; le dernier lot, arrivé à temps, la lève.
     #[test]
-    fn subtitle_batches_rearm_until_the_last_one() {
-        let lot = |last| Message::SubtitleCues { last, cues: vec![] };
+    fn subtitle_deadline_is_global_and_not_extended_by_slow_batches() {
+        let lot = |last| Message::SubtitleCues {
+            last,
+            cues: vec![utsushi_ipc::SubtitleCue { start_ms: 0, end_ms: 1, lines: vec![] }],
+        };
         let mut rig = Rig::new(Peer::Subtitles);
         rig.send(Message::Hello { role: Role::Main }, secs(0));
         rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
         rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
-        rig.receive(lot(false), secs(8));
-        assert_eq!(rig.failure_at(secs(17)), None, "réarmé à 8 s");
-        assert_eq!(rig.failure_at(secs(18)), Some(Failure::ProbeTimeout), "un fils qui s'arrête en route expire");
+        for t in [3, 6, 9] {
+            rig.receive(lot(false), secs(t));
+        }
+        assert_eq!(rig.failure_at(secs(10)), None);
+        assert_eq!(rig.failure_at(secs(11)), Some(Failure::ProbeTimeout), "les lots lents ne prolongent rien");
+    }
+
+    #[test]
+    fn subtitle_last_batch_in_time_lifts_the_deadline() {
+        let lot = |last| Message::SubtitleCues {
+            last,
+            cues: vec![utsushi_ipc::SubtitleCue { start_ms: 0, end_ms: 1, lines: vec![] }],
+        };
+        let mut rig = Rig::new(Peer::Subtitles);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+        rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
+        rig.receive(lot(false), secs(5));
         rig.receive(lot(true), secs(9));
-        assert_eq!(rig.failure_at(secs(3600)), None, "le dernier lot lève le délai");
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 
     // GIVEN un Open d'analyse sans sonde WHEN 10 s passent THEN ProbeTimeout ; avec la sonde, plus rien.

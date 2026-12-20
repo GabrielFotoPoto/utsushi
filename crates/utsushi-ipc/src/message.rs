@@ -521,7 +521,7 @@ impl Message {
                 check((MIN_RATE_PERMILLE..=MAX_RATE_PERMILLE).contains(rate_permille), "rate")
             }
             Message::Probe(p) => validate_probe(p),
-            Message::SubtitleCues { cues, .. } => validate_cues(cues),
+            Message::SubtitleCues { last, cues } => validate_cues(*last, cues),
             Message::PoolInit(p) => validate_pool(p),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
                 check((*slot as usize) < MAX_POOL_SLOTS, "slot")?;
@@ -549,8 +549,10 @@ impl Message {
 
 /// Bornes de forme d'un lot de cues. Le contenu du texte n'est pas jugé ici (le principal le revalide) : seules les
 /// tailles le sont, avant toute réservation par le décodeur.
-fn validate_cues(cues: &[SubtitleCue]) -> Result<(), IpcError> {
+fn validate_cues(last: bool, cues: &[SubtitleCue]) -> Result<(), IpcError> {
     check(cues.len() <= MAX_CUES_PER_FRAME, "cues")?;
+    // Un lot vide n'a de sens que comme fin d'une session sans cue : sinon il ne servirait qu'à faire durer la session.
+    check(last || !cues.is_empty(), "cues")?;
     for cue in cues {
         check(cue.lines.len() <= MAX_CUE_LINES, "cue_lines")?;
         check(cue.lines.iter().map(|line| line.spans.len()).sum::<usize>() <= MAX_CUE_SPANS, "cue_spans")?;
