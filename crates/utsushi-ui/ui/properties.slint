@@ -1,0 +1,306 @@
+// Fenetre Proprietes (lot T2) : une fenetre Slint possedee par la fenetre du lecteur, creee sans activation
+// (`utsushi-app`, `properties_window.rs`), qui reste au-dessus de la video fille DX12 y compris en plein ecran.
+//
+// Toutes les chaines provenant du fichier sont deja assainies en Rust et affichees en texte brut uniquement (`Text`).
+// Aucune touche n'est codee en dur ici (C39, `tests/table_unique.rs`) : tout part vers `key-event`.
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Button } from "controles.slint";
+
+export struct PropertyTrackRow {
+    category: string,
+    codec: string,
+    language: string,
+    title: string,
+    channels: string,
+    sample-rate: string,
+    is-default: bool,
+}
+
+export struct PropertyChapterRow {
+    time: string,
+    title: string,
+}
+
+export component PropertiesWindow inherits Window {
+    no-frame: true;
+    background: Theme.surface-raised;
+    title: Texts.properties-title;
+    preferred-width: root.content-width;
+    preferred-height: root.content-height;
+
+    in property <bool> has-file: false;
+    in property <string> file-name;
+    in property <string> file-size;
+    in property <string> container;
+    in property <string> duration;
+    in property <string> video-codec;
+    in property <string> video-resolution;
+    in property <[PropertyTrackRow]> tracks;
+    in property <[PropertyChapterRow]> chapters;
+    // 0 = rien, 1 = copie reussie, 2 = copie impossible.
+    in property <int> copy-state: 0;
+
+    out property <length> content-width: 34 * Theme.font-size;
+    out property <length> content-height: 28 * Theme.font-size;
+
+    callback copy-requested();
+    callback close-requested();
+    callback key-event(string, bool, bool, bool) -> bool;
+
+    public function take-focus() { close-btn.take-focus(); }
+
+    pure function track-label(category: string) -> string {
+        category == "video" ? Texts.properties-track-video
+        : category == "audio" ? Texts.properties-track-audio
+        : category == "subtitle" ? Texts.properties-track-subtitle
+        : Texts.properties-track-other
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            border-width: 2px;
+            border-color: Theme.border;
+            accessible-role: groupbox;
+            accessible-label: Texts.properties-title;
+
+            VerticalLayout {
+                padding: Theme.spacing * 1.5;
+                spacing: Theme.spacing;
+
+                // En-tete
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: Texts.properties-title;
+                        color: Theme.text;
+                        font-size: Theme.font-size * 1.25;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    close-btn := Button {
+                        text: Texts.close;
+                        name: "properties-close";
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                    accessible-role: none;
+                }
+
+                // Etat vide (aucun fichier ouvert ou ferme pendant l'affichage)
+                if !root.has-file : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: Texts.empty-title;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-size;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Metadonnees du fichier ouvert
+                if root.has-file : Flickable {
+                    vertical-stretch: 1;
+                    interactive: true;
+                    content-width: self.width;
+                    content-height: details.preferred-height;
+
+                    details := VerticalLayout {
+                        width: parent.width;
+                        spacing: Theme.spacing * 0.75;
+
+                        // Nom du fichier seul (jamais de chemin complet)
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: Texts.properties-file;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size;
+                                width: 8 * Theme.font-size;
+                                vertical-alignment: top;
+                            }
+                            Text {
+                                text: root.file-name;
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: Texts.properties-size;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size;
+                                width: 8 * Theme.font-size;
+                            }
+                            Text {
+                                text: root.file-size;
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: Texts.properties-container;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size;
+                                width: 8 * Theme.font-size;
+                            }
+                            Text {
+                                text: root.container;
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: Texts.properties-duration;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size;
+                                width: 8 * Theme.font-size;
+                            }
+                            Text {
+                                text: root.duration;
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: Texts.properties-video;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size;
+                                width: 8 * Theme.font-size;
+                            }
+                            Text {
+                                text: root.video-codec + " (" + root.video-resolution + ")";
+                                color: Theme.text;
+                                font-size: Theme.font-size;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        if root.tracks.length > 0 : Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                            accessible-role: none;
+                        }
+
+                        if root.tracks.length > 0 : Text {
+                            text: Texts.properties-tracks;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            font-weight: 600;
+                        }
+
+                        for track[index] in root.tracks : Rectangle {
+                            background: Math.mod(index, 2) == 0 ? Theme.surface : transparent;
+                            border-radius: Theme.radius;
+                            VerticalLayout {
+                                padding: Theme.spacing * 0.5;
+                                spacing: 2px;
+                                Text {
+                                    text: (index + 1) + ". " + root.track-label(track.category)
+                                        + " - " + track.codec
+                                        + " | " + Texts.properties-track-language + ": " + track.language
+                                        + (track.is-default ? " (" + Texts.properties-track-default + ")" : "");
+                                    color: Theme.text;
+                                    font-size: Theme.font-size * 0.92;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Texts.properties-track-channels + ": " + track.channels
+                                        + " | " + Texts.properties-track-sample-rate + ": " + track.sample-rate
+                                        + (track.title != "" ? " | " + track.title : "");
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-size * 0.88;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.chapters.length > 0 : Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                            accessible-role: none;
+                        }
+
+                        if root.chapters.length > 0 : Text {
+                            text: Texts.properties-chapters;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            font-weight: 600;
+                        }
+
+                        for chapter in root.chapters : HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Text {
+                                text: chapter.time;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-size * 0.92;
+                                width: 5 * Theme.font-size;
+                            }
+                            Text {
+                                text: chapter.title;
+                                color: Theme.text;
+                                font-size: Theme.font-size * 0.92;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                    accessible-role: none;
+                }
+
+                // Pied de fenetre : retour de copie + boutons Copier / Fermer
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: root.copy-state == 1 ? Texts.properties-copied
+                            : root.copy-state == 2 ? Texts.properties-copy-failed
+                            : "";
+                        color: root.copy-state == 2 ? Theme.error : Theme.text-muted;
+                        font-size: Theme.font-size * 0.92;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.has-file : Button {
+                        text: Texts.properties-copy;
+                        name: "properties-copy";
+                        clicked => { root.copy-requested(); }
+                    }
+                }
+            }
+        }
+    }
+}

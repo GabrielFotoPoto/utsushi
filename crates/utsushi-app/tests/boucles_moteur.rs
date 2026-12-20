@@ -175,7 +175,11 @@ fn one_file_loop(harness: &mut Harness, m: &mut Model) {
             Event::Ended => restart = m.ended(),
             Event::Position { us, serial } => apply(harness, m.position(us, serial)),
             Event::Failed { error, .. } => panic!("lecture en échec pendant la boucle : {error:?}"),
-            Event::Started(_) | Event::Bitrate(_) | Event::Limited { .. } | Event::AudioNotice { .. } => {}
+            Event::Probed { .. }
+            | Event::Started(_)
+            | Event::Bitrate(_)
+            | Event::Limited { .. }
+            | Event::AudioNotice { .. } => {}
         }
     }
     assert_eq!(seeks(&restart), [0], "la boucle du fichier reprend à 0");
