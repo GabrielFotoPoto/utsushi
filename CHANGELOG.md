@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrigé
+
+- Sauts enchaînés (touche flèche maintenue) ou saut pendant la lecture : la lecture pouvait s'arrêter sur « Ce fichier est abîmé » alors que le fichier est sain (MKV H.264 et H.265 constatés). Le `Seek` ouvrait au producteur de paquets une fenêtre de crédit nulle quand la file du décodeur était pleine de paquets de l'époque précédente, puis ne lui rendait que les octets de ces paquets ; plus petits que l'image clé de la cible, ils laissaient le canal muet jusqu'au délai de silence de 4 s (`CorruptMedia`). Le pont de décodage écarte désormais les paquets de l'ancienne époque au `Seek` (ils ne seront jamais décodés) et ouvre toute la capacité libre. Les dernières trames de l'ancienne époque, déjà dans le tube, n'arrêtent plus la lecture (`LimitExceeded`) : le lecteur de paquets attend jusqu'à 1 s une place dans la file au lieu de refuser la trame aussitôt (la file reste bornée à 64 trames et 32 Mio, aucune lecture en plus pendant l'attente). Tests : `crates/utsushi-media/src/packet_bridge.rs` (fenêtre après un `Seek`, trois cas) et `crates/utsushi-app/tests/moteur.rs` (300 sauts de suite, GPU). Aucune dépendance, aucune donnée stockée.
+
 ## [0.2.0-rc.3] - 2026-12-20
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.

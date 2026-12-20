@@ -105,6 +105,40 @@ impl BridgeShared {
             stopped: false,
         }
     }
+
+    /// Fenêtre de crédit `(paquets, octets)` à ouvrir au producteur pour l'époque `epoch` d'un `Seek`.
+    ///
+    /// Les paquets d'une époque antérieure encore en file sont écartés d'abord : ils ne seront jamais décodés, et
+    /// leur place revient au producteur dans cette fenêtre. Sans cela, la fenêtre était nulle quand la file était
+    /// pleine, et le producteur ne recevait en retour que les octets de ces paquets : s'ils étaient plus petits que
+    /// l'image clé de la cible, le canal restait muet jusqu'au délai de silence (`CorruptMedia`, « fichier abîmé »).
+    /// `released_deferred_bytes` : octets du `StreamInit` différé que ce `Seek` libère (compté une fois).
+    fn seek_window(&mut self, epoch: u32, released_deferred_bytes: Option<usize>) -> (usize, usize) {
+        let mut kept = VecDeque::with_capacity(self.packet_queue.len());
+        for queued in self.packet_queue.drain(..) {
+            let stale = match &queued.msg {
+                PacketMessage::VideoPacket(pkt) => pkt.epoch < epoch,
+                PacketMessage::StreamInit(init) => init.epoch < epoch,
+                PacketMessage::Eos { epoch: eos_epoch } => *eos_epoch < epoch,
+                _ => false,
+            };
+            if !stale {
+                kept.push_back(queued);
+            } else if is_counted_packet(&queued.msg) {
+                self.queued_items = self.queued_items.saturating_sub(1);
+                self.queued_bytes = self.queued_bytes.saturating_sub(queued.bytes);
+            }
+        }
+        self.packet_queue = kept;
+        if let Some(released_bytes) = released_deferred_bytes {
+            self.queued_items = self.queued_items.saturating_sub(1);
+            self.queued_bytes = self.queued_bytes.saturating_sub(released_bytes);
+        }
+        (
+            MAX_PACKET_QUEUE_ITEMS.saturating_sub(self.queued_items),
+            MAX_PACKET_QUEUE_BYTES.saturating_sub(self.queued_bytes),
+        )
+    }
 }
 
 fn spawn_control_reader(mut input: impl Read + Send + 'static, shared: Arc<(Mutex<BridgeShared>, Condvar)>) {
@@ -128,6 +162,11 @@ fn spawn_control_reader(mut input: impl Read + Send + 'static, shared: Arc<(Mute
     });
 }
 
+/// Attente maximale d'une place dans la file de paquets avant de refuser une trame (voir `spawn_packet_reader`).
+const BUDGET_WAIT: Duration = Duration::from_secs(1);
+/// Intervalle de sondage de la file pendant cette attente.
+const BUDGET_POLL: Duration = Duration::from_millis(2);
+
 fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<BridgeShared>, Condvar)>) {
     thread::spawn(move || {
         let mut reader = BufReader::new(input);
@@ -138,7 +177,17 @@ fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<Bri
                 return;
             }
             let budget = || {
-                let st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                // Juste après un `Seek`, les derniers paquets de l'ancienne époque (déjà dans le tube) arrivent
+                // avant ceux de la nouvelle, que le producteur a le droit d'envoyer sans attendre : la file peut être
+                // pleine un instant. On laisse alors au décodeur le temps de la vider (le tube retient le producteur,
+                // rien n'est lu en plus) ; un producteur qui dépasse vraiment son crédit reste refusé après ce délai.
+                let deadline = Instant::now() + BUDGET_WAIT;
+                while st.queued_items >= MAX_PACKET_QUEUE_ITEMS && !st.stopped && Instant::now() < deadline {
+                    drop(st);
+                    thread::sleep(BUDGET_POLL);
+                    st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                }
                 (
                     MAX_PACKET_QUEUE_ITEMS.saturating_sub(st.queued_items),
                     MAX_PACKET_QUEUE_BYTES.saturating_sub(st.queued_bytes),
@@ -782,14 +831,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
                 };
                 let (free_items, free_bytes) = {
                     let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(released_bytes) = released_deferred_bytes {
-                        st.queued_items = st.queued_items.saturating_sub(1);
-                        st.queued_bytes = st.queued_bytes.saturating_sub(released_bytes);
-                    }
-                    (
-                        MAX_PACKET_QUEUE_ITEMS.saturating_sub(st.queued_items),
-                        MAX_PACKET_QUEUE_BYTES.saturating_sub(st.queued_bytes),
-                    )
+                    st.seek_window(epoch, released_deferred_bytes)
                 };
                 if let Some((ep, bytes)) = credit_to_send {
                     self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
@@ -992,5 +1034,92 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             self.send_packet_back(&PacketMessage::Credit { epoch: ep, packets: 1, bytes: bytes as u32 });
         }
         result
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use utsushi_ipc::packet::VideoPacket;
+
+    fn queued_video(epoch: u32, len: usize) -> QueuedPacket {
+        let msg = PacketMessage::VideoPacket(VideoPacket {
+            epoch,
+            pts_us: 0,
+            dts_us: None,
+            is_keyframe: false,
+            discontinuity: false,
+            data: vec![0x65; len],
+        });
+        QueuedPacket { bytes: msg.queued_bytes(), msg, received_at: Instant::now() }
+    }
+
+    fn fill(shared: &mut BridgeShared, items: impl IntoIterator<Item = QueuedPacket>) {
+        for queued in items {
+            if is_counted_packet(&queued.msg) {
+                shared.queued_items += 1;
+                shared.queued_bytes += queued.bytes;
+            }
+            shared.packet_queue.push_back(queued);
+        }
+    }
+
+    /// GIVEN une file pleine de 64 petits paquets de l'époque 1 (moins de 100 Kio au total, donc moins que l'image
+    /// clé d'un film 1080p) WHEN le `Seek` de l'époque 2 est pris THEN la fenêtre ouverte au producteur est toute
+    /// la capacité de la file, et non celle des seuls octets des paquets abandonnés.
+    #[test]
+    fn given_a_full_queue_of_stale_packets_when_a_seek_is_handled_then_the_whole_window_is_opened() {
+        let mut shared = BridgeShared::new();
+        fill(&mut shared, (0..MAX_PACKET_QUEUE_ITEMS).map(|_| queued_video(1, 1_500)));
+        assert_eq!(shared.queued_items, MAX_PACKET_QUEUE_ITEMS);
+        assert!(shared.queued_bytes < 100 * 1024);
+
+        let (items, bytes) = shared.seek_window(2, None);
+
+        assert_eq!((items, bytes), (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+        assert!(shared.packet_queue.is_empty());
+        assert_eq!((shared.queued_items, shared.queued_bytes), (0, 0));
+    }
+
+    /// GIVEN des paquets de l'époque 1, un `StreamInit` et un paquet de l'époque 2 déjà arrivés WHEN le `Seek` de
+    /// l'époque 2 est pris THEN seuls ceux de l'époque 1 sont écartés, les autres restent comptés dans la file.
+    #[test]
+    fn given_packets_of_both_epochs_when_a_seek_is_handled_then_only_the_stale_ones_are_dropped() {
+        let mut shared = BridgeShared::new();
+        let init = PacketMessage::StreamInit(StreamInit {
+            epoch: 2,
+            codec: Codec::H264,
+            width: 64,
+            height: 64,
+            matrix: utsushi_ipc::ColorMatrix::Bt709,
+            full_range: false,
+            sar: None,
+            rotation: utsushi_ipc::Rotation::Deg0,
+            codec_private: vec![1, 2, 3],
+        });
+        let init = QueuedPacket { bytes: init.queued_bytes(), msg: init, received_at: Instant::now() };
+        fill(&mut shared, [queued_video(1, 1_000), queued_video(1, 2_000), init, queued_video(2, 4_000)]);
+
+        let (items, bytes) = shared.seek_window(2, None);
+
+        assert_eq!(shared.packet_queue.len(), 2);
+        assert_eq!((shared.queued_items, shared.queued_bytes), (2, 3 + 4_000));
+        assert_eq!((items, bytes), (MAX_PACKET_QUEUE_ITEMS - 2, MAX_PACKET_QUEUE_BYTES - 4_003));
+    }
+
+    /// GIVEN un `StreamInit` différé libéré par le `Seek` WHEN la fenêtre est calculée THEN sa place n'est rendue
+    /// qu'une fois, sans jamais dépasser la capacité de la file.
+    #[test]
+    fn given_a_released_deferred_init_when_a_seek_is_handled_then_its_slot_is_returned_once() {
+        let mut shared = BridgeShared::new();
+        shared.queued_items = 1;
+        shared.queued_bytes = 300;
+
+        let (items, bytes) = shared.seek_window(2, Some(300));
+        assert_eq!((items, bytes), (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
+
+        let (items, bytes) = shared.seek_window(3, Some(300));
+        assert_eq!((items, bytes), (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES));
     }
 }

@@ -121,6 +121,29 @@ fn given_20_seeks_in_a_burst_when_they_settle_then_the_last_target_is_the_one_sh
     assert!(positions.iter().filter(|p| **p < last_target).count() <= 2, "{positions:?}");
 }
 
+/// Sauts de 5 s enchaînés sans arrêt (touche flèche maintenue) : aucune erreur ne doit apparaître, et la lecture
+/// reprend après le dernier. Le défaut vivait dans le crédit du canal de paquets : un `Seek` pris alors que la file
+/// du décodeur était pleine de paquets de l'époque précédente ne rendait au producteur que les octets de ces
+/// paquets, parfois moins que l'image clé de la cible, et le canal restait muet jusqu'au délai de 4 s.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_300_successive_seeks_when_they_follow_each_other_then_no_error_comes_and_playback_resumes() {
+    let mut harness = Harness::new();
+    play(&mut harness, LONG);
+    harness.collect(Duration::from_millis(300));
+    for notch in 0..300_i64 {
+        harness.seek(seconds(notch * 5 % 18));
+        let events = harness.collect(Duration::from_millis(90));
+        assert!(failure_kind(&events).is_none(), "erreur au saut {notch} : {events:?}");
+    }
+    let target = seconds(4);
+    harness.seek(target);
+    let events = harness.collect(Duration::from_millis(2500));
+    assert!(failure_kind(&events).is_none(), "erreur après la série de sauts : {events:?}");
+    let positions = positions(&events);
+    assert!(positions.iter().any(|p| *p >= target), "aucune image après la série de sauts : {positions:?}");
+}
+
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn given_a_seek_past_the_end_when_it_completes_then_the_end_of_the_video_is_announced() {
