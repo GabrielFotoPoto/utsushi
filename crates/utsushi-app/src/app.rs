@@ -23,7 +23,7 @@ use utsushi_store::ColorChoice;
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
-use utsushi_ui::menu::{ContextMenu, MenuPress, MenuStep};
+use utsushi_ui::menu::{AudioMenuEntry, ContextMenu, MenuPress, MenuStep};
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
@@ -368,6 +368,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu: RefCell::new(None),
         menu_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
+        audio_entries: RefCell::new(Vec::new()),
+        menu_last_anchor: Cell::new(None),
         menu_anchor: Cell::new(None),
         menu_pending: Cell::new(None),
         pointer: Cell::new((0.0, 0.0)),
@@ -511,6 +513,10 @@ struct App {
     menu_unavailable: Cell<bool>,
     /// Le menu ouvert : son contenu et sa ligne sélectionnée (`None` : fermé).
     menu_state: RefCell<Option<ContextMenu>>,
+    /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
+    audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Dernier ancrage du menu, pour le reposer quand son contenu change de niveau.
+    menu_last_anchor: Cell<Option<Anchor>>,
     /// Où le clic droit en cours a eu lieu (écran, pixels physiques) ; `None` : au centre (touche Menu, Maj+F10).
     menu_anchor: Cell<Option<(i32, i32)>>,
     /// L'ancrage du menu qui attend sa pose (après un tour de la boucle d'événements).
@@ -1035,6 +1041,7 @@ impl App {
         self.main.set_error_ignored_count(0);
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
+        self.audio_entries.borrow_mut().clear();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
         self.main.set_sandbox_repair_rollback("".into());
@@ -1156,6 +1163,7 @@ impl App {
         self.set_notice(None, None);
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
+        self.audio_entries.borrow_mut().clear();
         self.sync_data();
         self.apply(effects);
     }
@@ -1263,6 +1271,11 @@ impl App {
                     self.main.set_audio_track_total(i32::from(total));
                     self.main.set_audio_track_label(label.as_str().into());
                     self.show_osd_labeled(OsdMessage::AudioTrack { index, total }, &label);
+                }
+            }
+            Event::AudioTracks { entries, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    *self.audio_entries.borrow_mut() = entries;
                 }
             }
             Event::AudioTrackSingle { serial } => {
@@ -2064,7 +2077,7 @@ impl App {
         }
         let menu = {
             let model = self.model.borrow();
-            ContextMenu::open(model.playlist(), model.table())
+            ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
         };
         if self.menu.borrow().is_none() && !self.create_menu() {
             return;
@@ -2080,6 +2093,7 @@ impl App {
             popup.set_content(&menu);
         }
         *self.menu_state.borrow_mut() = Some(menu);
+        self.menu_last_anchor.set(Some(anchor));
         self.menu_pending.set(Some(anchor));
         self.menu_blurred_at.set(None);
         // Les lignes ne prennent leur taille qu'après un tour de la boucle d'événements : la pose se fait ensuite.
@@ -2211,6 +2225,20 @@ impl App {
                 }
             }
             MenuStep::Close => self.close_menu(true),
+            // Niveau changé (M.2) : nouvelles lignes, donc nouvelle taille ; le menu est reposé à son ancrage.
+            MenuStep::Reshape => {
+                if let (Some(popup), Some(menu)) = (self.menu.borrow().as_ref(), self.menu_state.borrow().as_ref()) {
+                    popup.set_content(menu);
+                }
+                if let Some(anchor) = self.menu_last_anchor.get() {
+                    self.menu_pending.set(Some(anchor));
+                    self.settle_menu(0);
+                }
+            }
+            MenuStep::SelectAudioTrack(track_id) => {
+                self.close_menu(true);
+                self.send(EngineCommand::SelectAudioTrack { track_id });
+            }
             // Le menu se ferme **avant** l'action : un sélecteur modal ne s'ouvre pas sous lui (M0.8).
             MenuStep::Perform(action) => {
                 self.close_menu(true);

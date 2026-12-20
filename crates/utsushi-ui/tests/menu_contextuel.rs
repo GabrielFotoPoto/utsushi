@@ -27,7 +27,13 @@ fn menu_of(m: &Model) -> ContextMenu {
 }
 
 fn actions(menu: &ContextMenu) -> Vec<ActionId> {
-    menu.items().iter().map(|item| item.action).collect()
+    menu.items()
+        .iter()
+        .filter_map(|item| match item.target {
+            utsushi_ui::menu::MenuTarget::Action(a) => Some(a),
+            _ => None,
+        })
+        .collect()
 }
 
 /// M0.1 : l'écran d'accueil montre les trois entrées, dans l'ordre, avec leurs touches lues dans la table.
@@ -63,7 +69,7 @@ fn given_an_open_playlist_when_the_menu_opens_then_the_box_is_checked_and_enter_
     assert!(m.playlist().is_open());
     let mut menu = menu_of(&m);
     let toggle = menu.items()[2].clone();
-    assert_eq!(toggle.action, ActionId::TogglePlaylist);
+    assert_eq!(toggle.target, utsushi_ui::menu::MenuTarget::Action(ActionId::TogglePlaylist));
     assert!(toggle.checked && !toggle.unavailable);
     assert_eq!(toggle.shortcut, "Ctrl+Maj+P");
     menu.on_key(MenuPress::Last);

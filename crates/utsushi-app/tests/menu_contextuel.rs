@@ -24,7 +24,7 @@ use utsushi_app::app::{hwnd_of, rect_of};
 use utsushi_app::factory;
 use utsushi_app::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use utsushi_render::{PhysicalRect, VideoWindow};
-use utsushi_ui::menu::ContextMenu;
+use utsushi_ui::menu::{AudioMenuEntry, AudioReason, ContextMenu, MenuPress, MenuStep};
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::{ActionTable, MainWindow, PlaylistState};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -128,6 +128,37 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     let scale = main.window().scale_factor();
     let size = popup.physical_size(scale);
     assert!(size.0 >= 200 && size.1 >= 3 * 40, "taille plausible : {size:?}");
+
+    // M.2 : la section Audio agrandit le menu ; le sous-menu (pistes, dont une barrée avec sa raison) tient à l'écran.
+    let entry = |track_id: u32, label: &str, active: bool, reason: Option<AudioReason>| AudioMenuEntry {
+        track_id: Some(track_id),
+        label: label.to_owned(),
+        active,
+        reason,
+        codec: "Opus".to_owned(),
+    };
+    let mut audio_menu = ContextMenu::open_with_audio(
+        &PlaylistState::new(),
+        &table,
+        vec![
+            entry(1, "fra - Version originale", true, None),
+            entry(2, "eng - Commentary", false, None),
+            entry(3, "fra - Doublage", false, Some(AudioReason::Codec)),
+        ],
+    );
+    popup.set_content(&audio_menu);
+    pump(200);
+    let with_audio = popup.physical_size(scale);
+    assert!(with_audio.1 > size.1, "une ligne « Audio » de plus : {with_audio:?} contre {size:?}");
+    audio_menu.on_key(MenuPress::Last);
+    assert_eq!(audio_menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    popup.set_content(&audio_menu);
+    pump(200);
+    let submenu = popup.physical_size(scale);
+    assert!(submenu.0 >= 200 && submenu.1 >= 3 * 40, "sous-menu plausible : {submenu:?}");
+    popup.set_content(&ContextMenu::open(&PlaylistState::new(), &table));
+    pump(200);
+    assert_eq!(popup.physical_size(scale), size, "retour au menu de départ");
     let centre = (area.0 + area.2 as i32 / 2, area.1 + area.3 as i32 / 2);
     let work = work_area_near((centre.0, centre.1, 1, 1)).expect("zone de travail");
     let (x, y) = place_in(work, size, Anchor::Center(centre.0, centre.1));

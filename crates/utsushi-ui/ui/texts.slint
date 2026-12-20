@@ -343,6 +343,15 @@ export global Texts {
     out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
     out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
+    // Section Audio du menu (lot M.2) : l'entree du premier niveau et la raison d'une piste non activable.
+    out property <string> menu-audio: @tr("" => "Audio");
+    public pure function menu-track-note(reason: string, detail: string) -> string {
+        if (reason == "codec") { return detail == "" ? @tr("" => "format non pris en charge") : @tr("" => "format non pris en charge ({})", detail); }
+        if (reason == "layout") { return @tr("" => "disposition des canaux non prise en charge"); }
+        if (reason == "rate") { return @tr("" => "fréquence non prise en charge"); }
+        if (reason == "refused") { return @tr("" => "refusée par le décodeur"); }
+        return @tr("" => "piste non désignable");
+    }
 
     // --- Liste de lecture d'un dossier (S.7 video, D20) ---
     out property <string> playlist: @tr("" => "Liste");

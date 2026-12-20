@@ -13,6 +13,10 @@ export struct MenuRow {
     shortcut: string,
     checked: bool,
     unavailable: bool,
+    // Piste audio (M.2) : intitule brut deja assaini, raison de non-activation et detail (nom du codec).
+    label: string,
+    reason: string,
+    detail: string,
 }
 
 export component MenuWindow inherits Window {
@@ -42,7 +46,18 @@ export component MenuWindow inherits Window {
     pure function label-of(kind: string) -> string {
         kind == "open" ? Texts.menu-open-file
         : kind == "open-folder" ? Texts.menu-open-folder
+        : kind == "audio-submenu" ? Texts.menu-audio
         : Texts.menu-show-playlist
+    }
+
+    // Texte de la ligne : l'intitule brut d'une piste (jamais interprete), sinon le texte de l'action.
+    pure function text-of(row: MenuRow) -> string {
+        row.kind == "audio-track" ? row.label : root.label-of(row.kind)
+    }
+
+    // Ligne de raison sous une ligne non activable.
+    pure function note-of(row: MenuRow) -> string {
+        row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail) : Texts.menu-no-playlist
     }
 
     public function take-focus() { scope.focus(); }
@@ -70,8 +85,8 @@ export component MenuWindow inherits Window {
                     border-width: index == root.selected ? Theme.focus-width : 0px;
                     border-color: Theme.focus;
                     accessible-role: list-item;
-                    accessible-label: root.label-of(row.kind) + (row.unavailable ? ", " + Texts.menu-no-playlist : "");
-                    accessible-checkable: row.kind == "toggle-playlist";
+                    accessible-label: root.text-of(row) + (row.unavailable ? ", " + root.note-of(row) : "");
+                    accessible-checkable: row.kind == "toggle-playlist" || row.kind == "audio-track";
                     accessible-checked: row.checked;
                     accessible-enabled: !row.unavailable;
                     accessible-action-default => { root.activated(index); }
@@ -90,7 +105,7 @@ export component MenuWindow inherits Window {
                             // La case : cochee, vide, ou absente (les deux entrees d'ouverture n'en ont pas).
                             Rectangle {
                                 width: root.check-size;
-                                if row.kind == "toggle-playlist" : Rectangle {
+                                if row.kind == "toggle-playlist" || row.kind == "audio-track" : Rectangle {
                                     width: root.check-size;
                                     height: root.check-size;
                                     border-width: 2px;
@@ -112,7 +127,7 @@ export component MenuWindow inherits Window {
                                 label := Text {
                                     width: parent.width;
                                     horizontal-alignment: left;
-                                    text: root.label-of(row.kind);
+                                    text: root.text-of(row);
                                     color: ink;
                                     font-size: Theme.font-size;
                                     vertical-alignment: center;
@@ -131,7 +146,7 @@ export component MenuWindow inherits Window {
                             }
 
                             Text {
-                                text: row.shortcut;
+                                text: row.kind == "audio-submenu" ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;
@@ -142,7 +157,7 @@ export component MenuWindow inherits Window {
                         }
 
                         if row.unavailable : Text {
-                            text: Texts.menu-no-playlist;
+                            text: root.note-of(row);
                             color: ink;
                             font-size: Theme.font-size * 0.875;
                             overflow: elide;

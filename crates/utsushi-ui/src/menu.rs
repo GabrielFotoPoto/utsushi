@@ -1,24 +1,107 @@
-//! Menu contextuel (lot M.0) : le contenu et la navigation clavier, sans fenêtre.
+//! Menu contextuel (lots M.0 et M.2) : le contenu et la navigation clavier, sans fenêtre.
 //!
-//! Les trois entrées appellent des actions existantes de la table (`Model::perform` reste le seul chemin
-//! d'exécution) ; les touches affichées sont lues dans la table, jamais écrites ici.
+//! Les trois premières entrées appellent des actions existantes de la table (`Model::perform` reste le seul chemin
+//! d'exécution) ; les touches affichées sont lues dans la table, jamais écrites ici. La section « Audio » (M.2) est un
+//! sous-menu : une ligne par piste audio du fichier, la piste jouée cochée, les pistes illisibles barrées, atteignables
+//! au clavier mais non activables, avec leur raison.
 
 use crate::actions::{ActionId, ActionTable};
 use crate::playlist::PlaylistState;
 
-/// Les entrées du menu, dans l'ordre d'affichage.
+/// Les entrées d'action du premier niveau, dans l'ordre d'affichage.
 const ENTRIES: [ActionId; 3] = [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist];
+
+/// Pourquoi une piste audio n'est pas activable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioReason {
+    /// Pas de décodeur pour ce codec.
+    Codec,
+    /// Disposition de canaux non prise en charge.
+    Layout,
+    /// Fréquence d'échantillonnage hors bornes.
+    Rate,
+    /// Le décodeur l'a refusée à la lecture.
+    Refused,
+    /// Piste sans identifiant de conteneur : on ne peut pas la désigner.
+    Unknown,
+}
+
+impl AudioReason {
+    /// Identifiant stable, traduit par `Texts` (`ui/texts.slint`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codec => "codec",
+            Self::Layout => "layout",
+            Self::Rate => "rate",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Une piste audio telle que le menu la reçoit du moteur. L'intitulé est un texte brut déjà assaini.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioMenuEntry {
+    /// Identifiant de piste du conteneur ; `None` : non désignable.
+    pub track_id: Option<u32>,
+    pub label: String,
+    /// La piste jouée.
+    pub active: bool,
+    /// `Some` : la piste n'est pas activable.
+    pub reason: Option<AudioReason>,
+    /// Nom du codec, pour la raison « non prise en charge (DTS) » ; vide si inconnu.
+    pub codec: String,
+}
+
+/// Ce qu'une ligne déclenche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTarget {
+    Action(ActionId),
+    /// La ligne « Audio » : ouvre le sous-menu.
+    AudioSubmenu,
+    /// Une piste audio, par son identifiant de conteneur.
+    AudioTrack(u32),
+}
 
 /// Une ligne du menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
-    pub action: ActionId,
+    pub target: MenuTarget,
+    /// Intitulé brut d'une piste audio ; vide pour les lignes d'action (leur texte vient de la fenêtre).
+    pub label: String,
     /// Touche liée dans la table, au format de `Input` (« Ctrl+Maj+P ») ; vide si l'action n'a pas de touche.
     pub shortcut: String,
-    /// Case cochée (seule « Afficher la liste de lecture » en a une).
+    /// Case cochée (« Afficher la liste de lecture » ouverte, piste audio jouée).
     pub checked: bool,
-    /// Ligne barrée : atteignable au clavier, mais Entrée ne fait rien (pas de liste de lecture).
+    /// Ligne barrée : atteignable au clavier, mais Entrée ne fait rien.
     pub unavailable: bool,
+    /// Raison d'une piste audio non activable.
+    pub reason: Option<AudioReason>,
+    /// Détail de la raison (nom du codec).
+    pub detail: String,
+}
+
+impl MenuItem {
+    fn action(action: ActionId, shortcut: String, checked: bool, unavailable: bool) -> Self {
+        Self {
+            target: MenuTarget::Action(action),
+            label: String::new(),
+            shortcut,
+            checked,
+            unavailable,
+            reason: None,
+            detail: String::new(),
+        }
+    }
+
+    /// Nom de l'action d'une ligne d'action ; `audio-submenu` ou `audio-track` pour les autres (texte de la fenêtre).
+    pub fn kind(&self) -> &'static str {
+        match self.target {
+            MenuTarget::Action(action) => action.name(),
+            MenuTarget::AudioSubmenu => "audio-submenu",
+            MenuTarget::AudioTrack(_) => "audio-track",
+        }
+    }
 }
 
 /// Une touche du menu, déjà réduite à ce qu'il comprend.
@@ -26,6 +109,8 @@ pub struct MenuItem {
 pub enum MenuPress {
     Up,
     Down,
+    Left,
+    Right,
     First,
     Last,
     Activate,
@@ -40,36 +125,92 @@ pub enum MenuStep {
     Stay,
     /// La ligne sélectionnée change.
     Select(usize),
+    /// Le niveau a changé : les lignes sont autres, le menu doit être redessiné et reposé.
+    Reshape,
     /// Fermer le menu et exécuter cette action.
     Perform(ActionId),
+    /// Fermer le menu et passer à cette piste audio (identifiant de conteneur).
+    SelectAudioTrack(u32),
     /// Fermer le menu sans rien faire.
     Close,
 }
 
+/// Le niveau affiché.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuLevel {
+    Main,
+    Audio,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenu {
-    items: Vec<MenuItem>,
+    main: Vec<MenuItem>,
+    audio: Vec<MenuItem>,
+    level: MenuLevel,
     selected: usize,
+    /// Ligne sélectionnée du premier niveau, rendue au retour du sous-menu.
+    main_selected: usize,
 }
 
 impl ContextMenu {
-    /// Le menu pour l'état actuel de la liste de lecture et la table de touches en cours ; la première entrée est
-    /// sélectionnée.
+    /// Le menu pour l'état actuel de la liste de lecture et la table de touches en cours, sans piste audio ; la
+    /// première entrée est sélectionnée.
     pub fn open(playlist: &PlaylistState, table: &ActionTable) -> ContextMenu {
-        let items = ENTRIES
-            .into_iter()
-            .map(|action| MenuItem {
-                action,
-                shortcut: table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default(),
-                checked: action == ActionId::TogglePlaylist && playlist.is_open(),
-                unavailable: action == ActionId::TogglePlaylist && playlist.is_empty(),
-            })
-            .collect();
-        ContextMenu { items, selected: 0 }
+        Self::open_with_audio(playlist, table, Vec::new())
     }
 
+    /// Comme [`Self::open`], avec les pistes audio du fichier (aucune : pas d'entrée « Audio »).
+    pub fn open_with_audio(playlist: &PlaylistState, table: &ActionTable, audio: Vec<AudioMenuEntry>) -> ContextMenu {
+        let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
+        let mut main: Vec<MenuItem> = ENTRIES
+            .into_iter()
+            .map(|action| {
+                MenuItem::action(
+                    action,
+                    shortcut_of(action),
+                    action == ActionId::TogglePlaylist && playlist.is_open(),
+                    action == ActionId::TogglePlaylist && playlist.is_empty(),
+                )
+            })
+            .collect();
+        if !audio.is_empty() {
+            main.push(MenuItem {
+                target: MenuTarget::AudioSubmenu,
+                label: String::new(),
+                shortcut: shortcut_of(ActionId::NextAudioTrack),
+                checked: false,
+                unavailable: false,
+                reason: None,
+                detail: String::new(),
+            });
+        }
+        let audio = audio.into_iter().map(Self::audio_item).collect();
+        ContextMenu { main, audio, level: MenuLevel::Main, selected: 0, main_selected: 0 }
+    }
+
+    fn audio_item(entry: AudioMenuEntry) -> MenuItem {
+        let reason = entry.reason.or(entry.track_id.is_none().then_some(AudioReason::Unknown));
+        MenuItem {
+            target: MenuTarget::AudioTrack(entry.track_id.unwrap_or(0)),
+            label: entry.label,
+            shortcut: String::new(),
+            checked: entry.active,
+            unavailable: reason.is_some(),
+            reason,
+            detail: entry.codec,
+        }
+    }
+
+    /// Les lignes du niveau affiché.
     pub fn items(&self) -> &[MenuItem] {
-        &self.items
+        match self.level {
+            MenuLevel::Main => &self.main,
+            MenuLevel::Audio => &self.audio,
+        }
+    }
+
+    pub fn level(&self) -> MenuLevel {
+        self.level
     }
 
     pub fn selected(&self) -> usize {
@@ -78,7 +219,7 @@ impl ContextMenu {
 
     /// Sélectionne une ligne (survol de la souris). Hors bornes : sans effet.
     pub fn select(&mut self, index: usize) {
-        if index < self.items.len() {
+        if index < self.items().len() {
             self.selected = index;
         }
     }
@@ -89,8 +230,22 @@ impl ContextMenu {
         self.on_key(MenuPress::Activate)
     }
 
+    fn open_audio_level(&mut self) -> MenuStep {
+        self.main_selected = self.selected;
+        self.level = MenuLevel::Audio;
+        self.selected = self.audio.iter().position(|item| item.checked).unwrap_or(0);
+        MenuStep::Reshape
+    }
+
+    fn back_to_main(&mut self) -> MenuStep {
+        self.level = MenuLevel::Main;
+        self.selected = self.main_selected.min(self.main.len() - 1);
+        MenuStep::Reshape
+    }
+
     pub fn on_key(&mut self, key: MenuPress) -> MenuStep {
-        let last = self.items.len() - 1;
+        let last = self.items().len() - 1;
+        let on_audio_row = matches!(self.items()[self.selected].target, MenuTarget::AudioSubmenu);
         let target = match key {
             MenuPress::Up => {
                 if self.selected == 0 {
@@ -108,11 +263,30 @@ impl ContextMenu {
             }
             MenuPress::First => 0,
             MenuPress::Last => last,
-            MenuPress::Activate => {
-                let item = &self.items[self.selected];
-                return if item.unavailable { MenuStep::Stay } else { MenuStep::Perform(item.action) };
+            MenuPress::Right => {
+                return if on_audio_row && self.level == MenuLevel::Main {
+                    self.open_audio_level()
+                } else {
+                    MenuStep::Stay
+                };
             }
-            MenuPress::Close => return MenuStep::Close,
+            MenuPress::Left => {
+                return if self.level == MenuLevel::Audio { self.back_to_main() } else { MenuStep::Stay };
+            }
+            MenuPress::Activate => {
+                let item = &self.items()[self.selected];
+                return match item.target {
+                    MenuTarget::AudioSubmenu => self.open_audio_level(),
+                    MenuTarget::Action(_) | MenuTarget::AudioTrack(_) if item.unavailable => MenuStep::Stay,
+                    MenuTarget::Action(action) => MenuStep::Perform(action),
+                    // La piste jouée : rien à demander.
+                    MenuTarget::AudioTrack(_) if item.checked => MenuStep::Close,
+                    MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
+                };
+            }
+            MenuPress::Close => {
+                return if self.level == MenuLevel::Audio { self.back_to_main() } else { MenuStep::Close };
+            }
             MenuPress::Other => return MenuStep::Stay,
         };
         self.selected = target;

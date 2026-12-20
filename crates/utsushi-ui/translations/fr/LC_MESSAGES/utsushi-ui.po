@@ -721,3 +721,24 @@ msgstr "Une seule piste audio lisible"
 
 msgid "Audio : {} ({}/{})"
 msgstr "Audio : {} ({}/{})"
+
+msgid "Audio"
+msgstr "Audio"
+
+msgid "format non pris en charge"
+msgstr "format non pris en charge"
+
+msgid "format non pris en charge ({})"
+msgstr "format non pris en charge ({})"
+
+msgid "disposition des canaux non prise en charge"
+msgstr "disposition des canaux non prise en charge"
+
+msgid "fréquence non prise en charge"
+msgstr "fréquence non prise en charge"
+
+msgid "refusée par le décodeur"
+msgstr "refusée par le décodeur"
+
+msgid "piste non désignable"
+msgstr "piste non désignable"

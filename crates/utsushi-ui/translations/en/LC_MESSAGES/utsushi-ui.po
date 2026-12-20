@@ -721,3 +721,24 @@ msgstr "One audio track only"
 
 msgid "Audio : {} ({}/{})"
 msgstr "Audio: {} ({}/{})"
+
+msgid "Audio"
+msgstr "Audio"
+
+msgid "format non pris en charge"
+msgstr "unsupported format"
+
+msgid "format non pris en charge ({})"
+msgstr "unsupported format ({})"
+
+msgid "disposition des canaux non prise en charge"
+msgstr "unsupported channel layout"
+
+msgid "fréquence non prise en charge"
+msgstr "unsupported sample rate"
+
+msgid "refusée par le décodeur"
+msgstr "refused by the decoder"
+
+msgid "piste non désignable"
+msgstr "track cannot be selected"

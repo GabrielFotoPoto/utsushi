@@ -103,6 +103,11 @@ pub enum Command {
     Stats,
     /// Passe à la piste audio lisible suivante, en cycle (lot M.1). Sans effet sans piste audio.
     NextAudioTrack,
+    /// Passe à la piste audio d'identifiant de conteneur `track_id` (menu, lot M.2). Sans effet si elle n'existe pas, joue
+    /// déjà ou n'est pas lisible.
+    SelectAudioTrack {
+        track_id: u32,
+    },
     Shutdown,
 }
 
@@ -126,6 +131,9 @@ impl std::fmt::Debug for Command {
             Self::Close => f.write_str("Close"),
             Self::Stats => f.write_str("Stats"),
             Self::NextAudioTrack => f.write_str("NextAudioTrack"),
+            Self::SelectAudioTrack { track_id } => {
+                f.debug_struct("SelectAudioTrack").field("track_id", track_id).finish()
+            }
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -155,6 +163,9 @@ pub enum Event {
     AudioTrack { index: u8, total: u8, label: String, serial: u32 },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
     AudioTrackSingle { serial: u32 },
+    /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
+    /// piste refusée à l'exécution).
+    AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -613,6 +624,11 @@ impl Worker {
                     play.request_next_audio_track(&self.sink, self.serial);
                 }
             }
+            Command::SelectAudioTrack { track_id } => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.request_audio_track(track_id, &self.sink, self.serial);
+                }
+            }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
                 if let Err(kind) = self.request_seek(target_us) {
@@ -756,6 +772,7 @@ impl Worker {
         if let Some(driver) = audio.as_mut() {
             driver.set_volume(self.volume);
         }
+        let initial_tracks = audio_tracks.menu_entries();
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
@@ -793,6 +810,9 @@ impl Worker {
             aspect: (0, 0),
             audio_sync: AudioSyncState::default(),
         }));
+        if !initial_tracks.is_empty() {
+            (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
+        }
         Ok(())
     }
 
@@ -1080,11 +1100,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                                 let total = u8::try_from(self.audio_tracks.len()).unwrap_or(u8::MAX);
                                 sink(Event::AudioTrack { index: position, total, label: entry.label.clone(), serial });
                             }
+                            sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                         }
                         Err(kind) => {
                             // Refus à l'exécution : la piste précédente continue, celle-ci n'est plus proposée (4.4).
                             self.audio_tracks.mark_unreadable(index);
                             sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                            sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                         }
                     }
                 }
@@ -1108,6 +1130,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     self.audio = Some(next);
                     if let Some(rank) = retry.last_rank() {
                         self.audio_tracks.set_active_rank(rank);
+                        sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                     }
                     return;
                 }
@@ -1306,13 +1329,30 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
         match self.audio_tracks.next() {
             NextTrack::Single => sink(Event::AudioTrackSingle { serial }),
-            NextTrack::To(index) => {
-                let track_id = self.audio_tracks.entries()[index].track_id;
-                if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id) {
-                    audio.select_track(track_id);
-                    self.pending_switch = Some(index);
-                }
-            }
+            NextTrack::To(index) => self.begin_switch(index),
+        }
+    }
+
+    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible, déjà jouée ou
+    /// si une bascule est en cours.
+    fn request_audio_track(&mut self, track_id: u32, _sink: &Sink, _serial: u32) {
+        if self.pending_switch.is_some() {
+            return;
+        }
+        let Some(index) = self.audio_tracks.entries().iter().position(|e| e.track_id == Some(track_id)) else {
+            return;
+        };
+        if self.audio_tracks.active() == Some(index) || !self.audio_tracks.entries()[index].selectable() {
+            return;
+        }
+        self.begin_switch(index);
+    }
+
+    fn begin_switch(&mut self, index: usize) {
+        let track_id = self.audio_tracks.entries()[index].track_id;
+        if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id) {
+            audio.select_track(track_id);
+            self.pending_switch = Some(index);
         }
     }
 
@@ -3231,6 +3271,40 @@ mod son_s3_tests {
         assert_eq!(play.audio_tracks.active(), Some(2));
         play.request_next_audio_track(&sink, 1);
         assert_eq!(play.audio.as_ref().expect("audio").selected, [4, 2]);
+    }
+
+    /// M.2 GIVEN le menu WHEN une piste est choisie par son identifiant THEN elle est demandée au son ; une piste
+    /// inconnue, illisible, déjà jouée, ou une bascule en cours : sans effet.
+    #[test]
+    fn given_a_track_chosen_by_id_when_requested_then_only_a_readable_other_track_is_selected() {
+        let mut play = play_with_three_tracks();
+        let (sink, _events) = test_sink();
+        for ignored in [2u32, 3, 99, 0] {
+            play.request_audio_track(ignored, &sink, 1);
+            assert!(play.audio.as_ref().expect("audio").selected.is_empty(), "{ignored}");
+            assert_eq!(play.pending_switch, None);
+        }
+        play.request_audio_track(4, &sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4]);
+        assert_eq!(play.pending_switch, Some(2));
+        play.request_audio_track(4, &sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4], "une bascule à la fois");
+    }
+
+    /// M.2 GIVEN une bascule réussie WHEN le résultat arrive THEN les pistes du menu sont republiées, la nouvelle cochée.
+    #[test]
+    fn given_a_track_switch_when_it_succeeds_then_the_menu_entries_are_republished() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_audio_track(4, &sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        let published = events.lock().expect("events").iter().rev().find_map(|e| match e {
+            Event::AudioTracks { entries, .. } => Some(entries.clone()),
+            _ => None,
+        });
+        let entries = published.expect("pistes republiées");
+        assert_eq!(entries.iter().map(|e| e.active).collect::<Vec<_>>(), [false, false, true]);
     }
 
     /// 4.3 GIVEN une seule piste lisible WHEN piste suivante THEN « une seule piste », aucune sélection.
