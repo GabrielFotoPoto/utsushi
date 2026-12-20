@@ -17,7 +17,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_MUTANTS: usize = 50;
 const FORMATS: [&str; 6] = ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"];
 const SEED_STEMS: [&str; 6] = ["01-valid", "02-bom-utf8", "03-utf16le", "04-cp1252", "05-hostile", "06-utf16-invalide"];
-const FORBIDDEN: [&str; 7] = ["c:\\users", "c:/users", "/users/", "/home/", "utilisateur", "gabriel", "kaamelott"];
+const FORBIDDEN_PATHS: [&str; 7] = ["c:\\users", "c:/users", "\\users\\", "/users/", "/home/", "e:\\", "e:/"];
 
 fn corpus_dir(format: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds").join(format)
@@ -71,6 +71,87 @@ fn contient_marqueur(nom: &str, octets: &[u8]) -> bool {
     String::from_utf8_lossy(octets).contains("ZZ-TEST")
 }
 
+fn contient_courriel(bas: &[u8]) -> bool {
+    for (i, &octet) in bas.iter().enumerate() {
+        if octet != b'@' {
+            continue;
+        }
+        let local = bas[..i]
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-'))
+            .count();
+        let debut_domaine = i + 1;
+        let domaine_len =
+            bas[debut_domaine..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')).count();
+        let domaine = &bas[debut_domaine..debut_domaine + domaine_len];
+        if local == 0 {
+            continue;
+        }
+        if let Some(point) = domaine.iter().rposition(|&c| c == b'.') {
+            let tld = &domaine[point + 1..];
+            if tld.len() >= 2 && tld.iter().all(u8::is_ascii_alphabetic) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contient_adresse_ip(bas: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bas.len() {
+        if !bas[i].is_ascii_digit() || (i > 0 && (bas[i - 1].is_ascii_digit() || bas[i - 1] == b'.')) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut groupes = 0;
+        let mut trouve = false;
+        loop {
+            let debut = j;
+            while j < bas.len() && bas[j].is_ascii_digit() && j - debut < 3 {
+                j += 1;
+            }
+            let len = j - debut;
+            if len == 0 || (j < bas.len() && bas[j].is_ascii_digit()) {
+                break;
+            }
+            let mut valeur = 0u16;
+            for &chiffre in &bas[debut..j] {
+                valeur = valeur * 10 + u16::from(chiffre - b'0');
+            }
+            if valeur > 255 {
+                break;
+            }
+            groupes += 1;
+            if groupes == 4 {
+                if j == bas.len() || (!bas[j].is_ascii_digit() && bas[j] != b'.') {
+                    trouve = true;
+                }
+                break;
+            }
+            if j < bas.len() && bas[j] == b'.' {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if trouve {
+            return true;
+        }
+        i = j.max(i + 1);
+    }
+    false
+}
+
+fn contient_donnee_interdite(octets: &[u8]) -> bool {
+    let bas = octets.to_ascii_lowercase();
+    FORBIDDEN_PATHS.iter().any(|motif| bas.windows(motif.len()).any(|f| f == motif.as_bytes()))
+        || contient_courriel(&bas)
+        || contient_adresse_ip(&bas)
+}
+
 fn verifier_corpus(format: &str) {
     let fichiers = corpus_files(format);
     assert!(!fichiers.is_empty(), "{format}: corpus vide");
@@ -87,14 +168,10 @@ fn verifier_corpus(format: &str) {
             donnees.len()
         );
         assert!(contient_marqueur(&nom, &donnees), "{format}: marqueur ZZ-TEST absent de {nom}");
-        let bas = nom.to_ascii_lowercase();
-        for interdit in FORBIDDEN {
-            assert!(
-                !bas.contains(interdit)
-                    && !donnees.to_ascii_lowercase().windows(interdit.len()).any(|f| f == interdit.as_bytes()),
-                "{format}: donnee personnelle interdite ({interdit}) dans {nom}"
-            );
-        }
+        assert!(
+            !contient_donnee_interdite(nom.as_bytes()) && !contient_donnee_interdite(&donnees),
+            "{format}: donnee personnelle interdite (chemin, courriel ou IP) dans {nom}"
+        );
         if est_graine(&nom) {
             graines.push(nom.clone());
         }
@@ -159,13 +236,10 @@ fn given_le_corpus_sous_titres_when_on_cherche_des_donnees_personnelles_then_auc
             let nom = nom_fichier(&chemin);
             let donnees = fs::read(&chemin).expect("lecture du corpus");
             assert!(contient_marqueur(&nom, &donnees), "{format}: marqueur ZZ-TEST absent de {nom}");
-            let bas = donnees.to_ascii_lowercase();
-            for interdit in FORBIDDEN {
-                assert!(
-                    !bas.windows(interdit.len()).any(|f| f == interdit.as_bytes()),
-                    "{format}: {interdit} dans {nom}"
-                );
-            }
+            assert!(
+                !contient_donnee_interdite(&donnees),
+                "{format}: donnee personnelle interdite (chemin, courriel ou IP) dans {nom}"
+            );
         }
     }
 }
