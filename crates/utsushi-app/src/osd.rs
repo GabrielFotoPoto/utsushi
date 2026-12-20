@@ -116,12 +116,10 @@ impl Overlay {
 
     /// Le retour à montrer, ou rien. Le texte se compose dans la fenêtre (`Texts.osd`), dans la langue courante.
     pub fn set_message(&self, message: Option<OsdMessage>) {
-        self.window.set_kind(message.map_or("", OsdMessage::kind).into());
-        self.window.set_requested(match message {
-            Some(OsdMessage::Limited { requested, .. }) => requested,
-            _ => 0,
-        });
-        self.window.set_amount(message.map_or(0, OsdMessage::amount));
+        self.window.set_kind(message.as_ref().map_or("", OsdMessage::kind).into());
+        self.window.set_requested(message.as_ref().map_or(0, OsdMessage::requested));
+        self.window.set_amount(message.as_ref().map_or(0, OsdMessage::amount));
+        self.window.set_detail(message.as_ref().map_or("", OsdMessage::detail).into());
     }
 
     /// Place la fenêtre sur `rect` et la montre (sans activation) ou la cache. Vrai si la fenêtre système existe et que

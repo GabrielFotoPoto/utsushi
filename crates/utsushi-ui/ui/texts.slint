@@ -112,6 +112,10 @@ export global Texts {
     public pure function limited(rate: int, requested: int) -> string {
         return @tr("" => "Vitesse réelle {}x ({}x demandée)", speed-number(rate), speed-number(requested));
     }
+    public pure function chapter(index: int, total: int, title: string) -> string {
+        if (title == "") { return @tr("" => "Chap. {}/{}", index, total); }
+        return @tr("" => "Chap. {}/{} : {}", index, total, title);
+    }
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "rate") { return speed(amount); }
         if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
@@ -166,6 +170,7 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Vidéo 10 bits non prise en charge"); }
         if (kind == "unsupported-chroma") { return @tr("" => "Chrominance vidéo non prise en charge"); }
         if (kind == "audio-stopped") { return @tr("" => "Le son s'est arrêté"); }
+        if (kind == "audio-track-skipped") { return @tr("" => "Une autre piste audio est lue"); }
         if (kind == "folder-empty") { return @tr("" => "Dossier sans fichier lisible"); }
         if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
         return @tr("" => "Erreur interne");
@@ -195,6 +200,7 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre."); }
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }
+        if (kind == "audio-track-skipped") { return @tr("" => "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."); }
         if (kind == "folder-empty") { return @tr("" => "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."); }
         if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
@@ -235,6 +241,7 @@ export global Texts {
     out property <string> pref-window: @tr("" => "Fenêtre");
     out property <string> pref-always-on-top: @tr("" => "Toujours au-dessus des autres fenêtres");
     out property <string> pref-start-fullscreen: @tr("" => "Ouvrir en plein écran au démarrage");
+    out property <string> pref-magnetic-edges: @tr("" => "Bords magnétiques");
     out property <string> start-fullscreen-hint: @tr("" => "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage.");
     out property <string> window-hint: @tr("" => "La position et la taille de la fenêtre sont retenues ; l'image s'ouvre toujours ajustée à la fenêtre. Si l'écran retenu n'existe plus, la fenêtre s'ouvre sur l'écran principal. Rien n'est enregistré en mode privé.");
     out property <string> exit-minimal: @tr("" => "Quitter la vue minimale");

@@ -57,6 +57,7 @@ use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
 use crate::sizing;
 use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
+use crate::snapping;
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -319,6 +320,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
     // SAFETY : fenêtre fille créée à l'instant sur ce fil.
     let _ = unsafe { ShowWindow(HWND(video.hwnd() as *mut _), SW_HIDE) };
     sizing::install(main_hwnd, video.hwnd());
+    snapping::install(main_hwnd, data.preferences().magnetic_edges);
 
     let size = main.window().size();
     let queue: Arc<Mutex<VecDeque<Event>>> = Arc::default();
@@ -1190,6 +1192,15 @@ impl App {
                     return;
                 };
                 self.model.borrow_mut().started(started.duration_us);
+                let chapters = started
+                    .chapters
+                    .iter()
+                    .map(|c| utsushi_ui::Chapter {
+                        start_us: i64::try_from(c.start_ms).unwrap_or(i64::MAX).saturating_mul(1_000),
+                        title: c.title.as_str().to_owned(),
+                    })
+                    .collect();
+                self.model.borrow_mut().set_chapters(chapters);
                 if let Some(idx) = self.playlist_opening_index.get() {
                     self.model.borrow_mut().playlist_mut().mark_started(idx);
                     self.playlist_auto_advance.set(false);
@@ -1636,6 +1647,8 @@ impl App {
         main.set_pref_recents(prefs.recents);
         main.set_pref_always_on_top(prefs.always_on_top);
         main.set_pref_start_fullscreen(prefs.start_fullscreen);
+        main.set_pref_magnetic_edges(prefs.magnetic_edges);
+        snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
         main.set_prefs_note(self.note.get().code());
@@ -1678,6 +1691,7 @@ impl App {
         main.set_fullscreen(model.is_fullscreen());
         main.set_minimal(model.is_minimal());
         sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
+        snapping::set_fullscreen(model.is_fullscreen());
         let (position, duration) = (model.position_us(), model.duration_us());
         main.set_position_seconds(seconds(position));
         main.set_duration_seconds(seconds(duration));
@@ -2439,7 +2453,7 @@ impl App {
         if self.overlay.borrow().is_none() && !self.create_overlay(rect) {
             return;
         }
-        self.osd.borrow_mut().show(message, self.now());
+        self.osd.borrow_mut().show(message.clone(), self.now());
         let ready = self.overlay.borrow().as_ref().is_some_and(|overlay| {
             overlay.set_message(Some(message));
             overlay.place(rect, true)
@@ -2729,6 +2743,7 @@ mod tests {
             aspect: (16, 9),
             matrix,
             matrix_guessed: guessed,
+            chapters: Vec::new(),
         }
     }
 

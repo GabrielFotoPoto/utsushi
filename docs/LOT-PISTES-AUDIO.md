@@ -4,6 +4,8 @@ Statut : **cadrage et maquette validés par l'utilisateur le 16/12/2026 (section
 
 Base de l'état relevé : `main` au commit `7e0b191`.
 
+> **R4 livré** (bascule automatique à l'ouverture, `crates/utsushi-app/src/piste_audio.rs`) : voir CHANGELOG.
+
 ## 1. Ce qui existe (état réel, `main`)
 
 | Sujet | Fichier:ligne | Constat |

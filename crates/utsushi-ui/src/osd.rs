@@ -1,8 +1,9 @@
 //! Retours à l'écran (sous-lot 2.8, C63) : ce que la superposition montre et pendant combien de temps.
 //!
 //! Le texte lui-même n'est jamais fabriqué ici : le modèle ne donne que le **genre** et la **valeur** du retour
-//! (`forward` et 5 pour « +5 s »), et l'interface (`ui/texts.slint`) les met en phrase dans la langue courante. Aucun
-//! texte venu d'un fichier ne passe par ce module : il n'y a rien à interpréter, ni à journaliser.
+//! (`forward` et 5 pour « +5 s »), et l'interface (`ui/texts.slint`) les met en phrase dans la langue courante.
+//! Seul `OsdMessage::Chapter` transporte un titre issu du fichier (déjà assaini par `Title`) ; son `Debug` masque ce
+//! contenu (règle C29) pour éviter toute fuite en journal.
 //!
 //! Un seul retour est montré à la fois : un second **remplace** le premier (pas d'empilement) et repart pour toute la
 //! durée. Le module ne connaît ni l'horloge ni la fenêtre : l'appelant donne `now` et pose un minuteur.
@@ -12,8 +13,8 @@ use std::time::Duration;
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
-/// Un retour à l'écran. D'autres genres s'ajoutent ici (volume : sous-lot 2.13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Un retour à l'écran. D'autres genres s'ajoutent ici (volume : sous-lot 2.13, chapitres : #76).
+#[derive(Clone, PartialEq, Eq)]
 pub enum OsdMessage {
     /// Vitesse choisie, en pour cent ; `bounded` quand la demande a été ramenée à 25 ou 400 (C71).
     Rate { percent: i32, bounded: bool },
@@ -27,6 +28,31 @@ pub enum OsdMessage {
     Volume { percent: i32 },
     /// Son coupé par la touche muet (2.13, #70).
     Muted,
+    /// Saut de chapitre (#76) : index 1..=total, nombre total, titre déjà assaini par `Title`.
+    Chapter { index: u16, total: u16, title: String },
+}
+
+impl std::fmt::Debug for OsdMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rate { percent, bounded } => {
+                f.debug_struct("Rate").field("percent", percent).field("bounded", bounded).finish()
+            }
+            Self::Limited { percent, requested } => {
+                f.debug_struct("Limited").field("percent", percent).field("requested", requested).finish()
+            }
+            Self::Skip { seconds } => f.debug_struct("Skip").field("seconds", seconds).finish(),
+            Self::Debit { kbps } => f.debug_struct("Debit").field("kbps", kbps).finish(),
+            Self::Volume { percent } => f.debug_struct("Volume").field("percent", percent).finish(),
+            Self::Muted => write!(f, "Muted"),
+            Self::Chapter { index, total, title } => f
+                .debug_struct("Chapter")
+                .field("index", index)
+                .field("total", total)
+                .field("title_bytes", &title.len())
+                .finish(),
+        }
+    }
 }
 
 impl OsdMessage {
@@ -42,34 +68,53 @@ impl OsdMessage {
     }
 
     /// Identifiant stable du genre, traduit par `Texts.osd` (`ui/texts.slint`).
-    pub fn kind(self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::Rate { bounded: true, .. } => "bound",
             Self::Rate { .. } => "rate",
             Self::Limited { .. } => "limited",
-            OsdMessage::Skip { seconds } if seconds > 0 => "forward",
+            OsdMessage::Skip { seconds } if *seconds > 0 => "forward",
             OsdMessage::Skip { .. } => "back",
             OsdMessage::Debit { kbps: Some(_) } => "debit",
             OsdMessage::Debit { kbps: None } => "debit-unknown",
             Self::Volume { .. } => "volume",
             Self::Muted => "muted",
+            Self::Chapter { .. } => "chapter",
         }
     }
 
     /// La valeur affichée, toujours positive (le signe est dans le genre) ; sans objet pour `debit-unknown`.
-    pub fn amount(self) -> i32 {
+    pub fn amount(&self) -> i32 {
         match self {
-            Self::Rate { percent, .. } | Self::Limited { percent, .. } => percent,
+            Self::Rate { percent, .. } | Self::Limited { percent, .. } => *percent,
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
-            Self::Volume { percent } => percent,
+            Self::Volume { percent } => *percent,
             Self::Muted => 0,
+            Self::Chapter { index, .. } => i32::from(*index),
+        }
+    }
+
+    /// Seconde valeur numérique (vitesse demandée pour `Limited`, total de chapitres pour `Chapter`).
+    pub fn requested(&self) -> i32 {
+        match self {
+            Self::Limited { requested, .. } => *requested,
+            Self::Chapter { total, .. } => i32::from(*total),
+            _ => 0,
+        }
+    }
+
+    /// Libellé assaini optionnel (titre du chapitre pour `Chapter`).
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Chapter { title, .. } => title.as_str(),
+            _ => "",
         }
     }
 }
 
 /// Le retour en cours et l'instant où il disparaît.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Osd {
     shown: Option<(OsdMessage, Duration)>,
 }
@@ -87,7 +132,7 @@ impl Osd {
 
     /// Le retour à montrer à l'instant `now`, s'il y en a un.
     pub fn current(&self, now: Duration) -> Option<OsdMessage> {
-        self.shown.filter(|(_, until)| now < *until).map(|(message, _)| message)
+        self.shown.as_ref().filter(|(_, until)| now < *until).map(|(message, _)| message.clone())
     }
 
     /// Efface le retour échu. Vrai si un retour vient de disparaître (la fenêtre doit alors se cacher).
@@ -178,8 +223,8 @@ mod tests {
         let mut osd = Osd::new();
         let message = OsdMessage::skip(5_000_000).unwrap();
         assert_eq!(osd.current(MS(0)), None, "rien avant le premier retour");
-        osd.show(message, MS(1000));
-        assert_eq!(osd.current(MS(1000)), Some(message));
+        osd.show(message.clone(), MS(1000));
+        assert_eq!(osd.current(MS(1000)), Some(message.clone()));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION - MS(1)), Some(message));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION), None, "échu à la durée exacte");
     }
@@ -189,8 +234,8 @@ mod tests {
         let mut osd = Osd::new();
         let (first, second) = (OsdMessage::skip(5_000_000).unwrap(), OsdMessage::skip(-5_000_000).unwrap());
         osd.show(first, MS(0));
-        osd.show(second, MS(1000));
-        assert_eq!(osd.current(MS(1100)), Some(second), "remplacé, jamais empilé");
+        osd.show(second.clone(), MS(1000));
+        assert_eq!(osd.current(MS(1100)), Some(second.clone()), "remplacé, jamais empilé");
         assert_eq!(osd.current(MS(2000)), Some(second), "la durée repart du second retour (1000 + 1500 > 2000)");
         assert_eq!(osd.current(MS(2500)), None);
     }
@@ -213,7 +258,7 @@ mod tests {
         assert_eq!(osd.current(MS(1)), None);
         assert!(!osd.clear_debit(), "une seule fois");
         let skip = OsdMessage::skip(5_000_000).unwrap();
-        osd.show(skip, MS(0));
+        osd.show(skip.clone(), MS(0));
         assert!(!osd.clear_debit(), "un autre retour n'est pas touché");
         assert_eq!(osd.current(MS(1)), Some(skip));
     }

@@ -634,6 +634,17 @@ impl Child {
         self.open_inner(file, epoch, start_us, false, None)
     }
 
+    /// Variante sans attente de [`Child::open_audio`] (utilisable sous barrière courte).
+    pub fn open_audio_nowait(
+        &mut self,
+        file: &File,
+        epoch: u32,
+        start_us: i64,
+        track_id: u32,
+    ) -> Result<(), SendError> {
+        self.open_inner(file, epoch, start_us, true, Some(track_id))
+    }
+
     /// Comme [`Child::open`] pour le fils audio, en désignant la piste `track_id` du conteneur (`OpenAudio`, P.2b) :
     /// le fils n'ouvre jamais la piste par défaut avant de pouvoir en choisir une autre.
     pub fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {

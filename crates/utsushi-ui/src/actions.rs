@@ -37,6 +37,10 @@ pub enum ActionId {
     NextFile,
     /// Fichier précédent du dossier (2.4, C81).
     PreviousFile,
+    /// Chapitre suivant (Page suivante ou Alt+Droite, #76).
+    NextChapter,
+    /// Chapitre précédent ou début du chapitre courant (Page précédente ou Alt+Gauche, #76).
+    PreviousChapter,
     /// Ouvrir le dossier du fichier dans l'Explorateur, fichier sélectionné (2.4, C83).
     OpenLocation,
     /// Fermer le fichier sans quitter le lecteur (2.4, C84).
@@ -107,7 +111,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 55] = [
+    pub const ALL: [ActionId; 57] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -125,6 +129,8 @@ impl ActionId {
         ActionId::ExitMinimal,
         ActionId::NextFile,
         ActionId::PreviousFile,
+        ActionId::NextChapter,
+        ActionId::PreviousChapter,
         ActionId::OpenLocation,
         ActionId::CloseFile,
         ActionId::Faster,
@@ -185,6 +191,8 @@ impl ActionId {
             ActionId::ExitMinimal => "exit-minimal",
             ActionId::NextFile => "next-file",
             ActionId::PreviousFile => "previous-file",
+            ActionId::NextChapter => "next-chapter",
+            ActionId::PreviousChapter => "previous-chapter",
             ActionId::OpenLocation => "open-location",
             ActionId::CloseFile => "close-file",
             ActionId::Faster => "faster",
@@ -259,6 +267,8 @@ pub enum KeyCode {
 /// Code Windows de la touche Maj, pour lire son état pendant un glissement (un modificateur, pas un raccourci) :
 /// la table reste le seul endroit qui nomme des touches.
 pub const SHIFT_CODE: i32 = 0x10;
+/// Code Windows de la touche Alt, pour suspendre temporairement l'aimantation pendant un déplacement.
+pub const ALT_CODE: i32 = 0x12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
@@ -519,7 +529,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 67] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 71] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -553,6 +563,10 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 67] = [
     ("Ctrl+Comma", Context::Always, "preferences"),
     ("Ctrl+PageDown", Context::Always, "next-file"),
     ("Ctrl+PageUp", Context::Always, "previous-file"),
+    ("PageDown", Context::Always, "next-chapter"),
+    ("PageUp", Context::Always, "previous-chapter"),
+    ("Alt+Right", Context::Always, "next-chapter"),
+    ("Alt+Left", Context::Always, "previous-chapter"),
     ("Ctrl+E", Context::Always, "open-location"),
     ("Ctrl+W", Context::Always, "close-file"),
     ("Ctrl+Shift+Up", Context::Always, "faster"),
@@ -1291,12 +1305,17 @@ mod tests {
     }
 
     #[test]
-    fn given_the_file_keys_when_pressed_without_ctrl_then_nothing_is_bound() {
+    fn given_the_file_keys_when_pressed_without_ctrl_then_chapter_or_unbound() {
         let table = table();
-        for text in ["PageDown", "PageUp", "E", "W", "Shift+PageDown"] {
+        for text in ["E", "W", "Shift+PageDown"] {
             let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(table.resolve(input, state(false, false)), None, "{text}");
         }
+        assert_eq!(table.resolve(Input::parse("PageDown").unwrap(), state(false, false)), Some(ActionId::NextChapter));
+        assert_eq!(
+            table.resolve(Input::parse("PageUp").unwrap(), state(false, false)),
+            Some(ActionId::PreviousChapter)
+        );
     }
 
     #[test]
