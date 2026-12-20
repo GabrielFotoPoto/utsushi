@@ -26,6 +26,7 @@ pub mod location;
 pub mod map;
 pub mod menu_window;
 pub mod osd;
+pub mod piste_audio;
 pub mod placement;
 pub mod ratio;
 pub mod single;

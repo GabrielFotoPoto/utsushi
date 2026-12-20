@@ -614,6 +614,12 @@ msgstr "Audio stopped"
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "The audio decoding module stopped unexpectedly. Video playback continues without sound."
 
+msgid "Une autre piste audio est lue"
+msgstr "Another audio track is playing"
+
+msgid "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."
+msgstr "This version of Utsushi cannot play this file's default audio track: another audio track from the file is playing instead."
+
 msgid "Ouvrir un dossier"
 msgstr "Open a folder"
 

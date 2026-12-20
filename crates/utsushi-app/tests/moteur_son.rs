@@ -85,6 +85,44 @@ fn critere_2_h264_ac3_plays_video_with_sound_and_emits_no_notice() {
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
 
+/// R4 3.1 : GIVEN une vidéo dont la piste audio par défaut est illisible (Opus) puis une piste FLAC WHEN on l'ouvre THEN la
+/// FLAC joue (un fils audio tourne), un seul avis « autre piste » est émis et la vidéo avance.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn r4_opus_default_then_flac_plays_the_second_track_with_one_notice() {
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-r4-opus-puis-flac.mkv"));
+    let mut all = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(all.iter().any(is_started), "lecture non démarrée : {all:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !audio_notices(&all).contains(&ErrorKind::AudioTrackSkipped) {
+        all.extend(harness.collect(Duration::from_millis(100)));
+    }
+    all.extend(harness.collect(Duration::from_millis(600)));
+    assert_eq!(audio_notices(&all), [ErrorKind::AudioTrackSkipped], "un seul avis attendu : {all:?}");
+    assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
+    assert_eq!(audio_children().len(), 1, "le son joue sur la piste FLAC");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// R4 3.3 : GIVEN une vidéo dont l'unique piste audio est illisible (Opus) WHEN on l'ouvre THEN vidéo sans son, un avis
+/// « format audio non pris en charge », aucun fils audio.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn r4_opus_only_plays_video_without_sound_and_one_notice() {
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-r4-opus-seul.mkv"));
+    let mut all = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(all.iter().any(is_started), "lecture non démarrée : {all:?}");
+    all.extend(harness.collect(Duration::from_millis(1200)));
+    assert_eq!(audio_notices(&all), [ErrorKind::UnsupportedAudio], "{all:?}");
+    assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
+    assert!(audio_children().is_empty(), "aucun fils audio");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
 /// Critère 3 : GIVEN une vidéo H.264+AAC en cours de lecture WHEN pause, saut, reprise et fermeture THEN
 /// le fil audio suit et à la fermeture il ne reste aucun processus orphelin.
 #[test]
