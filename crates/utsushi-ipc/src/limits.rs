@@ -1,8 +1,8 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 13 788 octets
-/// (64 pistes et 128 chapitres aux titres de 64 octets), donc 16 Kio avec de la marge.
+/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 14 492 octets
+/// (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste compris), donc 16 Kio avec de la marge.
 pub const MAX_FRAME_LEN: usize = 16 * 1024;
 
 /// Taille maximale d'une trame de tout message autre que la sonde. Le plus gros (`PoolInit` à 16 poignées et nom

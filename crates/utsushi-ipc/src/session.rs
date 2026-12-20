@@ -135,6 +135,8 @@ impl Session {
                 Ok(())
             }
             Message::Open { epoch, .. } => self.send_open(*epoch),
+            Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
+            Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
             Message::Seek { epoch, .. } => self.send_seek(*epoch),
             Message::Step { epoch } if self.peer == Peer::Decode => self.send_in_epoch(msg, *epoch),
             Message::Step { .. } => Err(self.out_of_sequence(msg)),
@@ -158,6 +160,7 @@ impl Session {
             | Message::Error { .. }
             | Message::StatsReply { .. }
             | Message::AudioRingInit(_)
+            | Message::AudioTrackReply { .. }
             | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
@@ -224,6 +227,12 @@ impl Session {
                 }
                 self.accept_audio_block(*offset_bytes, *frames)
             }
+            Message::AudioTrackReply { epoch, .. } if self.peer == Peer::Audio && self.is_streaming() => {
+                if self.is_stale(*epoch)? {
+                    return self.count_stale();
+                }
+                Ok(Verdict::Deliver)
+            }
             Message::Eos { epoch } if self.is_streaming() => {
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
@@ -241,6 +250,7 @@ impl Session {
                 Ok(Verdict::Deliver)
             }
             Message::Open { .. }
+            | Message::OpenAudio { .. }
             | Message::FrameRelease { .. }
             | Message::Seek { .. }
             | Message::Step { .. }

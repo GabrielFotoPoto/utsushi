@@ -886,6 +886,9 @@ impl<R: Read + Seek> Prober<R> {
             Some(tkhd) => self.tkhd_enabled(tkhd)?,
             None => false,
         };
+        if let Some(tkhd) = &tkhd {
+            info.track_id = self.tkhd_track_id(tkhd)?;
+        }
         if let Some(audio) = media.audio {
             (info.codec, info.channels, info.sample_rate) = (audio.codec, audio.channels, audio.sample_rate);
         }
@@ -963,6 +966,17 @@ impl<R: Read + Seek> Prober<R> {
         let code = [a, b, c];
         let valid = code.iter().all(u8::is_ascii_lowercase) && code != *b"und";
         Ok(valid.then_some(code))
+    }
+
+    /// `track_ID` de `tkhd` (octet 12 en version 0, 20 en version 1) ; `0` (inconnu) si la boîte est tronquée.
+    fn tkhd_track_id(&mut self, tkhd: &BoxHeader) -> Result<u32> {
+        let Some([version]) = lenient(self.payload::<1>(tkhd, 0))? else { return Ok(0) };
+        let offset = match version {
+            0 => 12,
+            1 => 20,
+            _ => return Ok(0),
+        };
+        Ok(lenient(self.payload::<4>(tkhd, offset))?.map_or(0, u32::from_be_bytes))
     }
 
     /// Bit 0 des drapeaux de `tkhd` : piste activée. Des drapeaux absents ou tronqués : non activée, sans erreur.
