@@ -378,6 +378,8 @@ mod tests {
                     sample_rate: 48_000,
                     default: true,
                     track_id: 1,
+                    forced: false,
+                    hearing_impaired: false,
                 },
                 TrackInfo {
                     kind: TrackKind::Subtitle,
@@ -388,6 +390,8 @@ mod tests {
                     sample_rate: 0,
                     default: false,
                     track_id: 2,
+                    forced: false,
+                    hearing_impaired: false,
                 },
             ],
             chapters: vec![ChapterInfo { start_ms: 30_000, title: Title::sanitized("Chapitre\u{2066}Un") }],
