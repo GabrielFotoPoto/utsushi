@@ -95,6 +95,50 @@ pub struct PlaylistState {
     list_focused: bool,
     consecutive_failures: usize,
     stopped_after_failures: bool,
+    shuffle: bool,
+    shuffle_order: Vec<usize>,
+    shuffle_pos: usize,
+}
+
+fn xorshift64_star(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+fn runtime_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    hasher.write_u128(nanos);
+    let seed = hasher.finish();
+    if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+}
+
+fn build_shuffle_order(len: usize, start_index: usize, seed: u64) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = start_index.min(len - 1);
+    let mut rest: Vec<usize> = (0..len).filter(|&i| i != start).collect();
+    let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    for i in (1..rest.len()).rev() {
+        let j = usize::try_from(xorshift64_star(&mut rng) % u64::try_from(i + 1).unwrap_or(1)).unwrap_or(0);
+        rest.swap(i, j);
+    }
+    let mut order = Vec::with_capacity(len);
+    order.push(start);
+    order.extend(rest);
+    order
 }
 
 impl PlaylistState {
@@ -118,6 +162,9 @@ impl PlaylistState {
         self.list_focused = false;
         self.consecutive_failures = 0;
         self.stopped_after_failures = false;
+        self.shuffle = false;
+        self.shuffle_order.clear();
+        self.shuffle_pos = 0;
     }
 
     /// Efface la liste (ouverture d'un fichier seul ou fermeture).
@@ -175,6 +222,56 @@ impl PlaylistState {
 
     pub fn entry(&self, index: usize) -> Option<&PlaylistEntry> {
         self.entries.get(index)
+    }
+
+    pub fn is_shuffled(&self) -> bool {
+        self.shuffle
+    }
+
+    /// Permutation courante (indices 0-based dans `entries`), vide hors mode aleatoire.
+    pub fn shuffle_order(&self) -> &[usize] {
+        &self.shuffle_order
+    }
+
+    /// Position 0-based dans la permutation courante, ou `None` hors mode aleatoire ou liste vide.
+    pub fn shuffle_position(&self) -> Option<usize> {
+        (self.shuffle && !self.shuffle_order.is_empty()).then_some(self.shuffle_pos)
+    }
+
+    /// Active ou desactive le mode aleatoire avec une graine d'execution (`RandomState` + `SystemTime`).
+    pub fn set_shuffle(&mut self, enabled: bool) -> bool {
+        self.set_shuffle_with_seed(enabled, runtime_seed())
+    }
+
+    /// Active ou desactive le mode aleatoire avec une graine fixe (tests deterministes).
+    /// Place l'entree en cours en position 0 de la permutation pour continuer sans coupure.
+    pub fn set_shuffle_with_seed(&mut self, enabled: bool, seed: u64) -> bool {
+        if self.entries.is_empty() || !enabled {
+            self.shuffle = false;
+            self.shuffle_order.clear();
+            self.shuffle_pos = 0;
+            return false;
+        }
+        self.shuffle = true;
+        self.shuffle_order = build_shuffle_order(self.entries.len(), self.current, seed);
+        self.shuffle_pos = 0;
+        true
+    }
+
+    /// Bascule le mode aleatoire. Renvoie `None` si la liste est vide, sinon le nouvel etat.
+    pub fn toggle_shuffle(&mut self) -> Option<bool> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(self.set_shuffle(!self.shuffle))
+    }
+
+    /// Bascule le mode aleatoire avec une graine fixe (tests deterministes).
+    pub fn toggle_shuffle_with_seed(&mut self, seed: u64) -> Option<bool> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(self.set_shuffle_with_seed(!self.shuffle, seed))
     }
 
     /// Ouvre le panneau (focus sur l'episode en cours) ou le replie. Rend `true` s'il vient de s'ouvrir.
@@ -235,6 +332,7 @@ impl PlaylistState {
         self.current = index;
         self.focused = index;
         self.stopped_after_failures = false;
+        self.sync_shuffle_pos();
         true
     }
 
@@ -246,22 +344,44 @@ impl PlaylistState {
         self.current = index.min(self.entries.len().saturating_sub(1));
         self.consecutive_failures = 0;
         self.stopped_after_failures = false;
+        self.sync_shuffle_pos();
     }
 
-    /// Indice suivant dans la liste (en sautant les entrees deja marquees illisibles), ou `None` au bout.
-    pub fn next_index(&self) -> Option<usize> {
-        let mut idx = self.current.checked_add(1)?;
-        while idx < self.entries.len() {
-            if !self.entries[idx].unreadable {
-                return Some(idx);
-            }
-            idx += 1;
+    fn sync_shuffle_pos(&mut self) {
+        if self.shuffle
+            && let Some(pos) = self.shuffle_order.iter().position(|&idx| idx == self.current)
+        {
+            self.shuffle_pos = pos;
         }
-        None
     }
 
-    /// Indice precedent dans la liste (en sautant les entrees deja marquees illisibles), ou `None` au debut.
+    /// Indice suivant dans la liste (ordre naturel ou permutation aleatoire, en sautant les illisibles), ou `None` au bout.
+    pub fn next_index(&self) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.shuffle {
+            return self.next_shuffle_index_from_pos(self.shuffle_pos).map(|(_, idx)| idx);
+        }
+        self.next_index_from(self.current)
+    }
+
+    /// Indice precedent dans la liste (ordre naturel ou permutation aleatoire, en sautant les illisibles), ou `None` au debut.
     pub fn previous_index(&self) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.shuffle {
+            let mut pos = self.shuffle_pos;
+            while pos > 0 {
+                pos -= 1;
+                let idx = self.shuffle_order[pos];
+                if !self.entries[idx].unreadable {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         let mut idx = self.current;
         while idx > 0 {
             idx -= 1;
@@ -289,12 +409,35 @@ impl PlaylistState {
             self.stopped_after_failures = true;
             return None;
         }
+        if self.shuffle {
+            let from_pos = self.shuffle_order.iter().position(|&idx| idx == index).unwrap_or(self.shuffle_pos);
+            let next = self.next_shuffle_index_from_pos(from_pos);
+            if let Some((next_pos, next_idx)) = next {
+                self.current = next_idx;
+                self.focused = next_idx;
+                self.shuffle_pos = next_pos;
+                return Some(next_idx);
+            }
+            return None;
+        }
         let next = self.next_index_from(index);
         if let Some(next_idx) = next {
             self.current = next_idx;
             self.focused = next_idx;
         }
         next
+    }
+
+    fn next_shuffle_index_from_pos(&self, from_pos: usize) -> Option<(usize, usize)> {
+        let mut pos = from_pos.checked_add(1)?;
+        while pos < self.shuffle_order.len() {
+            let idx = self.shuffle_order[pos];
+            if !self.entries[idx].unreadable {
+                return Some((pos, idx));
+            }
+            pos += 1;
+        }
+        None
     }
 
     fn next_index_from(&self, from: usize) -> Option<usize> {

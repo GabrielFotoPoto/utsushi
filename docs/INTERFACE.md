@@ -35,8 +35,9 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
-| Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) | toujours |
+| Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) ; active d'office « Fin : Fichier suivant » | toujours |
 | Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
+| Ctrl+Maj+S | activer ou désactiver le mode aléatoire de la liste de lecture (`toggle-playlist-shuffle`, permutation sans remise, sans couper la lecture, OSD 1,5 s) | toujours |
 | Clic droit, Menu, Maj+F10 | ouvrir le menu contextuel (`context-menu`, lot M.0) | toujours, y compris à l'accueil, pendant l'ouverture et sur une erreur |
 | Haut, Bas, Début, Fin | parcourir la liste de lecture sans changer la lecture | focus dans la liste |
 | Entrée | lire l'épisode focalisé dans la liste de lecture | focus dans la liste |

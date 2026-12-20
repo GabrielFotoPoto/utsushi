@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Mode aléatoire de la liste de lecture (lot T1) et enchaînement par défaut sur dossier :
+  - Bouton à bascule « Aléatoire » / « Shuffle » à droite de « Fin : ... » dans la barre de commandes (`lecteur.slint`), raccourci `Ctrl+Maj+S` (`ActionId::TogglePlaylistShuffle`), entrée dans l'écran des raccourcis (`F1`, groupe Fichiers), badge dans la ligne d'état et pied de panneau « Aléatoire : X / N » et retour à l'écran (OSD 1,5 s « Ordre : Aléatoire » / « Ordre : Séquentiel »).
+  - Permutation sans remise pure `std` (`xorshift64*` + Fisher-Yates dans `utsushi-ui::playlist`, graine `RandomState` + `SystemTime`, `set_shuffle_with_seed` pour les tests déterministes) : l'épisode en cours reste en position 0 sans coupure, `NextFile` / `PreviousFile` (clavier et SMTC) suivent la permutation, la boucle fichier (`Ctrl+L`) reste prioritaire en fin de fichier, les fichiers illisibles sont sautés dans la permutation jusqu'au plafond `MAX_CONSECUTIVE_FAILURES` (5), et l'état n'est pas mémorisé (`preferences.toml` inchangé).
+  - À l'ouverture d'un dossier (`Ctrl+Maj+O`, glisser-déposer ou ligne de commande), « Fin : Fichier suivant » (`EndAction::NextFile`) est activé d'office tout en restant modifiable ; l'ouverture d'un fichier seul laisse l'action de fin inchangée.
+  - Traductions FR/EN complètes, aucune dépendance nouvelle, aucune donnée personnelle ni écriture disque. Tests : `crates/utsushi-ui/tests/liste_aleatoire.rs`.
+
 ## [0.3.0-rc.1] - 2026-12-20
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.

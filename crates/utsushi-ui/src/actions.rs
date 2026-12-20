@@ -95,6 +95,8 @@ pub enum ActionId {
     OpenFolder,
     /// Ouvre ou replie le panneau de la liste de lecture (S.7 vidéo, Ctrl+Maj+P).
     TogglePlaylist,
+    /// Active ou désactive le mode aléatoire de la liste de lecture (Ctrl+Maj+S).
+    TogglePlaylistShuffle,
     /// Ferme le panneau de la liste de lecture et rend le focus à la fenêtre (Échap).
     ClosePlaylist,
     /// Navigation clavier dans la liste de lecture : ligne précédente, suivante, première, dernière, lire.
@@ -118,7 +120,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 60] = [
+    pub const ALL: [ActionId; 61] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -167,6 +169,7 @@ impl ActionId {
         ActionId::ToggleMute,
         ActionId::OpenFolder,
         ActionId::TogglePlaylist,
+        ActionId::TogglePlaylistShuffle,
         ActionId::ClosePlaylist,
         ActionId::PlaylistUp,
         ActionId::PlaylistDown,
@@ -232,6 +235,7 @@ impl ActionId {
             ActionId::ToggleMute => "toggle-mute",
             ActionId::OpenFolder => "open-folder",
             ActionId::TogglePlaylist => "toggle-playlist",
+            ActionId::TogglePlaylistShuffle => "toggle-playlist-shuffle",
             ActionId::ClosePlaylist => "close-playlist",
             ActionId::PlaylistUp => "playlist-up",
             ActionId::PlaylistDown => "playlist-down",
@@ -546,11 +550,12 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 76] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 77] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
     ("RightClick", Context::Always, "context-menu"),
     ("Menu", Context::Always, "context-menu"),
     ("Shift+F10", Context::Always, "context-menu"),

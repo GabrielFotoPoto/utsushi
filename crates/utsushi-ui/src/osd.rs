@@ -35,6 +35,8 @@ pub enum OsdMessage {
     AudioTrack { index: u8, total: u8, label: String },
     /// Une seule piste audio lisible : rien ne change (lot M.1).
     SingleAudioTrack,
+    /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
+    PlaylistShuffle { enabled: bool },
 }
 
 /// Texte brut venu d'un fichier (intitulé de piste) : son `Debug` n'en montre que la taille (C29).
@@ -73,6 +75,7 @@ impl std::fmt::Debug for OsdMessage {
                 .field("label_bytes", &label.len())
                 .finish(),
             Self::SingleAudioTrack => write!(f, "SingleAudioTrack"),
+            Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
         }
     }
 }
@@ -104,6 +107,8 @@ impl OsdMessage {
             Self::Chapter { .. } => "chapter",
             Self::AudioTrack { .. } => "audio-track",
             Self::SingleAudioTrack => "audio-single",
+            Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
+            Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
         }
     }
 
@@ -114,7 +119,7 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
-            Self::Muted | Self::SingleAudioTrack => 0,
+            Self::Muted | Self::SingleAudioTrack | Self::PlaylistShuffle { .. } => 0,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
         }
