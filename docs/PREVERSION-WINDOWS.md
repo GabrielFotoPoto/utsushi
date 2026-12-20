@@ -1,6 +1,6 @@
 # Notice Windows (x64)
 
-Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.2.0-rc.4` ou `0.2.0`.
+Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.2.0`.
 **Windows 10 est non teste.**
 
 ## 1. Contenu du paquet

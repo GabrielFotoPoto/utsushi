@@ -8,12 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0-rc.4" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0" }
 
 # Surface DX12 et import des textures du décodeur : Windows seulement. Les calculs sans GPU (matrice, géométrie,
 # cadence, validation) restent portables et sont testés sur toutes les plates-formes.
 [target.'cfg(windows)'.dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.2.0-rc.4" }
+utsushi-process = { path = "../utsushi-process", version = "0.2.0" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std"] }
 # `windows` doit suivre la version de wgpu-hal (0.62 pour wgpu 30).
 windows = { version = "0.62", features = [
