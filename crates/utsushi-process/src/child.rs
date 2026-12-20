@@ -663,8 +663,9 @@ impl Child {
         // Tout refus prévisible se décide AVANT de dupliquer : une poignée dupliquée dans le fils n'est
         // jamais reprise, un refus suivi d'un nouvel essai en laisserait une de plus.
         let state = self.session.state();
-        if state != State::Idle {
-            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Open, state }));
+        let kind = if track_id.is_some() { Kind::OpenAudio } else { Kind::Open };
+        if state != State::Idle || (track_id.is_some() && self.session.peer() != Peer::Audio) {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: kind, state }));
         }
         let build = |file_handle: u64| match track_id {
             Some(track_id) => Message::OpenAudio { epoch, file_handle, start_us, track_id },

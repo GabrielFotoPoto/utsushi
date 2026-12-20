@@ -113,7 +113,7 @@ pub fn run() -> ExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
-    // 1. Poignée de main IPC v4.
+    // 1. Poignée de main IPC (version exacte, voir `PROTOCOL_VERSION`).
     let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
         return ExitCode::from(2);
     };

@@ -54,6 +54,7 @@ struct Session {
     reader: PcmRingReader,
     expected_handle: u64,
     block: Vec<f32>,
+    ring_init: Option<utsushi_ipc::AudioRingInit>,
 }
 
 fn start(exe: &StagedExe) -> Session {
@@ -69,7 +70,7 @@ fn start(exe: &StagedExe) -> Session {
         .spawn_with_section(&spec, Peer::Audio, reader.section_handle(), reader.capacity_bytes(), Timeouts::default())
         .expect("spawn");
     assert_eq!(child.next_event(WAIT), Some(Event::Message(Message::Hello { role: Role::Audio })));
-    Session { child, reader, expected_handle, block: Vec::new() }
+    Session { child, reader, expected_handle, block: Vec::new(), ring_init: None }
 }
 
 impl Session {
@@ -78,6 +79,7 @@ impl Session {
         match self.child.next_event(WAIT) {
             Some(Event::Message(Message::AudioRingInit(init))) => {
                 let format = self.reader.accept_init(&init, self.expected_handle).expect("AudioRingInit valide");
+                self.ring_init = Some(init);
                 Ok((format.sample_rate(), format.channels()))
             }
             Some(Event::Failed(f)) => Err(f),
@@ -87,11 +89,21 @@ impl Session {
 
     /// Lit un bloc (le libère) et rend son nombre de trames ; panique sur autre chose qu'un bloc.
     fn next_block_frames(&mut self) -> u32 {
+        self.next_block().0
+    }
+
+    /// Lit un bloc (le libère) : trames et échantillons entrelacés.
+    fn next_block(&mut self) -> (u32, Vec<f32>) {
         match self.child.next_event(WAIT) {
             Some(Event::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, pts_us })) => {
-                self.reader.read_validated_block(offset_bytes, frames, pts_us, &mut self.block).expect("bloc valide");
+                let samples = self
+                    .reader
+                    .read_validated_block(offset_bytes, frames, pts_us, &mut self.block)
+                    .expect("bloc valide")
+                    .samples()
+                    .to_vec();
                 self.child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames }).expect("release");
-                frames
+                (frames, samples)
             }
             other => panic!("bloc attendu, reçu {other:?}"),
         }
@@ -150,7 +162,50 @@ fn given_a_playing_track_when_selecting_another_then_reply_with_the_new_format_a
         s.reply(),
         Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 1 }
     );
-    assert!(s.next_block_frames() > 0);
+    // Le principal adopte le nouveau format du tampon (ce que fera M.1), puis lit la piste 3 : mono, 880 Hz, 44,1 kHz.
+    let mut init = s.ring_init.clone().expect("init");
+    (init.sample_rate, init.channels) = (44_100, 1);
+    s.reader.accept_init(&init, s.expected_handle).expect("nouveau format");
+    let mut tone = Vec::new();
+    for _ in 0..10 {
+        tone.extend(s.next_block().1);
+    }
+    let crossings = tone.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    let hz = crossings as f64 * 44_100.0 / tone.len() as f64;
+    assert!((hz - 880.0).abs() < 40.0, "fréquence après bascule : {hz}");
+    s.child.stop();
+}
+
+/// Après la fin du flux, une bascule est refusée (`NotSupported`), sans arrêter le fils.
+#[test]
+fn given_the_end_of_stream_when_selecting_a_track_then_not_supported_and_the_child_survives() {
+    let exe = StagedExe::stage("apres-eos");
+    let mut s = start(&exe);
+    s.child.open(&fixture(), 1, 0).expect("Open");
+    s.init().expect("init");
+    loop {
+        match s.child.next_event(WAIT) {
+            Some(Event::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, .. })) => {
+                s.child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames }).expect("release");
+            }
+            Some(Event::Message(Message::Eos { epoch: 1 })) => break,
+            other => panic!("bloc ou Eos attendu, reçu {other:?}"),
+        }
+    }
+    s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }).expect("sélection");
+    assert_eq!(
+        s.reply(),
+        Message::AudioTrackReply {
+            epoch: 1,
+            track_id: 3,
+            code: Some(ErrorCode::NotSupported),
+            sample_rate: 0,
+            channels: 0
+        }
+    );
+    // Le fils reste à l'écoute : une seconde sélection reçoit aussi sa réponse.
+    s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 2 }).expect("sélection");
+    assert!(matches!(s.reply(), Message::AudioTrackReply { code: Some(ErrorCode::NotSupported), .. }));
     s.child.stop();
 }
 

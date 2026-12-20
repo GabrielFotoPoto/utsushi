@@ -22,7 +22,7 @@ use utsushi_ipc::limits::{
 };
 use utsushi_ipc::{
     ChapterInfo, Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Sar, Title, TrackInfo, TrackKind,
-    VideoInfo,
+    VideoInfo, forget_duplicate_track_ids,
 };
 
 use crate::demux::DemuxError as MkvDemuxError;
@@ -637,7 +637,11 @@ impl<R: Read + Seek> Prober<R> {
                                 sar: cfg.sar,
                                 rotation: cfg.rotation,
                             }),
-                            tracks: demux.tracks().to_vec(),
+                            tracks: {
+                                let mut tracks = demux.tracks().to_vec();
+                                forget_duplicate_track_ids(&mut tracks);
+                                tracks
+                            },
                             chapters: Vec::new(),
                         })
                     }
@@ -819,6 +823,7 @@ impl<R: Read + Seek> Prober<R> {
             }
             None => None,
         };
+        forget_duplicate_track_ids(&mut tracks);
         let info = ProbeInfo { container, duration_ms, video, tracks, chapters: chapters.unwrap_or_default() };
         // Ceinture et bretelles : la sonde ne sort jamais un résultat que le principal refuserait (C19).
         debug_assert!(Message::Probe(info.clone()).validate().is_ok());

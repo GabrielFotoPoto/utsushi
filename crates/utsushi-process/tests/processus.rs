@@ -792,6 +792,23 @@ fn handle_count_reads_running_child_and_rejects_stopped_child() {
     assert!(child.handle_count().is_err(), "un fils arrêté ne renvoie plus de compte");
 }
 
+// GIVEN un fils qui n'est pas le fils audio WHEN `open_audio` est appelé THEN refus avant toute duplication : aucune
+// poignée de plus dans le fils.
+#[test]
+fn open_audio_on_a_non_audio_child_is_refused_without_duplicating_the_handle() {
+    let mut child = spawn("idle", &[], Peer::Decode, Timeouts::default());
+    expect_message(&mut child, Kind::Hello);
+    let before = child.handle_count().expect("poignées avant");
+    let file = File::open(std::env::current_exe().expect("exe")).expect("ouverture");
+    let result = child.open_audio(&file, 1, 0, 2);
+    assert!(
+        matches!(result, Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::OpenAudio, .. }))),
+        "{result:?}"
+    );
+    assert_eq!(child.handle_count().expect("poignées après"), before, "poignée dupliquée à tort");
+    child.stop();
+}
+
 // GIVEN un fichier ouvert sans partage (ReOpenFile echoue avec ERROR_SHARING_VIOLATION)
 // WHEN Child::open tente de le dupliquer vers le fils
 // THEN SendError::Handoff est renvoye sans panique.

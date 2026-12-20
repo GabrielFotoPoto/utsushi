@@ -22,6 +22,7 @@ mod session;
 
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
 pub use error::IpcError;
+pub use message::forget_duplicate_track_ids;
 pub use message::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
     ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,

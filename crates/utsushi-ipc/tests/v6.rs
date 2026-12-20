@@ -26,6 +26,10 @@ fn audio_track(track_id: u32) -> TrackInfo {
 }
 
 fn streaming_audio_session() -> Session {
+    streaming_audio_session_with(2)
+}
+
+fn streaming_audio_session_with(channels: u8) -> Session {
     let mut s = Session::new(Peer::Audio);
     s.send(&Message::Hello { role: Role::Main }).unwrap();
     s.receive(&Message::Hello { role: Role::Audio }).unwrap();
@@ -35,7 +39,7 @@ fn streaming_audio_session() -> Session {
         handle: 0x20,
         capacity_bytes: 64 * 1024,
         sample_rate: 48_000,
-        channels: 2,
+        channels,
         decoder: "ZZ-TEST".to_string(),
     };
     s.receive(&Message::AudioRingInit(init)).unwrap();
@@ -75,7 +79,7 @@ fn given_64_titled_tracks_when_probe_encoded_then_it_fits_the_probe_frame_limit(
         container: Container::Mkv,
         duration_ms: 1,
         video: None,
-        tracks: vec![track; usize::from(MAX_TRACKS)],
+        tracks: (1..=u32::from(MAX_TRACKS)).map(|id| TrackInfo { track_id: id, ..track.clone() }).collect(),
         chapters: Vec::new(),
     };
     let mut buf = Vec::new();
@@ -161,6 +165,77 @@ fn given_audio_peer_when_open_audio_then_ring_init_then_select_and_reply_flow_in
     s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
     let stale = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
     assert_eq!(s.receive(&stale), Ok(Verdict::Stale));
+    // Réponse d'une époque future : refus et fermeture de la session.
+    let mut s = streaming_audio_session();
+    let future = Message::AudioTrackReply { epoch: 3, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
+    assert!(matches!(s.receive(&future), Err(IpcError::EpochFromFuture { current: 1, got: 3 })));
+}
+
+fn reply(channels: u8) -> Message {
+    Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels }
+}
+
+/// Un bloc de `frames` trames tout au bout du tampon de 64 Kio, à `channels` canaux.
+fn last_block(channels: u32, frames: u32) -> (u32, u32) {
+    (64 * 1024 - frames * channels * 4, frames)
+}
+
+/// GIVEN un tampon annoncé en mono WHEN la bascule passe en stéréo THEN un bloc stéréo qui déborde du tampon est refusé
+/// (bornes réelles) et un bloc stéréo valide accepté ; refus de bloc = session fermée.
+#[test]
+fn given_mono_to_stereo_switch_when_a_block_overflows_the_ring_then_it_is_refused() {
+    let mut s = streaming_audio_session_with(1);
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
+    assert_eq!(s.receive(&reply(2)), Ok(Verdict::Deliver));
+    // Valide en mono (4 octets par trame) mais hors tampon en stéréo.
+    let (offset, frames) = (64 * 1024 - 960 * 4, 960);
+    let block = Message::AudioBlockReady { epoch: 1, offset_bytes: offset, frames, pts_us: 0 };
+    assert!(matches!(s.receive(&block), Err(IpcError::InvalidField("audio_block"))));
+    let mut s = streaming_audio_session_with(1);
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
+    s.receive(&reply(2)).unwrap();
+    let (offset, frames) = last_block(2, 960);
+    let ok = Message::AudioBlockReady { epoch: 1, offset_bytes: offset, frames, pts_us: 0 };
+    assert_eq!(s.receive(&ok), Ok(Verdict::Deliver));
+}
+
+/// GIVEN une lecture stéréo WHEN la bascule passe en mono THEN un bloc mono valide près de la fin du tampon est accepté,
+/// et le bloc stéréo encore en vol se libère avec son propre format pendant et après la bascule.
+#[test]
+fn given_stereo_to_mono_switch_when_blocks_are_in_flight_then_each_block_keeps_its_own_format() {
+    let mut s = streaming_audio_session_with(2);
+    let (old_offset, old_frames) = last_block(2, 960);
+    let old = Message::AudioBlockReady { epoch: 1, offset_bytes: old_offset, frames: old_frames, pts_us: 0 };
+    assert_eq!(s.receive(&old), Ok(Verdict::Deliver));
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
+    assert_eq!(s.receive(&reply(1)), Ok(Verdict::Deliver));
+    // Bloc mono valide près de la fin du tampon : accepté (il serait refusé avec l'ancien nombre de canaux).
+    let mono = Message::AudioBlockReady { epoch: 1, offset_bytes: 64 * 1024 - 1500 * 4, frames: 1500, pts_us: 20_000 };
+    assert_eq!(s.receive(&mono), Ok(Verdict::Deliver));
+    // Libérations : l'ancien bloc stéréo (format d'origine) puis le bloc mono.
+    s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: old_offset, frames: old_frames })
+        .expect("ancien bloc");
+    s.send(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 64 * 1024 - 1500 * 4, frames: 1500 })
+        .expect("bloc mono");
+    assert_eq!(s.audio_pending_count(), 0);
+}
+
+/// GIVEN une réponse de refus WHEN elle arrive THEN le format du tampon ne change pas.
+#[test]
+fn given_a_refused_selection_when_the_reply_arrives_then_the_block_format_is_unchanged() {
+    let mut s = streaming_audio_session_with(2);
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
+    let refused = Message::AudioTrackReply {
+        epoch: 1,
+        track_id: 3,
+        code: Some(ErrorCode::UnsupportedAudio),
+        sample_rate: 0,
+        channels: 0,
+    };
+    assert_eq!(s.receive(&refused), Ok(Verdict::Deliver));
+    let mono_only_fits =
+        Message::AudioBlockReady { epoch: 1, offset_bytes: 64 * 1024 - 960 * 4, frames: 960, pts_us: 0 };
+    assert!(matches!(s.receive(&mono_only_fits), Err(IpcError::InvalidField("audio_block"))));
 }
 
 #[test]
@@ -198,4 +273,24 @@ fn given_select_before_the_ring_init_or_with_a_future_epoch_when_sent_then_refus
 fn given_open_audio_twice_when_sent_then_second_is_out_of_sequence() {
     let mut s = streaming_audio_session();
     assert!(s.send(&Message::OpenAudio { epoch: 2, file_handle: 0x10, start_us: 0, track_id: 2 }).is_err());
+}
+
+/// Hostile : deux pistes d'un même identifiant non nul rendent la sonde invalide ; zéro (inconnu) peut se répéter ;
+/// `forget_duplicate_track_ids` remet à zéro toutes les pistes en doublon.
+#[test]
+fn given_duplicate_track_ids_when_validated_then_refused_and_forgettable() {
+    let probe = |ids: [u32; 3]| ProbeInfo {
+        container: Container::Mkv,
+        duration_ms: 1,
+        video: None,
+        tracks: ids.iter().map(|&id| audio_track(id)).collect(),
+        chapters: Vec::new(),
+    };
+    assert!(Message::Probe(probe([2, 3, 2])).validate().is_err());
+    assert!(Message::Probe(probe([0, 0, 5])).validate().is_ok());
+    let mut p = probe([2, 3, 2]);
+    utsushi_ipc::forget_duplicate_track_ids(&mut p.tracks);
+    let ids: Vec<u32> = p.tracks.iter().map(|t| t.track_id).collect();
+    assert_eq!(ids, [0, 3, 0]);
+    assert!(Message::Probe(p).validate().is_ok());
 }

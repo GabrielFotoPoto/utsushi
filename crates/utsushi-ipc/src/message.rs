@@ -527,6 +527,17 @@ impl Message {
     }
 }
 
+/// Remet à `0` (inconnu) tout identifiant de piste non nul porté par plusieurs pistes (fichier abîmé ou hostile) : la
+/// sonde reste valide, aucune de ces pistes n'est désignable.
+pub fn forget_duplicate_track_ids(tracks: &mut [TrackInfo]) {
+    let ids: Vec<u32> = tracks.iter().map(|t| t.track_id).collect();
+    for track in tracks.iter_mut() {
+        if track.track_id != 0 && ids.iter().filter(|&&id| id == track.track_id).count() > 1 {
+            track.track_id = 0;
+        }
+    }
+}
+
 fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
     check(p.duration_ms <= MAX_DURATION_MS, "duration_ms")?;
     if let Some(video) = &p.video {
@@ -535,6 +546,10 @@ fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
         check(video.sar.is_none_or(|sar| sar.is_valid()), "sar")?;
     }
     check(p.tracks.len() <= usize::from(MAX_TRACKS), "tracks")?;
+    // Un identifiant de piste désigne une seule piste : un doublon non nul rendrait la sélection ambiguë.
+    for (i, t) in p.tracks.iter().enumerate() {
+        check(t.track_id == 0 || p.tracks[..i].iter().all(|other| other.track_id != t.track_id), "track_id")?;
+    }
     for t in &p.tracks {
         check(t.language.is_none_or(is_language), "language")?;
         check(t.channels <= MAX_AUDIO_CHANNELS, "channels")?;

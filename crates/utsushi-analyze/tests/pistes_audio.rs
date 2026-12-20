@@ -416,7 +416,7 @@ fn given_une_piste_audio_sans_canaux_ni_frequence_when_on_sonde_then_inconnu() {
 }
 
 /// P1. GIVEN deux pistes audio (FR défaut, EN non défaut) derrière la vidéo WHEN on sonde THEN l'ordre du fichier
-/// est conservé et l'indice d'une piste dans `tracks` reste celui que le principal enverra à `SelectAudioTrack`.
+/// est conservé ; la piste se désigne par son `track_id` (le `TrackNumber`), plus par son rang dans `tracks`.
 #[test]
 fn given_deux_pistes_audio_when_on_sonde_then_l_ordre_du_fichier_est_conserve() {
     let anglais = SynthAudioTrack {
@@ -480,4 +480,26 @@ fn given_des_tracknumber_mkv_when_on_sonde_then_track_id_est_le_numero_de_piste(
     let info = sonde_mkv(&[a, b, c]);
     let ids: Vec<u32> = info.tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.track_id).collect();
     assert_eq!(ids, [2, 5, 0]);
+}
+
+/// GIVEN deux pistes MP4 ou MKV de même identifiant WHEN on sonde THEN les deux passent à 0 (inconnu), sans erreur,
+/// et la sonde reste valide pour le principal.
+#[test]
+fn given_des_identifiants_de_piste_en_double_when_on_sonde_then_ils_sont_oublies_sans_erreur() {
+    let stsd = stsd_audio_with(b"mp4a", 0, 2, 48_000);
+    let (a, b, c) = (tkhd_with_track_id(0, 7), tkhd_with_track_id(0, 7), tkhd_with_track_id(0, 9));
+    let info = sonde_mp4(&[
+        &piste_son(Some(&a), None, Some(&stsd)),
+        &piste_son(Some(&b), None, Some(&stsd)),
+        &piste_son(Some(&c), None, Some(&stsd)),
+    ]);
+    let ids: Vec<u32> = info.tracks.iter().map(|t| t.track_id).collect();
+    assert_eq!(ids, [0, 0, 9]);
+    let mut x = audio_mkv();
+    x.track_num = 4;
+    let mut y = audio_mkv();
+    y.track_num = 4;
+    let info = sonde_mkv(&[x, y]);
+    let ids: Vec<u32> = info.tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.track_id).collect();
+    assert_eq!(ids, [0, 0]);
 }

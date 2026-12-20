@@ -154,11 +154,7 @@ impl AudioDecoderSession {
             .map_err(|e| map_probe_error(&e))?;
 
         let track = match wanted_track {
-            Some(id) => format
-                .tracks()
-                .iter()
-                .find(|t| t.id == id && t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
-                .ok_or(ErrorCode::UnsupportedAudio)?,
+            Some(id) => audio_track_by_id(format.as_ref(), id).ok_or(ErrorCode::UnsupportedAudio)?,
             None => format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?,
         };
         let track_id = track.id;
@@ -236,13 +232,17 @@ impl AudioDecoderSession {
             return Err(ErrorCode::UnsupportedAudio);
         }
         let format = self.format.as_ref().ok_or(ErrorCode::CorruptMedia)?;
-        let track = format.tracks().iter().find(|t| t.id == track_id).ok_or(ErrorCode::UnsupportedAudio)?;
+        let track = audio_track_by_id(format.as_ref(), track_id).ok_or(ErrorCode::UnsupportedAudio)?;
         build_backend(track)?;
         let position_us = self.position_us();
         let original = self.reopen.as_ref().ok_or(ErrorCode::NotSupported)?;
         let mut file = original.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
         let reopen = file.try_clone().ok();
+        // Libère l'ancien démultiplexeur avant d'en ouvrir un autre : deux lecteurs ne coexistent jamais sous le
+        // plafond mémoire du fils (32 Mio). Un échec le rétablit ci-dessous.
+        self.format = None;
+        self.pending.clear();
         match Self::open_source(Box::new(file), Hint::new(), position_us, reopen, Some(track_id)) {
             Ok(fresh) => {
                 *self = fresh;
@@ -335,7 +335,7 @@ impl AudioDecoderSession {
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
             .map_err(|e| map_probe_error(&e))?;
-        let track = format.tracks().iter().find(|t| t.id == self.track_id).ok_or(ErrorCode::CorruptMedia)?;
+        let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
         Ok(())
@@ -626,6 +626,11 @@ pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
     }
     let aot = asc[0] >> 3;
     aot == 5 || aot == 29
+}
+
+/// Piste audio d'identifiant `id` : une piste vidéo ou sans paramètres audio ne compte jamais.
+fn audio_track_by_id(format: &dyn FormatReader, id: u32) -> Option<&symphonia::core::formats::Track> {
+    format.tracks().iter().find(|t| t.id == id && t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
 }
 
 /// Codec Symphonia vers le codec de la règle partagée ; les familles PCM et autres passent par `Pcm` (le décodeur
