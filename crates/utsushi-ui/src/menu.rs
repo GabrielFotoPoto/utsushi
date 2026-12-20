@@ -8,6 +8,34 @@
 use crate::actions::{ActionId, ActionTable};
 use crate::playlist::PlaylistState;
 
+/// Longueur maximale (en caractères) d'un intitulé de piste montré à l'écran.
+pub const MAX_LABEL_CHARS: usize = 40;
+
+/// Caractère invisible ou de sens d'écriture, interdit dans un intitulé (même ensemble que `Title`).
+pub fn is_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Intitulé affichable d'une piste : sans caractère de contrôle ni invisible, tronqué à `MAX_LABEL_CHARS` avec « ... ».
+/// Appelée par le moteur et par le menu : l'affichage ne fait confiance à personne en amont.
+pub fn display_label(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| !c.is_control() && !is_invisible_char(*c)).collect();
+    if clean.chars().count() > MAX_LABEL_CHARS {
+        let kept: String = clean.chars().take(MAX_LABEL_CHARS - 3).collect();
+        format!("{kept}...")
+    } else {
+        clean
+    }
+}
+
 /// Les entrées d'action du premier niveau, dans l'ordre d'affichage.
 const ENTRIES: [ActionId; 3] = [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist];
 
@@ -218,7 +246,7 @@ impl ContextMenu {
         let reason = entry.reason.or(entry.track_id.is_none().then_some(AudioReason::Unknown));
         MenuItem {
             target: MenuTarget::AudioTrack(entry.track_id.unwrap_or(0)),
-            label: entry.label,
+            label: display_label(&entry.label),
             shortcut: String::new(),
             checked: entry.active,
             unavailable: reason.is_some(),

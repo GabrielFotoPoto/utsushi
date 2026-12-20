@@ -3395,6 +3395,14 @@ mod son_s3_tests {
         assert!(track_events(&events).is_empty());
         assert_eq!(play.audio_tracks.active(), Some(0));
         assert!(!play.audio_tracks.entries()[2].readable);
+        // Le menu est republié : la piste refusée y porte la raison « refusée », la piste jouée reste cochée.
+        let published = events.lock().expect("events").iter().rev().find_map(|e| match e {
+            Event::AudioTracks { entries, .. } => Some(entries.clone()),
+            _ => None,
+        });
+        let entries = published.expect("pistes republiées au refus");
+        assert_eq!(entries[2].reason, Some(utsushi_ui::menu::AudioReason::Refused));
+        assert!(entries[0].active && !entries[2].active);
         play.request_next_audio_track(&sink, 1);
         assert_eq!(track_events(&events), [Event::AudioTrackSingle { serial: 1 }], "plus aucune autre piste");
     }

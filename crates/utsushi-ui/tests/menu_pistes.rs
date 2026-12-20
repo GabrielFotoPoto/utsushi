@@ -136,14 +136,66 @@ fn given_a_track_without_container_id_when_enter_then_nothing_is_selected() {
     assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay);
 }
 
-/// 4.5 Hostile : un intitulé de 64 octets venu du moteur est montré tel quel (texte brut), jamais interprété.
+/// 4.5 Hostile : le menu est une frontière d'affichage : un intitulé venu du moteur est assaini de nouveau (contrôles,
+/// sens d'écriture, caractères invisibles) et tronqué à 40 caractères avec « ... ».
 #[test]
-fn given_a_hostile_label_when_listed_then_it_is_kept_as_plain_text() {
-    let menu = menu_with(vec![entry(1, "{\\rtf \u{202E}%s}", true)]);
-    let mut menu = menu;
+fn given_a_hostile_label_when_listed_then_it_is_sanitized_and_truncated() {
+    let hostile = format!("\u{202E}{}\u{7}\u{200B}\u{FEFF}{}", "a".repeat(30), "b".repeat(30));
+    let mut menu = menu_with(vec![entry(1, &hostile, true), entry(2, "{\\rtf %s}\u{2067}x", false)]);
     menu.on_key(MenuPress::Last);
     menu.on_key(MenuPress::Right);
-    assert_eq!(menu.items()[0].label, "{\\rtf \u{202E}%s}");
+    let label = &menu.items()[0].label;
+    assert_eq!(label.chars().count(), 40, "{label}");
+    assert!(label.ends_with("..."), "{label}");
+    assert!(!label.chars().any(|c| c.is_control() || utsushi_ui::menu::is_invisible_char(c)), "{label:?}");
+    assert_eq!(menu.items()[1].label, "{\\rtf %s}x", "texte brut conservé, caractères de sens d'écriture retirés");
+}
+
+/// Un menu à une seule piste : « Audio » existe, le sous-menu a une ligne (la piste jouée, cochée), Bas et Haut
+/// restent sur elle, Entrée ferme sans rien demander.
+#[test]
+fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_enter_closes() {
+    let mut menu = menu_with(vec![entry(7, "fra - Seule", true)]);
+    menu.on_key(MenuPress::Last);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert_eq!(menu.items().len(), 1);
+    assert!(menu.items()[0].checked);
+    assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(0));
+    assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(0));
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Close);
+}
+
+/// Chaque raison d'une piste non activable (codec, disposition, fréquence, refusée, non désignable) est portée par la
+/// ligne avec son détail, a un identifiant distinct et un texte dans la fenêtre (affiché et annoncé).
+#[test]
+fn given_every_reason_when_listed_then_the_row_carries_it_and_the_window_has_a_text_for_it() {
+    let reasons = [
+        (AudioReason::Codec, "codec"),
+        (AudioReason::Layout, "layout"),
+        (AudioReason::Rate, "rate"),
+        (AudioReason::Refused, "refused"),
+        (AudioReason::Unknown, "unknown"),
+    ];
+    let texts = include_str!("../ui/texts.slint");
+    let menu_slint = include_str!("../ui/menu.slint");
+    for (reason, id) in reasons {
+        assert_eq!(reason.id(), id);
+        let mut menu = menu_with(vec![entry(1, "a", true), unreadable(2, "b", reason, "Opus")]);
+        menu.on_key(MenuPress::Last);
+        menu.on_key(MenuPress::Right);
+        let row = &menu.items()[1];
+        assert!(row.unavailable, "{id}");
+        assert_eq!((row.reason, row.detail.as_str()), (Some(reason), "Opus"));
+        if reason != AudioReason::Unknown {
+            assert!(texts.contains(&format!("reason == \"{id}\"")), "pas de texte pour la raison {id}");
+        }
+    }
+    // La raison est écrite sous la ligne et ajoutée au libellé d'accessibilité (annoncée).
+    assert!(menu_slint.contains("note-of(row)"));
+    assert!(
+        menu_slint
+            .contains("accessible-label: root.text-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
+    );
 }
 
 /// Revue #236 (C29) : le `Debug` du menu et de ses pistes ne recopie jamais un intitulé de piste.

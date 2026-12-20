@@ -180,6 +180,8 @@ fn given_the_keys_of_the_menu_when_reduced_then_each_maps_to_its_press_and_the_r
     let key = |code| MenuPress::from_input(Input::key(code));
     assert_eq!(key(KeyCode::Up), MenuPress::Up);
     assert_eq!(key(KeyCode::Down), MenuPress::Down);
+    assert_eq!(key(KeyCode::Left), MenuPress::Left);
+    assert_eq!(key(KeyCode::Right), MenuPress::Right);
     assert_eq!(key(KeyCode::Home), MenuPress::First);
     assert_eq!(key(KeyCode::End), MenuPress::Last);
     assert_eq!(key(KeyCode::Enter), MenuPress::Activate);
@@ -192,4 +194,9 @@ fn given_the_keys_of_the_menu_when_reduced_then_each_maps_to_its_press_and_the_r
     );
     assert_eq!(key(KeyCode::Char('m')), MenuPress::Other, "M ne coupe pas le son pendant que le menu a le clavier");
     assert_eq!(MenuPress::from_input(Input::Key(KeyCode::Enter, Modifiers::CTRL)), MenuPress::Other);
+    assert_eq!(
+        MenuPress::from_input(Input::Key(KeyCode::Right, Modifiers::CTRL)),
+        MenuPress::Other,
+        "Ctrl+Droite (image suivante) ne navigue pas dans le menu"
+    );
 }

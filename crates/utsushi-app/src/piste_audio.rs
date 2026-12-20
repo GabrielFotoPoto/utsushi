@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use utsushi_ipc::{Codec, Readability, TrackInfo, TrackKind, Unreadable, audio_readability};
 use utsushi_ui::ErrorKind;
-use utsushi_ui::menu::{AudioMenuEntry, AudioReason};
+use utsushi_ui::menu::{AudioMenuEntry, AudioReason, display_label};
 
 /// Nombre maximal d'essais d'ouverture (la première piste comprise) : borne le coût d'un fichier piégé.
 pub const MAX_AUDIO_ATTEMPTS: usize = 4;
@@ -169,9 +169,6 @@ pub struct AudioTracks {
     active: Option<usize>,
 }
 
-/// Longueur maximale (en caractères) de l'intitulé montré à l'écran.
-const MAX_LABEL_CHARS: usize = 40;
-
 impl AudioTracks {
     pub fn from_probe(tracks: &[TrackInfo]) -> Self {
         let entries = tracks
@@ -282,26 +279,7 @@ fn audio_label(track: &TrackInfo) -> String {
         (None, false) => title,
         (None, true) => String::from("-"),
     };
-    let clean: String = raw.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
-    if clean.chars().count() > MAX_LABEL_CHARS {
-        let kept: String = clean.chars().take(MAX_LABEL_CHARS - 3).collect();
-        format!("{kept}...")
-    } else {
-        clean
-    }
-}
-
-fn is_bidi_control(c: char) -> bool {
-    // Même ensemble que `Title` (`is_forbidden_in_title`) : sens d'écriture, espaces de largeur nulle, séparateurs.
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    display_label(&raw)
 }
 
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
@@ -310,6 +288,7 @@ pub const SKIPPED_NOTICE: ErrorKind = ErrorKind::AudioTrackSkipped;
 #[cfg(test)]
 mod tests {
     use utsushi_ipc::{Codec, Title};
+    use utsushi_ui::menu::is_invisible_char;
 
     use super::*;
 
@@ -464,7 +443,7 @@ mod tests {
         let label = AudioTracks::from_probe(&[track]).entries()[0].label.clone();
         assert!(label.chars().count() <= 40, "{label}");
         assert!(label.ends_with("..."), "{label}");
-        assert!(!label.chars().any(|c| c.is_control() || is_bidi_control(c)), "{label:?}");
+        assert!(!label.chars().any(|c| c.is_control() || is_invisible_char(c)), "{label:?}");
         assert!(label.starts_with("fra - "), "{label}");
         // Sans langue ni titre : un tiret.
         let mut bare = audio(Codec::Flac, 2, true, 2);
@@ -482,7 +461,7 @@ mod tests {
         track.title = Title::sanitized(&noisy);
         let tracks = AudioTracks::from_probe(&[track]);
         let entry = &tracks.entries()[0];
-        assert!(!entry.label.chars().any(is_bidi_control), "{:?}", entry.label);
+        assert!(!entry.label.chars().any(is_invisible_char), "{:?}", entry.label);
         assert!(entry.label.starts_with('a') && entry.label.ends_with('i'));
         // Même un intitulé qui contiendrait ces caractères (hors `Title`) est nettoyé par la seconde barrière.
         let mut raw = audio(Codec::Flac, 2, true, 2);
