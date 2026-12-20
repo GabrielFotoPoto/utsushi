@@ -1172,6 +1172,15 @@ impl App {
                     return;
                 };
                 self.model.borrow_mut().started(started.duration_us);
+                let chapters = started
+                    .chapters
+                    .iter()
+                    .map(|c| utsushi_ui::Chapter {
+                        start_us: i64::try_from(c.start_ms).unwrap_or(i64::MAX).saturating_mul(1_000),
+                        title: c.title.as_str().to_owned(),
+                    })
+                    .collect();
+                self.model.borrow_mut().set_chapters(chapters);
                 if let Some(idx) = self.playlist_opening_index.get() {
                     self.model.borrow_mut().playlist_mut().mark_started(idx);
                     self.playlist_auto_advance.set(false);
@@ -2265,7 +2274,7 @@ impl App {
         if self.overlay.borrow().is_none() && !self.create_overlay(rect) {
             return;
         }
-        self.osd.borrow_mut().show(message, self.now());
+        self.osd.borrow_mut().show(message.clone(), self.now());
         let ready = self.overlay.borrow().as_ref().is_some_and(|overlay| {
             overlay.set_message(Some(message));
             overlay.place(rect, true)
@@ -2525,6 +2534,7 @@ mod tests {
             aspect: (16, 9),
             matrix,
             matrix_guessed: guessed,
+            chapters: Vec::new(),
         }
     }
 

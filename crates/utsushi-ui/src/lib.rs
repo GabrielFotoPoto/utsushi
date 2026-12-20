@@ -26,7 +26,9 @@ pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, 
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
-pub use model::{Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status};
+pub use model::{
+    CHAPTER_PREV_THRESHOLD_US, Chapter, Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status,
+};
 pub use playlist::{
     MAX_CONSECUTIVE_FAILURES, MAX_DISPLAY_NAME_CHARS, MAX_PLAYLIST_ENTRIES, PlaylistEntry, PlaylistState,
     PlaylistWindow, PlaylistWindowRow, WINDOW_HALF_SPAN, sanitize_display_name,
