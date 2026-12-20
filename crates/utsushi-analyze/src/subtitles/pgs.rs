@@ -31,6 +31,8 @@ pub const MAX_COMPOSITION_OBJECTS: usize = 8;
 pub const MAX_EPOCH_OBJECTS: usize = 64;
 /// Nombre maximal de palettes stockees simultanement dans une epoque.
 pub const MAX_EPOCH_PALETTES: usize = 8;
+/// Nombre maximal d'images par `ImageCue` (section 4.3 : 16 images simultanees).
+pub const MAX_IMAGES_PER_CUE: usize = 16;
 /// Nombre maximal de cues d'images produites sur un flux.
 pub const MAX_IMAGE_CUES: usize = 50_000;
 /// Duree maximale d'une cue d'image (1 heure, comme le texte).
@@ -88,6 +90,127 @@ impl fmt::Display for PgsError {
 
 impl std::error::Error for PgsError {}
 
+/// Erreur typee de validation d'une image de sous-titre ou d'une `ImageCue` (plafonds section 4.3).
+///
+/// Prefigure les controles a porter dans `subtitles/image.rs::validate` des la fusion de ST.1 (#251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageValidationError {
+    /// Largeur ou hauteur nulle (image ou canevas).
+    ZeroDimension,
+    /// Depassement arithmetique `u32` (produit `largeur * hauteur` ou borne `x + largeur` / `y + hauteur`).
+    DimensionOverflow,
+    /// Cote d'image superieur a [`MAX_IMAGE_DIM`] (4 096 px).
+    DimensionTooLarge,
+    /// Aire d'image superieure a [`MAX_IMAGE_PIXELS`] (4 megapixels).
+    AreaTooLarge,
+    /// Canevas hors bornes (cote > 4 096 ou aire > 4 Mpx) ou rectangle hors du canevas.
+    CanvasOutOfBounds,
+    /// Palette vide.
+    EmptyPalette,
+    /// Palette de plus de [`MAX_PALETTE_ENTRIES`] (256) entrees.
+    PaletteTooLarge,
+    /// Entree de palette RGBA non premultipliee (`r > a || g > a || b > a`).
+    NonPremultipliedColor,
+    /// Nombre d'octets de pixels different de `width * height`.
+    PixelCountMismatch,
+    /// Pixel referencant un index hors de la palette.
+    PaletteIndexOutOfBounds,
+    /// Nombre d'images dans une `ImageCue` superieur a [`MAX_IMAGES_PER_CUE`] (16).
+    TooManyImages,
+    /// Fin anterieure ou egale au debut (`start_ms >= end_ms`).
+    InvalidTimingOrder,
+    /// Horodatage au-dela de [`MAX_TIME_MS`] (7 jours).
+    TimestampOutOfRange,
+    /// Duree superieure a [`MAX_CUE_DURATION_MS`] (1 heure).
+    CueTooLong,
+}
+
+impl fmt::Display for ImageValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::ZeroDimension => "dimension d'image ou de canevas nulle",
+            Self::DimensionOverflow => "depassement arithmetique sur les dimensions de l'image",
+            Self::DimensionTooLarge => "cote d'image superieur au plafond autorise",
+            Self::AreaTooLarge => "aire d'image superieure au plafond autorise",
+            Self::CanvasOutOfBounds => "canevas hors bornes ou rectangle hors du canevas",
+            Self::EmptyPalette => "palette d'image vide",
+            Self::PaletteTooLarge => "palette d'image superieure au plafond autorise",
+            Self::NonPremultipliedColor => "couleur de palette non premultipliee",
+            Self::PixelCountMismatch => "nombre de pixels incoherent avec les dimensions",
+            Self::PaletteIndexOutOfBounds => "index de palette hors bornes",
+            Self::TooManyImages => "nombre d'images par cue superieur au plafond autorise",
+            Self::InvalidTimingOrder => "la fin d'une cue image doit etre posterieure a son debut",
+            Self::TimestampOutOfRange => "horodatage de cue image hors bornes",
+            Self::CueTooLong => "duree de cue image superieure au plafond autorise",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for ImageValidationError {}
+
+/// Valide les dimensions et l'inclusion dans le canevas sur des coordonnees `u32` (section 4.3).
+/// Classe explicitement tout depassement arithmetique `u32` dans [`ImageValidationError::DimensionOverflow`].
+pub fn validate_image_dimensions_u32(
+    width: u32,
+    height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    x: u32,
+    y: u32,
+) -> Result<usize, ImageValidationError> {
+    if width == 0 || height == 0 || canvas_width == 0 || canvas_height == 0 {
+        return Err(ImageValidationError::ZeroDimension);
+    }
+    let area = width.checked_mul(height).ok_or(ImageValidationError::DimensionOverflow)?;
+    let canvas_area = canvas_width.checked_mul(canvas_height).ok_or(ImageValidationError::DimensionOverflow)?;
+    let end_x = x.checked_add(width).ok_or(ImageValidationError::DimensionOverflow)?;
+    let end_y = y.checked_add(height).ok_or(ImageValidationError::DimensionOverflow)?;
+
+    let max_dim = u32::from(MAX_IMAGE_DIM);
+    if width > max_dim || height > max_dim {
+        return Err(ImageValidationError::DimensionTooLarge);
+    }
+    let area_usize = usize::try_from(area).map_err(|_| ImageValidationError::DimensionOverflow)?;
+    if area_usize > MAX_IMAGE_PIXELS {
+        return Err(ImageValidationError::AreaTooLarge);
+    }
+    let canvas_area_usize = usize::try_from(canvas_area).map_err(|_| ImageValidationError::DimensionOverflow)?;
+    if canvas_width > max_dim
+        || canvas_height > max_dim
+        || canvas_area_usize > MAX_IMAGE_PIXELS
+        || end_x > canvas_width
+        || end_y > canvas_height
+    {
+        return Err(ImageValidationError::CanvasOutOfBounds);
+    }
+    Ok(area_usize)
+}
+
+/// Valide une `ImageCue` multi-images (minutage, duree, nombre d'images <= [`MAX_IMAGES_PER_CUE`], et chaque image).
+pub fn validate_image_cue_images(
+    start_ms: u64,
+    end_ms: u64,
+    images: &[SubtitleImageCue],
+) -> Result<(), ImageValidationError> {
+    if start_ms >= end_ms {
+        return Err(ImageValidationError::InvalidTimingOrder);
+    }
+    if start_ms > MAX_TIME_MS || end_ms > MAX_TIME_MS {
+        return Err(ImageValidationError::TimestampOutOfRange);
+    }
+    if end_ms - start_ms > MAX_CUE_DURATION_MS {
+        return Err(ImageValidationError::CueTooLong);
+    }
+    if images.len() > MAX_IMAGES_PER_CUE {
+        return Err(ImageValidationError::TooManyImages);
+    }
+    for img in images {
+        img.validate()?;
+    }
+    Ok(())
+}
+
 /// Image de sous-titre a palette 8 bits indexee, minutage en millisecondes.
 ///
 /// Type local minimal en attendant le socle commun `subtitles/image.rs` (lot ST.1).
@@ -113,6 +236,47 @@ pub struct SubtitleImageCue {
     pub palette: Vec<[u8; 4]>,
     /// Pixels indexes (exactement `width as usize * height as usize` octets, chaque octet `< palette.len()`).
     pub pixels: Vec<u8>,
+}
+
+impl SubtitleImageCue {
+    /// Valide les plafonds de la section 4.3 sur cette cue image.
+    pub fn validate(&self) -> Result<(), ImageValidationError> {
+        if self.start_ms >= self.end_ms {
+            return Err(ImageValidationError::InvalidTimingOrder);
+        }
+        if self.start_ms > MAX_TIME_MS || self.end_ms > MAX_TIME_MS {
+            return Err(ImageValidationError::TimestampOutOfRange);
+        }
+        if self.end_ms - self.start_ms > MAX_CUE_DURATION_MS {
+            return Err(ImageValidationError::CueTooLong);
+        }
+        let expected_pixels = validate_image_dimensions_u32(
+            u32::from(self.width),
+            u32::from(self.height),
+            u32::from(self.canvas_width),
+            u32::from(self.canvas_height),
+            u32::from(self.x),
+            u32::from(self.y),
+        )?;
+        if self.palette.is_empty() {
+            return Err(ImageValidationError::EmptyPalette);
+        }
+        if self.palette.len() > MAX_PALETTE_ENTRIES {
+            return Err(ImageValidationError::PaletteTooLarge);
+        }
+        for &[r, g, b, a] in &self.palette {
+            if r > a || g > a || b > a {
+                return Err(ImageValidationError::NonPremultipliedColor);
+            }
+        }
+        if self.pixels.len() != expected_pixels {
+            return Err(ImageValidationError::PixelCountMismatch);
+        }
+        if self.pixels.iter().any(|&px| usize::from(px) >= self.palette.len()) {
+            return Err(ImageValidationError::PaletteIndexOutOfBounds);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for SubtitleImageCue {

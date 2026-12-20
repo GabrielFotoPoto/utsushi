@@ -19,9 +19,7 @@ use utsushi_analyze::corpus_mkv::{
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
-use utsushi_analyze::subtitles::pgs::{
-    MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PALETTE_ENTRIES, PgsDecoder, parse_pgs_sup,
-};
+use utsushi_analyze::subtitles::pgs::{MAX_IMAGE_CUES, PgsDecoder, parse_pgs_sup};
 use utsushi_analyze::subtitles::srt::{
     MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS, parse_srt,
 };
@@ -593,42 +591,7 @@ fn check_pgs_cues(cues: &[utsushi_analyze::subtitles::pgs::SubtitleImageCue]) ->
         return Err("nombre de cues PGS accepte hors bornes".to_owned());
     }
     for cue in cues {
-        if cue.start_ms >= cue.end_ms || cue.end_ms > MAX_TIME_MS || cue.end_ms - cue.start_ms > MAX_CUE_DURATION_MS {
-            return Err("minutage PGS accepte hors bornes".to_owned());
-        }
-        if cue.width == 0
-            || cue.height == 0
-            || cue.width > MAX_IMAGE_DIM
-            || cue.height > MAX_IMAGE_DIM
-            || cue.canvas_width == 0
-            || cue.canvas_height == 0
-            || cue.canvas_width > MAX_IMAGE_DIM
-            || cue.canvas_height > MAX_IMAGE_DIM
-        {
-            return Err("dimensions PGS acceptees hors bornes".to_owned());
-        }
-        if usize::from(cue.width) * usize::from(cue.height) > MAX_IMAGE_PIXELS {
-            return Err("aire d'image PGS acceptee hors bornes".to_owned());
-        }
-        if cue.x.checked_add(cue.width).is_none_or(|end| end > cue.canvas_width)
-            || cue.y.checked_add(cue.height).is_none_or(|end| end > cue.canvas_height)
-        {
-            return Err("position d'image PGS hors canevas".to_owned());
-        }
-        if cue.palette.is_empty() || cue.palette.len() > MAX_PALETTE_ENTRIES {
-            return Err("taille de palette PGS hors bornes".to_owned());
-        }
-        if cue.pixels.len() != usize::from(cue.width) * usize::from(cue.height) {
-            return Err("taille du tampon de pixels PGS incoherente".to_owned());
-        }
-        for &[r, g, b, a] in &cue.palette {
-            if r > a || g > a || b > a {
-                return Err("entree de palette PGS non premultipliee".to_owned());
-            }
-        }
-        if cue.pixels.iter().any(|&px| usize::from(px) >= cue.palette.len()) {
-            return Err("pixel PGS referencant un index hors palette".to_owned());
-        }
+        cue.validate().map_err(|e| format!("invariant PGS viole : {e}"))?;
     }
     Ok(())
 }

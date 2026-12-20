@@ -3,8 +3,10 @@
 //! Toutes les donnees de ce fichier sont 100 % synthetiques (`ZZ-TEST-pgs`).
 
 use utsushi_analyze::subtitles::pgs::{
-    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PGS_BLOCK_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS,
-    SEG_WDS, parse_pgs_sup, ycbcr_to_rgba_premultiplied,
+    ImageValidationError, MAX_CUE_DURATION_MS, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE,
+    MAX_PGS_BLOCK_BYTES, MAX_TIME_MS, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS, SEG_WDS,
+    SubtitleImageCue, parse_pgs_sup, validate_image_cue_images, validate_image_dimensions_u32,
+    ycbcr_to_rgba_premultiplied,
 };
 
 /// Empaquete un segment au format `.sup` (`"PG"` + PTS 90 kHz + DTS 0 + type + len + payload).
@@ -631,4 +633,158 @@ fn given_entete_sup_invalide_ou_tronque_then_erreur_typee_sans_fuite() {
     assert_eq!(parse_pgs_sup(b""), Ok(Vec::new()));
     let msg = PgsError::InvalidHeader.to_string();
     assert!(!msg.contains("NOT_A_PG_STREAM"));
+}
+
+// --- Validation des plafonds section 4.3 (porte d'entree image, complement ST.1/ST.5) ------------
+
+fn valid_image_cue() -> SubtitleImageCue {
+    SubtitleImageCue {
+        start_ms: 1_000,
+        end_ms: 3_000,
+        x: 10,
+        y: 20,
+        width: 4,
+        height: 2,
+        canvas_width: 1920,
+        canvas_height: 1080,
+        palette: vec![[0, 0, 0, 0], [255, 255, 255, 255]],
+        pixels: vec![1u8; 8],
+    }
+}
+
+#[test]
+fn given_dimensions_u32_en_depassement_when_validate_then_dimension_overflow_et_non_pixel_mismatch() {
+    // 100_000 * 100_000 deborde u32::MAX (4_294_967_295)
+    assert_eq!(
+        validate_image_dimensions_u32(100_000, 100_000, 1920, 1080, 0, 0),
+        Err(ImageValidationError::DimensionOverflow)
+    );
+    // x + width deborde u32::MAX
+    assert_eq!(
+        validate_image_dimensions_u32(10, 10, 1920, 1080, u32::MAX - 5, 0),
+        Err(ImageValidationError::DimensionOverflow)
+    );
+    // y + height deborde u32::MAX
+    assert_eq!(
+        validate_image_dimensions_u32(10, 10, 1920, 1080, 0, u32::MAX - 5),
+        Err(ImageValidationError::DimensionOverflow)
+    );
+    // canvas_width * canvas_height deborde u32::MAX
+    assert_eq!(
+        validate_image_dimensions_u32(10, 10, 100_000, 100_000, 0, 0),
+        Err(ImageValidationError::DimensionOverflow)
+    );
+}
+
+#[test]
+fn given_cote_image_depasse_4096_when_validate_then_dimension_too_large() {
+    assert_eq!(
+        validate_image_dimensions_u32(u32::from(MAX_IMAGE_DIM) + 1, 1, 4096, 1, 0, 0),
+        Err(ImageValidationError::DimensionTooLarge)
+    );
+    let mut cue = valid_image_cue();
+    cue.width = MAX_IMAGE_DIM + 1;
+    cue.height = 1;
+    cue.pixels = vec![1u8; usize::from(cue.width)];
+    assert_eq!(cue.validate(), Err(ImageValidationError::DimensionTooLarge));
+}
+
+#[test]
+fn given_aire_image_depasse_4_mpx_when_validate_then_area_too_large() {
+    // 2500 x 2000 = 5_000_000 > 4_000_000 alors que chaque cote <= 4096
+    assert_eq!(validate_image_dimensions_u32(2500, 2000, 2500, 2000, 0, 0), Err(ImageValidationError::AreaTooLarge));
+    let mut cue = valid_image_cue();
+    cue.width = 2500;
+    cue.height = 2000;
+    cue.canvas_width = 2500;
+    cue.canvas_height = 2000;
+    cue.x = 0;
+    cue.y = 0;
+    assert_eq!(cue.validate(), Err(ImageValidationError::AreaTooLarge));
+}
+
+#[test]
+fn given_canevas_hors_bornes_ou_rectangle_hors_canevas_when_validate_then_canvas_out_of_bounds() {
+    // Canevas cote > 4096
+    assert_eq!(
+        validate_image_dimensions_u32(10, 10, u32::from(MAX_IMAGE_DIM) + 1, 100, 0, 0),
+        Err(ImageValidationError::CanvasOutOfBounds)
+    );
+    // Canevas aire > 4 Mpx (3000 x 2000 = 6 Mpx)
+    assert_eq!(validate_image_dimensions_u32(10, 10, 3000, 2000, 0, 0), Err(ImageValidationError::CanvasOutOfBounds));
+    // Rectangle deborde a droite du canevas
+    let mut cue = valid_image_cue();
+    cue.x = 1918;
+    cue.width = 4; // 1918 + 4 = 1922 > 1920
+    assert_eq!(cue.validate(), Err(ImageValidationError::CanvasOutOfBounds));
+    // Rectangle deborde en bas du canevas
+    let mut cue_y = valid_image_cue();
+    cue_y.y = 1079;
+    cue_y.height = 2; // 1079 + 2 = 1081 > 1080
+    assert_eq!(cue_y.validate(), Err(ImageValidationError::CanvasOutOfBounds));
+}
+
+#[test]
+fn given_nombre_images_par_cue_depasse_16_when_validate_then_too_many_images() {
+    let images = vec![valid_image_cue(); MAX_IMAGES_PER_CUE + 1];
+    assert_eq!(validate_image_cue_images(1_000, 3_000, &images), Err(ImageValidationError::TooManyImages));
+    let ok_images = vec![valid_image_cue(); MAX_IMAGES_PER_CUE];
+    assert_eq!(validate_image_cue_images(1_000, 3_000, &ok_images), Ok(()));
+}
+
+#[test]
+fn given_minutage_ou_duree_image_cue_hors_bornes_when_validate_then_erreur_dediee() {
+    let img = valid_image_cue();
+    // start >= end
+    let mut bad_order = img.clone();
+    bad_order.start_ms = 5_000;
+    bad_order.end_ms = 5_000;
+    assert_eq!(bad_order.validate(), Err(ImageValidationError::InvalidTimingOrder));
+    assert_eq!(
+        validate_image_cue_images(5_000, 4_000, std::slice::from_ref(&img)),
+        Err(ImageValidationError::InvalidTimingOrder)
+    );
+
+    // Horodatage > 7 jours
+    let mut bad_range = img.clone();
+    bad_range.start_ms = MAX_TIME_MS;
+    bad_range.end_ms = MAX_TIME_MS + 1;
+    assert_eq!(bad_range.validate(), Err(ImageValidationError::TimestampOutOfRange));
+    assert_eq!(
+        validate_image_cue_images(MAX_TIME_MS, MAX_TIME_MS + 1, std::slice::from_ref(&img)),
+        Err(ImageValidationError::TimestampOutOfRange)
+    );
+
+    // Duree > 1 heure
+    let mut too_long = img.clone();
+    too_long.start_ms = 1_000;
+    too_long.end_ms = 1_000 + MAX_CUE_DURATION_MS + 1;
+    assert_eq!(too_long.validate(), Err(ImageValidationError::CueTooLong));
+    assert_eq!(
+        validate_image_cue_images(1_000, 1_000 + MAX_CUE_DURATION_MS + 1, std::slice::from_ref(&img)),
+        Err(ImageValidationError::CueTooLong)
+    );
+}
+
+#[test]
+fn given_pixels_ou_palette_invalides_when_validate_then_erreur_dediee() {
+    let mut bad_len = valid_image_cue();
+    bad_len.pixels.pop();
+    assert_eq!(bad_len.validate(), Err(ImageValidationError::PixelCountMismatch));
+
+    let mut empty_pal = valid_image_cue();
+    empty_pal.palette.clear();
+    assert_eq!(empty_pal.validate(), Err(ImageValidationError::EmptyPalette));
+
+    let mut huge_pal = valid_image_cue();
+    huge_pal.palette = vec![[0, 0, 0, 0]; 257];
+    assert_eq!(huge_pal.validate(), Err(ImageValidationError::PaletteTooLarge));
+
+    let mut non_premul = valid_image_cue();
+    non_premul.palette[1] = [200, 0, 0, 100];
+    assert_eq!(non_premul.validate(), Err(ImageValidationError::NonPremultipliedColor));
+
+    let mut bad_idx = valid_image_cue();
+    bad_idx.pixels[0] = 5;
+    assert_eq!(bad_idx.validate(), Err(ImageValidationError::PaletteIndexOutOfBounds));
 }
