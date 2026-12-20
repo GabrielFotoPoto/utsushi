@@ -52,6 +52,7 @@ use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
+use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard, from_probe};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
 use crate::sizing;
@@ -372,6 +373,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu_pending: Cell::new(None),
         pointer: Cell::new((0.0, 0.0)),
         menu_blurred_at: Cell::new(None),
+        properties: RefCell::new(None),
+        properties_unavailable: Cell::new(false),
+        last_probe: RefCell::new(None),
         osd_notice_hidden: Cell::new(false),
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
@@ -496,6 +500,8 @@ fn pause_for_test() {
     }
 }
 
+type LastProbe = (u32, Box<utsushi_ipc::ProbeInfo>, Option<u64>);
+
 struct App {
     main: MainWindow,
     main_hwnd: HWND,
@@ -518,6 +524,11 @@ struct App {
     pointer: Cell<(f64, f64)>,
     /// Quand le menu a perdu le premier plan : le clic qui l'a fait perdre ne doit rien déclencher (M0.6).
     menu_blurred_at: Cell<Option<Instant>>,
+    /// Fenêtre Propriétés (lot T2) : créée à la première ouverture, au-dessus de la vidéo DX12.
+    properties: RefCell<Option<PropertiesPopup>>,
+    properties_unavailable: Cell<bool>,
+    /// Dernière sonde reçue du moteur (`serial`, `ProbeInfo`, taille en octets), sans re-sonder le fichier.
+    last_probe: RefCell<Option<LastProbe>>,
     osd_notice_hidden: Cell<bool>,
     osd: RefCell<Osd>,
     osd_timer: Timer,
@@ -908,6 +919,7 @@ impl App {
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
                 Effect::OpenContextMenu => self.open_context_menu(),
+                Effect::OpenProperties => self.open_properties(),
             }
         }
         self.refresh();
@@ -1135,6 +1147,8 @@ impl App {
         sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
+        self.last_probe.borrow_mut().take();
+        self.refresh_properties();
         self.file_excluded.set(false);
         self.playlist_paths.borrow_mut().clear();
         self.playlist_opening_index.set(None);
@@ -1236,6 +1250,8 @@ impl App {
                 self.main.set_sandbox_repair_rollback("".into());
                 self.current.borrow_mut().take();
                 self.file.borrow_mut().closed();
+                self.last_probe.borrow_mut().take();
+                self.refresh_properties();
                 self.file_excluded.set(false);
                 self.opening.borrow_mut().clear();
                 // Un fichier en échec n'entraîne pas de plein écran (C42), ni pour l'ouverture suivante.
@@ -1249,6 +1265,10 @@ impl App {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.main.set_audio_notice_id(error.kind.id().into());
                 }
+            }
+            Event::Probed { serial, info, file_size } => {
+                *self.last_probe.borrow_mut() = Some((serial, info, file_size));
+                self.refresh_properties();
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
             Event::Bitrate(value) => {
@@ -1947,7 +1967,12 @@ impl App {
             self.menu_state.borrow_mut().take();
             self.menu_unavailable.set(true);
         }
-        bar_failed || overlay_failed || menu_failed
+        let properties_failed = self.properties.borrow().as_ref().is_some_and(PropertiesPopup::has_failed);
+        if properties_failed {
+            self.properties.borrow_mut().take();
+            self.properties_unavailable.set(true);
+        }
+        bar_failed || overlay_failed || menu_failed || properties_failed
     }
 
     fn bar_hwnd(&self) -> Option<HWND> {
@@ -2131,6 +2156,103 @@ impl App {
             if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                 app.menu_activate(usize::try_from(index).unwrap_or(0));
             }
+        });
+    }
+
+    fn current_properties(&self) -> Option<utsushi_ui::properties::FileProperties> {
+        let language = Language::resolve(language_of(self.data.borrow().preferences().language), system_language());
+        let guard = self.last_probe.borrow();
+        let (_, info, file_size) = guard.as_ref()?;
+        let path_owned = self.current.borrow().as_ref().map(|p| p.to_string_lossy().into_owned());
+        Some(from_probe(path_owned.as_deref(), *file_size, info, language))
+    }
+
+    fn refresh_properties(&self) {
+        let props = self.current_properties();
+        if let Some(popup) = self.properties.borrow().as_ref() {
+            popup.set_content(props.as_ref());
+        }
+    }
+
+    fn open_properties(&self) {
+        if self.properties_unavailable.get() {
+            return;
+        }
+        if self.properties.borrow().is_none() && !self.create_properties() {
+            return;
+        }
+        let props = self.current_properties();
+        let owner_rect = rect_of(self.main_hwnd);
+        let scale = self.main.window().scale_factor();
+        if let Some(popup) = self.properties.borrow().as_ref() {
+            popup.set_theme(&self.theme.borrow());
+            popup.set_content(props.as_ref());
+            popup.show_centered(owner_rect, scale);
+            popup.take_foreground();
+        }
+    }
+
+    fn close_properties(&self) {
+        if let Some(popup) = self.properties.borrow().as_ref() {
+            popup.hide();
+        }
+    }
+
+    fn copy_properties(&self) {
+        let language = Language::resolve(language_of(self.data.borrow().preferences().language), system_language());
+        let Some(props) = self.current_properties() else { return };
+        let text = props.format_clipboard_text(language);
+        let state = match copy_text_to_clipboard(self.main_hwnd, &text) {
+            Ok(()) => 1,
+            Err(_) => 2,
+        };
+        if let Some(popup) = self.properties.borrow().as_ref() {
+            popup.set_copy_state(state);
+        }
+    }
+
+    fn create_properties(&self) -> bool {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        match PropertiesPopup::create(self.main_hwnd, &self.theme.borrow()) {
+            Ok(popup) => {
+                self.wire_properties(&popup, weak);
+                *self.properties.borrow_mut() = Some(popup);
+                true
+            }
+            Err(_) => {
+                self.properties_unavailable.set(true);
+                false
+            }
+        }
+    }
+
+    fn wire_properties(&self, popup: &PropertiesPopup, weak: Option<Weak<App>>) {
+        let window = popup.window();
+        window.on_close_requested({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.close_properties();
+                }
+            }
+        });
+        window.on_copy_requested({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.copy_properties();
+                }
+            }
+        });
+        window.on_key_event(move |text, ctrl, alt, shift| {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return false };
+            let state = utsushi_ui::ContextState { properties_shown: true, ..utsushi_ui::ContextState::default() };
+            let Some(input) = input_from_slint(text.as_str(), Modifiers { ctrl, alt, shift }) else { return false };
+            if app.model.borrow().table().resolve(input, state) == Some(ActionId::CloseProperties) {
+                app.close_properties();
+                return true;
+            }
+            false
         });
     }
 

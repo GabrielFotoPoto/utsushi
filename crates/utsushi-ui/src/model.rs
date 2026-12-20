@@ -123,6 +123,8 @@ pub enum Effect {
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
     OpenContextMenu,
+    /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
+    OpenProperties,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -487,6 +489,7 @@ impl Model {
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
         ContextState {
+            properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
@@ -747,6 +750,8 @@ impl Model {
                 let index = self.playlist.focused_index();
                 self.pick_playlist_index(index)
             }
+            ActionId::Properties => vec![Effect::OpenProperties],
+            ActionId::CloseProperties => Vec::new(),
         }
     }
 
@@ -1495,6 +1500,7 @@ mod tests {
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
                 ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
                 ActionId::OpenContextMenu => assert_eq!(effects, [Effect::OpenContextMenu]),
+                ActionId::Properties => assert_eq!(effects, [Effect::OpenProperties]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
