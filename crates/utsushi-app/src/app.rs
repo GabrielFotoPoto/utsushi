@@ -27,6 +27,7 @@ use utsushi_ui::menu::{ContextMenu, MenuPress, MenuStep};
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
+use utsushi_ui::shortcuts::ShortcutsPress;
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
@@ -52,6 +53,7 @@ use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
 use crate::placement::{self, WindowState};
+use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
 use crate::sizing;
@@ -366,6 +368,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         overlay_unavailable: Cell::new(false),
         menu: RefCell::new(None),
         menu_unavailable: Cell::new(false),
+        shortcuts: RefCell::new(None),
+        shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         menu_anchor: Cell::new(None),
         menu_pending: Cell::new(None),
@@ -507,6 +511,9 @@ struct App {
     /// Le menu contextuel (M.0) : créé à la première ouverture, jamais recréé ; cache entre deux ouvertures.
     menu: RefCell<Option<MenuPopup>>,
     menu_unavailable: Cell<bool>,
+    /// Fenêtre flottante des raccourcis clavier : créée à la première ouverture, cachée entre deux ouvertures.
+    shortcuts: RefCell<Option<ShortcutsPopup>>,
+    shortcuts_unavailable: Cell<bool>,
     /// Le menu ouvert : son contenu et sa ligne sélectionnée (`None` : fermé).
     menu_state: RefCell<Option<ContextMenu>>,
     /// Où le clic droit en cours a eu lieu (écran, pixels physiques) ; `None` : au centre (touche Menu, Maj+F10).
@@ -907,6 +914,7 @@ impl App {
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
                 Effect::OpenContextMenu => self.open_context_menu(),
+                Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
             }
         }
         self.refresh();
@@ -1566,6 +1574,9 @@ impl App {
             if let Some(menu) = self.menu.borrow().as_ref() {
                 menu.set_theme(&theme);
             }
+            if let Some(shortcuts) = self.shortcuts.borrow().as_ref() {
+                shortcuts.set_theme(&theme);
+            }
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
@@ -1945,7 +1956,13 @@ impl App {
             self.menu_state.borrow_mut().take();
             self.menu_unavailable.set(true);
         }
-        bar_failed || overlay_failed || menu_failed
+        let shortcuts_failed = self.shortcuts.borrow().as_ref().is_some_and(ShortcutsPopup::has_failed);
+        if shortcuts_failed {
+            self.shortcuts.borrow_mut().take();
+            self.shortcuts_unavailable.set(true);
+            self.model.borrow_mut().close_shortcuts();
+        }
+        bar_failed || overlay_failed || menu_failed || shortcuts_failed
     }
 
     fn bar_hwnd(&self) -> Option<HWND> {
@@ -2216,6 +2233,108 @@ impl App {
         }
     }
 
+    // --- Fenêtre flottante « Raccourcis clavier » ---------------------------------------------------------------
+
+    fn set_shortcuts_open(&self, open: bool) {
+        if !open {
+            if let Some(popup) = self.shortcuts.borrow().as_ref() {
+                popup.hide();
+            }
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'agir dans ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            self.main.invoke_focus_window();
+            return;
+        }
+        if self.shortcuts_unavailable.get() {
+            self.model.borrow_mut().close_shortcuts();
+            return;
+        }
+        if self.shortcuts.borrow().is_none() && !self.create_shortcuts() {
+            self.model.borrow_mut().close_shortcuts();
+            return;
+        }
+        if self.place_shortcuts() {
+            if let Some(popup) = self.shortcuts.borrow().as_ref() {
+                popup.take_foreground();
+            }
+        } else {
+            self.settle_shortcuts(1);
+        }
+    }
+
+    fn create_shortcuts(&self) -> bool {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        let table = self.model.borrow().table().clone();
+        match ShortcutsPopup::create(self.main_hwnd, &self.theme.borrow(), &table) {
+            Ok(popup) => {
+                self.wire_shortcuts(&popup, weak);
+                *self.shortcuts.borrow_mut() = Some(popup);
+                true
+            }
+            Err(_) => {
+                self.shortcuts_unavailable.set(true);
+                false
+            }
+        }
+    }
+
+    fn wire_shortcuts(&self, popup: &ShortcutsPopup, weak: Option<Weak<App>>) {
+        let window = popup.window();
+        window.on_close_requested({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    let effects = app.model.borrow_mut().perform(ActionId::CloseShortcuts);
+                    app.apply(effects);
+                }
+            }
+        });
+        window.on_key_event(move |text, ctrl, alt, shift| {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return false };
+            let Some(input) = input_from_slint(text.as_str(), Modifiers { ctrl, alt, shift }) else { return false };
+            match ShortcutsPress::from_input(input) {
+                ShortcutsPress::Close => {
+                    let effects = app.model.borrow_mut().perform(ActionId::CloseShortcuts);
+                    app.apply(effects);
+                    true
+                }
+                ShortcutsPress::Other => false,
+            }
+        });
+    }
+
+    fn place_shortcuts(&self) -> bool {
+        let owner_rect = rect_of(self.main_hwnd);
+        let work = work_area_near(owner_rect).unwrap_or((
+            owner_rect.0,
+            owner_rect.1,
+            owner_rect.0.saturating_add(i32::try_from(owner_rect.2).unwrap_or(800)),
+            owner_rect.1.saturating_add(i32::try_from(owner_rect.3).unwrap_or(600)),
+        ));
+        let scale = self.main.window().scale_factor();
+        let rect = centered_rect(owner_rect, work, scale);
+        self.shortcuts.borrow().as_ref().is_some_and(|popup| popup.place(rect, true))
+    }
+
+    fn settle_shortcuts(&self, tries: u32) {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_millis(u64::from(tries.min(10))), move || {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return };
+            if !app.model.borrow().shortcuts_open() {
+                return;
+            }
+            let ready =
+                app.shortcuts.borrow().as_ref().is_some_and(|popup| popup.hwnd().is_some()) && app.place_shortcuts();
+            if ready {
+                if let Some(popup) = app.shortcuts.borrow().as_ref() {
+                    popup.take_foreground();
+                }
+            } else if tries < 200 {
+                app.settle_shortcuts(tries + 1);
+            }
+        });
+    }
+
     /// Le menu a perdu le premier plan (clic ailleurs, Alt+Tab) : il se ferme, et le clic gauche qui suit de près est avalé.
     fn menu_lost_foreground(&self) {
         if self.menu_state.borrow().is_some() {
@@ -2401,6 +2520,7 @@ impl App {
         self.overlay.borrow_mut().take();
         self.menu_state.borrow_mut().take();
         self.menu.borrow_mut().take();
+        self.shortcuts.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
             let _ = bar.hide();
         }

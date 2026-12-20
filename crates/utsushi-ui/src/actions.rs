@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::menu::MenuPress;
+use crate::shortcuts::ShortcutsPress;
 
 /// Les actions du lecteur. Un identifiant de plus ne se crée qu'ici (liste fermée de C39, plus `FocusBar`,
 /// nécessaire à C37 : la barre du plein écran doit être atteignable au clavier).
@@ -100,10 +101,14 @@ pub enum ActionId {
     PlaylistPlay,
     /// Ouvre le menu contextuel : clic droit, touche Menu, Maj+F10 (lot M.0).
     OpenContextMenu,
+    /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
+    Shortcuts,
+    /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
+    CloseShortcuts,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 53] = [
+    pub const ALL: [ActionId; 55] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -157,6 +162,8 @@ impl ActionId {
         ActionId::PlaylistLast,
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
+        ActionId::Shortcuts,
+        ActionId::CloseShortcuts,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -215,6 +222,8 @@ impl ActionId {
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
+            ActionId::Shortcuts => "shortcuts",
+            ActionId::CloseShortcuts => "close-shortcuts",
         }
     }
 
@@ -404,6 +413,8 @@ fn key_name(code: KeyCode) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Context {
     Always,
+    /// Le panneau « Raccourcis clavier » est ouvert : Échap et F1 le ferment en priorité.
+    ShortcutsShown,
     PreferencesShown,
     ErrorShown,
     /// La boîte « Aller à un temps » est ouverte (2.3) : Échap la ferme.
@@ -426,6 +437,7 @@ pub enum Context {
 /// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
+    pub shortcuts_shown: bool,
     pub preferences_shown: bool,
     pub error_shown: bool,
     pub goto_shown: bool,
@@ -447,6 +459,7 @@ pub struct ContextState {
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
+            self.shortcuts_shown.then_some(Context::ShortcutsShown),
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
@@ -507,7 +520,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 69] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
@@ -574,6 +587,10 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
+    ("F1", Context::Always, "shortcuts"),
+    ("Shift+?", Context::Always, "shortcuts"),
+    ("Escape", Context::ShortcutsShown, "close-shortcuts"),
+    ("F1", Context::ShortcutsShown, "close-shortcuts"),
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
@@ -643,6 +660,16 @@ impl MenuPress {
             Input::Key(KeyCode::Escape | KeyCode::Menu, Modifiers::NONE) => MenuPress::Close,
             Input::Key(KeyCode::F(10), Modifiers { ctrl: false, alt: false, shift: true }) => MenuPress::Close,
             _ => MenuPress::Other,
+        }
+    }
+}
+
+impl ShortcutsPress {
+    /// Réduit une touche de la fenêtre des raccourcis : Échap ou F1 ferment le panneau.
+    pub fn from_input(input: Input) -> ShortcutsPress {
+        match input {
+            Input::Key(KeyCode::Escape | KeyCode::F(1), Modifiers::NONE) => ShortcutsPress::Close,
+            _ => ShortcutsPress::Other,
         }
     }
 }

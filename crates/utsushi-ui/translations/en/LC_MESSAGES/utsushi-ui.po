@@ -709,3 +709,150 @@ msgstr "Show the playlist"
 
 msgid "aucune liste : ouvrez un dossier"
 msgstr "no playlist: open a folder"
+
+msgid "Raccourcis clavier"
+msgstr "Keyboard shortcuts"
+
+msgid "Fermer (Échap)"
+msgstr "Close (Esc)"
+
+msgid "LECTURE"
+msgstr "PLAYBACK"
+
+msgid "NAVIGATION"
+msgstr "NAVIGATION"
+
+msgid "SON"
+msgstr "AUDIO"
+
+msgid "AFFICHAGE"
+msgstr "DISPLAY"
+
+msgid "FICHIERS"
+msgstr "FILES"
+
+msgid "Lecture / Pause"
+msgstr "Play / Pause"
+
+msgid "Reculer de 5 s"
+msgstr "Seek back 5 s"
+
+msgid "Avancer de 5 s"
+msgstr "Seek forward 5 s"
+
+msgid "Reculer de 30 s"
+msgstr "Seek back 30 s"
+
+msgid "Avancer de 30 s"
+msgstr "Seek forward 30 s"
+
+msgid "Reculer de 5 min"
+msgstr "Seek back 5 min"
+
+msgid "Avancer de 5 min"
+msgstr "Seek forward 5 min"
+
+msgid "Aller au début"
+msgstr "Go to start"
+
+msgid "Aller à la fin"
+msgstr "Go to end"
+
+msgid "Aller à un temps"
+msgstr "Go to time"
+
+msgid "Fermer « Aller à un temps »"
+msgstr "Close Go to time"
+
+msgid "Basculer durée / temps restant"
+msgstr "Toggle duration / remaining time"
+
+msgid "Image suivante"
+msgstr "Next frame"
+
+msgid "Accélérer la lecture"
+msgstr "Faster playback"
+
+msgid "Ralentir la lecture"
+msgstr "Slower playback"
+
+msgid "Vitesse normale (1x)"
+msgstr "Normal speed (1x)"
+
+msgid "Effacer les repères A-B"
+msgstr "Clear A-B markers"
+
+msgid "Changer l'action de fin"
+msgstr "Cycle end action"
+
+msgid "Choisir l'action de fin"
+msgstr "Choose end action"
+
+msgid "Action de fin précédente"
+msgstr "Previous end action"
+
+msgid "Action de fin suivante"
+msgstr "Next end action"
+
+msgid "Valider l'action de fin"
+msgstr "Confirm end action"
+
+msgid "Fermer le choix de fin"
+msgstr "Close end action choice"
+
+msgid "Augmenter le volume"
+msgstr "Volume up"
+
+msgid "Diminuer le volume"
+msgstr "Volume down"
+
+msgid "Couper / rétablir le son"
+msgstr "Mute / unmute"
+
+msgid "Toujours au-dessus"
+msgstr "Always on top"
+
+msgid "Vue minimale"
+msgstr "Minimal view"
+
+msgid "Afficher le débit vidéo"
+msgstr "Toggle video bitrate"
+
+msgid "Accéder à la barre en plein écran"
+msgstr "Focus fullscreen bar"
+
+msgid "Fermer le message d'erreur"
+msgstr "Dismiss error"
+
+msgid "Afficher les raccourcis clavier"
+msgstr "Show keyboard shortcuts"
+
+msgid "Fermer les raccourcis clavier"
+msgstr "Close keyboard shortcuts"
+
+msgid "Fichier précédent"
+msgstr "Previous file"
+
+msgid "Ouvrir l'emplacement du fichier"
+msgstr "Open file location"
+
+msgid "Entrée précédente de la liste"
+msgstr "Previous playlist item"
+
+msgid "Entrée suivante de la liste"
+msgstr "Next playlist item"
+
+msgid "Première entrée de la liste"
+msgstr "First playlist item"
+
+msgid "Dernière entrée de la liste"
+msgstr "Last playlist item"
+
+msgid "Lire l'entrée sélectionnée"
+msgstr "Play selected item"
+
+msgid "Poser le repère A"
+msgstr "Set marker A"
+
+msgid "Poser le repère B"
+msgstr "Set marker B"

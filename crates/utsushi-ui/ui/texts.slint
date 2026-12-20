@@ -335,7 +335,80 @@ export global Texts {
     out property <string> menu-open-file: @tr("" => "Ouvrir un fichier...");
     out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
     out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
+    out property <string> menu-shortcuts: @tr("" => "Raccourcis clavier");
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
+
+    // --- Ecran Raccourcis clavier ---
+    out property <string> shortcuts-button: "?";
+    out property <string> shortcuts-title: @tr("" => "Raccourcis clavier");
+    out property <string> shortcuts-close: @tr("" => "Fermer (Échap)");
+
+    public pure function shortcut-group(group: string) -> string {
+        if (group == "playback") { return @tr("" => "LECTURE"); }
+        if (group == "navigation") { return @tr("" => "NAVIGATION"); }
+        if (group == "audio") { return @tr("" => "SON"); }
+        if (group == "display") { return @tr("" => "AFFICHAGE"); }
+        return @tr("" => "FICHIERS");
+    }
+
+    public pure function action-label(kind: string) -> string {
+        if (kind == "open") { return @tr("" => "Ouvrir un fichier"); }
+        if (kind == "open-folder") { return @tr("" => "Ouvrir un dossier"); }
+        if (kind == "play-pause") { return @tr("" => "Lecture / Pause"); }
+        if (kind == "back") { return @tr("" => "Reculer de 5 s"); }
+        if (kind == "forward") { return @tr("" => "Avancer de 5 s"); }
+        if (kind == "back-medium") { return @tr("" => "Reculer de 30 s"); }
+        if (kind == "forward-medium") { return @tr("" => "Avancer de 30 s"); }
+        if (kind == "back-long") { return @tr("" => "Reculer de 5 min"); }
+        if (kind == "forward-long") { return @tr("" => "Avancer de 5 min"); }
+        if (kind == "start") { return @tr("" => "Aller au début"); }
+        if (kind == "end") { return @tr("" => "Aller à la fin"); }
+        if (kind == "goto-time") { return @tr("" => "Aller à un temps"); }
+        if (kind == "close-goto") { return @tr("" => "Fermer « Aller à un temps »"); }
+        if (kind == "toggle-remaining") { return @tr("" => "Basculer durée / temps restant"); }
+        if (kind == "step-frame") { return @tr("" => "Image suivante"); }
+        if (kind == "faster") { return @tr("" => "Accélérer la lecture"); }
+        if (kind == "slower") { return @tr("" => "Ralentir la lecture"); }
+        if (kind == "normal-rate") { return @tr("" => "Vitesse normale (1x)"); }
+        if (kind == "set-marker-a") { return @tr("" => "Poser le repère A"); }
+        if (kind == "set-marker-b") { return @tr("" => "Poser le repère B"); }
+        if (kind == "clear-markers") { return @tr("" => "Effacer les repères A-B"); }
+        if (kind == "toggle-file-loop") { return @tr("" => "Boucle du fichier"); }
+        if (kind == "cycle-end-action") { return @tr("" => "Changer l'action de fin"); }
+        if (kind == "open-end-choice") { return @tr("" => "Choisir l'action de fin"); }
+        if (kind == "end-choice-left") { return @tr("" => "Action de fin précédente"); }
+        if (kind == "end-choice-right") { return @tr("" => "Action de fin suivante"); }
+        if (kind == "end-choice-confirm") { return @tr("" => "Valider l'action de fin"); }
+        if (kind == "close-end-choice") { return @tr("" => "Fermer le choix de fin"); }
+        if (kind == "volume-up") { return @tr("" => "Augmenter le volume"); }
+        if (kind == "volume-down") { return @tr("" => "Diminuer le volume"); }
+        if (kind == "toggle-mute") { return @tr("" => "Couper / rétablir le son"); }
+        if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
+        if (kind == "exit-fullscreen") { return @tr("" => "Quitter le plein écran"); }
+        if (kind == "toggle-always-on-top") { return @tr("" => "Toujours au-dessus"); }
+        if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
+        if (kind == "exit-minimal") { return @tr("" => "Quitter la vue minimale"); }
+        if (kind == "toggle-bitrate") { return @tr("" => "Afficher le débit vidéo"); }
+        if (kind == "focus-bar") { return @tr("" => "Accéder à la barre en plein écran"); }
+        if (kind == "preferences") { return @tr("" => "Préférences"); }
+        if (kind == "close-preferences") { return @tr("" => "Fermer les préférences"); }
+        if (kind == "dismiss-error") { return @tr("" => "Fermer le message d'erreur"); }
+        if (kind == "context-menu") { return @tr("" => "Menu contextuel"); }
+        if (kind == "shortcuts") { return @tr("" => "Afficher les raccourcis clavier"); }
+        if (kind == "close-shortcuts") { return @tr("" => "Fermer les raccourcis clavier"); }
+        if (kind == "next-file") { return @tr("" => "Fichier suivant"); }
+        if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
+        if (kind == "open-location") { return @tr("" => "Ouvrir l'emplacement du fichier"); }
+        if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
+        if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
+        if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
+        if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }
+        if (kind == "playlist-down") { return @tr("" => "Entrée suivante de la liste"); }
+        if (kind == "playlist-first") { return @tr("" => "Première entrée de la liste"); }
+        if (kind == "playlist-last") { return @tr("" => "Dernière entrée de la liste"); }
+        if (kind == "playlist-play") { return @tr("" => "Lire l'entrée sélectionnée"); }
+        return kind;
+    }
 
     // --- Liste de lecture d'un dossier (S.7 video, D20) ---
     out property <string> playlist: @tr("" => "Liste");
