@@ -1325,6 +1325,8 @@ fn parse_track_entry<R: Read + Seek>(
     };
     let mut track_info = TrackInfo::basic(kind, language, name);
     track_info.default = flag_default != 0;
+    // Identifiant du conteneur : `0` (inconnu) s'il ne tient pas dans un u32.
+    track_info.track_id = track_number.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     if kind == TrackKind::Audio {
         track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
         track_info.channels = audio.channels;

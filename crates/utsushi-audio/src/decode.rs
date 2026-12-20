@@ -101,7 +101,13 @@ pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
 
 impl AudioDecoderSession {
     /// Ouvre et sonde le flux audio depuis une poignée de fichier en lecture seule (C14, sans chemin).
-    pub fn open(mut file: File, start_us: i64) -> Result<Self, ErrorCode> {
+    pub fn open(file: File, start_us: i64) -> Result<Self, ErrorCode> {
+        Self::open_track(file, start_us, None)
+    }
+
+    /// Comme [`open`](Self::open), en ouvrant directement la piste audio d'identifiant `track_id` du conteneur
+    /// (`None` : piste par défaut). Une piste absente, non audio ou illisible est refusée (`UnsupportedAudio`).
+    pub fn open_track(mut file: File, start_us: i64, track_id: Option<u32>) -> Result<Self, ErrorCode> {
         let file_len = file.metadata().map_err(|_| ErrorCode::OpenFailed)?.len();
         if file_len == 0 {
             return Err(ErrorCode::CorruptMedia);
@@ -116,7 +122,7 @@ impl AudioDecoderSession {
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
 
         let reopen = file.try_clone().ok();
-        Self::open_source(Box::new(file), Hint::new(), start_us, reopen)
+        Self::open_source(Box::new(file), Hint::new(), start_us, reopen, track_id)
     }
 
     /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
@@ -132,7 +138,7 @@ impl AudioDecoderSession {
         if let Some(ext) = hint_ext {
             hint.with_extension(ext);
         }
-        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None)
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None)
     }
 
     fn open_source(
@@ -140,77 +146,23 @@ impl AudioDecoderSession {
         hint: Hint,
         start_us: i64,
         reopen: Option<File>,
+        wanted_track: Option<u32>,
     ) -> Result<Self, ErrorCode> {
         let mss = MediaSourceStream::new(source, Default::default());
         let format = symphonia::default::get_probe()
             .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
             .map_err(|e| map_probe_error(&e))?;
 
-        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?;
+        let track = match wanted_track {
+            Some(id) => audio_track_by_id(format.as_ref(), id).ok_or(ErrorCode::UnsupportedAudio)?,
+            None => format.default_track(TrackType::Audio).ok_or(ErrorCode::UnsupportedAudio)?,
+        };
         let track_id = track.id;
         let time_base = track.time_base;
-        let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
-
-        let codec = params.codec;
-        // Refus typé et explicite (CS5, jamais de silence) : la règle « lisible » est celle d'`utsushi-ipc`, la même
-        // que le principal applique à la sonde. Les refus propres au flux (ASC, HE-AAC) viennent plus bas.
-        let ipc_codec = ipc_codec_of(codec);
-        refuse_if_unreadable(ipc_codec, 0, 0)?;
-
-        let sample_rate = params.sample_rate.ok_or(ErrorCode::CorruptMedia)?;
-        refuse_if_unreadable(ipc_codec, 0, sample_rate)?;
-        let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
-        let channels_usize = if is_ac3 {
-            // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
-            // conteneur (3, 5, 7, 8 ou absente) n'est pas retenue, ce nombre ne sert que de seuil de départ.
-            2
-        } else if codec == CODEC_ID_AAC {
-            let asc = params.extra_data.as_deref().unwrap_or(&[]);
-            let declared = params.channels.as_ref().map(|ch| ch.count());
-            usize::from(aac_channels_for_decode(asc, declared)?)
-        } else if let Some(ch) = params.channels.as_ref() {
-            ch.count()
-        } else {
-            return Err(ErrorCode::CorruptMedia);
-        };
-        if channels_usize == 0 || channels_usize > usize::from(MAX_AUDIO_CHANNELS) {
-            return Err(ErrorCode::UnsupportedAudio);
-        }
-        let channels = channels_usize as u8;
-        // 3, 4, 5 ou 7 canaux (et AAC 7.1) : refus typé sans lecture trompeuse de L/R seuls (B4, B5). Pour l'AC-3 le
-        // nombre de canaux ne vient pas du conteneur : il est négocié à la première trame décodée.
-        refuse_if_unreadable(ipc_codec, if is_ac3 { 0 } else { channels }, sample_rate)?;
-
+        let (backend, decoder_name, actual_rate, actual_channels) = build_backend(track)?;
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
         let priming_remaining = 0u64;
-
-        let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
-            #[cfg(windows)]
-            {
-                let asc = params.extra_data.as_deref().unwrap_or(&[]);
-                let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
-                let r = mft.sample_rate();
-                let c = mft.channels();
-                (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
-            }
-            #[cfg(not(windows))]
-            {
-                return Err(ErrorCode::UnsupportedAudio);
-            }
-        } else if is_ac3 {
-            let dec = Ac3Decoder::new(codec == CODEC_ID_EAC3, sample_rate, channels)?;
-            (Backend::Ac3(dec), "oxideav-ac3".to_string(), sample_rate, channels)
-        } else {
-            let dec = symphonia::default::get_codecs()
-                .make_audio_decoder(params, &AudioDecoderOptions::default())
-                .map_err(|e| match e {
-                    SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
-                    _ => ErrorCode::CorruptMedia,
-                })?;
-            let name = symphonia_decoder_name(codec);
-            (Backend::Symphonia(dec), name, sample_rate, channels)
-        };
 
         let mut session = Self {
             format: Some(format),
@@ -259,6 +211,49 @@ impl AudioDecoderSession {
 
     pub fn bitrate_bps(&self) -> u32 {
         self.bitrate_bps
+    }
+
+    /// Identifiant, dans le conteneur, de la piste jouée.
+    pub fn track_id(&self) -> u32 {
+        self.track_id
+    }
+
+    /// Position (µs) du prochain bloc : début de l'époque plus les trames déjà émises.
+    pub fn position_us(&self) -> i64 {
+        let offset_us = i128::from(self.emitted_frames) * 1_000_000 / i128::from(self.sample_rate.max(1));
+        self.epoch_start_us.saturating_add(i64::try_from(offset_us).unwrap_or(i64::MAX)).clamp(0, MAX_POSITION_US)
+    }
+
+    /// Bascule vers la piste audio `track_id` à la position courante. La piste est d'abord vérifiée sans toucher au
+    /// fichier (présente, audio, lisible) : un refus laisse la lecture intacte. Les poignées dupliquées partagent le
+    /// curseur du fichier : si la réouverture échoue ensuite, l'ancien démultiplexeur est repositionné.
+    pub fn select_track(&mut self, track_id: u32) -> Result<(), ErrorCode> {
+        if track_id == 0 {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        let format = self.format.as_ref().ok_or(ErrorCode::CorruptMedia)?;
+        let track = audio_track_by_id(format.as_ref(), track_id).ok_or(ErrorCode::UnsupportedAudio)?;
+        build_backend(track)?;
+        let position_us = self.position_us();
+        let original = self.reopen.as_ref().ok_or(ErrorCode::NotSupported)?;
+        let mut file = original.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+        let reopen = file.try_clone().ok();
+        // Libère l'ancien démultiplexeur avant d'en ouvrir un autre : deux lecteurs ne coexistent jamais sous le
+        // plafond mémoire du fils (32 Mio). Un échec le rétablit ci-dessous.
+        self.format = None;
+        self.pending.clear();
+        match Self::open_source(Box::new(file), Hint::new(), position_us, reopen, Some(track_id)) {
+            Ok(fresh) => {
+                *self = fresh;
+                Ok(())
+            }
+            Err(code) => {
+                // Piste jugée lisible mais abîmée : on revient à la piste précédente, à la même position.
+                self.seek(position_us).map_err(|_| code)?;
+                Err(code)
+            }
+        }
     }
 
     /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
@@ -340,10 +335,7 @@ impl AudioDecoderSession {
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
             .map_err(|e| map_probe_error(&e))?;
-        let track = format.default_track(TrackType::Audio).ok_or(ErrorCode::CorruptMedia)?;
-        if track.id != self.track_id {
-            return Err(ErrorCode::CorruptMedia);
-        }
+        let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
         Ok(())
@@ -518,6 +510,73 @@ impl AudioDecoderSession {
     }
 }
 
+/// Construit le décodeur d'une piste audio : applique les refus de codec, de fréquence et de canaux (CS5, B4, B5) puis
+/// ouvre Symphonia, le MFT AAC ou `oxideav-ac3`. Renvoie le décodeur, son nom, la fréquence et les canaux annoncés.
+fn build_backend(track: &symphonia::core::formats::Track) -> Result<(Backend, String, u32, u8), ErrorCode> {
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
+
+    let codec = params.codec;
+    // Refus typé et explicite (CS5, jamais de silence) : la règle « lisible » est celle d'`utsushi-ipc`, la même
+    // que le principal applique à la sonde. Les refus propres au flux (ASC, HE-AAC) viennent plus bas.
+    let ipc_codec = ipc_codec_of(codec);
+    refuse_if_unreadable(ipc_codec, 0, 0)?;
+
+    let sample_rate = params.sample_rate.ok_or(ErrorCode::CorruptMedia)?;
+    refuse_if_unreadable(ipc_codec, 0, sample_rate)?;
+    let is_ac3 = codec == CODEC_ID_AC3 || codec == CODEC_ID_EAC3;
+    let channels_usize = if is_ac3 {
+        // Seule la première trame décodée fait foi (un 7.1 peut sortir sur 6 canaux) : la valeur déclarée par le
+        // conteneur (3, 5, 7, 8 ou absente) n'est pas retenue, ce nombre ne sert que de seuil de départ.
+        2
+    } else if codec == CODEC_ID_AAC {
+        let asc = params.extra_data.as_deref().unwrap_or(&[]);
+        let declared = params.channels.as_ref().map(|ch| ch.count());
+        usize::from(aac_channels_for_decode(asc, declared)?)
+    } else if let Some(ch) = params.channels.as_ref() {
+        ch.count()
+    } else {
+        return Err(ErrorCode::CorruptMedia);
+    };
+    if channels_usize == 0 || channels_usize > usize::from(MAX_AUDIO_CHANNELS) {
+        return Err(ErrorCode::UnsupportedAudio);
+    }
+    let channels = channels_usize as u8;
+    // 3, 4, 5 ou 7 canaux (et AAC 7.1) : refus typé sans lecture trompeuse de L/R seuls (B4, B5). Pour l'AC-3 le
+    // nombre de canaux ne vient pas du conteneur : il est négocié à la première trame décodée.
+    refuse_if_unreadable(ipc_codec, if is_ac3 { 0 } else { channels }, sample_rate)?;
+
+    // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
+    // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
+
+    let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
+        #[cfg(windows)]
+        {
+            let asc = params.extra_data.as_deref().unwrap_or(&[]);
+            let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
+            let r = mft.sample_rate();
+            let c = mft.channels();
+            (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+    } else if is_ac3 {
+        let dec = Ac3Decoder::new(codec == CODEC_ID_EAC3, sample_rate, channels)?;
+        (Backend::Ac3(dec), "oxideav-ac3".to_string(), sample_rate, channels)
+    } else {
+        let dec = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| match e {
+                SymphoniaError::Unsupported(_) => ErrorCode::UnsupportedAudio,
+                _ => ErrorCode::CorruptMedia,
+            })?;
+        let name = symphonia_decoder_name(codec);
+        (Backend::Symphonia(dec), name, sample_rate, channels)
+    };
+    Ok((backend, decoder_name, actual_rate, actual_channels))
+}
+
 /// Extrait le nombre de canaux depuis un `AudioSpecificConfig` MPEG-4 (ISO/IEC 14496-3).
 /// Renvoie `None` si l'en-tête est absent, étendu ou PCE (`channelConfiguration == 0`).
 pub fn aac_channels_from_asc(asc: &[u8]) -> Option<u8> {
@@ -567,6 +626,11 @@ pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
     }
     let aot = asc[0] >> 3;
     aot == 5 || aot == 29
+}
+
+/// Piste audio d'identifiant `id` : une piste vidéo ou sans paramètres audio ne compte jamais.
+fn audio_track_by_id(format: &dyn FormatReader, id: u32) -> Option<&symphonia::core::formats::Track> {
+    format.tracks().iter().find(|t| t.id == id && t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
 }
 
 /// Codec Symphonia vers le codec de la règle partagée ; les familles PCM et autres passent par `Pcm` (le décodeur

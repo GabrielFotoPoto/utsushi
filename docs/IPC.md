@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 5)
+# Protocole IPC d'Utsushi (version 6)
 
 Contrat entre le processus principal et ses trois fils (analyse, décodage, audio). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md) ; version 4 : sous-lot S.1 de [LOT-SON.md](LOT-SON.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -28,9 +28,11 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | 12 | `Stats { epoch }` (2.16) | principal vers décodage ou audio | u32 | 9 |
 | 13 | `StatsReply { epoch, video_bitrate_bps, audio_bitrate_bps }` (2.16, S.1) | décodage ou audio vers principal | u32, u32, u32 (0 = débit inconnu, C75) | 17 |
 | 14 | `AudioRingInit(AudioRingInit)` (S.1) | audio vers principal | époque u32, poignée u64, capacité u32, fréquence u32, canaux u8, longueur du nom u8, nom | 28 à 91 |
-| 15 | `SelectAudioTrack { epoch, track_index }` (S.1) | principal vers audio | u32, u8 (`0..MAX_TRACKS`) | 10 |
+| 15 | `SelectAudioTrack { epoch, track_id }` (S.1, P.2b) | principal vers audio | u32, u32 (identifiant de piste du conteneur, jamais 0) | 13 |
 | 16 | `AudioBlockReady { epoch, offset_bytes, frames, pts_us }` (S.1) | audio vers principal | u32, u32, u32, i64 | 25 |
 | 17 | `AudioBlockRelease { epoch, offset_bytes, frames }` (S.1) | principal vers audio | u32, u32, u32 | 17 |
+| 18 | `OpenAudio { epoch, file_handle, start_us, track_id }` (P.2b) | principal vers audio, à la place de `Open` | u32, u64, i64, u32 (piste du conteneur, jamais 0) | 29 |
+| 19 | `AudioTrackReply { epoch, track_id, code, sample_rate, channels }` (P.2b) | audio vers principal | u32, u32, u8 (0 = bascule faite, sinon code d'erreur), u32, u8 (format de la nouvelle piste, 0 si refus) | 19 |
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
@@ -75,7 +77,7 @@ Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'ém
 
 ## Version
 
-La version (u16, aujourd'hui **5**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **6**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -143,6 +145,8 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 - Les titres de pistes et de chapitres sont des données de fichier non fiables : le contrat garantit leur forme (UTF-8 court, sans contrôle ni BiDi), pas leur sens.
 
 ## Historique des versions
+
+- **6** (lot P.2b) : `TrackInfo` porte `track_id` (`tkhd` en MP4, `TrackNumber` en MKV, `0` = inconnu) ; `SelectAudioTrack` désigne la piste par cet identifiant (et non par son rang) ; `OpenAudio` ouvre directement la piste voulue (le fils audio n'ouvre plus la piste par défaut avant de pouvoir en choisir une autre) ; `AudioTrackReply` répond à une sélection (format de la nouvelle piste, ou refus typé sans arrêter le fils). Pour le fils audio, `OpenAudio` remplace `Open` dans la séquence, `Open` ouvrant la piste par défaut. La sonde grossit de 4 octets par piste (14 492 octets au plus). Un pair v5 est refusé dès le `Hello`.
 
 - **5** : nouveaux codes d'erreur `UnsupportedBitDepth` (14) et `UnsupportedChroma` (15) (H.264 10 bits ou hors 4:2:0). La version monte : un pair v4 les rejette (`InvalidField("code")`) et afficherait une fausse panne ; avec la v5 il est refusé dès le `Hello` (« Composant incompatible »). La v4 est celle du lot son S.1.
 - **3** : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu, sous-lot 2.16) ; champ `container` (`Container`) dans `ProbeInfo`, extension de `Codec` (VP8, MPEG-2 et codecs audio de base : AAC, FLAC, Vorbis, Opus, MP3, PCM, ALAC, AC-3, E-AC-3), nouveaux codes d'erreur distincts `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed` (sous-lot F.1).
