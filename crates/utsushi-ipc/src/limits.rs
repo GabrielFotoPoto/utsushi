@@ -1,8 +1,9 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 14 492 octets
-/// (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste compris), donc 16 Kio avec de la marge.
+/// Seuls la sonde (pistes et chapitres titrés) et un lot de cues de sous-titres peuvent dépasser [`MAX_CONTROL_FRAME_LEN`] : au
+/// pire 14 620 octets pour la sonde (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste et deux
+/// drapeaux compris), donc 16 Kio avec de la marge.
 pub const MAX_FRAME_LEN: usize = 16 * 1024;
 
 /// Taille maximale d'une trame de tout message autre que la sonde. Le plus gros (`PoolInit` à 16 poignées et nom
@@ -54,3 +55,29 @@ pub const MAX_AUDIO_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
 /// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
 pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
+
+/// Bornes du transport des cues de sous-titres (contrat IPC v6, lot T.2a ; mêmes valeurs que l'analyseur SRT).
+/// Lignes de texte d'une cue.
+pub const MAX_CUE_LINES: usize = 10;
+/// Fragments de style (gras, italique, souligné) d'une cue, toutes lignes confondues.
+pub const MAX_CUE_SPANS: usize = 64;
+/// Octets de texte d'une cue, tous fragments confondus.
+pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
+/// Cues dans une seule trame : le message n'est jamais plus gros que `MAX_FRAME_LEN`, mais ce nombre est borné
+/// avant toute réservation.
+pub const MAX_CUES_PER_FRAME: usize = 512;
+/// Cues d'un même fichier de sous-titres, tous lots confondus : l'automate ferme la session au-delà.
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+/// Durée maximale d'une cue (1 heure) et position maximale d'un horodatage (7 jours), en millisecondes.
+pub const MAX_CUE_DURATION_MS: i64 = 60 * 60 * 1_000;
+pub const MAX_TIME_MS: i64 = MAX_DURATION_MS as i64;
+/// Plafonds **globaux** d'une session de sous-titres, tenus par l'automate et repris par la revalidation (défense en
+/// profondeur) : les bornes par cue ne suffisent pas, 50 000 cues pleines feraient plus de 100 Mio.
+/// Lots d'une session (un lot compte au moins une cue et tient dans 16 Kio : le légitime en fait au plus un millier).
+pub const MAX_SUBTITLE_BATCHES: usize = 2_048;
+/// Octets de texte cumulés (même borne que l'analyseur SRT, 8 Mio).
+pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
+/// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
+pub const MAX_SUBTITLE_SPANS: usize = 200_000;
+/// Cues affichées en même temps au plus : une cue de plus à l'instant de son début est écartée (le rendu reste borné).
+pub const MAX_SIMULTANEOUS_CUES: usize = 16;
