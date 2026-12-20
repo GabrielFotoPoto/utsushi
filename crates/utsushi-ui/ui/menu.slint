@@ -42,7 +42,8 @@ export component MenuWindow inherits Window {
     pure function label-of(kind: string) -> string {
         kind == "open" ? Texts.menu-open-file
         : kind == "open-folder" ? Texts.menu-open-folder
-        : Texts.menu-show-playlist
+        : kind == "toggle-playlist" ? Texts.menu-show-playlist
+        : Texts.menu-properties
     }
 
     public function take-focus() { scope.focus(); }

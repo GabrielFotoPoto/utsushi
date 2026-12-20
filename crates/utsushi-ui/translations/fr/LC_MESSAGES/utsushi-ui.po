@@ -724,3 +724,54 @@ msgstr "Afficher la liste de lecture"
 
 msgid "aucune liste : ouvrez un dossier"
 msgstr "aucune liste : ouvrez un dossier"
+
+msgid "Propriétés..."
+msgstr "Propriétés..."
+
+msgid "Propriétés"
+msgstr "Propriétés"
+
+msgid "Fichier"
+msgstr "Fichier"
+
+msgid "Taille"
+msgstr "Taille"
+
+msgid "Conteneur"
+msgstr "Conteneur"
+
+msgid "Durée"
+msgstr "Durée"
+
+msgid "Vidéo"
+msgstr "Vidéo"
+
+msgid "Pistes"
+msgstr "Pistes"
+
+msgid "Sous-titres"
+msgstr "Sous-titres"
+
+msgid "Autre"
+msgstr "Autre"
+
+msgid "Canaux"
+msgstr "Canaux"
+
+msgid "Fréquence"
+msgstr "Fréquence"
+
+msgid "par défaut"
+msgstr "par défaut"
+
+msgid "Chapitres"
+msgstr "Chapitres"
+
+msgid "Copier"
+msgstr "Copier"
+
+msgid "Copié"
+msgstr "Copié"
+
+msgid "Copie impossible"
+msgstr "Copie impossible"

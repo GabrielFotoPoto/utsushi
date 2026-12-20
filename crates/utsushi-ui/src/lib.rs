@@ -17,6 +17,7 @@ pub mod model;
 pub mod osd;
 pub mod playlist;
 pub mod power;
+pub mod properties;
 pub mod seek;
 pub mod temps;
 pub mod theme;
@@ -41,7 +42,10 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Texts};
+pub use view::{
+    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow,
+    PropertyTrackRow, RecentRow, Texts,
+};
 
 use slint::{Color, ComponentHandle};
 
@@ -114,6 +118,11 @@ pub fn apply_theme_to_osd(window: &OsdWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre du menu contextuel (lot M.0).
 pub fn apply_theme_to_menu(window: &MenuWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre Propriétés (lot T2).
+pub fn apply_theme_to_properties(window: &PropertiesWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 
