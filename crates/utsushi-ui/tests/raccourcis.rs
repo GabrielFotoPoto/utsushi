@@ -134,7 +134,7 @@ fn given_shortcuts_window_keys_when_mapped_then_escape_and_f1_close_and_others_p
 fn given_context_menu_when_opened_then_shortcuts_entry_is_present_and_triggers_shortcuts() {
     let m = playing_model();
     let mut menu = ContextMenu::open(m.playlist(), m.table());
-    assert_eq!(menu.items().last().map(|i| i.action), Some(ActionId::Shortcuts));
+    assert_eq!(menu.items().last().map(|i| i.target), Some(utsushi_ui::menu::MenuTarget::Action(ActionId::Shortcuts)));
     assert_eq!(menu.items().last().map(|i| i.shortcut.as_str()), Some("F1"));
     assert_eq!(menu.on_key(MenuPress::Last), MenuStep::Select(menu.items().len() - 1));
     assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Perform(ActionId::Shortcuts));

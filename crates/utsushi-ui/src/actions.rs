@@ -687,6 +687,8 @@ impl MenuPress {
         match input {
             Input::Key(KeyCode::Up, Modifiers::NONE) => MenuPress::Up,
             Input::Key(KeyCode::Down, Modifiers::NONE) => MenuPress::Down,
+            Input::Key(KeyCode::Left, Modifiers::NONE) => MenuPress::Left,
+            Input::Key(KeyCode::Right, Modifiers::NONE) => MenuPress::Right,
             Input::Key(KeyCode::Home, Modifiers::NONE) => MenuPress::First,
             Input::Key(KeyCode::End, Modifiers::NONE) => MenuPress::Last,
             Input::Key(KeyCode::Enter | KeyCode::Space, Modifiers::NONE) => MenuPress::Activate,

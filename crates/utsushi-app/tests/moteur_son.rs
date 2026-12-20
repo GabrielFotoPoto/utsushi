@@ -127,6 +127,50 @@ fn m1_next_audio_track_cycles_and_skips_the_unreadable_one() {
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
 
+/// M.2 : GIVEN trois pistes dont une Opus WHEN le fichier s'ouvre THEN le moteur publie les pistes du menu (la 1 active,
+/// la 2 illisible avec sa raison) et, sur demande par identifiant, bascule sur la 3 puis republie.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn m2_the_engine_publishes_the_menu_tracks_and_switches_by_track_id() {
+    use utsushi_ui::menu::AudioReason;
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-m1-trois-pistes.mkv"));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    events.extend(harness.collect(Duration::from_millis(300)));
+    let entries = events
+        .iter()
+        .rev()
+        .find_map(|e| if let Event::AudioTracks { entries, .. } = e { Some(entries.clone()) } else { None })
+        .expect("pistes publiées à l'ouverture");
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries[0].active && !entries[1].active && !entries[2].active);
+    assert_eq!((entries[1].reason, entries[1].codec.as_str()), (Some(AudioReason::Codec), "Opus"));
+    assert_eq!(entries[0].label, "eng - Original");
+    // La piste illisible est ignorée ; la 3 (identifiant de conteneur 4) est choisie.
+    let readable_id = entries[2].track_id.expect("identifiant");
+    harness.engine.send(Command::SelectAudioTrack { track_id: entries[1].track_id.expect("identifiant") });
+    harness.engine.send(Command::SelectAudioTrack { track_id: readable_id });
+    let mut after = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(after.iter().any(|e| matches!(e, Event::AudioTrack { index: 3, total: 3, .. }))
+            && after.iter().any(|e| matches!(e, Event::AudioTracks { .. })))
+    {
+        after.extend(harness.collect(Duration::from_millis(50)));
+    }
+    assert!(after.iter().any(|e| matches!(e, Event::AudioTrack { index: 3, total: 3, .. })), "{after:?}");
+    after.extend(harness.collect(Duration::from_millis(300)));
+    let republished = after
+        .iter()
+        .rev()
+        .find_map(|e| if let Event::AudioTracks { entries, .. } = e { Some(entries.clone()) } else { None })
+        .expect("pistes republiées");
+    assert!(republished[2].active && !republished[0].active);
+    assert!(failure_kind(&after).is_none(), "{after:?}");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
 /// M.1 4.3 : GIVEN une seule piste audio lisible WHEN piste suivante THEN « une seule piste », la lecture continue.
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
