@@ -180,6 +180,7 @@ L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où ch
 | **Gemini** (Google) | avis de conception et propositions (cadrage, traductions, fonctionnalités audio, partage GPU), relectures croisées et second avis sur le cadrage et le modèle de menace, pré-version Windows (PR n° 182) |
 | **ChatGPT / Codex** | relectures de code, revues de sécurité et second avis (ChatGPT/Sol) ; relectures du portage macOS (Codex, sous-lot M.0 fusionné, PR n° 172) |
 | **Qwen** (Alibaba) | relecture (revue de la PR n° 119, Qween-4-Max) |
+| **IA-Locale** (bot local, Qwen 4 35B-A3B Code) | semences de fuzzing du protocole IPC v7 (`SubtitleCues`, drapeaux `TrackInfo`) |
 | **DeepSeek** (4.1 Flash) | documentation (badges de la section Contributions IA, PR n° 187), diagnostic et correctif du saut audio MKV |
 
 Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.
