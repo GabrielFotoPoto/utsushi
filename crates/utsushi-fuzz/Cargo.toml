@@ -18,11 +18,11 @@ path = "src/main.rs"
 # Pas de crate qui tire Slint ou wgpu (`utsushi-app`, `utsushi-ui`) : leur construction en release dépasse
 # le délai du job de la CI. Les analyseurs visés compilent sous Windows et sous Linux (pour `fuzz/`).
 [dependencies]
-utsushi-analyze = { path = "../utsushi-analyze", version = "0.2.0-rc.2", features = ["corpus"] }
-utsushi-audio = { path = "../utsushi-audio", version = "0.2.0-rc.2" }
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0-rc.2" }
-utsushi-store = { path = "../utsushi-store", version = "0.2.0-rc.2" }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.2.0-rc.3", features = ["corpus"] }
+utsushi-audio = { path = "../utsushi-audio", version = "0.2.0-rc.3" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.2.0-rc.3" }
+utsushi-store = { path = "../utsushi-store", version = "0.2.0-rc.3" }
 
 [target.'cfg(windows)'.dependencies]
 # CodecConfig::parse(Hevc) vit dans utsushi-media, disponible seulement sous Windows ; le fuzz court Windows l'exerce.
-utsushi-media = { path = "../utsushi-media", version = "0.2.0-rc.2" }
+utsushi-media = { path = "../utsushi-media", version = "0.2.0-rc.3" }
