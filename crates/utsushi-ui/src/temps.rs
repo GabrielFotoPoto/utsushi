@@ -3,6 +3,7 @@
 //! utilisateur ; elle est bornée avant tout calcul.
 
 use crate::format_time;
+use crate::model::END_GUARD_US;
 
 /// Longueur maximale (en caractères) d'une saisie lue : au-delà, ce n'est pas un temps (et le texte ne sera jamais
 /// recopié tel quel dans un message).
@@ -68,6 +69,23 @@ pub fn right_time_text(position_us: i64, duration_us: i64, remaining: bool) -> S
     } else {
         format_time(duration_us)
     }
+}
+
+/// Le temps visé par un point de la barre de position (`ratio` de 0 à 1 de sa largeur), en secondes entières : la
+/// bulle de survol l'affiche et le clic y saute, donc ce qui est lu est ce qui est atteint. Il ne passe jamais la
+/// dernière position atteignable (la garde de fin du modèle). Sans durée, ou pour un ratio inconnu, 0.
+pub fn seek_target_seconds(ratio: f32, duration_seconds: f32) -> f32 {
+    if duration_seconds.is_nan() || duration_seconds <= 0.0 || !ratio.is_finite() {
+        return 0.0;
+    }
+    let last = (f64::from(duration_seconds) - END_GUARD_US as f64 / 1_000_000.0).max(0.0);
+    let target = (f64::from(ratio.clamp(0.0, 1.0)) * f64::from(duration_seconds)).floor();
+    target.min(last).floor() as f32
+}
+
+/// Le texte de la bulle de survol : le temps `seconds`, comme les temps de la barre.
+pub fn seek_time_label(seconds: f32) -> String {
+    format_time((f64::from(seconds.max(0.0)) * 1_000_000.0) as i64)
 }
 
 #[cfg(test)]
@@ -156,5 +174,52 @@ mod tests {
         assert_eq!(right_time_text(DURATION, DURATION, true), "-00:00");
         assert_eq!(right_time_text(DURATION + 5, DURATION, true), "-00:00", "jamais négatif");
         assert_eq!(right_time_text(0, 3_661_000_000, true), "-1:01:01");
+    }
+
+    // --- Bulle de survol (lot T.1) ---
+
+    #[test]
+    fn given_a_3600_second_bar_when_the_middle_is_pointed_then_the_target_is_1800_seconds_read_30_00() {
+        assert_eq!(seek_target_seconds(0.5, 3600.0), 1800.0);
+        assert_eq!(seek_time_label(seek_target_seconds(0.5, 3600.0)), "30:00");
+    }
+
+    #[test]
+    fn given_a_target_with_a_fraction_when_pointed_then_it_is_rounded_down_to_the_displayed_second() {
+        // 0,3467 de 3 600 s = 1 248,12 s : lu « 20:48 », atteint à 1 248 s pile.
+        assert_eq!(seek_target_seconds(0.3467, 3600.0), 1248.0);
+        assert_eq!(seek_time_label(1248.0), "20:48");
+    }
+
+    #[test]
+    fn given_the_right_edge_when_pointed_then_the_target_stays_before_the_end_guard() {
+        // Le modèle ne dépasse jamais « durée - 0,1 s » : la bulle dit « 59:59 », jamais « 1:00:00 ».
+        let target = seek_target_seconds(1.0, 3600.0);
+        assert_eq!(target, 3599.0);
+        assert_eq!(seek_time_label(target), "59:59");
+        assert_eq!(seek_time_label(seek_target_seconds(1.0, 3661.0)), "1:01:00");
+    }
+
+    #[test]
+    fn given_a_point_outside_the_bar_when_pointed_then_it_is_held_between_start_and_end() {
+        assert_eq!(seek_target_seconds(-0.4, 3600.0), 0.0);
+        assert_eq!(seek_target_seconds(7.0, 3600.0), 3599.0);
+        assert_eq!(seek_target_seconds(f32::NAN, 3600.0), 0.0);
+    }
+
+    #[test]
+    fn given_no_known_duration_when_pointed_then_the_target_is_zero_and_never_negative() {
+        for duration in [0.0, -5.0, f32::NAN] {
+            assert_eq!(seek_target_seconds(0.5, duration), 0.0);
+        }
+        // Une durée plus courte que la garde de fin : rien d'atteignable après 0.
+        assert_eq!(seek_target_seconds(1.0, 0.05), 0.0);
+        assert_eq!(seek_time_label(-3.0), "00:00");
+    }
+
+    #[test]
+    fn given_the_label_when_the_target_passes_an_hour_then_it_reads_h_mm_ss_like_the_bars() {
+        assert_eq!(seek_time_label(5025.0), "1:23:45");
+        assert_eq!(seek_time_label(307.0), "05:07");
     }
 }

@@ -4,6 +4,11 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Barre de position : au survol de la souris (et pendant un glisser), une bulle affiche le temps visé, au format des autres temps de la barre (`mm:ss`, `h:mm:ss` au-delà d'une heure), au-dessus de la piste, dans la fenêtre comme dans la barre du plein écran. Un clic saute exactement à ce temps : le temps visé est arrondi à la seconde affichée (fonction commune au survol et au clic, `temps::seek_target_seconds`) et ne dépasse jamais la dernière position atteignable (garde de fin). Pas de bulle sans durée connue, barre inactive ou au clavier seul. La bulle reste dans la barre, sous la zone de la vidéo (la fenêtre fille de la vidéo masquerait ce qui la déborde) : si la place manque au-dessus de la piste (police très grande), elle passe dessous. Aucune dépendance nouvelle, aucune donnée collectée.
+- Tests : `crates/utsushi-ui/tests/bulle_survol.rs` (vraies fenêtres Slint sans écran) et tests de `temps.rs`.
+
 ## [0.2.0] - 2026-12-20
 
 Version finale Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé. Cette version finale regroupe les apports des pré-versions 0.2.0-rc.1 à 0.2.0-rc.4.
