@@ -13,9 +13,9 @@ use crate::error::IpcError;
 use std::collections::VecDeque;
 
 use crate::limits::{
-    MAX_AUDIO_PENDING_BLOCKS, MAX_LIVE_IMAGES, MAX_OUTSTANDING_WINDOWS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES,
-    MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS, MAX_WINDOW_IMAGE_BYTES,
-    MAX_WINDOW_IMAGES,
+    MAX_AUDIO_PENDING_BLOCKS, MAX_IMAGE_CHUNK, MAX_LIVE_IMAGES, MAX_OUTSTANDING_WINDOWS, MAX_POOL_SLOTS,
+    MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS,
+    MAX_WINDOW_IMAGE_BYTES, MAX_WINDOW_IMAGES,
 };
 use crate::message::{Kind, Message, Role, SubtitleCue, SubtitleImageHeader, is_image_subtitle_codec};
 
@@ -106,6 +106,8 @@ pub struct Session {
     window_images: usize,
     window_bytes: usize,
     live_ends: Vec<i64>,
+    /// Début de la dernière image de la fenêtre : les débuts ne reculent pas (sinon le plafond des images vivantes se contourne).
+    last_image_start: i64,
 }
 
 impl Session {
@@ -131,6 +133,7 @@ impl Session {
             window_images: 0,
             window_bytes: 0,
             live_ends: Vec::new(),
+            last_image_start: i64::MIN,
         }
     }
 
@@ -398,6 +401,9 @@ impl Session {
             self.window_images = 0;
             self.window_bytes = 0;
             self.live_ends.clear();
+            self.last_image_start = i64::MIN;
+            // Un saut repart à zéro : le compte des messages périmés ne cumule pas les sauts d'un fils honnête.
+            self.stale = 0;
         } else if self.windows.len() >= MAX_OUTSTANDING_WINDOWS {
             return Err(IpcError::OutOfSequence { message: Kind::SubtitleWindow, state: self.state });
         }
@@ -433,6 +439,10 @@ impl Session {
         if self.window_images > MAX_WINDOW_IMAGES || self.window_bytes > MAX_WINDOW_IMAGE_BYTES {
             return Err(IpcError::InvalidField("window_images"));
         }
+        if header.start_ms < self.last_image_start {
+            return Err(IpcError::InvalidField("image_order"));
+        }
+        self.last_image_start = header.start_ms;
         self.live_ends.retain(|end| *end > header.start_ms);
         if self.live_ends.len() >= MAX_LIVE_IMAGES {
             return Err(IpcError::InvalidField("live_images"));
@@ -455,8 +465,12 @@ impl Session {
         if total > header.data_len {
             return Err(IpcError::InvalidField("image_chunk_overflow"));
         }
+        // Tout morceau non final est plein : le nombre de morceaux est borné par la longueur annoncée (jamais 65 535).
+        if total < header.data_len && len != MAX_IMAGE_CHUNK {
+            return Err(IpcError::InvalidField("image_chunk_size"));
+        }
         *received = total;
-        *next_index = next_index.saturating_add(1);
+        *next_index += 1;
         if total == header.data_len {
             self.live_ends.push(header.end_ms);
             self.image_in_progress = None;
@@ -477,6 +491,8 @@ impl Session {
                 self.windows.pop_front();
                 self.window_images = 0;
                 self.window_bytes = 0;
+                self.live_ends.clear();
+                self.last_image_start = i64::MIN;
                 Ok(Verdict::Deliver)
             }
             Some(_) => Err(IpcError::InvalidField("window_done")),

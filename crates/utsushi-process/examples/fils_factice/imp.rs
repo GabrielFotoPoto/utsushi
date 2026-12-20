@@ -13,7 +13,9 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::time::Duration;
 
-use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PoolInit, Role, encode_frame, read_message, write_message};
+use utsushi_ipc::{
+    ColorMatrix, ErrorCode, Message, PoolInit, Role, SubtitleImageHeader, encode_frame, read_message, write_message,
+};
 use utsushi_process::child_side;
 use windows::Win32::Foundation::{CloseHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::System::JobObjects::{
@@ -62,6 +64,36 @@ impl<R: Read> Read for Tee<R> {
         self.seen.extend_from_slice(&buf[..n]);
         Ok(n)
     }
+}
+
+/// Fils de sous-titres en images (v8) : lit `OpenSubtitles` et deux fenêtres, répond à la première (une image puis
+/// `SubtitleWindowDone`) et se tait sur la seconde, pour que le chien de garde l'arrête à l'échéance de la fenêtre.
+fn subtitle_images(input: &mut impl Read, output: &mut impl Write) -> ! {
+    let Message::OpenSubtitles { epoch, .. } = expect(read_message(input).expect("lecture de OpenSubtitles")) else {
+        panic!("OpenSubtitles attendu");
+    };
+    let Message::SubtitleWindow { from_ms, .. } = expect(read_message(input).expect("lecture de la fenêtre")) else {
+        panic!("SubtitleWindow attendu");
+    };
+    let header = SubtitleImageHeader {
+        epoch,
+        start_ms: from_ms + 1_000,
+        end_ms: from_ms + 2_000,
+        x: 100,
+        y: 900,
+        width: 4,
+        height: 4,
+        canvas_width: 1920,
+        canvas_height: 1080,
+        palette_len: 2,
+        data_len: 2 * 4 + 4 * 4,
+    };
+    send(output, Message::SubtitleImage(header));
+    send(output, Message::SubtitleImageData { epoch, index: 0, bytes: vec![1; 24] });
+    send(output, Message::SubtitleWindowDone { epoch, from_ms });
+    // La seconde fenêtre reste sans réponse.
+    while let Ok(Some(_)) = read_message(input) {}
+    std::process::exit(0)
 }
 
 fn park() -> ! {
@@ -136,6 +168,10 @@ pub(crate) fn main() {
         // SAFETY : la sortie standard n'est plus utilisée ensuite.
         unsafe { CloseHandle(HANDLE(io::stdout().as_raw_handle())) }.expect("fermeture");
         park();
+    }
+
+    if options.mode == "subtitle-images" {
+        subtitle_images(&mut input, &mut output);
     }
 
     let Message::Open { epoch, file_handle, .. } = expect(read_message(&mut input).expect("lecture de l'Open")) else {

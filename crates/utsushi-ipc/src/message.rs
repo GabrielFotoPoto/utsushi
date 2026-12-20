@@ -638,7 +638,7 @@ impl Message {
             Message::SubtitleCues { last, cues } => validate_cues(*last, cues),
             Message::OpenSubtitles { file_handle, aux_handle, format_hint, .. } => {
                 check(is_handle(*file_handle), "file_handle")?;
-                check(*aux_handle == 0 || is_handle(*aux_handle), "aux_handle")?;
+                check(*aux_handle == 0 || (is_handle(*aux_handle) && aux_handle != file_handle), "aux_handle")?;
                 check(*format_hint == Codec::Unknown || is_subtitle_codec(*format_hint), "format_hint")
             }
             Message::SubtitleWindow { from_ms, to_ms, .. } => validate_window(*from_ms, *to_ms),
@@ -698,8 +698,6 @@ pub fn forget_duplicate_track_ids(tracks: &mut [TrackInfo]) {
     }
 }
 
-/// Bornes de forme d'un lot de cues. Le contenu du texte n'est pas jugé ici (le principal le revalide) : seules les
-/// tailles le sont, avant toute réservation par le décodeur.
 /// Codec de sous-titres (texte ou image) : les seules valeurs admises comme indice d'ouverture.
 pub(crate) fn is_subtitle_codec(codec: Codec) -> bool {
     matches!(codec, Codec::Srt | Codec::Ass | Codec::WebVtt | Codec::Tx3g | Codec::Pgs | Codec::VobSub)
@@ -740,6 +738,8 @@ fn validate_image_header(h: &SubtitleImageHeader) -> Result<(), IpcError> {
     check(h.data_len == u32::from(h.palette_len) * 4 + u32::from(h.width) * u32::from(h.height), "image_data_len")
 }
 
+/// Bornes de forme d'un lot de cues. Le contenu du texte n'est pas jugé ici (le principal le revalide) : seules les
+/// tailles le sont, avant toute réservation par le décodeur.
 fn validate_cues(last: bool, cues: &[SubtitleCue]) -> Result<(), IpcError> {
     check(cues.len() <= MAX_CUES_PER_FRAME, "cues")?;
     // Un lot vide n'a de sens que comme fin d'une session sans cue : sinon il ne servirait qu'à faire durer la session.

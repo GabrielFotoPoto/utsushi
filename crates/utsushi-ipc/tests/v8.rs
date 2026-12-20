@@ -70,16 +70,13 @@ fn given_subtitle_codecs_when_a_probe_round_trips_then_the_values_are_kept_and_9
     for code in &wire {
         assert!(buf.contains(code));
     }
-    // Un codec de valeur 99 : erreur typée au décodage.
+    // Un codec de valeur 99 : erreur typée au décodage (octet de codec d'`OpenSubtitles`, après 4+8+8+4 octets de champs).
+    let mut buf = Vec::new();
+    encode_frame(&open_subtitles(Codec::Srt, 0, 0), &mut buf).unwrap();
     let mut forged = buf[4..].to_vec();
-    let at = forged.iter().rposition(|&b| b == 21).expect("octet de codec");
-    forged[at] = 99;
-    // L'octet 21 peut aussi être un autre champ : on teste surtout qu'une valeur hors table ne passe jamais.
-    let decoded = decode_frame(&forged);
-    assert!(decoded.is_err() || decoded != Ok(probe.clone()), "{decoded:?}");
-    let mut direct = vec![3u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    direct.extend_from_slice(&[0, 1]);
-    assert!(decode_frame(&direct).is_err());
+    assert_eq!(forged[25], 16, "octet de codec Srt");
+    forged[25] = 99;
+    assert_eq!(decode_frame(&forged), Err(IpcError::InvalidField("codec")));
 }
 
 // ---- Codes d'erreur --------------------------------------------------------------------------------------------
@@ -119,7 +116,7 @@ fn given_a_hostile_cue_style_when_encoded_or_decoded_then_it_is_refused() {
     // Alignement hors 0..=9, couleur au-delà de 24 bits.
     refuse_a_l_encodage(&Message::SubtitleCues { last: true, cues: vec![styled_cue(10, false, None)] });
     refuse_a_l_encodage(&Message::SubtitleCues { last: true, cues: vec![styled_cue(0, false, Some(0x0100_0000))] });
-    // Trame forgée : octet d'alignement 0x1F (alignement 15) et bit de couleur sans octets de couleur.
+    // Trame forgée : octet d'alignement 15, puis bits réservés.
     let msg = Message::SubtitleCues { last: true, cues: vec![styled_cue(0, false, None)] };
     let mut buf = Vec::new();
     encode_frame(&msg, &mut buf).unwrap();
@@ -130,6 +127,30 @@ fn given_a_hostile_cue_style_when_encoded_or_decoded_then_it_is_refused() {
     assert!(decode_frame(&forged).is_err(), "alignement 15 refusé au décodage");
     forged[20] = 0x20;
     assert!(decode_frame(&forged).is_err(), "bits réservés refusés au décodage");
+    // Bit de couleur posé sans octets de couleur : un fragment d'un seul caractère finit la charge, la couleur mange
+    // la longueur et le texte, la lecture manque d'octets.
+    let court = Message::SubtitleCues {
+        last: true,
+        cues: vec![SubtitleCue {
+            lines: vec![SubtitleLine {
+                spans: vec![SubtitleSpan {
+                    text: "Z".into(),
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    color: None,
+                }],
+            }],
+            ..styled_cue(0, false, None)
+        }],
+    };
+    let mut buf = Vec::new();
+    encode_frame(&court, &mut buf).unwrap();
+    let mut forged = buf[4..].to_vec();
+    let style = forged.len() - 4;
+    assert_eq!(forged[style], 0);
+    forged[style] = 0b1000;
+    assert_eq!(decode_frame(&forged), Err(IpcError::Truncated));
 }
 
 // ---- 0.3 OpenSubtitles -----------------------------------------------------------------------------------------
@@ -525,4 +546,107 @@ fn given_image_messages_in_the_wrong_direction_when_sent_or_received_then_refuse
     assert!(other.receive(&Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }).is_err());
     let mut s = image_session();
     assert!(s.receive(&window(1, 0, 1000)).is_err(), "SubtitleWindow reçue du fils : mauvais sens");
+}
+
+// ---- Revue Gemini de #254 ----------------------------------------------------------------------------------------
+
+/// Bloquant 1 : une image intercalée qui recule dans le temps ne vide pas les images vivantes.
+#[test]
+fn given_an_image_starting_before_the_previous_one_when_received_then_the_session_closes() {
+    let mut s = image_session();
+    s.send(&window(1, 0, 30_000)).unwrap();
+    deliver_image(&mut s, header(1, 29_000, 30_000, 4, 4, 2)).unwrap();
+    assert_eq!(
+        s.receive(&Message::SubtitleImage(header(1, 0, 10_000, 4, 4, 2))),
+        Err(IpcError::InvalidField("image_order"))
+    );
+}
+
+/// Bloquant 1 : le plafond des 16 images vivantes tient, et les images vivantes ne passent pas d'une fenêtre à l'autre
+/// sans que les débuts repartent (la fin d'une fenêtre vide le compte).
+#[test]
+fn given_seventeen_simultaneous_images_when_received_then_the_seventeenth_is_refused() {
+    let mut s = image_session();
+    s.send(&window(1, 0, 30_000)).unwrap();
+    for i in 0..MAX_LIVE_IMAGES as i64 {
+        deliver_image(&mut s, header(1, i, 20_000, 4, 4, 2)).unwrap();
+    }
+    assert_eq!(
+        s.receive(&Message::SubtitleImage(header(1, 16, 20_000, 4, 4, 2))),
+        Err(IpcError::InvalidField("live_images"))
+    );
+}
+
+#[test]
+fn given_a_finished_window_when_the_next_one_starts_then_the_live_count_and_order_restart() {
+    let mut s = image_session();
+    s.send(&window(1, 0, 30_000)).unwrap();
+    s.send(&window(1, 30_000, 60_000)).unwrap();
+    for i in 0..MAX_LIVE_IMAGES as i64 {
+        deliver_image(&mut s, header(1, 25_000 + i, 40_000, 4, 4, 2)).unwrap();
+    }
+    assert_eq!(s.receive(&Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }), Ok(Verdict::Deliver));
+    // Début plus ancien que la dernière image de la fenêtre précédente : permis, la nouvelle fenêtre repart.
+    deliver_image(&mut s, header(1, 30_000, 31_000, 4, 4, 2)).unwrap();
+}
+
+/// Bloquant 2 : un morceau non final doit être plein ; un petit morceau répété ne peut pas inonder la session.
+#[test]
+fn given_a_short_non_final_chunk_when_received_then_the_session_closes() {
+    let mut s = image_session();
+    s.send(&window(1, 0, 30_000)).unwrap();
+    let h = header(1, 1_000, 2_000, 700, 80, 16);
+    assert!(h.data_len as usize > MAX_IMAGE_CHUNK);
+    assert_eq!(s.receive(&Message::SubtitleImage(h)), Ok(Verdict::Deliver));
+    assert_eq!(s.receive(&data(1, 0, 1)), Err(IpcError::InvalidField("image_chunk_size")));
+}
+
+#[test]
+fn given_the_largest_image_when_chunked_then_the_chunk_count_stays_far_below_the_index_limit() {
+    let h = SubtitleImageHeader { x: 0, y: 0, ..header(1, 1_000, 2_000, 1_024, 1_024, 256) };
+    assert!(h.data_len.div_ceil(MAX_IMAGE_CHUNK as u32) < 1_000);
+    let mut s = image_session();
+    s.send(&window(1, 0, 30_000)).unwrap();
+    deliver_image(&mut s, h).unwrap();
+}
+
+/// Bloquant 3 : des sauts répétés ne cumulent pas le compte de messages périmés d'un fils honnête.
+#[test]
+fn given_many_seeks_each_followed_by_a_few_stale_messages_when_received_then_the_child_is_not_killed() {
+    let mut s = image_session();
+    for epoch in 1..=40u32 {
+        s.send(&window(epoch, 0, 30_000)).unwrap();
+        if epoch > 1 {
+            for _ in 0..3 {
+                assert_eq!(s.receive(&data(epoch - 1, 0, 4)), Ok(Verdict::Stale));
+            }
+        }
+    }
+}
+
+/// Bloquant 4 : la poignée auxiliaire est distincte du fichier.
+#[test]
+fn given_an_aux_handle_equal_to_the_file_handle_when_validated_then_it_is_refused() {
+    let same = Message::OpenSubtitles {
+        epoch: 1,
+        file_handle: 0x10,
+        aux_handle: 0x10,
+        track_id: 0,
+        format_hint: Codec::VobSub,
+    };
+    assert_eq!(same.validate(), Err(IpcError::InvalidField("aux_handle")));
+}
+
+/// Mineur : le principal revalide l'alignement, la couleur et garde la troncature d'une cue venue du fils.
+#[test]
+fn given_a_cue_with_hostile_alignment_and_color_when_revalidated_then_they_are_neutralised() {
+    use utsushi_ipc::subtitle::revalidate_cues;
+    let mut cue = styled_cue(200, true, Some(0x0100_0000));
+    let kept = revalidate_cues(vec![cue.clone()]);
+    assert_eq!((kept[0].alignment, kept[0].truncated), (0, true));
+    assert_eq!(kept[0].lines[0].spans[0].color, None);
+    cue.alignment = 9;
+    cue.lines[0].spans[0].color = Some(0xFF_FFFF);
+    let kept = revalidate_cues(vec![cue]);
+    assert_eq!((kept[0].alignment, kept[0].lines[0].spans[0].color), (9, Some(0xFF_FFFF)));
 }

@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 7)
+# Protocole IPC d'Utsushi (version 8)
 
 Contrat entre le processus principal et ses trois fils (analyse, décodage, audio). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md) ; version 4 : sous-lot S.1 de [LOT-SON.md](LOT-SON.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -8,7 +8,7 @@ Contrat entre le processus principal et ses trois fils (analyse, décodage, audi
 [longueur u32][étiquette u8][charge]      entiers petit-boutiens
 ```
 
-La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (16 Kio), la trame est refusée sans lire plus. Seule la **sonde** peut dépasser `MAX_CONTROL_FRAME_LEN` (256 octets) : pour tout autre message, une trame plus longue est refusée dès que son étiquette est lue, avant la charge. Une trame de 256 octets au plus est lue dans un tampon fixe ; la seule allocation qui dépend du message est celle d'une sonde longue, après vérification de l'étiquette et de la borne de 16 Kio. Chaque type a une charge de forme fixe (sauf `PoolInit` et `Probe`, dont les nombres et les longueurs sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
+La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (16 Kio), la trame est refusée sans lire plus. Seuls la **sonde**, les lots de cues `SubtitleCues` et les morceaux d'image `SubtitleImageData` peuvent dépasser `MAX_CONTROL_FRAME_LEN` (256 octets) : pour tout autre message, une trame plus longue est refusée dès que son étiquette est lue, avant la charge. Une trame de 256 octets au plus est lue dans un tampon fixe ; la seule allocation qui dépend du message est celle d'une sonde longue, après vérification de l'étiquette et de la borne de 16 Kio. Chaque type a une charge de forme fixe (sauf `PoolInit` et `Probe`, dont les nombres et les longueurs sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
 
 ## Messages
 
@@ -89,7 +89,7 @@ dernier lot u8 (0 ou 1), nombre de cues u16 (au plus 512), puis par cue :
 - **Texte** (indice texte ou `Unknown`) : comme `Open` : des lots `SubtitleCues` jusqu'à `last`, avec l'échéance globale de la sonde.
 - **Images** (indice `Pgs` ou `VobSub`) : état `SubtitleImages`, un flux de **fenêtres** sans fin jusqu'à la fermeture. Le principal envoie `SubtitleWindow { epoch, from_ms, to_ms }` (de 1 ms à 120 s de large, dans les 7 jours) ; le fils répond par zéro ou plusieurs images puis `SubtitleWindowDone { epoch, from_ms }` (écho du début de la fenêtre, la plus ancienne en attente). **Deux fenêtres au plus en attente** par époque. Une fenêtre d'**époque supérieure** est un saut : les fenêtres et l'image en cours de l'ancienne époque sont abandonnées ; une époque inférieure est refusée (`EpochNotIncreasing`) ; ce qui arrive encore de l'ancienne époque est jeté (`Verdict::Stale`, 64 au plus, `StaleFlood` au-delà) ; une époque jamais demandée est refusée (`EpochFromFuture`).
 - **Image** : `SubtitleImage` (époque, début et fin d'affichage en ms, position x y et taille largeur hauteur sur le canevas de référence, taille du canevas, longueur de palette, longueur des données) puis des `SubtitleImageData` numérotés 0, 1, 2... sans trou. Les données sont la **palette RGBA** (`palette_len * 4` octets) puis un indice de palette d'**un octet** par pixel, ligne par ligne (`width * height`) ; `data_len = palette_len * 4 + width * height` exactement. Le principal ne décode rien, il revalide la forme et copie.
-- **Plafonds** (`limits`, tout dépassement ferme la session) : image de 4 Mpx au plus et 4 096 pixels de côté, palette de 1 à 256 entrées, canevas de 8 192 pixels de côté au plus et contenant l'image, morceau de 15 Kio au plus, **2 048 images et 32 Mio par fenêtre**, **16 images vivantes** (affichées en même temps), image qui doit rencontrer sa fenêtre. Un morceau hors ordre, en trop, un `SubtitleWindowDone` avec une image incomplète, ou sans fenêtre en attente : `InvalidField` ou `OutOfSequence`, session fermée.
+- **Plafonds** (`limits`, tout dépassement ferme la session) : image de 4 Mpx au plus et 4 096 pixels de côté, palette de 1 à 256 entrées, canevas de 8 192 pixels de côté au plus et contenant l'image, morceau de 15 Kio au plus, **2 048 images et 32 Mio par fenêtre**, **16 images vivantes** (affichées en même temps ; les débuts d'image ne reculent pas dans une fenêtre, `image_order`, et la fin de la fenêtre vide le compte), image qui doit rencontrer sa fenêtre ; **tout morceau non final est plein** (15 Kio, `image_chunk_size`), donc le nombre de morceaux est borné par la longueur annoncée ; un saut remet à zéro le compte des messages périmés ; `aux_handle` est distinct de `file_handle`. Un morceau hors ordre, en trop, un `SubtitleWindowDone` avec une image incomplète, ou sans fenêtre en attente : `InvalidField` ou `OutOfSequence`, session fermée.
 - **Chien de garde** : une échéance **par fenêtre** (2 s, `Timeouts::subtitle_window`, `Failure::SubtitleWindowTimeout`), posée quand la fenêtre devient la première en attente, réarmée à chaque `SubtitleWindowDone`, levée par un saut ou une erreur. Une session image n'attend pas de sonde.
 - **Erreurs** : `UnsupportedSubtitle` (16, codec ou variante non lisible) et `SubtitleTooLarge` (17, plafond dépassé côté fils) ; le fils s'arrête après l'une ou l'autre, comme pour toute erreur.
 
@@ -151,6 +151,7 @@ stateDiagram-v2
     Idle --> Closed: erreur du fils ou violation
     AwaitProbe --> Closed: erreur du fils ou violation
     AwaitCues --> Closed: erreur du fils ou violation
+    SubtitleImages --> Closed: erreur du fils ou violation
     Done --> Closed: erreur du fils ou violation
     AwaitPoolInit --> Closed: erreur du fils ou violation
     AwaitAudioRingInit --> Closed: erreur du fils ou violation
@@ -163,7 +164,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `OpenAudio`, `OpenSubtitles`, `SubtitleWindow`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply`, `SubtitleCues`, `SubtitleImage`, `SubtitleImageData` ni `SubtitleWindowDone` (`WrongDirection`).
 - **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
