@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use utsushi_audio::mft_aac::{
@@ -42,6 +42,16 @@ const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 fn handle_measure_lock() -> &'static RwLock<()> {
     static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
     LOCK.get_or_init(|| RwLock::new(()))
+}
+
+// Le verrou ne protege aucune donnee partagee (seulement l'exclusion pendant la mesure de
+// poignees) : un panic dans un test ne doit donc jamais empoisonner les autres tests.
+fn lock_handle_measure_exclusive() -> RwLockWriteGuard<'static, ()> {
+    handle_measure_lock().write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_handle_measure_shared() -> RwLockReadGuard<'static, ()> {
+    handle_measure_lock().read().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -269,28 +279,51 @@ fn enumerate_aac_mft_clsids_for_test() -> Vec<Option<GUID>> {
 /// et sans fuite de poignee.
 #[test]
 fn given_valid_aac_when_decoded_and_sought_then_uses_system32_dll_without_handle_leak() {
-    let _exclusive = handle_measure_lock().write().expect("verrou exclusif");
+    let _exclusive = lock_handle_measure_exclusive();
     // 1) Controle direct sur MftAacDecoder : chemin DLL System32 canonique + 0 fuite de poignee.
+    // On chauffe COM / Media Foundation / le pool de threads Windows sur plusieurs cycles complets,
+    // puis on mesure sur 4 paliers de 16 cycles (64 cycles) : un bruit ponctuel du runtime Windows
+    // (ex. +7 poignees en CI) ne croit pas avec les cycles, alors qu'une vraie fuite >= 1 poignee
+    // par cycle depasse largement les seuils sur le total (+64 vs 16) et sur les 3 derniers paliers
+    // (+48 vs 12).
     {
-        let warmup = MftAacDecoder::new(48_000, 2, &AAC_LC_48K_STEREO_ASC).expect("ouverture MftAacDecoder");
-        assert!(
-            is_allowed_system_aac_dll(warmup.loaded_module_path()),
-            "DLL chargee hors System32 autorise : {}",
-            warmup.loaded_module_path().display()
-        );
-        drop(warmup);
+        const WARMUP_CYCLES: usize = 4;
+        const STAGES: usize = 4;
+        const CYCLES_PER_STAGE: usize = 16;
+        const MAX_TOTAL_NOISE: u32 = 16;
+        const MAX_TAIL_NOISE: u32 = 12;
 
-        let before = current_handle_count();
-        for _ in 0..8 {
+        let run_cycle = || {
             let mut dec = MftAacDecoder::new(48_000, 2, &AAC_LC_48K_STEREO_ASC).expect("cycle MftAacDecoder");
-            assert!(is_allowed_system_aac_dll(dec.loaded_module_path()));
+            assert!(
+                is_allowed_system_aac_dll(dec.loaded_module_path()),
+                "DLL chargee hors System32 autorise : {}",
+                dec.loaded_module_path().display()
+            );
             dec.reset().expect("reset MftAacDecoder");
             drop(dec);
+        };
+
+        for _ in 0..WARMUP_CYCLES {
+            run_cycle();
         }
-        let after = current_handle_count();
+
+        let baseline = current_handle_count();
+        let mut stages = [0u32; STAGES];
+        for stage in &mut stages {
+            for _ in 0..CYCLES_PER_STAGE {
+                run_cycle();
+            }
+            *stage = current_handle_count();
+        }
+
+        let last = stages[STAGES - 1];
+        let total_growth = last.saturating_sub(baseline);
+        let tail_growth = last.saturating_sub(stages[0]);
         assert!(
-            after <= before + 2,
-            "fuite de poignee detectee sur 8 cycles MftAacDecoder : avant={before}, apres={after}"
+            total_growth <= MAX_TOTAL_NOISE && tail_growth <= MAX_TAIL_NOISE,
+            "fuite de poignee detectee sur {} cycles MftAacDecoder : baseline={baseline}, paliers={stages:?}, total=+{total_growth} (max {MAX_TOTAL_NOISE}), fin=+{tail_growth} (max {MAX_TAIL_NOISE})",
+            STAGES * CYCLES_PER_STAGE
         );
     }
 
@@ -372,7 +405,7 @@ fn given_valid_aac_when_decoded_and_sought_then_uses_system32_dll_without_handle
 /// THEN la MFT factice n'est jamais activee (`activations == 0`).
 #[test]
 fn given_local_priority_fake_aac_mft_when_opening_and_seeking_then_never_activated() {
-    let _shared = handle_measure_lock().read().expect("verrou");
+    let _shared = lock_handle_measure_shared();
     let _mf = MfTestGuard::start();
     let activations = Arc::new(AtomicUsize::new(0));
     let before = enumerate_aac_mft_clsids_for_test();
@@ -424,7 +457,7 @@ fn given_local_priority_fake_aac_mft_when_opening_and_seeking_then_never_activat
 /// THEN refuse fail-closed avant chargement.
 #[test]
 fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_closed() {
-    let _shared = handle_measure_lock().read().expect("verrou");
+    let _shared = lock_handle_measure_shared();
     let temp = TempDirGuard::create("dll-path");
     let fake_dir = temp.path.join("System32");
     fs::create_dir_all(&fake_dir).expect("creation faux System32");
@@ -500,7 +533,7 @@ fn given_dll_path_outside_system32_or_none_when_checked_then_rejected_fail_close
 /// THEN erreur propre sans plantage.
 #[test]
 fn given_corrupt_or_truncated_aac_when_decoded_then_clean_error_without_crash() {
-    let _shared = handle_measure_lock().read().expect("verrou");
+    let _shared = lock_handle_measure_shared();
     // 1) Fichier MP4 AAC tronque (fichier temporaire ZZ-TEST-* nettoye par TempDirGuard).
     let temp = TempDirGuard::create("corrupt");
     let full = fs::read(fixture_path("ZZ-TEST-s2-sine-aac.mp4")).expect("lecture fixture AAC");

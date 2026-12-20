@@ -2,7 +2,7 @@
 // barre de commandes du plein ecran (C37 : une seconde fenetre Slint, possedee et creee sans activation).
 // Aucune touche n'est lue ici hors activation d'un controle (controles.slint) : tout part vers la table d'actions.
 import { Theme } from "theme.slint";
-import { Button, Focus, SeekBar } from "controles.slint";
+import { Button, Focus, SeekBar, SeekTime } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
@@ -11,7 +11,7 @@ import { Texts } from "texts.slint";
 import { OsdWindow } from "osd.slint";
 import { MenuRow, MenuWindow } from "menu.slint";
 
-export { Focus, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -470,6 +470,7 @@ export component MainWindow inherits Window {
                         value: root.position-seconds;
                         marker-a: root.marker-a-seconds;
                         marker-b: root.marker-b-seconds;
+                        top-limit: video-area.absolute-position.y + video-area.height;
                         seek-to(seconds) => { root.seek-to(seconds); }
                     }
                     // Temps de droite : un clic le bascule entre la duree et le temps restant (souligne, C80).
