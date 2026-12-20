@@ -395,6 +395,25 @@ impl Model {
         &mut self.playlist
     }
 
+    /// Charge un dossier comme liste de lecture et active d'office « Fin : Fichier suivant » (modifiable ensuite).
+    pub fn load_playlist(&mut self, folder_name: &str, names: Vec<String>, ignored_count: usize, truncated: bool) {
+        self.playlist.load(folder_name, names, ignored_count, truncated);
+        if !self.playlist.is_empty() {
+            self.end_action = EndAction::NextFile;
+        }
+    }
+
+    /// Bascule le mode aleatoire avec une graine fixe (tests deterministes) sans couper la lecture.
+    pub fn toggle_playlist_shuffle_with_seed(&mut self, seed: u64) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        match self.playlist.toggle_shuffle_with_seed(seed) {
+            Some(enabled) => vec![Effect::Osd(OsdMessage::PlaylistShuffle { enabled })],
+            None => Vec::new(),
+        }
+    }
+
     pub fn set_playlist_focused(&mut self, focused: bool) {
         self.playlist.set_list_focused(focused);
     }
@@ -573,7 +592,8 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist) {
+        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist | ActionId::TogglePlaylistShuffle)
+        {
             return Vec::new();
         }
         let before_double_click = match input {
@@ -771,6 +791,15 @@ impl Model {
                     vec![Effect::FocusPlaylist]
                 } else {
                     vec![Effect::FocusWindow]
+                }
+            }
+            ActionId::TogglePlaylistShuffle => {
+                if !self.video_interactive() {
+                    Vec::new()
+                } else if let Some(enabled) = self.playlist.toggle_shuffle() {
+                    vec![Effect::Osd(OsdMessage::PlaylistShuffle { enabled })]
+                } else {
+                    Vec::new()
                 }
             }
             ActionId::OpenContextMenu => vec![Effect::OpenContextMenu],

@@ -25,6 +25,8 @@ export component PlaylistPanel inherits Rectangle {
     in property <int> hidden-before: 0;
     in property <int> hidden-after: 0;
     in property <bool> stopped-after-failures: false;
+    in property <bool> shuffle: false;
+    in property <int> shuffle-position: 0;
     in property <[PlaylistRow]> rows;
     in property <int> focus-tick: 0;
 
@@ -220,7 +222,9 @@ export component PlaylistPanel inherits Rectangle {
                 padding-bottom: 8px;
                 spacing: 2px;
                 Text {
-                    text: Texts.playlist-position(root.current-number, root.total);
+                    text: root.shuffle
+                        ? Texts.playlist-shuffle-progress(root.shuffle-position, root.total)
+                        : Texts.playlist-position(root.current-number, root.total);
                     color: Theme.text-muted;
                     font-size: Theme.font-size * 0.88;
                     wrap: word-wrap;
