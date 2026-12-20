@@ -1,4 +1,4 @@
-//! Du côté du processus d'analyse : les cues de l'analyseur SRT en messages du contrat IPC v6 (lot T.2a).
+//! Du côté du processus d'analyse : les cues de l'analyseur SRT en messages du contrat IPC v7 (lot T.2a).
 //!
 //! Les bornes de l'analyseur et celles du contrat sont les mêmes (10 lignes, 2 048 octets, 50 000 cues), sauf le
 //! nombre de fragments de style par cue, que le contrat plafonne à `MAX_CUE_SPANS` : un excédent est fusionné dans le

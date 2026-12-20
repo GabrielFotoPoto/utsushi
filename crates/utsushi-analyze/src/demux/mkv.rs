@@ -1501,6 +1501,7 @@ fn parse_track_entry<R: Read + Seek>(
         Some(b"V_MPEGH/ISO/HEVC") => Codec::Hevc,
         _ => return Err(DemuxError::UnsupportedCodec),
     };
+    track_info.codec = codec;
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(DemuxError::InvalidDimensions);
     }
