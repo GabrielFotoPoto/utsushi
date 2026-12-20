@@ -950,8 +950,7 @@ impl App {
     }
 
     /// Ouvre un dossier comme liste de lecture vidéo (S.7 vidéo, D20).
-    /// Refuse les chemins réseau (UNC, WebDAV, périphérique, lecteur mappé) avant tout accès disque ;
-    /// en cas d'erreur, la lecture en cours continue.
+    /// Refuse les chemins réseau UNC avant tout accès disque ; en cas d'erreur, la lecture en cours continue.
     fn open_folder(&self, dir: PathBuf) {
         let Ok(dir) = checked_path(dir.into_os_string()) else {
             self.report_folder_error(utsushi_ui::ErrorKind::FolderUnreadable, 0);
@@ -1011,12 +1010,12 @@ impl App {
     /// Ouvre un fichier ou un dossier : ligne de commande, dialogue ou glisser-déposer suivent ce seul chemin.
     /// Un dossier lance une liste de lecture ; un fichier seul vide toute liste active sans ouvrir le panneau.
     fn open_path(&self, path: PathBuf) {
-        // Tout chemin réseau ou de périphérique (dossier ou fichier) est refusé sans accès réseau (CS23, #216).
-        if folder::is_network_path(&path) {
+        // Chemin réseau UNC sans extension : traité comme ouverture de dossier et refusé sans accès réseau (CS23).
+        if folder::is_unc_path(&path) && path.extension().is_none() {
             self.open_folder(path);
             return;
         }
-        if path.is_dir() {
+        if !folder::is_unc_path(&path) && path.is_dir() {
             self.open_folder(path);
             return;
         }

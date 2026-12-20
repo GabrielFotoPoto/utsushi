@@ -83,20 +83,9 @@ impl ListError {
     }
 }
 
-/// Vrai si `path` designe un partage reseau ou un chemin de peripherique/WebDAV :
-/// UNC (`\\serveur\partage`, `\\?\UNC\...`, `//serveur/partage`, WebDAV `\\serveur@SSL\...`),
-/// peripherique (`\\.\...`, `//./...`, `\\?\GLOBALROOT\...`) ou URL WebDAV (`http(s)://`, `dav(s)://`).
-/// Les chemins locaux etendus (`\\?\C:\...`) restent acceptes.
+/// Vrai si `path` designe un partage reseau UNC (`\\serveur\partage`, `\\?\UNC\...` ou `//serveur/partage`).
+/// Les chemins locaux etendus (`\\?\C:\...`) et de peripherique (`\\.\...`) ne sont pas des chemins reseau.
 pub fn is_unc_path(path: &Path) -> bool {
-    is_network_path_with(path, |_| false)
-}
-
-/// Comme [`is_unc_path`], en refusant aussi les lecteurs reseau mappes (`GetDriveTypeW == DRIVE_REMOTE`).
-pub fn is_network_path(path: &Path) -> bool {
-    is_network_path_with(path, drive_is_remote)
-}
-
-fn is_network_path_with(path: &Path, drive_is_remote: impl Fn(&str) -> bool) -> bool {
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
     {
@@ -104,62 +93,23 @@ fn is_network_path_with(path: &Path, drive_is_remote: impl Fn(&str) -> bool) -> 
     }
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\") {
-        if starts_with_ignore_ascii_case(rest, r"UNC\") || starts_with_ignore_ascii_case(rest, r"GLOBALROOT\") {
-            return true;
-        }
-        return drive_root_of(rest).is_some_and(|root| drive_is_remote(&root));
+        return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\");
     }
-    if text.starts_with(r"\\") || text.starts_with("//") {
-        return true;
+    if text.starts_with(r"\\.\") {
+        return false;
     }
-    if ["http://", "https://", "dav://", "davs://"].iter().any(|scheme| starts_with_ignore_ascii_case(&text, scheme)) {
-        return true;
-    }
-    drive_root_of(&text).is_some_and(|root| drive_is_remote(&root))
-}
-
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-fn drive_root_of(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some(format!("{}:\\", bytes[0].to_ascii_uppercase() as char));
-    }
-    None
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn drive_is_remote(root: &str) -> bool {
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    use windows::core::{HSTRING, PCWSTR};
-    // Constante Win32 `DRIVE_REMOTE` (identique a `utsushi-process::acl_repair`).
-    const DRIVE_REMOTE: u32 = 4;
-    let wide_root = HSTRING::from(root);
-    // SAFETY : lecture seule du type de volume pour une racine locale (ex. "C:\").
-    unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) == DRIVE_REMOTE }
-}
-
-#[cfg(not(windows))]
-fn drive_is_remote(_root: &str) -> bool {
-    false
+    text.starts_with(r"\\") || text.starts_with("//")
 }
 
 /// Liste les fichiers video pris en charge d'un dossier, dans l'ordre naturel, sans recursion ni lien symbolique.
-/// Refuse les chemins reseau (UNC, WebDAV, peripherique, lecteur mappe) avant tout acces disque.
+/// Refuse les chemins reseau UNC avant tout acces disque.
 pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
     list_folder_within(dir, MAX_ENTRIES)
 }
 
 /// Comme [`list_folder`], en lisant au plus `limit` entrees du dossier.
 pub fn list_folder_within(dir: &Path, limit: usize) -> Result<FolderListing, ListError> {
-    list_folder_impl(dir, limit, is_network_path)
-}
-
-fn list_folder_impl(dir: &Path, limit: usize, is_network: impl Fn(&Path) -> bool) -> Result<FolderListing, ListError> {
-    if is_network(dir) {
+    if is_unc_path(dir) {
         return Err(ListError::NetworkPath);
     }
     if dir.as_os_str().is_empty() {
@@ -543,64 +493,18 @@ mod tests {
     }
 
     #[test]
-    fn given_unc_webdav_and_device_paths_when_checked_or_listed_then_network_paths_are_refused_without_disk_access() {
-        for network in [
-            r"\\serveur\partage",
-            r"\\serveur\partage\DEMO-Serie",
-            r"\\?\UNC\serveur\partage",
-            "//serveur/partage",
-            r"\\serveur@SSL\DavWWWRoot\DEMO",
-            r"\\serveur@8080\DEMO\film.mp4",
-            r"\\?\UNC\serveur@SSL\DavWWWRoot\DEMO",
-            "http://serveur.exemple.test/DEMO/",
-            "https://serveur.exemple.test/DEMO/film.mp4",
-            "dav://serveur.exemple.test/DEMO",
-            "DAVS://serveur.exemple.test/DEMO",
-            r"\\.\pipe\DEMO",
-            r"\\.\C:\DEMO-Serie",
-            "//./C:/DEMO-Serie",
-            r"\\?\GLOBALROOT\Device\Mup\serveur\partage",
-        ] {
-            let path = Path::new(network);
-            assert!(is_unc_path(path), "{network}");
-            assert!(is_network_path_with(path, |_| false), "{network}");
-            assert_eq!(
-                list_folder_impl(path, MAX_ENTRIES, |p| is_network_path_with(p, |_| false)),
-                Err(ListError::NetworkPath)
-            );
+    fn given_unc_paths_when_checked_or_listed_then_network_paths_are_refused_without_disk_access() {
+        for unc in
+            [r"\\serveur\partage", r"\\serveur\partage\DEMO-Serie", r"\\?\UNC\serveur\partage", "//serveur/partage"]
+        {
+            let path = Path::new(unc);
+            assert!(is_unc_path(path), "{unc}");
+            assert_eq!(list_folder(path), Err(ListError::NetworkPath));
         }
         for local in [r"C:\DEMO-Serie", r"\\?\C:\DEMO-Serie", r"D:\Videos\DEMO"] {
             assert!(!is_unc_path(Path::new(local)), "{local}");
-            assert!(!is_network_path_with(Path::new(local), |_| false), "{local}");
         }
         assert_eq!(ListError::NetworkPath.kind(), ErrorKind::FolderNetworkRefused);
-    }
-
-    #[test]
-    fn given_a_mapped_network_drive_when_checked_or_listed_then_it_is_refused_without_network_access() {
-        let fake_remote = |root: &str| root.eq_ignore_ascii_case("Z:\\");
-        let check = |p: &Path| is_network_path_with(p, fake_remote);
-        for mapped in [
-            r"Z:",
-            r"Z:\",
-            r"Z:\DEMO-Serie",
-            r"Z:\DEMO-Serie\film.mp4",
-            "z:/DEMO-Serie",
-            r"\\?\Z:\DEMO-Serie",
-            r"\\?\z:\DEMO-Serie\film.mp4",
-        ] {
-            let path = Path::new(mapped);
-            assert!(check(path), "{mapped}");
-            assert_eq!(list_folder_impl(path, MAX_ENTRIES, check), Err(ListError::NetworkPath));
-        }
-        for local in [
-            r"C:\DEMO-Serie",
-            r"\\?\C:\DEMO-Serie",
-            r"D:\Videos\DEMO",
-            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\DEMO",
-        ] {
-            assert!(!check(Path::new(local)), "{local}");
-        }
     }
 
     #[test]
