@@ -1,5 +1,9 @@
 //! Lot T.2b : l'analyse d'un SRT externe avec le **vrai** fils confiné (`utsushi-analyze-child --subtitles`), la poignée en
 //! lecture seule et le chien de garde. Critères CT2, CT11, CT13, CT17 et A3. Données fictives `ZZ-TEST`.
+//!
+//! Les tests qui lancent le fils sont `#[ignore]` (comme les autres tests de fils du dépôt) : le fils confiné exige que
+//! `target/debug` soit lisible par AppContainer (ACE RX `*S-1-15-2-1`), ce que le runner de la CI n'a pas ; ils tournent par
+//! `scripts/verify.ps1`. Restent en CI : refus du principal (UNC, dossier, absent, trop gros) et fils introuvable.
 #![cfg(windows)]
 
 mod commun;
@@ -26,6 +30,7 @@ fn analyse(path: &Path) -> Result<Vec<utsushi_ipc::SubtitleCue>, SubtitleError> 
 
 /// CT2 : GIVEN `ZZ-TEST-film.fr.srt` WHEN il est analysé par le fils confiné THEN les cues arrivent revalidées, triées.
 #[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
 fn given_un_srt_valide_when_il_est_analyse_par_le_fils_confine_then_les_cues_arrivent() {
     let dir = Scratch::new("st-valide");
     let path = dir.write("ZZ-TEST-film.fr.srt", SRT.as_bytes());
@@ -39,6 +44,7 @@ fn given_un_srt_valide_when_il_est_analyse_par_le_fils_confine_then_les_cues_arr
 
 /// CT11 : fichier qui n'est pas du SRT (ou vide, ou texte binaire) : erreur typée, jamais de plantage.
 #[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
 fn given_un_fichier_invalide_when_il_est_analyse_then_erreur_invalid() {
     let dir = Scratch::new("st-invalide");
     for (nom, octets) in [
@@ -62,6 +68,7 @@ fn given_un_fichier_de_plus_de_8_mio_when_il_est_ouvert_then_erreur_too_large_sa
 /// CT13 (défense en profondeur) : même un fichier qui franchit la pré-vérification du principal (il grossit après) est
 /// refusé par le fils, qui borne sa lecture.
 #[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
 fn given_un_srt_a_trop_de_cues_when_le_fils_l_analyse_then_erreur_too_large() {
     let dir = Scratch::new("st-cues");
     let mut srt = String::new();
@@ -101,6 +108,7 @@ fn given_un_fils_introuvable_when_l_analyse_est_demandee_then_erreur_failed() {
 
 /// Un message d'erreur n'expose ni chemin ni texte du fichier.
 #[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
 fn given_une_erreur_when_elle_est_affichee_then_aucun_chemin_ni_texte_du_fichier() {
     let dir = Scratch::new("st-msg");
     let path = dir.write("ZZ-TEST-secret-dialogue.srt", b"ZZ-TEST-dialogue-secret seulement du texte");
@@ -113,6 +121,7 @@ fn given_une_erreur_when_elle_est_affichee_then_aucun_chemin_ni_texte_du_fichier
 /// A2 : GIVEN `ZZ-TEST-film.fr.srt` analysé par le vrai fils WHEN la position avance THEN la cue s'affiche de son début
 /// (inclus) à sa fin (exclue), en texte brut, et rien en dehors.
 #[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
 fn given_un_srt_analyse_par_le_fils_when_la_position_avance_then_la_cue_s_affiche_de_son_debut_inclus_a_sa_fin_exclue()
 {
     let dir = Scratch::new("st-a2");

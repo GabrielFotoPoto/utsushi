@@ -31,7 +31,7 @@ Invoke-Step 'superposition (vraies fenetres)' { cargo test -p utsushi-app --lock
 Invoke-Step 'superposition de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test osd -- --ignored --nocapture }
 Invoke-Step 'menu contextuel (vraies fenetres, spike de la voie A)' { cargo test -p utsushi-app --locked --test menu_contextuel -- --ignored --nocapture }
 Invoke-Step 'menu contextuel de bout en bout (vrai utsushi.exe)' { cargo test -p utsushi-app --locked --test menu_contextuel_e2e -- --ignored --nocapture }
-Invoke-Step 'sous-titres externes : fils confine reel (CT2, CT11, CT13, CT17, A3)' { cargo test -p utsushi-app --locked --test sous_titres }
+Invoke-Step 'sous-titres externes : fils confine reel (CT2, CT11, CT13, CT17, A3)' { cargo test -p utsushi-app --locked --test sous_titres -- --ignored --nocapture }
 Invoke-Step 'sous-titres a l ecran (vraies fenetres, superposition)' { cargo test -p utsushi-app --locked --test sous_titres_ecran -- --ignored --nocapture }
 # Instance unique (sous-lot 2.2) : deux vrais processus, fenetres reelles pendant une dizaine de secondes.
 Invoke-Step 'instance unique de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test instance_unique_e2e -- --ignored --test-threads=1 }
