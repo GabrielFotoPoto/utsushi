@@ -12,6 +12,8 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
   - À l'ouverture d'un dossier (`Ctrl+Maj+O`, glisser-déposer ou ligne de commande), « Fin : Fichier suivant » (`EndAction::NextFile`) est activé d'office tout en restant modifiable ; l'ouverture d'un fichier seul laisse l'action de fin inchangée.
   - Traductions FR/EN complètes, aucune dépendance nouvelle, aucune donnée personnelle ni écriture disque. Tests : `crates/utsushi-ui/tests/liste_aleatoire.rs`.
 
+- Analyseur tx3g (`mov_text`, MP4) et sa cible de fuzzing (lot ST.4 des sous-titres complets, T2) : `utsushi-analyze::subtitles::tx3g` produit des cues texte à partir d'échantillons préfixés par la longueur du texte sur 16 bits, en UTF-8 ou UTF-16 avec BOM, ignore les boîtes de style (`styl`, `hlit`, `krok`) et les échantillons vides, invalides, trop longs (64 Kio au plus) ou hors bornes (10 lignes, 2 048 octets, 1 h, 7 jours) sans empêcher la lecture des suivants ; texte assaini (contrôles, BiDi et invisibles retirés, marques U+200E/U+200F/U+061C gardées), jamais journalisé. Aucune dépendance, aucune écriture disque. Tests : `crates/utsushi-analyze/tests/subtitles_tx3g.rs` ; cible `tx3g` et semences `fuzz/seeds/tx3g/`.
+
 ## [0.3.0-rc.1] - 2026-12-20
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
