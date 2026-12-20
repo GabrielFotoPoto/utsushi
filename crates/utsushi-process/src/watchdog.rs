@@ -60,11 +60,13 @@ pub(crate) struct Watchdog {
     /// Le décodeur est en mode pas à pas (`Step`) : il ne livre qu'une image par `Step`, donc un emplacement libre
     /// ne signifie plus qu'une image doit suivre toute seule.
     stepping: bool,
+    /// Une sélection de piste audio attend sa réponse : un bloc déjà en vol ne lève pas le délai.
+    select_pending: bool,
 }
 
 impl Watchdog {
     pub(crate) fn new(peer: Peer, timeouts: Timeouts) -> Watchdog {
-        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new(), stepping: false }
+        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new(), stepping: false, select_pending: false }
     }
 
     /// À appeler après chaque message accepté par `session`.
@@ -75,6 +77,11 @@ impl Watchdog {
                 // Un seek rend tous les emplacements et quitte le mode pas à pas : les fences de l'ancienne époque ne comptent plus.
                 self.fences.clear();
                 self.stepping = false;
+                // L'attente d'une réponse de sélection survit au `Seek` : le fils répond sous l'ancienne époque, et la
+                // session refuse tout bloc de la nouvelle avant cette réponse. Seuls `Open` et `OpenAudio` repartent à zéro.
+                if matches!(trigger, Trigger::Sent(Message::Open { .. } | Message::OpenAudio { .. })) {
+                    self.select_pending = false;
+                }
                 match self.peer {
                     Peer::Analyze | Peer::Subtitles => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
@@ -103,8 +110,12 @@ impl Watchdog {
             }
             // Sélection de piste : le fils doit répondre (même si le principal tient un bloc en pause, il lit la
             // sélection en attendant sa libération) ; sans réponse il est bloqué.
-            Trigger::Sent(Message::SelectAudioTrack { .. }) => self.arm(now, self.timeouts.frame, Failure::NoFrame),
+            Trigger::Sent(Message::SelectAudioTrack { .. }) => {
+                self.select_pending = true;
+                self.arm(now, self.timeouts.frame, Failure::NoFrame);
+            }
             Trigger::Received(Message::AudioTrackReply { .. }) => {
+                self.select_pending = false;
                 self.phase = None;
                 // Aucun bloc tenu par le principal : le fils doit livrer le suivant.
                 if session.state() == State::Streaming && session.audio_pending_count() == 0 {
@@ -112,18 +123,29 @@ impl Watchdog {
                 }
             }
             // Le principal tient le bloc : le fils n'a rien à livrer avant qu'il soit rendu (pause, sortie pleine).
-            Trigger::Received(Message::AudioBlockReady { .. }) => self.phase = None,
+            Trigger::Received(Message::AudioBlockReady { .. }) => {
+                if !self.select_pending {
+                    self.phase = None;
+                }
+            }
             // Bloc rendu : le fils doit livrer le suivant (ou la fin du flux, qui lève le délai).
             Trigger::Sent(Message::AudioBlockRelease { .. }) => {
                 if session.state() == State::Streaming {
                     self.arm(now, self.timeouts.frame, Failure::NoFrame);
                 }
             }
-            Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
+            // Après `Eos` le fils répond encore à une sélection en attente (refus typé) : le délai de la réponse reste.
+            Trigger::Received(Message::Eos { .. }) => {
+                if !self.select_pending {
+                    self.phase = None;
+                }
+            }
+            Trigger::Received(Message::Hello { .. } | Message::Probe(_)) => self.phase = None,
             // Lots de cues : l'échéance est **globale** (posée à l'`Open`, jamais réarmée par un lot : un fils qui envoie des
             // lots au compte-gouttes ne la prolonge pas) ; elle est levée au dernier lot.
             Trigger::Received(Message::SubtitleCues { last: true, .. }) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
+                self.select_pending = false;
                 self.phase = None;
                 self.fences.clear();
             }
@@ -566,6 +588,58 @@ mod tests {
         rig.receive(reply, secs(5));
         assert_eq!(rig.failure_at(secs(24)), None);
         assert_eq!(rig.failure_at(secs(25)), Some(Failure::NoFrame));
+    }
+
+    // GIVEN une sélection de piste envoyée puis un bloc déjà en vol WHEN la réponse n'arrive pas THEN NoFrame (le bloc ne
+    // lève pas le délai) ; GIVEN la réponse WHEN le bloc reste tenu THEN plus de délai.
+    #[test]
+    fn audio_block_in_flight_after_a_select_does_not_cancel_the_wait_for_the_reply() {
+        let mut rig = audio_streaming();
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(10));
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(11));
+        assert_eq!(rig.failure_at(secs(29)), None);
+        assert_eq!(rig.failure_at(secs(30)), Some(Failure::NoFrame), "le bloc en vol n'a pas levé le délai");
+        let reply = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 2 };
+        rig.receive(reply, secs(12));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN une sélection en attente WHEN un seek change d'époque THEN l'attente de la réponse survit (la session refuse
+    // les blocs de la nouvelle époque avant elle) ; la réponse d'ancienne époque la lève.
+    #[test]
+    fn audio_seek_during_a_select_keeps_the_pending_reply_wait_until_the_old_epoch_reply() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(10));
+        rig.send(Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }, secs(11));
+        assert_eq!(rig.failure_at(secs(30)), None);
+        assert_eq!(rig.failure_at(secs(31)), Some(Failure::NoFrame), "pas de réponse : le fils est bloqué");
+        let reply = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 48_000, channels: 2 };
+        rig.receive(reply, secs(12));
+        rig.receive(Message::AudioBlockReady { epoch: 2, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(13));
+        assert_eq!(rig.failure_at(secs(3600)), None, "bloc tenu par le principal après la réponse");
+    }
+
+    // GIVEN une sélection de piste en attente WHEN `Eos` arrive THEN le fils répond encore : le délai de la réponse
+    // reste armé ; la réponse le lève.
+    #[test]
+    fn audio_end_of_stream_during_a_select_keeps_the_reply_wait() {
+        let mut rig = audio_streaming();
+        rig.receive(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }, secs(2));
+        rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3));
+        rig.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }, secs(4));
+        rig.receive(Message::Eos { epoch: 1 }, secs(5));
+        assert_eq!(rig.failure_at(secs(23)), None);
+        assert_eq!(rig.failure_at(secs(24)), Some(Failure::NoFrame), "la réponse n'est jamais venue");
+        let reply = Message::AudioTrackReply {
+            epoch: 1,
+            track_id: 3,
+            code: Some(utsushi_ipc::ErrorCode::NotSupported),
+            sample_rate: 0,
+            channels: 0,
+        };
+        rig.receive(reply, secs(6));
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 
     // GIVEN un bloc PCM tenu par le principal pendant une pause WHEN plus de 20 s passent THEN aucun NoFrame.

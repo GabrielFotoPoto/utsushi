@@ -9,3 +9,4 @@ Vidéos de synthèse 100 % fictives (mire `testsrc` 320x180 à 10 i/s, 3 s, H.26
 - `ZZ-TEST-r4-opus-seul.mkv` : MKV, H.264 + Opus seul (aucune piste lisible : vidéo sans son et avis).
 
 Régénération (ffmpeg dans le PATH, testé avec ffmpeg 9.1) : `powershell -NoProfile -File generate.ps1`.
+- `ZZ-TEST-m1-trois-pistes.mkv` : MKV, H.264 + FLAC « Original » (défaut), Opus (illisible), FLAC mono 44,1 kHz « Commentary » (piste audio suivante, M.1).

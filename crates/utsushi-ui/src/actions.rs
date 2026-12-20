@@ -105,6 +105,8 @@ pub enum ActionId {
     PlaylistPlay,
     /// Ouvre le menu contextuel : clic droit, touche Menu, Maj+F10 (lot M.0).
     OpenContextMenu,
+    /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
+    NextAudioTrack,
     /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
     Shortcuts,
     /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
@@ -116,7 +118,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 59] = [
+    pub const ALL: [ActionId; 60] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -172,6 +174,7 @@ impl ActionId {
         ActionId::PlaylistLast,
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
+        ActionId::NextAudioTrack,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
         ActionId::Properties,
@@ -236,6 +239,7 @@ impl ActionId {
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
+            ActionId::NextAudioTrack => "next-audio-track",
             ActionId::Shortcuts => "shortcuts",
             ActionId::CloseShortcuts => "close-shortcuts",
             ActionId::Properties => "properties",
@@ -542,7 +546,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 75] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 76] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -615,6 +619,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 75] = [
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
+    ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
     ("F1", Context::Always, "shortcuts"),
     ("Shift+?", Context::Always, "shortcuts"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
@@ -1359,6 +1364,21 @@ mod tests {
     }
 
     // --- Sous-lot 2.9 : image par image vers l'avant (C76) -------------------------------------------------------------
+
+    /// 4.7 : le raccourci a des modificateurs (D15), il est unique et atteignable au clavier.
+    #[test]
+    fn given_the_next_audio_track_action_when_the_table_is_read_then_ctrl_shift_u_is_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('u'), ctrl_shift), none), Some(ActionId::NextAudioTrack));
+        assert_eq!(
+            table.resolve(Input::Key(KeyCode::Char('u'), Modifiers { ctrl: false, alt: false, shift: false }), none),
+            None
+        );
+        assert_eq!(ActionId::NextAudioTrack.name(), "next-audio-track");
+        assert_eq!(table.inputs_of(ActionId::NextAudioTrack).len(), 1);
+    }
 
     #[test]
     fn given_the_step_frame_action_when_the_table_is_read_then_ctrl_right_is_bound_with_a_stable_name() {

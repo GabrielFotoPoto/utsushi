@@ -934,3 +934,12 @@ msgstr "File properties"
 
 msgid "Fermer les propriétés"
 msgstr "Close properties"
+
+msgid "Une seule piste audio lisible"
+msgstr "One audio track only"
+
+msgid "Audio : {} ({}/{})"
+msgstr "Audio: {} ({}/{})"
+
+msgid "Piste audio suivante"
+msgstr "Next audio track"

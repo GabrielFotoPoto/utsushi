@@ -30,6 +30,21 @@ pub enum OsdMessage {
     Muted,
     /// Saut de chapitre (#76) : index 1..=total, nombre total, titre déjà assaini par `Title`.
     Chapter { index: u16, total: u16, title: String },
+    /// Piste audio choisie, `index` sur `total` (rangs à partir de 1, lot M.1) ; `label` est l'intitulé brut de la piste,
+    /// déjà assaini et tronqué (texte brut, jamais interprété ni journalisé).
+    AudioTrack { index: u8, total: u8, label: String },
+    /// Une seule piste audio lisible : rien ne change (lot M.1).
+    SingleAudioTrack,
+}
+
+/// Texte brut venu d'un fichier (intitulé de piste) : son `Debug` n'en montre que la taille (C29).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HiddenText(pub String);
+
+impl std::fmt::Debug for HiddenText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HiddenText({} octets)", self.0.len())
+    }
 }
 
 impl std::fmt::Debug for OsdMessage {
@@ -51,6 +66,13 @@ impl std::fmt::Debug for OsdMessage {
                 .field("total", total)
                 .field("title_bytes", &title.len())
                 .finish(),
+            Self::AudioTrack { index, total, label } => f
+                .debug_struct("AudioTrack")
+                .field("index", index)
+                .field("total", total)
+                .field("label_bytes", &label.len())
+                .finish(),
+            Self::SingleAudioTrack => write!(f, "SingleAudioTrack"),
         }
     }
 }
@@ -80,6 +102,8 @@ impl OsdMessage {
             Self::Volume { .. } => "volume",
             Self::Muted => "muted",
             Self::Chapter { .. } => "chapter",
+            Self::AudioTrack { .. } => "audio-track",
+            Self::SingleAudioTrack => "audio-single",
         }
     }
 
@@ -90,8 +114,9 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
-            Self::Muted => 0,
+            Self::Muted | Self::SingleAudioTrack => 0,
             Self::Chapter { index, .. } => i32::from(*index),
+            Self::AudioTrack { index, .. } => i32::from(*index),
         }
     }
 
@@ -100,6 +125,7 @@ impl OsdMessage {
         match self {
             Self::Limited { requested, .. } => *requested,
             Self::Chapter { total, .. } => i32::from(*total),
+            Self::AudioTrack { total, .. } => i32::from(*total),
             _ => 0,
         }
     }
@@ -108,6 +134,7 @@ impl OsdMessage {
     pub fn detail(&self) -> &str {
         match self {
             Self::Chapter { title, .. } => title.as_str(),
+            Self::AudioTrack { label, .. } => label.as_str(),
             _ => "",
         }
     }
@@ -196,6 +223,19 @@ mod tests {
     fn given_a_known_bitrate_when_described_then_it_is_debit_in_kbps() {
         let message = OsdMessage::debit(Some(2_500_000));
         assert_eq!((message.kind(), message.amount()), ("debit", 2500));
+    }
+
+    #[test]
+    fn given_an_audio_track_choice_when_described_then_rank_total_and_label_are_separate() {
+        let message = OsdMessage::AudioTrack { index: 2, total: 3, label: "eng - Commentary".to_owned() };
+        assert_eq!(
+            (message.kind(), message.amount(), message.requested(), message.detail()),
+            ("audio-track", 2, 3, "eng - Commentary")
+        );
+        let single = OsdMessage::SingleAudioTrack;
+        assert_eq!((single.kind(), single.amount()), ("audio-single", 0));
+        // Le journal de débogage ne recopie jamais l'intitulé (C29).
+        assert!(!format!("{message:?}").contains("Commentary"));
     }
 
     #[test]

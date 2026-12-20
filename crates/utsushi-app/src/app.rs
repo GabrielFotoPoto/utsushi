@@ -929,6 +929,7 @@ impl App {
                 Effect::CloseFile => self.close_file(),
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
+                Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
@@ -1054,6 +1055,7 @@ impl App {
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
         self.main.set_audio_notice_id("".into());
+        self.main.set_audio_track_index(0);
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
         self.main.set_sandbox_repair_rollback("".into());
@@ -1178,6 +1180,7 @@ impl App {
         self.opening.borrow_mut().close(serial);
         self.set_notice(None, None);
         self.main.set_audio_notice_id("".into());
+        self.main.set_audio_track_index(0);
         self.sync_data();
         self.apply(effects);
     }
@@ -1301,6 +1304,19 @@ impl App {
                 }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
+            Event::AudioTrack { index, total, label, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.main.set_audio_track_index(i32::from(index));
+                    self.main.set_audio_track_total(i32::from(total));
+                    self.main.set_audio_track_label(label.0.as_str().into());
+                    self.show_osd(OsdMessage::AudioTrack { index, total, label: label.0 });
+                }
+            }
+            Event::AudioTrackSingle { serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.show_osd(OsdMessage::SingleAudioTrack);
+                }
+            }
             Event::Bitrate(value) => {
                 let message = self.model.borrow().bitrate_message(value);
                 if let Some(message) = message {

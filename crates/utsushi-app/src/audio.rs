@@ -12,10 +12,8 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
-#[cfg(feature = "test-hooks")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -123,6 +121,20 @@ pub trait AudioControl {
     /// Nombre de blocs PCM reçus du fils audio : zéro tant que rien n'a joué (l'ouverture a pu échouer).
     fn blocks_received(&self) -> u64 {
         0
+    }
+    /// Demande la bascule vers la piste audio `track_id` du conteneur (M.1) ; l'issue vient par `take_track_result`.
+    fn select_track(&mut self, _track_id: u32) {}
+    /// Issue d'une bascule demandée : la piste jouée, ou la raison du refus (la piste précédente continue).
+    fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
+        None
+    }
+}
+
+/// Genre d'avis pour une bascule de piste refusée par le fils (la piste précédente continue).
+fn audio_track_refusal_kind(code: ErrorCode) -> ErrorKind {
+    match code {
+        ErrorCode::UnsupportedAudio | ErrorCode::UnsupportedAudioAc3 => ErrorKind::UnsupportedAudio,
+        _ => ErrorKind::AudioStopped,
     }
 }
 
@@ -436,6 +448,12 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     open_start_us: i64,
     /// Piste du conteneur à ouvrir (`OpenAudio`) ; `None` : piste par défaut (`Open`).
     track_id: Option<u32>,
+    /// Dernier `AudioRingInit` accepté : base du nouveau format après une bascule de piste (M.1).
+    ring_init: Option<AudioRingInit>,
+    /// Piste demandée par `SelectAudioTrack`, en attente de `AudioTrackReply`.
+    pending_select: Option<u32>,
+    /// Issue de la dernière sélection de piste, reprise par `take_track_result`.
+    track_result: Option<Result<u32, ErrorKind>>,
     ring_ready: bool,
     paused: bool,
     eos: bool,
@@ -557,6 +575,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             epoch: 1,
             open_start_us: start_us.max(0),
             track_id: None,
+            ring_init: None,
+            pending_select: None,
+            track_result: None,
             ring_ready: false,
             paused,
             eos: false,
@@ -905,6 +926,16 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     }
                 }
                 ChildEvent::Message(Message::StatsReply { .. }) => {}
+                ChildEvent::Message(Message::AudioTrackReply { epoch, track_id, code, sample_rate, channels }) => {
+                    // La réponse peut venir d'avant un saut : le format du tampon a changé quand même.
+                    if epoch <= self.epoch && self.pending_select == Some(track_id) {
+                        self.pending_select = None;
+                        self.track_result = Some(match code {
+                            None => self.adopt_track_format(sample_rate, channels).map(|()| track_id),
+                            Some(code) => Err(audio_track_refusal_kind(code)),
+                        });
+                    }
+                }
                 ChildEvent::Message(_) => return Err(ErrorKind::AudioStopped),
                 ChildEvent::Failed(failure) => return Err(audio_error_kind(&failure)),
             }
@@ -925,6 +956,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             return Err(ErrorKind::UnsupportedAudio);
         }
         self.input_format = Some(format);
+        self.ring_init = Some(init.clone());
         self.ring_ready = true;
 
         if self.output.is_none() && !self.stop_gate.is_stopped() {
@@ -977,6 +1009,59 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(target_us) = self.pending_seek.take().and_then(|t| self.seek_gate.request(t)) {
             self.send_seek(target_us)?;
         }
+        Ok(())
+    }
+
+    /// Demande la bascule vers la piste `track_id` (M.1). Refusée tout de suite si le tampon n'est pas prêt ou si une
+    /// bascule est déjà en cours ; sinon l'issue arrive avec `AudioTrackReply`.
+    pub fn select_track(&mut self, track_id: u32) {
+        if !self.ring_ready || self.pending_select.is_some() {
+            self.track_result = Some(Err(ErrorKind::AudioStopped));
+            return;
+        }
+        match self.child.send(Message::SelectAudioTrack { epoch: self.epoch, track_id }) {
+            Ok(()) => self.pending_select = Some(track_id),
+            Err(_) => self.track_result = Some(Err(ErrorKind::AudioStopped)),
+        }
+    }
+
+    /// Issue de la dernière bascule demandée, une seule fois.
+    pub fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
+        self.track_result.take()
+    }
+
+    /// Adopte le format de la nouvelle piste : le tampon est relu sous ce format (fréquence et canaux), les échantillons
+    /// de l'ancienne piste encore en attente sont jetés et le rééchantillonneur est refait pour la sortie courante.
+    fn adopt_track_format(&mut self, sample_rate: u32, channels: u8) -> Result<(), ErrorKind> {
+        let Some(mut init) = self.ring_init.clone() else { return Err(ErrorKind::AudioStopped) };
+        (init.sample_rate, init.channels) = (sample_rate, channels);
+        let format = match self.ring.accept_init(&init, self.expected_handle) {
+            Ok(format) => format,
+            Err(_) => {
+                self.child.stop();
+                return Err(ErrorKind::AudioStopped);
+            }
+        };
+        if !is_supported_channel_count(format.channels()) {
+            self.child.stop();
+            return Err(ErrorKind::UnsupportedAudio);
+        }
+        self.ring_init = Some(init);
+        self.input_format = Some(format);
+        self.pending_pcm.clear();
+        self.pending_pos = 0;
+        // Le bloc de l'ancienne piste tenu (pause, sortie pleine) est rendu : le fils l'attend pour continuer.
+        if let Some((offset_bytes, frames)) = self.pending_release.take() {
+            self.release_block(offset_bytes, frames)?;
+        }
+        if let Some(output) = self.output.as_mut() {
+            output.clear();
+            self.resampler = Some(
+                PcmResampler::new(format.sample_rate(), output.sample_rate(), resampler_channels(format.channels()))
+                    .map_err(|_| ErrorKind::AudioStopped)?,
+            );
+        }
+        self.reset_clock();
         Ok(())
     }
 
@@ -1133,6 +1218,7 @@ enum AudioCmd {
     SetPaused(bool),
     Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
+    SelectTrack(u32),
     Stop,
 }
 
@@ -1154,6 +1240,8 @@ struct AudioThreadTelemetry {
     clock_generation: Arc<AtomicU64>,
     clock_position_us: Arc<AtomicI64>,
     clock_finished: Arc<AtomicBool>,
+    /// Issues de bascule de piste, du fil pilote vers le moteur.
+    track_results: Arc<Mutex<std::collections::VecDeque<Result<u32, ErrorKind>>>>,
 }
 
 impl AudioThreadTelemetry {
@@ -1165,6 +1253,7 @@ impl AudioThreadTelemetry {
             clock_generation: Arc::new(AtomicU64::new(0)),
             clock_position_us: Arc::new(AtomicI64::new(AUDIO_CLOCK_INVALID)),
             clock_finished: Arc::new(AtomicBool::new(false)),
+            track_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -1176,6 +1265,7 @@ impl AudioThreadTelemetry {
             clock_generation: Arc::clone(&self.clock_generation),
             clock_position_us: Arc::clone(&self.clock_position_us),
             clock_finished: Arc::clone(&self.clock_finished),
+            track_results: Arc::clone(&self.track_results),
         }
     }
 
@@ -1614,6 +1704,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             }
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
+            AudioCmd::SelectTrack(track_id) => pipeline.select_track(track_id),
             AudioCmd::Stop => return Ok(false),
         }
     }
@@ -1660,6 +1751,11 @@ fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             return;
         }
         telemetry.record_pipeline(&pipeline);
+        if let Some(result) = pipeline.take_track_result()
+            && let Ok(mut results) = telemetry.track_results.lock()
+        {
+            results.push_back(result);
+        }
         if stop_gate.is_stopped() {
             return;
         }
@@ -1686,6 +1782,14 @@ impl AudioControl for AudioThread {
 
     fn set_volume(&mut self, percent: i32) {
         let _ = self.cmd_tx.send(AudioCmd::SetVolume(percent));
+    }
+
+    fn select_track(&mut self, track_id: u32) {
+        let _ = self.cmd_tx.send(AudioCmd::SelectTrack(track_id));
+    }
+
+    fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
+        self.telemetry.track_results.lock().ok()?.pop_front()
     }
 
     fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
@@ -1914,7 +2018,126 @@ mod tests {
         assert_eq!(res, Err(ErrorKind::AudioStopped));
     }
 
-    /// GIVEN un saut vers l'époque 2
+    fn track_reply(epoch: u32, track_id: u32, code: Option<ErrorCode>, rate: u32, channels: u8) -> ChildEvent {
+        ChildEvent::Message(Message::AudioTrackReply { epoch, track_id, code, sample_rate: rate, channels })
+    }
+
+    type MockPipeline = AudioPipeline<MockAudioPeer, MockRing, MockOutput>;
+
+    fn started_pipeline() -> (MockPipeline, Arc<Mutex<Vec<Message>>>, File) {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1)]);
+        let sent = Arc::clone(&peer.sent);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.poll(&file).expect("poll initial");
+        (pipeline, sent, file)
+    }
+
+    /// M.1 GIVEN la lecture WHEN la piste 3 est choisie THEN `SelectAudioTrack` part, et la réponse positive fait adopter
+    /// le nouveau format du tampon (mono 44,1 kHz) ; l'issue est rendue une seule fois.
+    #[test]
+    fn given_a_track_switch_when_the_child_agrees_then_the_new_format_is_adopted() {
+        let (mut pipeline, sent, file) = started_pipeline();
+        pipeline.select_track(3);
+        assert!(sent.lock().expect("sent").contains(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }));
+        assert_eq!(pipeline.take_track_result(), None, "pas d'issue avant la réponse");
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert_eq!(pipeline.take_track_result(), None);
+        let format = pipeline.input_format.expect("format");
+        assert_eq!((format.sample_rate(), format.channels()), (44_100, 1));
+    }
+
+    /// 4.4 GIVEN un refus du fils WHEN la réponse arrive THEN l'issue est un avis typé et le format ne change pas.
+    #[test]
+    fn given_a_track_switch_when_the_child_refuses_then_a_typed_error_and_the_format_is_unchanged() {
+        let (mut pipeline, _sent, file) = started_pipeline();
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, Some(ErrorCode::UnsupportedAudio), 0, 0));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::UnsupportedAudio)));
+        let format = pipeline.input_format.expect("format");
+        assert_eq!((format.sample_rate(), format.channels()), (48_000, 2));
+    }
+
+    /// Hostile : réponse pour une autre piste, d'une autre époque ou sans demande, ou deuxième demande en vol : rien
+    /// n'est adopté, le pipeline continue.
+    #[test]
+    fn given_unexpected_track_replies_when_polled_then_they_are_ignored() {
+        let (mut pipeline, _sent, file) = started_pipeline();
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("réponse sans demande");
+        assert_eq!(pipeline.take_track_result(), None);
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 9, None, 44_100, 1));
+        pipeline.child.events.push_back(track_reply(7, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("réponses étrangères");
+        assert_eq!(pipeline.take_track_result(), None);
+        assert_eq!(pipeline.input_format.expect("format").channels(), 2);
+        pipeline.select_track(4);
+        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::AudioStopped)), "une bascule à la fois");
+        // Format de réponse invalide (3 canaux) : arrêt typé, jamais de lecture de travers.
+        pipeline.child.events.push_back(track_reply(1, 3, None, 48_000, 3));
+        assert_eq!(pipeline.poll(&file), Ok(()));
+        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::UnsupportedAudio)));
+    }
+
+    /// GIVEN la pause et un bloc retenu WHEN la piste 1 est jouée THEN seul le format entrant change ici (`MockRing` n'a
+    /// pas de capacité) : la sélection avant la fin de l'initialisation est refusée tout de suite.
+    #[test]
+    fn given_a_track_switch_before_the_ring_is_ready_when_requested_then_it_is_refused_at_once() {
+        let peer = MockAudioPeer::new([]);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.select_track(3);
+        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::AudioStopped)));
+    }
+
+    /// Revue #236 GIVEN une bascule réussie alors que le principal tient un bloc (pause) WHEN la réponse arrive THEN le bloc
+    /// est rendu au fils (sans quoi il attend sa libération pour toujours).
+    #[test]
+    fn given_a_track_switch_with_a_held_block_when_the_child_agrees_then_the_block_is_released() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let file = dummy_file();
+        let peer = MockAudioPeer::new([
+            ChildEvent::Message(Message::Hello { role: Role::Audio }),
+            ring_init(1),
+            ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }),
+        ]);
+        let sent = Arc::clone(&peer.sent);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, true);
+        pipeline.poll(&file).expect("poll");
+        assert!(pipeline.pending_release.is_some(), "bloc tenu en pause");
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert!(pipeline.pending_release.is_none());
+        assert!(
+            sent.lock().expect("sent").contains(&Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }),
+            "le bloc de l'ancienne piste doit être rendu"
+        );
+    }
+
+    /// Revue #236 GIVEN une sélection puis un seek en vol WHEN la réponse d'avant le saut arrive THEN elle est prise en
+    /// compte (format adopté, bascule terminée) et une nouvelle sélection reste possible.
+    #[test]
+    fn given_a_seek_in_flight_during_a_track_switch_when_the_old_reply_arrives_then_it_still_completes() {
+        let (mut pipeline, _sent, file) = started_pipeline();
+        pipeline.select_track(3);
+        pipeline.seek(5_000_000).expect("seek");
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert_eq!(pipeline.input_format.expect("format").channels(), 1);
+        pipeline.select_track(4);
+        assert_eq!(pipeline.take_track_result(), None, "nouvelle demande acceptée, pas de refus immédiat");
+    }
+
+    /// GIVEN un seek vers l'époque 2
     /// WHEN un bloc `AudioBlockReady` de l'ancienne époque 1 arrive avant celui de l'époque 2
     /// THEN le bloc périmé est écarté (jamais joué ni libéré) et seul le bloc d'époque 2 est joué et libéré.
     #[test]

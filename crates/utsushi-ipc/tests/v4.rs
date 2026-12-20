@@ -176,6 +176,15 @@ fn session_peer_audio_cycle_complet() {
         s.receive(&Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 }),
         Ok(Verdict::Stale)
     );
+    // Le fils répond à la sélection (époque 1) avant de passer à l'époque 2.
+    let reply = Message::AudioTrackReply {
+        epoch: 1,
+        track_id: 1,
+        code: Some(ErrorCode::NotSupported),
+        sample_rate: 0,
+        channels: 0,
+    };
+    assert_eq!(s.receive(&reply), Ok(Verdict::Deliver));
     assert_eq!(s.receive(&Message::Eos { epoch: 2 }), Ok(Verdict::Deliver));
     assert_eq!(s.state(), State::EndOfStream);
 

@@ -125,7 +125,12 @@ export global Texts {
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
+        if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
         return "";
+    }
+    // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
+    public pure function audio-track(label: string, index: int, total: int) -> string {
+        return @tr("" => "Audio : {} ({}/{})", label, index, total);
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.
     out property <string> osd-unavailable: @tr("" => "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement.");
@@ -414,6 +419,7 @@ export global Texts {
         if (kind == "volume-up") { return @tr("" => "Augmenter le volume"); }
         if (kind == "volume-down") { return @tr("" => "Diminuer le volume"); }
         if (kind == "toggle-mute") { return @tr("" => "Couper / rétablir le son"); }
+        if (kind == "next-audio-track") { return @tr("" => "Piste audio suivante"); }
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "exit-fullscreen") { return @tr("" => "Quitter le plein écran"); }
         if (kind == "toggle-always-on-top") { return @tr("" => "Toujours au-dessus"); }

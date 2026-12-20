@@ -81,6 +81,9 @@ pub struct Session {
     stale: u32,
     audio_ring_bytes: u32,
     audio_channels: u8,
+    /// Sélection de piste envoyée et pas encore répondue : (époque, identifiant). Un saut ne l'efface pas : le fils
+    /// honnête répond sous l'époque de la sélection avant de passer à la suivante.
+    audio_select_pending: Option<(u32, u32)>,
     /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
     /// Blocs audio en attente de libération : (décalage, trames, canaux du format en vigueur à leur arrivée).
     audio_pending: Vec<(u32, u32, u8)>,
@@ -103,6 +106,7 @@ impl Session {
             stale: 0,
             audio_ring_bytes: 0,
             audio_channels: 0,
+            audio_select_pending: None,
             audio_pending: Vec::new(),
             cue_total: 0,
             batch_total: 0,
@@ -163,7 +167,14 @@ impl Session {
             Message::Step { epoch } if self.peer == Peer::Decode => self.send_in_epoch(msg, *epoch),
             Message::Step { .. } => Err(self.out_of_sequence(msg)),
             Message::Stats { epoch } | Message::Rate { epoch, .. } => self.send_in_epoch(msg, *epoch),
-            Message::SelectAudioTrack { epoch, .. } if self.peer == Peer::Audio => self.send_in_epoch(msg, *epoch),
+            Message::SelectAudioTrack { epoch, track_id } if self.peer == Peer::Audio => {
+                self.send_in_epoch(msg, *epoch)?;
+                if self.audio_select_pending.is_some() {
+                    return Err(self.out_of_sequence(msg));
+                }
+                self.audio_select_pending = Some((*epoch, *track_id));
+                Ok(())
+            }
             Message::SelectAudioTrack { .. } => Err(self.out_of_sequence(msg)),
             Message::AudioBlockRelease { epoch, offset_bytes, frames } if self.peer == Peer::Audio => {
                 self.send_audio_release(*epoch, *offset_bytes, *frames)
@@ -252,17 +263,29 @@ impl Session {
             Message::AudioBlockReady { epoch, offset_bytes, frames, .. }
                 if self.peer == Peer::Audio && self.is_streaming() =>
             {
+                // Un fils honnête répond à la sélection avant de passer à une époque plus récente.
+                if self.audio_select_pending.is_some_and(|(pending_epoch, _)| *epoch > pending_epoch) {
+                    return Err(self.out_of_sequence(msg));
+                }
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
                 self.accept_audio_block(*offset_bytes, *frames)
             }
-            Message::AudioTrackReply { epoch, code, channels, .. }
+            Message::AudioTrackReply { epoch, track_id, code, channels, .. }
                 if self.peer == Peer::Audio && self.is_streaming() =>
             {
-                if self.is_stale(*epoch)? {
-                    return self.count_stale();
+                // Seule la réponse exacte à la sélection envoyée est livrée, une seule fois ; elle peut venir d'avant un
+                // saut (le fils répond sous l'époque où il a reçu la sélection, et le format du tampon a changé quand
+                // même). Toute autre réponse (non sollicitée, doublon, autre piste ou époque) ferme la session.
+                let current = self.epoch.unwrap_or_default();
+                if *epoch > current {
+                    return Err(IpcError::EpochFromFuture { current, got: *epoch });
                 }
+                if self.audio_select_pending != Some((*epoch, *track_id)) {
+                    return Err(self.out_of_sequence(msg));
+                }
+                self.audio_select_pending = None;
                 // Une bascule réussie change le format des blocs suivants : les bornes se calculent avec les
                 // nouveaux canaux ; les blocs déjà en vol gardent les leurs (voir `audio_pending`).
                 if code.is_none() {
@@ -271,6 +294,9 @@ impl Session {
                 Ok(Verdict::Deliver)
             }
             Message::Eos { epoch } if self.is_streaming() => {
+                if self.audio_select_pending.is_some_and(|(pending_epoch, _)| *epoch > pending_epoch) {
+                    return Err(self.out_of_sequence(msg));
+                }
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
