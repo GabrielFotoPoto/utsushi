@@ -66,6 +66,12 @@ pub fn codec_label(codec: Codec) -> &'static str {
         Codec::Alac => "ALAC",
         Codec::Ac3 => "AC-3",
         Codec::Eac3 => "E-AC-3",
+        Codec::Srt => "SRT",
+        Codec::Ass => "ASS",
+        Codec::WebVtt => "WebVTT",
+        Codec::Tx3g => "tx3g",
+        Codec::Pgs => "PGS",
+        Codec::VobSub => "VobSub",
     }
 }
 

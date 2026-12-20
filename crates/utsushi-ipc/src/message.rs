@@ -52,6 +52,11 @@ wire_enum! {
         OpenAudio = 18,
         AudioTrackReply = 19,
         SubtitleCues = 20,
+        OpenSubtitles = 21,
+        SubtitleWindow = 22,
+        SubtitleImage = 23,
+        SubtitleImageData = 24,
+        SubtitleWindowDone = 25,
     }
 }
 
@@ -96,6 +101,12 @@ wire_enum! {
         Alac = 13,
         Ac3 = 14,
         Eac3 = 15,
+        Srt = 16,
+        Ass = 17,
+        WebVtt = 18,
+        Tx3g = 19,
+        Pgs = 20,
+        VobSub = 21,
     }
 }
 
@@ -130,6 +141,10 @@ wire_enum! {
         UnsupportedBitDepth = 14,
         /// Vidéo H.264 dont la chrominance n'est pas du 4:2:0 (4:2:2, 4:4:4, monochrome) : refusée pour la même raison.
         UnsupportedChroma = 15,
+        /// Sous-titres : codec inconnu ou piste compressée (zlib) que cette version ne lit pas (v8).
+        UnsupportedSubtitle = 16,
+        /// Sous-titres : fichier ou piste au-delà des plafonds (v8).
+        SubtitleTooLarge = 17,
     }
 }
 
@@ -296,12 +311,15 @@ pub struct SubtitleSpan {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Couleur primaire 24 bits (0xRRGGBB) demandée par le fichier (ASS) ; `None` : celle de l'utilisateur. Jamais une
+    /// chaîne : un entier borné à 24 bits.
+    pub color: Option<u32>,
 }
 
 impl SubtitleSpan {
     /// Un fragment sans attribut.
     pub fn plain(text: &str) -> SubtitleSpan {
-        SubtitleSpan { text: text.to_string(), bold: false, italic: false, underline: false }
+        SubtitleSpan { text: text.to_string(), bold: false, italic: false, underline: false, color: None }
     }
 }
 
@@ -322,7 +340,40 @@ pub struct SubtitleLine {
 pub struct SubtitleCue {
     pub start_ms: i64,
     pub end_ms: i64,
+    /// Alignement du fichier au pavé numérique (1 à 9, comme ASS `\an`) ; 0 : aucun, le style de l'utilisateur s'applique.
+    pub alignment: u8,
+    /// Le texte a été tronqué aux bornes de l'analyseur (cue « partiellement lue »).
+    pub truncated: bool,
     pub lines: Vec<SubtitleLine>,
+}
+
+impl SubtitleCue {
+    /// Une cue sans style de fichier ni coupure.
+    pub fn new(start_ms: i64, end_ms: i64, lines: Vec<SubtitleLine>) -> SubtitleCue {
+        SubtitleCue { start_ms, end_ms, alignment: 0, truncated: false, lines }
+    }
+}
+
+/// En-tête d'une image de sous-titres à palette (PGS, VobSub, ASS dessiné) : le fils l'envoie, puis `data_len` octets en
+/// morceaux numérotés (`SubtitleImageData`) : la palette (`palette_len` entrées RGBA, 4 octets) puis les pixels, un octet
+/// d'indice de palette chacun, ligne par ligne. Le principal ne décode rien : il revalide la forme et copie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleImageHeader {
+    pub epoch: u32,
+    /// Début inclus et fin exclue d'affichage, en millisecondes.
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Position du coin haut gauche et taille, en pixels du canevas de référence (celui du flux, par exemple 1920 x 1080).
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub canvas_width: u16,
+    pub canvas_height: u16,
+    /// Entrées de palette, de 1 à 256.
+    pub palette_len: u16,
+    /// Octets à venir : `palette_len * 4 + width * height`.
+    pub data_len: u32,
 }
 
 /// Un chapitre du fichier : un repère nommé, en millisecondes depuis le début.
@@ -502,6 +553,37 @@ pub enum Message {
         last: bool,
         cues: Vec<SubtitleCue>,
     },
+    /// Principal vers fils de sous-titres (v8), à la place de `Open` : ouvre une piste intégrée (`track_id` non nul) ou un
+    /// fichier externe (`track_id` 0). `aux_handle` : seconde poignée en lecture seule (le `.idx` d'un VobSub externe),
+    /// 0 si inutile. `format_hint` : indice de format (un codec de sous-titres, ou `Unknown` pour décider par le contenu),
+    /// jamais cru : le fils reconnaît le format par le contenu. Un indice image (PGS, VobSub) ouvre un flux de fenêtres.
+    OpenSubtitles {
+        epoch: u32,
+        file_handle: u64,
+        aux_handle: u64,
+        track_id: u32,
+        format_hint: Codec,
+    },
+    /// Principal vers fils (v8) : les images affichées entre `from_ms` (inclus) et `to_ms` (exclu). Une époque supérieure
+    /// remplace les fenêtres en cours (saut) ; au plus deux fenêtres de la même époque sont en attente.
+    SubtitleWindow {
+        epoch: u32,
+        from_ms: i64,
+        to_ms: i64,
+    },
+    /// Fils vers principal (v8) : l'en-tête d'une image, suivi de ses morceaux.
+    SubtitleImage(SubtitleImageHeader),
+    /// Fils vers principal (v8) : le morceau `index` (0, 1, 2... sans trou) des données de l'image en cours.
+    SubtitleImageData {
+        epoch: u32,
+        index: u16,
+        bytes: Vec<u8>,
+    },
+    /// Fils vers principal (v8) : plus aucune image pour la fenêtre qui commence à `from_ms`.
+    SubtitleWindowDone {
+        epoch: u32,
+        from_ms: i64,
+    },
 }
 
 impl Message {
@@ -527,6 +609,11 @@ impl Message {
             Message::AudioBlockReady { .. } => Kind::AudioBlockReady,
             Message::AudioBlockRelease { .. } => Kind::AudioBlockRelease,
             Message::SubtitleCues { .. } => Kind::SubtitleCues,
+            Message::OpenSubtitles { .. } => Kind::OpenSubtitles,
+            Message::SubtitleWindow { .. } => Kind::SubtitleWindow,
+            Message::SubtitleImage(_) => Kind::SubtitleImage,
+            Message::SubtitleImageData { .. } => Kind::SubtitleImageData,
+            Message::SubtitleWindowDone { .. } => Kind::SubtitleWindowDone,
         }
     }
 
@@ -549,6 +636,17 @@ impl Message {
             }
             Message::Probe(p) => validate_probe(p),
             Message::SubtitleCues { last, cues } => validate_cues(*last, cues),
+            Message::OpenSubtitles { file_handle, aux_handle, format_hint, .. } => {
+                check(is_handle(*file_handle), "file_handle")?;
+                check(*aux_handle == 0 || is_handle(*aux_handle), "aux_handle")?;
+                check(*format_hint == Codec::Unknown || is_subtitle_codec(*format_hint), "format_hint")
+            }
+            Message::SubtitleWindow { from_ms, to_ms, .. } => validate_window(*from_ms, *to_ms),
+            Message::SubtitleImage(header) => validate_image_header(header),
+            Message::SubtitleImageData { bytes, .. } => {
+                check((1..=MAX_IMAGE_CHUNK).contains(&bytes.len()), "image_chunk")
+            }
+            Message::SubtitleWindowDone { from_ms, .. } => check((0..=MAX_TIME_MS).contains(from_ms), "from_ms"),
             Message::PoolInit(p) => validate_pool(p),
             Message::FrameReady { slot, fence_val, pts_us, .. } => {
                 check((*slot as usize) < MAX_POOL_SLOTS, "slot")?;
@@ -602,11 +700,56 @@ pub fn forget_duplicate_track_ids(tracks: &mut [TrackInfo]) {
 
 /// Bornes de forme d'un lot de cues. Le contenu du texte n'est pas jugé ici (le principal le revalide) : seules les
 /// tailles le sont, avant toute réservation par le décodeur.
+/// Codec de sous-titres (texte ou image) : les seules valeurs admises comme indice d'ouverture.
+pub(crate) fn is_subtitle_codec(codec: Codec) -> bool {
+    matches!(codec, Codec::Srt | Codec::Ass | Codec::WebVtt | Codec::Tx3g | Codec::Pgs | Codec::VobSub)
+}
+
+/// Codec dont les sous-titres sont des images à palette : leur session est un flux de fenêtres.
+pub fn is_image_subtitle_codec(codec: Codec) -> bool {
+    matches!(codec, Codec::Pgs | Codec::VobSub)
+}
+
+fn validate_window(from_ms: i64, to_ms: i64) -> Result<(), IpcError> {
+    check((0..=MAX_TIME_MS).contains(&from_ms), "from_ms")?;
+    check(to_ms > from_ms && to_ms <= MAX_TIME_MS, "to_ms")?;
+    check(to_ms - from_ms <= MAX_SUBTITLE_WINDOW_MS, "window")
+}
+
+/// Forme d'une image : tout est borné avant que le principal réserve quoi que ce soit.
+fn validate_image_header(h: &SubtitleImageHeader) -> Result<(), IpcError> {
+    check(
+        (0..=MAX_TIME_MS).contains(&h.start_ms)
+            && h.end_ms <= MAX_TIME_MS
+            && h.end_ms > h.start_ms
+            && h.end_ms - h.start_ms <= MAX_CUE_DURATION_MS,
+        "image_timing",
+    )?;
+    check((1..=MAX_IMAGE_SIDE).contains(&h.width) && (1..=MAX_IMAGE_SIDE).contains(&h.height), "image_size")?;
+    check(u32::from(h.width) * u32::from(h.height) <= MAX_IMAGE_PIXELS, "image_pixels")?;
+    check(
+        (1..=MAX_CANVAS_SIDE).contains(&h.canvas_width) && (1..=MAX_CANVAS_SIDE).contains(&h.canvas_height),
+        "canvas",
+    )?;
+    check(
+        u32::from(h.x) + u32::from(h.width) <= u32::from(h.canvas_width)
+            && u32::from(h.y) + u32::from(h.height) <= u32::from(h.canvas_height),
+        "image_position",
+    )?;
+    check((1..=MAX_IMAGE_PALETTE).contains(&h.palette_len), "palette")?;
+    check(h.data_len == u32::from(h.palette_len) * 4 + u32::from(h.width) * u32::from(h.height), "image_data_len")
+}
+
 fn validate_cues(last: bool, cues: &[SubtitleCue]) -> Result<(), IpcError> {
     check(cues.len() <= MAX_CUES_PER_FRAME, "cues")?;
     // Un lot vide n'a de sens que comme fin d'une session sans cue : sinon il ne servirait qu'à faire durer la session.
     check(last || !cues.is_empty(), "cues")?;
     for cue in cues {
+        check(cue.alignment <= 9, "cue_alignment")?;
+        check(
+            cue.lines.iter().flat_map(|line| &line.spans).all(|span| span.color.is_none_or(|c| c <= 0xFF_FFFF)),
+            "cue_color",
+        )?;
         check(cue.lines.len() <= MAX_CUE_LINES, "cue_lines")?;
         check(cue.lines.iter().map(|line| line.spans.len()).sum::<usize>() <= MAX_CUE_SPANS, "cue_spans")?;
         let mut bytes = 0usize;

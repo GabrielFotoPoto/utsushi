@@ -27,6 +27,7 @@ fn short(frame: u64, fence: u64, handshake: u64) -> Timeouts {
         probe: Duration::from_secs(10),
         frame: Duration::from_millis(frame),
         fence: Duration::from_millis(fence),
+        ..Timeouts::default()
     }
 }
 

@@ -5,8 +5,8 @@
 use utsushi_ipc::limits::*;
 use utsushi_ipc::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
-    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
-    VideoInfo, encode_frame,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title,
+    TrackInfo, TrackKind, VideoInfo, encode_frame,
 };
 
 /// Générateur SplitMix64 : une graine, toujours la même suite (aucune dépendance).
@@ -150,11 +150,36 @@ pub fn exemple(kind: Kind) -> Message {
         Kind::SubtitleCues => Message::SubtitleCues {
             last: true,
             cues: vec![SubtitleCue {
+                alignment: 0,
+                truncated: false,
                 start_ms: 1_000,
                 end_ms: 2_500,
                 lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("ZZ-TEST")] }],
             }],
         },
+        Kind::OpenSubtitles => Message::OpenSubtitles {
+            epoch: 1,
+            file_handle: 0x1A4,
+            aux_handle: 0x1B8,
+            track_id: 3,
+            format_hint: Codec::VobSub,
+        },
+        Kind::SubtitleWindow => Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 30_000 },
+        Kind::SubtitleImage => Message::SubtitleImage(SubtitleImageHeader {
+            epoch: 1,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            x: 100,
+            y: 900,
+            width: 700,
+            height: 80,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            palette_len: 16,
+            data_len: 700 * 80 + 16 * 4,
+        }),
+        Kind::SubtitleImageData => Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 1000] },
+        Kind::SubtitleWindowDone => Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
     }
 }
 
