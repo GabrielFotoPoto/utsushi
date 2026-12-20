@@ -626,6 +626,13 @@ impl<R: Read + Seek> Prober<R> {
                     if duration_ms > MAX_DURATION_MS {
                         Err(ProbeError::DurationOutOfRange)
                     } else {
+                        let chapters = demux
+                            .chapters()
+                            .iter()
+                            .filter(|c| duration_ms == 0 || c.start_ms <= duration_ms)
+                            .take(MAX_CHAPTERS)
+                            .cloned()
+                            .collect();
                         Ok(ProbeInfo {
                             container: Container::Mkv,
                             duration_ms,
@@ -638,7 +645,7 @@ impl<R: Read + Seek> Prober<R> {
                                 rotation: cfg.rotation,
                             }),
                             tracks: demux.tracks().to_vec(),
-                            chapters: Vec::new(),
+                            chapters,
                         })
                     }
                 }
@@ -1357,6 +1364,9 @@ fn is_ebml_master(id: u64) -> bool {
             | 0x1654_AE6B // Tracks
             | 0xAE // TrackEntry
             | 0x1043_A770 // Chapters
+            | 0x45B9 // EditionEntry
+            | 0xB6 // ChapterAtom
+            | 0x80 // ChapterDisplay
             | 0x1254_C367 // Tags
     )
 }
