@@ -19,7 +19,7 @@ fn aller_retour(msg: &Message) -> Message {
 #[test]
 fn version_v4_sans_negociation() {
     // Une trame Hello annonçant la version 3 (ancienne) ou 5 (future) est refusée (CS2).
-    for bad_ver in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
+    for bad_ver in [0u16, 1, 2, 3, 4, 5, 7, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(1); // Kind::Hello
         frame.extend_from_slice(b"UTSU");
@@ -57,6 +57,8 @@ fn aller_retour_messages_audio_v4() {
                 channels: 6,
                 sample_rate: 48_000,
                 default: true,
+                forced: false,
+                hearing_impaired: false,
             }],
             chapters: vec![],
         }),
@@ -105,6 +107,8 @@ fn cs2_bornes_audio_rejetees() {
             channels: 9,
             sample_rate: 48_000,
             default: false,
+            forced: false,
+            hearing_impaired: false,
         }],
         chapters: vec![],
     };
@@ -122,6 +126,8 @@ fn cs2_bornes_audio_rejetees() {
             channels: 2,
             sample_rate: 4_000,
             default: false,
+            forced: false,
+            hearing_impaired: false,
         }],
         chapters: vec![],
     };

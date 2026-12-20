@@ -10,7 +10,7 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
+use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES, MAX_SUBTITLE_CUES};
 use crate::message::{Kind, Message, Role};
 
 /// Le fils que la session surveille.
@@ -19,12 +19,14 @@ pub enum Peer {
     Analyze,
     Decode,
     Audio,
+    /// Analyse d'un fichier de sous-titres (lot T.2a) : `Open`, puis des lots de cues jusqu'à `last`.
+    Subtitles,
 }
 
 impl Peer {
     fn role(self) -> Role {
         match self {
-            Peer::Analyze => Role::Analyze,
+            Peer::Analyze | Peer::Subtitles => Role::Analyze,
             Peer::Decode => Role::Decode,
             Peer::Audio => Role::Audio,
         }
@@ -40,7 +42,9 @@ pub enum State {
     Idle,
     /// Analyse : `Open` envoyé, la sonde est attendue.
     AwaitProbe,
-    /// Analyse : sonde reçue, session terminée.
+    /// Analyse de sous-titres : `Open` envoyé, des lots de cues sont attendus jusqu'à `last`.
+    AwaitCues,
+    /// Analyse : sonde reçue (ou dernier lot de cues), session terminée.
     Done,
     /// Décodage : `Open` envoyé, le pool est attendu.
     AwaitPoolInit,
@@ -76,6 +80,8 @@ pub struct Session {
     audio_channels: u8,
     /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
     audio_pending: Vec<(u32, u32)>,
+    /// Cues de sous-titres reçues dans la session (borné à `MAX_SUBTITLE_CUES`).
+    cue_total: usize,
 }
 
 impl Session {
@@ -91,6 +97,7 @@ impl Session {
             audio_ring_bytes: 0,
             audio_channels: 0,
             audio_pending: Vec::new(),
+            cue_total: 0,
         }
     }
 
@@ -158,7 +165,8 @@ impl Session {
             | Message::Error { .. }
             | Message::StatsReply { .. }
             | Message::AudioRingInit(_)
-            | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::AudioBlockReady { .. }
+            | Message::SubtitleCues { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -189,6 +197,16 @@ impl Session {
             }
             Message::Probe(_) if self.peer == Peer::Analyze && self.state == State::AwaitProbe => {
                 self.state = State::Done;
+                Ok(Verdict::Deliver)
+            }
+            Message::SubtitleCues { last, cues } if self.peer == Peer::Subtitles && self.state == State::AwaitCues => {
+                self.cue_total += cues.len();
+                if self.cue_total > MAX_SUBTITLE_CUES {
+                    return Err(IpcError::InvalidField("cues"));
+                }
+                if *last {
+                    self.state = State::Done;
+                }
                 Ok(Verdict::Deliver)
             }
             Message::PoolInit(pool) if self.peer == Peer::Decode && self.state == State::AwaitPoolInit => {
@@ -303,6 +321,7 @@ impl Session {
                     Peer::Analyze => State::AwaitProbe,
                     Peer::Decode => State::AwaitPoolInit,
                     Peer::Audio => State::AwaitAudioRingInit,
+                    Peer::Subtitles => State::AwaitCues,
                 };
                 Ok(())
             }

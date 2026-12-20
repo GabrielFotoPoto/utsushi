@@ -76,7 +76,7 @@ impl Watchdog {
                 self.fences.clear();
                 self.stepping = false;
                 match self.peer {
-                    Peer::Analyze => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
+                    Peer::Analyze | Peer::Subtitles => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
                 }
             }
@@ -110,6 +110,15 @@ impl Watchdog {
                 }
             }
             Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::Eos { .. }) => self.phase = None,
+            // Lots de cues : le délai de la sonde est réarmé tant que le dernier n'est pas arrivé (un fils qui s'arrête en
+            // route est arrêté), levé au lot `last`.
+            Trigger::Received(Message::SubtitleCues { last, .. }) => {
+                if *last {
+                    self.phase = None;
+                } else {
+                    self.arm(now, self.timeouts.probe, Failure::ProbeTimeout);
+                }
+            }
             Trigger::Received(Message::Error { .. }) => {
                 self.phase = None;
                 self.fences.clear();
@@ -274,6 +283,22 @@ mod tests {
         rig.receive(Message::Hello { role: Role::Decode }, secs(1));
         assert_eq!(rig.failure_at(secs(3600)), None);
         assert_eq!(rig.dog.next_deadline(), None);
+    }
+
+    // GIVEN une analyse de sous-titres WHEN des lots arrivent THEN le délai est réarmé à chacun, levé au dernier (`last`) ;
+    // un fils qui s'arrête en route expire (ProbeTimeout).
+    #[test]
+    fn subtitle_batches_rearm_until_the_last_one() {
+        let lot = |last| Message::SubtitleCues { last, cues: vec![] };
+        let mut rig = Rig::new(Peer::Subtitles);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+        rig.send(Message::Open { epoch: 1, file_handle: 77, start_us: 0 }, secs(1));
+        rig.receive(lot(false), secs(8));
+        assert_eq!(rig.failure_at(secs(17)), None, "réarmé à 8 s");
+        assert_eq!(rig.failure_at(secs(18)), Some(Failure::ProbeTimeout), "un fils qui s'arrête en route expire");
+        rig.receive(lot(true), secs(9));
+        assert_eq!(rig.failure_at(secs(3600)), None, "le dernier lot lève le délai");
     }
 
     // GIVEN un Open d'analyse sans sonde WHEN 10 s passent THEN ProbeTimeout ; avec la sonde, plus rien.

@@ -18,15 +18,17 @@ pub mod limits;
 mod message;
 pub mod packet;
 mod session;
+pub mod subtitle;
 
 pub use codec::{decode_frame, encode_frame, read_message, write_message};
 pub use error::IpcError;
 pub use message::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
-    ProbeInfo, Role, Rotation, Sar, SeekMode, Title, TrackInfo, TrackKind, VideoInfo,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+    VideoInfo,
 };
 pub use session::{Peer, Session, State, Verdict};
 
 /// Version du protocole annoncée dans la poignée de main. Une autre valeur, plus ancienne ou plus récente, est
 /// refusée au décodage (`UnsupportedVersion`) : aucune négociation, les binaires sont livrés ensemble (D11).
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;

@@ -1,7 +1,7 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 13 788 octets
+/// Seuls la sonde (pistes et chapitres titrés) et un lot de cues de sous-titres peuvent dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 13 916 octets
 /// (64 pistes et 128 chapitres aux titres de 64 octets), donc 16 Kio avec de la marge.
 pub const MAX_FRAME_LEN: usize = 16 * 1024;
 
@@ -54,3 +54,19 @@ pub const MAX_AUDIO_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
 /// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
 pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
+
+/// Bornes du transport des cues de sous-titres (contrat IPC v6, lot T.2a ; mêmes valeurs que l'analyseur SRT).
+/// Lignes de texte d'une cue.
+pub const MAX_CUE_LINES: usize = 10;
+/// Fragments de style (gras, italique, souligné) d'une cue, toutes lignes confondues.
+pub const MAX_CUE_SPANS: usize = 64;
+/// Octets de texte d'une cue, tous fragments confondus.
+pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
+/// Cues dans une seule trame : le message n'est jamais plus gros que `MAX_FRAME_LEN`, mais ce nombre est borné
+/// avant toute réservation.
+pub const MAX_CUES_PER_FRAME: usize = 512;
+/// Cues d'un même fichier de sous-titres, tous lots confondus : l'automate ferme la session au-delà.
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+/// Durée maximale d'une cue (1 heure) et position maximale d'un horodatage (7 jours), en millisecondes.
+pub const MAX_CUE_DURATION_MS: i64 = 60 * 60 * 1_000;
+pub const MAX_TIME_MS: i64 = MAX_DURATION_MS as i64;

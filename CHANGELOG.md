@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Ajouté
+
+- Transport des cues de sous-titres et drapeaux de piste (lot T.2a, protocole IPC **v6**, T2) : nouveau message `SubtitleCues` (analyse de sous-titres vers principal, lots de 16 Kio au plus, 50 000 cues au plus, session `Peer::Subtitles`) que le principal revalide (`revalider_texte_cue` : contrôles, formatage BiDi et caractères invisibles retirés, marques U+200E, U+200F et U+061C gardées, bornes de 10 lignes et 2 048 octets, minutages invalides écartés) ; la sonde porte `forced` et `hearing_impaired` pour chaque piste (MKV : `FlagForced`, `FlagHearingImpaired` ; un drapeau vide, hors 0 et 1 ou répété vaut faux, sans refuser le fichier). Aucune interface, rien d'activé d'office ; un pair v5 est refusé dès la poignée de main (« Composant incompatible »). Aucune dépendance, aucune donnée stockée ; le texte des cues n'est jamais journalisé.
+
 ## [0.2.0-rc.4] - 2026-12-20
 
 Pré-version Windows (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
