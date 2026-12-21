@@ -41,11 +41,13 @@ const EXIT_WAIT_MS: u32 = 500;
 /// Plafond mémoire (commit) imposé par Job Object au processus fils audio confiné (CS6, `docs/LOT-SON.md:103,160`).
 pub const AUDIO_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Plafond mémoire (commit) imposé par Job Object au fils de sous-titres confiné (lot ST.10, critère 9.4 de ST.9). Le cadrage
-/// proposait 64 Mio (section 4.3) ; **mesuré** : un SRT de 6,4 Mio et 49 000 cues (proche du maximum de 8 Mio et 50 000 cues)
-/// fait un pic de 81 Mio dans le fils, et le même fichier sous 64 Mio tue le fils (arrêt sur échec d'allocation). 128 Mio laisse
-/// la marge d'un fichier pire que celui mesuré. Un fichier hostile qui dépasse le plafond tue le fils, jamais le principal.
-pub const SUBTITLE_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+/// Plafond mémoire (commit) imposé par Job Object au fils de sous-titres confiné (lot ST.10, critère 9.4 de ST.9). Le critère
+/// de la fiche dit 1 Gio, le cadrage 4.3 propose 64 Mio ; **mesuré** avec le vrai fils : SRT proche du maximum (6,4 Mio, 49 000
+/// cues) : pic de **81 Mio** (et sous 64 Mio le fils est tué : arrêt sur échec d'allocation) ; SRT à fragments de style : 13 Mio ;
+/// `.sup` proche du budget PGS de 32 Mio (neuf images de 3 Mpx) : 34 Mio. Les deux natures ne se cumulent pas (une session lit du
+/// texte **ou** des images). 256 Mio = plus de trois fois le pire cas légitime mesuré, quatre fois moins que la fiche ; un fichier
+/// hostile qui le dépasse (dix lignes courtes par cue, 500 000 fragments : tué dès 128 Mio) tue le fils, jamais le principal.
+pub const SUBTITLE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Le plafond mémoire du Job Object d'un fils, ou `None` quand il partage le job du principal sans plafond propre.
 pub fn memory_limit_of(peer: Peer) -> Option<usize> {
@@ -973,7 +975,7 @@ mod memory_tests {
     #[test]
     fn given_every_peer_when_its_memory_limit_is_read_then_audio_and_subtitles_are_capped_and_video_children_are_not() {
         assert_eq!(memory_limit_of(Peer::Audio), Some(32 * 1024 * 1024));
-        assert_eq!(memory_limit_of(Peer::Subtitles), Some(128 * 1024 * 1024));
+        assert_eq!(memory_limit_of(Peer::Subtitles), Some(256 * 1024 * 1024));
         assert_eq!(memory_limit_of(Peer::Analyze), None);
         assert_eq!(memory_limit_of(Peer::Decode), None);
     }

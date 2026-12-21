@@ -142,7 +142,7 @@ La sonde donne la liste des pistes de sous-titres (`piste_soustitres::SubtitleTr
 - **Ouverture** : fichier vidéo ouvert en lecture seule par le principal, poignée transmise au fils confiné par `OpenSubtitles` (jamais un chemin) ; travail sur un fil de travail, annulable (`subtitle_cancel`).
 - **Refus du fils** : `UnsupportedSubtitle` (conteneur pas encore lu, ST.7 et ST.8) ou piste abîmée : la piste est marquée refusée pour ce fichier (`mark_refused`), un avis, la précédente reste.
 - **Vie des pistes** : liste et piste active remises à zéro à l'ouverture d'un autre fichier, à sa fermeture et à une erreur fatale ; le fils en cours est alors arrêté (10.4).
-- **Plafond mémoire** : le fils de sous-titres tourne sous un Job Object à 128 Mio (`utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES`, mesuré : 81 Mio de pic pour 49 000 cues).
+- **Plafond mémoire** : le fils de sous-titres tourne sous un Job Object à 256 Mio (`utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES`, mesuré : 81 Mio de pic pour 49 000 cues, 34 Mio pour un `.sup` proche du budget PGS).
 - **Horloge** : le texte de la cue courante ne dépend que de la position (`SubtitleTrack::text_at`) ; l'affichage des pistes **images** (fenêtres de 30 s) viendra avec leur dessin (ST.14).
 
 ## Souris (C40)
