@@ -41,6 +41,23 @@ const EXIT_WAIT_MS: u32 = 500;
 /// Plafond mémoire (commit) imposé par Job Object au processus fils audio confiné (CS6, `docs/LOT-SON.md:103,160`).
 pub const AUDIO_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Plafond mémoire (commit) imposé par Job Object au fils de sous-titres confiné (lot ST.10, critère 9.4 de ST.9). Le critère
+/// de la fiche dit 1 Gio, le cadrage 4.3 propose 64 Mio ; **mesuré** avec le vrai fils : SRT proche du maximum (6,4 Mio, 49 000
+/// cues) : pic de **81 Mio** (et sous 64 Mio le fils est tué : arrêt sur échec d'allocation) ; SRT à fragments de style : 13 Mio ;
+/// `.sup` proche du budget PGS de 32 Mio (neuf images de 3 Mpx) : 34 Mio. Les deux natures ne se cumulent pas (une session lit du
+/// texte **ou** des images). 256 Mio = plus de trois fois le pire cas légitime mesuré, quatre fois moins que la fiche ; un fichier
+/// hostile qui le dépasse (dix lignes courtes par cue, 500 000 fragments : tué dès 128 Mio) tue le fils, jamais le principal.
+pub const SUBTITLE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Le plafond mémoire du Job Object d'un fils, ou `None` quand il partage le job du principal sans plafond propre.
+pub fn memory_limit_of(peer: Peer) -> Option<usize> {
+    match peer {
+        Peer::Audio => Some(AUDIO_MEMORY_LIMIT_BYTES),
+        Peer::Subtitles => Some(SUBTITLE_MEMORY_LIMIT_BYTES),
+        Peer::Analyze | Peer::Decode => None,
+    }
+}
+
 /// Le principal : son job object (C34) et les fils qu'il lance.
 #[derive(Debug)]
 pub struct Supervisor {
@@ -65,7 +82,7 @@ impl Supervisor {
     /// Lance un fils et lui envoie la poignée de main du principal. La réponse du fils arrive comme
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
-        let memory_job = Self::maybe_audio_memory_job(peer)?;
+        let memory_job = Self::maybe_memory_job(peer)?;
         let launched = match &memory_job {
             Some(audio_job) => launch::launch(audio_job, spec)?,
             None => launch::launch(&self.job, spec)?,
@@ -84,7 +101,7 @@ impl Supervisor {
         capacity_bytes: u32,
         timeouts: Timeouts,
     ) -> Result<(Child, u64), SpawnError> {
-        let memory_job = Self::maybe_audio_memory_job(peer)?;
+        let memory_job = Self::maybe_memory_job(peer)?;
         let job = memory_job.as_ref().unwrap_or(&self.job);
         let launched = launch::launch_with_section(job, spec, section, capacity_bytes)?;
         let handle_value = launched.extra_handle_value.ok_or(SpawnError::HandshakeFailed)?;
@@ -92,14 +109,11 @@ impl Supervisor {
         Ok((child, handle_value))
     }
 
-    fn maybe_audio_memory_job(peer: Peer) -> Result<Option<Job>, SpawnError> {
-        if peer == Peer::Audio {
-            let job = Job::with_memory_limit(AUDIO_MEMORY_LIMIT_BYTES)
-                .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
-            Ok(Some(job))
-        } else {
-            Ok(None)
-        }
+    fn maybe_memory_job(peer: Peer) -> Result<Option<Job>, SpawnError> {
+        let Some(limit) = memory_limit_of(peer) else { return Ok(None) };
+        let job = Job::with_memory_limit(limit)
+            .map_err(|e| SpawnError::LaunchFailed { stage: LaunchStage::Attributes, code: e.raw_os_error() })?;
+        Ok(Some(job))
     }
 
     fn finish_spawn(
@@ -949,5 +963,26 @@ fn write_loop(mut pipe: File, outbox: Receiver<Vec<u8>>) {
         if pipe.write_all(&frame).and_then(|()| pipe.flush()).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// Critère 9.4 (ST.9, fermé par ST.10) : le fils de sous-titres a son plafond mémoire, comme le fils audio ; les fils vidéo
+    /// n'en ont pas (le décodage matériel dépasse largement).
+    #[test]
+    fn given_every_peer_when_its_memory_limit_is_read_then_audio_and_subtitles_are_capped_and_video_children_are_not() {
+        assert_eq!(memory_limit_of(Peer::Audio), Some(32 * 1024 * 1024));
+        assert_eq!(memory_limit_of(Peer::Subtitles), Some(256 * 1024 * 1024));
+        assert_eq!(memory_limit_of(Peer::Analyze), None);
+        assert_eq!(memory_limit_of(Peer::Decode), None);
+    }
+
+    #[test]
+    fn given_the_subtitle_limit_when_compared_with_the_ipc_budget_then_it_leaves_room_above_the_live_indexed_bytes() {
+        // Le budget d'octets indexés vivants du décodeur PGS (32 Mio) et le texte d'un fichier (8 Mio) tiennent sous le plafond.
+        const { assert!(SUBTITLE_MEMORY_LIMIT_BYTES >= 32 * 1024 * 1024 + 8 * 1024 * 1024) };
     }
 }

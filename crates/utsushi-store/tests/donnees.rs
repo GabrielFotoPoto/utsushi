@@ -534,7 +534,7 @@ fn c29_les_erreurs_ne_portent_aucun_chemin() {
 #[test]
 fn c29_le_journal_est_borne() {
     let dir = TempDir::new();
-    dir.put("preferences.toml", b"version = 3\n");
+    dir.put("preferences.toml", b"version = 99\n");
     for i in 0..3000 {
         let _ = Store::open(dir.path(), NOW + i);
     }

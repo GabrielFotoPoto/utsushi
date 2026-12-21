@@ -46,7 +46,7 @@ pub mod view {
 
 pub use view::{
     BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow,
-    PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, Texts,
+    PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
 };
 
 use slint::{Color, ComponentHandle};

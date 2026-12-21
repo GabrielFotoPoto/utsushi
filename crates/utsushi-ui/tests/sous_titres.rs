@@ -182,6 +182,7 @@ fn given_les_avis_de_sous_titres_when_listes_then_ils_ont_un_texte_sans_chemin()
         ErrorKind::SubtitlesTooLarge,
         ErrorKind::SubtitlesInvalid,
         ErrorKind::SubtitlesFailed,
+        ErrorKind::SubtitlesUnsupported,
     ] {
         let (title, detail) = kind.texts();
         assert!(!title.is_empty() && !detail.is_empty());
