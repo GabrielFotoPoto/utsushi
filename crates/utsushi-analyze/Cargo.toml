@@ -32,12 +32,18 @@ name = "mov-demux-test-child"
 path = "src/bin/mov_demux_test_child.rs"
 required-features = ["test-child"]
 
+# Faucheur des tests macOS (test-child uniquement) : lance le vrai fils d'analyse confiné.
+[[bin]]
+name = "reaper-test-macos"
+path = "src/bin/reaper_test_macos.rs"
+required-features = ["test-child"]
+
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0-rc.1" }
 
-[target.'cfg(windows)'.dependencies]
-# Crate du même espace de travail : recherche de DLL fermée et prise de la poignée de fichier (C14, C17).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Crate du même espace de travail : recherche de DLL fermée (Windows) ou confinement (macOS), et prise du fichier (C14, C17).
 utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1" }
 
 [dev-dependencies]

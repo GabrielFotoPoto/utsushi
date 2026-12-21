@@ -91,15 +91,30 @@ C14 garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le
 
 ## macOS : lancement confiné et supervision (sous-lot M.3)
 
-Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : aucun fils livré ne s'en sert avant M.4.
+Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seul le fils d'analyse s'en sert (M.4, plus bas).
 
 Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, parent de tous les fils) et le fils (`child_side`).
 
 1. Le principal démarre le faucheur, avec un canal de commande (paire `AF_UNIX` anonyme).
 2. `Launcher::spawn` demande un fils. Le faucheur le lance par `posix_spawn` : environnement vide, dossier `/`, seuls descripteurs 0 (entrée), 1 (sortie), 2 (`/dev/null`) et 3 (canal du fichier), plafond mémoire noyau **déduit du rôle** (audio 32 Mio, sous-titres 256 Mio, comme sous Windows).
-3. Le fils appelle `child_side::confine` en première instruction : profil Seatbelt de son rôle, en refus par défaut, puis annonce.
+3. Le fils appelle `child_side::confine` avant de lire quoi que ce soit : profil Seatbelt de son rôle, en refus par défaut, puis annonce.
 4. Le principal **ne croit pas l'annonce** : il demande au système si ce processus, vivant et enfant du faucheur, est confiné par le profil de son rôle. Sans preuve, le fils est tué et rien n'est transmis (CM26). `ConfinedChild` n'existe qu'après cette preuve.
 5. `ConfinedChild::send_file` transmet le fichier une seule fois, et seulement un fichier ordinaire ouvert en lecture seule.
+
+### Le fils d'analyse (M.4)
+
+`utsushi-analyze-child` est le premier fils livré qui tourne sur macOS. Ses boucles de service sont le **même code** que sous Windows ; seuls le confinement et la réception du fichier diffèrent (`src/child_main.rs`).
+
+| Lancement | Service |
+|---|---|
+| sans argument | sonde : MP4, MOV, MKV, AVI |
+| `--subtitles` | sous-titres SRT, WebVTT, ASS/SSA, PGS |
+| `--demux-stream` | pas encore sur macOS (M.5) : code 2 |
+| autre argument | code 2, avant tout confinement : rien n'est lu |
+
+Sans le canal du principal, donc lancé à la main, il s'arrête avec le code 4, dans tous les modes. Une valeur de fichier autre que `FILE_FROM_CHANNEL` donne `OpenFailed` sans attendre.
+
+Tests : `crates/utsushi-analyze/tests/processus_macos.rs`, sur le vrai programme confiné (corpus corrompu, budget de 100 ms et 16 Mio, descripteurs ouverts). L'accès par chemin et l'écriture (CM4) sont essayés par le faux fils de `tests/confinement_macos.rs`, sous le même profil.
 
 ### Session et délais (M.3b)
 

@@ -72,6 +72,15 @@ fn confine_with(profile: Option<&str>) -> Result<FileChannel, NotConfined> {
 pub struct FileChannel(OwnedFd);
 
 impl FileChannel {
+    /// Le fichier annoncé par un message d'ouverture. Une autre valeur que [`FILE_FROM_CHANNEL`] est refusée sans
+    /// attendre : aucun fichier ne viendrait.
+    pub fn take_announced_file(self, file_handle: u64) -> io::Result<File> {
+        if file_handle != FILE_FROM_CHANNEL {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.take_file()
+    }
+
     /// Attend le fichier du principal. Refuse tout ce qui n'est pas un fichier ordinaire ouvert en lecture seule.
     pub fn take_file(self) -> io::Result<File> {
         let mut message = [0; FILE.len()];
