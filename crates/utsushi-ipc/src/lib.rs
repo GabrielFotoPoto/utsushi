@@ -16,6 +16,7 @@ pub mod h264;
 pub mod hevc;
 pub mod limits;
 mod message;
+pub mod mpeg4;
 pub mod packet;
 mod readable;
 mod session;
