@@ -234,3 +234,118 @@ fn cf6_3_given_strh_duration_over_max_when_probed_then_duration_out_of_range() {
     let err = probe(&mut Cursor::new(&file)).expect_err("duree strh > MAX_DURATION_MS doit etre refusee");
     assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
 }
+
+fn build_avi_with_audio_strf(aud_strf: &[u8]) -> Vec<u8> {
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&30u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&640u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&360u32.to_le_bytes());
+
+    let mut vid_strh = [0u8; 56];
+    vid_strh[0..4].copy_from_slice(b"vids");
+    vid_strh[4..8].copy_from_slice(b"H264");
+    vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    vid_strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    vid_strh[32..36].copy_from_slice(&30u32.to_le_bytes());
+    let mut vid_strf = [0u8; 40];
+    vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    vid_strf[4..8].copy_from_slice(&640i32.to_le_bytes());
+    vid_strf[8..12].copy_from_slice(&360i32.to_le_bytes());
+    vid_strf[16..20].copy_from_slice(b"H264");
+    let mut vid_body = Vec::new();
+    push_chunk(&mut vid_body, b"strh", &vid_strh);
+    push_chunk(&mut vid_body, b"strf", &vid_strf);
+
+    let mut aud_strh = [0u8; 56];
+    aud_strh[0..4].copy_from_slice(b"auds");
+    aud_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    aud_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    let mut aud_body = Vec::new();
+    push_chunk(&mut aud_body, b"strh", &aud_strh);
+    push_chunk(&mut aud_body, b"strf", aud_strf);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &vid_body));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &aud_body));
+
+    let mut payload = b"AVI ".to_vec();
+    payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    payload.extend_from_slice(&make_list(b"movi", &[]));
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    file.extend_from_slice(&payload);
+    file
+}
+
+/// F.6b.1 : GIVEN un AVI avec piste audio WAVEFORMATEX 0x0055 (MP3) WHEN on le sonde
+/// THEN la piste audio expose Codec::Mp3, les canaux, la frequence et son track_id.
+#[test]
+fn f6b1_given_avi_with_mp3_waveformatex_when_probed_then_audio_track_exposes_mp3() {
+    let mut mp3_strf = [0u8; 30];
+    mp3_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes()); // WAVE_FORMAT_MPEGLAYER3
+    mp3_strf[2..4].copy_from_slice(&2u16.to_le_bytes()); // stereo
+    mp3_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes()); // 48 kHz
+    mp3_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes()); // 128 kbps
+    mp3_strf[12..14].copy_from_slice(&1152u16.to_le_bytes()); // nBlockAlign
+    mp3_strf[16..18].copy_from_slice(&12u16.to_le_bytes()); // cbSize = 12
+
+    let bytes = build_avi_with_audio_strf(&mp3_strf);
+    let info = probe(&mut Cursor::new(&bytes)).expect("sonde AVI MP3");
+    assert_eq!(info.container, Container::Avi);
+    assert_eq!(info.tracks.len(), 2);
+    let aud = &info.tracks[1];
+    assert_eq!(aud.kind, TrackKind::Audio);
+    assert_eq!(aud.codec, Codec::Mp3);
+    assert_eq!(aud.channels, 2);
+    assert_eq!(aud.sample_rate, 48_000);
+    assert_eq!(aud.track_id, 2);
+}
+
+/// F.6b.1 : GIVEN un en-tete WAVEFORMATEX falsifie (tronque, cbSize hors bornes, canaux/frequence invalides)
+/// WHEN on le sonde THEN erreur typee sans panique.
+#[test]
+fn f6b1_given_falsified_audio_strf_when_probed_then_typed_error() {
+    // 1. strf audio < 16 octets -> CorruptMedia
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&[0u8; 10]))).expect_err("strf < 16");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 2. MP3 0x0055 avec seulement 16 octets (sans cbSize) -> CorruptMedia
+    let mut short_mp3 = [0u8; 16];
+    short_mp3[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    short_mp3[2..4].copy_from_slice(&2u16.to_le_bytes());
+    short_mp3[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&short_mp3))).expect_err("MP3 < 18");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 3. cbSize depasse la taille du chunk strf -> CorruptMedia
+    let mut bad_cb = [0u8; 18];
+    bad_cb[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    bad_cb[2..4].copy_from_slice(&2u16.to_le_bytes());
+    bad_cb[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    bad_cb[16..18].copy_from_slice(&500u16.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&bad_cb))).expect_err("cbSize hors chunk");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 4. MP3 avec nChannels = 0 ou > 2 -> CorruptMedia
+    let mut bad_ch = [0u8; 18];
+    bad_ch[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    bad_ch[2..4].copy_from_slice(&6u16.to_le_bytes());
+    bad_ch[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&bad_ch))).expect_err("MP3 6 canaux");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 5. MP3 avec nSamplesPerSec = 0 -> CorruptMedia
+    let mut bad_sr = [0u8; 18];
+    bad_sr[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    bad_sr[2..4].copy_from_slice(&2u16.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&bad_sr))).expect_err("MP3 0 Hz");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 6. strf audio geant (> 64 Kio) -> LimitExceeded
+    let huge = vec![0u8; 70 * 1024];
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&huge))).expect_err("strf > 64 Kio");
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+}

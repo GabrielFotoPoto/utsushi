@@ -14,7 +14,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use utsushi_ipc::limits::{MAX_DIMENSION, MAX_DURATION_MS, MAX_TRACKS};
+use utsushi_ipc::limits::{
+    MAX_AUDIO_CHANNELS, MAX_AUDIO_SAMPLE_RATE, MAX_DIMENSION, MAX_DURATION_MS, MAX_TRACKS, MIN_AUDIO_SAMPLE_RATE,
+};
 use utsushi_ipc::{
     Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo,
 };
@@ -22,7 +24,21 @@ use utsushi_ipc::{
 use crate::error::ProbeError;
 use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ};
 
+/// Taille maximale acceptee pour un chunk `strf` audio (`WAVEFORMATEX`, 64 Kio).
+const MAX_AUDIO_STRF_BYTES: u64 = 64 * 1024;
+
 type Result<T> = std::result::Result<T, ProbeError>;
+
+fn two_bytes_at(buf: &[u8], offset: usize) -> Result<[u8; 2]> {
+    let end = offset.checked_add(2).ok_or(ProbeError::BoxTooShort)?;
+    let slice = buf.get(offset..end).ok_or(ProbeError::BoxTooShort)?;
+    let arr: [u8; 2] = slice.try_into().map_err(|_| ProbeError::BoxTooShort)?;
+    Ok(arr)
+}
+
+fn u16_le_at(buf: &[u8], offset: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(two_bytes_at(buf, offset)?))
+}
 
 fn four_bytes_at(buf: &[u8], offset: usize) -> Result<[u8; 4]> {
     let end = offset.checked_add(4).ok_or(ProbeError::BoxTooShort)?;
@@ -233,6 +249,9 @@ fn parse_strl<R: Read + Seek>(
     let mut width = 0u32;
     let mut height = 0u32;
     let mut stream_duration_ms = 0u64;
+    let mut audio_codec = Codec::Unknown;
+    let mut audio_channels = 0u8;
+    let mut audio_sample_rate = 0u32;
 
     while let Some(RiffChunk { id, payload_start, payload_len, next_pos }) = avi.next_chunk(pos, end)? {
         if id == *b"strh" {
@@ -278,6 +297,11 @@ fn parse_strl<R: Read + Seek>(
                 height = bi_h.unsigned_abs();
             }
             format_fourcc = four_bytes_at(&buf, 16)?;
+        } else if id == *b"strf" && kind == Some(TrackKind::Audio) {
+            let (codec, ch, sr) = parse_waveformatex(avi, payload_start, payload_len)?;
+            audio_codec = codec;
+            audio_channels = ch;
+            audio_sample_rate = sr;
         }
         pos = next_pos;
     }
@@ -285,7 +309,14 @@ fn parse_strl<R: Read + Seek>(
     let Some(track_kind) = kind else {
         return Ok(());
     };
-    out.tracks.push(TrackInfo::basic(track_kind, None, Title::default()));
+    let mut track_info = TrackInfo::basic(track_kind, None, Title::default());
+    track_info.track_id = u32::try_from(out.tracks.len().saturating_add(1)).unwrap_or(0);
+    if track_kind == TrackKind::Audio {
+        track_info.codec = audio_codec;
+        track_info.channels = audio_channels;
+        track_info.sample_rate = audio_sample_rate;
+    }
+    out.tracks.push(track_info);
 
     if out.duration_ms == 0 && stream_duration_ms > 0 {
         out.duration_ms = stream_duration_ms;
@@ -316,6 +347,57 @@ fn parse_strl<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+fn parse_waveformatex<R: Read + Seek>(
+    avi: &mut AviReader<'_, R>,
+    payload_start: u64,
+    payload_len: u64,
+) -> Result<(Codec, u8, u32)> {
+    if payload_len > MAX_AUDIO_STRF_BYTES {
+        return Err(ProbeError::ElementTooLarge);
+    }
+    if payload_len < 16 {
+        return Err(ProbeError::BoxTooShort);
+    }
+    let buf = avi.read_at::<16>(payload_start)?;
+    let format_tag = u16_le_at(&buf, 0)?;
+    let n_channels = u16_le_at(&buf, 2)?;
+    let sample_rate = u32_le_at(&buf, 4)?;
+
+    if payload_len >= 18 {
+        let cb_off = payload_start.checked_add(16).ok_or(ProbeError::BoxOverflow)?;
+        let cb_bytes = avi.read_at::<2>(cb_off)?;
+        let cb_size = u16::from_le_bytes(cb_bytes);
+        let declared = 18u64.checked_add(u64::from(cb_size)).ok_or(ProbeError::BoxOverflow)?;
+        if declared > payload_len {
+            return Err(ProbeError::BoxTooShort);
+        }
+    }
+
+    if format_tag == 0x0055 {
+        if payload_len < 18 {
+            return Err(ProbeError::BoxTooShort);
+        }
+        if !(1..=2).contains(&n_channels) {
+            return Err(ProbeError::InvalidCodecConfig);
+        }
+        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(ProbeError::InvalidCodecConfig);
+        }
+        return Ok((Codec::Mp3, n_channels as u8, sample_rate));
+    }
+
+    let codec = match format_tag {
+        0x0001 | 0x0003 => Codec::Pcm,
+        0x0050 => Codec::Mp3,
+        0x2000 => Codec::Ac3,
+        0x00FF => Codec::Aac,
+        _ => Codec::Unknown,
+    };
+    let channels = if n_channels <= u16::from(MAX_AUDIO_CHANNELS) { n_channels as u8 } else { 0 };
+    let sr = if (MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) { sample_rate } else { 0 };
+    Ok((codec, channels, sr))
 }
 
 pub(crate) fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {

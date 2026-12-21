@@ -148,10 +148,7 @@ impl AudioDecoderSession {
         reopen: Option<File>,
         wanted_track: Option<u32>,
     ) -> Result<Self, ErrorCode> {
-        let mss = MediaSourceStream::new(source, Default::default());
-        let format = symphonia::default::get_probe()
-            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| map_probe_error(&e))?;
+        let format = open_format_reader(source, hint, wanted_track)?;
 
         let track = match wanted_track {
             Some(id) => audio_track_by_id(format.as_ref(), id).ok_or(ErrorCode::UnsupportedAudio)?,
@@ -331,10 +328,7 @@ impl AudioDecoderSession {
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
         // Liberer l'ancien FormatReader avant probe() pour ne pas doubler la memoire sous le plafond 32 Mio.
         self.format = None;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-        let format = symphonia::default::get_probe()
-            .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| map_probe_error(&e))?;
+        let format = open_format_reader(Box::new(file), Hint::new(), Some(self.track_id))?;
         let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
@@ -508,6 +502,32 @@ impl AudioDecoderSession {
         }
         Ok(())
     }
+}
+
+/// Ouvre le lecteur de format : demultiplexeur AVI borne si en-tete `RIFF....AVI `, sinon sonde Symphonia.
+fn open_format_reader(
+    mut source: Box<dyn MediaSource>,
+    hint: Hint,
+    wanted_track: Option<u32>,
+) -> Result<Box<dyn FormatReader>, ErrorCode> {
+    let mut head = [0u8; 12];
+    let mut read = 0usize;
+    while read < head.len() {
+        match source.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return Err(ErrorCode::OpenFailed),
+        }
+    }
+    source.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+    if crate::avi::is_avi_header(&head[..read]) {
+        let reader = crate::avi::AviAudioReader::open(source, wanted_track)?;
+        return Ok(Box::new(reader));
+    }
+    let mss = MediaSourceStream::new(source, Default::default());
+    symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| map_probe_error(&e))
 }
 
 /// Construit le décodeur d'une piste audio : applique les refus de codec, de fréquence et de canaux (CS5, B4, B5) puis
