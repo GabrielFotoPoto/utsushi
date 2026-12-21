@@ -52,3 +52,6 @@ utsushi-analyze = { path = ".", version = "0.3.0-rc.1", features = ["corpus", "d
 
 [target.'cfg(windows)'.dev-dependencies]
 utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1", features = ["test-faults"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1", features = ["test-faults"] }

@@ -128,7 +128,8 @@ fn open_fds() -> Vec<RawFd> {
 fn describe_process(file: &File) {
     println!("APRES {:?}", open_fds());
     println!("FICHIER {}", file.as_raw_fd());
-    println!("ENVIRONNEMENT {}", std::env::vars_os().count());
+    let variables: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+    println!("ENVIRONNEMENT {variables:?}");
     for fd in [0, 2] {
         // SAFETY : structure de sortie possédée.
         let kind = unsafe {

@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 
 use utsushi_process::child_side::EXIT_NOT_CONFINED;
 
-/// Sans le canal du principal, le fils s'arrête sans rien écrire. Un chemin, un argument de trop ou un mode de
-/// démultiplexage, qui n'existe pas encore sur macOS (M.5), sont refusés.
+/// Sans le canal du principal, le fils s'arrête sans rien écrire. Un chemin, un argument de trop ou un numéro de
+/// tube (Windows seulement) sont refusés.
 #[test]
 fn le_fils_refuse_de_demarrer_hors_du_lecteur_ou_avec_un_argument_inconnu() {
     let not_confined = i32::from(EXIT_NOT_CONFINED);
@@ -17,7 +17,7 @@ fn le_fils_refuse_de_demarrer_hors_du_lecteur_ou_avec_un_argument_inconnu() {
         (&["--subtitles"], not_confined),
         (&["/ZZ-TEST/film.mp4"], 2),
         (&["--subtitles", "--subtitles"], 2),
-        (&["--demux-stream"], 2),
+        (&["--demux-stream"], not_confined),
         (&["--demux-stream", "--packet-pipe", "7"], 2),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_utsushi-analyze-child"))

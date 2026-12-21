@@ -1,6 +1,6 @@
-//! Côté fils : se confiner avant toute donnée, puis recevoir le fichier.
+//! Côté fils : se confiner avant toute donnée, puis recevoir le fichier ou la liaison des paquets.
 //!
-//! Un fils commence par [`confine`]. Il n'obtient le canal du fichier ([`FileChannel`]) qu'une fois confiné, et ne
+//! Un fils commence par [`confine`], qui pour le décodage ouvre aussi le canal des images. Il n'obtient le canal du fichier ([`FileChannel`]) qu'une fois confiné, et ne
 //! peut y prendre qu'un seul fichier. Le principal ne le croit pas sur parole : il vérifie auprès du système.
 
 use std::fs::File;
@@ -8,8 +8,12 @@ use std::io;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::images::PendingChannel;
+use super::packets::PacketEnd;
 use super::profile::{self, ChildRole};
 use super::{CONTROL_FD, os};
+
+pub use super::images::ImageSender;
 
 /// Code de sortie d'un fils que le système a refusé de confiner (le même que sous Windows, `child_main.rs`).
 pub const EXIT_NOT_CONFINED: u8 = 4;
@@ -23,7 +27,7 @@ pub(super) const READY: &[u8; 16] = b"UTSUSHI-READY-1\n";
 /// Message du principal qui porte le descripteur du fichier.
 pub(super) const FILE: &[u8; 16] = b"UTSUSHI-FILE--1\n";
 
-/// Le confinement n'a pas pu être mis en place : le fils doit s'arrêter avec [`EXIT_NOT_CONFINED`].
+/// Le confinement, ou le canal des images qui le précède, n'a pas pu être mis en place : le fils doit s'arrêter avec [`EXIT_NOT_CONFINED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotConfined;
 
@@ -32,13 +36,13 @@ pub struct NotConfined;
 pub fn confine(role: ChildRole) -> Result<FileChannel, NotConfined> {
     let exe = std::env::current_exe().map_err(|_| NotConfined)?;
     let dir = profile::real_exe_dir(&exe).ok_or(NotConfined)?;
-    confine_with(Some(&profile::profile(role, &dir)))
+    confine_with(Some(&profile::profile(role, &dir)), role == ChildRole::Decode)
 }
 
 /// Fautes d'essai (CM6, CM26) : profil quelconque, ou aucun confinement avec `None`, mais la même annonce.
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub fn confine_with_fault(profile: Option<&str>) -> Result<FileChannel, NotConfined> {
-    confine_with(profile)
+    confine_with(profile, false)
 }
 
 /// Texte du profil d'un rôle, pour en dériver des variantes fautives.
@@ -48,7 +52,7 @@ pub fn profile_text(role: ChildRole) -> String {
     profile::profile(role, &profile::real_exe_dir(&exe).expect("dossier de l'exécutable"))
 }
 
-fn confine_with(profile: Option<&str>) -> Result<FileChannel, NotConfined> {
+fn confine_with(profile: Option<&str>, with_images: bool) -> Result<FileChannel, NotConfined> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::SeqCst) {
         return Err(NotConfined);
@@ -60,18 +64,34 @@ fn confine_with(profile: Option<&str>) -> Result<FileChannel, NotConfined> {
         std::mem::forget(control);
         return Err(NotConfined);
     }
+    // Le profil interdit ensuite de chercher ce rendez-vous. Rien ne vient encore du média.
+    let pending = with_images.then(|| PendingChannel::meet(control.as_fd())).transpose().map_err(|_| NotConfined)?;
     if profile.is_some_and(|profile| !profile::enter(profile)) {
         return Err(NotConfined);
     }
     os::send(control.as_fd(), READY, &[]).map_err(|_| NotConfined)?;
-    Ok(FileChannel(control))
+    let images = pending.map(PendingChannel::open).transpose().map_err(|_| NotConfined)?;
+    Ok(FileChannel { control, images })
 }
 
 /// Canal par lequel arrive le fichier, une seule fois : [`FileChannel::take_file`] le consomme et le ferme.
 #[derive(Debug)]
-pub struct FileChannel(OwnedFd);
+pub struct FileChannel {
+    control: OwnedFd,
+    images: Option<ImageSender>,
+}
 
 impl FileChannel {
+    /// Le canal des images, pour le fils de décodage seulement ; une seule fois.
+    pub fn take_images(&mut self) -> Option<ImageSender> {
+        self.images.take()
+    }
+
+    /// Attend la liaison des paquets : lecture, puis écriture.
+    pub fn take_packets(&self) -> io::Result<(File, File)> {
+        PacketEnd::take(&self.control)
+    }
+
     /// Le fichier annoncé par un message d'ouverture. Une autre valeur que [`FILE_FROM_CHANNEL`] est refusée sans
     /// attendre : aucun fichier ne viendrait.
     pub fn take_announced_file(self, file_handle: u64) -> io::Result<File> {
@@ -84,7 +104,7 @@ impl FileChannel {
     /// Attend le fichier du principal. Refuse tout ce qui n'est pas un fichier ordinaire ouvert en lecture seule.
     pub fn take_file(self) -> io::Result<File> {
         let mut message = [0; FILE.len()];
-        let mut fds = os::receive_exact(self.0.as_fd(), &mut message, 1, None)?;
+        let mut fds = os::receive_exact(self.control.as_fd(), &mut message, 1, None)?;
         match fds.pop() {
             Some(fd) if &message == FILE && os::is_read_only_file(fd.as_fd())? => Ok(File::from(fd)),
             _ => Err(io::ErrorKind::InvalidData.into()),
