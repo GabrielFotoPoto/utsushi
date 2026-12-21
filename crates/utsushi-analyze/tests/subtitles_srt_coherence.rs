@@ -128,3 +128,25 @@ fn given_des_cues_trop_imbriquees_dont_le_reste_de_ligne_porte_des_balises_when_
     assert!(balises > MAX_TAGS_PER_FILE, "le test doit depasser le plafond de balises");
     assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyTags);
 }
+
+#[test]
+fn given_une_cue_ignoree_au_total_exact_de_balises_when_analyse_then_aucune_balise_fantome() {
+    // Total reel du fichier : exactement MAX_TAGS_PER_FILE. La balise qui declenche TagNestingTooDeep est deja
+    // comptee : le reste de la ligne ne doit pas la compter une seconde fois.
+    let debut = "<b>".repeat(17);
+    let corps = "<>".repeat(65_000);
+    let ligne = "<>".repeat(3_800);
+    let mut srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{debut}{corps}ZZ-TEST\n");
+    for _ in 0..9 {
+        srt.push_str(&ligne);
+        srt.push('\n');
+    }
+    srt.push('\n');
+    let balises_ignoree = debut.len() / 3 + corps.len() / 2 + 9 * ligne.len() / 2;
+    let reste = MAX_TAGS_PER_FILE - balises_ignoree;
+    srt.push_str(&format!("2\n00:00:03,000 --> 00:00:04,000\n{}ZZ-TEST-apres\n\n", "<>".repeat(reste)));
+    assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    let rapport = parse_srt_report(srt.as_bytes()).expect("total exact de balises : aucune balise fantome");
+    assert_eq!(rapport.cues.len(), 1);
+    assert_eq!(rapport.ignored_cues, 1);
+}

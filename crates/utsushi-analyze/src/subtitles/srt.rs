@@ -353,7 +353,8 @@ fn parse_text_line(line: &str, tag_count: &mut usize, stop: &mut usize) -> Resul
                         }
                     } else {
                         if style_stack.len() >= MAX_TAG_DEPTH {
-                            *stop = index;
+                            // La balise fautive est deja comptee : reprendre apres elle, jamais sur elle.
+                            *stop = end + 1;
                             return Err(SrtError::TagNestingTooDeep);
                         }
                         style_stack.push(tag);
