@@ -323,6 +323,8 @@ Tests : `crates/utsushi-app/tests/moteur_macos.rs` (vrais fils confinés, vrai G
 
 Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au clavier (CM15 et CM16), lancé par `scripts/verify.sh`. **Non vérifié** : barre du plein écran et transition (l'essai le dit quand l'écran est verrouillé) ; souris, pavé tactile, glisser-déposer et menu contextuel ; ⌘E, ⌘M, ⌘H, ⌥← et ⌥→ (chapitres) ; placement de la vidéo, du bandeau et des fenêtres filles à l'œil ; VoiceOver ; vrais films.
 
+**Revue de code (M.8a à M.8c, 2026-12-21)** : 11 constats, tous corrigés. Couverts par un essai : flèches avec ⌘ dans « Aller à un temps », ⌘W devant une feuille d'ouverture, débit par-dessus les préférences, répétition d'une touche tenue (règle seule), doubles cachés `._film.mp4` et noms accentués. **Corrigés sans essai** : sortie du plein écran par le bouton vert, « Toujours au-dessus » après un plein écran, ⌃ clic, clavier rendu au bon panneau, ⌘W devant « À propos », chemin relatif du terminal.
+
 **Paquet (M.8c)** : `sh scripts/paquet-macos.sh` construit `target/macos/Utsushi.app` en version livrée, avec l'icône du logo (`assets/macos/icone.svg`), et le signe en ad hoc avec le Hardened Runtime, sans aucun droit accordé (CM23).
 
 - **Les fils sont dans `Contents/Helpers`**, pas à côté du lecteur : dans `Contents/MacOS`, macOS prend un fils pour l'application entière et veut lire le paquet. Le confinement le refuse, et IOSurface plante. L'emplacement règle le problème sans élargir le profil.

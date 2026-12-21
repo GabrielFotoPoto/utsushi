@@ -24,6 +24,8 @@ pub struct ItemState {
 pub trait Commands {
     fn perform(&self, action: ActionId);
     fn state(&self, action: ActionId) -> ItemState;
+    /// Un champ de saisie est ouvert : les flèches avec ⌘ y déplacent le curseur.
+    fn is_typing(&self) -> bool;
     fn quit(&self);
 }
 
@@ -159,6 +161,7 @@ define_class!(
     // SAFETY : `NSMenu` n'impose rien à ses sous-classes, et `Bar` n'a pas de `Drop`.
     #[unsafe(super(NSMenu))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<Target>]
     struct Bar;
 
     // SAFETY : signature d'`NSMenu`.
@@ -167,7 +170,9 @@ define_class!(
         /// liste ou à un choix ouvert. AppKit donnerait sinon les flèches au menu d'abord.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let is_for_field = is_cursor_move(event) && self.ivars().ivars().commands.is_typing();
             event.modifierFlags().contains(NSEventModifierFlags::Command)
+                && !is_for_field
                 // SAFETY : même message, à la classe mère.
                 && unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
@@ -190,8 +195,8 @@ define_class!(
         #[unsafe(method(performAction:))]
         fn perform_action(&self, sender: &NSMenuItem) {
             // Une touche tenue ne rouvre pas un dialogue et n'alterne pas un réglage.
-            if !is_key_repeat(self.mtm())
-                && let Some(action) = action_of(sender)
+            if let Some(action) = action_of(sender)
+                && (may_repeat(action) || !is_key_repeat(self.mtm()))
             {
                 self.ivars().commands.perform(action);
             }
@@ -237,6 +242,35 @@ fn action_of(item: &NSMenuItem) -> Option<ActionId> {
 
 fn tag_of(action: ActionId) -> isize {
     ActionId::ALL.iter().position(|other| *other == action).map_or(0, |index| index as isize + 1)
+}
+
+/// Ce qu'on fait défiler en gardant la touche enfoncée.
+fn may_repeat(action: ActionId) -> bool {
+    use ActionId::{
+        Back, BackLong, BackMedium, Faster, Forward, ForwardLong, ForwardMedium, NextChapter, PreviousChapter, Slower,
+        StepFrame,
+    };
+    matches!(
+        action,
+        StepFrame
+            | Back
+            | Forward
+            | BackMedium
+            | ForwardMedium
+            | BackLong
+            | ForwardLong
+            | Faster
+            | Slower
+            | NextChapter
+            | PreviousChapter
+    )
+}
+
+/// Une flèche, avec ou sans Maj : ⌥⌘→ reste au menu.
+fn is_cursor_move(event: &NSEvent) -> bool {
+    let is_arrow = |text: Retained<NSString>| text.to_string().starts_with(|c| ('\u{f700}'..='\u{f703}').contains(&c));
+    !event.modifierFlags().contains(NSEventModifierFlags::Option)
+        && event.charactersIgnoringModifiers().is_some_and(is_arrow)
 }
 
 fn is_key_repeat(mtm: MainThreadMarker) -> bool {
@@ -306,9 +340,9 @@ fn build_bar(
     mtm: MainThreadMarker,
     table: &ActionTable,
     label: &dyn Fn(&str) -> String,
-    target: &Target,
+    target: &Retained<Target>,
 ) -> Retained<Bar> {
-    let bar = Bar::alloc(mtm).set_ivars(());
+    let bar = Bar::alloc(mtm).set_ivars(target.clone());
     // SAFETY : initialisation de `NSMenu`.
     let bar: Retained<Bar> = unsafe { msg_send![super(bar), init] };
     for (name, items) in BAR {
@@ -406,6 +440,13 @@ mod tests {
         let count = shortcuts.len();
         shortcuts.dedup();
         assert_eq!(shortcuts.len(), count);
+    }
+
+    #[test]
+    fn une_touche_tenue_fait_defiler_mais_ne_bascule_rien() {
+        assert!([ActionId::StepFrame, ActionId::BackLong, ActionId::Faster].into_iter().all(may_repeat));
+        let once = [ActionId::Open, ActionId::ToggleFileLoop, ActionId::ToggleFullscreen, ActionId::CloseFile];
+        assert!(!once.into_iter().any(may_repeat));
     }
 
     #[test]

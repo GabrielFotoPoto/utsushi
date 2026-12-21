@@ -33,8 +33,7 @@ mod scenario {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::{
-        NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSModalResponseCancel, NSWindow,
-        NSWindowStyleMask,
+        NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSString};
     use slint::{ComponentHandle, Timer};
@@ -283,9 +282,21 @@ mod scenario {
             self.press("⇧⌘A");
             self.until("plus au-dessus", |app| !app.is_always_on_top()).await;
             self.expect("⌘T", Model::goto_open).await;
+            let at = self.app.model().position_us();
+            self.press("⇧⌘←");
+            self.press("⌘→");
+            pause(300).await;
+            assert_eq!(self.app.model().position_us(), at, "les flèches vont au champ de saisie");
             self.expect("⎋", |model| !model.goto_open()).await;
             self.expect("␣", Model::is_playing).await;
             self.expect_osd("⇧⌘D", "/s").await;
+            self.press("⌘,");
+            pause(1_300).await;
+            assert_eq!(self.app.osd_text(), None, "pas de débit par-dessus les préférences");
+            self.press("⎋");
+            // Ouvrir les préférences met en pause.
+            self.expect("␣", Model::is_playing).await;
+            self.until("débit de retour", |app| app.osd_text().is_some()).await;
             self.press("⇧⌘D");
             self.until("débit masqué", |app| app.osd_text().is_none()).await;
             self.check_dialogs().await;
@@ -297,8 +308,8 @@ mod scenario {
             for keys in ["⌘O", "⇧⌘O"] {
                 self.press(keys);
                 self.until(keys, |app| app.window().attachedSheet().is_some()).await;
-                let sheet = self.window().attachedSheet().expect("feuille");
-                self.window().endSheet_returnCode(&sheet, NSModalResponseCancel);
+                // ⌘W ferme ce qui est devant, pas la vidéo.
+                self.press("⌘W");
                 self.until("dialogue fermé", |app| app.window().attachedSheet().is_none()).await;
                 assert!(self.app.model().is_playing());
             }
