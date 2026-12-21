@@ -5046,6 +5046,9 @@ name = "utsushi-audio"
 version = "0.3.0-rc.1"
 dependencies = [
  "cpal",
+ "libc",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
  "oxideav-ac3",
  "oxideav-core",
  "rubato",

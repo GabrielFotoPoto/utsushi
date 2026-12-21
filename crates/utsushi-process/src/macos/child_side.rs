@@ -22,10 +22,16 @@ pub const EXIT_NOT_CONFINED: u8 = 4;
 /// arrive par le canal ([`FileChannel::take_file`]). Le contrat IPC refuse 0.
 pub const FILE_FROM_CHANNEL: u64 = 1;
 
+/// Valeur de `handle` dans `AudioRingInit` sur macOS : le tampon PCM vient du principal par le canal
+/// ([`FileChannel::take_ring`]), le fils n'en désigne aucun.
+pub const RING_FROM_CHANNEL: u64 = 1;
+
 /// Annonce du fils, une fois confiné.
 pub(super) const READY: &[u8; 16] = b"UTSUSHI-READY-1\n";
 /// Message du principal qui porte le descripteur du fichier.
 pub(super) const FILE: &[u8; 16] = b"UTSUSHI-FILE--1\n";
+/// Message du principal qui porte le tampon PCM du fils audio.
+pub(super) const RING: &[u8; 16] = b"UTSUSHI-RING--1\n";
 
 /// Le confinement, ou le canal des images qui le précède, n'a pas pu être mis en place : le fils doit s'arrêter avec [`EXIT_NOT_CONFINED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +96,16 @@ impl FileChannel {
     /// Attend la liaison des paquets : lecture, puis écriture.
     pub fn take_packets(&self) -> io::Result<(File, File)> {
         PacketEnd::take(&self.control)
+    }
+
+    /// Attend la mémoire partagée où le fils audio écrit son PCM ; elle précède le fichier.
+    pub fn take_ring(&self) -> io::Result<OwnedFd> {
+        let mut message = [0; RING.len()];
+        let mut fds = os::receive_exact(self.control.as_fd(), &mut message, 1, None)?;
+        match fds.pop() {
+            Some(fd) if &message == RING => Ok(fd),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     /// Le fichier annoncé par un message d'ouverture. Une autre valeur que [`FILE_FROM_CHANNEL`] est refusée sans
