@@ -639,15 +639,15 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
-        assert!(!srt.skeleton);
-        let webvtt = ALL.iter().find(|t| t.name == "webvtt").expect("cible webvtt presente");
-        assert!(!webvtt.skeleton);
-        let webvtt_seeds = (webvtt.seeds)();
-        assert_eq!(webvtt_seeds.len(), 6);
-        for seed in &webvtt_seeds {
-            assert!(!seed.is_empty());
-            assert_eq!((webvtt.check)(seed), Ok(()));
+        for active in ["srt", "webvtt", "pgs"] {
+            let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
+            assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+            let seeds = (target.seeds)();
+            assert!(seeds.len() >= 6, "{active} doit exposer au moins 6 graines");
+            for (idx, seed) in seeds.iter().enumerate() {
+                assert!(!seed.is_empty(), "{active} : graine #{idx} vide");
+                assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
+            }
         }
         let ass = ALL.iter().find(|t| t.name == "ass").expect("cible ass presente");
         assert!(!ass.skeleton);
@@ -665,12 +665,11 @@ mod tests {
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
-        for skeleton in ["pgs", "vobsub"] {
-            let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
-            assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
-            assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
-            assert_eq!((target.check)(&[]), Ok(()));
-        }
+        let skeleton = "vobsub";
+        let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
+        assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
+        assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
+        assert_eq!((target.check)(&[]), Ok(()));
     }
 
     #[test]
