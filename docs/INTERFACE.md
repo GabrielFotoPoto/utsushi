@@ -76,6 +76,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
 | Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
+| Ctrl+Maj+N | piste de sous-titres suivante, en cycle (lot ST.11) : Désactivés, pistes activables, piste externe ; retour à l'écran « Sous-titres : ... » ; « Aucun sous-titre dans ce fichier » s'il n'y en a pas ; sans effet sans vidéo | toujours |
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
 | Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
@@ -134,9 +135,26 @@ Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième li
 - **Rien n'est gardé** : un seul fichier externe à la fois, oublié à l'ouverture ou à la fermeture d'un fichier vidéo ; aucun chemin, texte ou choix n'est écrit sur le disque.
 - **Hors lot** : style réglable (T.3), pistes intégrées (T.4), autres formats, touche de piste suivante.
 
+## Section Sous-titres du menu (lot ST.11)
+
+Sur une vidéo, une dernière ligne « Sous-titres > » (après « Audio ») ouvre un sous-menu ; Droite ou Entrée l'ouvre, Gauche ou Échap revient d'un niveau. Lignes, dans l'ordre :
+
+1. **Désactivés** : cochée quand rien ne s'affiche (c'est l'état à l'ouverture d'un fichier). Entrée dessus ne montre plus aucun sous-titre.
+2. **Une ligne par piste du fichier** (`SubtitleTracks::menu_entries`) : « langue - titre » en texte brut assaini et tronqué à 40 caractères (`display_label`), cochée si elle s'affiche, pastilles « Défaut », « Forcés », « SDH » (informations du conteneur, elles n'activent rien) et « Langue préférée ». Entrée sur une piste lisible ferme le menu et la choisit (`MenuStep::SelectSubtitleTrack`, même chemin que `Effect::SelectSubtitleTrack`).
+3. **La piste externe** choisie (« nom du fichier (externe) »), cochée quand elle s'affiche ; Entrée la montre ou la cache. Un seul fichier externe à la fois ; il remplace la piste du fichier vidéo et disparaît avec la vidéo.
+4. **Ouvrir un fichier de sous-titres...** : ferme le menu et ouvre le sélecteur (action `open-subtitles`, sans touche). Il n'y a plus de ligne d'ouverture au premier niveau ni de section sans vidéo (maquette 8.1b).
+
+Une piste **illisible** (format inconnu, sans identifiant), **refusée par le fils** ou **en images** (PGS, VobSub : dessin au lot ST.14) est barrée, atteignable au clavier, Entrée ne fait rien ; sa raison est écrite sous la ligne (« format non pris en charge », « piste non désignable », « refusée à l'ouverture », « sous-titre en images : pas encore pris en charge »).
+
+**Langue préférée** (réglage ST.12) : elle **propose seulement**. Les pistes de cette langue passent en tête (ordre du fichier gardé dans chaque groupe) avec la pastille « Langue préférée » ; aucune n'est cochée ni activée. Garde de source : `subtitle_menu` et `open_context_menu` n'appellent ni `select_subtitle_track` ni `set_subtitles_enabled`.
+
+**Piste suivante** (`next-subtitle-track`, « Piste de sous-titres suivante ») : cycle Désactivés, pistes activables dans l'ordre du fichier, piste externe, Désactivés ; les pistes barrées sont sautées (`SubtitleTracks::next_choice`). Retour à l'écran « Sous-titres : fra - ... » une fois la piste chargée, « Sous-titres : désactivés », ou « Aucun sous-titre dans ce fichier » quand il n'y a rien à proposer. Touche **Ctrl+Maj+N** (Ctrl+Maj+S reste l'ordre aléatoire de la liste de lecture, Ctrl+Maj+T le temps restant). Le décalage (Alt+Haut, Alt+Bas) est le lot ST.13.
+
+**Panneau des préférences, section Sous-titres** : quand la piste active a une langue de la liste fermée (fra, eng, jpn, deu, spa, ita), le bouton « Utiliser X par défaut » l'enregistre comme langue préférée (inactif si c'est déjà elle), avec « La piste active est X. » et le rappel que choisir une piste dans le menu n'enregistre rien. Une langue inconnue ou hors liste : pas de bouton.
+
 ## Sous-titres intégrés (lot ST.10)
 
-La sonde donne la liste des pistes de sous-titres (`piste_soustitres::SubtitleTracks::from_probe`) : intitulé assaini et tronqué, codec, marques « défaut », « forcés » et « SDH ». **Aucune n'est activée à l'ouverture**, même forcée et par défaut (décision du 19/12) ; c'est l'utilisateur qui choisit, par `Effect::SelectSubtitleTrack(track_id)` (produit par le menu et le raccourci de piste au lot ST.11).
+La sonde donne la liste des pistes de sous-titres (`piste_soustitres::SubtitleTracks::from_probe`) : intitulé assaini et tronqué, codec, marques « défaut », « forcés » et « SDH ». **Aucune n'est activée à l'ouverture**, même forcée et par défaut (décision du 19/12) ; c'est l'utilisateur qui choisit, par `Effect::SelectSubtitleTrack(track_id)` (produit par le menu, voir « Section Sous-titres » ci-dessous).
 
 - **Règle « lisible »** : un codec de sous-titres connu (SRT, ASS, WebVTT, tx3g, PGS, VobSub) et un identifiant de conteneur. Sinon la piste porte sa raison (`SubtitleReason`) et `check` la refuse : avis « Piste de sous-titres non prise en charge », la piste précédente reste affichée.
 - **Ouverture** : fichier vidéo ouvert en lecture seule par le principal, poignée transmise au fils confiné par `OpenSubtitles` (jamais un chemin) ; travail sur un fil de travail, annulable (`subtitle_cancel`).

@@ -126,6 +126,8 @@ export global Texts {
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
         if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
+        if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
+        if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
         if (kind == "playlist-shuffle-on") { return @tr("" => "Ordre : Aléatoire"); }
         if (kind == "playlist-shuffle-off") { return @tr("" => "Ordre : Séquentiel"); }
         return "";
@@ -133,6 +135,10 @@ export global Texts {
     // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
     public pure function audio-track(label: string, index: int, total: int) -> string {
         return @tr("" => "Audio : {} ({}/{})", label, index, total);
+    }
+    // Piste de sous-titres choisie (lot ST.11) : `label` est un texte brut de la piste, deja assaini.
+    public pure function subtitle-track(label: string) -> string {
+        return @tr("" => "Sous-titres : {}", label);
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.
     out property <string> osd-unavailable: @tr("" => "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement.");
@@ -372,6 +378,14 @@ export global Texts {
     out property <string> sub-language: @tr("" => "Langue préférée des sous-titres");
     out property <string> sub-language-none: @tr("" => "Aucune préférence");
     out property <string> sub-language-hint: @tr("" => "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office.");
+    // Bouton « Utiliser X par defaut » (lot ST.12 / ST.11, maquette ST.12) : `name` est le nom de la langue de la piste active.
+    public pure function sub-language-use(name: string) -> string {
+        return @tr("" => "Utiliser {} par défaut", name);
+    }
+    public pure function sub-language-active(name: string) -> string {
+        return @tr("" => "La piste active est {}.", name);
+    }
+    out property <string> sub-language-use-hint: @tr("" => "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue.");
     out property <string> sub-language-japanese: "日本語";
     out property <string> sub-language-german: "Deutsch";
     out property <string> sub-language-spanish: "Español";
@@ -498,6 +512,7 @@ export global Texts {
         if (kind == "volume-down") { return @tr("" => "Diminuer le volume"); }
         if (kind == "toggle-mute") { return @tr("" => "Couper / rétablir le son"); }
         if (kind == "next-audio-track") { return @tr("" => "Piste audio suivante"); }
+        if (kind == "next-subtitle-track") { return @tr("" => "Piste de sous-titres suivante"); }
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "exit-fullscreen") { return @tr("" => "Quitter le plein écran"); }
         if (kind == "toggle-always-on-top") { return @tr("" => "Toujours au-dessus"); }
@@ -535,6 +550,21 @@ export global Texts {
         if (reason == "layout") { return @tr("" => "disposition des canaux non prise en charge"); }
         if (reason == "refused") { return @tr("" => "refusée par le décodeur"); }
         if (reason == "rate") { return @tr("" => "fréquence non prise en charge"); }
+        return @tr("" => "piste non désignable");
+    }
+
+    // Section Sous-titres du menu (lot ST.11) : l'entree du premier niveau, « Desactives », les pastilles, la raison d'une
+    // piste non activable et le texte de la piste externe.
+    out property <string> menu-subtitles: @tr("" => "Sous-titres");
+    out property <string> menu-subtitles-off: @tr("" => "Désactivés");
+    out property <string> menu-subtitles-default: @tr("" => "Défaut");
+    out property <string> menu-subtitles-forced: @tr("" => "Forcés");
+    out property <string> menu-subtitles-sdh: @tr("" => "SDH");
+    out property <string> menu-subtitles-preferred: @tr("" => "Langue préférée");
+    public pure function menu-subtitle-note(reason: string, detail: string) -> string {
+        if (reason == "image") { return @tr("" => "sous-titre en images : pas encore pris en charge"); }
+        if (reason == "refused") { return @tr("" => "refusée à l'ouverture"); }
+        if (reason == "codec") { return @tr("" => "format non pris en charge"); }
         return @tr("" => "piste non désignable");
     }
 
