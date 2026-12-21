@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use commun_macos::{Scratch, fake_child, is_running, is_suspended, launcher, reaper_exe, role_name};
 use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, SeekMode, State};
-use utsushi_process::{Child, ChildRole, ChildSpec, Event, Failure, Launcher, SendError, SpawnError, Timeouts};
+use utsushi_process::{
+    Child, ChildRole, ChildSpec, Event, Failure, Launcher, SendError, SpawnError, Timeouts, packet_link,
+};
 
 const LIMIT: Duration = Duration::from_secs(15);
 
@@ -48,21 +50,18 @@ fn expect_gone(child: &Child) {
     }
 }
 
-/// Un fils de décodage qui a répondu au `Hello` et reçu un fichier fictif.
+/// Un fils de décodage qui a répondu au `Hello` et reçu une liaison sans personne à l'autre bout.
 struct Opened {
     child: Child,
     launcher: Launcher,
-    _scratch: Scratch,
 }
 
 fn opened(mode: &str, timeouts: Timeouts) -> Opened {
-    let scratch = Scratch::new(mode);
-    let media = File::open(scratch.write("media")).unwrap();
     let launcher = launcher();
     let mut child = supervise_on(&launcher, ChildRole::Decode, mode, timeouts);
     expect_message(&mut child, Kind::Hello);
-    child.open(&media, 1, 0).expect("open");
-    Opened { child, launcher, _scratch: scratch }
+    child.open_packets(packet_link().unwrap().0, 1, 0).expect("open");
+    Opened { child, launcher }
 }
 
 fn failure_after_open(mode: &str, timeouts: Timeouts) -> Failure {
@@ -75,7 +74,7 @@ fn short() -> Timeouts {
 }
 
 #[test]
-fn chaque_role_repond_et_recoit_son_fichier() {
+fn chaque_role_repond_et_recoit_son_fichier_ou_sa_liaison() {
     let scratch = Scratch::new("roles");
     let media = File::open(scratch.write("media")).unwrap();
     let launcher = launcher();
@@ -86,7 +85,8 @@ fn chaque_role_repond_et_recoit_son_fichier() {
         match role {
             ChildRole::Audio => child.open_audio(&media, 1, 0, 1),
             ChildRole::Subtitles => child.open_subtitles(&media, 1, 0, Codec::Srt),
-            ChildRole::Analyze | ChildRole::Decode => child.open(&media, 1, 0),
+            ChildRole::Analyze => child.open(&media, 1, 0),
+            ChildRole::Decode => child.open_packets(packet_link().unwrap().0, 1, 0),
         }
         .expect("open");
         assert_eq!(expect_failure(&mut child), Failure::Exited(7), "{role:?}");
@@ -228,22 +228,31 @@ fn un_envoi_refuse_ne_touche_pas_le_fils() {
     let path = scratch.write("media");
     let media = File::open(&path).unwrap();
     let launcher = launcher();
-    let mut child = supervise_on(&launcher, ChildRole::Decode, "sans-image", Timeouts::default());
+    let mut child = supervise_on(&launcher, ChildRole::Analyze, "s-arrete", Timeouts::default());
     expect_message(&mut child, Kind::Hello);
     let refused = |result: Result<(), SendError>| assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
     refused(child.seek(2, SeekMode::Precise, 0));
     refused(child.open_audio(&media, 1, 0, 1));
     refused(child.open_subtitles(&media, 1, 0, Codec::Srt));
+    refused(child.open_packets(packet_link().unwrap().0, 1, 0));
     refused(child.open(&media, 1, -1));
     assert!(matches!(child.open(&File::open("/dev/null").unwrap(), 1, 0), Err(SendError::Handoff(_))));
     // Aucun de ces refus n'a consommé l'unique transmission, même depuis un descripteur inscriptible, rouvert ici.
     child.open(&File::options().read(true).write(true).open(&path).unwrap(), 1, 0).expect("open");
-    expect_message(&mut child, Kind::PoolInit);
     refused(child.open(&media, 2, 0));
-    assert!(child.is_running());
-    child.stop();
-    assert!(!is_running(child.pid()));
-    assert_eq!(child.next_event(Duration::ZERO), None);
+    assert_eq!(expect_failure(&mut child), Failure::Exited(7));
+
+    // Le décodage n'a jamais le fichier.
+    let mut decoder = supervise_on(&launcher, ChildRole::Decode, "sans-image", Timeouts::default());
+    expect_message(&mut decoder, Kind::Hello);
+    refused(decoder.open(&media, 1, 0));
+    decoder.open_packets(packet_link().unwrap().0, 1, 0).expect("open");
+    expect_message(&mut decoder, Kind::PoolInit);
+    refused(decoder.open_packets(packet_link().unwrap().0, 2, 0));
+    assert!(decoder.is_running());
+    decoder.stop();
+    assert!(!is_running(decoder.pid()));
+    assert_eq!(decoder.next_event(Duration::ZERO), None);
 }
 
 #[test]

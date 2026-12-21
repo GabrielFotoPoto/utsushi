@@ -68,7 +68,8 @@ fn cm3_le_fils_n_a_que_ses_descripteurs_un_environnement_vide_et_un_seul_fichier
         assert_eq!(line(&text, "AVANT"), "[0, 1, 2, 3]", "{role:?}");
         // Le canal (3) est fermé une fois le fichier reçu ; il ne reste que le fichier.
         assert_eq!(line(&text, "APRES"), format!("[0, 1, 2, {}]", line(&text, "FICHIER")), "{role:?}");
-        assert_eq!(line(&text, "ENVIRONNEMENT"), "0");
+        // Le principal ne transmet rien ; CoreFoundation pose cette variable elle-même en se chargeant dans le fils.
+        assert_eq!(line(&text, "ENVIRONNEMENT"), r#"["__CF_USER_TEXT_ENCODING"]"#);
         assert_eq!((line(&text, "FD0"), line(&text, "FD2")), ("tube", "peripherique"));
         assert_eq!(line(&text, "ecriture-erreurs"), "PERMIS", "{role:?}");
     }
@@ -144,7 +145,8 @@ fn cm26_sans_preuve_du_systeme_le_fils_est_refuse() {
         let error = launcher.spawn(&spec(ChildRole::Decode, fault, "fds", &[])).unwrap_err();
         assert_eq!(error, SpawnError::ConfinementNotProven(proof), "{fault}");
     }
-    let dying = spec(ChildRole::Decode, "aucune", "meurt", &[]);
+    // Le fils de décodage, lui, attend la preuve avant de continuer.
+    let dying = spec(ChildRole::Analyze, "aucune", "meurt", &[]);
     let pause = LaunchFault::PauseBeforeProof(Duration::from_millis(300));
     let error = launcher.spawn_with_fault(&dying, pause).unwrap_err();
     assert_eq!(error, SpawnError::ConfinementNotProven(Proof::NotAlive), "mort entre l'annonce et la preuve");

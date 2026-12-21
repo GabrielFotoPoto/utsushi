@@ -11,11 +11,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant};
 
+use utsushi_ipc::limits::MAX_POOL_SLOTS;
 use utsushi_ipc::{Codec, IpcError, Message, Peer, Role, SeekMode, Session, State, Verdict};
 
 use super::child_side::FILE_FROM_CHANNEL;
+use super::images::{Contract, Image, ImageReceiver};
 use super::launcher::{ChildSpec, ConfinedChild, LaunchStage, Launcher, SpawnError};
 use super::os;
+use super::packets::PacketEnd;
 use crate::failure::Failure;
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
@@ -79,17 +82,39 @@ pub struct Child {
     inbox_overflow: Arc<AtomicBool>,
     outbox: SyncSender<Vec<u8>>,
     file_sent: bool,
+    images: Option<ImageReceiver>,
+    /// Ce que le pool annoncé impose à chaque image.
+    contract: Option<Contract>,
+    /// Images tenues par le principal, par emplacement.
+    held: [Option<Image>; MAX_POOL_SLOTS],
     /// Depuis quand le processus est vu mort alors que son tube reste ouvert.
     gone_since: Option<Instant>,
     failure: Option<Failure>,
     stopped: bool,
 }
 
+/// Ce qui est remis au fils avec le premier `Open`.
+enum Source<'a> {
+    File(&'a File),
+    Packets(PacketEnd),
+}
+
 impl Launcher {
     /// Lance un fils confiné et lui envoie la poignée de main du principal. Sa réponse arrive comme un événement
     /// ([`Child::next_event`]).
     pub fn supervise(&self, spec: &ChildSpec, timeouts: Timeouts) -> Result<Child, SpawnError> {
+        self.supervise_with(spec, timeouts, |_| Ok(()))
+    }
+
+    /// `prepare` s'exécute une fois le fils prouvé confiné, avant la poignée de main.
+    pub(super) fn supervise_with(
+        &self,
+        spec: &ChildSpec,
+        timeouts: Timeouts,
+        prepare: impl FnOnce(&mut ConfinedChild) -> Result<(), SpawnError>,
+    ) -> Result<Child, SpawnError> {
         let mut process = self.spawn(spec)?;
+        prepare(&mut process)?;
         let (to_child, from_child) = process.take_io().ok_or(SpawnError::NotReady)?;
         Child::start(process, to_child, from_child, spec.role.peer(), timeouts)
     }
@@ -114,7 +139,7 @@ impl Launcher {
 
 impl Child {
     fn start(
-        process: ConfinedChild,
+        mut process: ConfinedChild,
         to_child: File,
         from_child: File,
         peer: Peer,
@@ -130,6 +155,7 @@ impl Child {
         thread::Builder::new().spawn(move || write_loop(to_child, &outbox_rx)).map_err(failed)?;
 
         let mut child = Child {
+            images: process.take_images(),
             process,
             session: Session::new(peer),
             watchdog: Watchdog::new(peer, timeouts),
@@ -137,6 +163,8 @@ impl Child {
             inbox_overflow,
             outbox,
             file_sent: false,
+            contract: None,
+            held: std::array::from_fn(|_| None),
             gone_since: None,
             failure: None,
             stopped: false,
@@ -168,15 +196,22 @@ impl Child {
         self.failure.as_ref()
     }
 
-    /// Premier `Open` : transmet `file` en lecture seule, puis envoie l'`Open`. Aucun chemin n'est transmis (C14).
+    /// Premier `Open` : transmet `file` en lecture seule, puis envoie l'`Open`. Aucun chemin n'est transmis (C14). Refusé
+    /// pour un fils de décodage, qui ne reçoit que des paquets ([`Child::open_packets`]).
     pub fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
-        self.open_with(file, Message::Open { epoch, file_handle: FILE_FROM_CHANNEL, start_us }, None)
+        self.open_with(Source::File(file), Message::Open { epoch, file_handle: FILE_FROM_CHANNEL, start_us }, None)
+    }
+
+    /// Premier `Open` d'un fils de décodage : il reçoit sa liaison avec le fils d'analyse, jamais le fichier.
+    pub fn open_packets(&mut self, packets: PacketEnd, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        let message = Message::Open { epoch, file_handle: FILE_FROM_CHANNEL, start_us };
+        self.open_with(Source::Packets(packets), message, Some(Peer::Decode))
     }
 
     /// Comme [`Child::open`] pour le fils audio, en désignant la piste `track_id` du conteneur.
     pub fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
         let message = Message::OpenAudio { epoch, file_handle: FILE_FROM_CHANNEL, start_us, track_id };
-        self.open_with(file, message, Some(Peer::Audio))
+        self.open_with(Source::File(file), message, Some(Peer::Audio))
     }
 
     /// Comme [`Child::open`] pour le fils de sous-titres : piste `track_id` du conteneur, 0 pour un fichier externe.
@@ -189,22 +224,29 @@ impl Child {
     ) -> Result<(), SendError> {
         let file_handle = FILE_FROM_CHANNEL;
         let message = Message::OpenSubtitles { epoch, file_handle, aux_handle: 0, track_id, format_hint };
-        self.open_with(file, message, Some(Peer::Subtitles))
+        self.open_with(Source::File(file), message, Some(Peer::Subtitles))
     }
 
     /// Tout refus prévisible se décide avant de transmettre : un fichier parti ne se reprend pas.
-    fn open_with(&mut self, file: &File, message: Message, only_for: Option<Peer>) -> Result<(), SendError> {
+    fn open_with(&mut self, source: Source<'_>, message: Message, only_for: Option<Peer>) -> Result<(), SendError> {
         self.check_running()?;
         if self.file_sent {
             return Err(SendError::Refused(IpcError::DifferentFile));
         }
-        let state = self.session.state();
-        if state != State::Idle || only_for.is_some_and(|peer| peer != self.session.peer()) {
+        let (state, peer) = (self.session.state(), self.session.peer());
+        let fits = matches!(source, Source::Packets(_)) == (peer == Peer::Decode);
+        if state != State::Idle || !fits || only_for.is_some_and(|expected| expected != peer) {
             return Err(SendError::Refused(IpcError::OutOfSequence { message: message.kind(), state }));
         }
         message.validate().map_err(SendError::Refused)?;
-        let file = os::reopen_read_only(file).map_err(SendError::Handoff)?;
-        if self.process.send_file(&file).is_err() {
+        let sent = match source {
+            Source::File(file) => {
+                let file = os::reopen_read_only(file).map_err(SendError::Handoff)?;
+                self.process.send_file(&file)
+            }
+            Source::Packets(packets) => self.process.send_packets(packets),
+        };
+        if sent.is_err() {
             return Err(SendError::Dead(self.unreachable()));
         }
         self.file_sent = true;
@@ -221,18 +263,35 @@ impl Child {
     pub fn send(&mut self, msg: Message) -> Result<(), SendError> {
         self.check_running()?;
         self.session.send(&msg).map_err(SendError::Refused)?;
-        let mut frame = Vec::new();
-        utsushi_ipc::encode_frame(&msg, &mut frame).map_err(SendError::Refused)?;
+        // Un emplacement rendu, ou tous après un saut : le fils peut réécrire ces images.
+        match msg {
+            Message::FrameRelease { slot, .. } => self.held[slot as usize] = None,
+            Message::Seek { .. } => self.held.fill(None),
+            _ => {}
+        }
         // Lue avant l'envoi : la réponse peut arriver avant que ce fil ne reprenne la main.
         let sent_at = Instant::now();
+        self.post(&msg)?;
+        self.watchdog.observe(Trigger::Sent(&msg), &self.session, sent_at);
+        Ok(())
+    }
+
+    /// Met un message dans la file d'envoi, sans l'automate.
+    pub(super) fn post(&mut self, msg: &Message) -> Result<(), SendError> {
+        self.check_running()?;
+        let mut frame = Vec::new();
+        utsushi_ipc::encode_frame(msg, &mut frame).map_err(SendError::Refused)?;
         match self.outbox.try_send(frame) {
-            Ok(()) => {
-                self.watchdog.observe(Trigger::Sent(&msg), &self.session, sent_at);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(SendError::Dead(self.fail(Failure::Overloaded))),
             Err(TrySendError::Disconnected(_)) => Err(SendError::Dead(self.unreachable())),
         }
+    }
+
+    /// L'image annoncée dans cet emplacement par le dernier `FrameReady`, jusqu'à son `FrameRelease` ou au prochain
+    /// `Seek` : l'appelant doit alors avoir fini de la lire.
+    pub fn image(&self, slot: u32) -> Option<&Image> {
+        self.held.get(slot as usize)?.as_ref()
     }
 
     /// Le GPU a atteint `fence_val` : le délai cesse pour cette valeur et les précédentes.
@@ -303,7 +362,11 @@ impl Child {
         if let Some(failure) = self.overflow().or_else(|| self.watchdog.expired(at)) {
             return Some(Event::Failed(self.fail(failure)));
         }
-        match self.session.receive(&msg) {
+        let verdict = self.session.receive(&msg).and_then(|verdict| {
+            self.receive_image(&msg, verdict)?;
+            Ok(verdict)
+        });
+        match verdict {
             Err(error) => Some(Event::Failed(self.fail(Failure::Ipc(error)))),
             Ok(Verdict::Stale) => None,
             Ok(Verdict::Deliver) => {
@@ -316,6 +379,24 @@ impl Child {
         }
     }
 
+    /// Prend la surface qui accompagne chaque `FrameReady`, même périmé, et la vérifie contre le pool annoncé.
+    fn receive_image(&mut self, msg: &Message, verdict: Verdict) -> Result<(), IpcError> {
+        match msg {
+            Message::PoolInit(pool) => self.contract = Contract::of(pool),
+            Message::FrameReady { slot, fence_val, .. } => {
+                let missing = IpcError::InvalidField("surface");
+                let surface = self.images.as_ref().and_then(|images| images.take(*fence_val).ok()).ok_or(missing)?;
+                if verdict == Verdict::Deliver {
+                    let contract = self.contract.as_ref().ok_or(IpcError::InvalidField("surface_format"))?;
+                    let image = Image::verified(surface, contract).map_err(IpcError::InvalidField)?;
+                    self.held[*slot as usize] = Some(image);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Arrête le fils à la demande du principal (fermeture, nouveau fichier). Sans effet s'il est arrêté.
     pub fn stop(&mut self) {
         if self.is_running() {
@@ -326,6 +407,7 @@ impl Child {
 
     fn kill(&mut self) {
         self.session.close();
+        self.held.fill(None);
         // Une erreur dit seulement que sa fin n'est pas connue : le fils est mort.
         let _ = self.process.stop();
     }

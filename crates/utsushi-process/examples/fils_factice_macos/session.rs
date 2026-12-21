@@ -5,10 +5,13 @@ use std::process::exit;
 use std::time::Duration;
 
 use utsushi_ipc::{
-    ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, encode_frame, read_message, write_message,
+    ColorMatrix, Container, ErrorCode, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, encode_frame,
+    read_message, write_message,
 };
 use utsushi_process::ChildRole;
-use utsushi_process::child_side::{FILE_FROM_CHANNEL, FileChannel};
+use utsushi_process::child_side::{FILE_FROM_CHANNEL, FileChannel, ImageSender};
+
+use crate::surface::Shape;
 
 struct Pipes {
     input: Stdin,
@@ -43,6 +46,16 @@ fn park() -> ! {
     }
 }
 
+fn probe() -> Message {
+    Message::Probe(ProbeInfo {
+        container: Container::Mp4,
+        duration_ms: 1,
+        video: None,
+        tracks: Vec::new(),
+        chapters: Vec::new(),
+    })
+}
+
 fn pool(epoch: u32) -> Message {
     Message::PoolInit(PoolInit {
         epoch,
@@ -60,7 +73,35 @@ fn pool(epoch: u32) -> Message {
     })
 }
 
-pub fn run(role: ChildRole, mode: &str, channel: FileChannel) -> ! {
+/// Joint une surface conforme au pool, dont la luminance vaut `fence_val`.
+fn attach(images: &ImageSender, fence_val: u64) {
+    let surface = Shape::default().create(fence_val as u8);
+    images.send(&surface, fence_val).unwrap_or_else(|_| exit(9));
+}
+
+/// Joint à l'image 1 autre chose que la surface attendue.
+fn attach_wrong(images: &ImageSender, mode: &str) {
+    let shape = Shape::default();
+    let sent = match mode {
+        "image-sans-surface" => Ok(()),
+        "image-d-un-autre-numero" => images.send(&shape.create(1), 2),
+        "image-d-un-autre-port" => images.send_other_port_for_test(1),
+        "image-d-un-autre-format" => images.send(&Shape { format: *b"420f", ..shape }.create(1), 1),
+        "image-d-une-autre-taille" => images.send(&Shape { width: 128, ..shape }.create(1), 1),
+        "image-aux-lignes-longues" => images.send(&Shape { stride: 8192, ..shape }.create(1), 1),
+        "image-demesuree" => images.send(&Shape { spare: 16 << 20, ..shape }.create(1), 1),
+        _ => exit(2),
+    };
+    sent.unwrap_or_else(|_| exit(9));
+}
+
+pub fn run(role: ChildRole, mode: &str, mut channel: FileChannel) -> ! {
+    let images = channel.take_images();
+    if images.is_some() != (role == ChildRole::Decode) {
+        exit(8);
+    }
+    // Le fils d'analyse d'une lecture reçoit sa liaison avant tout le reste.
+    let link = (mode == "envoie-des-paquets").then(|| channel.take_packets().unwrap_or_else(|_| exit(8)));
     let mut pipes = Pipes { input: std::io::stdin(), output: std::io::stdout() };
     let role = match role {
         // Les sous-titres sont une session du composant d'analyse.
@@ -100,12 +141,21 @@ pub fn run(role: ChildRole, mode: &str, channel: FileChannel) -> ! {
         | Message::OpenSubtitles { epoch, file_handle, .. } => (epoch, file_handle),
         _ => exit(2),
     };
-    let mut file = channel.take_file().unwrap_or_else(|_| exit(8));
-    let mut head = [0; 7];
-    if file_handle != FILE_FROM_CHANNEL || file.read_exact(&mut head).is_err() || &head != b"ZZ-TEST" {
+    if file_handle != FILE_FROM_CHANNEL {
         exit(8);
     }
+    let mut head = [0; 7];
+    let mut packets = None;
+    if role == Role::Decode {
+        packets = Some(channel.take_packets().unwrap_or_else(|_| exit(8)));
+    } else {
+        let mut file = channel.take_file().unwrap_or_else(|_| exit(8));
+        if file.read_exact(&mut head).is_err() || &head != b"ZZ-TEST" {
+            exit(8);
+        }
+    }
     let image = |fence_val| Message::FrameReady { epoch, slot: 0, fence_val, pts_us: 0 };
+    let attach = |fence_val| attach(images.as_ref().unwrap_or_else(|| exit(2)), fence_val);
     match mode {
         "s-arrete" => exit(7),
         "se-tue" => std::process::abort(),
@@ -134,12 +184,58 @@ pub fn run(role: ChildRole, mode: &str, channel: FileChannel) -> ! {
         "sans-image" => pipes.send(pool(epoch)),
         "sans-fence" => {
             pipes.send(pool(epoch));
+            attach(1);
             pipes.send(image(1));
+        }
+        "une-image-puis-une-autre" => {
+            pipes.send(pool(epoch));
+            for fence_val in 1..=2 {
+                attach(fence_val);
+                pipes.send(image(fence_val));
+                pipes.receive();
+            }
+        }
+        "images-avant-un-saut" => {
+            pipes.send(pool(epoch));
+            for fence_val in 1..=2 {
+                attach(fence_val);
+                pipes.send(Message::FrameReady { epoch, slot: fence_val as u32 - 1, fence_val, pts_us: 0 });
+            }
+            let Message::Seek { epoch, .. } = pipes.receive() else { exit(2) };
+            attach(3);
+            pipes.send(Message::FrameReady { epoch, slot: 0, fence_val: 3, pts_us: 0 });
+        }
+        mode if mode.starts_with("image-d") || mode.starts_with("image-s") || mode == "image-aux-lignes-longues" => {
+            pipes.send(pool(epoch));
+            attach_wrong(images.as_ref().unwrap_or_else(|| exit(2)), mode);
+            pipes.send(image(1));
+        }
+        "envoie-des-paquets" => {
+            let Some((mut from_decoder, mut to_decoder)) = link else { exit(2) };
+            pipes.send(probe());
+            to_decoder.write_all(&head).unwrap_or_else(|_| exit(9));
+            let mut answer = [0; 2];
+            if from_decoder.read_exact(&mut answer).is_err() || &answer != b"ok" {
+                exit(8);
+            }
+            exit(if matches!(pipes.receive(), Message::Seek { epoch: 5, target_us: 7, .. }) { 0 } else { 8 });
+        }
+        "recoit-des-paquets" => {
+            let Some((mut from_demuxer, mut to_demuxer)) = packets else { exit(2) };
+            if from_demuxer.read_exact(&mut head).is_err() || &head != b"ZZ-TEST" {
+                exit(8);
+            }
+            to_demuxer.write_all(b"ok").unwrap_or_else(|_| exit(9));
+            // L'arrêt de l'autre fils ferme la liaison.
+            exit(if matches!(from_demuxer.read(&mut head), Ok(0)) { 7 } else { 8 });
         }
         "inonde-de-perimes" | "inonde" => {
             pipes.send(pool(epoch));
             pipes.receive();
             for fence_val in (1..).take(if mode == "inonde" { usize::MAX } else { 80 }) {
+                if mode != "inonde" {
+                    attach(fence_val);
+                }
                 pipes.send(image(fence_val));
             }
         }

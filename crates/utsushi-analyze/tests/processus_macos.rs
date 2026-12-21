@@ -11,13 +11,19 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use utsushi_analyze::corpus::{Expected, reference_avi_file, reference_file, reference_info, samples};
+use utsushi_analyze::corpus_avi::{SynthAviSpec, build_synth_avi, synth_frames};
 use utsushi_analyze::corpus_mkv::{ebml_header, reference_mkv_h264, reference_mkv_hevc};
 use utsushi_analyze::corpus_mov::{reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::probe;
-use utsushi_ipc::{Codec, ErrorCode, Kind, Message, ProbeInfo, Role, State, read_message, write_message};
+use utsushi_ipc::packet::{
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketMessage, PacketSession, VideoPacket, read_packet_message,
+    write_packet_message,
+};
+use utsushi_ipc::{Codec, ErrorCode, Kind, Message, ProbeInfo, Role, SeekMode, State, read_message, write_message};
 use utsushi_process::child_side::FILE_FROM_CHANNEL;
 use utsushi_process::{
-    Child, ChildEnd, ChildRole, ChildSpec, ConfinedChild, Event, Failure, Launcher, SpawnError, Timeouts,
+    Child, ChildEnd, ChildRole, ChildSpec, ConfinedChild, DemuxChild, Event, Failure, Launcher, SpawnError, Timeouts,
+    packet_link,
 };
 
 const LIMIT: Duration = Duration::from_secs(15);
@@ -324,4 +330,101 @@ fn descriptors(pid: i32) -> Vec<(i32, u32)> {
     let mut found: Vec<_> = infos[..count].iter().map(|info| (info.fd, info.kind)).collect();
     found.sort_unstable();
     found
+}
+
+/// L'autre bout de la liaison : ce que verra le fils de décodage, règles du contrat comprises.
+struct Decoder {
+    session: PacketSession,
+    input: File,
+    output: File,
+}
+
+impl Decoder {
+    /// Lance le fils de lecture continue et lui ouvre `file`.
+    fn play(file: &File) -> (DemuxChild, ProbeInfo, Decoder) {
+        let (for_demuxer, for_decoder) = packet_link().expect("liaison");
+        let spec = spec(ChildRole::Analyze, &["--demux-stream"]);
+        let mut child = launcher().supervise_demux(&spec, for_demuxer, Timeouts::default()).expect("fils confiné");
+        let hello = Event::Message(Message::Hello { role: Role::Analyze });
+        assert_eq!(child.next_event(LIMIT), Some(hello));
+        child.open(file, 1, 0).expect("ouverture");
+        let info = match child.next_event(LIMIT) {
+            Some(Event::Message(Message::Probe(info))) => info,
+            other => panic!("sonde attendue, reçu {other:?}"),
+        };
+        let (input, output) = for_decoder.into_files_for_test();
+        let mut decoder = Decoder { session: PacketSession::new(), input, output };
+        assert_eq!(decoder.receive(), PacketMessage::Hello { role: Role::Analyze });
+        (child, info, decoder)
+    }
+
+    fn receive(&mut self) -> PacketMessage {
+        let message = read_packet_message(&mut self.input).expect("paquet lisible").expect("liaison fermée");
+        self.session.receive(&message).expect("ordre du contrat");
+        self.grant(self.session.epoch().unwrap_or(1), 1, message.queued_bytes().max(1));
+        message
+    }
+
+    fn grant(&mut self, epoch: u32, packets: usize, bytes: usize) {
+        let credit = PacketMessage::Credit { epoch, packets: packets as u32, bytes: bytes as u32 };
+        write_packet_message(&mut self.output, &credit).expect("crédit");
+    }
+
+    /// Les images de l'époque `epoch`, jusqu'à la fin du fichier.
+    fn images(&mut self, epoch: u32) -> Vec<VideoPacket> {
+        let mut images = Vec::new();
+        loop {
+            match self.receive() {
+                PacketMessage::VideoPacket(image) if image.epoch == epoch => images.push(image),
+                PacketMessage::Eos { epoch: ended } if ended == epoch => return images,
+                // Fin de l'époque précédente et en-tête de la nouvelle.
+                PacketMessage::StreamInit(_) | PacketMessage::Cancel { .. } | PacketMessage::VideoPacket(_) => {}
+                PacketMessage::Eos { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn chaque_conteneur_se_lit_en_continu_et_se_deplace_sous_confinement() {
+    let scratch = Scratch::new("continu");
+    let avi = build_synth_avi(&SynthAviSpec { frames: synth_frames(300, 25), ..Default::default() });
+    for (name, bytes) in [
+        ("h264.mov", reference_mov_h264()),
+        ("h264.mkv", reference_mkv_h264()),
+        ("hevc.mkv", reference_mkv_hevc()),
+        ("h264.avi", avi),
+    ] {
+        let (mut child, info, mut decoder) = Decoder::play(&scratch.file(name, &bytes));
+        assert_eq!(Ok(info), expected(&bytes), "{name}");
+        let all = decoder.images(1);
+        assert!(all.len() > 10 && all[0].is_keyframe, "{name} : {} images", all.len());
+
+        // Retour en arrière après la fin : la même suite, depuis l'image clé qui précède.
+        let target_us = all[all.len() / 2].pts_us;
+        child.seek(2, SeekMode::Precise, target_us).expect("saut");
+        // Un saut annule les crédits : le décodeur ouvre lui-même la nouvelle époque.
+        decoder.grant(2, MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES);
+        let rest = decoder.images(2);
+        assert!(rest[0].is_keyframe && rest[0].pts_us <= target_us, "{name}");
+        let tail = &all[all.len() - rest.len()..];
+        assert!(rest.iter().zip(tail).all(|(a, b)| (a.pts_us, &a.data) == (b.pts_us, &b.data)), "{name}");
+
+        // Le départ du décodeur arrête l'analyse.
+        drop(decoder);
+        assert!(matches!(child.next_event(LIMIT), Some(Event::Failed(Failure::Exited(_)))), "{name}");
+    }
+}
+
+#[test]
+fn un_fichier_illisible_est_refuse_en_lecture_continue_comme_a_la_sonde() {
+    let scratch = Scratch::new("continu-refus");
+    let (for_demuxer, _for_decoder) = packet_link().expect("liaison");
+    let spec = spec(ChildRole::Analyze, &["--demux-stream"]);
+    let mut child = launcher().supervise_demux(&spec, for_demuxer, Timeouts::default()).expect("fils confiné");
+    assert!(matches!(child.next_event(LIMIT), Some(Event::Message(Message::Hello { .. }))));
+    child.open(&scratch.file("faux.mp4", b"ZZ-TEST"), 1, 0).expect("ouverture");
+    let Some(Event::Failed(Failure::Reported(code))) = child.next_event(LIMIT) else { panic!("erreur attendue") };
+    assert_eq!(Err(Failure::Reported(code)), expected(b"ZZ-TEST"));
 }

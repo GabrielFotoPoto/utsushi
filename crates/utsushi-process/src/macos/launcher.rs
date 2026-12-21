@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use super::CONTROL_FD;
 use super::child_side::{EXIT_NOT_CONFINED, FILE, READY};
+use super::images::{ImageReceiver, Rendezvous};
 use super::os::{self, End, ExitWatch, Identity, SessionOf};
+use super::packets::PacketEnd;
 use super::profile::{self, ChildRole, Proof};
 use super::protocol::{self, Reply, Request};
 use super::registry::{self, Registry};
@@ -221,6 +223,10 @@ impl Launcher {
         let (child_input, to_child) = io::pipe().map_err(pipes)?;
         let (from_child, child_output) = io::pipe().map_err(pipes)?;
         let (channel, child_channel) = os::socketpair().map_err(pipes)?;
+        let rendezvous = (spec.role == ChildRole::Decode).then(Rendezvous::new).transpose().map_err(pipes)?;
+        if let Some(rendezvous) = &rendezvous {
+            rendezvous.announce(channel.as_fd()).map_err(pipes)?;
+        }
 
         let request = Request::Spawn { role: spec.role, exe, args };
         let fds = [child_input.as_fd(), child_output.as_fd(), child_channel.as_fd()];
@@ -245,6 +251,7 @@ impl Launcher {
             reaper: Arc::clone(&self.reaper),
             io: Some((File::from(OwnedFd::from(to_child)), File::from(OwnedFd::from(from_child)))),
             channel: Some(channel),
+            images: None,
             end: None,
         };
         // Sans ces copies, la mort du fils ferme vraiment ses tubes et son canal.
@@ -252,9 +259,13 @@ impl Launcher {
 
         child.wait_ready()?;
         match prove(pid, &exe_dir) {
-            Proof::Confined => Ok(child),
-            proof => Err(SpawnError::ConfinementNotProven(proof)),
+            Proof::Confined => {}
+            proof => return Err(SpawnError::ConfinementNotProven(proof)),
         }
+        if let Some(rendezvous) = rendezvous {
+            child.images = Some(rendezvous.complete(pid, READY_TIMEOUT).map_err(|_| SpawnError::NotReady)?);
+        }
+        Ok(child)
     }
 }
 
@@ -360,6 +371,7 @@ pub struct ConfinedChild {
     reaper: Arc<Reaper>,
     io: Option<(File, File)>,
     channel: Option<OwnedFd>,
+    images: Option<ImageReceiver>,
     end: Option<ChildEnd>,
 }
 
@@ -381,6 +393,20 @@ impl ConfinedChild {
         }
         let channel = self.channel.take().ok_or(SpawnError::FileRefused)?;
         os::send(channel.as_fd(), FILE, &[file.as_fd()]).map_err(|_| SpawnError::FileNotSent)
+    }
+
+    /// Remet au fils son extrémité de la liaison des paquets. Après elle, le fils d'analyse attend encore le fichier ; le
+    /// fils de décodage n'attend plus rien.
+    pub(super) fn send_packets(&mut self, packets: PacketEnd) -> Result<(), SpawnError> {
+        let channel = self.channel.take().ok_or(SpawnError::FileRefused)?;
+        packets.give(&channel).map_err(|_| SpawnError::FileNotSent)?;
+        self.channel = self.images.is_none().then_some(channel);
+        Ok(())
+    }
+
+    /// Le canal des images d'un fils de décodage ; une seule fois.
+    pub(super) fn take_images(&mut self) -> Option<ImageReceiver> {
+        self.images.take()
     }
 
     /// Le fils est-il mort ? Demandé au système, sans passer par le faucheur.
