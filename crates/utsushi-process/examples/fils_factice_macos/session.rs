@@ -11,6 +11,8 @@ use utsushi_ipc::{
 use utsushi_process::ChildRole;
 use utsushi_process::child_side::{FILE_FROM_CHANNEL, FileChannel, ImageSender};
 
+use objc2_io_surface::IOSurfaceLockOptions;
+
 use crate::surface::Shape;
 
 struct Pipes {
@@ -148,6 +150,10 @@ pub fn run(role: ChildRole, mode: &str, mut channel: FileChannel) -> ! {
     let mut packets = None;
     if role == Role::Decode {
         packets = Some(channel.take_packets().unwrap_or_else(|_| exit(8)));
+        // Le principal ferme ensuite le canal, qui aurait pu porter un fichier : sinon cette attente ne finit pas.
+        if mode == "recoit-des-paquets" && channel.take_packets().is_ok() {
+            exit(8);
+        }
     } else {
         let mut file = channel.take_file().unwrap_or_else(|_| exit(8));
         if file.read_exact(&mut head).is_err() || &head != b"ZZ-TEST" {
@@ -194,6 +200,25 @@ pub fn run(role: ChildRole, mode: &str, mut channel: FileChannel) -> ! {
                 pipes.send(image(fence_val));
                 pipes.receive();
             }
+        }
+        "images-de-meme-surface" => {
+            pipes.send(pool(epoch));
+            let surface = Shape::default().create(1);
+            for fence_val in 1..=2 {
+                let sender = images.as_ref().unwrap_or_else(|| exit(2));
+                sender.send(&surface, fence_val).unwrap_or_else(|_| exit(9));
+                pipes.send(Message::FrameReady { epoch, slot: fence_val as u32 - 1, fence_val, pts_us: 0 });
+            }
+        }
+        "surface-verrouillee" => {
+            pipes.send(pool(epoch));
+            let surface = Shape::default().create(1);
+            // SAFETY : surface valide, gardée verrouillée en écriture jusqu'à la fin du processus.
+            unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) };
+            let sender = images.as_ref().unwrap_or_else(|| exit(2));
+            sender.send(&surface, 1).unwrap_or_else(|_| exit(9));
+            pipes.send(image(1));
+            park();
         }
         "images-avant-un-saut" => {
             pipes.send(pool(epoch));

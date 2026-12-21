@@ -33,7 +33,7 @@ fn expect_message(event: Option<Event>, kind: Kind) -> Message {
 fn decoder(launcher: &Launcher, mode: &str) -> Child {
     let mut child = launcher.supervise(&spec(ChildRole::Decode, mode), Timeouts::default()).expect("lancement");
     expect_message(child.next_event(LIMIT), Kind::Hello);
-    child.open_packets(packet_link().unwrap().0, 1, 0).expect("open");
+    child.open_packets(&mut Some(packet_link().unwrap().0), 1, 0).expect("open");
     expect_message(child.next_event(LIMIT), Kind::PoolInit);
     child
 }
@@ -77,6 +77,26 @@ fn les_images_d_avant_un_saut_sont_ecartees_avec_leurs_surfaces() {
     assert!(child.image(1).is_none());
 }
 
+/// CM14 : sinon le fils réécrirait l'image affichée en croyant l'autre emplacement rendu.
+#[test]
+fn une_surface_deja_tenue_ne_peut_pas_revenir_dans_un_autre_emplacement() {
+    let launcher = launcher();
+    let mut child = decoder(&launcher, "images-de-meme-surface");
+    expect_message(child.next_event(LIMIT), Kind::FrameReady);
+    let expected = Failure::Ipc(IpcError::InvalidField("surface_in_use"));
+    assert_eq!(child.next_event(LIMIT), Some(Event::Failed(expected)));
+    assert!(!is_running(child.pid()));
+}
+
+#[test]
+fn un_fils_qui_garde_sa_surface_verrouillee_ne_bloque_pas_le_principal() {
+    let launcher = launcher();
+    let mut child = decoder(&launcher, "surface-verrouillee");
+    let start = std::time::Instant::now();
+    expect_message(child.next_event(LIMIT), Kind::FrameReady);
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
 /// CM13 : un fils compromis est arrêté, et le principal continue avec un autre.
 #[test]
 fn une_image_absente_ou_hors_contrat_tue_le_fils() {
@@ -109,8 +129,14 @@ fn les_paquets_vont_d_un_fils_a_l_autre() {
     let mut demuxer = launcher.supervise_demux(&demuxer, for_demuxer, Timeouts::default()).expect("analyse");
     let decoder = spec(ChildRole::Decode, "recoit-des-paquets");
     let mut decoder = launcher.supervise(&decoder, Timeouts::default()).expect("décodage");
+    let mut for_decoder = Some(for_decoder);
+    // Trop tôt, puis mal demandé : la liaison n'est pas perdue.
+    assert!(matches!(decoder.open_packets(&mut for_decoder, 1, 0), Err(SendError::Refused(_))));
     expect_message(decoder.next_event(LIMIT), Kind::Hello);
-    decoder.open_packets(for_decoder, 1, 0).expect("open");
+    assert!(matches!(decoder.open_packets(&mut for_decoder, 1, -1), Err(SendError::Refused(_))));
+    assert!(matches!(decoder.open_packets(&mut None, 1, 0), Err(SendError::Refused(_))));
+    decoder.open_packets(&mut for_decoder, 1, 0).expect("open");
+    assert!(for_decoder.is_none());
 
     let refused = |result: Result<(), SendError>| assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
     expect_message(demuxer.next_event(LIMIT), Kind::Hello);

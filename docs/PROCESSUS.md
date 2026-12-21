@@ -131,7 +131,7 @@ flowchart LR
     P <-- messages IPC --> D
 ```
 
-**Paquets** (`packets.rs`) : `packet_link` crée deux tubes à sens unique et donne une extrémité (`PacketEnd`) à chaque fils : `Launcher::supervise_demux` pour l'analyse, `Child::open_packets` pour le décodage. Le principal n'en garde aucune copie : la mort d'un fils se voit chez l'autre. `Child::open` est refusé pour un fils de décodage. Après un saut (`DemuxChild::seek`), c'est au décodeur d'accorder des crédits pour la nouvelle époque.
+**Paquets** (`packets.rs`) : `packet_link` crée deux tubes à sens unique et donne une extrémité (`PacketEnd`) à chaque fils : `Launcher::supervise_demux` pour l'analyse, `Child::open_packets` pour le décodage. Le principal n'en garde aucune copie : la mort d'un fils se voit chez l'autre. `Child::open` est refusé pour un fils de décodage. Un `open_packets` refusé laisse la liaison à l'appelant. Une surface déjà tenue dans un autre emplacement tue le fils (`surface_in_use`, CM14) : rendre le premier l'autoriserait à réécrire l'image encore affichée. Après un saut (`DemuxChild::seek`), c'est au décodeur d'accorder des crédits pour la nouvelle époque.
 
 **Images** (`images.rs`, `mach.rs`) :
 

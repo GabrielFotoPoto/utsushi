@@ -247,6 +247,7 @@ impl Launcher {
         // À partir d'ici, tout retour anticipé détruit `child`, donc tue le fils.
         let mut child = ConfinedChild {
             pid,
+            role: spec.role,
             identity,
             reaper: Arc::clone(&self.reaper),
             io: Some((File::from(OwnedFd::from(to_child)), File::from(OwnedFd::from(from_child)))),
@@ -367,6 +368,7 @@ impl Drop for Reaper {
 #[derive(Debug)]
 pub struct ConfinedChild {
     pid: libc::pid_t,
+    role: ChildRole,
     identity: Option<Identity>,
     reaper: Arc<Reaper>,
     io: Option<(File, File)>,
@@ -400,7 +402,7 @@ impl ConfinedChild {
     pub(super) fn send_packets(&mut self, packets: PacketEnd) -> Result<(), SpawnError> {
         let channel = self.channel.take().ok_or(SpawnError::FileRefused)?;
         packets.give(&channel).map_err(|_| SpawnError::FileNotSent)?;
-        self.channel = self.images.is_none().then_some(channel);
+        self.channel = (self.role != ChildRole::Decode).then_some(channel);
         Ok(())
     }
 

@@ -96,7 +96,7 @@ pub struct Child {
 /// Ce qui est remis au fils avec le premier `Open`.
 enum Source<'a> {
     File(&'a File),
-    Packets(PacketEnd),
+    Packets(&'a mut Option<PacketEnd>),
 }
 
 impl Launcher {
@@ -202,8 +202,14 @@ impl Child {
         self.open_with(Source::File(file), Message::Open { epoch, file_handle: FILE_FROM_CHANNEL, start_us }, None)
     }
 
-    /// Premier `Open` d'un fils de décodage : il reçoit sa liaison avec le fils d'analyse, jamais le fichier.
-    pub fn open_packets(&mut self, packets: PacketEnd, epoch: u32, start_us: i64) -> Result<(), SendError> {
+    /// Premier `Open` d'un fils de décodage : il reçoit sa liaison avec le fils d'analyse, jamais le fichier. `packets`
+    /// n'est pris que si rien ne s'y oppose : après un `Refused`, l'autre fils n'a rien vu et l'appel peut être refait.
+    pub fn open_packets(
+        &mut self,
+        packets: &mut Option<PacketEnd>,
+        epoch: u32,
+        start_us: i64,
+    ) -> Result<(), SendError> {
         let message = Message::Open { epoch, file_handle: FILE_FROM_CHANNEL, start_us };
         self.open_with(Source::Packets(packets), message, Some(Peer::Decode))
     }
@@ -244,7 +250,10 @@ impl Child {
                 let file = os::reopen_read_only(file).map_err(SendError::Handoff)?;
                 self.process.send_file(&file)
             }
-            Source::Packets(packets) => self.process.send_packets(packets),
+            Source::Packets(packets) => {
+                let packets = packets.take().ok_or(SendError::Refused(IpcError::InvalidField("packets")))?;
+                self.process.send_packets(packets)
+            }
         };
         if sent.is_err() {
             return Err(SendError::Dead(self.unreachable()));
@@ -389,6 +398,10 @@ impl Child {
                 if verdict == Verdict::Deliver {
                     let contract = self.contract.as_ref().ok_or(IpcError::InvalidField("surface_format"))?;
                     let image = Image::verified(surface, contract).map_err(IpcError::InvalidField)?;
+                    // Rendre l'autre emplacement laisserait le fils réécrire l'image encore affichée (CM14).
+                    if self.held.iter().flatten().any(|held| held.is_same_surface(&image)) {
+                        return Err(IpcError::InvalidField("surface_in_use"));
+                    }
                     self.held[*slot as usize] = Some(image);
                 }
             }

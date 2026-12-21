@@ -239,6 +239,11 @@ impl Image {
     pub fn surface(&self) -> &IOSurfaceRef {
         &self.0
     }
+
+    /// Même mémoire, quel que soit le port qui l'a apportée : l'identifiant est donné par le noyau.
+    pub(super) fn is_same_surface(&self, other: &Image) -> bool {
+        self.0.id() == other.0.id()
+    }
 }
 
 fn plane_offsets(surface: &IOSurfaceRef) -> Result<[Option<usize>; 2], &'static str> {

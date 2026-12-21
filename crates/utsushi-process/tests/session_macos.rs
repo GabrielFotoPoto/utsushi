@@ -60,7 +60,7 @@ fn opened(mode: &str, timeouts: Timeouts) -> Opened {
     let launcher = launcher();
     let mut child = supervise_on(&launcher, ChildRole::Decode, mode, timeouts);
     expect_message(&mut child, Kind::Hello);
-    child.open_packets(packet_link().unwrap().0, 1, 0).expect("open");
+    child.open_packets(&mut Some(packet_link().unwrap().0), 1, 0).expect("open");
     Opened { child, launcher }
 }
 
@@ -86,7 +86,7 @@ fn chaque_role_repond_et_recoit_son_fichier_ou_sa_liaison() {
             ChildRole::Audio => child.open_audio(&media, 1, 0, 1),
             ChildRole::Subtitles => child.open_subtitles(&media, 1, 0, Codec::Srt),
             ChildRole::Analyze => child.open(&media, 1, 0),
-            ChildRole::Decode => child.open_packets(packet_link().unwrap().0, 1, 0),
+            ChildRole::Decode => child.open_packets(&mut Some(packet_link().unwrap().0), 1, 0),
         }
         .expect("open");
         assert_eq!(expect_failure(&mut child), Failure::Exited(7), "{role:?}");
@@ -234,7 +234,7 @@ fn un_envoi_refuse_ne_touche_pas_le_fils() {
     refused(child.seek(2, SeekMode::Precise, 0));
     refused(child.open_audio(&media, 1, 0, 1));
     refused(child.open_subtitles(&media, 1, 0, Codec::Srt));
-    refused(child.open_packets(packet_link().unwrap().0, 1, 0));
+    refused(child.open_packets(&mut Some(packet_link().unwrap().0), 1, 0));
     refused(child.open(&media, 1, -1));
     assert!(matches!(child.open(&File::open("/dev/null").unwrap(), 1, 0), Err(SendError::Handoff(_))));
     // Aucun de ces refus n'a consommé l'unique transmission, même depuis un descripteur inscriptible, rouvert ici.
@@ -246,9 +246,9 @@ fn un_envoi_refuse_ne_touche_pas_le_fils() {
     let mut decoder = supervise_on(&launcher, ChildRole::Decode, "sans-image", Timeouts::default());
     expect_message(&mut decoder, Kind::Hello);
     refused(decoder.open(&media, 1, 0));
-    decoder.open_packets(packet_link().unwrap().0, 1, 0).expect("open");
+    decoder.open_packets(&mut Some(packet_link().unwrap().0), 1, 0).expect("open");
     expect_message(&mut decoder, Kind::PoolInit);
-    refused(decoder.open_packets(packet_link().unwrap().0, 2, 0));
+    refused(decoder.open_packets(&mut Some(packet_link().unwrap().0), 2, 0));
     assert!(decoder.is_running());
     decoder.stop();
     assert!(!is_running(decoder.pid()));
