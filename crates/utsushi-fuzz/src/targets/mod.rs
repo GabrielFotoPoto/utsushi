@@ -61,6 +61,7 @@ pub const ALL: &[Target] = &[
     RECENT,
     SPS,
     HVCC,
+    MPEG4_VOL,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
@@ -83,6 +84,7 @@ const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, ch
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
+const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -115,6 +117,53 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
         && !in_range(format)
     {
         return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
+
+// --- VOL MPEG-4 Part 2 (lot F.6b, partagé par utsushi-analyze et utsushi-media) ---------------------
+
+fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
+    vec![
+        // VOL valide minimal 512x272 progressif 4:2:0 8 bits sans QPel ni GMC.
+        vec![0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63],
+        // VOS + VO + UserData + VOL + VOP-I.
+        vec![
+            0x00, 0x00, 0x01, 0xB0, 0xF5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0xB2, b'X', b'v', b'i', b'D', 0x00,
+            0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01, 0xB6,
+            0x00,
+        ],
+        // VOP seul (P-frame).
+        vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
+        // Trame vide et tronquee.
+        vec![0x00, 0x00, 0x01, 0x20],
+    ]
+}
+
+/// Aucune panique sur VOL ni VOP ; un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b.
+pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
+    let _ = utsushi_ipc::mpeg4::parse_vop_coding_type(bytes);
+    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes)
+        && vol.validate_supported().is_ok()
+    {
+        if vol.shape != 0
+            || vol.width == 0
+            || vol.height == 0
+            || vol.width > utsushi_ipc::limits::MAX_DIMENSION
+            || vol.height > utsushi_ipc::limits::MAX_DIMENSION
+            || !vol.width.is_multiple_of(2)
+            || !vol.height.is_multiple_of(2)
+            || vol.chroma_format_idc != 1
+            || vol.bits_per_pixel != 8
+            || vol.interlaced
+            || vol.quarter_sample
+            || vol.gmc
+            || vol.sprite_enable != 0
+        {
+            return Err("VOL accepte hors bornes F.6b".to_owned());
+        }
+        // Coherence : un paquet contenant ce meme VOL ne doit pas echouer si unique et identique.
+        let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
     }
     Ok(())
 }
