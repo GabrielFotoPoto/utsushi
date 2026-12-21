@@ -1,0 +1,499 @@
+//! Tests TDD du lot F.6b.3 : decodeur MPEG-4 Part 2 via `Mpeg4s Decoder MFT` (`System32\mp4sdecd.dll`),
+//! liste blanche stricte (CF6b-6), rejet dimensions excessives avant allocation (CF6b-3),
+//! DLL absente -> erreur typee (CF6b-4), validation taille/stride copie CPU->D3D11,
+//! decodage complet + reprise apres FLUSH, >= 10 seeks sans fuite de poignees, flux corrompu sans panique.
+
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use utsushi_ipc::limits::MAX_DIMENSION;
+use utsushi_ipc::packet::{PacketMessage, StreamInit, VideoPacket, read_packet_message, write_packet_message};
+use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, Peer, PixelFormat, Role, Rotation, Sar};
+use utsushi_media::Runtime;
+use utsushi_media::gpu::{Gpu, validate_nv12_upload_layout};
+use utsushi_media::mft::MftDecoder;
+use utsushi_media::mft_mpeg4s::{
+    ALLOWED_MPEG4S_MFT_CLSID, ALLOWED_MPEG4S_MFT_DLL, ALLOWED_MPEG4S_MFT_NAME, is_allowed_mpeg4s_mft,
+    is_allowed_system_mpeg4s_dll, load_mpeg4s_mft_from_system32_named, validate_mpeg4s_dimensions,
+};
+use utsushi_media::packet_decoder::PacketDecoder;
+use utsushi_process::{
+    AppContainerProfile, ChildSpec, Confinement, Event, Policies, Supervisor, Timeouts, create_duplex_pipe,
+};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+use windows::core::GUID;
+
+fn default_adapter_luid() -> u64 {
+    #[allow(unsafe_code)]
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+        let adapter = factory.EnumAdapters1(0).expect("EnumAdapters1(0)");
+        let desc = adapter.GetDesc1().expect("GetDesc1");
+        ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64)
+    }
+}
+
+fn process_handle_count() -> u32 {
+    let mut count = 0u32;
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+    }
+    count
+}
+
+struct AviPacket {
+    data: Vec<u8>,
+    is_keyframe: bool,
+    index: usize,
+}
+
+fn parse_synth_avi_video_packets(avi: &[u8]) -> Vec<AviPacket> {
+    assert!(avi.len() >= 12 && &avi[0..4] == b"RIFF" && &avi[8..12] == b"AVI ");
+    let mut movi_range = None;
+    let mut idx1_slice: Option<&[u8]> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= avi.len() {
+        let fourcc = &avi[pos..pos + 4];
+        let size = u32::from_le_bytes(avi[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let dstart = pos + 8;
+        let dend = dstart.saturating_add(size).min(avi.len());
+        if fourcc == b"LIST" && dstart + 4 <= dend && &avi[dstart..dstart + 4] == b"movi" {
+            movi_range = Some((dstart + 4, dend));
+        } else if fourcc == b"idx1" {
+            idx1_slice = Some(&avi[dstart..dend]);
+        }
+        pos = dstart.saturating_add(size + (size & 1));
+    }
+    let (mstart, mend) = movi_range.expect("LIST movi");
+    let mut kf_flags = Vec::new();
+    if let Some(idx) = idx1_slice {
+        for entry in idx.as_chunks::<16>().0 {
+            if &entry[0..4] == b"00dc" || &entry[0..4] == b"00db" {
+                let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                kf_flags.push((flags & 0x10) != 0);
+            }
+        }
+    }
+    let mut packets = Vec::new();
+    let mut cpos = mstart;
+    let mut vid_idx = 0usize;
+    while cpos + 8 <= mend {
+        let id = &avi[cpos..cpos + 4];
+        let size = u32::from_le_bytes(avi[cpos + 4..cpos + 8].try_into().unwrap()) as usize;
+        let dstart = cpos + 8;
+        let dend = dstart.saturating_add(size).min(mend);
+        if (id == b"00dc" || id == b"00db") && dend > dstart {
+            let is_kf = kf_flags.get(vid_idx).copied().unwrap_or(vid_idx == 0);
+            packets.push(AviPacket { data: avi[dstart..dend].to_vec(), is_keyframe: is_kf, index: vid_idx });
+            vid_idx += 1;
+        } else if id == b"00dc" || id == b"00db" {
+            vid_idx += 1;
+        }
+        cpos = dstart.saturating_add(size + (size & 1));
+    }
+    packets
+}
+
+/// Genere un AVI Xvid ASP L5 synthetique (`ZZ-TEST-*`) avec B-frames et packed bitstream via `ffmpeg`.
+fn generate_synth_xvid_avi() -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join(format!("utsushi-f6b3-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("ZZ-TEST-xvid-packed.avi");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=512x272:rate=30000/1001:duration=3",
+            "-c:v",
+            "libxvid",
+            "-vtag",
+            "XVID",
+            "-bf",
+            "2",
+            "-g",
+            "30",
+            "-b:v",
+            "600k",
+            "-an",
+        ])
+        .arg(&path)
+        .status()
+        .ok()?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
+}
+
+// ---- CF6b-3 : dimensions excessives ou invalides refusees avant toute allocation ----
+
+#[test]
+fn given_excessive_or_invalid_dimensions_when_validated_then_rejected_before_allocation() {
+    assert_eq!(validate_mpeg4s_dimensions(512, 272), Ok(()));
+    assert_eq!(validate_mpeg4s_dimensions(MAX_DIMENSION, MAX_DIMENSION), Ok(()));
+
+    assert_eq!(validate_mpeg4s_dimensions(0, 272).unwrap_err().code, ErrorCode::CorruptMedia);
+    assert_eq!(validate_mpeg4s_dimensions(512, 0).unwrap_err().code, ErrorCode::CorruptMedia);
+    assert_eq!(validate_mpeg4s_dimensions(513, 272).unwrap_err().code, ErrorCode::CorruptMedia);
+    assert_eq!(validate_mpeg4s_dimensions(512, 273).unwrap_err().code, ErrorCode::CorruptMedia);
+    assert_eq!(validate_mpeg4s_dimensions(MAX_DIMENSION + 2, 272).unwrap_err().code, ErrorCode::LimitExceeded);
+    assert_eq!(validate_mpeg4s_dimensions(512, MAX_DIMENSION + 2).unwrap_err().code, ErrorCode::LimitExceeded);
+    assert_eq!(validate_mpeg4s_dimensions(u32::MAX, u32::MAX).unwrap_err().code, ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_invalid_nv12_upload_layout_when_checked_then_refused_before_copy() {
+    // 512x272 NV12 contigu : 512 * (272 + 136) = 208 896 octets.
+    assert_eq!(validate_nv12_upload_layout(512, 272, 512, 208_896), Ok(208_896));
+    // Stride plus large que la largeur : 640 * 408 = 261 120 octets.
+    assert_eq!(validate_nv12_upload_layout(512, 272, 640, 261_120), Ok(261_120));
+
+    // Stride inferieur a la largeur -> refuse.
+    assert_eq!(validate_nv12_upload_layout(512, 272, 510, 300_000).unwrap_err().code, ErrorCode::DecoderFailed);
+    // Tampon trop petit d'un octet -> refuse.
+    assert_eq!(validate_nv12_upload_layout(512, 272, 512, 208_895).unwrap_err().code, ErrorCode::DecoderFailed);
+    // Dimensions excessives -> LimitExceeded.
+    assert_eq!(
+        validate_nv12_upload_layout(MAX_DIMENSION + 2, 272, MAX_DIMENSION + 2, usize::MAX).unwrap_err().code,
+        ErrorCode::LimitExceeded
+    );
+    // Dimensions impaires ou nulles -> CorruptMedia.
+    assert_eq!(validate_nv12_upload_layout(0, 272, 512, 208_896).unwrap_err().code, ErrorCode::CorruptMedia);
+    assert_eq!(validate_nv12_upload_layout(511, 272, 512, 208_896).unwrap_err().code, ErrorCode::CorruptMedia);
+}
+
+// ---- CF6b-4 : DLL absente -> erreur typee ----
+
+#[test]
+fn given_missing_mpeg4s_dll_when_loaded_then_typed_decoder_failed_error() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let err = load_mpeg4s_mft_from_system32_named("zz_test_missing_mp4sdecd.dll").unwrap_err();
+    assert_eq!(err.code, ErrorCode::DecoderFailed);
+}
+
+// ---- CF6b-6 : liste blanche stricte System32\mp4sdecd.dll + CLSID exact ----
+
+#[test]
+fn given_mpeg4s_whitelist_when_checked_then_only_exact_system32_dll_and_clsid_accepted() {
+    assert!(is_allowed_mpeg4s_mft(Some(ALLOWED_MPEG4S_MFT_CLSID), Some(ALLOWED_MPEG4S_MFT_NAME)));
+    assert!(!is_allowed_mpeg4s_mft(Some(GUID::zeroed()), Some(ALLOWED_MPEG4S_MFT_NAME)));
+    assert!(!is_allowed_mpeg4s_mft(Some(ALLOWED_MPEG4S_MFT_CLSID), Some("ThirdParty Xvid MFT")));
+    assert!(!is_allowed_mpeg4s_mft(None, Some(ALLOWED_MPEG4S_MFT_NAME)));
+
+    // Chemins hors System32, relatifs, UNC ou mauvaise DLL : tous refuses.
+    assert!(!is_allowed_system_mpeg4s_dll(Path::new(ALLOWED_MPEG4S_MFT_DLL)));
+    assert!(!is_allowed_system_mpeg4s_dll(Path::new(r"C:\Temp\mp4sdecd.dll")));
+    assert!(!is_allowed_system_mpeg4s_dll(Path::new(r"\\server\share\mp4sdecd.dll")));
+    assert!(!is_allowed_system_mpeg4s_dll(Path::new(r"C:\Windows\System32\..\Temp\mp4sdecd.dll")));
+    assert!(!is_allowed_system_mpeg4s_dll(Path::new(r"C:\Windows\System32\MSAudDecMFT.dll")));
+
+    let sys32_dll = Path::new(r"C:\Windows\System32").join(ALLOWED_MPEG4S_MFT_DLL);
+    if sys32_dll.is_file() {
+        assert!(is_allowed_system_mpeg4s_dll(&sys32_dll));
+    }
+}
+
+// ---- Decodage complet, FLUSH, >= 10 seeks sans fuite de poignees, flux corrompu ----
+
+#[test]
+fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak() {
+    let Some(avi) = generate_synth_xvid_avi() else {
+        eprintln!("ffmpeg/libxvid absent : test GPU MPEG-4 Part 2 ignore");
+        return;
+    };
+    let packets = parse_synth_avi_video_packets(&avi);
+    assert!(packets.len() >= 80, "trop peu de paquets AVI : {}", packets.len());
+    let kf_positions: Vec<usize> =
+        packets.iter().enumerate().filter(|(_, p)| p.is_keyframe).map(|(pos, _)| pos).collect();
+    assert!(kf_positions.len() >= 2, "au moins 2 keyframes requises");
+
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+    let mut decoder = PacketDecoder::new(&gpu);
+
+    // 1. Handshake + StreamInit Mpeg4Part2.
+    decoder.handle_message(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+    let init = StreamInit {
+        epoch: 1,
+        codec: Codec::Mpeg4Part2,
+        width: 512,
+        height: 272,
+        matrix: ColorMatrix::Bt601,
+        full_range: false,
+        sar: Sar::new(1, 1),
+        rotation: Rotation::Deg0,
+        codec_private: packets[0].data[..packets[0].data.len().min(64)].to_vec(),
+    };
+    decoder.handle_message(&PacketMessage::StreamInit(init.clone())).expect("StreamInit");
+
+    // 2. Decodage complet (N-VOPs conserves tels quels) + drain.
+    let frame_dur_us: i64 = 33_367;
+    let mut full_frames = Vec::new();
+    for pkt in &packets {
+        let frames = decoder
+            .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                epoch: 1,
+                pts_us: (pkt.index as i64) * frame_dur_us,
+                dts_us: None,
+                is_keyframe: pkt.is_keyframe,
+                discontinuity: false,
+                data: pkt.data.clone(),
+            }))
+            .expect("VideoPacket");
+        full_frames.extend(frames);
+    }
+    full_frames.extend(decoder.handle_message(&PacketMessage::Eos { epoch: 1 }).expect("Eos"));
+    assert_eq!(full_frames.len(), 88, "toutes les images doivent etre sorties sans perte");
+    for w in full_frames.windows(2) {
+        assert!(w[1].pts_us > w[0].pts_us, "PTS strictement croissants : {} <= {}", w[1].pts_us, w[0].pts_us);
+    }
+
+    // 3. Reprise apres FLUSH a la 2e keyframe + 10 cycles de seek sans fuite de poignees.
+    let seek_kf = kf_positions[1];
+    let expected_seek_frames = packets.len() - seek_kf;
+
+    // Un premier cycle d'echauffement avant la mesure de poignees.
+    let mut epoch = 2u32;
+    let run_seek_cycle = |dec: &mut PacketDecoder<'_>, ep: u32| -> usize {
+        let mut s_init = init.clone();
+        s_init.epoch = ep;
+        dec.handle_message(&PacketMessage::StreamInit(s_init)).expect("StreamInit seek");
+        let mut out = Vec::new();
+        for (i, pkt) in packets[seek_kf..].iter().enumerate() {
+            let f = dec
+                .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                    epoch: ep,
+                    pts_us: (pkt.index as i64) * frame_dur_us,
+                    dts_us: None,
+                    is_keyframe: pkt.is_keyframe,
+                    discontinuity: i == 0,
+                    data: pkt.data.clone(),
+                }))
+                .expect("VideoPacket seek");
+            out.extend(f);
+        }
+        out.extend(dec.handle_message(&PacketMessage::Eos { epoch: ep }).expect("Eos seek"));
+        for w in out.windows(2) {
+            assert!(w[1].pts_us > w[0].pts_us, "PTS non monotones apres seek");
+        }
+        out.len()
+    };
+
+    let warm = run_seek_cycle(&mut decoder, epoch);
+    assert_eq!(warm, expected_seek_frames, "reprise apres FLUSH sans image perdue");
+
+    let handles_before = process_handle_count();
+    for _ in 0..10 {
+        epoch += 1;
+        let count = run_seek_cycle(&mut decoder, epoch);
+        assert_eq!(count, expected_seek_frames);
+    }
+    let handles_after = process_handle_count();
+    let delta = handles_after as i64 - handles_before as i64;
+    assert!(
+        delta <= 0,
+        "fuite de poignees detectee sur 10 seeks MPEG-4 Part 2 : before={handles_before}, after={handles_after}, delta={delta}"
+    );
+}
+
+#[test]
+fn given_corrupt_mpeg4_packets_when_decoded_then_no_panic_and_clean_handling() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+    let mut mft = MftDecoder::open(&gpu, Codec::Mpeg4Part2, 512, 272).expect("MftDecoder::open Mpeg4Part2");
+
+    // Flux corrompus : bruit, paquets tronques, faux start codes. Ne doit jamais paniquer.
+    let corrupt_cases: [&[u8]; 5] = [
+        &[0x00, 0x00, 0x01, 0xB6],
+        &[0xFF; 17],
+        &[0x00, 0x00, 0x01, 0x20, 0xFF, 0x00, 0xAA],
+        &[0x00; 7],
+        &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05],
+    ];
+    for (i, payload) in corrupt_cases.iter().enumerate() {
+        let _ = mft.push_packet(&gpu, payload, (i as i64) * 33_367);
+    }
+    let _ = mft.drain(&gpu);
+}
+
+#[test]
+fn given_excessive_dimensions_when_opening_mft_decoder_mpeg4_then_limit_exceeded_before_gpu_pool() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+    let err = match MftDecoder::open(&gpu, Codec::Mpeg4Part2, MAX_DIMENSION + 2, 272) {
+        Ok(_) => panic!("ouverture aurait du echouer"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, ErrorCode::LimitExceeded);
+}
+
+// ---- CF6b-6 : vrai processus utsushi-decode confine sous AppContainer utsushi.decode ----
+
+struct StagedExe {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl StagedExe {
+    fn stage() -> Self {
+        let src = PathBuf::from(env!("CARGO_BIN_EXE_utsushi-decode"));
+        let dir = std::env::temp_dir().join(format!("utsushi-f6b3-ac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create staging dir");
+        let exe = dir.join("utsushi-decode.exe");
+        std::fs::copy(&src, &exe).expect("copy utsushi-decode.exe");
+        let _ = Command::new("icacls").arg(&dir).args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)"]).output();
+        Self { dir, exe }
+    }
+}
+
+impl Drop for StagedExe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn given_confined_utsushi_decode_appcontainer_when_decoding_mpeg4_part2_then_pool_init_and_frames_delivered() {
+    let Some(avi) = generate_synth_xvid_avi() else {
+        eprintln!("ffmpeg/libxvid absent : test AppContainer MPEG-4 Part 2 ignore");
+        return;
+    };
+    let packets = parse_synth_avi_video_packets(&avi);
+    let staged = StagedExe::stage();
+    let luid = default_adapter_luid();
+
+    let sup = Supervisor::new().expect("Supervisor");
+    let (producer_end, decode_end) = create_duplex_pipe().expect("create_duplex_pipe");
+    let (mut pipe_reader, mut pipe_writer) = producer_end.split().expect("split duplex pipe");
+
+    let mut child = sup
+        .spawn(
+            &ChildSpec {
+                exe: staged.exe.clone(),
+                args: vec!["--luid".into(), format!("{luid:x}"), "--packet-ipc".into()],
+                work_dir: None,
+                confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
+                policies: Policies::STRICT,
+            },
+            Peer::Decode,
+            Timeouts::default(),
+        )
+        .expect("spawn confined utsushi-decode");
+
+    let tok = child.inspect_token().expect("inspect_token");
+    assert!(tok.is_app_container && tok.capability_count == 0 && tok.integrity_rid == 0x1000);
+    assert!(child.matches_profile(&AppContainerProfile::DECODE).expect("matches_profile"));
+
+    let wait_msg = |ch: &mut utsushi_process::Child, ctx: &str| -> Message {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "delai depasse en attente d'un message de utsushi-decode ({ctx})");
+            if let Some(ev) = ch.next_event(rem) {
+                match ev {
+                    Event::Message(m) => return m,
+                    Event::Failed(f) => panic!("fils arrete de facon inattendue ({ctx}) : {f:?}"),
+                }
+            }
+        }
+    };
+
+    assert_eq!(wait_msg(&mut child, "Hello"), Message::Hello { role: Role::Decode });
+    child.open_pipe_duplex(&decode_end, 1, 0).expect("open_pipe_duplex");
+    drop(decode_end);
+
+    let vol_header = packets[0].data[..packets[0].data.len().min(64)].to_vec();
+    let writer_thread = std::thread::spawn(move || {
+        write_packet_message(&mut pipe_writer, &PacketMessage::Hello { role: Role::Analyze }).expect("Hello v2");
+        write_packet_message(
+            &mut pipe_writer,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::Mpeg4Part2,
+                width: 512,
+                height: 272,
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: vol_header,
+            }),
+        )
+        .expect("StreamInit");
+        let mut in_flight: usize = 1;
+        let frame_dur_us: i64 = 33_367;
+        for (idx, pkt) in packets.iter().enumerate() {
+            while in_flight >= 32 {
+                match read_packet_message(&mut pipe_reader).expect("read back pipe") {
+                    Some(PacketMessage::Credit { packets: n, .. }) => {
+                        in_flight = in_flight.saturating_sub(n as usize);
+                    }
+                    Some(PacketMessage::Hello { .. }) => {}
+                    other => panic!("message retour inattendu : {other:?}"),
+                }
+            }
+            if let Err(e) = write_packet_message(
+                &mut pipe_writer,
+                &PacketMessage::VideoPacket(VideoPacket {
+                    epoch: 1,
+                    pts_us: (pkt.index as i64) * frame_dur_us,
+                    dts_us: None,
+                    is_keyframe: pkt.is_keyframe,
+                    discontinuity: false,
+                    data: pkt.data.clone(),
+                }),
+            ) {
+                eprintln!("writer_thread stopped at pkt {idx}: {e:?}");
+                return;
+            }
+            in_flight += 1;
+        }
+        let _ = write_packet_message(&mut pipe_writer, &PacketMessage::Eos { epoch: 1 });
+    });
+
+    let pool = match wait_msg(&mut child, "PoolInit") {
+        Message::PoolInit(p) => p,
+        other => panic!("PoolInit attendu, recu {other:?}"),
+    };
+    assert_eq!(pool.width, 512);
+    assert_eq!(pool.height, 272);
+    assert_eq!(pool.pixel_format, PixelFormat::Nv12);
+    assert_eq!(pool.decoder, ALLOWED_MPEG4S_MFT_NAME);
+
+    let mut frame_count = 0usize;
+    let mut last_pts: Option<i64> = None;
+    loop {
+        match wait_msg(&mut child, "FrameReady") {
+            Message::FrameReady { epoch, slot, fence_val, pts_us } => {
+                assert_eq!(epoch, 1);
+                if let Some(prev) = last_pts {
+                    assert!(pts_us > prev, "PTS non monotones en AppContainer : {pts_us} <= {prev}");
+                }
+                last_pts = Some(pts_us);
+                frame_count += 1;
+                child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("FrameRelease");
+            }
+            Message::Eos { epoch } => {
+                assert_eq!(epoch, 1);
+                break;
+            }
+            other => panic!("message inattendu : {other:?}"),
+        }
+    }
+    writer_thread.join().expect("writer_thread");
+    assert_eq!(frame_count, 88, "88 images attendues depuis utsushi-decode confine AppContainer");
+    drop(child);
+}

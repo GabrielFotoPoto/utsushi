@@ -236,6 +236,7 @@ impl CodecConfig {
         match codec {
             Codec::H264 => parse_avcc(codec_private),
             Codec::Hevc => parse_hvcc(codec_private),
+            Codec::Mpeg4Part2 => parse_mpeg4_vol(codec_private),
             _ => Err(Fail::new(ErrorCode::UnsupportedFormat, "codec_private unsupported codec")),
         }
     }
@@ -359,12 +360,36 @@ fn classify_hevc_hvcc(hvcc: &[u8]) -> Result<PixelFormat, Fail> {
     }
 }
 
+/// Valide l'en-tete VOL MPEG-4 Part 2 (lot F.6b) : non vide et borne a `MAX_CODEC_PRIVATE_LEN`.
+/// Les paquets `00dc` sont ensuite transmis tels quels (N-VOPs conserves, pas de conversion Annex B).
+fn parse_mpeg4_vol(data: &[u8]) -> Result<CodecConfig, Fail> {
+    if data.is_empty() {
+        return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol empty"));
+    }
+    if data.len() > MAX_CODEC_PRIVATE_LEN {
+        return Err(Fail::new(ErrorCode::LimitExceeded, "mpeg4 vol limit"));
+    }
+    Ok(CodecConfig {
+        codec: Codec::Mpeg4Part2,
+        pixel_format: PixelFormat::Nv12,
+        nal_length_size: 0,
+        parameter_sets_annexb: data.to_vec(),
+    })
+}
+
 /// Convertit un paquet length-prefixed (`avcC`/`hvcC`) en Annex B.
+/// Pour `Codec::Mpeg4Part2`, renvoie les octets bruts du paquet AVI (N-VOPs conserves tels quels).
 /// Valide intégralement les préfixes de longueur NALU et calcule la taille finale avant toute allocation.
 /// Si `prepend_params` est vrai (démarrage, image clé ou après seek), préfixe par les SPS/PPS/VPS.
 pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: bool) -> Result<Vec<u8>, Fail> {
     if packet.len() > MAX_VIDEO_PACKET_LEN {
         return Err(Fail::new(ErrorCode::LimitExceeded, "packet limit"));
+    }
+    if config.codec == Codec::Mpeg4Part2 {
+        if packet.is_empty() {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "empty mpeg4 packet"));
+        }
+        return Ok(packet.to_vec());
     }
     if !matches!(config.nal_length_size, 1 | 2 | 4) {
         return Err(Fail::new(ErrorCode::CorruptMedia, "invalid nal_length_size"));
