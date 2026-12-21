@@ -348,4 +348,116 @@ fn f6b1_given_falsified_audio_strf_when_probed_then_typed_error() {
     let huge = vec![0u8; 70 * 1024];
     let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&huge))).expect_err("strf > 64 Kio");
     assert_eq!(err.code(), ErrorCode::LimitExceeded);
+
+    // 7. MP3 0x0055 avec cbSize incoherent (4 au lieu de 0 ou 12) -> CorruptMedia
+    let mut bad_cb_val = [0u8; 30];
+    bad_cb_val[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    bad_cb_val[2..4].copy_from_slice(&2u16.to_le_bytes());
+    bad_cb_val[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    bad_cb_val[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    bad_cb_val[16..18].copy_from_slice(&4u16.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&bad_cb_val))).expect_err("cbSize=4");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 8. MP3 0x0055 avec nBlockAlign == 0 -> CorruptMedia
+    let mut zero_align = [0u8; 30];
+    zero_align[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    zero_align[2..4].copy_from_slice(&2u16.to_le_bytes());
+    zero_align[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    zero_align[12..14].copy_from_slice(&0u16.to_le_bytes());
+    zero_align[16..18].copy_from_slice(&12u16.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&zero_align))).expect_err("nBlockAlign=0");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // 9. MP3 0x0055 avec cbSize == 12 mais wID invalide (> 2) -> CorruptMedia
+    let mut bad_wid = [0u8; 30];
+    bad_wid[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    bad_wid[2..4].copy_from_slice(&2u16.to_le_bytes());
+    bad_wid[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    bad_wid[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    bad_wid[16..18].copy_from_slice(&12u16.to_le_bytes());
+    bad_wid[18..20].copy_from_slice(&9u16.to_le_bytes());
+    let err = probe(&mut Cursor::new(build_avi_with_audio_strf(&bad_wid))).expect_err("wID=9");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}
+
+/// Point 2 (OpenDML) : un AVI suivi d'un second segment RIFF `AVIX` est refuse avec UnsupportedFormat.
+#[test]
+fn f6b1_given_opendml_avix_avi_when_probed_then_unsupported_format() {
+    let mut bytes = build_avi(640, 360, 30, 60, b"H264", true);
+    let avix_body = make_list(b"movi", &[]);
+    let mut avix_payload = b"AVIX".to_vec();
+    avix_payload.extend_from_slice(&avix_body);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(avix_payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&avix_payload);
+
+    let err = probe(&mut Cursor::new(&bytes)).expect_err("OpenDML AVIX doit etre refuse");
+    assert_eq!(err.code(), ErrorCode::UnsupportedFormat, "{err:?}");
+}
+
+/// Point 7 : numerotation unifiee des `strl` (piste 0 `00wb`, piste 2 `02wb`, et `strl` sans `strh`).
+#[test]
+fn f6b1_given_audio_slots_and_strl_without_strh_when_probed_then_track_id_matches_slot() {
+    let make_avi = |slots: &[Option<&[u8; 4]>]| -> Vec<u8> {
+        let mut avih = [0u8; 56];
+        avih[24..28].copy_from_slice(&(slots.len() as u32).to_le_bytes());
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        for slot in slots {
+            match slot {
+                None => {
+                    let mut empty = Vec::new();
+                    push_chunk(&mut empty, b"JUNK", &[0u8; 8]);
+                    hdrl_body.extend_from_slice(&make_list(b"strl", &empty));
+                }
+                Some(b"auds") => {
+                    let mut strh = [0u8; 56];
+                    strh[0..4].copy_from_slice(b"auds");
+                    strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+                    strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+                    let mut strf = [0u8; 30];
+                    strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+                    strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+                    strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+                    strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+                    strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+                    strf[18..20].copy_from_slice(&1u16.to_le_bytes());
+                    let mut body = Vec::new();
+                    push_chunk(&mut body, b"strh", &strh);
+                    push_chunk(&mut body, b"strf", &strf);
+                    hdrl_body.extend_from_slice(&make_list(b"strl", &body));
+                }
+                Some(fcc) => {
+                    let mut strh = [0u8; 56];
+                    strh[0..4].copy_from_slice(*fcc);
+                    let mut body = Vec::new();
+                    push_chunk(&mut body, b"strh", &strh);
+                    hdrl_body.extend_from_slice(&make_list(b"strl", &body));
+                }
+            }
+        }
+        let mut payload = b"AVI ".to_vec();
+        payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        payload.extend_from_slice(&make_list(b"movi", &[]));
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&payload);
+        file
+    };
+
+    // Audio en piste 0 (`00wb`) -> track_id == 1.
+    let info0 = probe(&mut Cursor::new(make_avi(&[Some(b"auds")]))).expect("sonde 00wb");
+    assert_eq!(info0.tracks.len(), 1);
+    assert_eq!(info0.tracks[0].track_id, 1);
+
+    // Audio en piste 2 (`02wb`) -> track_id == 3.
+    let info2 = probe(&mut Cursor::new(make_avi(&[Some(b"vids"), Some(b"txts"), Some(b"auds")]))).expect("sonde 02wb");
+    assert_eq!(info2.tracks.len(), 3);
+    assert_eq!(info2.tracks[2].track_id, 3);
+
+    // strl #0 sans strh + audio en strl #1 (`01wb`) -> track_id == 2 (aligne sur AviAudioReader).
+    let info_skip = probe(&mut Cursor::new(make_avi(&[None, Some(b"auds")]))).expect("sonde apres strl sans strh");
+    assert_eq!(info_skip.tracks.len(), 1);
+    assert_eq!(info_skip.tracks[0].track_id, 2);
 }

@@ -422,6 +422,97 @@ fn minimal_mp3_frame() -> Vec<u8> {
     frame
 }
 
+fn minimal_avi_mp3_seed() -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |list_type: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(list_type);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+
+    let frame = minimal_mp3_frame();
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut vid_strh = [0u8; 56];
+    vid_strh[0..4].copy_from_slice(b"vids");
+    vid_strh[4..8].copy_from_slice(b"XVID");
+    vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    vid_strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    let mut vid_strf = [0u8; 40];
+    vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    vid_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    vid_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    vid_strf[16..20].copy_from_slice(b"XVID");
+    let mut vid_strl = Vec::new();
+    push_chunk(&mut vid_strl, b"strh", &vid_strh);
+    push_chunk(&mut vid_strl, b"strf", &vid_strf);
+
+    let mut aud_strh = [0u8; 56];
+    aud_strh[0..4].copy_from_slice(b"auds");
+    aud_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    aud_strh[24..28].copy_from_slice(&44_100u32.to_le_bytes());
+    aud_strh[32..36].copy_from_slice(&3u32.to_le_bytes());
+    let mut aud_strf = [0u8; 30];
+    aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    aud_strf[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+    aud_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+    aud_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+    aud_strf[18..20].copy_from_slice(&1u16.to_le_bytes());
+    let mut aud_strl = Vec::new();
+    push_chunk(&mut aud_strl, b"strh", &aud_strh);
+    push_chunk(&mut aud_strl, b"strf", &aud_strf);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &vid_strl));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    let dummy_vid = b"ZZ-TEST-avi-mp3";
+    let vid_off = 4u32 + movi_body.len() as u32;
+    push_chunk(&mut movi_body, b"00dc", dummy_vid);
+    idx1_body.extend_from_slice(b"00dc");
+    idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+    idx1_body.extend_from_slice(&vid_off.to_le_bytes());
+    idx1_body.extend_from_slice(&(dummy_vid.len() as u32).to_le_bytes());
+    for _ in 0..3 {
+        let off = 4u32 + movi_body.len() as u32;
+        push_chunk(&mut movi_body, b"01wb", &frame);
+        idx1_body.extend_from_slice(b"01wb");
+        idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+        idx1_body.extend_from_slice(&off.to_le_bytes());
+        idx1_body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    }
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+    push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+
+    let mut avi = b"RIFF".to_vec();
+    avi.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+    avi.extend_from_slice(&riff_payload);
+    avi
+}
+
 fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     let frame = minimal_mp3_frame();
 
@@ -455,7 +546,10 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     // 5. Tag ID3v2.4 à taille synchsafe maximale suivi d'un faux en-tête de trame.
     let giant_id3 = b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F\xFF\xFB\x90\x00".to_vec();
 
-    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3]
+    // 6. Conteneur AVI fictif (ZZ-TEST-avi-mp3) avec piste audio MP3 0x0055 et idx1 (F.6b.1).
+    let avi_mp3 = minimal_avi_mp3_seed();
+
+    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3]
 }
 
 pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
@@ -473,6 +567,19 @@ pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
                     .map_err(|e| format!("bloc PCM invalide émis par decode_mp3 : {e}"))?;
             }
             Ok(None) | Err(_) => break,
+        }
+    }
+    for target_us in [26_000i64, 0] {
+        if session.seek(target_us).is_ok() {
+            for _ in 0..4 {
+                match session.next_block(&mut block) {
+                    Ok(Some((_frames, _pts_us))) => {
+                        ValidatedPcmBlock::validate(format, &block)
+                            .map_err(|e| format!("bloc PCM invalide après seek dans decode_mp3 : {e}"))?;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
     }
     Ok(())
@@ -874,8 +981,14 @@ mod tests {
     #[test]
     fn given_graines_mp3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
         let seeds = decode_mp3_seeds();
-        let names =
-            ["01-valid.bin", "02-nested-id3.bin", "03-complex-id3.bin", "04-fake-headers.bin", "05-giant-id3.bin"];
+        let names = [
+            "01-valid.bin",
+            "02-nested-id3.bin",
+            "03-complex-id3.bin",
+            "04-fake-headers.bin",
+            "05-giant-id3.bin",
+            "06-avi-mp3.bin",
+        ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
         for (name, expected) in names.iter().zip(seeds.iter()) {

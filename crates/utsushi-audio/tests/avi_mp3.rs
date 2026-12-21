@@ -299,19 +299,17 @@ fn f6b1_given_falsified_header_index_or_chunk_size_when_opened_then_typed_error_
         Some(ErrorCode::UnsupportedAudio)
     );
 
-    // 3. idx1 falsifie : offset hors fichier
+    // 3. idx1 falsifie (offset hors fichier) avec movi intact -> repli borne movi OK
     let mut bad_idx_offset = base(1152, 48_000, 0x0055);
     let idx_pos = bad_idx_offset.windows(4).rposition(|w| w == b"01wb").unwrap();
-    // offset = 0x00FF_FFFF (hors fichier)
     bad_idx_offset[idx_pos + 8..idx_pos + 12].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
-    assert_eq!(AudioDecoderSession::open_bytes(bad_idx_offset, None).err(), Some(ErrorCode::CorruptMedia));
+    assert!(AudioDecoderSession::open_bytes(bad_idx_offset, None).is_ok());
 
-    // 4. idx1 falsifie : taille de bloc depassant le fichier / MAX_PACKET_BYTES
+    // 4. idx1 falsifie : taille de bloc depassant MAX_CHUNK_BYTES -> LimitExceeded exact
     let mut bad_idx_size = base(1152, 48_000, 0x0055);
     let idx_pos = bad_idx_size.windows(4).rposition(|w| w == b"01wb").unwrap();
     bad_idx_size[idx_pos + 12..idx_pos + 16].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
-    let err = AudioDecoderSession::open_bytes(bad_idx_size, None).err();
-    assert!(matches!(err, Some(ErrorCode::CorruptMedia | ErrorCode::LimitExceeded)), "err={err:?}");
+    assert_eq!(AudioDecoderSession::open_bytes(bad_idx_size, None).err(), Some(ErrorCode::LimitExceeded));
 
     // 5. idx1 tronque (taille non multiple de 16)
     let mut bad_idx_len = base(1152, 48_000, 0x0055);
@@ -335,4 +333,553 @@ fn f6b1_given_falsified_header_index_or_chunk_size_when_opened_then_typed_error_
     let wb_pos = bad_chunk.windows(4).position(|w| w == b"01wb").unwrap();
     bad_chunk[wb_pos + 4..wb_pos + 8].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
     assert_eq!(AudioDecoderSession::open_bytes(bad_chunk, None).err(), Some(ErrorCode::CorruptMedia));
+}
+
+/// Construit une trame MPEG-1 Layer III (MP3) silence valide avec frequence et mode de canaux choisis.
+fn make_mp3_frame_custom(bitrate_idx: u8, sr_idx: u8, mono: bool) -> Vec<u8> {
+    const BITRATES_KBPS: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const SAMPLE_RATES: [u32; 3] = [44_100, 48_000, 32_000];
+    let kbps = BITRATES_KBPS[usize::from(bitrate_idx)];
+    let sr = SAMPLE_RATES[usize::from(sr_idx)];
+    let frame_len = (144 * kbps * 1000 / sr) as usize;
+    let mut frame = vec![0u8; frame_len];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = (bitrate_idx << 4) | (sr_idx << 2);
+    frame[3] = if mono { 0xC4 } else { 0x04 };
+    frame
+}
+
+fn drain_all_samples(session: &mut AudioDecoderSession) -> Vec<f32> {
+    let mut buf = Vec::new();
+    let mut all = Vec::new();
+    while let Some((_frames, _pts_us)) = session.next_block(&mut buf).expect("decodage PCM") {
+        all.extend_from_slice(&buf);
+    }
+    all
+}
+
+/// Point 1 : `idx1` avec entree fausse (FourCC ou taille), en double ou en desordre -> repli borne `movi`,
+/// et erreur typee si `movi` echoue aussi.
+#[test]
+fn f6b1_idx1_false_duplicate_or_out_of_order_falls_back_to_movi_or_errors() {
+    let chunks: Vec<Vec<u8>> = (0..6).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    let base_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    let idx1_tag = base_avi.windows(4).rposition(|w| w == b"idx1").unwrap();
+    let entries_start = idx1_tag + 8;
+    // Entree 0 = 00dc (16 octets), entrees 1..=6 = 01wb
+    let e0_audio = entries_start + 16;
+    let e1_audio = entries_start + 32;
+
+    // 1a. Entree fausse (taille dans idx1 differente de l'en-tete reel dans movi) -> repli movi OK.
+    let mut wrong_size = base_avi.clone();
+    wrong_size[e1_audio + 12..e1_audio + 16].copy_from_slice(&120u32.to_le_bytes());
+    let mut s = AudioDecoderSession::open_bytes(wrong_size, Some("avi")).expect("repli movi sur taille fausse");
+    assert_eq!(drain_all(&mut s).0, 6 * 1152);
+
+    // 1b. Entree fausse (pointe sur le chunk video 00dc mais declaree 01wb) -> repli movi OK.
+    let mut wrong_fourcc = base_avi.clone();
+    let vid_off = wrong_fourcc[entries_start + 8..entries_start + 12].to_vec();
+    let vid_len = wrong_fourcc[entries_start + 12..entries_start + 16].to_vec();
+    wrong_fourcc[e1_audio + 8..e1_audio + 12].copy_from_slice(&vid_off);
+    wrong_fourcc[e1_audio + 12..e1_audio + 16].copy_from_slice(&vid_len);
+    let mut s = AudioDecoderSession::open_bytes(wrong_fourcc, Some("avi")).expect("repli movi sur FourCC faux");
+    assert_eq!(drain_all(&mut s).0, 6 * 1152);
+
+    // 1c. Entree en double dans idx1 -> repli movi OK (exactement 6 trames, pas de doublon).
+    let mut duplicate = base_avi.clone();
+    let first_entry = duplicate[e0_audio..e0_audio + 16].to_vec();
+    duplicate[e1_audio..e1_audio + 16].copy_from_slice(&first_entry);
+    let mut s = AudioDecoderSession::open_bytes(duplicate, Some("avi")).expect("repli movi sur doublon");
+    assert_eq!(drain_all(&mut s).0, 6 * 1152);
+
+    // 1d. Entrees en desordre dans idx1 (e0 et e1 permutees) -> repli movi OK.
+    let mut out_of_order = base_avi.clone();
+    let a = out_of_order[e0_audio..e0_audio + 16].to_vec();
+    let b = out_of_order[e1_audio..e1_audio + 16].to_vec();
+    out_of_order[e0_audio..e0_audio + 16].copy_from_slice(&b);
+    out_of_order[e1_audio..e1_audio + 16].copy_from_slice(&a);
+    let mut s = AudioDecoderSession::open_bytes(out_of_order, Some("avi")).expect("repli movi sur desordre");
+    assert_eq!(drain_all(&mut s).0, 6 * 1152);
+
+    // 1e. idx1 faux + movi egalement corrompu -> erreur typee CorruptMedia.
+    let mut both_broken = base_avi.clone();
+    both_broken[e1_audio + 12..e1_audio + 16].copy_from_slice(&120u32.to_le_bytes());
+    let wb_pos = both_broken.windows(4).position(|w| w == b"01wb").unwrap();
+    both_broken[wb_pos + 4..wb_pos + 8].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(both_broken, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+}
+
+/// Point 2 : un AVI suivi d'un second segment RIFF `AVIX` (OpenDML) est refuse avec UnsupportedFormat.
+#[test]
+fn f6b1_opendml_avix_second_segment_is_rejected() {
+    let chunks = vec![make_mp3_frame_48k_stereo(9)];
+    let mut avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    // Ajout d'un second segment RIFF AVIX OpenDML minimal.
+    let avix_body = make_list(b"movi", &[]);
+    let mut avix_payload = b"AVIX".to_vec();
+    avix_payload.extend_from_slice(&avix_body);
+    avi.extend_from_slice(b"RIFF");
+    avi.extend_from_slice(&u32::try_from(avix_payload.len()).unwrap().to_le_bytes());
+    avi.extend_from_slice(&avix_payload);
+
+    assert_eq!(AudioDecoderSession::open_bytes(avi, Some("avi")).err(), Some(ErrorCode::UnsupportedFormat));
+}
+
+/// Point 3 : seek a debit faible (32 kbps, reservoir de 511 octets couvrant plusieurs trames + 1 trame MDCT)
+/// produit exactement le meme PCM que la lecture continue a la meme position.
+#[test]
+fn f6b1_seek_matches_continuous_pcm_at_low_bitrate_32kbps() {
+    let mp3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-f6b1-32k.mp3");
+    let raw_mp3 = std::fs::read(&mp3_path).expect("fixture ZZ-TEST-f6b1-32k.mp3");
+    let chunks: Vec<Vec<u8>> = raw_mp3.chunks(96).map(|c| c.to_vec()).collect();
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 4_000,
+        block_align: 96,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+
+    let mut continuous = AudioDecoderSession::open_bytes(avi.clone(), Some("avi")).expect("ouverture continue");
+    let ref_pcm = drain_all_samples(&mut continuous);
+    assert!(ref_pcm.len() > 48_000 * 2, "flux 32 kbps trop court");
+
+    let mut seeked = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("ouverture seek");
+    for target_us in [480_000i64, 720_000, 960_000] {
+        seeked.seek(target_us).expect("seek 32 kbps");
+        let after_pcm = drain_all_samples(&mut seeked);
+        let start_frame = ((target_us as u64) * 48_000 / 1_000_000) as usize;
+        let start_sample = start_frame * 2;
+        assert!(start_sample < ref_pcm.len());
+        let expected = &ref_pcm[start_sample..];
+        assert_eq!(after_pcm.len(), expected.len(), "longueur PCM apres seek a {target_us} us");
+        let max_diff = after_pcm.iter().zip(expected.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "ecart PCM trop grand apres seek a {target_us} us : max_diff={max_diff} (reservoir / MDCT insuffisant)"
+        );
+    }
+}
+
+/// Point 4 : controle de `cbSize`, extension MP3 12 octets, `nBlockAlign`, `dwSampleSize` et refus `dwStart != 0`.
+#[test]
+fn f6b1_waveformatex_mp3_extension_and_dw_start_validation() {
+    let chunks = vec![make_mp3_frame_48k_stereo(9)];
+    let base_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+
+    // Trouver le chunk strf audio (celui qui contient 0x0055 juste apres l'en-tete 8 octets de strf).
+    let strf_payload_pos =
+        base_avi.windows(10).position(|w| &w[0..4] == b"strf" && w[8..10] == 0x0055u16.to_le_bytes()).unwrap() + 8;
+
+    // 4a. cbSize incoherent (ex. 4 au lieu de 0 ou 12) -> CorruptMedia
+    let mut bad_cb = base_avi.clone();
+    bad_cb[strf_payload_pos + 16..strf_payload_pos + 18].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(bad_cb, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+
+    // 4b. cbSize == 12 avec wID invalide (> 2) -> CorruptMedia
+    let mut bad_wid = base_avi.clone();
+    bad_wid[strf_payload_pos + 18..strf_payload_pos + 20].copy_from_slice(&9u16.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(bad_wid, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+
+    // 4c. cbSize == 12 avec fdwFlags invalide (> 2) -> CorruptMedia
+    let mut bad_flags = base_avi.clone();
+    bad_flags[strf_payload_pos + 20..strf_payload_pos + 24].copy_from_slice(&0xFFu32.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(bad_flags, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+
+    // 4d. nBlockAlign == 0 -> CorruptMedia
+    let bad_align = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 0,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    assert_eq!(AudioDecoderSession::open_bytes(bad_align, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+
+    // 4e. dwSampleSize non nul et incoherent avec nBlockAlign -> CorruptMedia
+    let bad_sample_size = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 16,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    assert_eq!(AudioDecoderSession::open_bytes(bad_sample_size, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+
+    // 4f. dwStart != 0 -> refus explicite UnsupportedAudio
+    let mut nonzero_start = base_avi.clone();
+    let aud_strh_payload =
+        nonzero_start.windows(12).position(|w| &w[0..4] == b"strh" && &w[8..12] == b"auds").unwrap() + 8;
+    nonzero_start[aud_strh_payload + 28..aud_strh_payload + 32].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(nonzero_start, Some("avi")).err(), Some(ErrorCode::UnsupportedAudio));
+}
+
+/// Point 5 : la premiere trame MP3 fait foi si WAVEFORMATEX diverge ; changement en cours de flux -> erreur.
+#[test]
+fn f6b1_mp3_header_authoritative_and_mid_stream_change_rejected() {
+    // 5a. WAVEFORMATEX declare 44 100 Hz mono, mais les trames MP3 sont 48 000 Hz stereo.
+    let chunks: Vec<Vec<u8>> = (0..10).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 1,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 44_100,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    let mut session = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("ouverture divergence WAVEFORMATEX");
+    assert_eq!(session.sample_rate(), 48_000, "la frequence de la trame MP3 doit faire foi");
+    assert_eq!(session.channels(), 2, "les canaux de la trame MP3 doivent faire foi");
+    let (frames, _, _) = drain_all(&mut session);
+    assert_eq!(frames, 10 * 1152);
+    assert_eq!(session.position_us(), (10i64 * 1152 * 1_000_000) / 48_000);
+
+    // 5b. Changement de frequence en cours de flux (48 kHz -> 44.1 kHz) -> CorruptMedia.
+    let mut sr_change: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    sr_change.extend((0..5).map(|_| make_mp3_frame_custom(9, 0, false)));
+    let avi_sr = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &sr_change,
+        with_idx1: true,
+    });
+    let mut s_sr = AudioDecoderSession::open_bytes(avi_sr, Some("avi")).expect("ouverture avant changement sr");
+    let mut buf = Vec::new();
+    let mut err = None;
+    loop {
+        match s_sr.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "changement de frequence en cours de flux doit echouer");
+
+    // 5c. Changement de canaux en cours de flux (stereo -> mono) -> CorruptMedia.
+    let mut ch_change: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    ch_change.extend((0..5).map(|_| make_mp3_frame_custom(9, 1, true)));
+    let avi_ch = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &ch_change,
+        with_idx1: true,
+    });
+    let mut s_ch = AudioDecoderSession::open_bytes(avi_ch, Some("avi")).expect("ouverture avant changement ch");
+    let mut err = None;
+    loop {
+        match s_ch.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "changement de canaux en cours de flux doit echouer");
+}
+
+/// Point 6 : trame finale tronquee a EOF reel -> fin propre ; trame tronquee ou corrompue au milieu -> CorruptMedia.
+#[test]
+fn f6b1_truncated_final_frame_eof_vs_mid_stream_corruption() {
+    // 6a. 6 trames valides + 7e trame tronquee en toute fin de fichier (EOF reel) -> fin propre.
+    let mut eof_trunc: Vec<Vec<u8>> = (0..6).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    let mut partial = make_mp3_frame_48k_stereo(9);
+    partial.truncate(100);
+    eof_trunc.push(partial);
+    let avi_eof = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &eof_trunc,
+        with_idx1: true,
+    });
+    let mut s_eof = AudioDecoderSession::open_bytes(avi_eof, Some("avi")).expect("ouverture trame finale tronquee");
+    let (frames, _, _) = drain_all(&mut s_eof);
+    assert_eq!(frames, 6 * 1152);
+
+    // 6b. Trame tronquee AU MILIEU du flux (suivie de trames valides) -> CorruptMedia (jamais fin normale).
+    let mut mid_trunc: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    let mut partial = make_mp3_frame_48k_stereo(9);
+    partial.truncate(100);
+    mid_trunc.push(partial);
+    mid_trunc.extend((0..4).map(|_| make_mp3_frame_48k_stereo(9)));
+    let avi_mid = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &mid_trunc,
+        with_idx1: true,
+    });
+    let mut s_mid = AudioDecoderSession::open_bytes(avi_mid, Some("avi")).expect("ouverture avant troncature milieu");
+    let mut buf = Vec::new();
+    let mut err = None;
+    loop {
+        match s_mid.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "trame tronquee au milieu ne doit pas finir en EOF normal");
+
+    // 6c. Octets corrompus (0xAA) en fin de flux apres 5 trames -> CorruptMedia (jamais EOF normal).
+    let mut mid_garbage: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    mid_garbage.push(vec![0xAA; 512]);
+    let avi_garbage = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &mid_garbage,
+        with_idx1: true,
+    });
+    let mut s_g = AudioDecoderSession::open_bytes(avi_garbage, Some("avi")).expect("ouverture avant corruption");
+    let mut err = None;
+    loop {
+        match s_g.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "octets corrompus ne doivent pas finir en EOF normal");
+}
+
+/// Construit un AVI avec une liste personnalisee de `strl` (Some(fourcc) = strh valide, None = strl sans strh)
+/// et une piste audio MP3 placee a l'indice `audio_slot` (`00wb`, `01wb`, `02wb`...).
+fn build_avi_custom_slots(slots: &[Option<&[u8; 4]>], chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&u32::try_from(slots.len()).unwrap().to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    let mut audio_slot = 0usize;
+
+    for (idx, slot) in slots.iter().enumerate() {
+        match slot {
+            None => {
+                // strl sans strh (ex. JUNK seul).
+                let mut empty_strl = Vec::new();
+                push_chunk(&mut empty_strl, b"JUNK", &[0u8; 8]);
+                hdrl_body.extend_from_slice(&make_list(b"strl", &empty_strl));
+            }
+            Some(b"auds") => {
+                audio_slot = idx;
+                let mut aud_strh = [0u8; 56];
+                aud_strh[0..4].copy_from_slice(b"auds");
+                aud_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+                aud_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+                aud_strh[32..36].copy_from_slice(&u32::try_from(chunks.len()).unwrap().to_le_bytes());
+                let mut aud_strf = [0u8; 30];
+                aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+                aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+                aud_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+                aud_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+                aud_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+                aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+                aud_strf[18..20].copy_from_slice(&1u16.to_le_bytes()); // MPEGLAYER3_ID_MPEG
+                let mut aud_strl = Vec::new();
+                push_chunk(&mut aud_strl, b"strh", &aud_strh);
+                push_chunk(&mut aud_strl, b"strf", &aud_strf);
+                hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+            }
+            Some(fcc) => {
+                let mut strh = [0u8; 56];
+                strh[0..4].copy_from_slice(*fcc);
+                strh[4..8].copy_from_slice(b"XVID");
+                strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+                strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+                let mut strl = Vec::new();
+                push_chunk(&mut strl, b"strh", &strh);
+                if *fcc == b"vids" {
+                    let mut strf = [0u8; 40];
+                    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+                    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+                    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+                    strf[16..20].copy_from_slice(b"XVID");
+                    push_chunk(&mut strl, b"strf", &strf);
+                }
+                hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+            }
+        }
+    }
+
+    let chunk_id = [b'0' + (audio_slot / 10) as u8, b'0' + (audio_slot % 10) as u8, b'w', b'b'];
+    let mut movi_body = Vec::new();
+    for chunk in chunks {
+        push_chunk(&mut movi_body, &chunk_id, chunk);
+    }
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+
+    let mut avi = b"RIFF".to_vec();
+    avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+    avi.extend_from_slice(&riff_payload);
+    avi
+}
+
+/// Point 7 : numerotation des pistes `00wb` (piste 0), `02wb` (piste 2) et `strl` sans `strh`.
+#[test]
+fn f6b1_track_numbering_00wb_02wb_and_strl_without_strh() {
+    let chunks: Vec<Vec<u8>> = (0..4).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+
+    // Audio en piste 0 (`00wb`) -> track_id == 1.
+    let avi_00 = build_avi_custom_slots(&[Some(b"auds")], &chunks);
+    let mut s0 = AudioDecoderSession::open_bytes(avi_00, Some("avi")).expect("ouverture 00wb");
+    assert_eq!(s0.track_id(), 1);
+    assert_eq!(drain_all(&mut s0).0, 4 * 1152);
+
+    // Audio en piste 2 (`02wb`) -> track_id == 3.
+    let avi_02 = build_avi_custom_slots(&[Some(b"vids"), Some(b"txts"), Some(b"auds")], &chunks);
+    let mut s2 = AudioDecoderSession::open_bytes(avi_02, Some("avi")).expect("ouverture 02wb");
+    assert_eq!(s2.track_id(), 3);
+    assert_eq!(drain_all(&mut s2).0, 4 * 1152);
+
+    // strl #0 sans strh, audio en strl #1 (`01wb`) -> track_id == 2.
+    let avi_no_strh = build_avi_custom_slots(&[None, Some(b"auds")], &chunks);
+    let mut s1 = AudioDecoderSession::open_bytes(avi_no_strh, Some("avi")).expect("ouverture apres strl sans strh");
+    assert_eq!(s1.track_id(), 2);
+    assert_eq!(drain_all(&mut s1).0, 4 * 1152);
+}
+
+/// Point 9 : test de derive d'horodatage sur 90 minutes (5 400 s) sans gros fichier.
+#[test]
+fn f6b1_no_timestamp_drift_over_90_minutes() {
+    use symphonia::core::units::{TimeBase, Timestamp};
+
+    const DURATION_SECS: u64 = 5_400; // 90 minutes
+
+    for &(sample_rate, samples_per_frame) in &[(48_000u32, 1152u64), (44_100u32, 1152u64), (32_000u32, 1152u64)] {
+        let tb = TimeBase::try_from_recip(sample_rate).expect("timebase");
+        let target_samples = DURATION_SECS * u64::from(sample_rate);
+        let frames_count = target_samples.div_ceil(samples_per_frame);
+
+        // Accumulation exacte en echantillons (comme AviAudioReader::current_sample).
+        let mut current_sample = 0u64;
+        for _ in 0..frames_count {
+            current_sample = current_sample.checked_add(samples_per_frame).expect("no overflow");
+        }
+        assert_eq!(current_sample, frames_count * samples_per_frame);
+
+        let ts = Timestamp::try_from(current_sample).expect("timestamp");
+        let symphonia_time = tb.calc_time(ts).expect("calc_time");
+        let symphonia_us = (symphonia_time.as_nanos() + 500) / 1_000;
+
+        // Formule d'AudioDecoderSession::position_us().
+        let session_us = (i128::from(current_sample) * 1_000_000) / i128::from(sample_rate);
+        // Valeur exacte attendue (arrondie a la microseconde).
+        let exact_us = (i128::from(current_sample) * 1_000_000 + i128::from(sample_rate) / 2) / i128::from(sample_rate);
+
+        assert!(
+            (symphonia_us - exact_us).abs() <= 1,
+            "derive TimeBase a 90 min ({sample_rate} Hz) : symphonia={symphonia_us} vs exact={exact_us}"
+        );
+        assert!(
+            (session_us - exact_us).abs() <= 1,
+            "derive position_us a 90 min ({sample_rate} Hz) : session={session_us} vs exact={exact_us}"
+        );
+
+        // Verification inverse (SeekTo::Time -> echantillon cible a 90 min).
+        let roundtrip_samples = (symphonia_time.as_nanos() * i128::from(sample_rate) + 500_000_000) / 1_000_000_000;
+        assert_eq!(
+            u64::try_from(roundtrip_samples).unwrap(),
+            current_sample,
+            "aller-retour seek a 90 min ({sample_rate} Hz)"
+        );
+    }
 }
