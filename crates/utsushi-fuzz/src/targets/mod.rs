@@ -642,6 +642,12 @@ mod tests {
         for active in ["srt", "pgs"] {
             let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
             assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+            let seeds = (target.seeds)();
+            assert!(seeds.len() >= 6, "{active} doit exposer au moins 6 graines");
+            for (idx, seed) in seeds.iter().enumerate() {
+                assert!(!seed.is_empty(), "{active} : graine #{idx} vide");
+                assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
+            }
         }
         for skeleton in ["webvtt", "ass", "tx3g", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
