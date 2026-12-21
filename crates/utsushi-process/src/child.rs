@@ -1032,15 +1032,19 @@ where
     Ok(IoChannels { events, inbox_overflow, outbox })
 }
 
-/// Vide `events` avant d'appeler `lost()` sur deconnexion d'ecriture pour conserver une cause annoncee
-/// (`Reported`) ou une trame invalide (`Ipc`). `wait == None` ne fait que `try_recv` (variante `nowait`).
+/// Vide au plus `INBOX_LEN` evenements de `events` avant d'appeler `lost()` sur deconnexion d'ecriture
+/// pour conserver une cause annoncee (`Reported`) ou une trame invalide (`Ipc`). `wait == None` ne fait
+/// que `try_recv` (variante `nowait`) ; `wait == Some(_)` verifie aussi l'echeance a chaque tour.
 fn drain_pending_failure(
     events: &Receiver<ReaderEvent>,
     inbox_overflow: &AtomicBool,
     wait: Option<Duration>,
 ) -> Option<Failure> {
     let deadline = wait.map(|d| Instant::now() + d);
-    loop {
+    for _ in 0..INBOX_LEN {
+        if deadline.is_some_and(|until| Instant::now() >= until) {
+            break;
+        }
         let next = match deadline {
             None => events.try_recv().ok(),
             Some(until) => match events.try_recv() {
@@ -1072,6 +1076,7 @@ fn drain_pending_failure(
             }
         }
     }
+    inbox_overflow.load(Ordering::Acquire).then_some(Failure::Ipc(IpcError::ReceiveQueueFull))
 }
 
 fn read_loop(pipe: File, events: SyncSender<ReaderEvent>, overflow: Arc<AtomicBool>) {
@@ -1432,5 +1437,81 @@ mod supervision_tests {
         assert_eq!(err, SpawnError::LaunchFailed { stage: LaunchStage::Threads, code: Some(8) });
         assert!(launch::wait_exited(&process, 0), "le processus fils doit etre tue en cas d'echec du 2e fil");
         reader_handle.expect("fil lecteur demarre").join().expect("le fil lecteur doit se terminer proprement");
+    }
+
+    // Constat T2 : drainage borne a INBOX_LEN et echeance verifiee a chaque tour sur flux continu.
+    #[test]
+    fn given_continuous_event_stream_when_draining_pending_failure_then_stops_at_inbox_cap_and_deadline() {
+        let overflow = AtomicBool::new(false);
+
+        // 1. Mode nowait : s'arrete au plafond INBOX_LEN sans consommer au-dela.
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN + 2);
+        for _ in 0..INBOX_LEN {
+            events_tx.send(ReaderEvent::Message(Message::Hello { role: Role::Decode }, Instant::now())).unwrap();
+        }
+        events_tx.send(ReaderEvent::Message(Message::Error { code: ErrorCode::CorruptMedia }, Instant::now())).unwrap();
+        assert_eq!(
+            drain_pending_failure(&events_rx, &overflow, None),
+            None,
+            "nowait doit s'arreter au plafond INBOX_LEN"
+        );
+        assert!(events_rx.try_recv().is_ok(), "l'evenement au-dela de INBOX_LEN doit rester dans la file");
+        drop(events_tx);
+
+        // 2. Mode bloquant : s'arrete au plafond INBOX_LEN sans attendre l'echeance.
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN + 2);
+        for _ in 0..INBOX_LEN {
+            events_tx.send(ReaderEvent::Message(Message::Hello { role: Role::Decode }, Instant::now())).unwrap();
+        }
+        events_tx.send(ReaderEvent::Message(Message::Error { code: ErrorCode::CorruptMedia }, Instant::now())).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            drain_pending_failure(&events_rx, &overflow, Some(Duration::from_millis(500))),
+            None,
+            "le drainage bloquant doit s'arreter au plafond INBOX_LEN"
+        );
+        assert!(started.elapsed() < Duration::from_millis(200), "le drainage borne ne doit pas attendre l'echeance");
+        assert!(events_rx.try_recv().is_ok(), "l'evenement au-dela de INBOX_LEN doit rester dans la file");
+        drop(events_tx);
+
+        // 3. Mode bloquant : echeance deja atteinte verifiee a chaque tour meme sur file non vide.
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        events_tx.send(ReaderEvent::Message(Message::Error { code: ErrorCode::CorruptMedia }, Instant::now())).unwrap();
+        assert_eq!(
+            drain_pending_failure(&events_rx, &overflow, Some(Duration::ZERO)),
+            None,
+            "l'echeance doit etre verifiee a chaque tour meme si la file n'est pas vide"
+        );
+        assert!(events_rx.try_recv().is_ok(), "aucun evenement ne doit etre consomme apres l'echeance");
+        drop(events_tx);
+    }
+
+    // Constat T2 : file vide -> None sans bloquer en nowait, deconnexion et echeance bornee en bloquant.
+    #[test]
+    fn given_empty_event_queue_when_draining_pending_failure_then_returns_none_with_bounded_wait() {
+        let overflow = AtomicBool::new(false);
+
+        // 1. Mode nowait sur file vide connectee : retourne None immediatement.
+        let (_events_tx, events_rx) = mpsc::sync_channel::<ReaderEvent>(INBOX_LEN);
+        let started = Instant::now();
+        assert_eq!(drain_pending_failure(&events_rx, &overflow, None), None);
+        assert!(started.elapsed() < Duration::from_millis(100), "nowait sur file vide ne doit pas bloquer");
+
+        // 2. Mode bloquant sur file vide deconnectee : retourne None sans attendre l'echeance.
+        let (events_tx, events_rx) = mpsc::sync_channel::<ReaderEvent>(INBOX_LEN);
+        drop(events_tx);
+        let started = Instant::now();
+        assert_eq!(drain_pending_failure(&events_rx, &overflow, Some(Duration::from_millis(500))), None);
+        assert!(started.elapsed() < Duration::from_millis(100), "une file deconnectee ne doit pas attendre l'echeance");
+
+        // 3. Mode bloquant sur file vide connectee : attend jusqu'a l'echeance bornee puis retourne None.
+        let (_events_tx, events_rx) = mpsc::sync_channel::<ReaderEvent>(INBOX_LEN);
+        let started = Instant::now();
+        assert_eq!(drain_pending_failure(&events_rx, &overflow, Some(Duration::from_millis(40))), None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(250),
+            "attente bornee attendue autour de 40 ms, mesure {elapsed:?}"
+        );
     }
 }
