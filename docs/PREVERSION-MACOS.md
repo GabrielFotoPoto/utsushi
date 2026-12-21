@@ -31,6 +31,7 @@ Ne desactivez pas Gatekeeper pour tout le Mac.
 
 - Video, decodee par macOS : H.264 dans des MP4, MOV, MKV et AVI ; HEVC dans des MOV et MKV (un MP4 en HEVC est refuse avec un message).
 - Son : AAC (decode par macOS), AC-3, MP3, FLAC, Vorbis et PCM. Une piste non prise en charge donne un avis, la video continue.
+- Le son des fichiers AVI n'est pas lu : la video se joue sans son, avec un avis.
 - **Pas encore de sous-titres** sur macOS.
 - L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
 
