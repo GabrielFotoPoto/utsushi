@@ -1419,6 +1419,7 @@ fn parse_track_entry<R: Read + Seek>(
     budget: &mut u32,
 ) -> Result<ParsedEntry, DemuxError> {
     let mut track_number: Option<u64> = None;
+    let mut duplicate_track_number = false;
     let mut track_type: Option<u64> = None;
     let mut codec_id: Option<Vec<u8>> = None;
     let mut codec_private: Vec<u8> = Vec::new();
@@ -1449,6 +1450,9 @@ fn parse_track_entry<R: Read + Seek>(
                 let n = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
                 if n == 0 {
                     return Err(DemuxError::MalformedData);
+                }
+                if track_number.is_some() {
+                    duplicate_track_number = true;
                 }
                 track_number = Some(n);
             }
@@ -1493,9 +1497,10 @@ fn parse_track_entry<R: Read + Seek>(
                 height = h;
             }
             ID_CONTENT_ENCODINGS => {
-                // Deux `ContentEncodings` dans une même piste : ambigu, donc non pris en charge.
+                // Deux `ContentEncodings` dans une même piste : ambigu, donc non pris en charge,
+                // sans écraser une première erreur de plafond (`HeaderStripTooLarge`).
                 if std::mem::replace(&mut seen_encodings, true) {
-                    has_encoding_error = Some(DemuxError::UnsupportedEncoding);
+                    has_encoding_error.get_or_insert(DemuxError::UnsupportedEncoding);
                 } else {
                     match parse_content_encodings(cursor, elem_end, budget) {
                         Ok(strip) => header_strip = strip,
@@ -1534,6 +1539,7 @@ fn parse_track_entry<R: Read + Seek>(
     }
     if track_type == Some(TRACK_TYPE_SUBTITLE) {
         let compression = match (has_encoding_error, header_strip.is_empty()) {
+            (Some(DemuxError::HeaderStripTooLarge), _) => SubtitleCompression::HeaderStripTooLarge,
             (Some(_), _) => SubtitleCompression::Unsupported,
             (None, true) => SubtitleCompression::None,
             (None, false) => SubtitleCompression::HeaderStrip(header_strip),
@@ -1543,8 +1549,8 @@ fn parse_track_entry<R: Read + Seek>(
             codec: track_info.codec,
             codec_private,
             compression,
-            // Hors `u32`, le numéro ne peut pas être le `track_id` du contrat : la piste n'est pas désignable.
-            ambiguous: u32::try_from(num).is_err(),
+            // Hors `u32` ou `TrackNumber` en double dans la même `TrackEntry` : la piste n'est pas désignable.
+            ambiguous: u32::try_from(num).is_err() || duplicate_track_number,
             info: track_info.clone(),
         };
         return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: Some(subtitle) });

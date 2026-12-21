@@ -251,6 +251,17 @@ fn st8_3_given_plus_de_50_000_echantillons_when_lue_then_plafond() {
 }
 
 #[test]
+fn st8_3_given_mp4_complet_50_001_echantillons_when_read_text_samples_then_rejet_amont_max_text_samples() {
+    // MP4 coherent en tout point (mdat de 100 002 octets <= 8 Mio, stts/stsc/stco valides, duree 50 001 s <= 7 j)
+    // sauf le nombre d'echantillons qui depasse MAX_TEXT_SAMPLES (50 000).
+    let mut sub = tx3g_trak(vec![(1000, vec![0u8; 50_001 * 2])]);
+    sub.stsz_size = Some(2);
+    sub.stsz_count = Some(50_001);
+    sub.stts_count = Some(50_001);
+    assert_eq!(read_text_samples(Cursor::new(build_mp4(&[sub], &[])), 1), Err(DemuxError::IndexTooLarge));
+}
+
+#[test]
 fn st8_3_given_stco_hors_du_fichier_when_lue_then_refus_type() {
     let mut sub = tx3g_trak(three_samples());
     sub.chunk_offset = Some(4_000_000_000);
