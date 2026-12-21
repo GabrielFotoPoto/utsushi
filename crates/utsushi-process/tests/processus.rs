@@ -280,18 +280,28 @@ fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible()
     expect_message(&mut healthy, Kind::Hello);
 }
 
-// C44 (ancien fils) : un fils d'une version antérieure peut quitter après lecture du Hello v3 sans rien écrire
-// sur sa sortie ; le principal voit une fin de flux en attente de Hello et doit remonter une incompatibilité.
+// C44 (ancien fils) : un fils qui quitte après lecture du Hello sans rien écrire :
+// - code 1 (indice historique d'un ancien fils décodeur) -> incompatible ;
+// - code 3 (refus de confinement ou tube hérité invalide) -> Exited(3), arrêt inattendu.
 #[test]
 fn a_child_that_exits_without_replying_to_hello_is_reported_as_incompatible() {
-    for (peer, role_arg) in [(Peer::Analyze, "analyze"), (Peer::Decode, "decode")] {
-        let mut child = spawn("exit-on-hello", &["--role", role_arg], peer, Timeouts::default());
-        let pid = child.pid();
-        let (_, failure) = collect_until_failed(&mut child, long_wait());
-        assert!(failure.is_incompatible(), "{peer:?} : {failure:?} devrait être incompatible");
-        assert!(failure.user_message().contains("incompatible"), "{}", failure.user_message());
-        assert!(process_gone(pid), "le fils {peer:?} est encore vivant");
-    }
+    // Code 1 (decode) : reste classé incompatible (C44).
+    let mut decode_child = spawn("exit-on-hello", &["--role", "decode"], Peer::Decode, Timeouts::default());
+    let decode_pid = decode_child.pid();
+    let (_, decode_failure) = collect_until_failed(&mut decode_child, long_wait());
+    assert!(decode_failure.is_incompatible(), "Peer::Decode : {decode_failure:?} devrait être incompatible");
+    assert!(decode_failure.user_message().contains("incompatible"), "{}", decode_failure.user_message());
+    assert!(process_gone(decode_pid), "le fils Peer::Decode est encore vivant");
+
+    // Code 3 (analyze) : ne doit plus être classé incompatible -> Exited(3) et message d'arrêt inattendu.
+    let mut analyze_child = spawn("exit-on-hello", &["--role", "analyze"], Peer::Analyze, Timeouts::default());
+    let analyze_pid = analyze_child.pid();
+    let (_, analyze_failure) = collect_until_failed(&mut analyze_child, long_wait());
+    assert_eq!(analyze_failure, Failure::Exited(3), "Peer::Analyze code 3 doit rendre Exited(3)");
+    assert!(!analyze_failure.is_incompatible(), "Peer::Analyze code 3 ne doit pas être classé incompatible");
+    assert!(analyze_failure.user_message().contains("inattendue"), "{}", analyze_failure.user_message());
+    assert!(process_gone(analyze_pid), "le fils Peer::Analyze est encore vivant");
+
     let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
     expect_message(&mut healthy, Kind::Hello);
 }
