@@ -986,15 +986,24 @@ impl App {
     /// Reprend où l'utilisateur s'était arrêté, dès que plus rien ne s'y oppose.
     fn resume_playback(&self) {
         let Some(target) = self.file.borrow().as_ref().and_then(|file| file.resume_at) else { return };
+        // La reprise a pu être coupée, ou le dossier exclu, pendant que les préférences la retardaient.
+        let duration_us = self.model.borrow().duration_us();
+        if self.shown_path().is_none_or(|path| self.storage.resume_target(&path, duration_us).is_none()) {
+            return self.forget_resume();
+        }
         let effects = self.model.borrow_mut().seek_absolute(target);
         if effects.is_empty() {
             return;
         }
+        self.forget_resume();
+        self.main.set_notice_resume(format_time(target).into());
+        self.apply(effects);
+    }
+
+    fn forget_resume(&self) {
         if let Some(file) = self.file.borrow_mut().as_mut() {
             file.resume_at = None;
         }
-        self.main.set_notice_resume(format_time(target).into());
-        self.apply(effects);
     }
 
     /// Une image du fichier ouvert est à l'écran ; la première fois, il entre dans les récents.

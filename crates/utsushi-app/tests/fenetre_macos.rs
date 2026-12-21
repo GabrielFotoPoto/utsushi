@@ -413,6 +413,17 @@ mod scenario {
             self.expect("⎋", |model| !model.preferences_open()).await;
             self.until_model("reprise retardée", |model| model.position_us() >= 9_000_000).await;
 
+            // Coupée pendant ce temps, elle ne s'applique plus.
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            self.app.open_path(long.clone());
+            self.expect("⌘,", Model::preferences_open).await;
+            self.until_model("ouverture sous le panneau", Model::has_video).await;
+            self.main().invoke_pref_set("resume".into(), 0);
+            self.expect("⎋", |model| !model.preferences_open()).await;
+            pause(500).await;
+            assert!(self.app.model().position_us() < 9_000_000, "la reprise est coupée");
+            self.main().invoke_pref_set("resume".into(), 1);
+
             // Effacer vaut pour le fichier ouvert : le quitter ne réécrit rien.
             self.main().invoke_clear_resume();
             self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
