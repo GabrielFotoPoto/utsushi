@@ -1039,9 +1039,21 @@ fn given_flux_pgs_depassant_64_mio_cumules_malgre_drain_cues_then_ecarte_avant_a
         );
     }
 
+    // Chaque cue emise fait 2000*1000 pixels (index 1) + palette compactee de 2 entrees (2 * 4 = 8 octets)
+    // = 2 000 008 octets. En phase 1, PgsDecoder projette 2 000 000 + 256 * 4 = 2 001 024 octets avant compactage :
+    // 33 cues sont emises (32 * 2 000 008 + 2 001 024 = 66 001 280 <= 64 Mio ; la 34e projetterait 68 001 288 > 64 Mio)
+    // et 40 - 33 = 7 display sets sont ecartes pour budget.
+    let bytes_per_cue = usize::from(w) * usize::from(h) + 2 * 4;
+    let expected_cues = 33usize;
+
     assert!(dec.is_partially_read(), "depassement de 64 Mio cumules doit marquer la piste partiellement lue");
-    assert!(dec.budget_discarded_display_sets() > 0, "les display sets excedentaires doivent etre ecartes pour budget");
-    assert!(total_drained_cues > 0 && total_drained_cues < 40, "certaines cues acceptees, surplus ecarte");
-    assert!(total_drained_bytes <= MAX_TOTAL_EMITTED_BYTES);
-    assert_eq!(dec.total_emitted_bytes(), total_drained_bytes);
+    assert_eq!(
+        dec.budget_discarded_display_sets(),
+        (40 - expected_cues) as u64,
+        "exactement 7 display sets excedentaires doivent etre ecartes pour budget"
+    );
+    assert_eq!(total_drained_cues, expected_cues, "exactement 33 cues doivent etre emises sous le plafond de 64 Mio");
+    assert_eq!(total_drained_bytes, expected_cues * bytes_per_cue);
+    assert_eq!(dec.total_emitted_bytes(), expected_cues * bytes_per_cue);
+    assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
 }
