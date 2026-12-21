@@ -119,8 +119,17 @@ fn with_app(run: impl FnOnce(&Rc<App>)) {
 /// Lance le lecteur ; revient quand sa fenêtre se ferme.
 pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
-    let children = exe.parent().map(Path::to_owned).unwrap_or_default();
-    launch(Launch { command, children, is_background: false, on_ready: None })
+    launch(Launch { command, children: children_of(&exe), is_background: false, on_ready: None })
+}
+
+/// Où sont les fils du lecteur `exe` : à côté de lui, ou dans `Contents/Helpers` du paquet. Dans `Contents/MacOS`, macOS
+/// prend un fils pour l'application entière et veut lire tout le paquet, ce que leur confinement refuse.
+fn children_of(exe: &Path) -> PathBuf {
+    let folder = exe.parent().unwrap_or(Path::new(""));
+    match folder.parent() {
+        Some(contents) if folder.ends_with("Contents/MacOS") => contents.join("Helpers"),
+        _ => folder.to_owned(),
+    }
 }
 
 pub fn launch(launch: Launch) -> Result<(), StartError> {
@@ -1332,4 +1341,16 @@ fn is_scroll_natural(mtm: MainThreadMarker) -> bool {
 
 fn is_scroll(event: &objc2_app_kit::NSEvent) -> bool {
     event.r#type() == objc2_app_kit::NSEventType::ScrollWheel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn les_fils_sont_a_cote_du_lecteur_ou_dans_le_paquet() {
+        assert_eq!(children_of(Path::new("/DEMO/debug/utsushi")), Path::new("/DEMO/debug"));
+        let packaged = Path::new("/DEMO/Utsushi.app/Contents/MacOS/utsushi");
+        assert_eq!(children_of(packaged), Path::new("/DEMO/Utsushi.app/Contents/Helpers"));
+    }
 }

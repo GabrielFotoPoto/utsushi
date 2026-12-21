@@ -251,7 +251,7 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5). Découpé en M.5a (démultiplexage, **fait**, détail sous le tableau), M.5b (transport des paquets et des images, **fait**, voir `docs/PROCESSUS.md`) et M.5c (décodeur, **fait**, voir `docs/DECODAGE.md`) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal (**fait**, voir `docs/RENDU.md`) | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core`, et `objc2-app-kit` et `objc2-foundation` pour la vue (prévus en M.8) |
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** ; `docs/maquettes/macos/macos-fr.html`, **validée le 2026-12-21**, six choix selon les recommandations | - | aucune |
-| **M.8** Intégration de l'application (M.8a et M.8b **faits**, voir plus bas) | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
+| **M.8** Intégration de l'application (**fait** : M.8a, M.8b et M.8c, voir plus bas) | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
 | **M.9** Données locales | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
 | **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
@@ -322,6 +322,13 @@ Tests : `crates/utsushi-app/tests/moteur_macos.rs` (vrais fils confinés, vrai G
 Écarts : ratio non imposé quand on redimensionne la fenêtre ; position et réglages non gardés avant M.9 ; une seule instance et « Ouvrir avec » du Finder en M.11.
 
 Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au clavier (CM15 et CM16), lancé par `scripts/verify.sh`. **Non vérifié** : barre du plein écran et transition (l'essai le dit quand l'écran est verrouillé) ; souris, pavé tactile, glisser-déposer et menu contextuel ; ⌘E, ⌘M, ⌘H, ⌥← et ⌥→ (chapitres) ; placement de la vidéo, du bandeau et des fenêtres filles à l'œil ; VoiceOver ; vrais films.
+
+**Paquet (M.8c)** : `sh scripts/paquet-macos.sh` construit `target/macos/Utsushi.app` en version livrée, avec l'icône du logo (`assets/macos/icone.svg`), et le signe en ad hoc avec le Hardened Runtime, sans aucun droit accordé (CM23).
+
+- **Les fils sont dans `Contents/Helpers`**, pas à côté du lecteur : dans `Contents/MacOS`, macOS prend un fils pour l'application entière et veut lire le paquet. Le confinement le refuse, et IOSurface plante. L'emplacement règle le problème sans élargir le profil.
+- **Identifiant** : `fr.utsushi.lecteur`, modifiable tant que rien n'est publié ; les données de M.9 en dépendront peut-être.
+- Recette `crates/utsushi-app/tests/paquet_macos.rs`, lancée par `scripts/verify.sh` : le vrai paquet lit une vidéo sans socket réseau et ses fils ne lui survivent pas (CM25 pour `AF_INET` et `AF_INET6`) ; un fils modifié après signature est refusé avec une erreur lisible (CM24).
+- **Non vérifié** : sockets `AF_UNIX` de CM25 ; paquet téléchargé donc mis en quarantaine (M.12) ; version minimale annoncée, macOS 15, jamais essayée ; construction du paquet en CI.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
