@@ -176,18 +176,19 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
     } else if first.contains("-->") {
         (lines[0], 1)
     } else {
-        return ignored_after_counting(SrtError::InvalidCue, &lines[1..], tag_count);
+        return ignored_after_counting(SrtError::InvalidCue, lines, tag_count);
     };
     let text_lines = &lines[text_start..];
+    // Rien n'a encore ete compte dans ce bloc : toutes ses lignes comptent, y compris l'index et le minutage.
     let (start_ms, end_ms) = match parse_timing_line(timing_line) {
         Ok(timing) => timing,
-        Err(error) => return ignored_after_counting(error, text_lines, tag_count),
+        Err(error) => return ignored_after_counting(error, lines, tag_count),
     };
     if end_ms <= start_ms {
-        return ignored_after_counting(SrtError::InvalidTimingOrder, text_lines, tag_count);
+        return ignored_after_counting(SrtError::InvalidTimingOrder, lines, tag_count);
     }
     if end_ms - start_ms > MAX_CUE_DURATION_MS {
-        return ignored_after_counting(SrtError::CueTooLong, text_lines, tag_count);
+        return ignored_after_counting(SrtError::CueTooLong, lines, tag_count);
     }
     let mut cue_lines = Vec::new();
     let mut total_text_bytes = 0usize;
@@ -195,10 +196,14 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
         if raw.len() > MAX_RAW_LINE_BYTES {
             return Err(SrtError::CueTooLarge);
         }
-        let line = match parse_text_line(raw, tag_count) {
+        let mut stop = 0usize;
+        let line = match parse_text_line(raw, tag_count, &mut stop) {
             Ok(line) => line,
             Err(error @ SrtError::TagNestingTooDeep) => {
-                return ignored_after_counting(error, &text_lines[index + 1..], tag_count);
+                // L'analyse s'est arretee au milieu de la ligne : le reste de la ligne et les suivantes comptent.
+                let reste = std::iter::once(&raw[stop..]).chain(text_lines[index + 1..].iter().copied());
+                count_tags(reste, tag_count)?;
+                return Err(error);
             }
             Err(error) => return Err(error),
         };
@@ -224,15 +229,15 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
 /// La cue est ignoree : les balises de ses lignes non analysees sont quand meme comptees, pour que le plafond de
 /// balises reste cumule sur tout le fichier et qu'une cue ignoree n'en remette aucun a zero.
 fn ignored_after_counting(error: SrtError, lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
-    count_tags(lines, tag_count)?;
+    count_tags(lines.iter().copied(), tag_count)?;
     Err(error)
 }
 
 /// Compte au plus large les balises des lignes d'une cue ignoree (meme regle que `parse_text_line` : un `<` suivi
 /// d'un `>` dans la ligne).
-fn count_tags(lines: &[&str], tag_count: &mut usize) -> Result<(), SrtError> {
+fn count_tags<'a>(lines: impl IntoIterator<Item = &'a str>, tag_count: &mut usize) -> Result<(), SrtError> {
     for line in lines {
-        let mut rest = *line;
+        let mut rest = line;
         while let Some(open) = rest.find('<') {
             let after = &rest[open + 1..];
             let Some(close) = after.find('>') else {
@@ -305,7 +310,8 @@ fn parse_timestamp(token: &str) -> Result<u64, SrtError> {
     Ok(total)
 }
 
-fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, SrtError> {
+/// `stop` recoit la position ou l'analyse s'est arretee quand elle renvoie `TagNestingTooDeep`.
+fn parse_text_line(line: &str, tag_count: &mut usize, stop: &mut usize) -> Result<CueLine, SrtError> {
     let mut spans: Vec<CueSpan> = Vec::new();
     let mut style_stack: Vec<StyleTag> = Vec::new();
     let bytes = line.as_bytes();
@@ -347,6 +353,7 @@ fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, SrtErro
                         }
                     } else {
                         if style_stack.len() >= MAX_TAG_DEPTH {
+                            *stop = index;
                             return Err(SrtError::TagNestingTooDeep);
                         }
                         style_stack.push(tag);

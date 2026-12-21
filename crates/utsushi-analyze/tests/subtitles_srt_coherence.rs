@@ -2,7 +2,7 @@
 //! un fichier sans aucune cue valide renvoie la premiere erreur rencontree, et le nombre de cues ignorees
 //! est expose sans changer la signature de `parse_srt`. Donnees fictives ZZ-TEST-*.
 
-use utsushi_analyze::subtitles::srt::{MAX_CUES, SrtError, parse_srt, parse_srt_report};
+use utsushi_analyze::subtitles::srt::{MAX_CUES, MAX_TAGS_PER_FILE, SrtError, parse_srt, parse_srt_report};
 
 fn horodatage(ms: u64) -> String {
     format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000)
@@ -93,4 +93,38 @@ fn given_des_blocs_ignores_au_dela_du_plafond_when_analyse_then_erreur_de_plafon
     srt.push_str(&cue_valide(MAX_CUES as u32, 4_000, "ZZ-TEST-apres"));
     assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
     assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyCues);
+}
+
+#[test]
+fn given_des_blocs_invalides_dont_la_premiere_ligne_porte_des_balises_when_analyse_then_plafond_fatal() {
+    // Un bloc d'une seule ligne de texte (ni index ni minutage) est ignore, mais ses balises doivent compter.
+    let ligne = "<>".repeat(65_000);
+    assert!(ligne.len() < 128 * 1024, "la ligne doit rester sous 128 Kio");
+    let mut srt = String::new();
+    for _ in 0..2 {
+        srt.push_str(&ligne);
+        srt.push_str("\n\n");
+    }
+    srt.push_str(&cue_valide(1, 4_000, "ZZ-TEST-apres"));
+    assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    let balises = 2 * ligne.bytes().filter(|octet| *octet == b'<').count();
+    assert!(balises > MAX_TAGS_PER_FILE, "le test doit depasser le plafond de balises");
+    assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyTags);
+}
+
+#[test]
+fn given_des_cues_trop_imbriquees_dont_le_reste_de_ligne_porte_des_balises_when_analyse_then_plafond_fatal() {
+    // L'analyse s'arrete a la 17e balise ouverte : le reste de la ligne doit quand meme etre compte.
+    let debut = "<b>".repeat(17);
+    let reste = "<>".repeat(60_000);
+    assert!(debut.len() + reste.len() + 8 < 128 * 1024, "la ligne doit rester sous 128 Kio");
+    let mut srt = String::new();
+    for indexe in 0..2u32 {
+        srt.push_str(&format!("{indexe}\n00:00:01,000 --> 00:00:02,000\n{debut}{reste}ZZ-TEST\n\n"));
+    }
+    srt.push_str(&cue_valide(3, 4_000, "ZZ-TEST-apres"));
+    assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    let balises = 2 * reste.bytes().filter(|octet| *octet == b'<').count();
+    assert!(balises > MAX_TAGS_PER_FILE, "le test doit depasser le plafond de balises");
+    assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyTags);
 }
