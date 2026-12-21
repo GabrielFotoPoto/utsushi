@@ -1025,6 +1025,111 @@ msgstr "SRT subtitles (*.srt)"
 msgid "Ouvrir un fichier de sous-titres"
 msgstr "Open a subtitle file"
 
+
+msgid "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+msgstr "Preview on a light image (left) and a dark one (right)."
+
+msgid "Marge"
+msgstr "Margin"
+
+msgid "Couleur du texte"
+msgstr "Text color"
+
+msgid "Fond"
+msgstr "Background"
+
+msgid "Couleur du fond"
+msgstr "Background color"
+
+msgid "Position"
+msgstr "Position"
+
+msgid "Respecter le style du fichier"
+msgstr "Follow the file's own style"
+
+msgid "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+msgstr "Off by default. When on, only the colors, bold, italic and alignment of the file (ASS subtitles) are used."
+
+msgid "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+msgstr "As a percentage of the picture height: the text follows the window and full screen."
+
+msgid "Ne s'applique pas aux sous-titres en image."
+msgstr "Does not apply to picture subtitles."
+
+msgid "Réinitialiser le style"
+msgstr "Reset the style"
+
+msgid "Blanc"
+msgstr "White"
+
+msgid "Jaune"
+msgstr "Yellow"
+
+msgid "Cyan"
+msgstr "Cyan"
+
+msgid "Vert clair"
+msgstr "Light green"
+
+msgid "Aucun"
+msgstr "None"
+
+msgid "Semi-transparent"
+msgstr "Semi-transparent"
+
+msgid "Opaque"
+msgstr "Opaque"
+
+msgid "Noir"
+msgstr "Black"
+
+msgid "Bleu nuit"
+msgstr "Navy"
+
+msgid "Rouge sombre"
+msgstr "Dark red"
+
+msgid "Haut"
+msgstr "Top"
+
+msgid "Bas"
+msgstr "Bottom"
+
+msgid "Langue préférée des sous-titres"
+msgstr "Preferred subtitle language"
+
+msgid "Aucune préférence"
+msgstr "No preference"
+
+msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+msgstr "When a file has a track in this language, it is offered at the top of the Subtitles menu. It is never shown automatically."
+
+msgid "{} %"
+msgstr "{}%"
+
+msgid "{},{} %"
+msgstr "{}.{}%"
+
+msgid "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+msgstr "Contrast on a white background: {}.{} to 1; on black: {}.{} to 1."
+
+msgid "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+msgstr "Not enough contrast (less than 4.5 to 1): choose a more opaque background or another color."
+
+msgid "Bonjour, ceci est un aperçu de vos sous-titres."
+msgstr "Hello, this is a preview of your subtitles."
+
+msgid "Réduire la taille"
+msgstr "Decrease the size"
+
+msgid "Agrandir la taille"
+msgstr "Increase the size"
+
+msgid "Réduire la marge"
+msgstr "Decrease the margin"
+
+msgid "Augmenter la marge"
+msgstr "Increase the margin"
 msgid "Piste de sous-titres non prise en charge"
 msgstr "Subtitle track not supported"
 

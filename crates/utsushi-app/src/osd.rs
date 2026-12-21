@@ -20,7 +20,7 @@ use slint::ComponentHandle;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use utsushi_ui::osd::OsdMessage;
 use utsushi_ui::theme::Theme;
-use utsushi_ui::{OsdWindow, apply_theme_to_osd};
+use utsushi_ui::{OsdWindow, SubtitleStyleView, apply_theme_to_osd};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
@@ -125,6 +125,11 @@ impl Overlay {
     /// Le sous-titre courant (texte brut, jamais interprété), ou rien. Le texte est posé tel quel dans la fenêtre.
     pub fn set_subtitle(&self, text: Option<&str>) {
         self.window.set_subtitle(text.unwrap_or("").into());
+    }
+
+    /// Le style du sous-titre texte (taille, couleurs, fond, position, marge) choisi par l'utilisateur (lot ST.12).
+    pub fn set_subtitle_style(&self, style: SubtitleStyleView) {
+        self.window.set_subtitle_style(style);
     }
 
     /// Place la fenêtre sur `rect` et la montre (sans activation) ou la cache. Vrai si la fenêtre système existe et que
