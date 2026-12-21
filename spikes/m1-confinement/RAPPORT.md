@@ -194,6 +194,14 @@ Aucune nouvelle : `libc` 0.2.191 seulement, déjà dans le `Cargo.lock` de l'esp
 (CoreFoundation, CoreMedia, VideoToolbox, IOSurface, AudioToolbox) sont liés directement, sans crate. Le spike est
 hors espace de travail (`[workspace]` vide).
 
+## Correction constatée en M.3a (2026-12-21)
+
+La sonde d'écriture de la signature du profil ne prouvait rien : elle vise un fichier inexistant, pour lequel
+`sandbox_check` répond toujours « refusé ». Un profil élargi à l'écriture, ou à la lecture d'un dossier précis, aurait
+donc été accepté par ce spike. Les profils eux-mêmes ne sont pas en cause : les accès réels du fils sont refusés
+(CM4). Le code de production (`crates/utsushi-process/src/macos/profile.rs`) sonde des chemins qui existent, avec un
+test par élargissement ; le spike, jetable, n'est pas corrigé.
+
 ## Ce qui n'est PAS vérifié
 
 - Le décodage d'images réelles dans le fils confiné de cette architecture. Seule la création d'une session matérielle

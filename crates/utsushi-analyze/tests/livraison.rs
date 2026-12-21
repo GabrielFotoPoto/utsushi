@@ -61,3 +61,11 @@ fn given_le_manifeste_when_on_lit_le_fils_de_test_mov_then_il_exige_test_child_e
         }
     }
 }
+
+#[test]
+fn given_le_manifeste_when_on_lit_le_faucheur_de_test_macos_then_il_exige_test_child() {
+    let bin = CARGO_TOML.split("[[bin]]").nth(4).expect("une quatrième cible [[bin]] : le faucheur de test macOS");
+    let bin = bin.split("\n[").next().unwrap();
+    assert!(bin.contains("name = \"reaper-test-macos\""), "{bin}");
+    assert!(bin.contains("required-features = [\"test-child\"]"), "{bin}");
+}

@@ -109,14 +109,14 @@ fn build_mvhd(timescale: u32, duration: u32) -> Vec<u8> {
     full_box(b"mvhd", 0, [0, 0, 0], &body)
 }
 
-fn build_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
+pub fn build_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
     let mut body = vec![0u8; 20];
     body[8..12].copy_from_slice(&timescale.to_be_bytes());
     body[12..16].copy_from_slice(&duration.to_be_bytes());
     full_box(b"mdhd", 0, [0, 0, 0], &body)
 }
 
-fn build_hdlr(handler: &[u8; 4]) -> Vec<u8> {
+pub fn build_hdlr(handler: &[u8; 4]) -> Vec<u8> {
     let mut body = vec![0u8; 21];
     body[4..8].copy_from_slice(handler);
     full_box(b"hdlr", 0, [0, 0, 0], &body)

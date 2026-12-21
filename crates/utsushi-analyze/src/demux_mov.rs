@@ -21,7 +21,8 @@ use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
 
 use crate::isobmff::{BoxHeader, Fields, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
-    MAX_BOX_DEPTH, MAX_CODEC_PRIVATE_BYTES, MAX_DEMUX_BOXES, MAX_DEMUX_MOOV_BYTES, MAX_INDEX_ENTRIES, MAX_PACKET_BYTES,
+    MAX_BOX_DEPTH, MAX_CODEC_PRIVATE_BYTES, MAX_DEMUX_BOXES, MAX_DEMUX_MOOV_BYTES, MAX_INDEX_ENTRIES,
+    MAX_LONG_INDEX_ENTRIES, MAX_LONG_MOOV_BYTES, MAX_PACKET_BYTES,
 };
 
 type Result<T> = std::result::Result<T, DemuxError>;
@@ -205,6 +206,26 @@ enum TrackCandidate {
     Other,
 }
 
+/// Ce qui change selon le conteneur : les bornes de l'index et les listes d'édition admises.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    entries: u32,
+    moov: u64,
+    /// Admet les écarts courants d'un MP4 : départ retardé (entrées vides avant l'unique entrée de la liste d'édition),
+    /// image de taille nulle qui prolonge la précédente, `udta` terminé par des zéros.
+    mp4: bool,
+}
+
+impl Limits {
+    const MOV: Limits = Limits { entries: MAX_INDEX_ENTRIES, moov: MAX_DEMUX_MOOV_BYTES, mp4: false };
+    /// Un MP4 est souvent un film entier.
+    const MP4: Limits = Limits { entries: MAX_LONG_INDEX_ENTRIES, moov: MAX_LONG_MOOV_BYTES, mp4: true };
+
+    fn moov_bytes(self) -> usize {
+        usize::try_from(self.moov).unwrap_or(usize::MAX)
+    }
+}
+
 /// Démultiplexeur MOV borné (ISO BMFF, H.264 et HEVC).
 pub struct MovDemuxer<R> {
     reader: R,
@@ -217,12 +238,22 @@ pub struct MovDemuxer<R> {
 
 impl<R: Read + Seek> MovDemuxer<R> {
     /// Ouvre un fichier MOV/ISO BMFF et construit l'index borné de la première piste vidéo H.264/HEVC.
-    pub fn open(mut reader: R) -> Result<Self> {
+    pub fn open(reader: R) -> Result<Self> {
+        Self::open_with(reader, Limits::MOV)
+    }
+
+    /// Comme [`MovDemuxer::open`] pour un MP4, qui a la même structure : les bornes de l'index sont plus larges, et un départ
+    /// retardé est admis.
+    pub fn open_mp4(reader: R) -> Result<Self> {
+        Self::open_with(reader, Limits::MP4)
+    }
+
+    fn open_with(mut reader: R, limits: Limits) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0)).map_err(|e| DemuxError::Io(e.kind()))?;
         if file_len < 8 {
             return Err(DemuxError::Truncated);
         }
-        let mut parser = Parser { reader, file_len, boxes: 0, mdat_ranges: Vec::new() };
+        let mut parser = Parser { reader, file_len, limits, movie_timescale: None, boxes: 0, mdat_ranges: Vec::new() };
         let (track, samples) = parser.parse_file()?;
         Ok(Self { reader: parser.reader, file_len, track, samples, cursor: 0, discontinuity: false })
     }
@@ -256,13 +287,14 @@ impl<R: Read + Seek> MovDemuxer<R> {
 
     /// Lit le paquet vidéo suivant dans l'ordre de décodage (DTS). Renvoie `Ok(None)` à la fin du flux (`Eos`).
     pub fn next_packet(&mut self) -> Result<Option<DemuxPacket>> {
+        // Taille nulle (MP4) : l'image précédente reste affichée.
+        while self.samples.get(self.cursor).is_some_and(|sample| sample.size == 0) {
+            self.cursor = self.cursor.saturating_add(1);
+        }
         let Some(&entry) = self.samples.get(self.cursor) else {
             return Ok(None);
         };
         let size = usize::try_from(entry.size).map_err(|_| DemuxError::PacketTooLarge)?;
-        if size == 0 {
-            return Err(DemuxError::InvalidBoxSize);
-        }
         if size > MAX_PACKET_BYTES {
             return Err(DemuxError::PacketTooLarge);
         }
@@ -288,9 +320,21 @@ impl<R: Read + Seek> MovDemuxer<R> {
     }
 }
 
+/// Début de la piste dans le film.
+#[derive(Debug, Clone, Copy, Default)]
+struct Edit {
+    /// Première position affichée, en ticks de la piste.
+    media_time: i64,
+    /// Attente avant elle, en ticks du film.
+    delay: u64,
+}
+
 struct Parser<R> {
     reader: R,
     file_len: u64,
+    limits: Limits,
+    /// Échelle de temps du film (`mvhd`), celle des durées de la liste d'édition.
+    movie_timescale: Option<u32>,
     boxes: u32,
     mdat_ranges: Vec<(u64, u64)>,
 }
@@ -382,7 +426,7 @@ impl<R: Read + Seek> Parser<R> {
                     if moov.is_some() {
                         return Err(DemuxError::DuplicateBox);
                     }
-                    if header.payload_len() > MAX_DEMUX_MOOV_BYTES {
+                    if header.payload_len() > self.limits.moov {
                         return Err(DemuxError::MoovTooLarge);
                     }
                     moov = Some(header);
@@ -401,16 +445,19 @@ impl<R: Read + Seek> Parser<R> {
 
     /// Vérifie de manière itérative qu'aucune boîte conteneur dans `moov` ne dépasse `MAX_BOX_DEPTH` (32).
     fn check_container_depth(&mut self, root: &BoxHeader) -> Result<()> {
-        let mut stack: Vec<(u64, u64, usize)> = Vec::with_capacity(MAX_BOX_DEPTH);
-        stack.push((root.payload_start, root.end, 1));
-        while let Some((mut pos, end, depth)) = stack.pop() {
-            while let Some(child) = self.next_box(&mut pos, end)? {
+        let mut stack: Vec<(u64, u64, usize, bool)> = Vec::with_capacity(MAX_BOX_DEPTH);
+        stack.push((root.payload_start, root.end, 1, false));
+        while let Some((mut pos, end, depth, zero_ended)) = stack.pop() {
+            while !(zero_ended && end.saturating_sub(pos) < 8)
+                && let Some(child) = self.next_box(&mut pos, end)?
+            {
                 if is_container_box(&child.kind) {
                     let next_depth = depth.saturating_add(1);
                     if next_depth > MAX_BOX_DEPTH {
                         return Err(DemuxError::NestingTooDeep);
                     }
-                    stack.push((child.payload_start, child.end, next_depth));
+                    let zero_ended = self.limits.mp4 && child.kind == *b"udta";
+                    stack.push((child.payload_start, child.end, next_depth, zero_ended));
                 }
             }
         }
@@ -476,6 +523,7 @@ impl<R: Read + Seek> Parser<R> {
         if timescale == 0 {
             return Err(DemuxError::ZeroTimescale);
         }
+        self.movie_timescale = Some(timescale);
         Ok(())
     }
 
@@ -484,13 +532,17 @@ impl<R: Read + Seek> Parser<R> {
         let mut seen_mdia = false;
         let mut seen_edts = false;
         let mut mdia: Option<BoxHeader> = None;
-        let mut edts_media_time: i64 = 0;
+        let mut edit = Ok(Edit::default());
 
         while let Some(child) = self.next_box(&mut pos, trak.end)? {
             match &child.kind {
                 b"edts" => {
                     only_once(&mut seen_edts)?;
-                    edts_media_time = self.parse_edts(&child)?;
+                    edit = match self.parse_edts(&child) {
+                        // Refusé plus loin, et seulement si la piste est la vidéo.
+                        Err(DemuxError::UnsupportedEditList) if self.limits.mp4 => Err(DemuxError::UnsupportedEditList),
+                        edit => Ok(edit?),
+                    };
                 }
                 b"mdia" => {
                     only_once(&mut seen_mdia)?;
@@ -503,61 +555,85 @@ impl<R: Read + Seek> Parser<R> {
         let Some(mdia) = mdia else {
             return Ok(TrackCandidate::Other);
         };
-        self.parse_mdia(&mdia, edts_media_time)
+        self.parse_mdia(&mdia, edit)
     }
 
     /// Parse `edts` / `elst` : accepte uniquement l'absence d'entrée ou un décalage initial unique
-    /// (1 entrée, vitesse normale 1.0, `media_time >= 0`). Tout autre cas est refusé avec `UnsupportedEditList`.
-    fn parse_edts(&mut self, edts: &BoxHeader) -> Result<i64> {
+    /// (1 entrée, vitesse normale 1.0, `media_time >= 0`), précédé d'entrées vides si [`Limits::mp4`]. Tout autre
+    /// cas est refusé avec `UnsupportedEditList`.
+    fn parse_edts(&mut self, edts: &BoxHeader) -> Result<Edit> {
         let mut pos = edts.payload_start;
         let mut seen_elst = false;
-        let mut offset = 0i64;
+        let mut edit = Edit::default();
 
         while let Some(child) = self.next_box(&mut pos, edts.end)? {
             if child.kind == *b"elst" {
                 only_once(&mut seen_elst)?;
-                offset = self.parse_elst(&child)?;
+                edit = self.parse_elst(&child)?;
             }
         }
-        Ok(offset)
+        Ok(edit)
     }
 
-    fn parse_elst(&mut self, elst: &BoxHeader) -> Result<i64> {
+    /// Position du média affichée à l'instant 0, en ticks de la piste (négative si le départ est retardé).
+    fn start_ticks(&self, edit: Edit, timescale: u32) -> Result<i64> {
+        if edit.delay == 0 {
+            return Ok(edit.media_time);
+        }
+        let movie = i128::from(self.movie_timescale.ok_or(DemuxError::UnsupportedEditList)?);
+        let delay = i128::from(edit.delay)
+            .checked_mul(i128::from(timescale))
+            .and_then(|ticks| ticks.checked_div(movie))
+            .and_then(|ticks| i64::try_from(ticks).ok())
+            .ok_or(DemuxError::TimestampOutOfRange)?;
+        edit.media_time.checked_sub(delay).ok_or(DemuxError::TimestampOutOfRange)
+    }
+
+    fn parse_elst(&mut self, elst: &BoxHeader) -> Result<Edit> {
         let raw = self.read_box_bytes(elst, 1024, DemuxError::UnsupportedEditList)?;
         let mut f = Fields(&raw);
         let version = f.u8().ok_or(DemuxError::BoxTooShort)?;
         f.skip(3).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
         if count == 0 {
-            return Ok(0);
+            return Ok(Edit::default());
         }
-        if count > 1 {
+        if count > 1 && !self.limits.mp4 {
             return Err(DemuxError::UnsupportedEditList);
         }
-        let (media_time, rate_int, rate_frac) = match version {
-            0 => {
-                let _seg_duration = f.u32().ok_or(DemuxError::BoxTooShort)?;
-                let mt = i64::from(f.i32().ok_or(DemuxError::BoxTooShort)?);
-                let ri = f.i16().ok_or(DemuxError::BoxTooShort)?;
-                let rf = f.i16().ok_or(DemuxError::BoxTooShort)?;
-                (mt, ri, rf)
+        let mut delay = 0u64;
+        let mut left = count;
+        let media_time = loop {
+            left = left.checked_sub(1).ok_or(DemuxError::UnsupportedEditList)?;
+            let (duration, media_time) = match version {
+                0 => {
+                    let duration = u64::from(f.u32().ok_or(DemuxError::BoxTooShort)?);
+                    (duration, i64::from(f.i32().ok_or(DemuxError::BoxTooShort)?))
+                }
+                1 => {
+                    let duration = f.u64().ok_or(DemuxError::BoxTooShort)?;
+                    (duration, f.i64().ok_or(DemuxError::BoxTooShort)?)
+                }
+                _ => return Err(DemuxError::UnsupportedEditList),
+            };
+            let rate = (f.i16().ok_or(DemuxError::BoxTooShort)?, f.i16().ok_or(DemuxError::BoxTooShort)?);
+            if rate != (1, 0) {
+                return Err(DemuxError::UnsupportedEditList);
             }
-            1 => {
-                let _seg_duration = f.u64().ok_or(DemuxError::BoxTooShort)?;
-                let mt = f.i64().ok_or(DemuxError::BoxTooShort)?;
-                let ri = f.i16().ok_or(DemuxError::BoxTooShort)?;
-                let rf = f.i16().ok_or(DemuxError::BoxTooShort)?;
-                (mt, ri, rf)
+            // -1 : rien à afficher pendant cette durée.
+            if media_time == -1 && self.limits.mp4 {
+                delay = delay.checked_add(duration).ok_or(DemuxError::TimestampOutOfRange)?;
+                continue;
             }
-            _ => return Err(DemuxError::UnsupportedEditList),
+            if media_time < 0 || left > 0 {
+                return Err(DemuxError::UnsupportedEditList);
+            }
+            break media_time;
         };
-        if rate_int != 1 || rate_frac != 0 || media_time < 0 {
-            return Err(DemuxError::UnsupportedEditList);
-        }
-        Ok(media_time)
+        Ok(Edit { media_time, delay })
     }
 
-    fn parse_mdia(&mut self, mdia: &BoxHeader, edts_media_time: i64) -> Result<TrackCandidate> {
+    fn parse_mdia(&mut self, mdia: &BoxHeader, edit: Result<Edit>) -> Result<TrackCandidate> {
         let mut pos = mdia.payload_start;
         let mut seen_mdhd = false;
         let mut seen_hdlr = false;
@@ -605,9 +681,10 @@ impl<R: Read + Seek> Parser<R> {
             }
         }
         let stbl = stbl.ok_or(DemuxError::IncompleteSampleTable)?;
-        if stbl.payload_len() > MAX_DEMUX_MOOV_BYTES {
+        if stbl.payload_len() > self.limits.moov {
             return Err(DemuxError::StblTooLarge);
         }
+        let edts_media_time = self.start_ticks(edit?, timescale)?;
         self.parse_stbl(&stbl, timescale, edts_media_time)
     }
 
@@ -803,11 +880,11 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_stts(&mut self, stts: &BoxHeader) -> Result<Vec<(u32, u32)>> {
-        let raw = self.read_box_bytes(stts, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(stts, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -821,7 +898,7 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_ctts(&mut self, ctts: &BoxHeader) -> Result<Vec<(u32, i64)>> {
-        let raw = self.read_box_bytes(ctts, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(ctts, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         let version = f.u8().ok_or(DemuxError::BoxTooShort)?;
         f.skip(3).ok_or(DemuxError::BoxTooShort)?;
@@ -829,7 +906,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::NotIsoBmff);
         }
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -847,11 +924,11 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_stss(&mut self, stss: &BoxHeader) -> Result<Vec<u32>> {
-        let raw = self.read_box_bytes(stss, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(stss, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -863,11 +940,11 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_stsc(&mut self, stsc: &BoxHeader) -> Result<Vec<StscEntry>> {
-        let raw = self.read_box_bytes(stsc, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(stsc, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -882,12 +959,12 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_stsz(&mut self, stsz: &BoxHeader) -> Result<Vec<u32>> {
-        let raw = self.read_box_bytes(stsz, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(stsz, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let fixed_size = f.u32().ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -901,7 +978,7 @@ impl<R: Read + Seek> Parser<R> {
         let mut out = Vec::with_capacity(count_usize);
         for _ in 0..count_usize {
             let sz = f.u32().ok_or(DemuxError::BoxTooShort)?;
-            if sz == 0 {
+            if sz == 0 && !self.limits.mp4 {
                 return Err(DemuxError::InvalidBoxSize);
             }
             if sz > max_pkt {
@@ -913,11 +990,11 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_stco(&mut self, stco: &BoxHeader) -> Result<Vec<u64>> {
-        let raw = self.read_box_bytes(stco, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(stco, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -929,11 +1006,11 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn parse_co64(&mut self, co64: &BoxHeader) -> Result<Vec<u64>> {
-        let raw = self.read_box_bytes(co64, MAX_DEMUX_MOOV_BYTES as usize, DemuxError::StblTooLarge)?;
+        let raw = self.read_box_bytes(co64, self.limits.moov_bytes(), DemuxError::StblTooLarge)?;
         let mut f = Fields(&raw);
         f.skip(4).ok_or(DemuxError::BoxTooShort)?;
         let count = f.u32().ok_or(DemuxError::BoxTooShort)?;
-        if count > MAX_INDEX_ENTRIES {
+        if count > self.limits.entries {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
@@ -1099,7 +1176,7 @@ fn build_sample_index(
                     .ok_or(DemuxError::TimestampOutOfRange)?;
                 let dts_us = ticks_to_us(dts_ticks, ts_i128)?;
                 let pts_us = ticks_to_us(pts_ticks, ts_i128)?;
-                let keyframe = is_key.get(sample_idx).copied().unwrap_or(false);
+                let keyframe = size > 0 && is_key.get(sample_idx).copied().unwrap_or(false);
 
                 samples.push(SampleIndex { offset, size, pts_us, dts_us, keyframe });
                 offset = end;
