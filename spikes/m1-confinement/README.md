@@ -53,4 +53,5 @@ $B sonde <nom>             # sondes brutes de la première étape (check, rlimit
 | `src/os.rs` | `posix_spawn` avec limite mémoire, passage de descripteurs, état et pic d'un fils sans le récolter |
 | `src/media.rs` | VideoToolbox, IOSurface, AudioToolbox, mémoire partagée |
 | `src/sondes.rs` | sondes brutes de la première étape, gardées comme preuve |
+| `mesures/` | séries brutes du dépassement mémoire (CM8), sur lesquelles reposent les chiffres du rapport |
 | `comparaison/` | sondes C pour App Sandbox (avec lanceur qui prouve le confinement) et XPC |
