@@ -57,6 +57,9 @@ pub enum SelectRefusal {
     UnknownTrack,
     /// La piste existe mais n'est pas activable.
     Unreadable(SubtitleReason),
+    /// Piste image (PGS, VobSub) : lisible par le fils mais pas encore affichable (le dessin est le lot ST.14). Refusée tout de
+    /// suite, avant d'ouvrir le moindre fichier ou de lancer le moindre travail.
+    ImageNotDisplayable,
 }
 
 /// Les pistes de sous-titres d'un fichier et celle qui s'affiche (aucune au départ, toujours).
@@ -127,14 +130,15 @@ impl SubtitleTracks {
         let entry = &self.entries[index];
         match entry.reason {
             Some(reason) => Err(SelectRefusal::Unreadable(reason)),
+            None if utsushi_ipc::is_image_subtitle_codec(entry.codec) => Err(SelectRefusal::ImageNotDisplayable),
             None => Ok((index, entry.codec)),
         }
     }
 
     /// Ce que l'interface doit savoir de la piste intégrée active : est-elle en image (PGS, VobSub : les réglages de style du
     /// texte ne s'y appliquent pas) et sa langue (vide si inconnue), pour le bouton « Utiliser X par défaut » (ST.12).
-    pub fn active_info(&self) -> (bool, String) {
-        match self.active.map(|index| &self.entries[index]) {
+    pub fn active_info(&self, enabled: bool) -> (bool, String) {
+        match self.active.filter(|_| enabled).map(|index| &self.entries[index]) {
             Some(entry) => {
                 (utsushi_ipc::is_image_subtitle_codec(entry.codec), entry.language.clone().unwrap_or_default())
             }
@@ -249,13 +253,28 @@ mod tests {
     /// Le fils refuse une piste à l'ouverture : elle est marquée refusée, n'est plus proposée, et ne reste pas active.
     #[test]
     fn given_the_child_refusing_a_track_when_marked_then_it_is_no_longer_offered_and_not_active() {
-        let mut tracks = SubtitleTracks::from_probe(&[track(Codec::Pgs, 7, false, false)]);
+        let mut tracks = SubtitleTracks::from_probe(&[track(Codec::Ass, 7, false, false)]);
         let (index, hint) = tracks.check(7).expect("lisible par la sonde");
-        assert_eq!(hint, Codec::Pgs);
+        assert_eq!(hint, Codec::Ass);
         tracks.set_active(index);
         tracks.mark_refused(index);
         assert_eq!(tracks.active_track_id(), None);
         assert_eq!(tracks.check(7), Err(SelectRefusal::Unreadable(SubtitleReason::Refused)));
+    }
+
+    /// Les pistes image sont refusées tout de suite par `check` (dessin : ST.14), avant tout fichier ou travail.
+    #[test]
+    fn given_an_image_track_when_checked_then_it_is_refused_synchronously_and_nothing_changes() {
+        let mut tracks = SubtitleTracks::from_probe(&[
+            track(Codec::Srt, 3, false, false),
+            track(Codec::Pgs, 4, false, false),
+            track(Codec::VobSub, 5, false, false),
+        ]);
+        tracks.set_active(0);
+        assert_eq!(tracks.check(4), Err(SelectRefusal::ImageNotDisplayable));
+        assert_eq!(tracks.check(5), Err(SelectRefusal::ImageNotDisplayable));
+        assert_eq!(tracks.active_track_id(), Some(3), "la piste précédente reste active");
+        assert_eq!(tracks.entries()[1].reason, None, "la piste image reste listée et lisible pour la sonde");
     }
 
     /// Relais pour ST.12 : piste active en image ou non, et sa langue.
@@ -263,13 +282,15 @@ mod tests {
     fn given_an_active_track_when_its_info_is_read_then_image_flag_and_language_follow_it() {
         let mut tracks =
             SubtitleTracks::from_probe(&[track(Codec::Srt, 3, false, false), track(Codec::Pgs, 4, false, false)]);
-        assert_eq!(tracks.active_info(), (false, String::new()), "aucune piste active");
+        assert_eq!(tracks.active_info(true), (false, String::new()), "aucune piste active");
         tracks.set_active(0);
-        assert_eq!(tracks.active_info(), (false, "fra".to_owned()));
+        assert_eq!(tracks.active_info(false), (false, String::new()), "piste désactivée : rien à relayer");
+        tracks.set_active(0);
+        assert_eq!(tracks.active_info(true), (false, "fra".to_owned()));
         tracks.set_active(1);
-        assert_eq!(tracks.active_info(), (true, "fra".to_owned()), "PGS est une piste image");
+        assert_eq!(tracks.active_info(true), (true, "fra".to_owned()), "PGS est une piste image");
         tracks.mark_refused(1);
-        assert_eq!(tracks.active_info(), (false, String::new()), "une piste refusée n'est plus active");
+        assert_eq!(tracks.active_info(true), (false, String::new()), "une piste refusée n'est plus active");
     }
 
     #[test]

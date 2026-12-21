@@ -70,6 +70,41 @@ impl std::fmt::Display for SubtitleError {
 
 impl std::error::Error for SubtitleError {}
 
+/// Les travaux de sous-titres en vol : un seul à la fois. Chaque nouveau travail (chargement, désactivation, changement de
+/// fichier, fermeture) **annule** le précédent (le fils est tué) et le rend périmé : son résultat, s'il arrive tard, est jeté
+/// (`is_current`). C'est ce qui garantit qu'une piste en cours de chargement ne se réactive jamais après une désactivation.
+#[derive(Debug, Default)]
+pub struct SubtitleJobs {
+    serial: std::cell::Cell<u32>,
+    cancel: std::cell::RefCell<std::sync::Arc<AtomicBool>>,
+}
+
+impl SubtitleJobs {
+    /// Démarre un nouveau travail : annule le précédent et rend le numéro du nouveau.
+    pub fn next(&self) -> u32 {
+        let serial = self.serial.get().wrapping_add(1);
+        self.serial.set(serial);
+        let previous = self.cancel.replace(std::sync::Arc::default());
+        previous.store(true, Ordering::Release);
+        serial
+    }
+
+    /// Annule tout travail en vol sans en démarrer un autre (désactivation, fermeture).
+    pub fn cancel_all(&self) {
+        self.next();
+    }
+
+    /// Le résultat du travail `serial` est-il encore voulu ?
+    pub fn is_current(&self, serial: u32) -> bool {
+        self.serial.get() == serial
+    }
+
+    /// Le drapeau d'annulation du travail courant, à confier à son fil de travail.
+    pub fn token(&self) -> std::sync::Arc<AtomicBool> {
+        std::sync::Arc::clone(&self.cancel.borrow())
+    }
+}
+
 /// Ce dont l'analyse a besoin : le fils livré et les délais de supervision (le délai de la sonde borne **toute** l'analyse).
 #[derive(Debug, Clone)]
 pub struct SubtitleConfig {
@@ -246,6 +281,28 @@ mod tests {
         // Le chemin final d'un partage réseau est `\\?\UNC\...` : reconnu comme réseau.
         assert!(is_unc_path(Path::new(r"\\?\UNC\serveur\partage\ZZ-TEST.srt")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Désactiver pendant un chargement : le travail est annulé, et son arrivée tardive est ignorée (jamais de réactivation).
+    #[test]
+    fn given_a_loading_track_when_disabled_then_the_job_is_cancelled_and_its_late_arrival_is_ignored() {
+        let jobs = SubtitleJobs::default();
+        let serial = jobs.next();
+        let token = jobs.token();
+        assert!(jobs.is_current(serial) && !token.load(Ordering::Acquire));
+        jobs.cancel_all();
+        assert!(token.load(Ordering::Acquire), "le travail en vol est annulé (son fils est tué)");
+        assert!(!jobs.is_current(serial), "son résultat tardif est jeté");
+        assert!(!jobs.token().load(Ordering::Acquire), "le travail suivant repart d'un drapeau neuf");
+    }
+
+    #[test]
+    fn given_two_loads_in_a_row_when_the_second_starts_then_only_the_second_stays_current() {
+        let jobs = SubtitleJobs::default();
+        let (first, first_token) = (jobs.next(), jobs.token());
+        let second = jobs.next();
+        assert!(first_token.load(Ordering::Acquire));
+        assert!(!jobs.is_current(first) && jobs.is_current(second));
     }
 
     #[test]

@@ -62,7 +62,7 @@ use crate::single::{Commit, Listener, Server};
 use crate::sizing;
 use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 use crate::snapping;
-use crate::subtitles::{SubtitleConfig, SubtitleError, analyse_track, open_subtitle_file, timed_text};
+use crate::subtitles::{SubtitleConfig, SubtitleError, SubtitleJobs, analyse_track, open_subtitle_file, timed_text};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -384,10 +384,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
         subtitle_track: RefCell::new(None),
         subtitle_enabled: Cell::new(false),
         subtitle_tracks: RefCell::new(SubtitleTracks::default()),
-        subtitle_cancel: RefCell::new(std::sync::Arc::default()),
+        subtitle_jobs: SubtitleJobs::default(),
         subtitle_loading: Cell::new(None),
         subtitle_shown: RefCell::new(String::new()),
-        subtitle_serial: Cell::new(0),
         subtitle_config,
         menu_last_anchor: Cell::new(None),
         menu_anchor: Cell::new(None),
@@ -549,13 +548,12 @@ struct App {
     /// Les pistes de sous-titres intégrées du fichier (ST.10) : listées depuis la sonde, aucune active d'office.
     subtitle_tracks: RefCell<SubtitleTracks>,
     /// Arrête le travail de sous-titres en cours (fils compris) : levé au changement de fichier, à la fermeture et à chaque nouveau choix.
-    subtitle_cancel: RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_jobs: SubtitleJobs,
     /// Le rang de la piste intégrée en cours de chargement (confirmée active à la réponse du fils).
     subtitle_loading: Cell<Option<usize>>,
     /// Le texte actuellement posé dans la superposition (pour ne la toucher que si elle change).
     subtitle_shown: RefCell<String>,
     /// Numéro du dernier chargement demandé : un résultat d'un chargement périmé est jeté.
-    subtitle_serial: Cell<u32>,
     subtitle_config: SubtitleConfig,
     /// Dernier ancrage du menu, pour le reposer quand son contenu change de niveau.
     menu_last_anchor: Cell<Option<Anchor>>,
@@ -2677,7 +2675,7 @@ impl App {
         };
         let serial = self.next_subtitle_job();
         self.subtitle_loading.set(None);
-        let cancel = std::sync::Arc::clone(&self.subtitle_cancel.borrow());
+        let cancel = self.subtitle_jobs.token();
         let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let config = self.subtitle_config.clone();
         std::thread::spawn(move || {
@@ -2693,7 +2691,7 @@ impl App {
     /// Le fils a répondu : la piste s'affiche (un seul fichier externe à la fois) ou un avis dit pourquoi pas. Un résultat
     /// d'un chargement périmé (autre fichier choisi depuis, ou fichier vidéo changé) est jeté.
     fn subtitles_loaded(&self, serial: u32, label: &str, result: Result<Vec<utsushi_ipc::SubtitleCue>, SubtitleError>) {
-        if serial != self.subtitle_serial.get() {
+        if !self.subtitle_jobs.is_current(serial) {
             return;
         }
         match result {
@@ -2723,7 +2721,7 @@ impl App {
 
     /// Dit à l'interface si la piste intégrée active est en image et quelle est sa langue (lues par les réglages de style).
     fn sync_subtitle_info(&self) {
-        let (image, language) = self.subtitle_tracks.borrow().active_info();
+        let (image, language) = self.subtitle_tracks.borrow().active_info(self.subtitle_enabled.get());
         self.main.set_subtitle_image_track(image);
         self.main.set_subtitle_language(language.into());
     }
@@ -2731,12 +2729,7 @@ impl App {
     /// Démarre un nouveau travail de sous-titres : le précédent est annulé (son fils tué) et son résultat sera jeté. Rend le
     /// numéro du nouveau travail.
     fn next_subtitle_job(&self) -> u32 {
-        let serial = self.subtitle_serial.get().wrapping_add(1);
-        self.subtitle_serial.set(serial);
-        let fresh = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
-        let previous = std::mem::replace(&mut *self.subtitle_cancel.borrow_mut(), fresh);
-        previous.store(true, std::sync::atomic::Ordering::Release);
-        serial
+        self.subtitle_jobs.next()
     }
 
     /// Choisit une piste de sous-titres intégrée (lot ST.10) : refusée avec un avis si elle est inconnue ou illisible, la
@@ -2746,7 +2739,7 @@ impl App {
         self.main.set_subtitle_notice_id("".into());
         let (index, hint) = match self.subtitle_tracks.borrow().check(track_id) {
             Ok(checked) => checked,
-            Err(SelectRefusal::UnknownTrack | SelectRefusal::Unreadable(_)) => {
+            Err(SelectRefusal::UnknownTrack | SelectRefusal::Unreadable(_) | SelectRefusal::ImageNotDisplayable) => {
                 return self.subtitle_notice(SubtitleError::Unsupported);
             }
         };
@@ -2757,7 +2750,7 @@ impl App {
         };
         let serial = self.next_subtitle_job();
         self.subtitle_loading.set(Some(index));
-        let cancel = std::sync::Arc::clone(&self.subtitle_cancel.borrow());
+        let cancel = self.subtitle_jobs.token();
         let label = self.subtitle_tracks.borrow().entries()[index].label.clone();
         let config = self.subtitle_config.clone();
         std::thread::spawn(move || {
@@ -2785,6 +2778,12 @@ impl App {
 
     fn set_subtitles_enabled(&self, enabled: bool) {
         self.subtitle_enabled.set(enabled);
+        if !enabled {
+            // Désactiver annule le chargement en vol : son arrivée tardive est jetée, jamais de réactivation d'office.
+            self.subtitle_jobs.cancel_all();
+            self.subtitle_loading.set(None);
+        }
+        self.sync_subtitle_info();
         self.refresh_subtitle(self.model.borrow().position_us());
     }
 
@@ -3169,8 +3168,12 @@ mod tests {
                 "{needle} doit annuler le travail précédent"
             );
         }
-        let cancel = body_of("fn next_subtitle_job", 700);
-        assert!(cancel.contains("previous.store(true"), "le travail précédent est annulé");
+        assert!(body_of("fn next_subtitle_job", 300).contains("subtitle_jobs.next()"));
+        let disable = body_of("fn set_subtitles_enabled", 700);
+        assert!(
+            disable.contains("cancel_all()") && disable.contains("sync_subtitle_info()"),
+            "désactiver annule le chargement en vol"
+        );
         let probed = body_of("Event::Probed { serial, info, file_size } => {", 900);
         let probed = &probed[..probed.find("Event::AudioTrack").unwrap_or(probed.len())];
         assert!(!probed.contains("select_subtitle_track"), "aucune piste n'est activée d'office à la sonde");
