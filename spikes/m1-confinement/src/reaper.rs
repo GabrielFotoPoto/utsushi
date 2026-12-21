@@ -54,32 +54,33 @@ pub fn run() -> i32 {
                 }
             }
             (["K", pid], []) => match pid.parse::<libc::pid_t>() {
-                Ok(pid) if children.remove(&pid) => {
+                // Le fils reste enregistre jusqu'a sa recolte : si le principal meurt pendant l'attente, il est
+                // tue avec les autres.
+                Ok(pid) if children.contains(&pid) => {
+                    // SAFETY : signal a un fils non recolte (son PID ne peut pas avoir ete reutilise).
                     unsafe { libc::kill(pid, libc::SIGKILL) };
-                    while !os::exited(pid) {
-                        std::thread::sleep(Duration::from_millis(1));
+                    match await_exit(pid, Duration::from_secs(5)) {
+                        Exit::Done => {
+                            children.remove(&pid);
+                            finish(pid, "K")
+                        }
+                        Exit::Timeout => "K attente".to_string(),
+                        Exit::Error(e) => format!("K erreur {e}"),
+                        Exit::PrincipalGone => return kill_all(&children),
                     }
-                    finish(pid, "K")
                 }
                 _ => "K inconnu".to_string(),
             },
             (["W", pid], []) => match pid.parse::<libc::pid_t>() {
-                Ok(pid) if children.contains(&pid) => {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    loop {
-                        if os::exited(pid) {
-                            children.remove(&pid);
-                            break finish(pid, "W");
-                        }
-                        if Instant::now() > deadline {
-                            break "W attente".to_string();
-                        }
-                        if os::peer_closed(CONTROL_FD) {
-                            return kill_all(&children);
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
+                Ok(pid) if children.contains(&pid) => match await_exit(pid, Duration::from_secs(5)) {
+                    Exit::Done => {
+                        children.remove(&pid);
+                        finish(pid, "W")
                     }
-                }
+                    Exit::Timeout => "W attente".to_string(),
+                    Exit::Error(e) => format!("W erreur {e}"),
+                    Exit::PrincipalGone => return kill_all(&children),
+                },
                 _ => "W inconnu".to_string(),
             },
             _ => "E commande".to_string(),
@@ -88,6 +89,32 @@ pub fn run() -> i32 {
         if os::send_with_fds(CONTROL_FD, reply.as_bytes(), &[]).is_err() {
             return kill_all(&children);
         }
+    }
+}
+
+enum Exit {
+    Done,
+    Timeout,
+    Error(String),
+    PrincipalGone,
+}
+
+/// Attend la fin de `pid` sans le recolter, au plus `limit`, en surveillant la mort du principal.
+fn await_exit(pid: libc::pid_t, limit: Duration) -> Exit {
+    let deadline = Instant::now() + limit;
+    loop {
+        match os::exited(pid) {
+            Ok(true) => return Exit::Done,
+            Ok(false) => {}
+            Err(e) => return Exit::Error(e.replace(' ', "_")),
+        }
+        if os::peer_closed(CONTROL_FD) {
+            return Exit::PrincipalGone;
+        }
+        if Instant::now() > deadline {
+            return Exit::Timeout;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

@@ -89,7 +89,7 @@ pub fn run(args: &[String]) -> i32 {
     if fault == "die-after-ready" {
         return 0;
     }
-    let received = os::recv_with_fds(CONTROL_FD, 2);
+    let received = os::recv_framed(CONTROL_FD, 2, b"\nFIN", 4096, std::time::Duration::from_secs(5));
     // SAFETY : fermeture du canal herite, qui ne sert plus.
     unsafe { libc::close(CONTROL_FD) };
     let (go, file, extra) = match received {
@@ -129,6 +129,7 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     if fault == "media" || fault.starts_with("profil:") {
+        println!("MEDIA debut");
         crate::media::checks(extra.as_ref().map(|f| f.as_raw_fd()));
         return 0;
     }
@@ -224,8 +225,10 @@ fn cstr(s: &str) -> CString {
 /// CM3 : nature de la sortie d'erreur (doit etre /dev/null) et du descripteur recu (fichier ordinaire).
 fn describe_fds(file: &OwnedFd) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(2, &mut st) } == 0 {
-        println!("FD2 {} {}", st.st_mode & libc::S_IFMT == libc::S_IFCHR, st.st_rdev);
+    for fd in [0, 2] {
+        if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            println!("FD{fd} {} {}", st.st_mode & libc::S_IFMT == libc::S_IFCHR, st.st_rdev);
+        }
     }
     if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } == 0 {
         println!("FICHIER {}", if st.st_mode & libc::S_IFMT == libc::S_IFREG { "ordinaire" } else { "autre" });
