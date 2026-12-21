@@ -766,3 +766,159 @@ fn given_near_miss_contents_when_detected_then_they_are_not_misclassified() {
     // WEBVTT collé à autre chose n'est pas du WebVTT.
     assert_eq!(detect_format(b"WEBVTTX\n\n"), None);
 }
+
+// ---- Lot ST.14 : branchement Codec::VobSub pour pistes MKV S_VOBSUB -------------------------------------------------
+
+fn vobsub_idx_header() -> Vec<u8> {
+    concat!(
+        "# ZZ-TEST-vobsub VobSub index file, v7\n",
+        "size: 720x576\n",
+        "palette: 000000, ffffff, ff0000, 00ff00, 0000ff, ffff00, ff00ff, 00ffff, ",
+        "808080, 404040, c0c0c0, 800000, 008000, 000080, 808000, 008080\n",
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+/// Paquet SPU 4x2 valide en RLE 2 bits entrelace (sans PES, pour bloc MKV `S_VOBSUB`).
+fn vobsub_spu_4x2(stop_delay_ticks: Option<u16>) -> Vec<u8> {
+    let top_rle: &[u8] = &[0x9A]; // ligne 0 : 2 px couleur 1, 2 px couleur 2
+    let bottom_rle: &[u8] = &[0x00, 0x03]; // ligne 1 : fin de ligne couleur 3
+    let top_offset = 4usize;
+    let bottom_offset = top_offset + top_rle.len();
+    let ctrl_offset = bottom_offset + bottom_rle.len();
+
+    let mut spu = vec![0u8; 4];
+    spu.extend_from_slice(top_rle);
+    spu.extend_from_slice(bottom_rle);
+
+    let mut seq1_cmds = vec![
+        0x01, // STA_DSP
+        0x03, 0x32, 0x10, // SET_COLOR : [0, 1, 2, 3]
+        0x04, 0x8F, 0xF0, // SET_CONTR : [0, 15, 15, 8]
+        0x05, 0x00, 0xA0, 0x0D, 0x01, 0x40, 0x15, // SET_DAREA : x=10..13 (w=4), y=20..21 (h=2)
+        0x06,
+    ];
+    seq1_cmds.extend_from_slice(&(top_offset as u16).to_be_bytes());
+    seq1_cmds.extend_from_slice(&(bottom_offset as u16).to_be_bytes());
+    seq1_cmds.push(0xFF); // CMD_END
+
+    let seq2_offset = ctrl_offset + 4 + seq1_cmds.len();
+    let seq1_next = if stop_delay_ticks.is_some() { seq2_offset } else { ctrl_offset };
+
+    spu.extend_from_slice(&0u16.to_be_bytes());
+    spu.extend_from_slice(&(seq1_next as u16).to_be_bytes());
+    spu.extend_from_slice(&seq1_cmds);
+
+    if let Some(stop_ticks) = stop_delay_ticks {
+        spu.extend_from_slice(&stop_ticks.to_be_bytes());
+        spu.extend_from_slice(&(seq2_offset as u16).to_be_bytes());
+        spu.push(0x02); // STP_DSP
+        spu.push(0xFF); // CMD_END
+    }
+
+    let total_size = u16::try_from(spu.len()).unwrap();
+    spu[0..2].copy_from_slice(&total_size.to_be_bytes());
+    spu[2..4].copy_from_slice(&(ctrl_offset as u16).to_be_bytes());
+    spu
+}
+
+/// ST.14 GIVEN une piste MKV `Codec::VobSub` valide WHEN lue via `track_cues` et `serve_subtitles_tracks`
+/// THEN les cues image sont decodees et servies par fenetre, acceptees par l'automate du principal.
+#[test]
+fn given_a_valid_vobsub_mkv_track_when_dispatched_and_served_then_images_are_served_by_window() {
+    use utsushi_analyze::subtitles::dispatch::{TrackCues, track_cues};
+
+    let spu1 = vobsub_spu_4x2(Some(90)); // duree = 90 * 1024 / 90 = 1024 ms
+    let spu2 = vobsub_spu_4x2(Some(180)); // duree = 180 * 1024 / 90 = 2048 ms
+    let track = TrackData {
+        codec: Codec::VobSub,
+        codec_private: vobsub_idx_header(),
+        blocks: vec![block(1_000, 0, &spu1), block(8_000, 0, &spu2)],
+    };
+
+    // 1. Verification directe via dispatch::track_cues.
+    let TrackCues::Images(cues) = track_cues(&track).expect("piste VobSub valide") else {
+        panic!("TrackCues::Images attendu");
+    };
+    assert_eq!(cues.len(), 2);
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (1_000, 2_024));
+    assert_eq!((cues[1].start_ms, cues[1].end_ms), (8_000, 10_048));
+    assert_eq!(cues[0].images[0].rect, SubtitleRect { x: 10, y: 20, width: 4, height: 2 });
+    assert_eq!(cues[0].images[0].palette.len(), 4);
+
+    // 2. Verification bout-en-bout via serve_subtitles_tracks par fenetres.
+    let windows = [window(1, 0, 5_000), window(1, 5_000, 15_000)];
+    let replies = serve_track(Codec::VobSub, 4, Ok(track), &windows);
+    let image_headers: Vec<_> = replies
+        .iter()
+        .filter_map(|m| match m {
+            Message::SubtitleImage(h) => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(image_headers.len(), 2, "{replies:?}");
+    assert_eq!((image_headers[0].start_ms, image_headers[0].end_ms), (1_000, 2_024));
+    assert_eq!((image_headers[0].canvas_width, image_headers[0].canvas_height), (720, 576));
+    assert_eq!((image_headers[1].start_ms, image_headers[1].end_ms), (8_000, 10_048));
+    assert_eq!(done_epochs(&replies), [(1, 0), (1, 5_000)]);
+    principal_accepts(&open_subtitles(Codec::VobSub, 4), &windows, &replies);
+}
+
+/// ST.14 GIVEN une piste MKV `Codec::VobSub` forgee (CodecPrivate invalide, depassement taille, SPU corrompu)
+/// et un fichier externe `track_id == 0` WHEN traites THEN erreurs typees sans panique ni donnee brute.
+#[test]
+fn given_forged_vobsub_mkv_track_when_dispatched_and_served_then_typed_errors_and_no_panic() {
+    use utsushi_analyze::subtitles::dispatch::track_cues;
+    use utsushi_analyze::subtitles::vobsub::{MAX_IDX_BYTES, MAX_SPU_BYTES};
+
+    // 1. CodecPrivate invalide (`size: 0x0`) -> CorruptMedia.
+    let invalid_idx = TrackData {
+        codec: Codec::VobSub,
+        codec_private: b"size: 0x0\n".to_vec(),
+        blocks: vec![block(1_000, 0, &vobsub_spu_4x2(Some(90)))],
+    };
+    assert_eq!(track_cues(&invalid_idx), Err(ErrorCode::CorruptMedia));
+    let replies = serve_track(Codec::VobSub, 4, Ok(invalid_idx), &[window(1, 0, 10_000)]);
+    assert_eq!(replies.last(), Some(&Message::Error { code: ErrorCode::CorruptMedia }));
+
+    // 2. CodecPrivate depassant MAX_IDX_BYTES -> LimitExceeded / SubtitleTooLarge.
+    let huge_idx = TrackData { codec: Codec::VobSub, codec_private: vec![b'#'; MAX_IDX_BYTES + 1], blocks: Vec::new() };
+    assert_eq!(track_cues(&huge_idx), Err(ErrorCode::LimitExceeded));
+    let replies = serve_track(Codec::VobSub, 4, Ok(huge_idx), &[window(1, 0, 10_000)]);
+    assert_eq!(replies.last(), Some(&Message::Error { code: ErrorCode::SubtitleTooLarge }));
+
+    // 3. Bloc SPU depassant MAX_SPU_BYTES -> LimitExceeded / SubtitleTooLarge.
+    let huge_spu = TrackData {
+        codec: Codec::VobSub,
+        codec_private: vobsub_idx_header(),
+        blocks: vec![block(1_000, 0, &vec![0u8; MAX_SPU_BYTES + 1])],
+    };
+    assert_eq!(track_cues(&huge_spu), Err(ErrorCode::LimitExceeded));
+    let replies = serve_track(Codec::VobSub, 4, Ok(huge_spu), &[window(1, 0, 10_000)]);
+    assert_eq!(replies.last(), Some(&Message::Error { code: ErrorCode::SubtitleTooLarge }));
+
+    // 3b. Somme des blocs depassant MAX_SUB_BYTES (64 Mio) -> LimitExceeded avant decodage.
+    let one_mib = vec![0u8; MAX_SPU_BYTES];
+    let over_stream = TrackData {
+        codec: Codec::VobSub,
+        codec_private: vobsub_idx_header(),
+        blocks: (0..65u64).map(|i| block(i * 1_000, 0, &one_mib)).collect(),
+    };
+    assert_eq!(track_cues(&over_stream), Err(ErrorCode::LimitExceeded));
+
+    // 4. SPU corrompu ecarte sans panique, SPU valide suivant servi.
+    let mixed = TrackData {
+        codec: Codec::VobSub,
+        codec_private: vobsub_idx_header(),
+        blocks: vec![block(1_000, 0, &[0xFF, 0xFF, 0x00, 0x00]), block(3_000, 0, &vobsub_spu_4x2(Some(90)))],
+    };
+    let replies = serve_track(Codec::VobSub, 4, Ok(mixed), &[window(1, 0, 10_000)]);
+    assert_eq!(replies.iter().filter(|m| m.kind() == Kind::SubtitleImage).count(), 1, "{replies:?}");
+    assert_eq!(replies.last(), Some(&Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }));
+
+    // 5. Ouverture fichier externe `track_id == 0` avec Codec::VobSub -> UnsupportedSubtitle des l'ouverture.
+    let (result, replies) = serve(&[hello(), open_subtitles(Codec::VobSub, 0)], vobsub_idx_header());
+    assert!(result.is_ok());
+    assert_eq!(replies.last(), Some(&Message::Error { code: ErrorCode::UnsupportedSubtitle }));
+}

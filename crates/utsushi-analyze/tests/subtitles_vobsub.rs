@@ -604,3 +604,39 @@ fn given_chaque_plafond_section_4_3_depasse_when_valide_via_socle_image_then_err
     let cue_ok = ImageCue { start_ms: 1_000, end_ms: 3_000, images: vec![sample_valid_image(); MAX_IMAGES_PER_CUE] };
     assert_eq!(cue_ok.validate(), Ok(()));
 }
+
+// =================================================================================================
+// Lot ST.14 : indicateur is_partially_read() sur VobSubDecoder
+// =================================================================================================
+
+#[test]
+fn given_vobsub_flux_sain_ou_depassement_budget_et_cues_then_is_partially_read_exact() {
+    // Flux sain : is_partially_read() == false.
+    let mut healthy = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
+    healthy.push_mkv_block(1_000, &sample_spu_4x2(Some(90))).expect("spu valide");
+    assert!(!healthy.is_partially_read(), "flux sain ne doit pas etre partiellement lu");
+
+    // Depassement du budget memoire vivant (32 Mio) : is_partially_read() == true.
+    let big_idx = "size: 2000x1000\n";
+    let top = [0x00, 0x01].repeat(500);
+    let bottom = [0x00, 0x01].repeat(500);
+    let big_spu = build_spu(0, 0, 1999, 999, [0, 1, 2, 3], [0, 15, 15, 15], &top, &bottom, 0, Some(90), false, false);
+    let mut over_budget = VobSubDecoder::from_codec_private(big_idx.as_bytes()).expect("idx valide");
+    for i in 0..20u64 {
+        over_budget.push_mkv_block(i * 2_000 + 1_000, &big_spu).expect("bloc valide");
+    }
+    assert!(over_budget.budget_discarded_packets() > 0);
+    assert!(over_budget.is_partially_read(), "depassement budget doit marquer la piste partiellement lue");
+
+    // Depassement de MAX_IMAGE_CUES : is_partially_read() == true.
+    let tiny_spu = sample_spu_4x2(Some(90));
+    let mut over_cues = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
+    for i in 0..(MAX_IMAGE_CUES as u64 + 5) {
+        over_cues.push_mkv_block(i * 100 + 100, &tiny_spu).expect("bloc valide");
+        if i % 1_000 == 999 {
+            let _ = over_cues.drain_cues();
+        }
+    }
+    assert!(over_cues.dropped_cues() > 0);
+    assert!(over_cues.is_partially_read(), "depassement MAX_IMAGE_CUES doit marquer la piste partiellement lue");
+}
