@@ -567,7 +567,56 @@ fn prefs_seeds() -> Vec<Vec<u8>> {
         window: Some(WindowPlacement { x: -20, y: 40, width: 1280, height: 720 }),
         ..Preferences::default()
     };
-    [Preferences::default(), custom].iter().map(|p| prefs::render(p).into_bytes()).collect()
+    // Style des sous-titres et langue préférée (v3, ST.12) : tous les champs réglés.
+    let styled = Preferences {
+        subtitle: prefs::SubtitleStyle {
+            size: 75,
+            color: prefs::SubtitleTextColor::Yellow,
+            fill: prefs::SubtitleFill::Opaque,
+            back: prefs::SubtitleBackColor::Navy,
+            position: prefs::SubtitlePosition::Top,
+            margin: 12,
+            respect_file_style: true,
+        },
+        subtitle_language: Some(prefs::SubtitleLanguage::Japanese),
+        ..Preferences::default()
+    };
+    let mut seeds: Vec<Vec<u8>> =
+        [Preferences::default(), custom, styled].iter().map(|p| prefs::render(p).into_bytes()).collect();
+    // Fichiers v2 et hostiles : migration, valeurs hors bornes, couleur invalide, langue mal formée ou démesurée.
+    seeds.push(
+        b"version = 2
+theme = \"light\"
+volume = 40
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_size = 9999
+subtitle_color = #GGGGGG
+subtitle_margin = -3
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_language = \"FR\"
+subtitle_position = \"middle\"
+subtitle_respect_file_style = 7
+"
+        .to_vec(),
+    );
+    let mut long_language = b"version = 3
+subtitle_language = \""
+        .to_vec();
+    long_language.extend(std::iter::repeat_n(b'a', 4_000));
+    long_language.extend_from_slice(
+        b"\"
+",
+    );
+    seeds.push(long_language);
+    seeds
 }
 
 pub fn prefs_check(bytes: &[u8]) -> Result<(), String> {
