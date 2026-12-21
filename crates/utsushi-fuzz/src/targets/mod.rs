@@ -665,12 +665,11 @@ mod tests {
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
-        for skeleton in ["vobsub"] {
-            let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
-            assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
-            assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
-            assert_eq!((target.check)(&[]), Ok(()));
-        }
+        let skeleton = "vobsub";
+        let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
+        assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
+        assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
+        assert_eq!((target.check)(&[]), Ok(()));
     }
 
     #[test]
