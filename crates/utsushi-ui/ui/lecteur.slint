@@ -165,6 +165,10 @@ export component MainWindow inherits Window {
     in property <string> audio-notice-id;
     // Avis du dernier chargement de sous-titres externes (lot T.2b) : genre d'erreur (`ErrorKind::id`), vide : aucun.
     in property <string> subtitle-notice-id;
+    // Piste de sous-titres active (lot ST.10, lue par ST.12) : vrai si elle est en image (PGS, VobSub), et sa langue ISO 639-2
+    // sur trois lettres (vide si inconnue ou aucune piste integree).
+    in property <bool> subtitle-image-track: false;
+    in property <string> subtitle-language;
     // Piste audio jouee (lot M.1) : rang de 1 a `audio-track-total` (0 : aucune a montrer) et intitule brut deja assaini.
     in property <int> audio-track-index: 0;
     in property <int> audio-track-total: 0;

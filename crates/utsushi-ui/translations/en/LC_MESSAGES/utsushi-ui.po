@@ -1130,3 +1130,8 @@ msgstr "Decrease the margin"
 
 msgid "Augmenter la marge"
 msgstr "Increase the margin"
+msgid "Piste de sous-titres non prise en charge"
+msgstr "Subtitle track not supported"
+
+msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+msgstr "This version of Utsushi cannot read this subtitle track yet. The video keeps playing, with the previous subtitle track if there was one."

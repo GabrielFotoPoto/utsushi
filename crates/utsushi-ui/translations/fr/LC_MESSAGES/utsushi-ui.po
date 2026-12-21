@@ -1130,3 +1130,8 @@ msgstr "Réduire la marge"
 
 msgid "Augmenter la marge"
 msgstr "Augmenter la marge"
+msgid "Piste de sous-titres non prise en charge"
+msgstr "Piste de sous-titres non prise en charge"
+
+msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+msgstr "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
