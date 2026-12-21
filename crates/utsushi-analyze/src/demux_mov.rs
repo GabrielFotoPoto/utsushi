@@ -821,7 +821,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 8));
         for _ in 0..count_usize {
             let sample_count = f.u32().ok_or(DemuxError::BoxTooShort)?;
             let sample_delta = f.u32().ok_or(DemuxError::BoxTooShort)?;
@@ -843,7 +843,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 8));
         for _ in 0..count_usize {
             let sample_count = f.u32().ok_or(DemuxError::BoxTooShort)?;
             let offset = if version == 0 {
@@ -865,7 +865,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 4));
         for _ in 0..count_usize {
             out.push(f.u32().ok_or(DemuxError::BoxTooShort)?);
         }
@@ -881,7 +881,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 12));
         for _ in 0..count_usize {
             let first_chunk = f.u32().ok_or(DemuxError::BoxTooShort)?;
             let samples_per_chunk = f.u32().ok_or(DemuxError::BoxTooShort)?;
@@ -908,7 +908,7 @@ impl<R: Read + Seek> Parser<R> {
             }
             return Ok(vec![fixed_size; count_usize]);
         }
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 4));
         for _ in 0..count_usize {
             let sz = f.u32().ok_or(DemuxError::BoxTooShort)?;
             if sz == 0 {
@@ -931,7 +931,7 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 4));
         for _ in 0..count_usize {
             out.push(u64::from(f.u32().ok_or(DemuxError::BoxTooShort)?));
         }
@@ -947,12 +947,18 @@ impl<R: Read + Seek> Parser<R> {
             return Err(DemuxError::IndexTooLarge);
         }
         let count_usize = usize::try_from(count).map_err(|_| DemuxError::IndexTooLarge)?;
-        let mut out = Vec::with_capacity(count_usize);
+        let mut out = Vec::with_capacity(bounded_capacity(&f, count_usize, 8));
         for _ in 0..count_usize {
             out.push(f.u64().ok_or(DemuxError::BoxTooShort)?);
         }
         Ok(out)
     }
+}
+
+/// Capacité à réserver pour `count` entrées de `entry_len` octets : jamais plus que ce que les octets restants peuvent
+/// contenir (un `count` déclaré par un fichier tronqué ou hostile ne dicte pas l'allocation).
+fn bounded_capacity(remaining: &Fields<'_>, count: usize, entry_len: usize) -> usize {
+    count.min(remaining.0.len().checked_div(entry_len).unwrap_or(0))
 }
 
 #[allow(clippy::too_many_arguments)]

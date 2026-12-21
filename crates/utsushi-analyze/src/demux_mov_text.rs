@@ -19,7 +19,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use utsushi_ipc::Title;
-use utsushi_ipc::limits::MAX_TRACKS;
+use utsushi_ipc::limits::{MAX_POSITION_US, MAX_TRACKS};
 
 use crate::demux_mov::{DemuxError, Parser, StscEntry, build_sample_index, only_once, ticks_to_us};
 use crate::isobmff::{BoxHeader, Fields};
@@ -29,6 +29,8 @@ type Result<T> = std::result::Result<T, DemuxError>;
 
 /// Octets du nom du handler lus au plus (le reste est ignoré).
 const HDLR_PREFIX_MAX: usize = 256;
+/// Octets de `tkhd` lus au plus (version, drapeaux, dates, `track_ID`).
+const TKHD_PREFIX_MAX: u64 = 32;
 /// Début du nom dans `hdlr` : version et drapeaux (4), pré-défini (4), type (4), réservé (12).
 const HDLR_NAME_OFFSET: usize = 24;
 
@@ -44,8 +46,9 @@ pub enum TextFormat {
 /// Une piste de sous-titres repérée dans `moov`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovTextTrack {
-    /// Rang de la piste parmi toutes celles de `moov` (à repasser à [`read_text_samples`]).
-    pub index: u32,
+    /// Identifiant `track_ID` de `tkhd` (non nul, unique dans le fichier) : la clé de [`read_text_samples`], la même que
+    /// le `track_id` du contrat.
+    pub track_id: u32,
     pub format: TextFormat,
     /// ISO 639-2 en minuscules ; `None` si absente, indéterminée (`und`) ou invalide.
     pub language: Option<[u8; 3]>,
@@ -74,6 +77,11 @@ impl TrackScan {
         matches!(&self.handler, b"sbtl" | b"subt" | b"text" | b"clcp")
     }
 
+    /// Une piste texte sans `mdhd` valide n'a pas d'horloge : elle ne se minute pas.
+    fn check_clock(&self) -> Result<()> {
+        if self.timescale == 0 { Err(DemuxError::ZeroTimescale) } else { Ok(()) }
+    }
+
     fn format_of(&self, entry_type: &[u8; 4]) -> TextFormat {
         if entry_type == b"tx3g" && self.handler != *b"clcp" { TextFormat::Tx3g } else { TextFormat::Unsupported }
     }
@@ -90,6 +98,8 @@ struct Tables {
     stts: Vec<(u32, u32)>,
     stsc: Vec<StscEntry>,
     stsz: Vec<u32>,
+    /// Un `stsz` est présent (un `stz2` ou aucune table de tailles : table incomplète).
+    stsz_seen: bool,
     chunk_offsets: Vec<u64>,
 }
 
@@ -97,46 +107,44 @@ struct Tables {
 pub fn list_text_tracks<R: Read + Seek>(reader: R) -> Result<Vec<MovTextTrack>> {
     let (mut parser, moov) = open(reader)?;
     let mut found = Vec::new();
-    for_each_trak(&mut parser, &moov, |parser, index, trak| {
-        let scan = parser.scan_trak(trak)?;
-        if scan.is_text() {
-            let stbl = scan.stbl.ok_or(DemuxError::IncompleteSampleTable)?;
-            let stsd = parser.scan_stbl(&stbl, false)?;
-            found.push(MovTextTrack {
-                index,
-                format: scan.format_of(&stsd.entry_type),
-                language: scan.language,
-                title: scan.title,
-            });
+    for trak in collect_traks(&mut parser, &moov)? {
+        let scan = parser.scan_trak(&trak.header)?;
+        if !scan.is_text() {
+            continue;
         }
-        Ok(true)
-    })?;
+        let track_id = trak.track_id.filter(|id| *id != 0).ok_or(DemuxError::IncompleteSampleTable)?;
+        scan.check_clock()?;
+        let stbl = scan.stbl.ok_or(DemuxError::IncompleteSampleTable)?;
+        let stsd = parser.scan_stbl(&stbl, false)?;
+        found.push(MovTextTrack {
+            track_id,
+            format: scan.format_of(&stsd.entry_type),
+            language: scan.language,
+            title: scan.title,
+        });
+    }
     Ok(found)
 }
 
-/// Lit les échantillons de la piste `track_index` (rang donné par [`list_text_tracks`]) dans l'ordre du fichier.
-/// Une piste absente, qui n'est pas du texte ou dont le format n'est pas pris en charge : `UnsupportedCodec`.
-pub fn read_text_samples<R: Read + Seek>(reader: R, track_index: u32) -> Result<Vec<TextSample>> {
+/// Lit les échantillons de la piste `track_id` (identifiant `tkhd`, donné par [`list_text_tracks`]) dans l'ordre du
+/// fichier. Une piste absente, qui n'est pas du texte ou dont le format n'est pas pris en charge : `UnsupportedCodec` ;
+/// un `track_ID` en double dans le fichier : `DuplicateBox`.
+pub fn read_text_samples<R: Read + Seek>(reader: R, track_id: u32) -> Result<Vec<TextSample>> {
     let (mut parser, moov) = open(reader)?;
-    let mut selected: Option<(u32, StblScan)> = None;
-    for_each_trak(&mut parser, &moov, |parser, index, trak| {
-        if index != track_index {
-            return Ok(true);
-        }
-        let scan = parser.scan_trak(trak)?;
-        if !scan.is_text() {
-            return Err(DemuxError::UnsupportedCodec);
-        }
-        let stbl = scan.stbl.ok_or(DemuxError::IncompleteSampleTable)?;
-        let stsd = parser.scan_stbl(&stbl, true)?;
-        if scan.format_of(&stsd.entry_type) != TextFormat::Tx3g {
-            return Err(DemuxError::UnsupportedCodec);
-        }
-        selected = Some((scan.timescale, stsd));
-        Ok(false)
-    })?;
-    let (timescale, stsd) = selected.ok_or(DemuxError::UnsupportedCodec)?;
-    parser.collect_samples(timescale, stsd.entry_count, &stsd.tables)
+    let traks = collect_traks(&mut parser, &moov)?;
+    let trak =
+        traks.iter().find(|t| track_id != 0 && t.track_id == Some(track_id)).ok_or(DemuxError::UnsupportedCodec)?;
+    let scan = parser.scan_trak(&trak.header)?;
+    if !scan.is_text() {
+        return Err(DemuxError::UnsupportedCodec);
+    }
+    scan.check_clock()?;
+    let stbl = scan.stbl.ok_or(DemuxError::IncompleteSampleTable)?;
+    let stsd = parser.scan_stbl(&stbl, true)?;
+    if scan.format_of(&stsd.entry_type) != TextFormat::Tx3g {
+        return Err(DemuxError::UnsupportedCodec);
+    }
+    parser.collect_samples(scan.timescale, stsd.entry_count, &stsd.tables)
 }
 
 fn open<R: Read + Seek>(mut reader: R) -> Result<(Parser<R>, BoxHeader)> {
@@ -150,34 +158,118 @@ fn open<R: Read + Seek>(mut reader: R) -> Result<(Parser<R>, BoxHeader)> {
     Ok((parser, moov))
 }
 
-/// Parcourt les `trak` de `moov` (rang, plafond de pistes, refus des fichiers fragmentés) ; `visit` rend
-/// `false` pour s'arrêter plus tôt.
-fn for_each_trak<R: Read + Seek>(
-    parser: &mut Parser<R>,
-    moov: &BoxHeader,
-    mut visit: impl FnMut(&mut Parser<R>, u32, &BoxHeader) -> Result<bool>,
-) -> Result<()> {
+/// Une piste de `moov` : son en-tête de boîte et son `track_ID` (`tkhd`), s'il est lisible.
+struct TrakRef {
+    header: BoxHeader,
+    track_id: Option<u32>,
+}
+
+/// Parcourt TOUS les enfants de `moov` (un `mvex` placé après les `trak` est un cas normal) : refuse les fichiers
+/// fragmentés, plafonne le nombre de pistes et refuse un `track_ID` partagé par deux pistes.
+fn collect_traks<R: Read + Seek>(parser: &mut Parser<R>, moov: &BoxHeader) -> Result<Vec<TrakRef>> {
+    let mut traks: Vec<TrakRef> = Vec::new();
     let mut pos = moov.payload_start;
-    let mut index: u32 = 0;
     while let Some(child) = parser.next_box(&mut pos, moov.end)? {
         match &child.kind {
             b"mvex" => return Err(DemuxError::FragmentedMov),
             b"trak" => {
-                if usize::try_from(index).map_or(true, |rank| rank >= usize::from(MAX_TRACKS)) {
+                if traks.len() >= usize::from(MAX_TRACKS) {
                     return Err(DemuxError::TooManyTracks);
                 }
-                if !visit(parser, index, &child)? {
-                    return Ok(());
-                }
-                index = index.saturating_add(1);
+                let track_id = parser.read_tkhd_id(&child)?;
+                traks.push(TrakRef { header: child, track_id });
             }
             _ => {}
         }
     }
-    Ok(())
+    let mut seen: Vec<u32> = Vec::new();
+    for id in traks.iter().filter_map(|t| t.track_id).filter(|id| *id != 0) {
+        if seen.contains(&id) {
+            return Err(DemuxError::DuplicateBox);
+        }
+        seen.push(id);
+    }
+    Ok(traks)
 }
 
 impl<R: Read + Seek> Parser<R> {
+    /// `track_ID` de `tkhd` ; `None` si la boîte est absente ou trop courte (l'information manquante n'est une
+    /// erreur que pour une piste de sous-titres).
+    fn read_tkhd_id(&mut self, trak: &BoxHeader) -> Result<Option<u32>> {
+        let mut seen_tkhd = false;
+        let mut tkhd: Option<BoxHeader> = None;
+        let mut pos = trak.payload_start;
+        while let Some(child) = self.next_box(&mut pos, trak.end)? {
+            if child.kind == *b"tkhd" {
+                only_once(&mut seen_tkhd)?;
+                tkhd = Some(child);
+            }
+        }
+        let Some(tkhd) = tkhd else { return Ok(None) };
+        let prefix_end = tkhd.payload_start.saturating_add(TKHD_PREFIX_MAX);
+        let clipped = BoxHeader { end: tkhd.end.min(prefix_end), ..tkhd };
+        let raw =
+            self.read_box_bytes(&clipped, usize::try_from(TKHD_PREFIX_MAX).unwrap_or(32), DemuxError::MoovTooLarge)?;
+        let mut f = Fields(&raw);
+        let skipped = match f.u8() {
+            Some(0) => 8,
+            Some(1) => 16,
+            _ => return Ok(None),
+        };
+        Ok(f.skip(3).and_then(|()| f.skip(skipped)).and_then(|()| f.u32()))
+    }
+
+    /// `stsz` d'une piste de sous-titres : les plafonds (nombre, taille, total) sont appliqués AVANT toute allocation.
+    fn parse_stsz_text(&mut self, stsz: &BoxHeader) -> Result<Vec<u32>> {
+        if stsz.payload_len() < 12 {
+            return Err(DemuxError::BoxTooShort);
+        }
+        let head = self.read_fixed::<12>(stsz.payload_start)?;
+        let mut f = Fields(&head);
+        f.skip(4).ok_or(DemuxError::BoxTooShort)?;
+        let fixed_size = f.u32().ok_or(DemuxError::BoxTooShort)?;
+        let count = usize::try_from(f.u32().ok_or(DemuxError::BoxTooShort)?).map_err(|_| DemuxError::IndexTooLarge)?;
+        if count > MAX_TEXT_SAMPLES {
+            return Err(DemuxError::IndexTooLarge);
+        }
+        if fixed_size != 0 {
+            let size = usize::try_from(fixed_size).map_err(|_| DemuxError::PacketTooLarge)?;
+            if size > MAX_TEXT_SAMPLE_BYTES {
+                return Err(DemuxError::PacketTooLarge);
+            }
+            if size.saturating_mul(count) > MAX_TEXT_TOTAL_BYTES {
+                return Err(DemuxError::IndexTooLarge);
+            }
+            return Ok(vec![fixed_size; count]);
+        }
+        let table_len = count.checked_mul(4).and_then(|n| n.checked_add(12)).ok_or(DemuxError::IndexTooLarge)?;
+        if stsz.payload_len() < u64::try_from(table_len).unwrap_or(u64::MAX) {
+            return Err(DemuxError::BoxTooShort);
+        }
+        let end = stsz.payload_start.saturating_add(u64::try_from(table_len).unwrap_or(u64::MAX));
+        let raw = self.read_box_bytes(&BoxHeader { end, ..*stsz }, table_len, DemuxError::StblTooLarge)?;
+        let mut f = Fields(&raw);
+        f.skip(12).ok_or(DemuxError::BoxTooShort)?;
+        let mut out = Vec::with_capacity(count);
+        let mut total: usize = 0;
+        for _ in 0..count {
+            let size = f.u32().ok_or(DemuxError::BoxTooShort)?;
+            if size == 0 {
+                return Err(DemuxError::InvalidBoxSize);
+            }
+            let bytes = usize::try_from(size).map_err(|_| DemuxError::PacketTooLarge)?;
+            if bytes > MAX_TEXT_SAMPLE_BYTES {
+                return Err(DemuxError::PacketTooLarge);
+            }
+            total = total.saturating_add(bytes);
+            if total > MAX_TEXT_TOTAL_BYTES {
+                return Err(DemuxError::IndexTooLarge);
+            }
+            out.push(size);
+        }
+        Ok(out)
+    }
+
     /// `mdia` d'une piste : horloge et langue (`mdhd`), nature et nom (`hdlr`), puis `stbl`.
     fn scan_trak(&mut self, trak: &BoxHeader) -> Result<TrackScan> {
         let mut seen_mdia = false;
@@ -279,8 +371,8 @@ impl<R: Read + Seek> Parser<R> {
                 }
                 b"stsz" if with_tables => {
                     only_once(seen_stsz)?;
-                    tables.stsz = self.parse_stsz(&child)?;
-                    check_sample_sizes(&tables.stsz)?;
+                    tables.stsz = self.parse_stsz_text(&child)?;
+                    tables.stsz_seen = true;
                 }
                 b"stco" if with_tables => {
                     only_once(seen_chunks)?;
@@ -321,6 +413,9 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     fn collect_samples(&mut self, timescale: u32, entry_count: u32, tables: &Tables) -> Result<Vec<TextSample>> {
+        if !tables.stsz_seen {
+            return Err(DemuxError::IncompleteSampleTable);
+        }
         if tables.stsz.is_empty() {
             return Ok(Vec::new());
         }
@@ -348,7 +443,11 @@ impl<R: Read + Seek> Parser<R> {
         for (entry, delta) in index.iter().zip(durations) {
             let size = usize::try_from(entry.size).map_err(|_| DemuxError::PacketTooLarge)?;
             let duration_us = ticks_to_us(i128::from(delta), i128::from(timescale))?;
-            let end_us = entry.pts_us.checked_add(duration_us).ok_or(DemuxError::TimestampOutOfRange)?;
+            let end_us = entry
+                .pts_us
+                .checked_add(duration_us)
+                .filter(|end| *end <= MAX_POSITION_US)
+                .ok_or(DemuxError::TimestampOutOfRange)?;
             self.reader.seek(SeekFrom::Start(entry.offset)).map_err(|e| DemuxError::Io(e.kind()))?;
             let mut data = vec![0u8; size];
             self.reader.read_exact(&mut data).map_err(|e| match e.kind() {
@@ -359,25 +458,6 @@ impl<R: Read + Seek> Parser<R> {
         }
         Ok(samples)
     }
-}
-
-/// Plafonds sur la table `stsz` avant tout autre travail : nombre d'échantillons, taille de chacun, total.
-fn check_sample_sizes(stsz: &[u32]) -> Result<()> {
-    if stsz.len() > MAX_TEXT_SAMPLES {
-        return Err(DemuxError::IndexTooLarge);
-    }
-    let mut total: usize = 0;
-    for &size in stsz {
-        let size = usize::try_from(size).map_err(|_| DemuxError::PacketTooLarge)?;
-        if size > MAX_TEXT_SAMPLE_BYTES {
-            return Err(DemuxError::PacketTooLarge);
-        }
-        total = total.saturating_add(size);
-    }
-    if total > MAX_TEXT_TOTAL_BYTES {
-        return Err(DemuxError::IndexTooLarge);
-    }
-    Ok(())
 }
 
 /// Langue de `mdhd` : ISO 639-2 sur trois fois cinq bits ; `und` et tout code invalide valent « absente ».
