@@ -671,7 +671,8 @@ fn f6b1_truncated_final_frame_eof_vs_mid_stream_corruption() {
     let (frames, _, _) = drain_all(&mut s_eof);
     assert_eq!(frames, 6 * 1152);
 
-    // 6b. Trame tronquee AU MILIEU du flux (suivie de trames valides) -> CorruptMedia (jamais fin normale).
+    // 6b. Trame tronquee AU MILIEU du flux (suivie de trames valides) -> reprise bornee avec silence
+    // et poursuite de la lecture jusqu'a la fin (contrat `fix/avi-mp3-trame-abimee`).
     let mut mid_trunc: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
     let mut partial = make_mp3_frame_48k_stereo(9);
     partial.truncate(100);
@@ -690,21 +691,11 @@ fn f6b1_truncated_final_frame_eof_vs_mid_stream_corruption() {
         with_idx1: true,
     });
     let mut s_mid = AudioDecoderSession::open_bytes(avi_mid, Some("avi")).expect("ouverture avant troncature milieu");
-    let mut buf = Vec::new();
-    let mut err = None;
-    loop {
-        match s_mid.next_block(&mut buf) {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(e) => {
-                err = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(err, Some(ErrorCode::CorruptMedia), "trame tronquee au milieu ne doit pas finir en EOF normal");
+    let (mid_frames, _, _) = drain_all(&mut s_mid);
+    assert!(mid_frames >= 9 * 1152, "reprise apres trame tronquee au milieu attendue (frames={mid_frames})");
 
     // 6c. Octets corrompus (0xAA) en fin de flux apres 5 trames -> CorruptMedia (jamais EOF normal).
+    let mut buf = Vec::new();
     let mut mid_garbage: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
     mid_garbage.push(vec![0xAA; 512]);
     let avi_garbage = build_avi_with_mp3(&AviAudioSpec {
@@ -1471,4 +1462,330 @@ fn audio_riff_mid_stream_header_mismatch_returns_corrupt_media() {
         }
     }
     assert_eq!(err2, Some(ErrorCode::CorruptMedia), "divergence taille au milieu du flux -> CorruptMedia exact");
+}
+
+/// Decoupe un flux MP3 brut (sans tag ID3) en trames individuelles (en-tete valide + donnees).
+fn split_raw_mp3_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+    const BITRATES_V1: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    const SR_V1: [u32; 3] = [44_100, 48_000, 32_000];
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= raw.len() {
+        if raw[pos] == 0xFF && (raw[pos + 1] & 0xE6) == 0xE2 {
+            let br_idx = usize::from((raw[pos + 2] >> 4) & 0x0F);
+            let sr_idx = usize::from((raw[pos + 2] >> 2) & 0x03);
+            let pad = u32::from((raw[pos + 2] >> 1) & 0x01);
+            if br_idx > 0 && br_idx < 15 && sr_idx < 3 {
+                let len = (144 * BITRATES_V1[br_idx] * 1000 / SR_V1[sr_idx] + pad) as usize;
+                if pos + len <= raw.len() {
+                    frames.push(raw[pos..pos + len].to_vec());
+                    pos += len;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    frames
+}
+
+/// Corrompt le contenu d'une trame MP3 (en-tete 4 octets intact, side_info illisible par Symphonia :
+/// `big_values > 288` garanti par 0xFF sur les octets 4..36).
+fn corrupt_mp3_payload_keep_header(frame: &mut [u8]) {
+    for b in frame.iter_mut().skip(4) {
+        *b = 0xFF;
+    }
+}
+
+/// Critere 1 : GIVEN un AVI dont une trame MP3 a un en-tete valide mais un contenu illisible
+/// WHEN on le lit THEN cette trame devient un silence de meme duree (`1152` echantillons a 0.0 par canal),
+/// le son reprend sur la trame suivante et les horodatages ne bougent pas.
+#[test]
+fn fix_mp3_valid_header_unreadable_payload_emits_exact_silence_and_resumes() {
+    let mp3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-s2-sine.mp3");
+    let raw_mp3 = std::fs::read(&mp3_path).expect("fixture ZZ-TEST-s2-sine.mp3");
+    let ref_frames = split_raw_mp3_frames(&raw_mp3);
+    assert!(ref_frames.len() >= 10, "fixture trop courte ({})", ref_frames.len());
+
+    let ref_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 44_100,
+        sample_size: 0,
+        chunks: &ref_frames,
+        with_idx1: true,
+    });
+    let mut ref_sess = AudioDecoderSession::open_bytes(ref_avi, Some("avi")).expect("ouverture ref");
+    let (ref_total, ref_pts, ref_max) = drain_all(&mut ref_sess);
+    assert!(ref_max > 0.1);
+
+    let mut damaged_frames = ref_frames.clone();
+    corrupt_mp3_payload_keep_header(&mut damaged_frames[4]);
+    let damaged_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 44_100,
+        sample_size: 0,
+        chunks: &damaged_frames,
+        with_idx1: true,
+    });
+    let mut sess = AudioDecoderSession::open_bytes(damaged_avi, Some("avi")).expect("ouverture flux abime");
+    let mut buf = Vec::new();
+    let mut pts_list = Vec::new();
+    let mut all_samples = Vec::new();
+    while let Some((_f, pts)) = sess.next_block(&mut buf).expect("reprise sans erreur") {
+        pts_list.push(pts);
+        all_samples.extend_from_slice(&buf);
+    }
+    let total_frames = (all_samples.len() / 2) as u64;
+    assert_eq!(total_frames, ref_total, "la duree totale ne doit pas bouger");
+    assert_eq!(pts_list, ref_pts, "les horodatages ne doivent pas bouger");
+    // Trame 4 (echantillons 4*1152 .. 5*1152) doit etre du silence exact (0.0).
+    let silence_slice = &all_samples[4 * 1152 * 2..5 * 1152 * 2];
+    assert!(silence_slice.iter().all(|&s| s == 0.0), "la trame abimee doit produire exactement 1152 trames a 0.0");
+    // Le son doit reprendre apres la trame 4 (trames 6..).
+    let after_slice = &all_samples[6 * 1152 * 2..];
+    let after_max = after_slice.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(after_max > 0.05, "le son doit reprendre apres la trame abimee (max={after_max})");
+}
+
+/// Critere 2 : GIVEN un en-tete de trame abime (en VBR/ABR par chunk et en CBR decoupe arbitrairement)
+/// WHEN on le lit THEN le lecteur se resynchronise sur la prochaine paire d'en-tetes valides,
+/// remplace la duree perdue par du silence et le decalage mesure est strictement < 1 trame (1152 echantillons).
+#[test]
+fn fix_mp3_damaged_header_resyncs_confirmed_pair_and_drift_under_one_frame() {
+    let mp3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-s2-sine.mp3");
+    let raw_mp3 = std::fs::read(&mp3_path).expect("fixture ZZ-TEST-s2-sine.mp3");
+    let ref_frames = split_raw_mp3_frames(&raw_mp3);
+    assert!(ref_frames.len() >= 12);
+
+    // Reference exacte
+    let ref_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 44_100,
+        sample_size: 0,
+        chunks: &ref_frames,
+        with_idx1: true,
+    });
+    let mut ref_sess = AudioDecoderSession::open_bytes(ref_avi, Some("avi")).expect("ref");
+    let (ref_total, _, _) = drain_all(&mut ref_sess);
+
+    // Cas A : VBR/ABR (`sample_size = 0`, 1 trame par chunk) avec en-tete de trame 4 detruit
+    let mut vbr_frames = ref_frames.clone();
+    vbr_frames[4][0] = 0x00;
+    vbr_frames[4][1] = 0xAA;
+    let avi_vbr = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 44_100,
+        sample_size: 0,
+        chunks: &vbr_frames,
+        with_idx1: true,
+    });
+    let mut s_vbr = AudioDecoderSession::open_bytes(avi_vbr, Some("avi")).expect("ouverture VBR en-tete abime");
+    let (vbr_total, _, vbr_max) = drain_all(&mut s_vbr);
+    let drift_vbr = vbr_total.abs_diff(ref_total);
+    assert!(drift_vbr < 1152, "decalage VBR doit etre < 1 trame (ref={ref_total}, vbr={vbr_total}, drift={drift_vbr})");
+    assert_eq!(drift_vbr, 0, "decalage VBR mesure doit etre 0");
+    assert!(vbr_max > 0.05, "le son doit reprendre apres resync VBR");
+
+    // Cas B : CBR decoupe arbitrairement (`sample_size = 1`, chunks de 500 octets) avec en-tete de trame 4 detruit
+    let mut cbr_bytes = Vec::new();
+    for (i, f) in ref_frames.iter().enumerate() {
+        let mut copy = f.clone();
+        if i == 4 {
+            copy[0] = 0x12;
+            copy[1] = 0x34;
+        }
+        cbr_bytes.extend_from_slice(&copy);
+    }
+    let cbr_chunks: Vec<Vec<u8>> = cbr_bytes.chunks(500).map(|c| c.to_vec()).collect();
+    let avi_cbr = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1,
+        scale: 1,
+        rate: 16_000,
+        sample_size: 1,
+        chunks: &cbr_chunks,
+        with_idx1: true,
+    });
+    let mut s_cbr = AudioDecoderSession::open_bytes(avi_cbr, Some("avi")).expect("ouverture CBR en-tete abime");
+    let (cbr_total, _, cbr_max) = drain_all(&mut s_cbr);
+    let drift_cbr = cbr_total.abs_diff(ref_total);
+    assert!(drift_cbr < 1152, "decalage CBR doit etre < 1 trame (ref={ref_total}, cbr={cbr_total}, drift={drift_cbr})");
+    assert_eq!(drift_cbr, 0, "decalage CBR mesure doit etre 0");
+    assert!(cbr_max > 0.05, "le son doit reprendre apres resync CBR");
+}
+
+/// Critere 3 : GIVEN trop de trames abimees (consecutives ou totales) OU aucun en-tete valide
+/// dans la borne `MAX_RESYNC_BYTES` WHEN on lit l'AVI THEN `ErrorCode::CorruptMedia` exact.
+#[test]
+fn fix_mp3_exceeding_corrupt_frame_or_resync_limits_returns_corrupt_media() {
+    let ok = make_mp3_frame_48k_stereo(9);
+    let mut bad_payload = ok.clone();
+    corrupt_mp3_payload_keep_header(&mut bad_payload);
+
+    // 3a. Trop de trames a contenu illisible consecutives (>= 8) -> CorruptMedia
+    let mut consec = vec![ok.clone(), ok.clone()];
+    for _ in 0..10 {
+        consec.push(bad_payload.clone());
+    }
+    consec.push(ok.clone());
+    consec.push(ok.clone());
+    let avi_consec = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &consec,
+        with_idx1: true,
+    });
+    let mut s = AudioDecoderSession::open_bytes(avi_consec, Some("avi")).expect("ouverture avant rafale");
+    let mut buf = Vec::new();
+    let mut err = None;
+    while let Some(res) = match s.next_block(&mut buf) {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => None,
+        Err(e) => {
+            err = Some(e);
+            None
+        }
+    } {
+        let _ = res;
+    }
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "rafale de trames abimees -> CorruptMedia");
+
+    // 3a-bis. Trop de trames abimees non consecutives (> MAX_CORRUPT_FRAMES = 32) -> CorruptMedia
+    let mut scattered = Vec::new();
+    for _ in 0..35 {
+        scattered.push(ok.clone());
+        scattered.push(bad_payload.clone());
+    }
+    scattered.push(ok.clone());
+    let avi_scattered = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &scattered,
+        with_idx1: true,
+    });
+    let mut s_scat = AudioDecoderSession::open_bytes(avi_scattered, Some("avi")).expect("ouverture avant dispersees");
+    let mut err_scat = None;
+    loop {
+        match s_scat.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err_scat = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err_scat, Some(ErrorCode::CorruptMedia), "cumul > MAX_CORRUPT_FRAMES -> CorruptMedia");
+
+    // 3b. Aucun en-tete valide dans MAX_RESYNC_BYTES (70 Kio de bruit entre deux trames valides) -> CorruptMedia
+    let mut too_far = vec![ok.clone(), ok.clone(), vec![0x55; 70 * 1024], ok.clone(), ok];
+    let avi_far = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &too_far,
+        with_idx1: true,
+    });
+    too_far.clear();
+    let mut s2 = AudioDecoderSession::open_bytes(avi_far, Some("avi")).expect("ouverture avant trou 70 Kio");
+    let mut err2 = None;
+    loop {
+        match s2.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err2 = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err2, Some(ErrorCode::CorruptMedia), "trou > MAX_RESYNC_BYTES -> CorruptMedia");
+}
+
+/// Critere 4 : GIVEN un fichier hostile fait de faux en-tetes `0xFF 0xFB ...` repetes
+/// qui ne menent jamais a une paire d'en-tetes coherents WHEN on le lit
+/// THEN echec `CorruptMedia` en temps lineaire et memoire bornee.
+#[test]
+fn fix_mp3_hostile_fake_headers_linear_time_and_bounded_memory() {
+    let ok = make_mp3_frame_48k_stereo(9);
+    // Motif de 5 octets : faux en-tete 48kHz stereo 128kbps (`frame_len=384`) + 0xAA.
+    // 384 % 5 == 4, donc a +384 on tombe toujours sur 0xAA (jamais une paire valide).
+    let pattern = [0xFFu8, 0xFB, 0x94, 0x04, 0xAA];
+    let mut hostile = Vec::with_capacity(128 * 1024);
+    while hostile.len() < 128 * 1024 {
+        hostile.extend_from_slice(&pattern);
+    }
+    let chunks = vec![ok.clone(), ok, hostile];
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    let start = std::time::Instant::now();
+    let mut s = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("ouverture avant zone hostile");
+    let mut buf = Vec::new();
+    let mut err = None;
+    loop {
+        match s.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(err, Some(ErrorCode::CorruptMedia), "faux en-tetes hostiles -> CorruptMedia");
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "resync hostile doit rester lineaire et rapide (ecoule={elapsed:?})"
+    );
 }

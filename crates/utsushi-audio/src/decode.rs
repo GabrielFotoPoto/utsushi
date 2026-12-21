@@ -78,6 +78,9 @@ pub struct AudioDecoderSession {
     /// Index AVI audio deja calcule lors de la premiere ouverture (evite tout re-parcours `idx1`/`movi`
     /// lors de `reopen_demuxer` ou `select_track`).
     avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
+    /// Erreurs de decodage consecutives et cumulees sur le flux courant (reprise bornee MP3 AVI).
+    consecutive_decode_errors: u32,
+    total_decode_errors: u32,
 }
 
 /// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
@@ -184,6 +187,8 @@ impl AudioDecoderSession {
             bytes_read: 0,
             reopen,
             avi_index,
+            consecutive_decode_errors: 0,
+            total_decode_errors: 0,
         };
 
         if start_us > 0 {
@@ -324,6 +329,8 @@ impl AudioDecoderSession {
         self.epoch_start_us = epoch_start_us;
         self.eof = out_of_range;
         self.priming_remaining = frames_a_jeter;
+        self.consecutive_decode_errors = 0;
+        self.total_decode_errors = 0;
         Ok(())
     }
 
@@ -383,7 +390,6 @@ impl AudioDecoderSession {
     fn fill_until(&mut self, wanted_samples: usize) -> Result<(), ErrorCode> {
         let mut ch = usize::from(self.channels);
         let mut tmp = Vec::<f32>::new();
-        let mut consecutive_errors = 0u32;
 
         while !self.eof && self.pending.len() < wanted_samples {
             let next_packet = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?.next_packet();
@@ -395,22 +401,44 @@ impl AudioDecoderSession {
                     if packet.data.len() > MAX_PACKET_BYTES {
                         return Err(ErrorCode::LimitExceeded);
                     }
+                    // Paquet de silence synthetique emis par `AviAudioReader` apres resynchronisation bornee.
+                    if self.avi_index.is_some() && packet.data.is_empty() {
+                        let dur = packet.dur.get();
+                        if self.produced_any && dur > 0 {
+                            if let Backend::Symphonia(dec) = &mut self.backend {
+                                dec.reset();
+                            }
+                            self.push_silence_frames(dur, packet.trim_start.get(), packet.trim_end.get())?;
+                        }
+                        continue;
+                    }
                     self.bytes_read = self.bytes_read.saturating_add(packet.data.len() as u64);
 
                     tmp.clear();
                     match &mut self.backend {
                         Backend::Symphonia(dec) => match dec.decode(&packet) {
                             Ok(buf) => {
-                                consecutive_errors = 0;
+                                self.consecutive_decode_errors = 0;
                                 if buf.spec().channels().count() != ch {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 buf.copy_to_vec_interleaved(&mut tmp);
                             }
                             Err(SymphoniaError::DecodeError(_)) => {
-                                consecutive_errors += 1;
-                                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
+                                self.total_decode_errors = self.total_decode_errors.saturating_add(1);
+                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS
+                                    || (self.avi_index.is_some()
+                                        && self.total_decode_errors > crate::avi::MAX_CORRUPT_FRAMES)
+                                {
                                     return Err(ErrorCode::CorruptMedia);
+                                }
+                                // Reprise bornee MP3 dans AVI : une trame a en-tete valide mais contenu illisible
+                                // est remplacee par un silence de meme duree (`packet.dur`) pour preserver les PTS.
+                                let dur = packet.dur.get();
+                                if self.avi_index.is_some() && self.produced_any && dur > 0 {
+                                    dec.reset();
+                                    self.push_silence_frames(dur, packet.trim_start.get(), packet.trim_end.get())?;
                                 }
                                 continue;
                             }
@@ -418,15 +446,15 @@ impl AudioDecoderSession {
                         },
                         Backend::Ac3(dec) => match dec.decode_packet(&packet.data, &mut tmp) {
                             Ok(()) => {
-                                consecutive_errors = 0;
+                                self.consecutive_decode_errors = 0;
                                 if let Some(actual) = dec.channels() {
                                     self.channels = actual;
                                     ch = usize::from(actual);
                                 }
                             }
                             Err(Ac3Error::Recoverable) => {
-                                consecutive_errors += 1;
-                                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
+                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 continue;
@@ -438,7 +466,7 @@ impl AudioDecoderSession {
                         #[cfg(windows)]
                         Backend::MftAac(mft) => {
                             mft.decode_packet(&packet.data, &mut tmp)?;
-                            consecutive_errors = 0;
+                            self.consecutive_decode_errors = 0;
                         }
                     }
 
@@ -465,6 +493,30 @@ impl AudioDecoderSession {
                 Err(_) => return Err(ErrorCode::CorruptMedia),
             }
         }
+        Ok(())
+    }
+
+    fn push_silence_frames(&mut self, total_frames: u64, trim_start: u64, trim_end: u64) -> Result<(), ErrorCode> {
+        let ch = usize::from(self.channels);
+        let total = usize::try_from(total_frames).map_err(|_| ErrorCode::LimitExceeded)?;
+        let mut start_frame = usize::try_from(trim_start).unwrap_or(total).min(total);
+        let end_trim = usize::try_from(trim_end).unwrap_or(0).min(total.saturating_sub(start_frame));
+        let end_frame = total.saturating_sub(end_trim);
+
+        if self.priming_remaining > 0 && start_frame < end_frame {
+            let avail = (end_frame - start_frame) as u64;
+            let drop_frames = self.priming_remaining.min(avail);
+            self.priming_remaining -= drop_frames;
+            start_frame += drop_frames as usize;
+        }
+        if start_frame >= end_frame {
+            return Ok(());
+        }
+        let samples = (end_frame - start_frame).checked_mul(ch).ok_or(ErrorCode::LimitExceeded)?;
+        if self.pending.len().saturating_add(samples) > MAX_PENDING_SAMPLES {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        self.pending.extend(std::iter::repeat_n(0.0f32, samples));
         Ok(())
     }
 
