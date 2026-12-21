@@ -1,7 +1,9 @@
 //! Cible de fuzz pour le decodeur PGS (lot ST.5).
 
 use utsushi_analyze::subtitles::image::ImageCue;
-use utsushi_analyze::subtitles::pgs::{MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, PgsDecoder, parse_pgs_sup};
+use utsushi_analyze::subtitles::pgs::{
+    MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, MAX_TOTAL_EMITTED_BYTES, PgsDecoder, parse_pgs_sup,
+};
 
 use crate::harness::Target;
 
@@ -44,6 +46,9 @@ pub fn pgs_check(bytes: &[u8]) -> Result<(), String> {
     }
     let mut dec = PgsDecoder::new();
     if dec.push_mkv_block(1_000, bytes).is_ok() {
+        if dec.total_emitted_bytes() > MAX_TOTAL_EMITTED_BYTES {
+            return Err("plafond cumule global des cues PGS depasse".to_owned());
+        }
         let cues = dec.finish();
         check_pgs_cues(&cues)?;
     }

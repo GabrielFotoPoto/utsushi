@@ -3,7 +3,7 @@
 //!
 //! - **texte** (indice `Srt`, `Ass`, `WebVtt`, `Tx3g`, inconnu, ou `Open`) : les cues en lots (`SubtitleCues`) jusqu'à
 //!   `last`, puis le fils a fini ;
-//! - **image** (indice `Pgs`) : un flux de fenêtres de temps. Chaque `SubtitleWindow` reçoit les images de son
+//! - **image** (indice `Pgs`, ou `VobSub` sur piste conteneur) : un flux de fenêtres de temps. Chaque `SubtitleWindow` reçoit les images de son
 //!   intervalle (en-tête, morceaux de 15 Kio) puis `SubtitleWindowDone` ; une fenêtre d'une époque supérieure abandonne
 //!   le travail en cours. Le décodage se fait à la première fenêtre, donc sous l'échéance de 2 s du chien de garde du
 //!   principal ; le fils ne se donne aucun délai de plus.
@@ -153,8 +153,9 @@ fn serve_core<R: Read>(
 ) -> Result<(), ServeError> {
     let request = hello_and_open(input, output)?;
     let images = is_image_subtitle_codec(request.hint);
-    // Seul PGS est lu en images pour l'instant (VobSub : ST.6).
-    if images && request.hint != Codec::Pgs {
+    // PGS est lu en fichier `.sup` et en piste conteneur ; VobSub uniquement sur piste conteneur
+    // (une paire externe `.idx` + `.sub` n'est pas portée par un seul `file_handle`).
+    if images && request.hint != Codec::Pgs && !(request.hint == Codec::VobSub && request.track_id != 0) {
         return fail(output, ErrorCode::UnsupportedSubtitle);
     }
     let reader = match open(request.file_handle) {
@@ -256,7 +257,7 @@ fn text_cues<R: Read>(
     }
 }
 
-/// Les cues d'une session image : un flux `.sup` (le contenu doit être PGS) ou une piste PGS.
+/// Les cues d'une session image : un flux `.sup` (le contenu doit être PGS) ou une piste image (PGS, VobSub MKV).
 fn image_cues<R: Read>(
     source: Source<R>,
     tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,

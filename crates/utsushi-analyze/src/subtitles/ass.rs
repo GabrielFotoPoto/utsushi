@@ -107,7 +107,7 @@ impl fmt::Display for AssError {
 impl std::error::Error for AssError {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
+pub(crate) enum Section {
     None,
     ScriptInfo,
     V4PlusStyles,
@@ -376,7 +376,7 @@ pub fn parse_mkv_ass_block(
     parse_cue_text(text, start_ms, end_ms, base_style, header, &mut tag_count)
 }
 
-fn parse_section_header(line: &str) -> Option<Section> {
+pub(crate) fn parse_section_header(line: &str) -> Option<Section> {
     let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
     if inner.eq_ignore_ascii_case("Script Info") {
         Some(Section::ScriptInfo)
@@ -392,7 +392,7 @@ fn parse_section_header(line: &str) -> Option<Section> {
     }
 }
 
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
 }
@@ -451,7 +451,7 @@ fn parse_style_line(rest: &str, cols: &StyleColumns, legacy_v4: bool) -> Option<
     ))
 }
 
-fn map_legacy_ssa_alignment(v4: u8) -> Option<Alignment> {
+pub(crate) fn map_legacy_ssa_alignment(v4: u8) -> Option<Alignment> {
     let mapped = match v4 {
         1 => 1,
         2 => 2,
@@ -517,7 +517,7 @@ fn parse_dialogue_line(
 }
 
 /// Analyse un horodatage ASS `H:MM:SS.cc` (centièmes de seconde -> millisecondes).
-fn parse_ass_timestamp(token: &str) -> Result<u64, AssError> {
+pub(crate) fn parse_ass_timestamp(token: &str) -> Result<u64, AssError> {
     if token.is_empty() {
         return Err(AssError::InvalidTimestamp);
     }
@@ -568,7 +568,7 @@ fn parse_ass_timestamp(token: &str) -> Result<u64, AssError> {
 
 /// Analyse une couleur ASS `&HAABBGGRR&`, `&HBBGGRR&`, `&HAABBGGRR` ou `&HBBGGRR` (ordre BGR).
 /// Toute couleur invalide (ex. `&HZZZZZZ&`) renvoie `None` et est ignorée (critère 3.4).
-fn parse_ass_color(raw: &str) -> Option<Color> {
+pub(crate) fn parse_ass_color(raw: &str) -> Option<Color> {
     let trimmed = raw.trim().trim_end_matches('&');
     let hex = trimmed.strip_prefix("&H").or_else(|| trimmed.strip_prefix("&h"))?;
     if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
