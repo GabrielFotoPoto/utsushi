@@ -84,6 +84,18 @@ fn given_the_panel_when_scanned_then_every_style_control_is_reachable_by_tab_and
     let steppers = blocks(&source, "component Stepper");
     assert_eq!(steppers.len(), 1);
     assert!(!steppers[0].contains("Key.LeftArrow") && !steppers[0].contains("Key.RightArrow"));
+    // Au Tab, le défilement du panneau suit chaque bouton (Taille et Marge ne restent pas hors de la vue).
+    assert_eq!(steppers[0].matches("changed has-focus").count(), 2);
+    assert_eq!(steppers[0].matches("root.focused(self.absolute-position.y, self.height)").count(), 2);
+    // L'encadré « piste image » prend la hauteur de son texte : aucune hauteur fixe qui le couperait.
+    let note = source
+        .split("if root.subtitle-image-track : Rectangle")
+        .nth(1)
+        .expect("encadré")
+        .split("Stepper {")
+        .next()
+        .unwrap();
+    assert!(!note.contains("height: 40px") && note.contains("VerticalLayout"), "{note}");
     assert_eq!(steppers[0].matches("Button {").count(), 2, "un bouton pour diminuer, un pour augmenter");
     // Chaque valeur modifiable passe par `set` avec un nom connu de `Change::from_panel`.
     for name in [

@@ -218,3 +218,51 @@ fn given_a_future_version_when_the_store_opens_then_defaults_apply_and_the_file_
     drop(store);
     assert_eq!(dir.read("preferences.toml"), text.as_bytes());
 }
+
+/// Une clé `subtitle_*` inconnue refuse le fichier en entier comme toute clé inconnue (schéma fermé) : seules les valeurs
+/// des clés connues retombent sur leur défaut.
+#[test]
+fn given_an_unknown_subtitle_key_when_parsed_then_the_whole_file_is_refused() {
+    use utsushi_store::PrefsFault;
+    for extra in [
+        "subtitle_font = \"serif\"
+",
+        "subtitle_colour = \"white\"
+",
+        "subtitle_size_px = 20
+",
+        "subtitle_ = true
+",
+        "subtitle_language_2 = \"fra\"
+",
+    ] {
+        assert_eq!(prefs::parse(&v3(extra)), Err(PrefsFault::UnknownKey), "{extra}");
+        // Même avec des réglages valides à côté : jamais d'application partielle.
+        assert_eq!(
+            prefs::parse(&v3(&format!(
+                "theme = \"light\"
+{extra}"
+            ))),
+            Err(PrefsFault::UnknownKey),
+            "{extra}"
+        );
+    }
+    // Une clé inconnue dont la valeur est invalide n'est pas lue plus loin : le refus reste « clé inconnue ».
+    assert_eq!(
+        prefs::parse(&v3("subtitle_font = #GGGGGG
+")),
+        Err(PrefsFault::UnknownKey)
+    );
+
+    let dir = TempDir::new();
+    let text = "version = 3
+theme = \"light\"
+subtitle_font = \"serif\"
+";
+    dir.put("preferences.toml", text.as_bytes());
+    let store = Store::open(dir.path(), NOW);
+    assert_eq!(store.prefs_fault(), Some(PrefsFault::UnknownKey));
+    assert_eq!(*store.preferences(), Preferences::default(), "fichier refusé : valeurs par défaut");
+    drop(store);
+    assert_eq!(dir.read("preferences.toml"), text.as_bytes(), "le fichier refusé n'est pas réécrit");
+}

@@ -148,6 +148,8 @@ component Stepper inherits Rectangle {
             label: root.less-label;
             enabled: root.enabled;
             clicked => { root.step(-1); }
+            // Au Tab, le defilement du panneau suit le bouton (comme les autres controles).
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
         }
         Text {
             text: root.value-text;
@@ -163,6 +165,8 @@ component Stepper inherits Rectangle {
             label: root.more-label;
             enabled: root.enabled;
             clicked => { root.step(1); }
+            // Au Tab, le defilement du panneau suit le bouton (comme les autres controles).
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
         }
     }
 }
@@ -649,17 +653,17 @@ export component PreferencesPanel inherits Rectangle {
                             border-color: Theme.border;
                             border-radius: Theme.radius;
                             background: Theme.surface;
-                            Text {
-                                x: Theme.spacing;
-                                y: Theme.spacing / 2;
-                                width: parent.width - 2 * Theme.spacing;
-                                text: Texts.sub-image-note;
-                                color: Theme.text;
-                                font-size: Theme.font-size;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
+                            // Hauteur donnee par le texte (retour a la ligne compris) : rien n'est coupe en fenetre etroite.
+                            VerticalLayout {
+                                padding: Theme.spacing;
+                                Text {
+                                    text: Texts.sub-image-note;
+                                    color: Theme.text;
+                                    font-size: Theme.font-size;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
                             }
-                            height: 40px;
                         }
                         Stepper {
                             label: Texts.sub-size;
