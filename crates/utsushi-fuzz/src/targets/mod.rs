@@ -641,7 +641,15 @@ mod tests {
         }
         let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
         assert!(!srt.skeleton);
-        for skeleton in ["webvtt", "ass", "tx3g", "pgs", "vobsub"] {
+        let webvtt = ALL.iter().find(|t| t.name == "webvtt").expect("cible webvtt presente");
+        assert!(!webvtt.skeleton);
+        let webvtt_seeds = (webvtt.seeds)();
+        assert_eq!(webvtt_seeds.len(), 6);
+        for seed in &webvtt_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((webvtt.check)(seed), Ok(()));
+        }
+        for skeleton in ["ass", "tx3g", "pgs", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
             assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
