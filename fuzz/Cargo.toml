@@ -92,8 +92,36 @@ doc = false
 bench = false
 
 [[bin]]
+name = "webvtt"
+path = "fuzz_targets/webvtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ass"
+path = "fuzz_targets/ass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tx3g"
+path = "fuzz_targets/tx3g.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pgs"
 path = "fuzz_targets/pgs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vobsub"
+path = "fuzz_targets/vobsub.rs"
 test = false
 doc = false
 bench = false

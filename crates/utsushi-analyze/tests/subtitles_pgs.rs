@@ -2,11 +2,10 @@
 //!
 //! Toutes les donnees de ce fichier sont 100 % synthetiques (`ZZ-TEST-pgs`).
 
+use utsushi_analyze::subtitles::image::{Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::pgs::{
-    ImageValidationError, MAX_CUE_DURATION_MS, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE,
-    MAX_PGS_BLOCK_BYTES, MAX_TIME_MS, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS, SEG_WDS,
-    SubtitleImageCue, parse_pgs_sup, validate_image_cue_images, validate_image_dimensions_u32,
-    ycbcr_to_rgba_premultiplied,
+    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PGS_BLOCK_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS,
+    SEG_WDS, parse_pgs_sup, ycbcr_to_rgba_premultiplied,
 };
 
 /// Empaquete un segment au format `.sup` (`"PG"` + PTS 90 kHz + DTS 0 + type + len + payload).
@@ -234,21 +233,27 @@ fn st5_1_et_5_2_given_flux_synthetique_deux_epoques_avec_fragments_et_effacement
     assert_eq!(cues.len(), 2, "deux epoques doivent produire deux cues");
 
     let c1 = &cues[0];
+    assert_eq!(c1.validate(), Ok(()));
     assert_eq!(c1.start_ms, 1_000);
     assert_eq!(c1.end_ms, 3_500);
-    assert_eq!((c1.x, c1.y, c1.width, c1.height), (100, 900, 4, 2));
-    assert_eq!((c1.canvas_width, c1.canvas_height), (1920, 1080));
-    assert_eq!(c1.pixels, vec![1u8; 8]);
-    assert_eq!(c1.palette[1], [255, 255, 255, 255]);
+    assert_eq!(c1.images.len(), 1);
+    let img1 = &c1.images[0];
+    assert_eq!(img1.rect, SubtitleRect { x: 100, y: 900, width: 4, height: 2 });
+    assert_eq!((img1.canvas_width, img1.canvas_height), (1920, 1080));
+    assert_eq!(img1.pixels, vec![1u8; 8]);
+    assert_eq!(img1.palette[1], Rgba { r: 255, g: 255, b: 255, a: 255 });
 
     let c2 = &cues[1];
+    assert_eq!(c2.validate(), Ok(()));
     assert_eq!(c2.start_ms, 5_000);
     assert_eq!(c2.end_ms, 8_000);
-    assert_eq!((c2.x, c2.y, c2.width, c2.height), (200, 950, 6, 3));
-    assert_eq!((c2.canvas_width, c2.canvas_height), (1920, 1080));
-    assert_eq!(c2.pixels, vec![2u8; 18]);
+    assert_eq!(c2.images.len(), 1);
+    let img2 = &c2.images[0];
+    assert_eq!(img2.rect, SubtitleRect { x: 200, y: 950, width: 6, height: 3 });
+    assert_eq!((img2.canvas_width, img2.canvas_height), (1920, 1080));
+    assert_eq!(img2.pixels, vec![2u8; 18]);
     // Blanc demi-transparent (alpha=128) en RGBA premultiplie : 255 * 128 / 255 = 128
-    assert_eq!(c2.palette[2], [128, 128, 128, 128]);
+    assert_eq!(img2.palette[2], Rgba { r: 128, g: 128, b: 128, a: 128 });
 }
 
 #[test]
@@ -317,16 +322,18 @@ fn given_composition_multi_objets_et_crop_when_decode_then_boite_englobante_comp
     let cues = dec.finish();
     assert_eq!(cues.len(), 1);
     let c = &cues[0];
-    assert_eq!((c.x, c.y, c.width, c.height), (10, 20, 8, 4));
-    assert_eq!(c.pixels.len(), 8 * 4);
+    assert_eq!(c.validate(), Ok(()));
+    let img = &c.images[0];
+    assert_eq!(img.rect, SubtitleRect { x: 10, y: 20, width: 8, height: 4 });
+    assert_eq!(img.pixels.len(), 8 * 4);
     // Coin haut-gauche (objet 0) = index 1
-    assert_eq!(c.pixels[0], 1);
-    assert_eq!(c.pixels[3], 1);
+    assert_eq!(img.pixels[0], 1);
+    assert_eq!(img.pixels[3], 1);
     // Zone vide entre les deux objets = index 0 (transparent)
-    assert_eq!(c.pixels[5], 0);
+    assert_eq!(img.pixels[5], 0);
     // Coin bas-droit (objet 1 croppe en (6..8, 2..4) dans la boite) = index 2
-    assert_eq!(c.pixels[2 * 8 + 6], 2);
-    assert_eq!(c.pixels[3 * 8 + 7], 2);
+    assert_eq!(img.pixels[2 * 8 + 6], 2);
+    assert_eq!(img.pixels[3 * 8 + 7], 2);
 }
 
 // --- Critere 5.3 : entrees hostiles ecartees avant toute reservation, les suivants lus -----------
@@ -523,25 +530,25 @@ fn st5_3_given_bloc_mkv_superieur_1_mio_then_refuse_block_too_large() {
 
 #[test]
 fn st5_4_given_couleurs_ycbcr_bt709_when_converties_then_rgba_premultiplie_exact() {
-    // Blanc studio (Y=235, Cr=128, Cb=128, A=255) -> [255, 255, 255, 255]
-    assert_eq!(ycbcr_to_rgba_premultiplied(235, 128, 128, 255), [255, 255, 255, 255]);
-    // Noir studio (Y=16, Cr=128, Cb=128, A=255) -> [0, 0, 0, 255]
-    assert_eq!(ycbcr_to_rgba_premultiplied(16, 128, 128, 255), [0, 0, 0, 255]);
-    // Transparent total (A=0) -> toujours [0, 0, 0, 0]
-    assert_eq!(ycbcr_to_rgba_premultiplied(235, 240, 240, 0), [0, 0, 0, 0]);
-    // Rouge BT.709 studio (Y=63, Cr=240, Cb=102, A=255) -> proche de [255, 0, 0, 255]
+    // Blanc studio (Y=235, Cr=128, Cb=128, A=255) -> (255, 255, 255, 255)
+    assert_eq!(ycbcr_to_rgba_premultiplied(235, 128, 128, 255), Rgba { r: 255, g: 255, b: 255, a: 255 });
+    // Noir studio (Y=16, Cr=128, Cb=128, A=255) -> (0, 0, 0, 255)
+    assert_eq!(ycbcr_to_rgba_premultiplied(16, 128, 128, 255), Rgba { r: 0, g: 0, b: 0, a: 255 });
+    // Transparent total (A=0) -> toujours (0, 0, 0, 0)
+    assert_eq!(ycbcr_to_rgba_premultiplied(235, 240, 240, 0), Rgba::default());
+    // Rouge BT.709 studio (Y=63, Cr=240, Cb=102, A=255) -> proche de (255, 0, 0, 255)
     let red = ycbcr_to_rgba_premultiplied(63, 240, 102, 255);
-    assert!(red[0] >= 250 && red[1] <= 5 && red[2] <= 5 && red[3] == 255, "rouge BT.709 inattendu : {red:?}");
-    // Vert BT.709 studio (Y=173, Cr=26, Cb=42, A=255) -> proche de [0, 255, 0, 255]
+    assert!(red.r >= 250 && red.g <= 5 && red.b <= 5 && red.a == 255, "rouge BT.709 inattendu : {red:?}");
+    // Vert BT.709 studio (Y=173, Cr=26, Cb=42, A=255) -> proche de (0, 255, 0, 255)
     let green = ycbcr_to_rgba_premultiplied(173, 26, 42, 255);
-    assert!(green[0] <= 5 && green[1] >= 250 && green[2] <= 5 && green[3] == 255, "vert BT.709 inattendu : {green:?}");
-    // Bleu BT.709 studio (Y=32, Cr=118, Cb=240, A=255) -> proche de [0, 0, 255, 255]
+    assert!(green.r <= 5 && green.g >= 250 && green.b <= 5 && green.a == 255, "vert BT.709 inattendu : {green:?}");
+    // Bleu BT.709 studio (Y=32, Cr=118, Cb=240, A=255) -> proche de (0, 0, 255, 255)
     let blue = ycbcr_to_rgba_premultiplied(32, 118, 240, 255);
-    assert!(blue[0] <= 5 && blue[1] <= 5 && blue[2] >= 250 && blue[3] == 255, "bleu BT.709 inattendu : {blue:?}");
+    assert!(blue.r <= 5 && blue.g <= 5 && blue.b >= 250 && blue.a == 255, "bleu BT.709 inattendu : {blue:?}");
     // Demi-opacite : invariant de premultiplication r,g,b <= a
     for a in [0u8, 1, 64, 128, 200, 255] {
         let px = ycbcr_to_rgba_premultiplied(235, 240, 240, a);
-        assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "premultiplication violee : {px:?}");
+        assert!(px.r <= px.a && px.g <= px.a && px.b <= px.a, "premultiplication violee : {px:?}");
     }
 }
 
@@ -617,13 +624,15 @@ fn given_rle_runs_longs_et_index_transparents_implicites_0_et_255_then_decode_va
 
     let cues = dec.finish();
     assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].pixels.len(), 200);
-    assert_eq!(cues[0].pixels[0], 0);
-    assert_eq!(cues[0].pixels[70], 255);
-    assert_eq!(cues[0].pixels[100], 1);
-    assert_eq!(cues[0].palette[0], [0, 0, 0, 0]);
-    assert_eq!(cues[0].palette[255], [0, 0, 0, 0]);
-    assert_eq!(cues[0].palette[1], [255, 255, 255, 255]);
+    assert_eq!(cues[0].validate(), Ok(()));
+    let img = &cues[0].images[0];
+    assert_eq!(img.pixels.len(), 200);
+    assert_eq!(img.pixels[0], 0);
+    assert_eq!(img.pixels[70], 255);
+    assert_eq!(img.pixels[100], 1);
+    assert_eq!(img.palette[0], Rgba::default());
+    assert_eq!(img.palette[255], Rgba::default());
+    assert_eq!(img.palette[1], Rgba { r: 255, g: 255, b: 255, a: 255 });
 }
 
 #[test]
@@ -633,158 +642,4 @@ fn given_entete_sup_invalide_ou_tronque_then_erreur_typee_sans_fuite() {
     assert_eq!(parse_pgs_sup(b""), Ok(Vec::new()));
     let msg = PgsError::InvalidHeader.to_string();
     assert!(!msg.contains("NOT_A_PG_STREAM"));
-}
-
-// --- Validation des plafonds section 4.3 (porte d'entree image, complement ST.1/ST.5) ------------
-
-fn valid_image_cue() -> SubtitleImageCue {
-    SubtitleImageCue {
-        start_ms: 1_000,
-        end_ms: 3_000,
-        x: 10,
-        y: 20,
-        width: 4,
-        height: 2,
-        canvas_width: 1920,
-        canvas_height: 1080,
-        palette: vec![[0, 0, 0, 0], [255, 255, 255, 255]],
-        pixels: vec![1u8; 8],
-    }
-}
-
-#[test]
-fn given_dimensions_u32_en_depassement_when_validate_then_dimension_overflow_et_non_pixel_mismatch() {
-    // 100_000 * 100_000 deborde u32::MAX (4_294_967_295)
-    assert_eq!(
-        validate_image_dimensions_u32(100_000, 100_000, 1920, 1080, 0, 0),
-        Err(ImageValidationError::DimensionOverflow)
-    );
-    // x + width deborde u32::MAX
-    assert_eq!(
-        validate_image_dimensions_u32(10, 10, 1920, 1080, u32::MAX - 5, 0),
-        Err(ImageValidationError::DimensionOverflow)
-    );
-    // y + height deborde u32::MAX
-    assert_eq!(
-        validate_image_dimensions_u32(10, 10, 1920, 1080, 0, u32::MAX - 5),
-        Err(ImageValidationError::DimensionOverflow)
-    );
-    // canvas_width * canvas_height deborde u32::MAX
-    assert_eq!(
-        validate_image_dimensions_u32(10, 10, 100_000, 100_000, 0, 0),
-        Err(ImageValidationError::DimensionOverflow)
-    );
-}
-
-#[test]
-fn given_cote_image_depasse_4096_when_validate_then_dimension_too_large() {
-    assert_eq!(
-        validate_image_dimensions_u32(u32::from(MAX_IMAGE_DIM) + 1, 1, 4096, 1, 0, 0),
-        Err(ImageValidationError::DimensionTooLarge)
-    );
-    let mut cue = valid_image_cue();
-    cue.width = MAX_IMAGE_DIM + 1;
-    cue.height = 1;
-    cue.pixels = vec![1u8; usize::from(cue.width)];
-    assert_eq!(cue.validate(), Err(ImageValidationError::DimensionTooLarge));
-}
-
-#[test]
-fn given_aire_image_depasse_4_mpx_when_validate_then_area_too_large() {
-    // 2500 x 2000 = 5_000_000 > 4_000_000 alors que chaque cote <= 4096
-    assert_eq!(validate_image_dimensions_u32(2500, 2000, 2500, 2000, 0, 0), Err(ImageValidationError::AreaTooLarge));
-    let mut cue = valid_image_cue();
-    cue.width = 2500;
-    cue.height = 2000;
-    cue.canvas_width = 2500;
-    cue.canvas_height = 2000;
-    cue.x = 0;
-    cue.y = 0;
-    assert_eq!(cue.validate(), Err(ImageValidationError::AreaTooLarge));
-}
-
-#[test]
-fn given_canevas_hors_bornes_ou_rectangle_hors_canevas_when_validate_then_canvas_out_of_bounds() {
-    // Canevas cote > 4096
-    assert_eq!(
-        validate_image_dimensions_u32(10, 10, u32::from(MAX_IMAGE_DIM) + 1, 100, 0, 0),
-        Err(ImageValidationError::CanvasOutOfBounds)
-    );
-    // Canevas aire > 4 Mpx (3000 x 2000 = 6 Mpx)
-    assert_eq!(validate_image_dimensions_u32(10, 10, 3000, 2000, 0, 0), Err(ImageValidationError::CanvasOutOfBounds));
-    // Rectangle deborde a droite du canevas
-    let mut cue = valid_image_cue();
-    cue.x = 1918;
-    cue.width = 4; // 1918 + 4 = 1922 > 1920
-    assert_eq!(cue.validate(), Err(ImageValidationError::CanvasOutOfBounds));
-    // Rectangle deborde en bas du canevas
-    let mut cue_y = valid_image_cue();
-    cue_y.y = 1079;
-    cue_y.height = 2; // 1079 + 2 = 1081 > 1080
-    assert_eq!(cue_y.validate(), Err(ImageValidationError::CanvasOutOfBounds));
-}
-
-#[test]
-fn given_nombre_images_par_cue_depasse_16_when_validate_then_too_many_images() {
-    let images = vec![valid_image_cue(); MAX_IMAGES_PER_CUE + 1];
-    assert_eq!(validate_image_cue_images(1_000, 3_000, &images), Err(ImageValidationError::TooManyImages));
-    let ok_images = vec![valid_image_cue(); MAX_IMAGES_PER_CUE];
-    assert_eq!(validate_image_cue_images(1_000, 3_000, &ok_images), Ok(()));
-}
-
-#[test]
-fn given_minutage_ou_duree_image_cue_hors_bornes_when_validate_then_erreur_dediee() {
-    let img = valid_image_cue();
-    // start >= end
-    let mut bad_order = img.clone();
-    bad_order.start_ms = 5_000;
-    bad_order.end_ms = 5_000;
-    assert_eq!(bad_order.validate(), Err(ImageValidationError::InvalidTimingOrder));
-    assert_eq!(
-        validate_image_cue_images(5_000, 4_000, std::slice::from_ref(&img)),
-        Err(ImageValidationError::InvalidTimingOrder)
-    );
-
-    // Horodatage > 7 jours
-    let mut bad_range = img.clone();
-    bad_range.start_ms = MAX_TIME_MS;
-    bad_range.end_ms = MAX_TIME_MS + 1;
-    assert_eq!(bad_range.validate(), Err(ImageValidationError::TimestampOutOfRange));
-    assert_eq!(
-        validate_image_cue_images(MAX_TIME_MS, MAX_TIME_MS + 1, std::slice::from_ref(&img)),
-        Err(ImageValidationError::TimestampOutOfRange)
-    );
-
-    // Duree > 1 heure
-    let mut too_long = img.clone();
-    too_long.start_ms = 1_000;
-    too_long.end_ms = 1_000 + MAX_CUE_DURATION_MS + 1;
-    assert_eq!(too_long.validate(), Err(ImageValidationError::CueTooLong));
-    assert_eq!(
-        validate_image_cue_images(1_000, 1_000 + MAX_CUE_DURATION_MS + 1, std::slice::from_ref(&img)),
-        Err(ImageValidationError::CueTooLong)
-    );
-}
-
-#[test]
-fn given_pixels_ou_palette_invalides_when_validate_then_erreur_dediee() {
-    let mut bad_len = valid_image_cue();
-    bad_len.pixels.pop();
-    assert_eq!(bad_len.validate(), Err(ImageValidationError::PixelCountMismatch));
-
-    let mut empty_pal = valid_image_cue();
-    empty_pal.palette.clear();
-    assert_eq!(empty_pal.validate(), Err(ImageValidationError::EmptyPalette));
-
-    let mut huge_pal = valid_image_cue();
-    huge_pal.palette = vec![[0, 0, 0, 0]; 257];
-    assert_eq!(huge_pal.validate(), Err(ImageValidationError::PaletteTooLarge));
-
-    let mut non_premul = valid_image_cue();
-    non_premul.palette[1] = [200, 0, 0, 100];
-    assert_eq!(non_premul.validate(), Err(ImageValidationError::NonPremultipliedColor));
-
-    let mut bad_idx = valid_image_cue();
-    bad_idx.pixels[0] = 5;
-    assert_eq!(bad_idx.validate(), Err(ImageValidationError::PaletteIndexOutOfBounds));
 }

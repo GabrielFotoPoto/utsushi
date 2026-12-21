@@ -1,0 +1,42 @@
+//! Cible de fuzz pour le decodeur PGS (lot ST.5).
+
+use utsushi_analyze::subtitles::image::ImageCue;
+use utsushi_analyze::subtitles::pgs::{MAX_IMAGE_CUES, PgsDecoder, parse_pgs_sup};
+
+use crate::harness::Target;
+
+pub const PGS: Target = Target { name: "pgs", seeds: pgs_seeds, check: pgs_check, skeleton: false };
+
+fn pgs_seeds() -> Vec<Vec<u8>> {
+    vec![
+        include_bytes!("../../../../fuzz/seeds/pgs/01-two-epochs.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/02-multi-object-crop.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/03-hostile-dimensions.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/04-hostile-rle.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/05-invalid-palette.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/06-truncated.sup").to_vec(),
+    ]
+}
+
+fn check_pgs_cues(cues: &[ImageCue]) -> Result<(), String> {
+    if cues.len() > MAX_IMAGE_CUES {
+        return Err("nombre de cues PGS accepte hors bornes".to_owned());
+    }
+    for cue in cues {
+        cue.validate().map_err(|e| format!("invariant PGS viole : {e}"))?;
+    }
+    Ok(())
+}
+
+/// Une entree PGS (`.sup` ou bloc MKV brut) ne panique jamais et toute cue acceptee respecte les bornes.
+pub fn pgs_check(bytes: &[u8]) -> Result<(), String> {
+    if let Ok(cues) = parse_pgs_sup(bytes) {
+        check_pgs_cues(&cues)?;
+    }
+    let mut dec = PgsDecoder::new();
+    if dec.push_mkv_block(1_000, bytes).is_ok() {
+        let cues = dec.finish();
+        check_pgs_cues(&cues)?;
+    }
+    Ok(())
+}

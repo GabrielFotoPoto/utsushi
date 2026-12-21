@@ -13,16 +13,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use super::image::{ImageCue, MAX_IMAGE_DIM as MAX_IMAGE_DIM_U32, PalettedImage, Rgba, SubtitleRect};
+pub use super::image::{MAX_CUE_DURATION_MS, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE, MAX_PALETTE_ENTRIES, MAX_TIME_MS};
+
 /// Taille maximale d'un bloc / ensemble d'affichage PGS (1 Mio, section 4.3).
 pub const MAX_PGS_BLOCK_BYTES: usize = 1024 * 1024;
 /// Volume maximal d'octets lus sur un flux / une fenetre PGS (64 Mio, section 4.3).
 pub const MAX_PGS_STREAM_BYTES: usize = 64 * 1024 * 1024;
-/// Aire maximale d'une image de sous-titre (4 megapixels, section 4.3).
-pub const MAX_IMAGE_PIXELS: usize = 4_000_000;
-/// Dimension maximale (largeur ou hauteur) d'une image ou d'un canevas (section 4.3).
+/// Dimension maximale (largeur ou hauteur) d'une image ou d'un canevas PGS (section 4.3).
 pub const MAX_IMAGE_DIM: u16 = 4_096;
-/// Nombre maximal d'entrees dans une palette 8 bits (section 4.3).
-pub const MAX_PALETTE_ENTRIES: usize = 256;
+const _: () = assert!(MAX_IMAGE_DIM as u32 == MAX_IMAGE_DIM_U32);
 /// Nombre maximal de fenetres dans un WDS (hors perimetre ST.5 : > 2).
 pub const MAX_WINDOWS: usize = 2;
 /// Nombre maximal d'objets dans un PCS.
@@ -31,14 +31,8 @@ pub const MAX_COMPOSITION_OBJECTS: usize = 8;
 pub const MAX_EPOCH_OBJECTS: usize = 64;
 /// Nombre maximal de palettes stockees simultanement dans une epoque.
 pub const MAX_EPOCH_PALETTES: usize = 8;
-/// Nombre maximal d'images par `ImageCue` (section 4.3 : 16 images simultanees).
-pub const MAX_IMAGES_PER_CUE: usize = 16;
 /// Nombre maximal de cues d'images produites sur un flux.
 pub const MAX_IMAGE_CUES: usize = 50_000;
-/// Duree maximale d'une cue d'image (1 heure, comme le texte).
-pub const MAX_CUE_DURATION_MS: u64 = 60 * 60 * 1_000;
-/// Position maximale d'un horodatage (7 jours, comme le texte).
-pub const MAX_TIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Duree de repli d'une cue non fermee en fin de flux (5 secondes).
 const DEFAULT_OPEN_CUE_DURATION_MS: u64 = 5_000;
 
@@ -90,218 +84,12 @@ impl fmt::Display for PgsError {
 
 impl std::error::Error for PgsError {}
 
-/// Erreur typee de validation d'une image de sous-titre ou d'une `ImageCue` (plafonds section 4.3).
-///
-/// Prefigure les controles a porter dans `subtitles/image.rs::validate` des la fusion de ST.1 (#251).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageValidationError {
-    /// Largeur ou hauteur nulle (image ou canevas).
-    ZeroDimension,
-    /// Depassement arithmetique `u32` (produit `largeur * hauteur` ou borne `x + largeur` / `y + hauteur`).
-    DimensionOverflow,
-    /// Cote d'image superieur a [`MAX_IMAGE_DIM`] (4 096 px).
-    DimensionTooLarge,
-    /// Aire d'image superieure a [`MAX_IMAGE_PIXELS`] (4 megapixels).
-    AreaTooLarge,
-    /// Canevas hors bornes (cote > 4 096 ou aire > 4 Mpx) ou rectangle hors du canevas.
-    CanvasOutOfBounds,
-    /// Palette vide.
-    EmptyPalette,
-    /// Palette de plus de [`MAX_PALETTE_ENTRIES`] (256) entrees.
-    PaletteTooLarge,
-    /// Entree de palette RGBA non premultipliee (`r > a || g > a || b > a`).
-    NonPremultipliedColor,
-    /// Nombre d'octets de pixels different de `width * height`.
-    PixelCountMismatch,
-    /// Pixel referencant un index hors de la palette.
-    PaletteIndexOutOfBounds,
-    /// Nombre d'images dans une `ImageCue` superieur a [`MAX_IMAGES_PER_CUE`] (16).
-    TooManyImages,
-    /// Fin anterieure ou egale au debut (`start_ms >= end_ms`).
-    InvalidTimingOrder,
-    /// Horodatage au-dela de [`MAX_TIME_MS`] (7 jours).
-    TimestampOutOfRange,
-    /// Duree superieure a [`MAX_CUE_DURATION_MS`] (1 heure).
-    CueTooLong,
-}
-
-impl fmt::Display for ImageValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
-            Self::ZeroDimension => "dimension d'image ou de canevas nulle",
-            Self::DimensionOverflow => "depassement arithmetique sur les dimensions de l'image",
-            Self::DimensionTooLarge => "cote d'image superieur au plafond autorise",
-            Self::AreaTooLarge => "aire d'image superieure au plafond autorise",
-            Self::CanvasOutOfBounds => "canevas hors bornes ou rectangle hors du canevas",
-            Self::EmptyPalette => "palette d'image vide",
-            Self::PaletteTooLarge => "palette d'image superieure au plafond autorise",
-            Self::NonPremultipliedColor => "couleur de palette non premultipliee",
-            Self::PixelCountMismatch => "nombre de pixels incoherent avec les dimensions",
-            Self::PaletteIndexOutOfBounds => "index de palette hors bornes",
-            Self::TooManyImages => "nombre d'images par cue superieur au plafond autorise",
-            Self::InvalidTimingOrder => "la fin d'une cue image doit etre posterieure a son debut",
-            Self::TimestampOutOfRange => "horodatage de cue image hors bornes",
-            Self::CueTooLong => "duree de cue image superieure au plafond autorise",
-        };
-        f.write_str(msg)
-    }
-}
-
-impl std::error::Error for ImageValidationError {}
-
-/// Valide les dimensions et l'inclusion dans le canevas sur des coordonnees `u32` (section 4.3).
-/// Classe explicitement tout depassement arithmetique `u32` dans [`ImageValidationError::DimensionOverflow`].
-pub fn validate_image_dimensions_u32(
-    width: u32,
-    height: u32,
-    canvas_width: u32,
-    canvas_height: u32,
-    x: u32,
-    y: u32,
-) -> Result<usize, ImageValidationError> {
-    if width == 0 || height == 0 || canvas_width == 0 || canvas_height == 0 {
-        return Err(ImageValidationError::ZeroDimension);
-    }
-    let area = width.checked_mul(height).ok_or(ImageValidationError::DimensionOverflow)?;
-    let canvas_area = canvas_width.checked_mul(canvas_height).ok_or(ImageValidationError::DimensionOverflow)?;
-    let end_x = x.checked_add(width).ok_or(ImageValidationError::DimensionOverflow)?;
-    let end_y = y.checked_add(height).ok_or(ImageValidationError::DimensionOverflow)?;
-
-    let max_dim = u32::from(MAX_IMAGE_DIM);
-    if width > max_dim || height > max_dim {
-        return Err(ImageValidationError::DimensionTooLarge);
-    }
-    let area_usize = usize::try_from(area).map_err(|_| ImageValidationError::DimensionOverflow)?;
-    if area_usize > MAX_IMAGE_PIXELS {
-        return Err(ImageValidationError::AreaTooLarge);
-    }
-    let canvas_area_usize = usize::try_from(canvas_area).map_err(|_| ImageValidationError::DimensionOverflow)?;
-    if canvas_width > max_dim
-        || canvas_height > max_dim
-        || canvas_area_usize > MAX_IMAGE_PIXELS
-        || end_x > canvas_width
-        || end_y > canvas_height
-    {
-        return Err(ImageValidationError::CanvasOutOfBounds);
-    }
-    Ok(area_usize)
-}
-
-/// Valide une `ImageCue` multi-images (minutage, duree, nombre d'images <= [`MAX_IMAGES_PER_CUE`], et chaque image).
-pub fn validate_image_cue_images(
-    start_ms: u64,
-    end_ms: u64,
-    images: &[SubtitleImageCue],
-) -> Result<(), ImageValidationError> {
-    if start_ms >= end_ms {
-        return Err(ImageValidationError::InvalidTimingOrder);
-    }
-    if start_ms > MAX_TIME_MS || end_ms > MAX_TIME_MS {
-        return Err(ImageValidationError::TimestampOutOfRange);
-    }
-    if end_ms - start_ms > MAX_CUE_DURATION_MS {
-        return Err(ImageValidationError::CueTooLong);
-    }
-    if images.len() > MAX_IMAGES_PER_CUE {
-        return Err(ImageValidationError::TooManyImages);
-    }
-    for img in images {
-        img.validate()?;
-    }
-    Ok(())
-}
-
-/// Image de sous-titre a palette 8 bits indexee, minutage en millisecondes.
-///
-/// Type local minimal en attendant le socle commun `subtitles/image.rs` (lot ST.1).
-#[derive(Clone, PartialEq, Eq)]
-pub struct SubtitleImageCue {
-    /// Debut d'affichage en millisecondes.
-    pub start_ms: u64,
-    /// Fin d'affichage en millisecondes (toujours `> start_ms`).
-    pub end_ms: u64,
-    /// Abscisse du rectangle sur le canevas.
-    pub x: u16,
-    /// Ordonnee du rectangle sur le canevas.
-    pub y: u16,
-    /// Largeur du rectangle en pixels (`1..=MAX_IMAGE_DIM`).
-    pub width: u16,
-    /// Hauteur du rectangle en pixels (`1..=MAX_IMAGE_DIM`).
-    pub height: u16,
-    /// Largeur du canevas video (`1..=MAX_IMAGE_DIM`).
-    pub canvas_width: u16,
-    /// Hauteur du canevas video (`1..=MAX_IMAGE_DIM`).
-    pub canvas_height: u16,
-    /// Palette RGBA8 premultipliee (`1..=256` entrees, `[r, g, b, a]` avec `r,g,b <= a`).
-    pub palette: Vec<[u8; 4]>,
-    /// Pixels indexes (exactement `width as usize * height as usize` octets, chaque octet `< palette.len()`).
-    pub pixels: Vec<u8>,
-}
-
-impl SubtitleImageCue {
-    /// Valide les plafonds de la section 4.3 sur cette cue image.
-    pub fn validate(&self) -> Result<(), ImageValidationError> {
-        if self.start_ms >= self.end_ms {
-            return Err(ImageValidationError::InvalidTimingOrder);
-        }
-        if self.start_ms > MAX_TIME_MS || self.end_ms > MAX_TIME_MS {
-            return Err(ImageValidationError::TimestampOutOfRange);
-        }
-        if self.end_ms - self.start_ms > MAX_CUE_DURATION_MS {
-            return Err(ImageValidationError::CueTooLong);
-        }
-        let expected_pixels = validate_image_dimensions_u32(
-            u32::from(self.width),
-            u32::from(self.height),
-            u32::from(self.canvas_width),
-            u32::from(self.canvas_height),
-            u32::from(self.x),
-            u32::from(self.y),
-        )?;
-        if self.palette.is_empty() {
-            return Err(ImageValidationError::EmptyPalette);
-        }
-        if self.palette.len() > MAX_PALETTE_ENTRIES {
-            return Err(ImageValidationError::PaletteTooLarge);
-        }
-        for &[r, g, b, a] in &self.palette {
-            if r > a || g > a || b > a {
-                return Err(ImageValidationError::NonPremultipliedColor);
-            }
-        }
-        if self.pixels.len() != expected_pixels {
-            return Err(ImageValidationError::PixelCountMismatch);
-        }
-        if self.pixels.iter().any(|&px| usize::from(px) >= self.palette.len()) {
-            return Err(ImageValidationError::PaletteIndexOutOfBounds);
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for SubtitleImageCue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SubtitleImageCue")
-            .field("start_ms", &self.start_ms)
-            .field("end_ms", &self.end_ms)
-            .field("x", &self.x)
-            .field("y", &self.y)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("canvas_width", &self.canvas_width)
-            .field("canvas_height", &self.canvas_height)
-            .field("palette_len", &self.palette.len())
-            .field("pixels_len", &self.pixels.len())
-            .finish()
-    }
-}
-
 /// Convertit une entree de palette YCbCr (BT.709, plage studio 16..235 / 16..240) avec transparence
-/// en couleur RGBA8 premultipliee `[r, g, b, a]`.
+/// en couleur RGBA8 premultipliee (`r, g, b <= a`).
 #[must_use]
-pub fn ycbcr_to_rgba_premultiplied(y: u8, cr: u8, cb: u8, alpha: u8) -> [u8; 4] {
+pub fn ycbcr_to_rgba_premultiplied(y: u8, cr: u8, cb: u8, alpha: u8) -> Rgba {
     if alpha == 0 {
-        return [0, 0, 0, 0];
+        return Rgba::default();
     }
     let y_s = (f64::from(y) - 16.0) * (255.0 / 219.0);
     let cb_s = f64::from(cb) - 128.0;
@@ -316,12 +104,12 @@ pub fn ycbcr_to_rgba_premultiplied(y: u8, cr: u8, cb: u8, alpha: u8) -> [u8; 4] 
     let pr = ((u16::from(r) * a + 127) / 255) as u8;
     let pg = ((u16::from(g) * a + 127) / 255) as u8;
     let pb = ((u16::from(b) * a + 127) / 255) as u8;
-    [pr, pg, pb, alpha]
+    Rgba { r: pr, g: pg, b: pb, a: alpha }
 }
 
 #[derive(Clone)]
 struct PgsPalette {
-    entries: [[u8; 4]; MAX_PALETTE_ENTRIES],
+    entries: [Rgba; MAX_PALETTE_ENTRIES],
     defined: [bool; MAX_PALETTE_ENTRIES],
 }
 
@@ -331,7 +119,7 @@ impl Default for PgsPalette {
         // En PGS (HDMV Blu-ray), les index 0x00 et 0xFF sont transparents par defaut si absents de la PDS.
         defined[0] = true;
         defined[255] = true;
-        Self { entries: [[0, 0, 0, 0]; MAX_PALETTE_ENTRIES], defined }
+        Self { entries: [Rgba::default(); MAX_PALETTE_ENTRIES], defined }
     }
 }
 
@@ -403,8 +191,8 @@ impl DisplaySetBuilder {
 pub struct PgsDecoder {
     epoch: EpochState,
     ds: DisplaySetBuilder,
-    cues: Vec<SubtitleImageCue>,
-    open_cue: Option<SubtitleImageCue>,
+    cues: Vec<ImageCue>,
+    open_cue: Option<ImageCue>,
     total_bytes_read: usize,
     discarded_display_sets: u64,
 }
@@ -561,7 +349,7 @@ impl PgsDecoder {
 
     /// Termine le flux et renvoie les cues d'images produites.
     #[must_use]
-    pub fn finish(mut self) -> Vec<SubtitleImageCue> {
+    pub fn finish(mut self) -> Vec<ImageCue> {
         if let Some(mut cue) = self.open_cue.take() {
             let fallback_end = cue.start_ms.saturating_add(DEFAULT_OPEN_CUE_DURATION_MS).min(MAX_TIME_MS);
             if fallback_end > cue.start_ms && self.cues.len() < MAX_IMAGE_CUES {
@@ -683,7 +471,7 @@ impl PgsDecoder {
 }
 
 /// Analyse un flux PGS complet au format `.sup` (segments prefixes par `"PG"`, PTS, DTS).
-pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<SubtitleImageCue>, PgsError> {
+pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<ImageCue>, PgsError> {
     if data.len() > MAX_PGS_STREAM_BYTES {
         return Err(PgsError::StreamTooLarge);
     }
@@ -1018,7 +806,7 @@ struct ResolvedRect<'a> {
     obj: &'a DecodedObject,
 }
 
-fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<SubtitleImageCue> {
+fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
     let palette = epoch.palettes.get(&pcs.palette_id)?;
 
     let mut rects: Vec<ResolvedRect<'_>> = Vec::with_capacity(pcs.objects.len());
@@ -1076,7 +864,7 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<SubtitleImageCue> 
     let out_h = max_y.checked_sub(min_y)?;
     let out_area = check_dimensions(out_w, out_h)?;
 
-    let mut out_palette: Vec<[u8; 4]> = palette.entries.to_vec();
+    let mut out_palette: Vec<Rgba> = palette.entries.to_vec();
     let mut pixels: Vec<u8>;
 
     if rects.len() == 1
@@ -1089,9 +877,9 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<SubtitleImageCue> 
     } else {
         // Choisir un index transparent (alpha == 0) pour le fond de la boite englobante.
         let bg_idx = (0..MAX_PALETTE_ENTRIES)
-            .find(|&i| palette.defined[i] && palette.entries[i][3] == 0)
+            .find(|&i| palette.defined[i] && palette.entries[i].a == 0)
             .or_else(|| (0..MAX_PALETTE_ENTRIES).find(|&i| !palette.defined[i]))?;
-        out_palette[bg_idx] = [0, 0, 0, 0];
+        out_palette[bg_idx] = Rgba::default();
 
         pixels = vec![bg_idx as u8; out_area];
         let out_w_u = usize::from(out_w);
@@ -1105,7 +893,7 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<SubtitleImageCue> 
                 for dx in 0..usize::from(rect.width) {
                     let px = rect.obj.pixels[src_row + dx];
                     // Sur les couches suivantes, un pixel transparent ne masque pas la couche inferieure.
-                    if layer == 0 || palette.entries[usize::from(px)][3] != 0 {
+                    if layer == 0 || palette.entries[usize::from(px)].a != 0 {
                         pixels[dst_row + dx] = px;
                     }
                 }
@@ -1117,16 +905,20 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<SubtitleImageCue> 
     let max_idx = pixels.iter().copied().max().unwrap_or(0);
     out_palette.truncate(usize::from(max_idx) + 1);
 
-    Some(SubtitleImageCue {
+    Some(ImageCue {
         start_ms: pcs.pts_ms,
         end_ms: pcs.pts_ms,
-        x: min_x,
-        y: min_y,
-        width: out_w,
-        height: out_h,
-        canvas_width: pcs.canvas_width,
-        canvas_height: pcs.canvas_height,
-        palette: out_palette,
-        pixels,
+        images: vec![PalettedImage {
+            canvas_width: u32::from(pcs.canvas_width),
+            canvas_height: u32::from(pcs.canvas_height),
+            rect: SubtitleRect {
+                x: u32::from(min_x),
+                y: u32::from(min_y),
+                width: u32::from(out_w),
+                height: u32::from(out_h),
+            },
+            palette: out_palette,
+            pixels,
+        }],
     })
 }
