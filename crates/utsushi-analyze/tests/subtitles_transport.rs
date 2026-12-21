@@ -1,4 +1,4 @@
-//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v7 (trames, session
+//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v8 (trames, session
 //! de sous-titres) et la revalidation du principal sans rien perdre ; un fichier piégé reste borné de bout en bout.
 //! Données fictives `ZZ-TEST-*`.
 
@@ -112,7 +112,7 @@ fn given_des_cues_forgees_a_la_main_when_elles_arrivent_au_principal_then_elles_
 
 #[test]
 fn given_un_cue_de_l_analyseur_when_convertie_then_le_minutage_est_signe_et_borne_par_le_contrat() {
-    let cue = Cue { start_ms: 1_000, end_ms: 2_000, lines: vec![] };
+    let cue = Cue { start_ms: 1_000, end_ms: 2_000, lines: vec![], alignment: None };
     let [Message::SubtitleCues { cues, .. }] = &cue_messages(&[cue])[..] else { panic!("un seul lot") };
     assert_eq!((cues[0].start_ms, cues[0].end_ms), (1_000, 2_000));
 }
