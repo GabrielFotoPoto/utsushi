@@ -450,14 +450,7 @@ impl DemuxChild {
 
     fn lost(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
-        let failure = if self.state == DemuxState::AwaitHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.state == DemuxState::AwaitHello, code);
         self.fail(failure)
     }
 }
@@ -950,33 +943,54 @@ impl Child {
     }
 
     /// Le tube est fermé : le fils s'est arrêté (code de sortie), ou il tourne encore (tué).
-    /// Si le fils quitte avant d'avoir répondu au `Hello` du principal (hors erreur d'usage code 2),
-    /// il s'agit typiquement d'une version antérieure du protocole qui a rejeté notre `Hello`.
+    /// Avant `Hello`, distingue un composant incompatible (DLL / ordinal / point d'entrée manquant
+    /// ou refus de poignée de main par un ancien fils) d'un plantage Windows ou du code d'usage `2`.
     fn lost(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
-        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.session.state() == State::AwaitPeerHello, code);
         self.fail(failure)
     }
 
     /// Variante sans attente de [`Child::lost`] : n'attend pas `EXIT_WAIT_MS` ni `KILL_WAIT_MS`.
     fn lost_nowait(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, 0);
-        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.session.state() == State::AwaitPeerHello, code);
         self.fail_nowait(failure)
+    }
+}
+
+/// NTSTATUS Windows émis par le chargeur (`ntdll`) quand une DLL, un ordinal ou un point d'entrée
+/// requis manque au démarrage du fils : composant incompatible (même famille de défaut de liaison).
+const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
+const STATUS_ORDINAL_NOT_FOUND: u32 = 0xC000_0138;
+const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
+/// NTSTATUS Windows d'arrêt fatal (`abort()` / CRT fast-fail).
+const STATUS_FATAL_APP_EXIT: u32 = 0x4000_0015;
+
+/// Classe la perte du tube d'un fils selon qu'il attendait encore son `Hello` et son code de sortie OS.
+///
+/// Avant `Hello` :
+/// - code indisponible (`None`, fils encore vivant) -> `Failure::Lost` ;
+/// - code `2` (erreur d'usage CLI) -> `Failure::Exited(2)` ;
+/// - `STATUS_DLL_NOT_FOUND` (`0xC0000135`), `STATUS_ORDINAL_NOT_FOUND` (`0xC0000138`) et
+///   `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC0000139`) -> `Failure::IncompatibleHandshake` ;
+/// - codes NTSTATUS de plantage (`>= 0x8000_0000` dont `STATUS_ACCESS_VIOLATION` `0xC0000005` et
+///   `STATUS_STACK_OVERFLOW` `0xC00000FD`, plus `STATUS_FATAL_APP_EXIT` `0x40000015`) -> `Failure::Exited` ;
+/// - autres codes applicatifs (ex. `1` ou `3` d'un ancien fils qui rejette notre `Hello`, C44) ->
+///   `Failure::IncompatibleHandshake`.
+fn classify_lost(awaiting_hello: bool, code: Option<u32>) -> Failure {
+    let Some(code) = code else {
+        return Failure::Lost;
+    };
+    if !awaiting_hello || code == 2 {
+        return Failure::Exited(code);
+    }
+    match code {
+        STATUS_DLL_NOT_FOUND | STATUS_ORDINAL_NOT_FOUND | STATUS_ENTRYPOINT_NOT_FOUND => {
+            Failure::IncompatibleHandshake(Some(code))
+        }
+        code if code >= 0x8000_0000 || code == STATUS_FATAL_APP_EXIT => Failure::Exited(code),
+        code => Failure::IncompatibleHandshake(Some(code)),
     }
 }
 
@@ -1513,5 +1527,174 @@ mod supervision_tests {
             elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(250),
             "attente bornee attendue autour de 40 ms, mesure {elapsed:?}"
         );
+    }
+
+    fn exited_process_handle_with_code(code: u32) -> OwnedHandle {
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit", &(code as i32).to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("lancement cmd exit <code>");
+        let _ = child.wait();
+        OwnedHandle::from(child)
+    }
+
+    fn make_child_with_process(process: OwnedHandle, after_hello: bool) -> Child {
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        if after_hello {
+            child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+        }
+        child
+    }
+
+    fn make_demux_child_with_process(process: OwnedHandle, state: DemuxState) -> DemuxChild {
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        let mut child = make_demux_child(state, None, events_rx, outbox_tx);
+        child.process = process;
+        child
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_DLL_NOT_FOUND (0xC0000135)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000135)) ("composant incompatible").
+    #[test]
+    fn given_dll_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0135;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+        assert!(failure.user_message().contains("incompatible"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ORDINAL_NOT_FOUND (0xC0000138)
+    // WHEN lost() / lost_nowait() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000138)) ("composant incompatible").
+    #[test]
+    fn given_ordinal_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0138;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000139)) ("composant incompatible").
+    #[test]
+    fn given_entrypoint_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0139;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+        assert!(failure.user_message().contains("incompatible"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ACCESS_VIOLATION (0xC0000005)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN Exited(0xC0000005) ("s'est arrete de facon inattendue"), jamais composant incompatible.
+    #[test]
+    fn given_access_violation_before_hello_when_lost_then_exited_crash() {
+        const CODE: u32 = 0xC000_0005;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(CODE));
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(CODE));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::Exited(CODE));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_STACK_OVERFLOW (0xC00000FD) et autres codes de plantage
+    // WHEN lost() / lost_nowait() le classe
+    // THEN Exited(code) ("s'est arrete de facon inattendue").
+    #[test]
+    fn given_stack_overflow_and_other_crashes_before_hello_when_lost_then_exited_crash() {
+        for code in [0xC000_00FDu32, 0xC000_0409, 0x8000_0003, 0x4000_0015] {
+            let mut child = make_child_with_process(exited_process_handle_with_code(code), false);
+            let failure = child.lost();
+            assert_eq!(failure, Failure::Exited(code), "code {code:#010x} attendu en Exited");
+            assert!(!failure.is_incompatible());
+            assert!(failure.user_message().contains("inattendue"));
+
+            let mut child_nowait = make_child_with_process(exited_process_handle_with_code(code), false);
+            assert_eq!(child_nowait.lost_nowait(), Failure::Exited(code), "nowait code {code:#010x}");
+        }
+    }
+
+    // GIVEN un fils arrete avant Hello avec le code 2 (erreur d'usage)
+    // WHEN lost() / lost_nowait() le classe
+    // THEN Exited(2) est conserve.
+    #[test]
+    fn given_exit_code_2_before_hello_when_lost_then_exited_2_preserved() {
+        let mut child = make_child_with_process(exited_process_handle_with_code(2), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(2));
+        assert!(!failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(2), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(2));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(2), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::Exited(2));
+    }
+
+    // GIVEN un fils encore vivant avant Hello (code de sortie indisponible)
+    // WHEN lost_nowait() / lost() le classe
+    // THEN Failure::Lost (jamais IncompatibleHandshake(None)) et le processus est tue.
+    #[test]
+    fn given_live_child_without_exit_code_before_hello_when_lost_then_returns_lost() {
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let mut child = make_child_with_process(process, false);
+        let failure = child.lost_nowait();
+        assert_eq!(failure, Failure::Lost);
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"));
+        child.stop();
+    }
+
+    // GIVEN un fils arrete APRES Hello avec STATUS_DLL_NOT_FOUND (0xC0000135)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN Exited(0xC0000135) (apres Hello, ce n'est plus une incompatibilite de poignee de main).
+    #[test]
+    fn given_dll_not_found_after_hello_when_lost_then_exited() {
+        const CODE: u32 = 0xC000_0135;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), true);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(CODE));
+        assert!(!failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), true);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(CODE));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::Idle);
+        assert_eq!(demux.lost(), Failure::Exited(CODE));
     }
 }
