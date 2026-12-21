@@ -110,7 +110,7 @@ pub enum ActionId {
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
     NextAudioTrack,
     /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
-    /// Aucune touche par défaut tant que le choix n'est pas tranché (Ctrl+Maj+S est pris par l'ordre aléatoire de la liste).
+    /// Touche : Ctrl+Maj+N.
     NextSubtitleTrack,
     /// Ouvre le sélecteur de fichier de sous-titres (lot T.2b) ; sans vidéo, ne fait rien. Aucune touche par défaut.
     OpenSubtitles,
@@ -559,7 +559,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 77] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -634,6 +634,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 77] = [
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
     ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
+    ("Ctrl+Shift+N", Context::Always, "next-subtitle-track"),
     ("F1", Context::Always, "shortcuts"),
     ("Shift+?", Context::Always, "shortcuts"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
@@ -793,7 +794,7 @@ mod tests {
 
     /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
     /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
-    const MENU_ONLY: [ActionId; 2] = [ActionId::OpenSubtitles, ActionId::NextSubtitleTrack];
+    const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
 
     #[test]
     fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {
@@ -1387,6 +1388,20 @@ mod tests {
                 && name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
             assert!(well_formed, "{name:?}");
         }
+    }
+
+    /// ST.11 : « piste de sous-titres suivante » est liée à Ctrl+Maj+N, unique ; « Aléatoire » garde Ctrl+Maj+S et le temps
+    /// restant Ctrl+Maj+T.
+    #[test]
+    fn given_the_next_subtitle_track_action_when_the_table_is_read_then_ctrl_shift_n_is_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let resolve = |c| table.resolve(Input::Key(KeyCode::Char(c), ctrl_shift), none);
+        assert_eq!(resolve('n'), Some(ActionId::NextSubtitleTrack));
+        assert_eq!(resolve('s'), Some(ActionId::TogglePlaylistShuffle), "Aléatoire garde sa touche");
+        assert_eq!(resolve('t'), Some(ActionId::ToggleRemaining), "le temps restant garde sa touche");
+        assert_eq!(table.inputs_of(ActionId::NextSubtitleTrack).len(), 1);
     }
 
     // --- Sous-lot 2.9 : image par image vers l'avant (C76) -------------------------------------------------------------

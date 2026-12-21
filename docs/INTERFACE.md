@@ -76,6 +76,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
 | Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
+| Ctrl+Maj+N | piste de sous-titres suivante, en cycle (lot ST.11) : Désactivés, pistes activables, piste externe ; retour à l'écran « Sous-titres : ... » ; « Aucun sous-titre dans ce fichier » s'il n'y en a pas ; sans effet sans vidéo | toujours |
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
 | Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
@@ -147,7 +148,7 @@ Une piste **illisible** (format inconnu, sans identifiant), **refusée par le fi
 
 **Langue préférée** (réglage ST.12) : elle **propose seulement**. Les pistes de cette langue passent en tête (ordre du fichier gardé dans chaque groupe) avec la pastille « Langue préférée » ; aucune n'est cochée ni activée. Garde de source : `subtitle_menu` et `open_context_menu` n'appellent ni `select_subtitle_track` ni `set_subtitles_enabled`.
 
-**Piste suivante** (`next-subtitle-track`, « Piste de sous-titres suivante ») : cycle Désactivés, pistes activables dans l'ordre du fichier, piste externe, Désactivés ; les pistes barrées sont sautées (`SubtitleTracks::next_choice`). Retour à l'écran « Sous-titres : fra - ... » une fois la piste chargée, « Sous-titres : désactivés », ou « Aucun sous-titre dans ce fichier » quand il n'y a rien à proposer. **Aucune touche par défaut** : Ctrl+Maj+S est déjà l'ordre aléatoire de la liste de lecture ; la touche reste à choisir. Le décalage (Alt+Haut, Alt+Bas) est le lot ST.13.
+**Piste suivante** (`next-subtitle-track`, « Piste de sous-titres suivante ») : cycle Désactivés, pistes activables dans l'ordre du fichier, piste externe, Désactivés ; les pistes barrées sont sautées (`SubtitleTracks::next_choice`). Retour à l'écran « Sous-titres : fra - ... » une fois la piste chargée, « Sous-titres : désactivés », ou « Aucun sous-titre dans ce fichier » quand il n'y a rien à proposer. Touche **Ctrl+Maj+N** (Ctrl+Maj+S reste l'ordre aléatoire de la liste de lecture, Ctrl+Maj+T le temps restant). Le décalage (Alt+Haut, Alt+Bas) est le lot ST.13.
 
 **Panneau des préférences, section Sous-titres** : quand la piste active a une langue de la liste fermée (fra, eng, jpn, deu, spa, ita), le bouton « Utiliser X par défaut » l'enregistre comme langue préférée (inactif si c'est déjà elle), avec « La piste active est X. » et le rappel que choisir une piste dans le menu n'enregistre rien. Une langue inconnue ou hors liste : pas de bouton.
 
