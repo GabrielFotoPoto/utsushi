@@ -1,9 +1,10 @@
-//! Contrat du canal de paquets v1 (`utsushi-analyze` -> `utsushi-decode`, sous-lot F.2a).
+//! Contrat du canal de paquets v2 (`utsushi-analyze` -> `utsushi-decode`, sous-lot F.2a / F.6b).
 //!
 //! Distinct du tube de contrôle (plafonné à 256 octets hors `Probe`), ce canal transporte les paquets
-//! vidéo compressés (`avcC`/`hvcC` length-prefixed) directement du démultiplexeur vers le décodeur (#16).
+//! vidéo compressés (`avcC`/`hvcC` length-prefixed, ou flux élémentaire MPEG-4 Part 2) directement du
+//! démultiplexeur vers le décodeur (#16).
 //! Format binaire : `[longueur u32][étiquette u8][charge]`, entiers petit-boutiens, marqueur `UTPK`,
-//! version exacte `1` sans négociation (D11). Zéro `unsafe`, zéro allocation avant vérification des bornes.
+//! version exacte `2` sans négociation (D11). Zéro `unsafe`, zéro allocation avant vérification des bornes.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -17,7 +18,7 @@ use crate::message::{Codec, ColorMatrix, ErrorCode, Role, Rotation, Sar};
 pub const PACKET_MAGIC: [u8; 4] = *b"UTPK";
 
 /// Version exacte du canal de paquets (sans négociation, D11).
-pub const PACKET_PROTOCOL_VERSION: u16 = 1;
+pub const PACKET_PROTOCOL_VERSION: u16 = 2;
 
 /// Taille maximale de `CodecPrivate` (`avcC` / `hvcC`) : 64 Kio.
 pub const MAX_CODEC_PRIVATE_LEN: usize = 64 * 1024;
@@ -170,7 +171,7 @@ impl PacketMessage {
                 }
             }
             PacketMessage::StreamInit(init) => {
-                if !matches!(init.codec, Codec::H264 | Codec::Hevc) {
+                if !matches!(init.codec, Codec::H264 | Codec::Hevc | Codec::Mpeg4Part2) {
                     return Err(PacketError::InvalidField("codec"));
                 }
                 if init.width == 0 || init.width > MAX_DIMENSION {
@@ -665,7 +666,7 @@ fn read_stream_init_direct(
             PacketError::TrailingBytes(PacketKind::StreamInit)
         });
     }
-    if !matches!(codec, Codec::H264 | Codec::Hevc) {
+    if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Mpeg4Part2) {
         return Err(PacketError::InvalidField("codec"));
     }
     if width == 0 || width > MAX_DIMENSION {

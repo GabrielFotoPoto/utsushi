@@ -19,7 +19,7 @@ fn aller_retour(msg: &Message) -> Message {
 #[test]
 fn version_v4_sans_negociation() {
     // Une trame Hello annonçant la version 3 (ancienne) ou 5 (future) est refusée (CS2).
-    for bad_ver in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
+    for bad_ver in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, utsushi_ipc::PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(1); // Kind::Hello
         frame.extend_from_slice(b"UTSU");
