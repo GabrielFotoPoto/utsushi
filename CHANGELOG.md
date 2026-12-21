@@ -29,6 +29,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 - Analyseur tx3g (`mov_text`, MP4) et sa cible de fuzzing (lot ST.4 des sous-titres complets, T2) : `utsushi-analyze::subtitles::tx3g` produit des cues texte à partir d'échantillons préfixés par la longueur du texte sur 16 bits, en UTF-8 ou UTF-16 avec BOM, ignore les boîtes de style (`styl`, `hlit`, `krok`) et les échantillons vides, invalides, trop longs (64 Kio au plus) ou hors bornes (10 lignes, 2 048 octets, 1 h, 7 jours) sans empêcher la lecture des suivants ; texte assaini (contrôles, BiDi et invisibles retirés, marques U+200E/U+200F/U+061C gardées), jamais journalisé. Aucune dépendance, aucune écriture disque. Tests : `crates/utsushi-analyze/tests/subtitles_tx3g.rs` ; cible `tx3g` et semences `fuzz/seeds/tx3g/`.
 
+### Corrigé
+
+- Supervision des processus fils (`crates/utsushi-process/src/child.rs`, `launch.rs`, lot T2) :
+  - **Cause annoncée conservée** : quand le canal d'écriture vers un fils est déconnecté (`Child::send`, `Child::send_nowait`, `DemuxChild::send_raw`), la file de réception `events` est vidée avant `lost()` afin de retenir en priorité une erreur annoncée (`Failure::Reported`) ou une trame invalide (`Failure::Ipc`), avec attente bornée (`EXIT_WAIT_MS`) pour `send` et sans attente (`try_recv` seulement) pour `send_nowait`.
+  - **Horodatage de réception des échéances** : `Child::next_event` et `DemuxChild::next_event` traitent d'abord les messages déjà en file en comparant les échéances à leur heure de réception (un appelant en retard ne tue plus un fils qui a répondu à l'heure ; un message reçu après l'échéance reste rejeté en délai dépassé).
+  - **Refus système de fil d'exécution sans panique** : `thread::spawn` remplacé par `thread::Builder::new().spawn(...)` dans `Supervisor::finish_spawn` et `Supervisor::spawn_demux_stream`, avec retour `SpawnError::LaunchFailed { stage: LaunchStage::Threads, .. }` et arrêt propre du processus fils déjà lancé en cas d'échec.
+  - Aucune dépendance ajoutée, aucune donnée personnelle, `docs/INTERFACE.md`, `watchdog.rs` et `failure.rs` inchangés. Tests : `crates/utsushi-process/src/child.rs` (`supervision_tests`) et `crates/utsushi-process/tests/processus.rs`.
+
 ### Code, tests et cadrage
 
 - CI fuzzing guide (`fuzz-guided`) : le job séquentiel dépassait son plafond de 25 min depuis l'ajout de cibles de sous-titres (11 cibles × 121 s de fuzzing mesurées = 1 331 s, plus environ 2 min de construction Docker et le reste des étapes, soit 24,4 à 25,1 min par run). Il est remplacé par une matrice dynamique, une cible par job parallèle, alimentée par la liste de `fuzz/run.sh` ; chaque job garde l'image Docker, la vérification `.dockerignore` et les 120 s de fuzzing de sa cible, avec un artefact par cible (`fuzz-guided-out-<cible>`). Aucune action, permission ou dépendance nouvelle ; les actions restent épinglées par SHA.

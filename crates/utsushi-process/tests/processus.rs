@@ -851,3 +851,54 @@ fn a_silent_image_window_is_killed_after_the_window_delay() {
     assert_eq!(failure, Failure::SubtitleWindowTimeout);
     assert!(process_gone(pid));
 }
+
+// ---------------------------------------------------------------------------------------------
+// T2 - Supervision des fils : cause annoncee conservee et horodatage de reception
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un fils qui annonce `Error { CorruptMedia }` puis s'arrete avant que l'appelant lise `next_event`
+// WHEN l'appelant envoie des commandes jusqu'a la deconnexion du tube d'ecriture
+// THEN `send` retourne `SendError::Dead(Failure::Reported(ErrorCode::CorruptMedia))` (cause conservee).
+#[test]
+fn given_child_reported_error_before_next_event_when_send_hits_disconnected_outbox_then_reported_cause_is_preserved() {
+    let mut child = spawn("report-error-after-pool", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    assert!(child.wait_exited(Duration::from_secs(5)), "le fils doit s'arreter apres son message d'erreur");
+
+    // Sans appeler `next_event`, on envoie sur le tube jusqu'a ce que `write_loop` coupe `outbox`.
+    let mut dead_failure = None;
+    for _ in 0..64 {
+        match child.send(Message::Stats { epoch: 1 }) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(SendError::Dead(failure)) => {
+                dead_failure = Some(failure);
+                break;
+            }
+            Err(other) => panic!("SendError::Dead attendu, recu {other:?}"),
+        }
+    }
+    assert_eq!(
+        dead_failure,
+        Some(Failure::Reported(ErrorCode::CorruptMedia)),
+        "la cause annoncee par le fils doit primer sur Exited/Lost"
+    );
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils lance avec un delai de poignee de main court (200 ms) qui repond `Hello` a l'heure
+// WHEN l'appelant dort 350 ms (au-dela de l'echeance) avant d'appeler `next_event`
+// THEN le fils reste vivant et le `Hello` deja recu est delivre.
+#[test]
+fn given_child_replies_hello_on_time_when_caller_is_late_then_child_stays_alive_and_delivers_hello() {
+    let mut child = spawn("idle", &[], Peer::Decode, short(60_000, 2_000, 200));
+    std::thread::sleep(Duration::from_millis(350));
+    match child.next_event(Duration::from_secs(1)) {
+        Some(Event::Message(Message::Hello { role: Role::Decode })) => {}
+        other => panic!("Hello attendu malgre le retard de l'appelant, recu {other:?}"),
+    }
+    assert!(child.is_running(), "le fils a repondu a l'heure et doit rester vivant");
+    child.stop();
+}
