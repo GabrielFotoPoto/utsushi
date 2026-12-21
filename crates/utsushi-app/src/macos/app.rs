@@ -121,6 +121,8 @@ fn with_app(run: impl FnOnce(&Rc<App>)) {
 /// Lance le lecteur ; revient quand sa fenêtre se ferme.
 pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
+    // Lancé par un lien symbolique, macOS donne le chemin du lien.
+    let exe = exe.canonicalize().unwrap_or(exe);
     launch(Launch { command, children: children_of(&exe), is_background: false, on_ready: None })
 }
 

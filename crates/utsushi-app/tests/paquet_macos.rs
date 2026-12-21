@@ -83,8 +83,11 @@ fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
         let family = descendants(pid);
         for (pid, name) in &family {
             let pid = pid.to_string();
-            let network = output("/usr/sbin/lsof", &["-nP", "-a", "-p", &pid, "-i"]);
-            assert_eq!(network, "", "{name} a ouvert un socket réseau");
+            // Tous ses descripteurs, et non `-i` : une liste vide dirait autant « aucun socket » que « lsof a échoué ».
+            let open = output("/usr/sbin/lsof", &["-nP", "-a", "-p", &pid, "-d", "0-65535"]);
+            assert!(!open.contains("IPv4") && !open.contains("IPv6"), "{name} a ouvert un socket réseau : {open}");
+            let is_gone = !output("/bin/ps", &["-p", &pid, "-o", "stat="]).trim().starts_with(['S', 'R', 'U', 'I']);
+            assert!(open.lines().count() > 1 || is_gone, "{name} : lsof ne dit rien");
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -110,6 +113,11 @@ fn un_fils_modifie_apres_signature_est_refuse_avec_une_erreur_lisible() {
         std::fs::copy(package().join("Contents/Helpers").join(name), folder.join(name)).expect("copie");
     }
     let analyze = folder.join("utsushi-analyze-child");
+    let is_signed = || {
+        let verify = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&analyze).output();
+        verify.expect("codesign").status.success()
+    };
+    assert!(is_signed(), "la copie intacte reste signée");
     let mut bytes = std::fs::read(&analyze).expect("lecture");
     // Dans le code, loin des en-têtes : seule la signature peut le voir.
     let middle = bytes.len() / 3;
@@ -117,12 +125,13 @@ fn un_fils_modifie_apres_signature_est_refuse_avec_une_erreur_lisible() {
     std::fs::remove_file(&analyze).expect("remplacement");
     std::fs::write(&analyze, &bytes).expect("écriture");
     std::fs::set_permissions(&analyze, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("droits");
+    assert!(!is_signed(), "la signature voit la modification");
 
     let film = Scratch::new("modifie.mov", film());
     let (sender, events) = mpsc::channel();
     let config = EngineConfig {
         reaper_exe: folder.join("utsushi-reaper"),
-        analyze_exe: analyze,
+        analyze_exe: analyze.clone(),
         decode_exe: folder.join("utsushi-decode"),
         timeouts: Timeouts::default(),
         color: ColorSetting::default(),
