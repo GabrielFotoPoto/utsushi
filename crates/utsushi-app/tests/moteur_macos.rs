@@ -5,6 +5,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Once, OnceLock};
@@ -232,6 +233,28 @@ fn en_pause_rien_ne_bouge_sauf_un_saut_ou_une_image() {
     assert!(player.position() > next);
 }
 
+/// L'interface attend `Started` pour quitter l'écran d'ouverture.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn l_ouverture_est_annoncee_meme_en_pause_ou_apres_la_derniere_image() {
+    let file = Scratch::new("ouverture.mov", film());
+    let mut player = Player::new(config());
+    player.open(&file.0);
+    player.engine.send(Command::Pause);
+    player.started();
+    assert_eq!(image(player.position()), 0);
+    assert_eq!(player.during(Duration::from_millis(300)), []);
+
+    // Une position hors du film est ramenée dans ses bornes.
+    for target_us in [i64::MIN, i64::MAX] {
+        player.open(&file.0);
+        player.seek(target_us);
+        player.started();
+        let events = player.during(Duration::from_millis(500));
+        assert!(!events.iter().any(|event| matches!(event, Event::Failed { .. })), "{events:?}");
+    }
+}
+
 #[test]
 #[ignore = "décodeur matériel exigé"]
 fn vingt_sauts_d_un_coup_finissent_sur_le_dernier() {
@@ -286,6 +309,17 @@ fn un_fils_absent_ou_un_fichier_refuse_est_une_erreur_lisible() {
     assert_eq!(player.failure(), ErrorKind::DecoderStopped);
     player.open(Path::new("/DEMO-absent/film.mov"));
     assert_eq!(player.failure(), ErrorKind::Missing);
+
+    // Un tube sans écrivain bloquerait celui qui l'ouvre.
+    let pipe = Scratch::new("tube.mov", &[]);
+    std::fs::remove_file(&pipe.0).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe.0).status().unwrap().success());
+    player.open(&pipe.0);
+    assert_eq!(player.failure(), ErrorKind::OpenFailed);
+    let secret = Scratch::new("interdit.mov", &[]);
+    std::fs::set_permissions(&secret.0, std::fs::Permissions::from_mode(0o000)).unwrap();
+    player.open(&secret.0);
+    assert_eq!(player.failure(), ErrorKind::Denied);
 
     let absent = EngineConfig { reaper_exe: "/DEMO-absent/faucheur".into(), ..config() };
     assert!(Engine::start(absent, None, |_| {}).is_err());

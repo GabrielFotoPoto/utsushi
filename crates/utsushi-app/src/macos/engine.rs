@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use utsushi_ipc::limits::MAX_POSITION_US;
 use utsushi_ipc::{ChapterInfo, Message, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{
     Child, ChildRole, ChildSpec, DemuxChild, Event as ChildEvent, Failure, Launcher, PacketEnd, Timeouts, packet_link,
@@ -341,6 +342,10 @@ fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Opti
 
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction.
 fn open_file(path: &Path) -> Result<File, ErrorKind> {
+    // Regardé avant d'ouvrir : ouvrir un tube sans écrivain attendrait sans fin.
+    if !path.metadata().map_err(|error| kind_of_io(&error))?.is_file() {
+        return Err(ErrorKind::OpenFailed);
+    }
     let file = File::open(path).map_err(|error| kind_of_io(&error))?;
     match file.metadata() {
         Ok(metadata) if metadata.is_file() => Ok(file),
@@ -553,6 +558,8 @@ impl Play {
     }
 
     fn begin_seek(&mut self, target_us: i64, renderer: &mut Renderer) -> Result<(), Stop> {
+        // Une image peut porter une heure négative : reprendre juste après elle ne doit pas être refusé.
+        let target_us = target_us.clamp(0, MAX_POSITION_US);
         let decoder = self.decoder.as_mut().ok_or(ErrorKind::Internal)?;
         // Le fils peut réécrire toutes ses images dès qu'il lit la demande : le rendu les oublie d'abord.
         renderer.quiesce_for_seek()?;
@@ -610,7 +617,7 @@ impl Play {
                     sink(Event::Limited { percent, requested: self.requested_rate });
                 }
                 self.pacer.decide(frame.pts_us, now_us)
-            } else if self.show_one || self.pending_steps > 0 {
+            } else if self.show_one || self.pending_steps > 0 || self.announcement.is_some() {
                 Decision::Show
             } else {
                 break;
@@ -651,6 +658,10 @@ impl Play {
         if self.end == End::Received && self.queue.is_empty() && !self.seeking {
             self.end = End::Announced;
             self.pending_steps = 0;
+            // Un saut après la dernière image finit le film avant qu'une image ne soit montrée.
+            if let Some(started) = self.announcement.take() {
+                sink(Event::Started(Started { serial, ..started }));
+            }
             sink(Event::Ended);
         }
         Ok(())
