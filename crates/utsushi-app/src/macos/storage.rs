@@ -82,6 +82,10 @@ impl Storage {
         self.data.borrow().is_private()
     }
 
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.data.borrow().is_excluded(path)
+    }
+
     /// De 0 à 100.
     pub fn volume(&self) -> i32 {
         self.data.borrow().preferences().volume.into()

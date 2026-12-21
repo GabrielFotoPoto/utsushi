@@ -39,8 +39,10 @@ mod scenario {
     use slint::{ComponentHandle, Model as _, Timer};
     use utsushi_app::data::{Data, RecentItem};
     use utsushi_app::macos::app::{App, Launch, launch};
+    use utsushi_app::macos::now_playing::Key;
     use utsushi_app::macos::storage;
     use utsushi_app::macos::window::view_of;
+    use utsushi_app::media_controls::MediaCommand;
     use utsushi_ui::cmdline::Command;
     use utsushi_ui::{ErrorKind, MainWindow, Model, Screen};
 
@@ -253,6 +255,15 @@ mod scenario {
             self.press("⌃␣");
             pause(200).await;
             assert!(self.app.model().is_playing());
+            for (key, is_playing) in [
+                (Key::PlayPause, false),
+                (Key::Command(MediaCommand::Pause), false),
+                (Key::Command(MediaCommand::Play), true),
+                (Key::Command(MediaCommand::Play), true),
+            ] {
+                self.app.on_media_key(key);
+                assert_eq!(self.app.model().is_playing(), is_playing, "{key:?}");
+            }
             self.expect("␣", |model| !model.is_playing()).await;
             let paused_at = self.app.model().position_us();
             self.expect("⌘→", |model| model.position_us() > paused_at).await;
@@ -441,6 +452,10 @@ mod scenario {
             let before = stored().recents();
             self.app.open_path(folder().join("DEMO-2.mov"));
             self.until_model("lecture privée", |model| model.is_playing() && model.position_us() > 200_000).await;
+            for key in [Key::PlayPause, Key::Command(MediaCommand::Pause)] {
+                self.app.on_media_key(key);
+                assert!(self.app.model().is_playing(), "aucune touche du système en mode privé");
+            }
             assert_eq!(stored().recents(), before, "le mode privé n'écrit rien");
             self.main().invoke_pref_set("private".into(), 0);
 

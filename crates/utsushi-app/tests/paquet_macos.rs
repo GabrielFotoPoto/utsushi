@@ -156,6 +156,70 @@ fn quitter_par_le_systeme_garde_la_position() {
     assert_eq!(resume.lines().count(), 2, "{resume}");
 }
 
+/// Un lancement par le système, comme un double clic dans le Finder. Rend la main une fois le fichier remis.
+fn open_with_system(film: &Path, home: &Path) {
+    let status = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(package())
+        .args(["--env", &format!("HOME={}", home.display()), "--env", &format!("TMPDIR={}", home.display())])
+        .arg(film)
+        .status()
+        .expect("open");
+    assert!(status.success(), "open : {status}");
+}
+
+/// Les processus principaux du paquet, qu'aucun essai n'a lancés lui-même.
+fn main_processes() -> Vec<u32> {
+    let program = package().join("Contents/MacOS/utsushi");
+    let table = output("/bin/ps", &["-axo", "pid=,comm="]);
+    let rows = table.lines().filter_map(|line| line.trim().split_once(' '));
+    rows.filter(|(_, command)| Path::new(command.trim()) == program).filter_map(|(pid, _)| pid.parse().ok()).collect()
+}
+
+/// Le lecteur lancé par le système : lui seul est arrêté à la fin.
+struct Opened(u32);
+
+impl Opened {
+    fn has_children(&self, names: &[&str]) -> bool {
+        let family = descendants(self.0);
+        names.iter().all(|name| family.iter().any(|(_, command)| command.ends_with(name)))
+    }
+
+    fn wait_for(&self, names: &[&str]) {
+        let limit = Instant::now() + Duration::from_secs(15);
+        while !self.has_children(names) {
+            assert!(Instant::now() < limit, "{names:?} attendus : {:?}", descendants(self.0));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = Command::new("/bin/kill").arg(self.0.to_string()).status();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// CM17 : le fichier du lancement est lu, puis un second, reconnu à son fil du son, dans le même processus.
+#[test]
+#[ignore = "paquet, écran et décodeur matériel exigés"]
+fn le_finder_ouvre_ses_fichiers_dans_le_lecteur_deja_ouvert() {
+    assert_eq!(main_processes(), Vec::<u32>::new(), "fermer Utsushi avant la recette");
+    let silent = Scratch::new("finder.mov", &film_of(500));
+    let home = ScratchFolder::new("maison-finder");
+    open_with_system(&silent.0, &home.0);
+    let opened = main_processes();
+    let [pid] = opened[..] else { panic!("un seul lecteur attendu : {opened:?}") };
+    let player = Opened(pid);
+    player.wait_for(&CHILDREN);
+    assert!(!player.has_children(&["utsushi-audio"]));
+
+    open_with_system(&fixture("ZZ-TEST-s3-h264-aac.mp4"), &home.0);
+    player.wait_for(&["utsushi-audio"]);
+    assert_eq!(main_processes(), [pid], "aucun second lecteur");
+}
+
 #[test]
 #[ignore = "paquet exigé"]
 fn un_fils_modifie_apres_signature_est_refuse_avec_une_erreur_lisible() {

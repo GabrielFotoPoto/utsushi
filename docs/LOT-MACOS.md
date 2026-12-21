@@ -254,7 +254,7 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.8** Intégration de l'application (**fait** : M.8a, M.8b et M.8c, voir plus bas) | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
 | **M.9** Données locales (**fait** : M.9a stockage, voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md), et M.9b, voir plus bas) | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
 | **M.10** Son (**fait** : M.10a fils audio, M.10b lecteur, voir plus bas ; CM20 non éprouvé avec un vrai débranchement) | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `cpal`, `rubato`, `objc2-audio-toolbox`, `objc2-core-audio-types` (toutes déjà dans `Cargo.lock`) |
-| **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
+| **M.11** Ouverture par le Finder et contrôles système (**fait**, voir plus bas ; `--new-window` sans effet propre) | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
 | **M.12** Recette, signature et livraison | recette macOS (zéro socket réseau, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
 
 ### M.5a : MP4 et AVI par paquets
@@ -319,7 +319,7 @@ Tests : `crates/utsushi-app/tests/moteur_macos.rs` (vrais fils confinés, vrai G
 - **Touches de modification** : Slint annonce Maj et ⌘ par les caractères que Windows emploie pour Ctrl+P et Ctrl+Q. `input_from_slint_on_macos` les écarte : ⌘ puis Maj ouvrait sinon la liste de lecture.
 - **Sans son**, l'interface ne propose ni volume ni sous-titres (`ui/platform.slint`).
 
-Écarts : ratio non imposé quand on redimensionne la fenêtre ; une seule instance et « Ouvrir avec » du Finder en M.11.
+Écart : ratio non imposé quand on redimensionne la fenêtre.
 
 Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au clavier (CM15 et CM16), lancé par `scripts/verify.sh`. **Non vérifié** : barre du plein écran et transition (l'essai le dit quand l'écran est verrouillé) ; souris, pavé tactile, glisser-déposer et menu contextuel ; ⌘E, ⌘M, ⌘H, ⌥← et ⌥→ (chapitres) ; placement de la vidéo, du bandeau et des fenêtres filles à l'œil ; VoiceOver ; vrais films.
 
@@ -340,7 +340,7 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Place de la fenêtre** : en points, comptés depuis le bas de l'écran principal. Elle y revient tant que 100 points de sa barre de titre restent visibles et qu'elle tient dans un écran ; sinon elle s'ouvre au centre. Rien n'est gardé en plein écran ni depuis le Dock.
 - **Effacer vaut pour le fichier ouvert** : après « Effacer la reprise », « Effacer l'historique » ou un passage par le mode privé, la position du fichier ouvert n'est pas réécrite quand on le quitte.
 - **Reprise et préférences** : un fichier qui démarre pendant que les préférences sont ouvertes reprend à leur fermeture.
-- **Deux lecteurs ouverts** : chacun réécrirait les fichiers en entier. Le premier les tient par un verrou (`fr.utsushi.lecteur.lock`, vide, dans le dossier temporaire de l'utilisateur) ; le second reprend les réglages, ne garde rien et affiche le message du stockage indisponible. L'instance unique (M.11) remplacera cette règle.
+- **Deux lecteurs ouverts** : chacun réécrirait les fichiers en entier. Le premier les tient par un verrou (`fr.utsushi.lecteur.lock`, vide, dans le dossier temporaire de l'utilisateur) ; le second reprend les réglages, ne garde rien et affiche le message du stockage indisponible. Depuis M.11, le Finder n'ouvre jamais de second lecteur ; il en faut un lancé depuis le terminal ou par `open -n`.
 - **Dialogue d'ouverture** : AppKit note le dernier dossier visité dans les réglages de l'application. Le lecteur efface cette note après chaque dialogue, au démarrage et à la fermeture (clés `NSNavLastRootDirectory`, `NSNavLastCurrentDirectory`, `NSOSPLastRootDirectory`). L'effacement n'a pas été observé avec un vrai dialogue.
 - **Chemins** : les `..` sont retirés à l'ouverture, pour qu'un fichier n'ait qu'une position et qu'une ligne.
 - **Fermeture par le système** (« Quitter » du Dock, extinction) : la position est gardée aussi ; macOS arrête alors l'application sans rendre la main à sa boucle d'événements.
@@ -365,6 +365,17 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Après la dernière image, en accéléré**, le son se tait : il en serait encore loin.
 - **Essais** : `crates/utsushi-audio/tests/son_macos.rs` (vrai fils confiné : codecs, ordre des canaux, refus, sauts, pistes), `crates/utsushi-app/tests/son_macos.rs` (heure du son à volume nul), `moteur_macos.rs`, scénario de la fenêtre, recette du paquet (aucun socket réseau avec le fils audio).
 - **Non vérifié** : écoute par une personne ; débranchement réel d'un casque (CM20) ; Bluetooth et sa latence ; sortie à plus de deux canaux ; dérive entre l'image et le son sur un vrai film ; gestes du pavé tactile ; compilation Windows des fichiers communs déplacés (`ring/windows.rs`, `audio.rs`, `audio_sync.rs`, `engine.rs`), laissée à la CI de la PR.
+
+### M.11 : Finder et contrôles du système (2026-12-21)
+
+- **Ouvrir avec** (`documents.rs`) : MP4, MOV, MKV et AVI proposés dans le Finder, jamais comme lecteur par défaut (`LSHandlerRank` = `Alternate`). Le fichier s'ouvre dans la fenêtre déjà ouverte, ramenée devant (CM17). Un message du système ne peut qu'ouvrir un fichier (CM18), le premier s'il y en a plusieurs.
+- **À l'écoute et touches multimédia** (`now_playing.rs`) : lecture, pause, fichier suivant et précédent. Mêmes règles que sous Windows, dans `media_controls.rs`, commun : macOS n'apprend qu'un titre général, jamais le nom du fichier, et rien en mode privé ou pour un dossier exclu.
+- **RGPD (5 questions)** : aucune donnée nouvelle ; un état de lecture et un titre général, montrés par macOS le temps de la lecture, effacés à la fermeture du fichier ou du lecteur.
+- **Dépendance ajoutée** : `objc2-media-player` 0.3.2 (même projet et mêmes licences que les autres `objc2-*`, rien d'autre derrière elle).
+- **Essais** : recette du paquet avec la vraie commande `open` (lancement, puis second fichier dans le même processus) ; ce que MediaPlayer tient vraiment, relu après chaque état ; scénario de la fenêtre pour les touches et leur refus en mode privé.
+- **Plein écran vérifié à la main** le 2026-12-21, avec le paquet ouvert par `open`, sur un écran externe 4K : la fenêtre le couvre, la barre se montre à sa place puis disparaît sans activité.
+- **Écarts** : lancé depuis le terminal, le programme ouvre toujours un nouveau lecteur, avec ou sans `--new-window`.
+- **Non vérifié** : vraies touches d'un clavier ou d'un casque, bloc « À l'écoute » vu à l'écran, double clic et dépôt sur l'icône du Dock à la souris ; compilation Windows de `smtc.rs`, laissée à la CI.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 

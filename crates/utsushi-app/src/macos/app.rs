@@ -38,8 +38,10 @@ use utsushi_ui::{
     wire_seek_time_bar, wire_seek_time_main,
 };
 
+use super::documents;
 use super::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started};
 use super::menu::{Commands, ItemState, Menus};
+use super::now_playing::{Key, NowPlaying};
 use super::osd::Overlay;
 use super::storage;
 use super::storage::{Notice, Settings, Storage};
@@ -47,6 +49,7 @@ use super::system::{self, Activity, Pick};
 use super::window::{self, ChildWindow, Watch, bottom_strip, centered};
 use crate::data::{Data, ExclusionNote};
 use crate::folder::{self, Direction};
+use crate::media_controls::{MediaCommand, SystemControls, compute_snapshot, resolve_action};
 use crate::panels;
 
 /// Barre du plein écran, en points : sa hauteur et sa marge aux bords de l'écran (C37).
@@ -103,6 +106,8 @@ pub struct Launch {
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+    /// Fichier remis par le système avant que la fenêtre ne soit prête.
+    static EARLY_DOCUMENT: Cell<Option<PathBuf>> = const { Cell::new(None) };
 }
 
 fn with_app(run: impl FnOnce(&Rc<App>)) {
@@ -157,6 +162,7 @@ pub fn launch(launch: Launch) -> Result<(), StartError> {
 
     let main = MainWindow::new().map_err(window_error)?;
     settings.language.apply().map_err(window_error)?;
+    let documents = MainThreadMarker::new().map(|mtm| documents::listen(mtm, open_document));
     announce_platform(&main.global::<Platform>());
     apply_theme_to_main(&main, &theme);
     wire_seek_time_main(&main);
@@ -170,7 +176,21 @@ pub fn launch(launch: Launch) -> Result<(), StartError> {
     if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
         app.shut_down();
     }
+    drop(documents);
     failure.take().map_or(result, Err)
+}
+
+/// Le système demande d'ouvrir un fichier. Au lancement, il le fait avant que la fenêtre ne soit prête.
+fn open_document(path: PathBuf) {
+    let is_ready = APP.with(|slot| slot.borrow().is_some());
+    if is_ready {
+        with_app(|app| {
+            app.show_window();
+            app.open_path(path);
+        });
+    } else {
+        EARLY_DOCUMENT.set(Some(path));
+    }
 }
 
 /// Ce qui attend que la fenêtre existe.
@@ -219,6 +239,8 @@ struct OpenFile {
     is_presented: bool,
     /// Vu en mode privé, ou ouvert quand l'utilisateur a effacé ses positions : la sienne ne sera pas gardée.
     is_untracked: bool,
+    /// Dans un dossier exclu : le système n'en sait rien.
+    is_excluded: bool,
     /// Reprise annoncée, pas encore faite : un panneau ouvert refuse les sauts.
     resume_at: Option<i64>,
 }
@@ -262,6 +284,7 @@ pub struct App {
     bitrate_timer: Timer,
     /// Court tant qu'un nouveau volume attend d'être écrit.
     volume_timer: Timer,
+    now_playing: RefCell<SystemControls<NowPlaying>>,
     menus: RefCell<Option<Menus>>,
     bar: RefCell<Option<ChildWindow<BarWindow>>>,
     shortcuts: RefCell<Option<ChildWindow<ShortcutsWindow>>>,
@@ -356,6 +379,9 @@ impl App {
             playlist_opening: Cell::default(),
             playlist_auto_advance: Cell::default(),
             guard: RefCell::new(SleepGuard::new(Activity::default())),
+            now_playing: RefCell::new(SystemControls::from_backend(NowPlaying::new(|key| {
+                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_media_key(key)));
+            }))),
             bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
             cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
             idle_timer: Timer::default(),
@@ -389,13 +415,21 @@ impl App {
         app.apply_window_level();
         app.storage.show(main);
         app.refresh();
-        if let Some(path) = command.open {
+        if let Some(path) = EARLY_DOCUMENT.take().or(command.open) {
             app.open_path(path);
         }
         if let Some(on_ready) = on_ready {
             on_ready(&app);
         }
         Ok(())
+    }
+
+    /// Un fichier ouvert depuis le Finder se montre, même si la fenêtre était dans le Dock.
+    fn show_window(&self) {
+        if self.window.isMiniaturized() {
+            self.window.deminiaturize(None);
+        }
+        self.window.makeKeyAndOrderFront(None);
     }
 
     /// Un rappel qui ne garde pas l'application en vie.
@@ -494,7 +528,7 @@ impl App {
             app.storage.change_exclusions(|data| {
                 usize::try_from(index).map_or(ExclusionNote::NotAFolder, |index| data.remove_exclusion(index))
             });
-            app.storage.show(&app.main);
+            app.on_exclusions_changed();
         }));
         main.on_open_recent(self.callback(|app, index| {
             if let Some(path) = app.storage.recent(index) {
@@ -819,6 +853,7 @@ impl App {
             probe: None,
             is_presented: false,
             is_untracked: false,
+            is_excluded: self.storage.is_excluded(&path),
             resume_at: None,
         });
         self.show_matrix_notice(None);
@@ -1105,6 +1140,7 @@ impl App {
         let is_shown = model.has_video() && !is_covered;
         self.guard.borrow_mut().update(model.is_playing());
         let title = if model.has_video() { self.shown_name() } else { None };
+        self.tell_system(&model);
         drop(model);
         self.window.setTitle(&NSString::from_str(title.as_deref().unwrap_or("Utsushi")));
         self.video.set_visible(is_shown);
@@ -1113,6 +1149,36 @@ impl App {
         }
         if self.was_covered.replace(is_covered) && !is_covered {
             self.main.invoke_focus_window();
+        }
+    }
+
+    /// Le bloc « À l'écoute » : un titre général, jamais celui du fichier.
+    fn tell_system(&self, model: &Model) {
+        let is_excluded = self.file.borrow().as_ref().is_some_and(|file| file.is_excluded);
+        let title = self.main.global::<Texts>().get_smtc_title();
+        let (has_video, is_playing, is_ended) = (model.has_video(), model.is_playing(), model.is_ended());
+        let is_private = self.storage.is_private();
+        let snapshot = compute_snapshot(is_private, is_excluded, has_video, is_playing, is_ended, &title);
+        self.now_playing.borrow_mut().apply(&snapshot);
+    }
+
+    /// Une touche multimédia, d'un clavier, d'un casque ou du centre de contrôle. Refusée quand rien n'est publié.
+    pub fn on_media_key(&self, key: Key) {
+        if self.storage.is_private() || self.file.borrow().as_ref().is_none_or(|file| file.is_excluded) {
+            return;
+        }
+        let action = {
+            let model = self.model.borrow();
+            let is_playing = model.is_playing();
+            let command = match key {
+                Key::Command(command) => command,
+                Key::PlayPause if is_playing => MediaCommand::Pause,
+                Key::PlayPause => MediaCommand::Play,
+            };
+            resolve_action(command, model.has_video(), is_playing, model.is_ended())
+        };
+        if let Some(action) = action {
+            self.change(|model| model.perform(action));
         }
     }
 
@@ -1479,11 +1545,19 @@ impl App {
         self.main.window().with_winit_window(|window| window.set_window_level(level));
     }
 
+    fn on_exclusions_changed(&self) {
+        if let Some(file) = self.file.borrow_mut().as_mut() {
+            file.is_excluded = self.storage.is_excluded(&file.path);
+        }
+        self.storage.show(&self.main);
+        self.refresh();
+    }
+
     fn exclude_folder(&self) {
         let prompt = self.main.global::<Texts>().get_add_folder();
         let then = self.callback(|app, path: PathBuf| {
             app.storage.change_exclusions(|data| data.add_exclusion(&path));
-            app.storage.show(&app.main);
+            app.on_exclusions_changed();
         });
         system::pick(&self.window, Pick::Folder, &prompt, then);
     }
