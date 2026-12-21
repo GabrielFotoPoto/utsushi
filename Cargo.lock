@@ -4982,6 +4982,7 @@ dependencies = [
  "utsushi-analyze",
  "utsushi-ipc",
  "utsushi-process",
+ "utsushi-riff",
 ]
 
 [[package]]
@@ -5065,6 +5066,10 @@ dependencies = [
  "windows",
  "winit",
 ]
+
+[[package]]
+name = "utsushi-riff"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "utsushi-store"

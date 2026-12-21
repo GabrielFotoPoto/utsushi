@@ -640,3 +640,118 @@ fn f6b2_given_changed_vol_mid_stream_when_demuxed_then_error() {
     let err = d.next_packet().expect_err("changement de VOL doit echouer");
     assert_eq!(err.code(), ErrorCode::CorruptMedia);
 }
+
+/// Source instrumentee comptant les appels `read` et `seek` pour prouver O(1) seeks a l'ouverture `idx1`.
+struct CountingReader {
+    inner: Cursor<Vec<u8>>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    seeks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingReader {
+    fn new(
+        bytes: Vec<u8>,
+    ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seeks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (Self { inner: Cursor::new(bytes), reads: reads.clone(), seeks: seeks.clone() }, reads, seeks)
+    }
+}
+
+impl std::io::Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for CountingReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.seeks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.seek(pos)
+    }
+}
+
+/// F.6b.2 (`utsushi-riff`) : a l'ouverture avec `idx1`, le nombre d'appels `read`/`seek` ne croit pas
+/// avec le nombre de chunks (hormis la lecture sequentielle de `idx1` par blocs de 64 Kio).
+#[test]
+fn f6b2_open_with_idx1_io_calls_do_not_scale_with_chunk_count() {
+    use std::sync::atomic::Ordering;
+
+    let vol = build_vol(320, 240, false, false, false);
+    let key = make_vop(VopType::I, b"ZZ-TEST-K");
+    let p = make_vop(VopType::P, b"ZZ-TEST-P");
+
+    let measure = |n_chunks: usize| -> (usize, usize) {
+        let frames: Vec<(Vec<u8>, bool)> =
+            (0..n_chunks).map(|i| if i % 10 == 0 { (key.clone(), true) } else { (p.clone(), false) }).collect();
+        let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+            fourcc: *b"XVID",
+            width: 320,
+            height: 240,
+            scale: 1,
+            rate: 25,
+            strf_extra: &vol,
+            frames: &frames,
+            with_idx1: true,
+        });
+        let (reader, reads, seeks) = CountingReader::new(avi);
+        let _demux = AviDemuxer::open(reader).expect("ouverture AVI");
+        (reads.load(Ordering::Relaxed), seeks.load(Ordering::Relaxed))
+    };
+
+    // 200 chunks (idx1 = 3 200 o -> 1 bloc 64 Kio) vs 4 000 chunks (idx1 = 64 000 o -> 1 bloc 64 Kio).
+    let (reads_200, seeks_200) = measure(200);
+    let (reads_4000, seeks_4000) = measure(4_000);
+    assert_eq!(seeks_4000, seeks_200, "le nombre de seeks ne doit pas croitre avec le nombre de chunks");
+    assert_eq!(reads_4000, reads_200, "le nombre de reads ne doit pas croitre tant que idx1 tient dans 1 bloc 64 Kio");
+
+    // 10 000 chunks (idx1 = 160 000 o -> 3 blocs 64 Kio) vs 20 000 chunks (320 000 o -> 5 blocs 64 Kio) :
+    // au plus +1 seek pour revenir a idx1 apres resolve_idx1_base, puis 0 seek supplementaire ensuite.
+    let (reads_10000, seeks_10000) = measure(10_000);
+    let (reads_20000, seeks_20000) = measure(20_000);
+    assert!(seeks_10000 <= seeks_200 + 1, "au plus +1 seek pour reprendre idx1 apres resolve_idx1_base");
+    assert_eq!(seeks_20000, seeks_10000, "0 seek supplementaire entre 10 000 et 20 000 chunks");
+    assert_eq!(reads_10000, reads_200 + 2, "seulement +2 lectures sequentielles 64 Kio pour 3 blocs");
+    assert_eq!(reads_20000, reads_10000 + 2, "seulement +2 lectures sequentielles 64 Kio pour 5 blocs");
+}
+
+/// F.6b.2 (`utsushi-riff`) : un en-tete RIFF reel different de l'index au milieu du flux renvoie
+/// `CorruptMedia` exact a la lecture, sans repli en cours de lecture.
+#[test]
+fn f6b2_mid_stream_header_mismatch_returns_corrupt_media_without_fallback() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let p1 = make_vop(VopType::P, b"ZZ-TEST-p1");
+    let p2 = make_vop(VopType::P, b"ZZ-TEST-p2");
+    let base_avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(k0.clone(), true), (p1.clone(), false), (p2.clone(), false)],
+        with_idx1: true,
+    });
+
+    // Trouve la position du 2e chunk `00dc` (p1) dans `movi`.
+    let first_dc = base_avi.windows(4).position(|w| w == b"00dc").unwrap();
+    let second_dc = first_dc + 4 + base_avi[first_dc + 4..].windows(4).position(|w| w == b"00dc").unwrap();
+
+    // Cas A : FourCC reel mute en `99xx` au milieu du flux (meme taille -> idx1 continu a l'ouverture).
+    let mut bad_fourcc = base_avi.clone();
+    bad_fourcc[second_dc..second_dc + 4].copy_from_slice(b"99xx");
+    let mut d = AviDemuxer::open(Cursor::new(bad_fourcc)).expect("ouverture sans sondage du milieu");
+    assert_eq!(d.next_packet().expect("paquet 0 OK").unwrap().data, k0);
+    let err = d.next_packet().expect_err("ecart FourCC reel au milieu -> CorruptMedia");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // Cas B : taille reelle dans l'en-tete du 2e chunk mutee -> CorruptMedia exact a la lecture.
+    let mut bad_size = base_avi;
+    bad_size[second_dc + 4..second_dc + 8].copy_from_slice(&((p1.len() as u32) + 1).to_le_bytes());
+    let mut d = AviDemuxer::open(Cursor::new(bad_size)).expect("ouverture sans sondage du milieu");
+    assert_eq!(d.next_packet().expect("paquet 0 OK").unwrap().data, k0);
+    let err = d.next_packet().expect_err("ecart taille reelle au milieu -> CorruptMedia");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}

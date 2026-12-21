@@ -13,6 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
 use utsushi_ipc::mpeg4::{MAX_VOL_SCAN_BYTES, VolError, VolReject, find_and_parse_vol};
+use utsushi_riff::{IndexedChunk, RiffError};
 
 use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, is_parameter_set, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
@@ -52,9 +53,11 @@ impl Chunk {
 /// Une image du fichier. Une taille nulle est une image répétée : elle compte dans le temps, sans paquet.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sample {
-    offset: u64,
+    pub(super) chunk_id: [u8; 4],
+    pub(super) offset: u64,
     pub(super) size: u32,
     pub(super) keyframe: bool,
+    pub(super) keyframe_verified: bool,
 }
 
 impl Sample {
@@ -65,6 +68,10 @@ impl Sample {
 
     fn end(&self) -> u64 {
         self.offset.saturating_add(self.size.into())
+    }
+
+    fn chunk_pos(&self) -> u64 {
+        self.offset.saturating_sub(8)
     }
 }
 
@@ -338,9 +345,11 @@ impl<R: Read + Seek> Source<R> {
                     }
                 };
                 let sample = Sample {
+                    chunk_id: [i0, i1, i2, i3],
                     offset: offset.saturating_add(base).saturating_add(8),
                     size: u32::from_le_bytes([s0, s1, s2, s3]),
                     keyframe: u32::from_le_bytes([f0, f1, f2, f3]) & AVIIF_KEYFRAME != 0,
+                    keyframe_verified: false,
                 };
                 push_sample(&mut samples, sample)?;
             }
@@ -368,9 +377,11 @@ impl<R: Read + Seek> Source<R> {
             for [o0, o1, o2, o3, s0, s1, s2, s3] in entries.as_chunks::<DML_ENTRY_BYTES>().0 {
                 let size = u32::from_le_bytes([*s0, *s1, *s2, *s3]);
                 let sample = Sample {
+                    chunk_id: [0; 4],
                     offset: base.saturating_add(u32::from_le_bytes([*o0, *o1, *o2, *o3]).into()),
                     size: size & !NOT_KEYFRAME,
                     keyframe: size & NOT_KEYFRAME == 0,
+                    keyframe_verified: false,
                 };
                 push_sample(&mut samples, sample)?;
             }
@@ -452,7 +463,13 @@ impl<R: Read + Seek> Source<R> {
         for part in data {
             self.walk(*part, stream, &mut |source, chunk| {
                 if chunk.size as usize > FILLER_BYTES {
-                    found = Some(source.sample(Sample { offset: chunk.start, size: chunk.size, keyframe: true })?);
+                    found = Some(source.sample(Sample {
+                        chunk_id: chunk.id,
+                        offset: chunk.start,
+                        size: chunk.size,
+                        keyframe: true,
+                        keyframe_verified: false,
+                    })?);
                 }
                 Ok(found.is_none())
             })?;
@@ -495,7 +512,13 @@ impl<R: Read + Seek> Source<R> {
         let mut samples = Vec::new();
         for part in data {
             self.walk(*part, stream, &mut |source, chunk| {
-                let sample = Sample { offset: chunk.start, size: chunk.size, keyframe: false };
+                let sample = Sample {
+                    chunk_id: chunk.id,
+                    offset: chunk.start,
+                    size: chunk.size,
+                    keyframe: false,
+                    keyframe_verified: false,
+                };
                 let head = source.head(sample)?;
                 let keyframe = format.nals(&head).iter().any(|nal| matches!(nal_type(nal), NAL_IDR | NAL_SPS));
                 push_sample(&mut samples, Sample { keyframe, ..sample })?;
@@ -533,14 +556,34 @@ impl<R: Read + Seek> Source<R> {
         self.read_vec(sample.offset, usize::try_from(sample.size).unwrap_or(HEAD_BYTES).min(HEAD_BYTES))
     }
 
-    /// Lit le debut d'un paquet MPEG-4 Part 2 (borne a `MAX_VOL_SCAN_BYTES`) pour verifier l'en-tete VOP.
-    pub(super) fn head_for_vop(&mut self, sample: Sample) -> Result<Vec<u8>> {
-        let to_read = usize::try_from(sample.size).unwrap_or(MAX_VOL_SCAN_BYTES).min(MAX_VOL_SCAN_BYTES);
-        self.read_vec(sample.offset, to_read)
+    /// Lit l'en-tete RIFF reel (8 octets) et la charge utile d'un paquet MPEG-4 Part 2 en une seule operation,
+    /// puis controle FourCC et taille contre l'index (`CorruptMedia` exact en cas d'ecart, sans repli).
+    pub(super) fn verified_sample(&mut self, sample: Sample) -> Result<Vec<u8>> {
+        utsushi_riff::read_verified_chunk(
+            &mut self.reader,
+            sample.chunk_pos(),
+            sample.chunk_id,
+            sample.size,
+            MAX_VIDEO_PACKET_BYTES,
+        )
+        .map_err(map_riff_error)
     }
 
-    /// Extrait les echantillons video MPEG-4 Part 2 via `idx1` strict (couverture continue de `movi`
-    /// sur toutes les pistes, hors `JUNK` / `LIST rec `), avec repli borne sur `movi`.
+    /// Lit le debut d'un paquet MPEG-4 Part 2 (borne a `MAX_VOL_SCAN_BYTES`) en verifiant son en-tete RIFF reel.
+    pub(super) fn head_for_vop(&mut self, sample: Sample) -> Result<Vec<u8>> {
+        utsushi_riff::read_verified_chunk_head(
+            &mut self.reader,
+            sample.chunk_pos(),
+            sample.chunk_id,
+            sample.size,
+            MAX_VOL_SCAN_BYTES,
+        )
+        .map_err(map_riff_error)
+    }
+
+    /// Extrait les echantillons video MPEG-4 Part 2 via `utsushi_riff::parse_idx1` (1 seek+read pour `base`
+    /// puis validation par calcul en lecture sequentielle 64 Kio, `verify_movi_gap` sur trous reels uniquement),
+    /// avec repli borne sur `utsushi_riff::scan_movi` a l'ouverture uniquement.
     /// Renvoie `(samples, used_movi_scan)`.
     pub(super) fn mpeg4_samples(&mut self, layout: &Layout, stream: &Stream) -> Result<(Vec<Sample>, bool)> {
         if layout.has_avix || layout.data.len() > 1 {
@@ -550,202 +593,34 @@ impl<R: Read + Seek> Source<R> {
             return Err(DemuxError::MalformedData);
         };
         if let Some(index) = &layout.index {
-            let indexed = self.indexed_strict(index, part, stream.number);
-            if let Some(samples) = usable(Some(indexed))? {
+            let indexed = utsushi_riff::parse_idx1(
+                &mut self.reader,
+                index.start,
+                u64::from(index.size),
+                part.0,
+                part.1,
+                MAX_AVI_CHUNKS as usize,
+                MAX_AVI_CHUNKS,
+                |id| is_video_chunk(id, stream.number),
+            )
+            .map_err(map_riff_error);
+            if let Some(entries) = usable_riff(Some(indexed))? {
+                let samples = convert_riff_entries(entries)?;
                 return Ok((samples, false));
             }
         }
-        let samples = self.scanned_mpeg4(part, stream.number)?;
+        let entries = utsushi_riff::scan_movi(
+            &mut self.reader,
+            part.0,
+            part.1,
+            MAX_AVI_CHUNKS,
+            MAX_LONG_INDEX_ENTRIES as usize,
+            MAX_BOX_DEPTH,
+            |id| is_video_chunk(id, stream.number),
+        )
+        .map_err(map_riff_error)?;
+        let samples = convert_riff_entries(entries)?;
         Ok((samples, true))
-    }
-
-    /// Valide `idx1` en controlant que toutes les pistes couvrent `movi` sans doublon, desordre ni trou
-    /// (seuls `JUNK` et `LIST rec ` verifies dans le fichier sont admis), et que FourCC + taille concordent
-    /// avec l'en-tete reel de chaque chunk dans `movi`.
-    fn indexed_strict(&mut self, index: &Chunk, data: (u64, u64), stream: usize) -> Result<Option<Vec<Sample>>> {
-        if !u64::from(index.size).is_multiple_of(16) {
-            return Ok(None);
-        }
-        let count = usize::try_from(index.size).unwrap_or(0).checked_div(INDEX_ENTRY_BYTES).unwrap_or(0);
-        if count > MAX_AVI_CHUNKS as usize {
-            return Err(DemuxError::IndexTooLarge);
-        }
-        let list_type = data.0.saturating_sub(4);
-        let movi_end = data.1;
-        let mut base: Option<u64> = None;
-        let mut cursor = data.0;
-        let mut samples = Vec::new();
-        let mut pos = index.start;
-        let mut left = count;
-
-        while left > 0 {
-            let batch = left.min(4096);
-            let bytes = self.read_vec(pos, batch.saturating_mul(INDEX_ENTRY_BYTES))?;
-            for entry in bytes.as_chunks::<INDEX_ENTRY_BYTES>().0 {
-                let [i0, i1, i2, i3, f0, f1, f2, f3, o0, o1, o2, o3, s0, s1, s2, s3] = *entry;
-                let entry_id = [i0, i1, i2, i3];
-                let flags = u32::from_le_bytes([f0, f1, f2, f3]);
-                let raw_off = u64::from(u32::from_le_bytes([o0, o1, o2, o3]));
-                let size = u32::from_le_bytes([s0, s1, s2, s3]);
-
-                if entry_id == *b"rec " && (flags & 0x0000_0001) != 0 {
-                    continue;
-                }
-                let resolved_base = match base {
-                    Some(b) => b,
-                    None => {
-                        let mut found = None;
-                        for candidate in [list_type, 0] {
-                            let Some(at) = raw_off.checked_add(candidate) else {
-                                continue;
-                            };
-                            let inside = at >= data.0 && at.checked_add(8).is_some_and(|e| e <= movi_end);
-                            if inside && self.read_at::<4>(at).is_ok_and(|id| id == entry_id) {
-                                found = Some(candidate);
-                                break;
-                            }
-                        }
-                        let Some(found) = found else { return Ok(None) };
-                        base = Some(found);
-                        found
-                    }
-                };
-                let Some(chunk_pos) = raw_off.checked_add(resolved_base) else {
-                    return Ok(None);
-                };
-                let Some(data_offset) = chunk_pos.checked_add(8) else {
-                    return Ok(None);
-                };
-                let Some(data_end) = data_offset.checked_add(u64::from(size)) else {
-                    return Ok(None);
-                };
-                if chunk_pos < data.0 || data_end > movi_end || chunk_pos < cursor {
-                    return Ok(None);
-                }
-                if chunk_pos > cursor && !self.verify_movi_gap(cursor, chunk_pos, movi_end)? {
-                    return Ok(None);
-                }
-                let Ok(real_hdr) = self.read_at::<8>(chunk_pos) else {
-                    return Ok(None);
-                };
-                let [r0, r1, r2, r3, rs0, rs1, rs2, rs3] = real_hdr;
-                let real_id = [r0, r1, r2, r3];
-                let real_size = u32::from_le_bytes([rs0, rs1, rs2, rs3]);
-                if real_id != entry_id || real_size != size {
-                    return Ok(None);
-                }
-                let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < movi_end {
-                    data_end.checked_add(1).ok_or(DemuxError::MalformedData)?
-                } else {
-                    data_end
-                };
-                cursor = padded_end;
-
-                if is_video_chunk(entry_id, stream) {
-                    push_sample(
-                        &mut samples,
-                        Sample { offset: data_offset, size, keyframe: flags & AVIIF_KEYFRAME != 0 },
-                    )?;
-                }
-            }
-            pos = pos.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-            left = left.saturating_sub(batch);
-        }
-
-        if cursor < movi_end && !self.verify_movi_gap(cursor, movi_end, movi_end)? {
-            return Ok(None);
-        }
-        Ok((!samples.is_empty()).then_some(samples))
-    }
-
-    /// Verifie de facon bornee que `[pos, target)` dans `movi` ne contient que `JUNK` ou `LIST rec `.
-    fn verify_movi_gap(&mut self, mut pos: u64, target: u64, movi_end: u64) -> Result<bool> {
-        while pos < target {
-            self.chunks = self.chunks.saturating_add(1);
-            if self.chunks > MAX_AVI_CHUNKS {
-                return Err(DemuxError::LimitExceeded);
-            }
-            let Some(header_end) = pos.checked_add(8) else {
-                return Ok(false);
-            };
-            if header_end > movi_end || header_end > target {
-                return Ok(false);
-            }
-            let Ok([a, b, c, d, s0, s1, s2, s3]) = self.read_at::<8>(pos) else {
-                return Ok(false);
-            };
-            let id = [a, b, c, d];
-            let size = u64::from(u32::from_le_bytes([s0, s1, s2, s3]));
-            let Some(payload_end) = header_end.checked_add(size) else {
-                return Ok(false);
-            };
-            if payload_end > movi_end {
-                return Ok(false);
-            }
-            if id == *b"JUNK" {
-                let padded_end = if !size.is_multiple_of(2) && payload_end < movi_end {
-                    let Some(p) = payload_end.checked_add(1) else {
-                        return Ok(false);
-                    };
-                    p
-                } else {
-                    payload_end
-                };
-                if padded_end > target {
-                    return Ok(false);
-                }
-                pos = padded_end;
-            } else if id == *b"LIST" {
-                if size < 4 {
-                    return Ok(false);
-                }
-                let Some(list_hdr_end) = header_end.checked_add(4) else {
-                    return Ok(false);
-                };
-                if list_hdr_end > target {
-                    return Ok(false);
-                }
-                if self.read_at::<4>(header_end).ok() != Some(*b"rec ") {
-                    return Ok(false);
-                }
-                pos = list_hdr_end;
-            } else {
-                return Ok(false);
-            }
-        }
-        Ok(pos == target)
-    }
-
-    /// Parcours borne de `movi` pour MPEG-4 Part 2 : propage les troncatures/corruptions au lieu de les taire.
-    fn scanned_mpeg4(&mut self, part: (u64, u64), stream: usize) -> Result<Vec<Sample>> {
-        let mut samples = Vec::new();
-        self.walk_mpeg4(part.0, part.1, 1, stream, &mut samples)?;
-        Ok(samples)
-    }
-
-    fn walk_mpeg4(
-        &mut self,
-        mut pos: u64,
-        end: u64,
-        depth: usize,
-        stream: usize,
-        samples: &mut Vec<Sample>,
-    ) -> Result<()> {
-        if depth > MAX_BOX_DEPTH {
-            return Err(DemuxError::NestingTooDeep);
-        }
-        while let Some(chunk) = self.chunk(pos, end)? {
-            if chunk.id == *b"LIST" {
-                let (kind, sub_start) = self.list(&chunk)?;
-                if kind == *b"rec " {
-                    self.walk_mpeg4(sub_start, chunk.end()?, depth.saturating_add(1), stream, samples)?;
-                }
-            } else if is_video_chunk(chunk.id, stream) {
-                push_sample(samples, Sample { offset: chunk.start, size: chunk.size, keyframe: false })?;
-            }
-            pos = chunk.next;
-        }
-        Ok(())
     }
 
     /// Recherche les octets bruts de l'en-tete VOL MPEG-4 Part 2 dans `strf` extradata ou les premiers chunks video.
@@ -774,6 +649,41 @@ impl<R: Read + Seek> Source<R> {
             }
         }
         Err(DemuxError::MalformedData)
+    }
+}
+
+fn convert_riff_entries(entries: Vec<IndexedChunk>) -> Result<Vec<Sample>> {
+    let mut samples = Vec::with_capacity(entries.len().min(MAX_LONG_INDEX_ENTRIES as usize));
+    for entry in entries {
+        push_sample(
+            &mut samples,
+            Sample {
+                chunk_id: entry.id,
+                offset: entry.data_offset,
+                size: entry.size,
+                keyframe: entry.flags & AVIIF_KEYFRAME != 0,
+                keyframe_verified: false,
+            },
+        )?;
+    }
+    Ok(samples)
+}
+
+fn usable_riff(index: Option<Result<Option<Vec<IndexedChunk>>>>) -> Result<Option<Vec<IndexedChunk>>> {
+    match index {
+        Some(Err(DemuxError::Truncated | DemuxError::MalformedData | DemuxError::PacketTooLarge)) | None => Ok(None),
+        Some(index) => index,
+    }
+}
+
+fn map_riff_error(err: RiffError) -> DemuxError {
+    match err {
+        RiffError::Io(kind) => DemuxError::Io(kind),
+        RiffError::Truncated => DemuxError::Truncated,
+        RiffError::MalformedData | RiffError::HeaderMismatch => DemuxError::MalformedData,
+        RiffError::IndexTooLarge => DemuxError::IndexTooLarge,
+        RiffError::LimitExceeded => DemuxError::LimitExceeded,
+        RiffError::NestingTooDeep => DemuxError::NestingTooDeep,
     }
 }
 

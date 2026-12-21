@@ -39,7 +39,7 @@ const MAX_LEADING: usize = 16;
 
 enum CodecState {
     H264 { format: NalFormat, order: DisplayOrder },
-    Mpeg4Part2 { vol: VolInfo },
+    Mpeg4Part2 { vol: VolInfo, used_movi_scan: bool },
 }
 
 /// Démultiplexeur AVI de la première piste vidéo (H.264 M.5a ou MPEG-4 Part 2 F.6b.2).
@@ -108,22 +108,31 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 if vol.width != stream.width || vol.height != stream.height {
                     return Err(DemuxError::MalformedData);
                 }
-                // Verifie chaque drapeau `AVIIF_KEYFRAME` dans le flux (ou decouvre les VOP I au repli `movi`).
-                for sample in &mut samples {
+                // Verification paresseuse a l'ouverture : confirme la premiere vraie image cle (VOP I)
+                // sans sonder les centaines d'autres keyframes dans le fichier (O(1) lectures a l'ouverture).
+                let mut first_key: Option<usize> = None;
+                for (idx, sample) in samples.iter_mut().enumerate() {
                     if sample.size == 0 {
                         sample.keyframe = false;
+                        sample.keyframe_verified = true;
                         continue;
                     }
                     if sample.keyframe || used_movi_scan {
                         let head = source.head_for_vop(*sample)?;
-                        sample.keyframe = parse_vop_header(&vol, &head).is_some_and(VopHeader::is_keyframe);
+                        let is_vop_i = parse_vop_header(&vol, &head).is_some_and(VopHeader::is_keyframe);
+                        sample.keyframe = is_vop_i;
+                        sample.keyframe_verified = true;
+                        if is_vop_i {
+                            first_key = Some(idx);
+                            break;
+                        }
                     }
                 }
-                let first_key = samples.iter().position(Sample::is_entry_point).ok_or(DemuxError::MalformedData)?;
+                let first_key = first_key.ok_or(DemuxError::MalformedData)?;
                 let duration =
                     frame_pts_us(i64::try_from(samples.len()).unwrap_or(i64::MAX), stream.scale, stream.rate)?;
                 Ok(AviDemuxer {
-                    state: CodecState::Mpeg4Part2 { vol },
+                    state: CodecState::Mpeg4Part2 { vol, used_movi_scan },
                     config: VideoTrackConfig {
                         codec: Codec::Mpeg4Part2,
                         width: stream.width,
@@ -160,20 +169,33 @@ impl<R: Read + Seek> AviDemuxer<R> {
     fn next_mpeg4_packet(&mut self) -> Result<Option<DemuxPacket>> {
         let (scale, rate) = self.timing;
         loop {
-            let Some(sample) = self.samples.get(self.cursor).copied() else { return Ok(None) };
-            let frame = i64::try_from(self.cursor).unwrap_or(i64::MAX);
+            let idx = self.cursor;
+            let Some(sample) = self.samples.get(idx).copied() else { return Ok(None) };
+            let frame = i64::try_from(idx).unwrap_or(i64::MAX);
             self.cursor = self.cursor.saturating_add(1);
             // Un chunk `00dc` vide avance l'indice temporel sans emettre de paquet.
             if sample.size == 0 {
                 continue;
             }
-            let raw = self.source.sample(sample)?;
-            if let CodecState::Mpeg4Part2 { vol } = &self.state {
+            // Lit l'en-tete RIFF reel (8 o) + donnees ensemble ; ecart -> CorruptMedia exact, sans repli.
+            let raw = self.source.verified_sample(sample)?;
+            let is_keyframe = if let CodecState::Mpeg4Part2 { vol, .. } = &self.state {
                 validate_packet_vols(vol, &raw).map_err(map_vol_error)?;
-            }
+                if sample.keyframe_verified {
+                    sample.keyframe
+                } else {
+                    let verified = parse_vop_header(vol, &raw).is_some_and(VopHeader::is_keyframe);
+                    if let Some(slot) = self.samples.get_mut(idx) {
+                        slot.keyframe = verified;
+                        slot.keyframe_verified = true;
+                    }
+                    verified
+                }
+            } else {
+                false
+            };
             let pts_us = frame_pts_us(frame, scale, rate)?;
             let discontinuity = std::mem::take(&mut self.discontinuity);
-            let is_keyframe = sample.keyframe;
             return Ok(Some(DemuxPacket { pts_us, dts_us: None, is_keyframe, discontinuity, data: raw }));
         }
     }
@@ -258,13 +280,45 @@ impl<R: Read + Seek> AviDemuxer<R> {
             .unwrap_or(usize::MAX);
         let mut end = target.saturating_add(1);
 
-        if matches!(self.state, CodecState::Mpeg4Part2 { .. }) {
-            self.cursor = self
-                .samples
-                .iter()
-                .take(end)
-                .rposition(Sample::is_entry_point)
-                .unwrap_or_else(|| self.first_keyframe());
+        if let CodecState::Mpeg4Part2 { used_movi_scan, .. } = self.state {
+            let first_key = self.first_keyframe();
+            let mut search_end = end.min(self.samples.len());
+            let mut found = first_key;
+            while search_end > first_key {
+                let idx = search_end.saturating_sub(1);
+                search_end = idx;
+                let Some(sample) = self.samples.get(idx).copied() else {
+                    break;
+                };
+                if sample.size == 0 {
+                    continue;
+                }
+                if sample.keyframe_verified {
+                    if sample.keyframe {
+                        found = idx;
+                        break;
+                    }
+                    continue;
+                }
+                if !used_movi_scan && !sample.keyframe {
+                    continue;
+                }
+                let head = self.source.head_for_vop(sample)?;
+                let is_vop_i = if let CodecState::Mpeg4Part2 { vol, .. } = &self.state {
+                    parse_vop_header(vol, &head).is_some_and(VopHeader::is_keyframe)
+                } else {
+                    false
+                };
+                if let Some(slot) = self.samples.get_mut(idx) {
+                    slot.keyframe = is_vop_i;
+                    slot.keyframe_verified = true;
+                }
+                if is_vop_i {
+                    found = idx;
+                    break;
+                }
+            }
+            self.cursor = found;
             self.discontinuity = true;
             return Ok(());
         }
