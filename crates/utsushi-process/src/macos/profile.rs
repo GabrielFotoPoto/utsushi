@@ -170,7 +170,7 @@ fn denied(check: SandboxCheck, pid: libc::pid_t, operation: Option<&CStr>, filte
 fn signature_matches(check: SandboxCheck, pid: libc::pid_t, role: ChildRole, exe_dir: &str) -> bool {
     let decode = role == ChildRole::Decode;
     let audio = role == ChildRole::Audio;
-    let Some(home) = std::env::home_dir().filter(|home| home.exists()) else { return false };
+    let Some(home) = std::env::home_dir().and_then(|home| home.canonicalize().ok()) else { return false };
     let Some(home) = home.to_str() else { return false };
     let expected = [
         (c"mach-lookup", Filter::MachService(VIDEO_SERVICE), decode),

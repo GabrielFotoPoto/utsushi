@@ -198,6 +198,20 @@ fn un_fils_qui_inonde_est_tue_sans_remplir_la_memoire() {
 }
 
 #[test]
+fn un_fils_sourd_et_bavard_ne_bloque_pas_un_envoi() {
+    let mut opened = opened("sourd-et-bavard", Timeouts::default());
+    expect_message(&mut opened.child, Kind::PoolInit);
+    expect_message(&mut opened.child, Kind::FrameReady);
+    let start = Instant::now();
+    while opened.child.send(Message::Stats { epoch: 1 }).is_ok() {
+        // Vide la file : ce n'est pas son débordement qui doit arrêter le fils.
+        let _ = opened.child.next_event(Duration::ZERO);
+        assert!(start.elapsed() < LIMIT, "le fils parle toujours");
+    }
+    assert!(start.elapsed() < LIMIT && !is_running(opened.child.pid()));
+}
+
+#[test]
 fn un_fils_sourd_est_tue_sans_bloquer_le_principal() {
     let mut deaf = opened("sans-image", Timeouts::default());
     expect_message(&mut deaf.child, Kind::PoolInit);

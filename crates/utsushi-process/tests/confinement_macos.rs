@@ -70,6 +70,7 @@ fn cm3_le_fils_n_a_que_ses_descripteurs_un_environnement_vide_et_un_seul_fichier
         assert_eq!(line(&text, "APRES"), format!("[0, 1, 2, {}]", line(&text, "FICHIER")), "{role:?}");
         assert_eq!(line(&text, "ENVIRONNEMENT"), "0");
         assert_eq!((line(&text, "FD0"), line(&text, "FD2")), ("tube", "peripherique"));
+        assert_eq!(line(&text, "ecriture-erreurs"), "PERMIS", "{role:?}");
     }
 }
 
@@ -149,6 +150,17 @@ fn cm26_sans_preuve_du_systeme_le_fils_est_refuse() {
     assert_eq!(error, SpawnError::ConfinementNotProven(Proof::NotAlive), "mort entre l'annonce et la preuve");
     // Le principal reste utilisable après chaque refus.
     launcher.spawn(&spec(ChildRole::Decode, "aucune", "fds", &[])).expect("lancement suivant");
+}
+
+#[test]
+fn le_faucheur_repond_encore_quand_il_interroge_un_fils_suspendu() {
+    let launcher = launcher();
+    let mut child = launcher.spawn(&spec(ChildRole::Decode, "aucune", "obstine", &[])).expect("lancement");
+    // SAFETY : fils de ce test, encore tenu par `child`.
+    unsafe { libc::kill(child.pid(), libc::SIGSTOP) };
+    assert_eq!(child.wait(Duration::from_millis(300)), Ok(None), "suspendu n'est pas terminé");
+    launcher.spawn(&spec(ChildRole::Decode, "aucune", "fds", &[])).expect("le faucheur lance toujours");
+    child.stop().expect("un fils suspendu s'arrête");
 }
 
 #[test]

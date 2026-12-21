@@ -119,6 +119,15 @@ pub fn run(role: ChildRole, mode: &str, channel: FileChannel) -> ! {
             pipes.send(Message::Error { code: ErrorCode::CorruptMedia });
             exit(1);
         }
+        "sourd-et-bavard" => {
+            pipes.send(pool(epoch));
+            pipes.send(image(1));
+            // SAFETY : entrée standard de ce processus, plus utilisée ensuite.
+            unsafe { libc::close(0) };
+            loop {
+                pipes.send(Message::StatsReply { epoch, video_bitrate_bps: 1, audio_bitrate_bps: 1 });
+            }
+        }
         "sans-pool" => {}
         "sans-image" => pipes.send(pool(epoch)),
         "sans-fence" => {

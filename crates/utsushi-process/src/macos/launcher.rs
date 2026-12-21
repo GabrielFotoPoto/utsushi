@@ -146,7 +146,7 @@ impl Launcher {
         let failed = |e: io::Error| SpawnError::LaunchFailed { stage: LaunchStage::Reaper, code: e.raw_os_error() };
         os::keep_child_statuses().map_err(failed)?;
         let (ours, theirs) = os::socketpair().map_err(failed)?;
-        let null = File::open("/dev/null").map_err(failed)?;
+        let null = File::options().read(true).write(true).open("/dev/null").map_err(failed)?;
         let fds = [(null.as_fd(), 0), (null.as_fd(), 1), (null.as_fd(), 2), (theirs.as_fd(), CONTROL_FD)];
         let pid = os::spawn(&exe, &[], &fds, None, SessionOf::Itself).map_err(failed)?;
         let watched = ours.try_clone();
@@ -345,7 +345,7 @@ impl Drop for Reaper {
         // Le tuer est le dernier recours, et seulement s'il est encore notre enfant : en cas d'erreur (récolté
         // ailleurs), son PID a pu être réattribué.
         if let Ok(None) = os::reap_within(self.pid, grace) {
-            os::kill(self.pid);
+            os::kill_group(self.pid);
             // Bornée : un processus bloqué dans le noyau (volume réseau muet) ne meurt pas tout de suite.
             let _ = os::reap_within(self.pid, KILL_TIMEOUT);
         }

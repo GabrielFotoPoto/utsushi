@@ -31,7 +31,7 @@ pub fn reaper_main() -> ExitCode {
     if std::env::set_current_dir("/").is_err() {
         return ExitCode::from(3);
     }
-    let Ok(null) = File::open("/dev/null") else { return ExitCode::from(3) };
+    let Ok(null) = File::options().read(true).write(true).open("/dev/null") else { return ExitCode::from(3) };
     let mut children = Children { alive: BTreeSet::new(), null };
     // Fin de fichier (principal mort) ou message invalide : dans les deux cas, plus rien ne doit tourner.
     while let Ok((request, fds)) = protocol::receive_request(control) {

@@ -136,8 +136,17 @@ fn describe_process(file: &File) {
             libc::fstat(fd, &mut stat);
             stat.st_mode & libc::S_IFMT
         };
-        println!("FD{fd} {}", if kind == libc::S_IFCHR { "peripherique" } else { "tube" });
+        println!(
+            "FD{fd} {}",
+            match kind {
+                libc::S_IFCHR => "peripherique",
+                libc::S_IFIFO => "tube",
+                _ => "autre",
+            }
+        );
     }
+    // SAFETY : tampon d'un octet.
+    report("ecriture-erreurs", unsafe { libc::write(2, b"x".as_ptr().cast(), 1) } == 1);
 }
 
 fn errno() -> c_int {

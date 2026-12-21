@@ -223,9 +223,11 @@ impl Child {
         self.session.send(&msg).map_err(SendError::Refused)?;
         let mut frame = Vec::new();
         utsushi_ipc::encode_frame(&msg, &mut frame).map_err(SendError::Refused)?;
+        // Lue avant l'envoi : la réponse peut arriver avant que ce fil ne reprenne la main.
+        let sent_at = Instant::now();
         match self.outbox.try_send(frame) {
             Ok(()) => {
-                self.watchdog.observe(Trigger::Sent(&msg), &self.session, Instant::now());
+                self.watchdog.observe(Trigger::Sent(&msg), &self.session, sent_at);
                 Ok(())
             }
             Err(TrySendError::Full(_)) => Err(SendError::Dead(self.fail(Failure::Overloaded))),
@@ -346,7 +348,10 @@ impl Child {
     /// réception : c'est elle qui compte.
     fn unreachable(&mut self) -> Failure {
         let deadline = Instant::now() + EXIT_WAIT;
-        while let Ok(event) = self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        // L'échéance est relue à chaque tour : `recv_timeout(0)` rend encore un message présent, et un fils hostile peut
+        // en envoyer sans fin.
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(event) = self.events.recv_timeout(left) else { break };
             if let Some(Event::Failed(failure)) = self.handle(event) {
                 return failure;
             }

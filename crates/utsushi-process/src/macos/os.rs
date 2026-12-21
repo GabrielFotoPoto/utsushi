@@ -432,8 +432,18 @@ pub(super) fn is_read_only_file(fd: BorrowedFd<'_>) -> io::Result<bool> {
 }
 
 /// Rouvre `file` en lecture seule, avec sa propre position de lecture : plusieurs fils lisent le même fichier à la
-/// fois. Le chemin vient du descripteur, et le fichier rouvert doit être le même, sinon c'est un refus.
+/// fois. Le chemin vient du descripteur, et le fichier rouvert doit être le même, sinon c'est un refus. Un descripteur
+/// qui ne permet pas de lire est refusé : le rouvrir donnerait un droit de plus.
 pub(super) fn reopen_read_only(file: &File) -> io::Result<File> {
+    // SAFETY : lecture des drapeaux d'un descripteur emprunté.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // Avant toute ouverture : ouvrir un périphérique ou un tube nommé a des effets.
+    if flags & libc::O_ACCMODE == libc::O_WRONLY || file_kind(file.as_fd())? != libc::S_IFREG {
+        return Err(invalid("pas un fichier ordinaire lisible"));
+    }
     let mut path = [0u8; libc::PATH_MAX as usize];
     // SAFETY : tampon de la taille exigée par F_GETPATH.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
@@ -443,7 +453,7 @@ pub(super) fn reopen_read_only(file: &File) -> io::Result<File> {
     let reopened = File::options()
         .read(true)
         // Ni lien symbolique, ni blocage si le chemin désigne entre-temps un tube nommé.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(OsStr::from_bytes(path.to_bytes()))?;
     let (before, after) = (file.metadata()?, reopened.metadata()?);
     if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
@@ -522,8 +532,11 @@ pub(super) fn try_reap(pid: libc::pid_t) -> io::Result<Option<End>> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     // SAFETY : structure possédée ; WNOWAIT laisse l'enfant zombie, donc ses compteurs lisibles.
-    if unsafe { libc::waitid(libc::P_PID, pid.cast_unsigned(), &mut info, options) } != 0 {
-        return Err(io::Error::last_os_error());
+    while unsafe { libc::waitid(libc::P_PID, pid.cast_unsigned(), &mut info, options) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     if info.si_pid != pid {
         return Ok(None);
@@ -743,6 +756,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"autre").unwrap();
         assert!(reopen_read_only(&original).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
+        let write_only = File::options().write(true).open(&path).unwrap();
+        assert!(reopen_read_only(&write_only).is_err(), "le droit de lire n'est pas ajouté");
         std::fs::remove_file(&path).unwrap();
         assert!(reopen_read_only(&File::open("/dev/null").unwrap()).is_err(), "périphérique");
     }
