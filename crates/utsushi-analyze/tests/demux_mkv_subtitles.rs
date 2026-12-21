@@ -595,3 +595,15 @@ fn st7_4_given_debut_et_duree_valides_mais_somme_hors_bornes_when_lue_then_bloc_
     assert_eq!(scan.blocks.len(), 1);
     assert_eq!(scan.blocks[0].data, b"ZZ-TEST-bon");
 }
+
+#[test]
+fn st7_4_given_header_strip_trop_grand_sur_sous_titres_when_lue_then_header_strip_too_large() {
+    let raw = make_header_strip_encoding(&[b'Z'; 65]);
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", raw)];
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-strip")])];
+    let mut demux = open(mkv(&tracks, &clusters));
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::HeaderStripTooLarge));
+    // La lecture video du fichier reste intacte.
+    let packet = demux.next_packet().unwrap().unwrap();
+    assert_eq!(packet.data, vec![0x65, 0, 0, 0xAA]);
+}

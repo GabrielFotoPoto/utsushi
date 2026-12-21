@@ -55,6 +55,8 @@ pub enum SubtitleCompression {
     None,
     /// Suppression d'en-tête : ces octets précèdent chaque bloc (64 octets au plus).
     HeaderStrip(Vec<u8>),
+    /// Suppression d'en-tête dépassant `MAX_HEADER_STRIP_BYTES` : refusée en `HeaderStripTooLarge`.
+    HeaderStripTooLarge,
     /// zlib, chiffrement ou autre : refusé à la lecture, jamais décompressé.
     Unsupported,
 }
@@ -65,6 +67,7 @@ impl fmt::Debug for SubtitleCompression {
         match self {
             Self::None => f.write_str("None"),
             Self::HeaderStrip(prefix) => f.debug_struct("HeaderStrip").field("len", &prefix.len()).finish(),
+            Self::HeaderStripTooLarge => f.write_str("HeaderStripTooLarge"),
             Self::Unsupported => f.write_str("Unsupported"),
         }
     }
@@ -155,10 +158,10 @@ fn is_file_anomaly(error: DemuxError) -> bool {
 }
 
 /// État d'une lecture en cours.
-struct Scan {
+struct Scan<F> {
     track: MkvSubtitleTrack,
     limits: ScanLimits,
-    started: Instant,
+    elapsed: F,
     elements: u32,
     blocks: Vec<MkvSubtitleBlock>,
     total_bytes: usize,
@@ -200,6 +203,16 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         track_number: u64,
         limits: ScanLimits,
     ) -> Result<SubtitleScan, DemuxError> {
+        let started = Instant::now();
+        self.read_subtitle_blocks_with_clock(track_number, limits, move || started.elapsed())
+    }
+
+    fn read_subtitle_blocks_with_clock(
+        &mut self,
+        track_number: u64,
+        limits: ScanLimits,
+        elapsed: impl FnMut() -> Duration,
+    ) -> Result<SubtitleScan, DemuxError> {
         let track = self
             .subtitle_tracks
             .iter()
@@ -212,19 +225,13 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         if track.codec == Codec::Unknown {
             return Err(DemuxError::UnsupportedCodec);
         }
-        if track.compression == SubtitleCompression::Unsupported {
-            return Err(DemuxError::UnsupportedEncoding);
+        match track.compression {
+            SubtitleCompression::Unsupported => return Err(DemuxError::UnsupportedEncoding),
+            SubtitleCompression::HeaderStripTooLarge => return Err(DemuxError::HeaderStripTooLarge),
+            SubtitleCompression::None | SubtitleCompression::HeaderStrip(_) => {}
         }
         self.cursor.check_usable()?;
-        let mut scan = Scan {
-            track,
-            limits,
-            started: Instant::now(),
-            elements: 0,
-            blocks: Vec::new(),
-            total_bytes: 0,
-            partial: false,
-        };
+        let mut scan = Scan { track, limits, elapsed, elements: 0, blocks: Vec::new(), total_bytes: 0, partial: false };
         let outcome = self.scan_segment(&mut scan);
         let restored = self.rewind_to_first_cluster();
         match outcome {
@@ -233,6 +240,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             Err(Stop::Fatal(error)) => return Err(error),
         }
         restored?;
+        if (scan.elapsed)() >= scan.limits.max_duration {
+            return Err(DemuxError::LimitExceeded);
+        }
         scan.blocks.sort_by_key(|b| b.start_us);
         Ok(SubtitleScan { blocks: scan.blocks, partial: scan.partial })
     }
@@ -247,15 +257,15 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         self.cursor.seek_to(target)
     }
 
-    fn tick(&self, scan: &mut Scan) -> Flow<()> {
+    fn tick(&self, scan: &mut Scan<impl FnMut() -> Duration>) -> Flow<()> {
         scan.elements = scan.elements.checked_add(1).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
-        if scan.elements > scan.limits.max_elements || scan.started.elapsed() >= scan.limits.max_duration {
+        if scan.elements > scan.limits.max_elements || (scan.elapsed)() >= scan.limits.max_duration {
             return Err(Stop::Fatal(DemuxError::LimitExceeded));
         }
         Ok(())
     }
 
-    fn scan_segment(&mut self, scan: &mut Scan) -> Flow<()> {
+    fn scan_segment(&mut self, scan: &mut Scan<impl FnMut() -> Duration>) -> Flow<()> {
         let Some(first) = self.first_cluster_pos else { return Ok(()) };
         self.cursor.seek_to(first).map_err(Stop::from_error)?;
         while self.cursor.pos < self.segment_end {
@@ -272,7 +282,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         Ok(())
     }
 
-    fn scan_cluster(&mut self, scan: &mut Scan, cluster_end: u64, unknown_size: bool) -> Flow<()> {
+    fn scan_cluster(
+        &mut self,
+        scan: &mut Scan<impl FnMut() -> Duration>,
+        cluster_end: u64,
+        unknown_size: bool,
+    ) -> Flow<()> {
         while self.cursor.pos < cluster_end {
             self.tick(scan)?;
             let elem_start = self.cursor.pos;
@@ -300,7 +315,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         Ok(())
     }
 
-    fn scan_group(&mut self, scan: &mut Scan, group_end: u64) -> Flow<()> {
+    fn scan_group(&mut self, scan: &mut Scan<impl FnMut() -> Duration>, group_end: u64) -> Flow<()> {
         let mut block: Option<(u64, u64)> = None;
         let mut duration_ticks: Option<u64> = None;
         while self.cursor.pos < group_end {
@@ -325,7 +340,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     }
 
     /// `duration` : `None` pour un `SimpleBlock` ; `Some(ticks)` (éventuellement absentes) pour un `Block`.
-    fn scan_block(&mut self, scan: &mut Scan, block_end: u64, duration: Option<Option<u64>>) -> Flow<()> {
+    fn scan_block(
+        &mut self,
+        scan: &mut Scan<impl FnMut() -> Duration>,
+        block_end: u64,
+        duration: Option<Option<u64>>,
+    ) -> Flow<()> {
         let track_number = self.cursor.read_vint(block_end, true).map_err(Stop::from_error)?.ok_or(Stop::Partial)?;
         if track_number == 0 {
             return Err(Stop::Partial);
@@ -391,5 +411,73 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             None => None,
         };
         Some((start_us, duration_us))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use crate::corpus_subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, build_mkv_subtitles};
+
+    use super::*;
+
+    /// Lecteur factice qui fait avancer l'horloge simulee des que la plage `trigger` (le dernier bloc) est lue.
+    struct AdvancingReader {
+        inner: Cursor<Vec<u8>>,
+        trigger_start: u64,
+        trigger_end: u64,
+        clock: Rc<Cell<Duration>>,
+        after_trigger: Duration,
+    }
+
+    impl Read for AdvancingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let start = self.inner.position();
+            let n = self.inner.read(buf)?;
+            let end = start.saturating_add(n as u64);
+            if n > 0 && start < self.trigger_end && end > self.trigger_start {
+                self.clock.set(self.after_trigger);
+            }
+            Ok(n)
+        }
+    }
+
+    impl Seek for AdvancingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn st7b_given_derniere_lecture_depasse_max_duration_when_scan_finit_then_limit_exceeded() {
+        let marker = b"ZZ-TEST-dernier-bloc-lent";
+        let mut srt = MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST-delai");
+        srt.blocks = vec![MkvSubtitleBlock { timestamp_ms: 1_000, duration_ms: Some(1_000), data: marker.to_vec() }];
+        let bytes = build_mkv_subtitles(&[srt]);
+        let start =
+            bytes.windows(marker.len()).position(|w| w == marker).expect("charge du dernier bloc presente dans le MKV")
+                as u64;
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let reader = AdvancingReader {
+            inner: Cursor::new(bytes),
+            trigger_start: start,
+            trigger_end: start + marker.len() as u64,
+            clock: Rc::clone(&clock),
+            after_trigger: Duration::from_secs(10),
+        };
+        let mut demux = MkvDemuxer::open(reader).expect("ouverture MKV valide");
+        // Avant la lecture du dernier bloc, l'horloge reste a 0 (< 1 s).
+        assert_eq!(clock.get(), Duration::ZERO);
+        let result = demux.read_subtitle_blocks_with_clock(
+            2,
+            ScanLimits { max_elements: 10_000, max_duration: Duration::from_secs(1) },
+            || clock.get(),
+        );
+        assert_eq!(clock.get(), Duration::from_secs(10), "la lecture du dernier bloc a du declencher l'horloge");
+        assert_eq!(result, Err(DemuxError::LimitExceeded));
     }
 }

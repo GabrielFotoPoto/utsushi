@@ -1538,6 +1538,7 @@ fn parse_track_entry<R: Read + Seek>(
     }
     if track_type == Some(TRACK_TYPE_SUBTITLE) {
         let compression = match (has_encoding_error, header_strip.is_empty()) {
+            (Some(DemuxError::HeaderStripTooLarge), _) => SubtitleCompression::HeaderStripTooLarge,
             (Some(_), _) => SubtitleCompression::Unsupported,
             (None, true) => SubtitleCompression::None,
             (None, false) => SubtitleCompression::HeaderStrip(header_strip),
