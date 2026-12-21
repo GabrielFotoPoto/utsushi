@@ -431,6 +431,16 @@ pub(super) fn is_read_only_file(fd: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(flags & libc::O_ACCMODE == libc::O_RDONLY && file_kind(fd)? == libc::S_IFREG)
 }
 
+/// Le descripteur est-il l'extrémité d'un tube, ouverte seulement en `access` (`O_RDONLY` ou `O_WRONLY`) ?
+pub(super) fn is_pipe(fd: BorrowedFd<'_>, access: c_int) -> io::Result<bool> {
+    // SAFETY : lecture des drapeaux d'un descripteur emprunté.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & libc::O_ACCMODE == access && file_kind(fd)? == libc::S_IFIFO)
+}
+
 /// Rouvre `file` en lecture seule, avec sa propre position de lecture : plusieurs fils lisent le même fichier à la
 /// fois. Le chemin vient du descripteur, et le fichier rouvert doit être le même, sinon c'est un refus. Un descripteur
 /// qui ne permet pas de lire est refusé : le rouvrir donnerait un droit de plus.

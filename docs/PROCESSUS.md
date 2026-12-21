@@ -91,7 +91,7 @@ C14 garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le
 
 ## macOS : lancement confiné et supervision (sous-lot M.3)
 
-Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seul le fils d'analyse s'en sert (M.4, plus bas).
+Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seul le fils d'analyse s'en sert (M.4 et M.5b, plus bas).
 
 Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, parent de tous les fils) et le fils (`child_side`).
 
@@ -101,6 +101,8 @@ Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, pare
 4. Le principal **ne croit pas l'annonce** : il demande au système si ce processus, vivant et enfant du faucheur, est confiné par le profil de son rôle. Sans preuve, le fils est tué et rien n'est transmis (CM26). `ConfinedChild` n'existe qu'après cette preuve.
 5. `ConfinedChild::send_file` transmet le fichier une seule fois, et seulement un fichier ordinaire ouvert en lecture seule.
 
+L'environnement transmis est vide ; CoreFoundation, chargée avec IOSurface, pose elle-même `__CF_USER_TEXT_ENCODING` dans le fils (numéro du compte et encodage du texte).
+
 ### Le fils d'analyse (M.4)
 
 `utsushi-analyze-child` est le premier fils livré qui tourne sur macOS. Ses boucles de service sont le **même code** que sous Windows ; seuls le confinement et la réception du fichier diffèrent (`src/child_main.rs`).
@@ -109,12 +111,44 @@ Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, pare
 |---|---|
 | sans argument | sonde : MP4, MOV, MKV, AVI |
 | `--subtitles` | sous-titres SRT, WebVTT, ASS/SSA, PGS |
-| `--demux-stream` | pas encore sur macOS (attend le tube de paquets, M.5b) : code 2 |
+| `--demux-stream` | lecture continue : sonde, puis paquets vidéo vers le fils de décodage (M.5b, plus bas) |
 | autre argument | code 2, avant tout confinement : rien n'est lu |
 
 Sans le canal du principal, donc lancé à la main, il s'arrête avec le code 4, dans tous les modes. Une valeur de fichier autre que `FILE_FROM_CHANNEL` donne `OpenFailed` sans attendre.
 
 Tests : `crates/utsushi-analyze/tests/processus_macos.rs`, sur le vrai programme confiné (corpus corrompu, budget de 100 ms et 16 Mio, descripteurs ouverts). L'accès par chemin et l'écriture (CM4) sont essayés par le faux fils de `tests/confinement_macos.rs`, sous le même profil.
+
+### Paquets et images (M.5b)
+
+Le fils de décodage n'a jamais le fichier : il ne reçoit que des paquets validés, et rend des images que le principal vérifie.
+
+```mermaid
+flowchart LR
+    F[(fichier)] -- descripteur en lecture seule --> A[fils d'analyse]
+    A -- paquets v1, deux tubes --> D[fils de décodage]
+    D -- IOSurface par port Mach --> P[principal]
+    P <-- messages IPC --> A
+    P <-- messages IPC --> D
+```
+
+**Paquets** (`packets.rs`) : `packet_link` crée deux tubes à sens unique et donne une extrémité (`PacketEnd`) à chaque fils : `Launcher::supervise_demux` pour l'analyse, `Child::open_packets` pour le décodage. Le principal n'en garde aucune copie : la mort d'un fils se voit chez l'autre. `Child::open` est refusé pour un fils de décodage. Un `open_packets` refusé laisse la liaison à l'appelant. Une surface déjà tenue dans un autre emplacement tue le fils (`surface_in_use`, CM14) : rendre le premier l'autoriserait à réécrire l'image encore affichée. Après un saut (`DemuxChild::seek`), c'est au décodeur d'accorder des crédits pour la nouvelle époque.
+
+**Images** (`images.rs`, `mach.rs`) :
+
+1. Avant de lancer un fils de décodage, le principal enregistre un nom de rendez-vous aléatoire (128 bits) et le lui donne par le canal du lancement.
+2. Le fils s'y présente **avant de se confiner** : son profil lui interdit ensuite de chercher un service. Rien ne vient encore du média.
+3. Une fois le confinement prouvé, le principal lui envoie un port privé et retire le nom. L'émetteur de chaque message est identifié par le jeton d'audit du noyau, pas par ce qu'il déclare.
+4. Le fils envoie chaque IOSurface **avant** son `FrameReady`, avec le même `fence_val`. Il n'y a pas de fence GPU : il n'annonce une image qu'une fois décodée. Le principal appelle quand même `Child::fence_signaled` dès qu'il a pris l'image, sinon le délai de 2 s tue le fils.
+5. Le principal compare l'objet du système au `PoolInit` (format, dimensions, plans, longueur des lignes, taille, positions), sans croire l'annonce. Une surface absente, d'un autre numéro ou hors contrat tue le fils (`Failure::Ipc(InvalidField("surface..."))`, CM13).
+6. `Child::image` rend l'image d'un emplacement jusqu'à son `FrameRelease` ou au prochain `Seek`.
+
+| Windows | macOS |
+|---|---|
+| Textures partagées une fois (`PoolInit.handles`), puis réutilisées | une surface par image ; `PoolInit.handles` et `fence` sont des valeurs fictives non nulles |
+| `ID3D12Fence` | décodage terminé avant l'annonce ; `fence_val` ne fait que numéroter |
+| Poignée de texture en lecture seule | le fils garde le droit d'écrire dans la surface (écart accepté du spike M.2) |
+
+Tests : `tests/images_macos.rs` (vrais fils confinés, dont sept fils compromis) et `crates/utsushi-analyze/tests/processus_macos.rs` (vrai fils d'analyse en lecture continue sur MOV, MKV et AVI, avec saut). Le décodeur lui-même vient en M.5c.
 
 ### Session et délais (M.3b)
 

@@ -4,7 +4,7 @@
 //! principal (Launcher)              faucheur (reaper_main)               fils (child_side::confine)
 //!   socket de commande       --->     posix_spawn, environnement    -->    applique son profil Seatbelt,
 //!                                     vide, limite mémoire noyau           puis s'annonce prêt
-//!   prouve le confinement par le système, puis seulement envoie le fichier (SCM_RIGHTS)
+//!   prouve le confinement par le système, puis seulement envoie le fichier, ou les tubes des paquets (SCM_RIGHTS)
 //! ```
 //!
 //! Le faucheur est le parent de tous les fils : il les tue tous dès que le principal disparaît, sans leur
@@ -12,17 +12,24 @@
 
 mod child;
 pub mod child_side;
+mod demux;
+mod images;
 mod launcher;
+mod mach;
 mod os;
+mod packets;
 mod profile;
 mod protocol;
 mod reaper;
 mod registry;
 
 pub use child::{Child, Event, SendError};
+pub use demux::DemuxChild;
+pub use images::{Image, surface_format};
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub use launcher::LaunchFault;
 pub use launcher::{ChildEnd, ChildSpec, ConfinedChild, LaunchStage, Launcher, SpawnError};
+pub use packets::{PacketEnd, packet_link};
 pub use profile::{AUDIO_MEMORY_LIMIT_BYTES, ChildRole, Proof, SUBTITLE_MEMORY_LIMIT_BYTES};
 pub use reaper::reaper_main;
 

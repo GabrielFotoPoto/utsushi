@@ -33,8 +33,12 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }
 libc = "0.2.191"
+# Images decodees (sous-lot M.5b de docs/LOT-MACOS.md) : API C d'IOSurface seulement, sans Objective-C.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "bitflags", "libc", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFNumber", "CFString"] }
 utsushi-process = { path = ".", version = "0.3.0-rc.1", features = ["test-faults"] }
 
 [target.'cfg(windows)'.dev-dependencies]
