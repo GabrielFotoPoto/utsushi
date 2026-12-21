@@ -589,7 +589,6 @@ fn given_different_vol_beyond_64kib_when_validated_then_changed_detected() {
     pkt.extend_from_slice(&qpel_vol);
     assert_eq!(validate_packet_vols(&base, &pkt), Err(VolError::Changed));
 }
-
 #[test]
 fn given_b5_verid_2_in_packet_then_same_vol_in_next_packet_when_validated_then_refused() {
     // VOL sans is_object_layer_identifier : lu avec verid=1, valide sans QPel ;
