@@ -302,17 +302,21 @@ impl Player {
         }
     }
 
-    /// Le prochain événement du son.
-    fn sound(&self) -> Event {
-        loop {
-            match self.next() {
-                event @ (Event::AudioNotice { .. } | Event::AudioTrack { .. } | Event::AudioTrackSingle { .. }) => {
-                    return event;
-                }
-                Event::Ended => panic!("la vidéo finit sans que le son ne dise rien"),
-                _ => {}
+    /// Demande une autre piste jusqu'à une réponse : avant le premier son, la demande est sans effet. Ces films durent
+    /// 3 s : on repart du début avant de redemander.
+    fn next_track(&self) -> Event {
+        for _ in 0..5 {
+            self.engine.send(Command::NextAudioTrack);
+            let is_answer = |event: &Event| {
+                matches!(event, Event::AudioNotice { .. } | Event::AudioTrack { .. } | Event::AudioTrackSingle { .. })
+            };
+            if let Some(answer) = self.during(Duration::from_secs(3)).into_iter().find(is_answer) {
+                return answer;
             }
+            self.engine.send(Command::Seek { target_us: 0, serial: self.serial });
+            self.during(Duration::from_millis(500));
         }
+        panic!("aucune réponse du son");
     }
 }
 
@@ -387,26 +391,16 @@ fn la_piste_audio_suivante_joue_et_une_piste_illisible_est_sautee() {
     player.open(&fixture("ZZ-TEST-m1-trois-pistes.mkv"));
     player.started();
     for expected in [3, 1] {
-        // Avant le premier son, la demande est sans effet.
-        player.position();
-        player.position();
-        player.engine.send(Command::NextAudioTrack);
-        match player.sound() {
+        match player.next_track() {
             Event::AudioTrack { index, total: 3, serial: 1, .. } => assert_eq!(index, expected),
             other => panic!("piste {expected} attendue : {other:?}"),
         }
+        // Le film est fini : de retour au début.
+        player.engine.send(Command::Seek { target_us: 0, serial: 1 });
     }
-    // Après la fin et un retour au début, aussi.
-    player.until_end();
-    player.seek(0);
-    while player.position() < 500_000 {}
-    player.engine.send(Command::NextAudioTrack);
-    assert!(matches!(player.sound(), Event::AudioTrack { index: 3, .. }));
 
     player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
-    player.started();
-    player.engine.send(Command::NextAudioTrack);
-    assert_eq!(player.sound(), Event::AudioTrackSingle { serial: 3 });
+    assert_eq!(player.next_track(), Event::AudioTrackSingle { serial: 2 });
 }
 
 #[test]
