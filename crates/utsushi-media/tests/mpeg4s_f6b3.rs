@@ -16,14 +16,16 @@ use utsushi_media::Runtime;
 use utsushi_media::gpu::{Gpu, validate_nv12_upload_layout};
 use utsushi_media::mft::MftDecoder;
 use utsushi_media::mft_mpeg4s::{
-    ALLOWED_MPEG4S_MFT_CLSID, ALLOWED_MPEG4S_MFT_DLL, ALLOWED_MPEG4S_MFT_NAME, is_allowed_mpeg4s_mft,
-    is_allowed_system_mpeg4s_dll, load_mpeg4s_mft_from_system32_named, validate_mpeg4s_dimensions,
+    ALLOWED_MPEG4S_MFT_CLSID, ALLOWED_MPEG4S_MFT_DLL, ALLOWED_MPEG4S_MFT_NAME, MAX_MPEG4S_OUTPUT_BUFFER_BYTES,
+    Mpeg4sMft, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll, validate_lock2d_bounds, validate_mpeg4s_dimensions,
+    validate_negotiated_nv12_params, validate_output_buffer_size,
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_process::{
     AppContainerProfile, ChildSpec, Confinement, Event, Policies, Supervisor, Timeouts, create_duplex_pipe,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Media::MediaFoundation::{MFVideoFormat_NV12, MFVideoFormat_YV12};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 use windows::core::GUID;
 
@@ -179,8 +181,68 @@ fn given_invalid_nv12_upload_layout_when_checked_then_refused_before_copy() {
 #[test]
 fn given_missing_mpeg4s_dll_when_loaded_then_typed_decoder_failed_error() {
     let _rt = Runtime::start().expect("MF runtime");
-    let err = load_mpeg4s_mft_from_system32_named("zz_test_missing_mp4sdecd.dll").unwrap_err();
+    let err = match Mpeg4sMft::open_with_dll_name(512, 272, "zz_test_missing_mp4sdecd.dll") {
+        Ok(_) => panic!("ouverture DLL absente aurait du echouer"),
+        Err(e) => e,
+    };
     assert_eq!(err.code, ErrorCode::DecoderFailed);
+}
+
+// ---- Points 3 et 4 : plafond cbSize, renegociation NV12 et bornes Lock2DSize ----
+
+#[test]
+fn given_nv12_renegotiation_and_cbsize_and_lock2d_bounds_when_invalid_then_refused_with_exact_error() {
+    // 1. Plafond cbSize avant allocation (512x272 NV12 = 208 896 o, cap = 4x = 835 584 o).
+    assert_eq!(validate_output_buffer_size(512, 272, 512, 208_896), Ok(208_896));
+    assert_eq!(validate_output_buffer_size(512, 272, 512, 0), Ok(208_896));
+    assert_eq!(validate_output_buffer_size(512, 272, 512, 900_000).unwrap_err().code, ErrorCode::LimitExceeded);
+    assert_eq!(
+        validate_output_buffer_size(512, 272, 512, MAX_MPEG4S_OUTPUT_BUFFER_BYTES + 1).unwrap_err().code,
+        ErrorCode::LimitExceeded
+    );
+
+    // 2. Renegociation NV12 : sous-type, dimensions, pas de ligne.
+    assert_eq!(validate_negotiated_nv12_params(MFVideoFormat_NV12, 512, 272, 512, 272, Some(512)), Ok(Some(512)));
+    assert_eq!(validate_negotiated_nv12_params(MFVideoFormat_NV12, 512, 272, 512, 272, None), Ok(None));
+    assert_eq!(
+        validate_negotiated_nv12_params(MFVideoFormat_YV12, 512, 272, 512, 272, Some(512)).unwrap_err().code,
+        ErrorCode::UnsupportedProfile
+    );
+    assert_eq!(
+        validate_negotiated_nv12_params(MFVideoFormat_NV12, 512, 272, 640, 360, Some(640)).unwrap_err().code,
+        ErrorCode::UnsupportedProfile
+    );
+    assert_eq!(
+        validate_negotiated_nv12_params(MFVideoFormat_NV12, 512, 272, 512, 272, Some(-512)).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
+    assert_eq!(
+        validate_negotiated_nv12_params(MFVideoFormat_NV12, 512, 272, 512, 272, Some(256)).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
+
+    // 3. Bornes IMF2DBuffer2::Lock2DSize : debut/longueur reels, pas negatif ou trop court, debordement.
+    assert_eq!(validate_lock2d_bounds(512, 272, 0x1000, 208_896, 0x1000, 512), Ok(208_896));
+    assert_eq!(validate_lock2d_bounds(512, 272, 0x1000, 208_896 + 64, 0x1040, 512), Ok(208_896));
+    // Pas negatif ou nul -> refuse.
+    assert_eq!(
+        validate_lock2d_bounds(512, 272, 0x1000, 300_000, 0x1000, -512).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
+    assert_eq!(
+        validate_lock2d_bounds(512, 272, 0x1000, 300_000, 0x1000, 0).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
+    // scanline0 avant buf_start -> refuse.
+    assert_eq!(
+        validate_lock2d_bounds(512, 272, 0x2000, 300_000, 0x1000, 512).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
+    // Longueur accessible apres offset trop courte d'un octet -> refuse.
+    assert_eq!(
+        validate_lock2d_bounds(512, 272, 0x1000, 208_896 + 63, 0x1040, 512).unwrap_err().code,
+        ErrorCode::DecoderFailed
+    );
 }
 
 // ---- CF6b-6 : liste blanche stricte System32\mp4sdecd.dll + CLSID exact ----
@@ -309,23 +371,51 @@ fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complet
 }
 
 #[test]
-fn given_corrupt_mpeg4_packets_when_decoded_then_no_panic_and_clean_handling() {
+fn given_corrupt_mpeg4_packets_when_decoded_then_exact_typed_errors_and_no_panic() {
     let _rt = Runtime::start().expect("MF runtime");
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
     let mut mft = MftDecoder::open(&gpu, Codec::Mpeg4Part2, 512, 272).expect("MftDecoder::open Mpeg4Part2");
 
-    // Flux corrompus : bruit, paquets tronques, faux start codes. Ne doit jamais paniquer.
-    let corrupt_cases: [&[u8]; 5] = [
-        &[0x00, 0x00, 0x01, 0xB6],
-        &[0xFF; 17],
-        &[0x00, 0x00, 0x01, 0x20, 0xFF, 0x00, 0xAA],
-        &[0x00; 7],
-        &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05],
-    ];
-    for (i, payload) in corrupt_cases.iter().enumerate() {
-        let _ = mft.push_packet(&gpu, payload, (i as i64) * 33_367);
+    // 1. Paquet vide -> CorruptMedia AVANT ProcessInput.
+    let err_empty = mft.push_packet(&gpu, &[], 0).unwrap_err();
+    assert_eq!(err_empty.code, ErrorCode::CorruptMedia);
+    assert_eq!(err_empty.at, "empty mpeg4 packet");
+
+    // 2. VOL tronque et VOL malforme dans un paquet -> CorruptMedia AVANT ProcessInput.
+    let err_trunc = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00], 33_367).unwrap_err();
+    assert_eq!(err_trunc.code, ErrorCode::CorruptMedia);
+    assert_eq!(err_trunc.at, "mpeg4 vol truncated");
+
+    let err_malformed = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0xFF, 0x00, 0xAA], 33_367).unwrap_err();
+    assert_eq!(err_malformed.code, ErrorCode::CorruptMedia);
+    assert_eq!(err_malformed.at, "mpeg4 vol malformed");
+
+    // 3. VOL QPel et GMC injectes directement dans MftDecoder -> UnsupportedProfile AVANT ProcessInput.
+    let err_qpel = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, false, true), 66_734).unwrap_err();
+    assert_eq!(err_qpel.code, ErrorCode::UnsupportedProfile);
+    assert_eq!(err_qpel.at, "mpeg4 vol qpel");
+
+    let err_gmc = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, true, false), 100_101).unwrap_err();
+    assert_eq!(err_gmc.code, ErrorCode::UnsupportedProfile);
+    assert_eq!(err_gmc.at, "mpeg4 vol gmc");
+
+    // 4. Bruit pur sans VOL (ne panique pas et ne produit aucune image fantome, ou renvoie une erreur typee).
+    for (i, payload) in [&[0x00, 0x00, 0x01, 0xB6][..], &[0xFF; 17][..], &[0x00; 7][..]].iter().enumerate() {
+        match mft.push_packet(&gpu, payload, (i as i64) * 33_367) {
+            Ok(frames) => assert!(frames.is_empty(), "du bruit pur ne doit produire aucune image"),
+            Err(e) => assert!(
+                matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
+                "erreur inattendue sur bruit pur : {e:?}"
+            ),
+        }
     }
-    let _ = mft.drain(&gpu);
+    match mft.drain(&gpu) {
+        Ok(frames) => assert!(frames.is_empty(), "drain apres bruit pur ne doit produire aucune image"),
+        Err(e) => assert!(
+            matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
+            "erreur inattendue au drain : {e:?}"
+        ),
+    }
 }
 
 #[test]

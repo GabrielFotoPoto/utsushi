@@ -439,6 +439,9 @@ impl ActiveBridge {
         {
             return Err(Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol changed after seek").into());
         }
+        if let Some(vol) = codec_config.mpeg4_vol {
+            self.mft.set_mpeg4_vol(vol)?;
+        }
         self.mft.reset_for_seek_fixed_pool(&self.gpu)?;
         self.codec_config = codec_config;
         self.awaiting_epoch_init = false;
@@ -678,7 +681,7 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
 
         let codec_config = CodecConfig::parse(init.codec, &init.codec_private)?;
         codec_config.validate_stream_dimensions(init.width, init.height)?;
-        let mft = MftDecoder::open_with_store_dir_and_format(
+        let mut mft = MftDecoder::open_with_store_dir_and_format(
             &gpu,
             init.codec,
             init.width,
@@ -686,6 +689,9 @@ impl<W: Write, PI: Read + Send + 'static, PO: Write + Send + 'static> Bridge<'_,
             self.config.hevc_store_dir.as_deref(),
             codec_config.pixel_format,
         )?;
+        if let Some(vol) = codec_config.mpeg4_vol {
+            mft.set_mpeg4_vol(vol)?;
+        }
         let pool_init = PoolInit {
             epoch,
             luid: gpu.luid(),

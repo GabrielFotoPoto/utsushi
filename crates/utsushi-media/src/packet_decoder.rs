@@ -72,17 +72,24 @@ impl<'a> PacketDecoder<'a> {
                     Some(mft)
                         if mft.codec() == init.codec && mft.width() == init.width && mft.height() == init.height =>
                     {
+                        if let Some(vol) = config.mpeg4_vol {
+                            mft.set_mpeg4_vol(vol)?;
+                        }
                         mft.reset_for_seek(self.gpu)?;
                     }
                     _ => {
                         self.mft = None;
-                        self.mft = Some(MftDecoder::open_with_store_dir(
+                        let mut mft = MftDecoder::open_with_store_dir(
                             self.gpu,
                             init.codec,
                             init.width,
                             init.height,
                             self.hevc_store_dir.as_deref(),
-                        )?);
+                        )?;
+                        if let Some(vol) = config.mpeg4_vol {
+                            mft.set_mpeg4_vol(vol)?;
+                        }
+                        self.mft = Some(mft);
                     }
                 }
                 self.config = Some(config);

@@ -983,6 +983,14 @@ impl MftDecoder {
         &self.pool
     }
 
+    /// Fixe ou reverifie le VOL de reference MPEG-4 Part 2 sur la MFT (defense en profondeur, F.6b.3).
+    pub fn set_mpeg4_vol(&mut self, vol: utsushi_ipc::mpeg4::VolInfo) -> Result<(), Fail> {
+        if let Some(mpeg4s) = self.mpeg4s.as_mut() {
+            mpeg4s.set_reference_vol(vol)?;
+        }
+        Ok(())
+    }
+
     /// Réinitialise la MFT pour un seek sans recréer le pool (mode pont `utsushi-ipc` v3, F.2d.2).
     pub fn reset_for_seek_fixed_pool(&mut self, gpu: &Gpu) -> Result<(), Fail> {
         self.reset_for_seek_inner(gpu, false)
