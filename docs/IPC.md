@@ -93,6 +93,14 @@ dernier lot u8 (0 ou 1), nombre de cues u16 (au plus 512), puis par cue :
 - **Chien de garde** : une échéance **par fenêtre** (2 s, `Timeouts::subtitle_window`, `Failure::SubtitleWindowTimeout`), posée quand la fenêtre devient la première en attente, réarmée à chaque `SubtitleWindowDone`, levée par un saut ou une erreur. Une session image n'attend pas de sonde.
 - **Erreurs** : `UnsupportedSubtitle` (16, codec ou variante non lisible) et `SubtitleTooLarge` (17, plafond dépassé côté fils) ; le fils s'arrête après l'une ou l'autre, comme pour toute erreur.
 
+### Service du fils de sous-titres (lot ST.9)
+
+Le fils livré (`utsushi-analyze-child --subtitles`, confiné, `forbid(unsafe_code)`) sert les deux ouvertures : `Open` (T.2b, SRT) et `OpenSubtitles`. **Le contenu décide du format, jamais l'extension** : signature `PG` d'un `.sup`, `WEBVTT`, première section d'un script ASS/SSA, ou ligne de minutage SRT dans les 4 Kio du début ; un contenu inconnu, ou d'une autre nature que la session (un `.sup` dans une session texte, du texte dans une session image), reçoit `Error(UnsupportedSubtitle)` (avec l'ancien `Open`, `CorruptMedia`, code que connaît le principal d'aujourd'hui). L'indice `format_hint` ne choisit que la nature de la session (image si `Pgs` ou `VobSub`) ; `VobSub` reçoit `UnsupportedSubtitle` tant que ST.6 n'est pas branché. L'alignement (1 à 9) et la couleur (0xRRGGBB) du fichier sont transmis dans les cues.
+
+- **Texte** : lecture bornée à 8 Mio (au-delà : `LimitExceeded`), analyse, cues par lots jusqu'à `last`, fin du fils.
+- **Piste d'un conteneur** (`track_id` non nul) : un lecteur de blocs est branché par la fonction de service (`serve_subtitles_session`) ; ses blocs (minutage du conteneur) passent par les mêmes analyseurs (SRT, WebVTT, ASS avec `CodecPrivate`, tx3g, PGS). Tant que le lecteur MKV (ST.7) et MP4 (ST.8) n'est pas fusionné, le fils livré répond `UnsupportedSubtitle`.
+- **Image** (`Pgs`) : le décodage se fait à la **première** fenêtre, donc sous l'échéance de 2 s du chien de garde. Chaque fenêtre `[from_ms, to_ms[` reçoit les images dont l'affichage la rencontre, par début croissant, avec les plafonds que l'automate du principal fait respecter (16 images vivantes, 2 048 images et 32 Mio par fenêtre : le fils écarte ce qui ferait fermer la session), chacune en un en-tête et des morceaux de 15 Kio (tous pleins sauf le dernier), puis `SubtitleWindowDone` (écho de `from_ms`). Un fil de lecture voit arriver une fenêtre d'une époque supérieure entre deux images : le travail en cours est abandonné sans `SubtitleWindowDone`, la nouvelle fenêtre est servie. Une fenêtre d'une époque inférieure, ou tout autre message, est une faute du principal : le fils s'arrête.
+
 ## Bornes (`utsushi_ipc::limits`)
 
 | Champ | Borne |

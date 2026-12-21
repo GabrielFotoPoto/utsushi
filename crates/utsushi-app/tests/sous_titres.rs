@@ -42,6 +42,40 @@ fn given_un_srt_valide_when_il_est_analyse_par_le_fils_confine_then_les_cues_arr
     assert_eq!(cues[1].lines.len(), 2);
 }
 
+/// ST.9 (9.2) : le contenu décide du format, jamais l'extension : un WebVTT et un ASS nommés `.srt` sont lus par le vrai
+/// fils confiné, avec l'alignement et la couleur de l'ASS.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_webvtt_et_un_ass_nommes_srt_when_ils_sont_analyses_then_le_contenu_decide_du_format() {
+    let dir = Scratch::new("st-contenu");
+    let vtt = dir.write(
+        "ZZ-TEST-faux-vtt.srt",
+        b"WEBVTT
+
+00:01.000 --> 00:02.500
+ZZ-TEST <i>vtt</i>
+",
+    );
+    let cues = analyse(&vtt).expect("analyse du WebVTT");
+    assert_eq!((cues.len(), cues[0].start_ms, cues[0].end_ms), (1, 1_000, 2_500));
+    assert!(cues[0].lines[0].spans.iter().any(|s| s.italic && s.text == "vtt"));
+
+    let ass = "[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, PrimaryColour, Bold, Italic, Underline, Alignment
+Style: Default, &H00FFFFFF, 0, 0, 0, 2
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}ZZ-TEST ass
+";
+    let faux = dir.write("ZZ-TEST-faux-ass.srt", ass.as_bytes());
+    let cues = analyse(&faux).expect("analyse de l'ASS");
+    assert_eq!((cues.len(), cues[0].alignment), (1, 8));
+}
+
 /// CT11 : fichier qui n'est pas du SRT (ou vide, ou texte binaire) : erreur typée, jamais de plantage.
 #[test]
 #[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]

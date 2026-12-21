@@ -48,5 +48,5 @@ pub use demux_stream::{DemuxStreamConfig, serve_demux_stdio, serve_demux_stream}
 pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};
-pub use serve_subtitles::serve_subtitles;
+pub use serve_subtitles::{serve_subtitles, serve_subtitles_session, serve_subtitles_tracks};
 pub use subtitles::srt::{Cue, CueLine, CueSpan, SrtError, parse_srt};
