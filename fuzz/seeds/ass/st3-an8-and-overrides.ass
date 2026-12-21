@@ -1,0 +1,11 @@
+[Script Info]
+Title: ZZ-TEST-st3
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, PrimaryColour, Bold, Italic, Underline, Alignment
+Style: Default, &H00FFFFFF, 0, 0, 0, 2
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\an8\b1\c&H0000FF&}Haut rouge gras
