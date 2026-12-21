@@ -296,6 +296,41 @@ fn a_child_that_exits_without_replying_to_hello_is_reported_as_incompatible() {
     expect_message(&mut healthy, Kind::Hello);
 }
 
+// GIVEN un fils qui quitte avant Hello avec le code 4 (echec de confinement/durcissement) ou 0 (cause indeterminee)
+// WHEN le principal lit ses evenements par l'API publique (Child::next_event)
+// THEN il recoit Failure::Exited(code) (jamais IncompatibleHandshake) et le processus est effectivement arrete.
+#[test]
+fn a_child_exiting_with_ambiguous_code_before_hello_is_reported_as_exited() {
+    for (code, peer) in [(4u32, Peer::Audio), (4, Peer::Analyze), (0, Peer::Decode)] {
+        let code_arg = code.to_string();
+        let mut child = spawn("exit-before-hello", &["--exit-code", &code_arg], peer, Timeouts::default());
+        let pid = child.pid();
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert_eq!(failure, Failure::Exited(code), "{peer:?} code {code} ne doit pas etre classe incompatible");
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"), "{}", failure.user_message());
+        assert!(!child.is_running());
+        assert!(child.wait_exited(Duration::from_secs(2)), "le fils {peer:?} code {code} doit etre arrete");
+        assert!(process_gone(pid), "le fils {peer:?} code {code} est encore vivant");
+    }
+}
+
+// GIVEN un fils encore vivant qui ferme sa sortie standard avant Hello sans quitter
+// WHEN le principal lit ses evenements par l'API publique (Child::next_event)
+// THEN il recoit Failure::Lost (jamais IncompatibleHandshake) et le processus fils est effectivement tue.
+#[test]
+fn a_live_child_closing_stdout_before_hello_is_reported_as_lost_and_killed() {
+    let mut child = spawn("close-stdout-before-hello", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Lost, "un fils vivant qui ferme son tube avant Hello doit rendre Lost");
+    assert!(!failure.is_incompatible());
+    assert!(failure.user_message().contains("inattendue"), "{}", failure.user_message());
+    assert!(!child.is_running());
+    assert!(child.wait_exited(Duration::from_secs(2)), "le processus fils vivant doit etre tue");
+    assert!(process_gone(pid), "le processus fils vivant n'a pas ete effectivement arrete");
+}
+
 // C46. GIVEN un `Seek` avant l'`Open`, avant l'annonce du pool ou sous une époque non croissante WHEN le principal
 // l'envoie THEN il est refusé avant d'être émis et le fils n'est pas touché.
 #[test]

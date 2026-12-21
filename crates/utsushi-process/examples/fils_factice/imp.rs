@@ -35,6 +35,7 @@ struct Options {
     report: Option<String>,
     probes: Vec<usize>,
     harden: bool,
+    exit_code: Option<u32>,
 }
 
 fn options() -> Options {
@@ -49,6 +50,7 @@ fn options() -> Options {
             .map(|list| list.split(',').filter_map(|v| v.parse().ok()).collect())
             .unwrap_or_default(),
         harden: value("--harden").as_deref() != Some("0"),
+        exit_code: value("--exit-code").and_then(|v| v.parse().ok()),
     }
 }
 
@@ -123,6 +125,18 @@ pub(crate) fn main() {
     let mut report = Report::new(options.report.clone());
 
     if options.mode == "silent-handshake" {
+        park();
+    }
+    if options.mode == "exit-before-hello" {
+        // Simule un arret premature avant Hello (ex. code 4 d'echec de confinement/durcissement, ou 0).
+        std::process::exit(options.exit_code.unwrap_or(4) as i32);
+    }
+    if options.mode == "close-stdout-before-hello" {
+        // Ferme la sortie standard sans quitter pour tester la perte du tube sur un fils encore vivant.
+        let raw = io::stdout().as_raw_handle();
+        drop(output);
+        // SAFETY : `raw` est la poignee stdout valide du processus courant, fermee une seule fois ici.
+        let _ = unsafe { CloseHandle(HANDLE(raw)) };
         park();
     }
     if options.mode == "exit-on-hello" {

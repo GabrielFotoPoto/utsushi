@@ -943,8 +943,9 @@ impl Child {
     }
 
     /// Le tube est fermé : le fils s'est arrêté (code de sortie), ou il tourne encore (tué).
-    /// Avant `Hello`, distingue un composant incompatible (DLL / ordinal / point d'entrée manquant
-    /// ou refus de poignée de main par un ancien fils) d'un plantage Windows ou du code d'usage `2`.
+    /// Avant `Hello`, utilise le code de sortie comme simple indice pour distinguer une incompatibilité
+    /// probable (DLL/ordinal/point d'entrée manquant ou code `1`/`3` d'un ancien fils) d'une cause
+    /// indéterminée (`Failure::Exited`, dont `0`, `2`, `4` et les plantages Windows).
     fn lost(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
         let failure = classify_lost(self.session.state() == State::AwaitPeerHello, code);
@@ -960,37 +961,37 @@ impl Child {
 }
 
 /// NTSTATUS Windows émis par le chargeur (`ntdll`) quand une DLL, un ordinal ou un point d'entrée
-/// requis manque au démarrage du fils : composant incompatible (même famille de défaut de liaison).
+/// requis manque au démarrage du fils : indice de composant incompatible (famille défaut de liaison).
 const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
 const STATUS_ORDINAL_NOT_FOUND: u32 = 0xC000_0138;
 const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
-/// NTSTATUS Windows d'arrêt fatal (`abort()` / CRT fast-fail).
-const STATUS_FATAL_APP_EXIT: u32 = 0x4000_0015;
 
 /// Classe la perte du tube d'un fils selon qu'il attendait encore son `Hello` et son code de sortie OS.
 ///
-/// Avant `Hello` :
+/// Un fils choisissant librement son code de sortie applicatif, toute déduction fondée sur ce seul
+/// code reste un indice et non un verdict. Par prudence, la classification avant `Hello` fonctionne
+/// en liste blanche stricte :
 /// - code indisponible (`None`, fils encore vivant) -> `Failure::Lost` ;
-/// - code `2` (erreur d'usage CLI) -> `Failure::Exited(2)` ;
 /// - `STATUS_DLL_NOT_FOUND` (`0xC0000135`), `STATUS_ORDINAL_NOT_FOUND` (`0xC0000138`) et
-///   `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC0000139`) -> `Failure::IncompatibleHandshake` ;
-/// - codes NTSTATUS de plantage (`>= 0x8000_0000` dont `STATUS_ACCESS_VIOLATION` `0xC0000005` et
-///   `STATUS_STACK_OVERFLOW` `0xC00000FD`, plus `STATUS_FATAL_APP_EXIT` `0x40000015`) -> `Failure::Exited` ;
-/// - autres codes applicatifs (ex. `1` ou `3` d'un ancien fils qui rejette notre `Hello`, C44) ->
-///   `Failure::IncompatibleHandshake`.
+///   `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC0000139`) -> indice `Failure::IncompatibleHandshake` ;
+/// - codes `1` et `3` (indice historique C44 d'un ancien fils quittant après lecture du `Hello` ;
+///   `3` pouvant aussi signaler un tube hérité invalide dans `utsushi-analyze`, cela reste un indice)
+///   -> `Failure::IncompatibleHandshake` ;
+/// - tout autre code (dont `0`, `2` erreur d'usage CLI, `4` échec de durcissement ou de confinement
+///   AppContainer dans `utsushi-audio` / `utsushi-analyze`, plantages Windows `0xC0000005`,
+///   `0xC00000FD`, `0x40000015`, etc.) -> cause indéterminée `Failure::Exited(code)`.
 fn classify_lost(awaiting_hello: bool, code: Option<u32>) -> Failure {
     let Some(code) = code else {
         return Failure::Lost;
     };
-    if !awaiting_hello || code == 2 {
+    if !awaiting_hello {
         return Failure::Exited(code);
     }
     match code {
-        STATUS_DLL_NOT_FOUND | STATUS_ORDINAL_NOT_FOUND | STATUS_ENTRYPOINT_NOT_FOUND => {
+        STATUS_DLL_NOT_FOUND | STATUS_ORDINAL_NOT_FOUND | STATUS_ENTRYPOINT_NOT_FOUND | 1 | 3 => {
             Failure::IncompatibleHandshake(Some(code))
         }
-        code if code >= 0x8000_0000 || code == STATUS_FATAL_APP_EXIT => Failure::Exited(code),
-        code => Failure::IncompatibleHandshake(Some(code)),
+        code => Failure::Exited(code),
     }
 }
 
@@ -1696,5 +1697,118 @@ mod supervision_tests {
 
         let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::Idle);
         assert_eq!(demux.lost(), Failure::Exited(CODE));
+    }
+
+    // Constat 1 + 2 (API publique) : avant Hello, les codes ambigus (0, 4, 42) remontent Exited(code)
+    // via Child::next_event et DemuxChild::next_event, jamais IncompatibleHandshake.
+    #[test]
+    fn given_ambiguous_exit_codes_before_hello_when_next_event_disconnected_then_exited() {
+        for code in [0u32, 4, 42] {
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            let mut child = make_child(Peer::Audio, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+            child.process = exited_process_handle_with_code(code);
+
+            let event = child.next_event(Duration::from_millis(50));
+            assert_eq!(
+                event,
+                Some(Event::Failed(Failure::Exited(code))),
+                "code {code} avant Hello doit rendre Exited({code}) via next_event"
+            );
+            assert!(!child.is_running());
+            assert!(!child.failure().unwrap().is_incompatible());
+            assert!(child.failure().unwrap().user_message().contains("inattendue"));
+
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            let mut demux = make_demux_child(DemuxState::AwaitHello, None, events_rx, outbox_tx);
+            demux.process = exited_process_handle_with_code(code);
+
+            let event = demux.next_event(Duration::from_millis(50));
+            assert_eq!(
+                event,
+                Some(Event::Failed(Failure::Exited(code))),
+                "code {code} avant Hello sur DemuxChild doit rendre Exited({code})"
+            );
+            assert!(!demux.is_running());
+        }
+    }
+
+    // Constat 2 (API publique + arret effectif) : fils vivant avant Hello dont le canal se deconnecte ->
+    // Child::next_event retourne Failure::Lost et tue effectivement le processus OS.
+    #[test]
+    fn given_live_child_before_hello_when_next_event_disconnected_then_returns_lost_and_kills_process() {
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        assert!(!launch::wait_exited(&process, 0), "le processus temoin doit etre vivant avant le test");
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(events_tx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+
+        let event = child.next_event(Duration::from_secs(2));
+        assert_eq!(event, Some(Event::Failed(Failure::Lost)));
+        assert!(!child.is_running());
+        assert!(!child.failure().unwrap().is_incompatible());
+        assert!(
+            child.wait_exited(Duration::ZERO),
+            "le processus fils vivant doit etre effectivement arrete apres lost()"
+        );
+    }
+
+    // Constat 2 (API publique send / send_nowait + arret effectif) : outbox deconnectee sur fils vivant
+    // ou arrete avec code 4.
+    #[test]
+    fn given_disconnected_outbox_when_send_and_send_nowait_called_then_classifies_and_stops_process() {
+        // 1. Fils vivant via Child::send : retourne Dead(Failure::Lost) et arrete le processus.
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(events_tx);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+
+        let err = child.send(Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect_err("outbox deconnectee");
+        assert!(matches!(err, SendError::Dead(Failure::Lost)), "Lost attendu, recu {err:?}");
+        assert!(!child.is_running());
+        assert!(child.wait_exited(Duration::ZERO), "Child::send doit avoir effectivement arrete le processus");
+
+        // 2. Fils vivant via Child::send_nowait : retourne Dead(Failure::Lost) sans bloquer, puis stop() garantit l'arret.
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+
+        let err =
+            child.send_nowait(Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect_err("outbox deconnectee");
+        assert!(matches!(err, SendError::Dead(Failure::Lost)), "Lost attendu sur send_nowait, recu {err:?}");
+        assert!(!child.is_running());
+        child.stop();
+        assert!(child.wait_exited(Duration::ZERO), "stop() apres send_nowait doit garantir l'arret effectif");
+
+        // 3. Fils sorti avec code 4 via Child::send et Child::send_nowait : retourne Dead(Failure::Exited(4)).
+        for nowait in [false, true] {
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            drop(outbox_rx);
+            let mut child = make_child(Peer::Audio, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+            child.process = exited_process_handle_with_code(4);
+            child.session.receive(&Message::Hello { role: Role::Audio }).expect("receive Hello");
+
+            let msg = Message::Open { epoch: 1, file_handle: 1, start_us: 0 };
+            let err = if nowait { child.send_nowait(msg) } else { child.send(msg) }.expect_err("outbox deconnectee");
+            assert!(
+                matches!(err, SendError::Dead(Failure::Exited(4))),
+                "Exited(4) attendu (nowait={nowait}), recu {err:?}"
+            );
+        }
     }
 }
