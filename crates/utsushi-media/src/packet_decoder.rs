@@ -62,6 +62,12 @@ impl<'a> PacketDecoder<'a> {
             PacketMessage::Hello { .. } => Ok(Vec::new()),
             PacketMessage::StreamInit(init) => {
                 let config = CodecConfig::parse(init.codec, &init.codec_private)?;
+                config.validate_stream_dimensions(init.width, init.height)?;
+                if let (Some(prev), Some(next)) = (self.config.as_ref().and_then(|c| c.mpeg4_vol), config.mpeg4_vol)
+                    && !prev.same_stream_params(&next)
+                {
+                    return Err(Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol changed on stream init"));
+                }
                 match self.mft.as_mut() {
                     Some(mft)
                         if mft.codec() == init.codec && mft.width() == init.width && mft.height() == init.height =>

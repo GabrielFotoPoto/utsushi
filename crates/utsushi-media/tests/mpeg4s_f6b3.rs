@@ -497,3 +497,200 @@ fn given_confined_utsushi_decode_appcontainer_when_decoding_mpeg4_part2_then_poo
     assert_eq!(frame_count, 88, "88 images attendues depuis utsushi-decode confine AppContainer");
     drop(child);
 }
+
+// ---- Lot B : reanalyse VOL (utsushi_ipc::mpeg4) avant MFT, apres FLUSH et en cours de flux ----
+
+struct VolBits {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl VolBits {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), cur: 0, bits: 0 }
+    }
+    fn put(&mut self, v: u32, n: u8) {
+        for i in (0..n).rev() {
+            self.cur = (self.cur << 1) | (((v >> i) & 1) as u8);
+            self.bits += 1;
+            if self.bits == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits = 0;
+            }
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.cur <<= 8 - self.bits;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+fn synth_vol(width: u16, height: u16, chroma: u8, bpp: u8, interlaced: bool, gmc: bool, qpel: bool) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x01, 0x20];
+    let mut bw = VolBits::new();
+    bw.put(0, 1);
+    bw.put(1, 8);
+    bw.put(1, 1);
+    bw.put(2, 4); // verid = 2
+    bw.put(1, 3);
+    bw.put(1, 4);
+    bw.put(1, 1); // vol_control_parameters
+    bw.put(u32::from(chroma), 2);
+    bw.put(0, 1);
+    bw.put(0, 1);
+    bw.put(0, 2); // rectangular
+    bw.put(1, 1);
+    bw.put(30_000, 16);
+    bw.put(1, 1);
+    bw.put(0, 1);
+    bw.put(1, 1);
+    bw.put(u32::from(width), 13);
+    bw.put(1, 1);
+    bw.put(u32::from(height), 13);
+    bw.put(1, 1);
+    bw.put(u32::from(interlaced), 1);
+    bw.put(1, 1);
+    bw.put(if gmc { 2 } else { 0 }, 2);
+    if gmc {
+        bw.put(0, 9);
+    }
+    let not_8 = bpp != 8;
+    bw.put(u32::from(not_8), 1);
+    if not_8 {
+        bw.put(5, 4);
+        bw.put(u32::from(bpp), 4);
+    }
+    bw.put(0, 1);
+    bw.put(u32::from(qpel), 1);
+    bw.put(1, 1);
+    bw.put(1, 1);
+    out.extend_from_slice(&bw.finish());
+    out
+}
+
+#[test]
+fn given_rejected_vol_on_stream_init_when_handled_then_mft_never_opened() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+
+    let cases: [(&str, Vec<u8>, u32, u32, ErrorCode); 8] = [
+        ("VOL absent", vec![0x00, 0x00, 0x01, 0xB6, 0x00], 512, 272, ErrorCode::CorruptMedia),
+        ("VOL tronque", vec![0x00, 0x00, 0x01, 0x20, 0x00], 512, 272, ErrorCode::CorruptMedia),
+        ("QPel", synth_vol(512, 272, 1, 8, false, false, true), 512, 272, ErrorCode::UnsupportedProfile),
+        ("GMC", synth_vol(512, 272, 1, 8, false, true, false), 512, 272, ErrorCode::UnsupportedProfile),
+        ("Entrelace", synth_vol(512, 272, 1, 8, true, false, false), 512, 272, ErrorCode::UnsupportedProfile),
+        ("10 bits", synth_vol(512, 272, 1, 10, false, false, false), 512, 272, ErrorCode::UnsupportedBitDepth),
+        ("4:2:2", synth_vol(512, 272, 2, 8, false, false, false), 512, 272, ErrorCode::UnsupportedChroma),
+        (
+            "Dimensions VOL != StreamInit",
+            synth_vol(640, 360, 1, 8, false, false, false),
+            512,
+            272,
+            ErrorCode::CorruptMedia,
+        ),
+    ];
+
+    for (label, vol, w, h, expected_code) in cases {
+        let mut decoder = PacketDecoder::new(&gpu);
+        decoder.handle_message(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+        let err = decoder
+            .handle_message(&PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::Mpeg4Part2,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: vol,
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, expected_code, "cas {label}");
+        assert!(decoder.mft().is_none(), "cas {label} : la MFT ne doit jamais etre ouverte");
+    }
+}
+
+#[test]
+fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_different_refused_before_mft() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+
+    let valid_vol = synth_vol(512, 272, 1, 8, false, false, false);
+    let mut decoder = PacketDecoder::new(&gpu);
+    decoder.handle_message(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+    decoder
+        .handle_message(&PacketMessage::StreamInit(StreamInit {
+            epoch: 1,
+            codec: Codec::Mpeg4Part2,
+            width: 512,
+            height: 272,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: valid_vol.clone(),
+        }))
+        .expect("StreamInit valide");
+    assert!(decoder.mft().is_some());
+
+    // 1. VOL repete identique suivi d'un VOP : accepte par le controle VOL (pas d'erreur UnsupportedProfile).
+    let mut same_vol_pkt = valid_vol.clone();
+    same_vol_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+    assert!(
+        decoder
+            .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                epoch: 1,
+                pts_us: 0,
+                dts_us: None,
+                is_keyframe: true,
+                discontinuity: false,
+                data: same_vol_pkt,
+            }))
+            .is_ok()
+    );
+
+    // 2. VOL repete different (dimensions) ou QPel/GMC en cours de flux : refuse AVANT tout envoi a la MFT.
+    for (label, bad_vol) in [
+        ("dimensions differentes", synth_vol(640, 360, 1, 8, false, false, false)),
+        ("QPel mid-stream", synth_vol(512, 272, 1, 8, false, false, true)),
+        ("GMC mid-stream", synth_vol(512, 272, 1, 8, false, true, false)),
+    ] {
+        let mut pkt = bad_vol;
+        pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+        let err = decoder
+            .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                epoch: 1,
+                pts_us: 33_367,
+                dts_us: None,
+                is_keyframe: true,
+                discontinuity: false,
+                data: pkt,
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedProfile, "cas {label}");
+        assert_eq!(err.at, "mpeg4 vol changed", "cas {label} : doit echouer avant push_packet MFT");
+    }
+
+    // 3. Apres FLUSH (StreamInit epoque 2) avec un VOL QPel : refuse avant tout envoi a la MFT.
+    let err = decoder
+        .handle_message(&PacketMessage::StreamInit(StreamInit {
+            epoch: 2,
+            codec: Codec::Mpeg4Part2,
+            width: 512,
+            height: 272,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: synth_vol(512, 272, 1, 8, false, false, true),
+        }))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedProfile);
+    assert_eq!(err.at, "mpeg4 vol qpel");
+}

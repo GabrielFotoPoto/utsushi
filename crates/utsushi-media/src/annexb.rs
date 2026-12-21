@@ -2,6 +2,7 @@
 //! Zéro `unsafe`, zéro panique : chaque taille (bloc `CodecPrivate`, préfixe NALU de 1, 2 ou 4 octets,
 //! taille de sortie Annex B) est vérifiée contre les bornes avant toute allocation.
 
+use utsushi_ipc::mpeg4::{VolError, VolInfo, VolReject, find_and_parse_vol, validate_packet_vols};
 use utsushi_ipc::packet::{MAX_CODEC_PRIVATE_LEN, MAX_VIDEO_PACKET_LEN};
 use utsushi_ipc::{Codec, ErrorCode, PixelFormat};
 
@@ -221,14 +222,16 @@ pub struct CodecConfig {
     pub codec: Codec,
     /// Format de pixels négocié d'après `avcC` ou `hvcC` (`Nv12` en 8 bits 4:2:0, `P010` en HEVC Main 10 4:2:0).
     pub pixel_format: PixelFormat,
-    /// Longueur en octets du préfixe de taille NALU dans les paquets (1, 2 ou 4).
+    /// Longueur en octets du préfixe de taille NALU dans les paquets (1, 2 ou 4 ; 0 pour MPEG-4 Part 2).
     pub nal_length_size: usize,
-    /// Jeux de paramètres (SPS/PPS pour H.264 ; VPS/SPS/PPS pour HEVC) déjà formatés en Annex B.
+    /// Jeux de paramètres (SPS/PPS pour H.264 ; VPS/SPS/PPS pour HEVC ; VOL brut pour MPEG-4 Part 2).
     pub parameter_sets_annexb: Vec<u8>,
+    /// Caracteristiques VOL validees pour `Codec::Mpeg4Part2` (`None` pour H.264/HEVC).
+    pub mpeg4_vol: Option<VolInfo>,
 }
 
 impl CodecConfig {
-    /// Analyse `codec_private` (`avcC` pour H.264, `hvcC` pour HEVC) avec bornes strictes (<= 64 Kio).
+    /// Analyse `codec_private` (`avcC` pour H.264, `hvcC` pour HEVC, VOL pour MPEG-4 Part 2) avec bornes strictes (<= 64 Kio).
     pub fn parse(codec: Codec, codec_private: &[u8]) -> Result<CodecConfig, Fail> {
         if codec_private.len() > MAX_CODEC_PRIVATE_LEN {
             return Err(Fail::new(ErrorCode::LimitExceeded, "codec_private limit"));
@@ -239,6 +242,17 @@ impl CodecConfig {
             Codec::Mpeg4Part2 => parse_mpeg4_vol(codec_private),
             _ => Err(Fail::new(ErrorCode::UnsupportedFormat, "codec_private unsupported codec")),
         }
+    }
+
+    /// Verifie la coherence du VOL MPEG-4 Part 2 avec les dimensions annoncees par `StreamInit`
+    /// avant toute ouverture ou reinitialisation (`FLUSH`) de la MFT.
+    pub fn validate_stream_dimensions(&self, width: u32, height: u32) -> Result<(), Fail> {
+        if let Some(vol) = self.mpeg4_vol
+            && (vol.width != width || vol.height != height)
+        {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol dimensions mismatch"));
+        }
+        Ok(())
     }
 }
 
@@ -288,6 +302,7 @@ pub fn parse_avcc(data: &[u8]) -> Result<CodecConfig, Fail> {
         pixel_format: PixelFormat::Nv12,
         nal_length_size,
         parameter_sets_annexb: annexb,
+        mpeg4_vol: None,
     })
 }
 
@@ -341,7 +356,13 @@ pub fn parse_hvcc(data: &[u8]) -> Result<CodecConfig, Fail> {
         return Err(Fail::new(ErrorCode::CorruptMedia, "hvcC no parameter sets"));
     }
     let pixel_format = classify_hevc_hvcc(data)?;
-    Ok(CodecConfig { codec: Codec::Hevc, pixel_format, nal_length_size, parameter_sets_annexb: annexb })
+    Ok(CodecConfig {
+        codec: Codec::Hevc,
+        pixel_format,
+        nal_length_size,
+        parameter_sets_annexb: annexb,
+        mpeg4_vol: None,
+    })
 }
 
 /// Le décodeur HEVC matériel sort du NV12 (8 bits, 4:2:0) ou du P010 (Main 10, 4:2:0) : tout autre flux
@@ -360,8 +381,31 @@ fn classify_hevc_hvcc(hvcc: &[u8]) -> Result<PixelFormat, Fail> {
     }
 }
 
-/// Valide l'en-tete VOL MPEG-4 Part 2 (lot F.6b) : non vide et borne a `MAX_CODEC_PRIVATE_LEN`.
-/// Les paquets `00dc` sont ensuite transmis tels quels (N-VOPs conserves, pas de conversion Annex B).
+fn map_vol_reject(reject: VolReject) -> Fail {
+    match reject {
+        VolReject::DimensionsTooLarge => Fail::new(ErrorCode::LimitExceeded, "mpeg4 vol dimensions > MAX_DIMENSION"),
+        VolReject::InvalidDimensions => Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol invalid dimensions"),
+        VolReject::UnsupportedBitDepth => Fail::new(ErrorCode::UnsupportedBitDepth, "mpeg4 vol bit depth != 8"),
+        VolReject::UnsupportedChroma => Fail::new(ErrorCode::UnsupportedChroma, "mpeg4 vol chroma != 4:2:0"),
+        VolReject::UnsupportedShape => Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol non-rectangular"),
+        VolReject::UnsupportedInterlaced => Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol interlaced"),
+        VolReject::UnsupportedQpel => Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol qpel"),
+        VolReject::UnsupportedGmc => Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol gmc"),
+    }
+}
+
+fn map_vol_error(err: VolError) -> Fail {
+    match err {
+        VolError::NotFound => Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol missing"),
+        VolError::Truncated => Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol truncated"),
+        VolError::Malformed => Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol malformed"),
+        VolError::Changed => Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol changed"),
+        VolError::Rejected(r) => map_vol_reject(r),
+    }
+}
+
+/// Analyse et valide l'en-tete VOL MPEG-4 Part 2 via `utsushi_ipc::mpeg4` (lot F.6b).
+/// Les paquets `00dc` sont ensuite controles pour tout VOL repete puis transmis tels quels (N-VOPs conserves).
 fn parse_mpeg4_vol(data: &[u8]) -> Result<CodecConfig, Fail> {
     if data.is_empty() {
         return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol empty"));
@@ -369,16 +413,20 @@ fn parse_mpeg4_vol(data: &[u8]) -> Result<CodecConfig, Fail> {
     if data.len() > MAX_CODEC_PRIVATE_LEN {
         return Err(Fail::new(ErrorCode::LimitExceeded, "mpeg4 vol limit"));
     }
+    let vol = find_and_parse_vol(data).map_err(map_vol_error)?;
+    vol.validate_supported().map_err(map_vol_reject)?;
     Ok(CodecConfig {
         codec: Codec::Mpeg4Part2,
         pixel_format: PixelFormat::Nv12,
         nal_length_size: 0,
         parameter_sets_annexb: data.to_vec(),
+        mpeg4_vol: Some(vol),
     })
 }
 
 /// Convertit un paquet length-prefixed (`avcC`/`hvcC`) en Annex B.
-/// Pour `Codec::Mpeg4Part2`, renvoie les octets bruts du paquet AVI (N-VOPs conserves tels quels).
+/// Pour `Codec::Mpeg4Part2`, verifie tout en-tete VOL repete dans le paquet (identique accepte,
+/// different ou QPel/GMC refuse avant tout envoi a la MFT) puis renvoie les octets bruts (N-VOPs conserves).
 /// Valide intégralement les préfixes de longueur NALU et calcule la taille finale avant toute allocation.
 /// Si `prepend_params` est vrai (démarrage, image clé ou après seek), préfixe par les SPS/PPS/VPS.
 pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: bool) -> Result<Vec<u8>, Fail> {
@@ -389,6 +437,8 @@ pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: boo
         if packet.is_empty() {
             return Err(Fail::new(ErrorCode::CorruptMedia, "empty mpeg4 packet"));
         }
+        let expected_vol = config.mpeg4_vol.ok_or_else(|| Fail::new(ErrorCode::Internal, "missing mpeg4 vol"))?;
+        validate_packet_vols(&expected_vol, packet).map_err(map_vol_error)?;
         return Ok(packet.to_vec());
     }
     if !matches!(config.nal_length_size, 1 | 2 | 4) {
