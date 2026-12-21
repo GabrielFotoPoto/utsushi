@@ -981,7 +981,7 @@ pub fn samples() -> Vec<Sample> {
 }
 
 /// Construit un chunk RIFF minimal pour les echantillons AVI du corpus et les graines de fuzzing.
-fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len() + 1);
     out.extend_from_slice(id);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -992,7 +992,7 @@ fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn riff_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(crate) fn riff_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(4 + body.len());
     payload.extend_from_slice(list_type);
     payload.extend_from_slice(body);

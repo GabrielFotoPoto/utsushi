@@ -109,7 +109,7 @@ Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, pare
 |---|---|
 | sans argument | sonde : MP4, MOV, MKV, AVI |
 | `--subtitles` | sous-titres SRT, WebVTT, ASS/SSA, PGS |
-| `--demux-stream` | pas encore sur macOS (M.5) : code 2 |
+| `--demux-stream` | pas encore sur macOS (attend le tube de paquets, M.5b) : code 2 |
 | autre argument | code 2, avant tout confinement : rien n'est lu |
 
 Sans le canal du principal, donc lancé à la main, il s'arrête avec le code 4, dans tous les modes. Une valeur de fichier autre que `FILE_FROM_CHANNEL` donne `OpenFailed` sans attendre.

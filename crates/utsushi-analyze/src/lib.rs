@@ -27,6 +27,8 @@ mod avi;
 #[cfg(feature = "corpus")]
 pub mod corpus;
 #[cfg(feature = "corpus")]
+pub mod corpus_avi;
+#[cfg(feature = "corpus")]
 pub mod corpus_mkv;
 #[cfg(feature = "corpus")]
 pub mod corpus_mov;
