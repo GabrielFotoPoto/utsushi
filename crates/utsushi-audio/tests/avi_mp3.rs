@@ -883,3 +883,283 @@ fn f6b1_no_timestamp_drift_over_90_minutes() {
         );
     }
 }
+
+/// Astra #1 : `idx1` prive d'un chunk audio au milieu ou du dernier chunk -> abandon de `idx1`,
+/// repli borne sur `movi`, et PCM decode identique a celui du fichier intact.
+#[test]
+fn f6b1_idx1_missing_middle_or_last_audio_chunk_falls_back_to_movi_identical_pcm() {
+    let mp3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-s2-sine.mp3");
+    let raw_mp3 = std::fs::read(&mp3_path).expect("fixture ZZ-TEST-s2-sine.mp3");
+    let chunk_size = (raw_mp3.len() / 6).max(256);
+    let chunks: Vec<Vec<u8>> = raw_mp3.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    assert!(chunks.len() >= 4, "au moins 4 chunks requis");
+
+    let intact_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 44_100,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1,
+        scale: 1,
+        rate: 16_000,
+        sample_size: 1,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    let mut ref_session = AudioDecoderSession::open_bytes(intact_avi.clone(), Some("avi")).expect("intact");
+    let ref_pcm = drain_all_samples(&mut ref_session);
+    assert!(!ref_pcm.is_empty());
+
+    let drop_idx1_entry = |src: &[u8], entry_index: usize| -> Vec<u8> {
+        let idx1_tag = src.windows(4).rposition(|w| w == b"idx1").unwrap();
+        let idx1_len = u32::from_le_bytes(src[idx1_tag + 4..idx1_tag + 8].try_into().unwrap()) as usize;
+        let entries_start = idx1_tag + 8;
+        let entries_end = entries_start + idx1_len;
+        let remove_start = entries_start + entry_index * 16;
+        let remove_end = remove_start + 16;
+        let mut out = Vec::with_capacity(src.len() - 16);
+        out.extend_from_slice(&src[..remove_start]);
+        out.extend_from_slice(&src[remove_end..entries_end]);
+        out.extend_from_slice(&src[entries_end..]);
+        let new_idx1_len = (idx1_len - 16) as u32;
+        out[idx1_tag + 4..idx1_tag + 8].copy_from_slice(&new_idx1_len.to_le_bytes());
+        let new_riff_len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&new_riff_len.to_le_bytes());
+        out
+    };
+
+    // Entree 0 = 00dc, entrees 1..=chunks.len() = 01wb.
+    // 1. Prive d'un chunk audio au milieu (entree 3 = 3e chunk audio).
+    let missing_mid = drop_idx1_entry(&intact_avi, 3);
+    let mut s_mid = AudioDecoderSession::open_bytes(missing_mid, Some("avi")).expect("idx1 sans chunk milieu");
+    let pcm_mid = drain_all_samples(&mut s_mid);
+    assert_eq!(pcm_mid, ref_pcm, "PCM doit etre identique quand un chunk audio manque au milieu de idx1");
+
+    // 2. Prive du dernier chunk audio.
+    let missing_last = drop_idx1_entry(&intact_avi, chunks.len());
+    let mut s_last = AudioDecoderSession::open_bytes(missing_last, Some("avi")).expect("idx1 sans dernier chunk");
+    let pcm_last = drain_all_samples(&mut s_last);
+    assert_eq!(pcm_last, ref_pcm, "PCM doit etre identique quand le dernier chunk audio manque dans idx1");
+
+    // 3. Trou licite dans movi (JUNK + LIST rec non indexes dans idx1) -> decodage identique.
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    let mut aud_strh = [0u8; 56];
+    aud_strh[0..4].copy_from_slice(b"auds");
+    aud_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    aud_strh[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+    aud_strh[44..48].copy_from_slice(&1u32.to_le_bytes());
+    let mut aud_strf = [0u8; 30];
+    aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    aud_strf[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+    aud_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+    let mut aud_strl = Vec::new();
+    push_chunk(&mut aud_strl, b"strh", &aud_strh);
+    push_chunk(&mut aud_strl, b"strf", &aud_strf);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    push_chunk(&mut movi_body, b"JUNK", b"ZZ-TEST-JUNK");
+    let mut rec_body = Vec::new();
+    let rec_inner_base = 4usize + movi_body.len() + 12; // apres "movi" + "LIST"<len>"rec "
+    for c in &chunks {
+        let off = u32::try_from(rec_inner_base + rec_body.len()).unwrap();
+        push_chunk(&mut rec_body, b"00wb", c);
+        idx1_body.extend_from_slice(b"00wb");
+        idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+        idx1_body.extend_from_slice(&off.to_le_bytes());
+        idx1_body.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
+    }
+    movi_body.extend_from_slice(&make_list(b"rec ", &rec_body));
+    push_chunk(&mut movi_body, b"JUNK", b"ZZ-END");
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+    push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+    let mut avi_junk_rec = b"RIFF".to_vec();
+    avi_junk_rec.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+    avi_junk_rec.extend_from_slice(&riff_payload);
+
+    let mut s_jr = AudioDecoderSession::open_bytes(avi_junk_rec, Some("avi")).expect("JUNK + LIST rec acceptes");
+    assert_eq!(drain_all_samples(&mut s_jr), ref_pcm);
+}
+
+/// Astra #2 : deux pistes audio dont une seule est refusee (format non supporte, cbSize invalide,
+/// dwStart != 0, canaux/frequence invalides) -> l'autre piste audio reste lisible.
+#[test]
+fn f6b1_given_two_audio_tracks_one_refused_when_opened_then_valid_track_is_playable() {
+    use std::io::Cursor;
+    use utsushi_audio::avi::AviAudioReader;
+
+    let mp3_chunks: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+
+    let build_two_audio = |bad_dw_start: u32, bad_strf: &[u8]| -> Vec<u8> {
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&3u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+        // Slot 0 : video
+        let mut vid_strh = [0u8; 56];
+        vid_strh[0..4].copy_from_slice(b"vids");
+        vid_strh[4..8].copy_from_slice(b"XVID");
+        vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        vid_strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+        let mut vid_strf = [0u8; 40];
+        vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        vid_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+        vid_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+        vid_strf[16..20].copy_from_slice(b"XVID");
+        let mut vid_strl = Vec::new();
+        push_chunk(&mut vid_strl, b"strh", &vid_strh);
+        push_chunk(&mut vid_strl, b"strf", &vid_strf);
+
+        // Slot 1 (track_id 2, 01wb) : piste audio refusee
+        let mut bad_strh = [0u8; 56];
+        bad_strh[0..4].copy_from_slice(b"auds");
+        bad_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        bad_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        bad_strh[28..32].copy_from_slice(&bad_dw_start.to_le_bytes());
+        let mut bad_strl = Vec::new();
+        push_chunk(&mut bad_strl, b"strh", &bad_strh);
+        push_chunk(&mut bad_strl, b"strf", bad_strf);
+
+        // Slot 2 (track_id 3, 02wb) : piste audio MP3 valide
+        let mut good_strh = [0u8; 56];
+        good_strh[0..4].copy_from_slice(b"auds");
+        good_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        good_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        good_strh[32..36].copy_from_slice(&u32::try_from(mp3_chunks.len()).unwrap().to_le_bytes());
+        let mut good_strf = [0u8; 30];
+        good_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        good_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        good_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        good_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+        good_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+        let mut good_strl = Vec::new();
+        push_chunk(&mut good_strl, b"strh", &good_strh);
+        push_chunk(&mut good_strl, b"strf", &good_strf);
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &vid_strl));
+        hdrl_body.extend_from_slice(&make_list(b"strl", &bad_strl));
+        hdrl_body.extend_from_slice(&make_list(b"strl", &good_strl));
+
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, b"00dc", b"ZZ-TEST-V");
+        push_chunk(&mut movi_body, b"01wb", b"ZZ-TEST-BAD");
+        for c in &mp3_chunks {
+            push_chunk(&mut movi_body, b"02wb", c);
+        }
+
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+        avi.extend_from_slice(&riff_payload);
+        avi
+    };
+
+    let mut valid_mp3_strf = [0u8; 30];
+    valid_mp3_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    valid_mp3_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    valid_mp3_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    valid_mp3_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    valid_mp3_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+
+    // Cas A : piste 1 avec dwStart != 0 -> piste 2 (track_id 3) lisible.
+    let avi_dw = build_two_audio(7, &valid_mp3_strf);
+    let mut s = AudioDecoderSession::open_bytes(avi_dw.clone(), Some("avi"))
+        .expect("piste 2 lisible malgre dwStart!=0 sur piste 1");
+    assert_eq!(s.track_id(), 3);
+    assert_eq!(drain_all(&mut s).0, 5 * 1152);
+    assert_eq!(AviAudioReader::open(Box::new(Cursor::new(avi_dw)), Some(2)).err(), Some(ErrorCode::UnsupportedAudio));
+
+    // Cas B : piste 1 avec cbSize invalide (4) -> piste 2 (track_id 3) lisible.
+    let mut bad_cb = valid_mp3_strf;
+    bad_cb[16..18].copy_from_slice(&4u16.to_le_bytes());
+    let avi_cb = build_two_audio(0, &bad_cb);
+    let mut s = AudioDecoderSession::open_bytes(avi_cb.clone(), Some("avi"))
+        .expect("piste 2 lisible malgre cbSize=4 sur piste 1");
+    assert_eq!(s.track_id(), 3);
+    assert_eq!(drain_all(&mut s).0, 5 * 1152);
+    assert!(AviAudioReader::open(Box::new(Cursor::new(avi_cb)), Some(2)).is_err());
+
+    // Cas C : piste 1 avec canaux invalides (6) -> piste 2 (track_id 3) lisible.
+    let mut bad_ch = valid_mp3_strf;
+    bad_ch[2..4].copy_from_slice(&6u16.to_le_bytes());
+    let avi_ch = build_two_audio(0, &bad_ch);
+    let mut s =
+        AudioDecoderSession::open_bytes(avi_ch, Some("avi")).expect("piste 2 lisible malgre 6 canaux sur piste 1");
+    assert_eq!(s.track_id(), 3);
+    assert_eq!(drain_all(&mut s).0, 5 * 1152);
+}
+
+/// Astra #3 : `cbSize >= 12` (excedent ignore apres controle de longueur du chunk `strf`) et `cbSize == 0` acceptes.
+#[test]
+fn f6b1_given_cbsize_ge_12_and_cbsize_0_when_opened_then_accepted() {
+    let chunks: Vec<Vec<u8>> = (0..4).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+
+    let build_with_strf = |strf: &[u8]| -> Vec<u8> {
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        let mut aud_strh = [0u8; 56];
+        aud_strh[0..4].copy_from_slice(b"auds");
+        aud_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        aud_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        aud_strh[32..36].copy_from_slice(&u32::try_from(chunks.len()).unwrap().to_le_bytes());
+        let mut aud_strl = Vec::new();
+        push_chunk(&mut aud_strl, b"strh", &aud_strh);
+        push_chunk(&mut aud_strl, b"strf", strf);
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+        let mut movi_body = Vec::new();
+        for c in &chunks {
+            push_chunk(&mut movi_body, b"00wb", c);
+        }
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+        avi.extend_from_slice(&riff_payload);
+        avi
+    };
+
+    // cbSize = 18 avec 36 octets reels (18 + 12 + 6 octets d'excedent) -> accepte.
+    let mut strf_gt12 = [0u8; 36];
+    strf_gt12[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    strf_gt12[2..4].copy_from_slice(&2u16.to_le_bytes());
+    strf_gt12[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    strf_gt12[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    strf_gt12[16..18].copy_from_slice(&18u16.to_le_bytes());
+    strf_gt12[18..20].copy_from_slice(&1u16.to_le_bytes()); // MPEGLAYER3_ID_MPEG
+    strf_gt12[30..36].copy_from_slice(b"ZZ-EXT");
+    let mut s = AudioDecoderSession::open_bytes(build_with_strf(&strf_gt12), Some("avi")).expect("cbSize=18 accepte");
+    assert_eq!(drain_all(&mut s).0, 4 * 1152);
+
+    // cbSize = 0 avec 18 octets reels -> tolere.
+    let mut strf_0 = [0u8; 18];
+    strf_0[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    strf_0[2..4].copy_from_slice(&2u16.to_le_bytes());
+    strf_0[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    strf_0[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    strf_0[16..18].copy_from_slice(&0u16.to_le_bytes());
+    let mut s0 = AudioDecoderSession::open_bytes(build_with_strf(&strf_0), Some("avi")).expect("cbSize=0 tolere");
+    assert_eq!(drain_all(&mut s0).0, 4 * 1152);
+
+    // cbSize = 18 mais chunk strf trop court (30 octets < 18 + 18) -> refuse.
+    assert!(AudioDecoderSession::open_bytes(build_with_strf(&strf_gt12[..30]), Some("avi")).is_err());
+}

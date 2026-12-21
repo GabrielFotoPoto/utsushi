@@ -81,9 +81,10 @@ struct AudioChunk {
 struct AviAudioStream {
     track_id: u32,
     chunk_id: [u8; 4],
-    format_tag: u16,
     channels: u8,
     sample_rate: u32,
+    /// `None` si la piste audio est lisible (MP3 `0x0055` valide), sinon erreur limitee a cette piste.
+    rejection: Option<ErrorCode>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,9 +215,6 @@ impl AviAudioReader {
         };
 
         let mut chosen = select_audio_stream(&streams, wanted_track)?;
-        if chosen.format_tag != 0x0055 {
-            return Err(ErrorCode::UnsupportedAudio);
-        }
 
         let movi_body_start = movi_base.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
         let chunks = if let Some((idx_start, idx_len)) = idx1_span {
@@ -280,7 +278,7 @@ impl AviAudioReader {
         reader.tracks = streams
             .iter()
             .copied()
-            .filter(|s| s.format_tag == 0x0055)
+            .filter(|s| s.rejection.is_none())
             .map(|mut s| {
                 if s.track_id == chosen.track_id {
                     s.sample_rate = chosen.sample_rate;
@@ -582,13 +580,25 @@ fn build_mp3_track(stream: AviAudioStream) -> Track {
 
 fn select_audio_stream(streams: &[AviAudioStream], wanted_track: Option<u32>) -> Result<AviAudioStream, ErrorCode> {
     match wanted_track {
-        Some(id) => streams.iter().copied().find(|s| s.track_id == id).ok_or(ErrorCode::UnsupportedAudio),
-        None => streams
-            .iter()
-            .copied()
-            .find(|s| s.format_tag == 0x0055)
-            .or_else(|| streams.first().copied())
-            .ok_or(ErrorCode::UnsupportedAudio),
+        Some(id) => {
+            let stream = streams.iter().copied().find(|s| s.track_id == id).ok_or(ErrorCode::UnsupportedAudio)?;
+            if let Some(err) = stream.rejection {
+                return Err(err);
+            }
+            Ok(stream)
+        }
+        None => {
+            if let Some(readable) = streams.iter().copied().find(|s| s.rejection.is_none()) {
+                return Ok(readable);
+            }
+            Err(streams.first().and_then(|s| s.rejection).unwrap_or(ErrorCode::UnsupportedAudio))
+        }
+    }
+}
+
+fn set_rejection(slot: &mut Option<ErrorCode>, err: ErrorCode) {
+    if slot.is_none() {
+        *slot = Some(err);
     }
 }
 
@@ -644,6 +654,7 @@ fn parse_audio_strl(
     let mut is_audio = false;
     let mut strh_sample_size = 0u32;
     let mut parsed_strf: Option<(u16, u8, u32, u16)> = None;
+    let mut track_rejection: Option<ErrorCode> = None;
 
     while let Some(chunk) = next_chunk(source, pos, end, file_len, chunk_count, MAX_HEADER_CHUNKS)? {
         if chunk.id == *b"strh" {
@@ -659,11 +670,11 @@ fn parse_audio_strl(
                 let dw_start = u32_le_at(&buf, 28)?;
                 strh_sample_size = u32_le_at(&buf, 44)?;
                 if scale == 0 || rate == 0 {
-                    return Err(ErrorCode::CorruptMedia);
+                    set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
                 }
-                // Refus explicite d'un decalage initial `dwStart` non nul (evite toute desynchronisation silencieuse).
+                // Refus limite a cette piste pour un decalage initial `dwStart` non nul.
                 if dw_start != 0 {
-                    return Err(ErrorCode::UnsupportedAudio);
+                    set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
                 }
             }
         } else if chunk.id == *b"strf" && is_audio {
@@ -671,51 +682,49 @@ fn parse_audio_strl(
                 return Err(ErrorCode::LimitExceeded);
             }
             if chunk.payload_len < 16 {
-                return Err(ErrorCode::CorruptMedia);
-            }
-            let buf = read_exact_at(source, chunk.payload_start, file_len, 16)?;
-            let format_tag = u16_le_at(&buf, 0)?;
-            let n_channels = u16_le_at(&buf, 2)?;
-            let sample_rate = u32_le_at(&buf, 4)?;
-            let n_block_align = u16_le_at(&buf, 12)?;
-            let mut cb_size = 0u16;
-            if chunk.payload_len >= 18 {
-                let cb_off = chunk.payload_start.checked_add(16).ok_or(ErrorCode::CorruptMedia)?;
-                let cb_buf = read_exact_at(source, cb_off, file_len, 2)?;
-                cb_size = u16_le_at(&cb_buf, 0)?;
-                let declared = 18u64.checked_add(u64::from(cb_size)).ok_or(ErrorCode::CorruptMedia)?;
-                if declared > chunk.payload_len {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-            }
-            if format_tag == 0x0055 {
-                if chunk.payload_len < 18 {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-                if !(1..=2).contains(&n_channels) {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-                if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-                if n_block_align == 0 {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-                if cb_size != 0 && cb_size != 12 {
-                    return Err(ErrorCode::CorruptMedia);
-                }
-                if cb_size == 12 {
-                    let ext_off = chunk.payload_start.checked_add(18).ok_or(ErrorCode::CorruptMedia)?;
-                    let ext = read_exact_at(source, ext_off, file_len, 12)?;
-                    let w_id = u16_le_at(&ext, 0)?;
-                    let fdw_flags = u32_le_at(&ext, 2)?;
-                    // MPEGLAYER3_ID_UNKNOWN (0), MPEG (1), CONSTANTFRAMESIZE (2) ; PADDING_ISO (0), ON (1), OFF (2).
-                    if w_id > 2 || fdw_flags > 2 {
-                        return Err(ErrorCode::CorruptMedia);
+                set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+            } else {
+                let buf = read_exact_at(source, chunk.payload_start, file_len, 16)?;
+                let format_tag = u16_le_at(&buf, 0)?;
+                let n_channels = u16_le_at(&buf, 2)?;
+                let sample_rate = u32_le_at(&buf, 4)?;
+                let n_block_align = u16_le_at(&buf, 12)?;
+                let mut cb_size = 0u16;
+                let mut cb_fits = true;
+                if chunk.payload_len >= 18 {
+                    let cb_off = chunk.payload_start.checked_add(16).ok_or(ErrorCode::CorruptMedia)?;
+                    let cb_buf = read_exact_at(source, cb_off, file_len, 2)?;
+                    cb_size = u16_le_at(&cb_buf, 0)?;
+                    let declared = 18u64.checked_add(u64::from(cb_size)).ok_or(ErrorCode::CorruptMedia)?;
+                    if declared > chunk.payload_len {
+                        cb_fits = false;
+                        set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
                     }
                 }
+                if format_tag != 0x0055 {
+                    set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
+                } else {
+                    if chunk.payload_len < 18
+                        || !(1..=2).contains(&n_channels)
+                        || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
+                        || n_block_align == 0
+                        || (cb_size != 0 && cb_size < 12)
+                    {
+                        set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+                    }
+                    if cb_fits && cb_size >= 12 {
+                        let ext_off = chunk.payload_start.checked_add(18).ok_or(ErrorCode::CorruptMedia)?;
+                        let ext = read_exact_at(source, ext_off, file_len, 12)?;
+                        let w_id = u16_le_at(&ext, 0)?;
+                        let fdw_flags = u32_le_at(&ext, 2)?;
+                        // MPEGLAYER3_ID_UNKNOWN (0), MPEG (1), CONSTANTFRAMESIZE (2) ; PADDING_ISO (0), ON (1), OFF (2).
+                        if w_id > 2 || fdw_flags > 2 {
+                            set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+                        }
+                    }
+                }
+                parsed_strf = Some((format_tag, u8::try_from(n_channels).unwrap_or(0), sample_rate, n_block_align));
             }
-            parsed_strf = Some((format_tag, u8::try_from(n_channels).unwrap_or(0), sample_rate, n_block_align));
         }
         pos = chunk.next_pos;
     }
@@ -723,15 +732,19 @@ fn parse_audio_strl(
     if !is_audio {
         return Ok(None);
     }
-    let Some((format_tag, channels, sample_rate, n_block_align)) = parsed_strf else {
-        return Err(ErrorCode::CorruptMedia);
+    let (format_tag, channels, sample_rate, n_block_align) = match parsed_strf {
+        Some(v) => v,
+        None => {
+            set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+            (0, 0, 0, 0)
+        }
     };
     if format_tag == 0x0055 && strh_sample_size != 0 && strh_sample_size != u32::from(n_block_align) {
-        return Err(ErrorCode::CorruptMedia);
+        set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
     }
     let chunk_id = stream_chunk_id(stream_index, b"wb")?;
     let track_id = u32::try_from(stream_index.saturating_add(1)).map_err(|_| ErrorCode::LimitExceeded)?;
-    Ok(Some(AviAudioStream { track_id, chunk_id, format_tag, channels, sample_rate }))
+    Ok(Some(AviAudioStream { track_id, chunk_id, channels, sample_rate, rejection: track_rejection }))
 }
 
 fn stream_chunk_id(stream_index: usize, suffix: &[u8; 2]) -> Result<[u8; 4], ErrorCode> {
@@ -756,7 +769,8 @@ fn parse_idx1(
 ) -> Result<Option<Vec<AudioChunk>>, ErrorCode> {
     let mut chunks = Vec::new();
     let mut base_resolved: Option<u64> = None;
-    let mut last_chunk_end: Option<u64> = None;
+    let mut cursor = movi_body_start;
+    let mut gap_chunks = 0u32;
     let mut offset = 0u64;
     let mut block = [0u8; 4096];
     let movi_limit = movi_end.min(file_len);
@@ -772,55 +786,70 @@ fn parse_idx1(
         let mut i = 0usize;
         while i.saturating_add(16) <= to_read {
             let entry_id = four_bytes_at(slice, i)?;
+            let flags = u32_le_at(slice, i.saturating_add(4))?;
+            let raw_off = u64::from(u32_le_at(slice, i.saturating_add(8))?);
+            let size = u32_le_at(slice, i.saturating_add(12))?;
+
+            // Les entrees de conteneur `LIST rec ` (`AVIIF_LIST` = 0x1) sont controlees dans le trou
+            // juste avant leur premier sous-chunk.
+            if entry_id == *b"rec " && (flags & 0x0000_0001) != 0 {
+                i = i.saturating_add(16);
+                continue;
+            }
+
+            if entry_id == wanted_id && size > MAX_CHUNK_BYTES {
+                return Err(ErrorCode::LimitExceeded);
+            }
+            let base = match base_resolved {
+                Some(b) => b,
+                None => match resolve_idx1_base(source, movi_base, movi_body_start, movi_limit, raw_off, entry_id) {
+                    Some(resolved) => {
+                        base_resolved = Some(resolved);
+                        resolved
+                    }
+                    None => return Ok(None),
+                },
+            };
+            let Some(chunk_pos) = base.checked_add(raw_off) else {
+                return Ok(None);
+            };
+            let Some(data_offset) = chunk_pos.checked_add(8) else {
+                return Ok(None);
+            };
+            let Some(data_end) = data_offset.checked_add(u64::from(size)) else {
+                return Ok(None);
+            };
+            // Entree hors movi, en double ou en desordre : abandonne idx1 au profit du parcours borne de movi.
+            if chunk_pos < movi_body_start || data_end > movi_limit || chunk_pos < cursor {
+                return Ok(None);
+            }
+            // Controle de couverture continue de `movi` : un trou n'est admis que s'il ne contient que
+            // `JUNK` ou des en-tetes `LIST rec `.
+            if chunk_pos > cursor && !verify_movi_gap(source, cursor, chunk_pos, movi_limit, file_len, &mut gap_chunks)?
+            {
+                return Ok(None);
+            }
+            // Recoupe FourCC et taille avec l'en-tete reel du chunk dans movi.
+            let Ok(real_hdr) = read_exact_at(source, chunk_pos, file_len, 8) else {
+                return Ok(None);
+            };
+            let Ok(real_id) = four_bytes_at(&real_hdr, 0) else {
+                return Ok(None);
+            };
+            let Ok(real_size) = u32_le_at(&real_hdr, 4) else {
+                return Ok(None);
+            };
+            if real_id != entry_id || real_size != size {
+                return Ok(None);
+            }
+            let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < movi_limit {
+                data_end.checked_add(1).ok_or(ErrorCode::CorruptMedia)?
+            } else {
+                data_end
+            };
+            cursor = padded_end;
+
             if entry_id == wanted_id {
-                let raw_off = u64::from(u32_le_at(slice, i.saturating_add(8))?);
-                let size = u32_le_at(slice, i.saturating_add(12))?;
-                if size > MAX_CHUNK_BYTES {
-                    return Err(ErrorCode::LimitExceeded);
-                }
-                let base = match base_resolved {
-                    Some(b) => b,
-                    None => match resolve_idx1_base(source, movi_base, movi_body_start, movi_limit, raw_off, wanted_id)
-                    {
-                        Some(resolved) => {
-                            base_resolved = Some(resolved);
-                            resolved
-                        }
-                        None => return Ok(None),
-                    },
-                };
-                let Some(chunk_pos) = base.checked_add(raw_off) else {
-                    return Ok(None);
-                };
-                let Some(data_offset) = chunk_pos.checked_add(8) else {
-                    return Ok(None);
-                };
-                let Some(data_end) = data_offset.checked_add(u64::from(size)) else {
-                    return Ok(None);
-                };
-                // Entree hors movi, en double ou en desordre : abandonne idx1 au profit du parcours borne de movi.
-                if chunk_pos < movi_body_start || data_end > movi_limit {
-                    return Ok(None);
-                }
-                if let Some(prev_end) = last_chunk_end
-                    && chunk_pos < prev_end
-                {
-                    return Ok(None);
-                }
-                // Recoupe FourCC et taille avec l'en-tete reel du chunk dans movi.
-                let Ok(real_hdr) = read_exact_at(source, chunk_pos, file_len, 8) else {
-                    return Ok(None);
-                };
-                let Ok(real_id) = four_bytes_at(&real_hdr, 0) else {
-                    return Ok(None);
-                };
-                let Ok(real_size) = u32_le_at(&real_hdr, 4) else {
-                    return Ok(None);
-                };
-                if real_id != wanted_id || real_size != size {
-                    return Ok(None);
-                }
-                last_chunk_end = Some(data_end);
                 if chunks.len() >= MAX_AUDIO_CHUNKS {
                     return Err(ErrorCode::LimitExceeded);
                 }
@@ -833,7 +862,86 @@ fn parse_idx1(
         offset = offset.saturating_add(u64::try_from(to_read).map_err(|_| ErrorCode::CorruptMedia)?);
     }
 
+    // Controle de fin de `movi` : aucun chunk non indexe apres la derniere entree, hors `JUNK` ou `LIST rec `.
+    if cursor < movi_limit && !verify_movi_gap(source, cursor, movi_limit, movi_limit, file_len, &mut gap_chunks)? {
+        return Ok(None);
+    }
+
     if chunks.is_empty() { Ok(None) } else { Ok(Some(chunks)) }
+}
+
+/// Verifie de facon bornee que la plage `[pos, target)` dans `movi` ne contient que des chunks `JUNK`
+/// ou des en-tetes `LIST rec ` (12 octets).
+fn verify_movi_gap(
+    source: &mut dyn MediaSource,
+    mut pos: u64,
+    target: u64,
+    movi_limit: u64,
+    file_len: u64,
+    gap_chunks: &mut u32,
+) -> Result<bool, ErrorCode> {
+    while pos < target {
+        *gap_chunks = gap_chunks.saturating_add(1);
+        if *gap_chunks > MAX_MOVI_CHUNKS {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        let Some(header_end) = pos.checked_add(8) else {
+            return Ok(false);
+        };
+        if header_end > movi_limit || header_end > target {
+            return Ok(false);
+        }
+        let Ok(head) = read_exact_at(source, pos, file_len, 8) else {
+            return Ok(false);
+        };
+        let Ok(id) = four_bytes_at(&head, 0) else {
+            return Ok(false);
+        };
+        let Ok(size_u32) = u32_le_at(&head, 4) else {
+            return Ok(false);
+        };
+        let size = u64::from(size_u32);
+        let Some(payload_end) = header_end.checked_add(size) else {
+            return Ok(false);
+        };
+        if payload_end > movi_limit {
+            return Ok(false);
+        }
+        if id == *b"JUNK" {
+            let padded_end = if !size.is_multiple_of(2) && payload_end < movi_limit {
+                let Some(p) = payload_end.checked_add(1) else {
+                    return Ok(false);
+                };
+                p
+            } else {
+                payload_end
+            };
+            if padded_end > target {
+                return Ok(false);
+            }
+            pos = padded_end;
+        } else if id == *b"LIST" {
+            if size < 4 {
+                return Ok(false);
+            }
+            let Some(list_hdr_end) = header_end.checked_add(4) else {
+                return Ok(false);
+            };
+            if list_hdr_end > target {
+                return Ok(false);
+            }
+            let Ok(list_type) = read_4_at(source, header_end, file_len) else {
+                return Ok(false);
+            };
+            if list_type != *b"rec " {
+                return Ok(false);
+            }
+            pos = list_hdr_end;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(pos == target)
 }
 
 fn resolve_idx1_base(
