@@ -284,6 +284,24 @@ Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces 
 
 Tests : `crates/utsushi-analyze/tests/demux_avi.rs` ; cible de fuzzing `demux_avi`.
 
+### M.8 : l'application
+
+Découpé en trois : **M.8a** le moteur de lecture, **M.8b** la fenêtre, les menus et les raccourcis de la maquette M.7, **M.8c** le paquet `Utsushi.app` et son icône.
+
+`utsushi-app/src/engine.rs` et `app.rs` restent propres à Windows : ils manipulent directement AppContainer, les poignées et les fenêtres Win32. macOS a son moteur et son application dans `crates/utsushi-app/src/macos/`. Le modèle, les vues et les textes (`utsushi-ui`), le cadenceur, les calculs d'image (`utsushi-render`) et la table des erreurs (`map.rs`) sont communs.
+
+**Moteur (M.8a)** : mêmes commandes et mêmes événements que sous Windows, avec ces différences.
+
+| Sujet | Windows | macOS |
+|---|---|---|
+| Fils d'une lecture | sonde, puis nouveau fils d'analyse et décodeur | un seul fils d'analyse sonde puis lit ; le décodeur n'est lancé qu'après une sonde acceptée |
+| Saut demandé avant la première image | gardé, appliqué au pool | pareil |
+| Image en attente (pause) | fence surveillée | une image annoncée est déjà finie : aucun délai ne court |
+| Recyclage du décodeur en pause | sur le nombre de poignées | absent : le défaut contourné est propre à Direct3D |
+| Son | horloge audio maître | absent avant M.10 : horloge du système |
+
+Tests : `crates/utsushi-app/tests/moteur_macos.rs` (vrais fils confinés, vrai GPU, film de synthèse H.264 en MOV, sans fenêtre) ; quatre essais sur cinq exigent le décodeur matériel, lancés par `scripts/verify.sh`. Non vérifié : mort d'un fils en pleine lecture vue du moteur (couverte au niveau de la supervision), vrais films.
+
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
 **Exigences de protocole léguées aux spikes** (cinquième relecture par Codex, 2026-12-18). Le cadrage fixe ce qu'il faut prouver ; ces points fixent comment le mesurer, et chaque rapport de spike dit s'ils sont tenus :
