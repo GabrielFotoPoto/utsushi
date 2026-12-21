@@ -71,8 +71,23 @@ impl fmt::Display for WebVttError {
 
 impl std::error::Error for WebVttError {}
 
+/// Résultat d'une analyse WebVTT : les cues lues et le nombre de cues ignorées.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebVttReport {
+    /// Cues valides, dans l'ordre du fichier.
+    pub cues: Vec<Cue>,
+    /// Nombre de cues ignorées (minutage, ordre, durée, balises trop imbriquées).
+    pub ignored_cues: usize,
+}
+
 /// Analyse un fichier WebVTT en mémoire. Toute entrée hostile produit une erreur typée ou un texte assaini.
 pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
+    parse_webvtt_report(bytes).map(|report| report.cues)
+}
+
+/// Comme [`parse_webvtt`], avec le nombre de cues ignorées. Une cue fautive n'est ignorée que s'il reste au moins
+/// une cue valide ; sinon la première erreur rencontrée est renvoyée.
+pub fn parse_webvtt_report(bytes: &[u8]) -> Result<WebVttReport, WebVttError> {
     if bytes.is_empty() {
         return Err(WebVttError::Empty);
     }
@@ -130,6 +145,8 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
     let mut skipping_block = false;
     let mut skipped_lines = 0usize;
     let mut tag_count = 0usize;
+    let mut ignored_cues = 0usize;
+    let mut first_error: Option<WebVttError> = None;
 
     for line in lines {
         total_lines += 1;
@@ -148,7 +165,7 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
                 if processed_blocks > MAX_CUES {
                     return Err(WebVttError::TooManyCues);
                 }
-                consume_block(&block, &mut cues, &mut tag_count)?;
+                consume_block(&block, &mut cues, &mut tag_count, &mut ignored_cues, &mut first_error)?;
                 block.clear();
             }
             continue;
@@ -171,15 +188,8 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
             }
         }
         if block.len() >= 2 + MAX_CUE_LINES {
-            // Cue de trop de lignes : ignorée sans faire échouer le fichier entier, tout en bornant le bloc.
-            processed_blocks += 1;
-            if processed_blocks > MAX_CUES {
-                return Err(WebVttError::TooManyCues);
-            }
-            skipping_block = true;
-            skipped_lines = block.len() + 1;
-            block.clear();
-            continue;
+            // Une cue trop grande est un plafond global : elle fait échouer le fichier, comme pour le SRT.
+            return Err(WebVttError::CueTooLarge);
         }
         block.push(line);
     }
@@ -189,24 +199,74 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
         if processed_blocks > MAX_CUES {
             return Err(WebVttError::TooManyCues);
         }
-        consume_block(&block, &mut cues, &mut tag_count)?;
+        consume_block(&block, &mut cues, &mut tag_count, &mut ignored_cues, &mut first_error)?;
     }
 
-    Ok(cues)
+    if cues.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
+    }
+    Ok(WebVttReport { cues, ignored_cues })
 }
 
-/// Analyse un bloc cue : une cue fautive (horodatage, durée, taille de texte) est ignorée sans faire échouer
-/// le fichier, tandis que les plafonds globaux (`TooManyTags`, `TagNestingTooDeep`) restent fatals.
-fn consume_block(block: &[&str], cues: &mut Vec<Cue>, tag_count: &mut usize) -> Result<(), WebVttError> {
+/// Analyse un bloc cue : une cue fautive est ignorée sans faire échouer le fichier, tandis que les plafonds
+/// globaux (`TooManyTags`, `CueTooLarge`, nombre de cues) restent fatals et cumulés sur tout le fichier.
+fn consume_block(
+    block: &[&str],
+    cues: &mut Vec<Cue>,
+    tag_count: &mut usize,
+    ignored_cues: &mut usize,
+    first_error: &mut Option<WebVttError>,
+) -> Result<(), WebVttError> {
+    let avant = *tag_count;
     match parse_block(block, tag_count) {
-        Ok(Some(cue)) => {
-            cues.push(cue);
-            Ok(())
+        Ok(Some(cue)) => cues.push(cue),
+        Ok(None) => {}
+        Err(error) if is_ignorable(error) => {
+            // La cue est ignorée : ses balises comptent quand même, une seule fois, sans remettre le plafond à zéro.
+            *tag_count = avant;
+            count_tags(block.iter().copied(), tag_count)?;
+            *ignored_cues += 1;
+            first_error.get_or_insert(error);
         }
-        Ok(None) => Ok(()),
-        Err(err @ (WebVttError::TooManyTags | WebVttError::TagNestingTooDeep)) => Err(err),
-        Err(_) => Ok(()),
+        Err(error) => return Err(error),
     }
+    Ok(())
+}
+
+/// Erreurs propres à une cue : elles rendent la cue ignorable. Les plafonds globaux n'en font pas partie.
+fn is_ignorable(error: WebVttError) -> bool {
+    matches!(
+        error,
+        WebVttError::InvalidCue
+            | WebVttError::InvalidTimestamp
+            | WebVttError::NegativeTimestamp
+            | WebVttError::TimestampOutOfRange
+            | WebVttError::InvalidTimingOrder
+            | WebVttError::CueTooLong
+            | WebVttError::TagNestingTooDeep
+    )
+}
+
+/// Compte au plus large les balises des lignes d'une cue ignorée (même règle que `parse_text_line` : un `<` suivi
+/// d'un `>` dans la ligne).
+fn count_tags<'a>(lines: impl IntoIterator<Item = &'a str>, tag_count: &mut usize) -> Result<(), WebVttError> {
+    for line in lines {
+        let mut rest = line;
+        while let Some(open) = rest.find('<') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('>') else {
+                break;
+            };
+            *tag_count = tag_count.saturating_add(1);
+            if *tag_count > MAX_TAGS_PER_FILE {
+                return Err(WebVttError::TooManyTags);
+            }
+            rest = &after[close + 1..];
+        }
+    }
+    Ok(())
 }
 
 /// La première ligne doit commencer par `WEBVTT`, suivi de fin de ligne, espace ou tabulation (W3C WebVTT).
