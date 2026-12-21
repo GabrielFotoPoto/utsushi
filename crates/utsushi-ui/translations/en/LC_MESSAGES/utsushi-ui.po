@@ -1135,3 +1135,45 @@ msgstr "Subtitle track not supported"
 
 msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
 msgstr "This version of Utsushi cannot read this subtitle track yet. The video keeps playing, with the previous subtitle track if there was one."
+
+msgid "Sous-titres : désactivés"
+msgstr "Subtitles: off"
+
+msgid "Aucun sous-titre dans ce fichier"
+msgstr "No subtitles in this file"
+
+msgid "Sous-titres : {}"
+msgstr "Subtitles: {}"
+
+msgid "Piste de sous-titres suivante"
+msgstr "Next subtitle track"
+
+msgid "Désactivés"
+msgstr "Off"
+
+msgid "Défaut"
+msgstr "Default"
+
+msgid "Forcés"
+msgstr "Forced"
+
+msgid "SDH"
+msgstr "SDH"
+
+msgid "Langue préférée"
+msgstr "Preferred language"
+
+msgid "sous-titre en images : pas encore pris en charge"
+msgstr "image subtitles: not supported yet"
+
+msgid "refusée à l'ouverture"
+msgstr "refused when opened"
+
+msgid "Utiliser {} par défaut"
+msgstr "Use {} by default"
+
+msgid "La piste active est {}."
+msgstr "The active track is {}."
+
+msgid "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
+msgstr "Choosing another track in the menu saves nothing: only this button, or the list above, writes the language."

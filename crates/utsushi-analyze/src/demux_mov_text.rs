@@ -152,7 +152,7 @@ fn open<R: Read + Seek>(mut reader: R) -> Result<(Parser<R>, BoxHeader)> {
     if file_len < 8 {
         return Err(DemuxError::Truncated);
     }
-    let mut parser = Parser { reader, file_len, boxes: 0, mdat_ranges: Vec::new() };
+    let mut parser = Parser::for_mp4(reader, file_len);
     let moov = parser.locate_moov()?;
     parser.check_container_depth(&moov)?;
     Ok((parser, moov))

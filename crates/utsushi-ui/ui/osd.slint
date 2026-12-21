@@ -35,6 +35,7 @@ export component OsdWindow inherits Window {
     property <float> max-width-ratio: 0.62;
     property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested)
         : root.kind == "audio-track" ? Texts.audio-track(root.detail, root.amount, root.requested)
+        : root.kind == "subtitle-track" ? Texts.subtitle-track(root.detail)
         : root.kind == "chapter" ? Texts.chapter(root.amount, root.requested, root.detail)
         : Texts.osd(root.kind, root.amount);
 

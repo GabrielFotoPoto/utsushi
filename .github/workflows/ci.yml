@@ -84,6 +84,7 @@ jobs:
     # Portage macOS, sous-lot M.0 : l'espace de travail se construit et ses tests portables passent sur Apple Silicon
     # (CM1) ; ni windows ni windows-core dans ses dependances, tests compris (CM2, scripts/check-macos-deps.sh). Le code Windows (confinement,
     # decodage, rendu, application) est hors de ce job : il n'est pas compile sur macOS. Pas de GPU sur ce runner.
+    # Le confinement macOS des fils (sous-lot M.3a, tests/confinement_macos.rs) y est teste avec de vrais processus.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
     steps:
@@ -95,6 +96,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
+      - name: Refuser test-faults en release (CD8)
+        run: |
+          if out=$(cargo check --release --all-features -p utsushi-process --locked 2>&1); then
+            echo "CD8 : la construction release avec test-faults aurait du echouer" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'test-faults' || { printf '%s\n' "$out" >&2; exit 1; }
   deny:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
