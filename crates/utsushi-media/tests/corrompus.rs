@@ -23,6 +23,7 @@ fn timeouts() -> Timeouts {
         probe: Duration::from_secs(10),
         frame: Duration::from_secs(8),
         fence: Duration::from_secs(5),
+        ..Timeouts::default()
     }
 }
 

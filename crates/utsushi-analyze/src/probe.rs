@@ -908,6 +908,7 @@ impl<R: Read + Seek> Prober<R> {
             return Ok(ParsedTrack { info, video: None });
         }
         let sample = media.sample.ok_or(ProbeError::MissingSampleEntry)?;
+        info.codec = sample.codec;
         let rotation = match tkhd {
             Some(tkhd) => self.parse_tkhd(&tkhd)?,
             None => Rotation::Deg0,

@@ -182,7 +182,8 @@ fn given_une_piste_video_et_une_piste_texte_when_on_sonde_then_aucun_detail_audi
     let texte =
         trak_described(None, &mdhd_language(None), &hdlr(b"sbtl"), Some(&stsd_audio_with(b"mp4a", 0, 2, 48_000)));
     let info = sonde_mp4(&[&video, &texte]);
-    assert!(info.tracks.iter().all(|t| (t.codec, t.channels, t.sample_rate) == (Codec::Unknown, 0, 0)));
+    assert_eq!((info.tracks[0].codec, info.tracks[0].channels, info.tracks[0].sample_rate), (Codec::H264, 0, 0));
+    assert_eq!((info.tracks[1].codec, info.tracks[1].channels, info.tracks[1].sample_rate), (Codec::Unknown, 0, 0));
 }
 
 /// P1/P8. GIVEN un MP4 avec un `stsd` audio en double WHEN il est sondé THEN la vidéo est décrite et la piste
