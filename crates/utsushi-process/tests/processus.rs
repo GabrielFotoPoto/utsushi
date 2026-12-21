@@ -255,8 +255,8 @@ fn hostile_frames_kill_the_child() {
     hostile_case("trailing", IpcError::TrailingBytes(Kind::Eos));
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
-    hostile_case("version", IpcError::UnsupportedVersion(7));
-    hostile_case("version-future", IpcError::UnsupportedVersion(9));
+    hostile_case("version", IpcError::UnsupportedVersion(utsushi_ipc::PROTOCOL_VERSION - 1));
+    hostile_case("version-future", IpcError::UnsupportedVersion(utsushi_ipc::PROTOCOL_VERSION + 1));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
@@ -265,7 +265,9 @@ fn hostile_frames_kill_the_child() {
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 7u16), ("version-future", 9)] {
+    for (kind, version) in
+        [("version", utsushi_ipc::PROTOCOL_VERSION - 1), ("version-future", utsushi_ipc::PROTOCOL_VERSION + 1)]
+    {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());
