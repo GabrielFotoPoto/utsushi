@@ -19,6 +19,7 @@ step 'cargo test' cargo test --workspace --locked
 step 'decodeur materiel (absent des machines de la CI)' cargo test -p utsushi-media --test decodage_macos --locked -- --ignored
 step 'rendu Metal (GPU exige)' cargo test -p utsushi-render --test gpu_macos --locked -- --ignored
 step 'moteur de lecture (decodeur et GPU exiges)' cargo test -p utsushi-app --test moteur_macos --locked -- --ignored
+step 'fenetre au clavier (decodeur et GPU exiges)' cargo test -p utsushi-app --test fenetre_macos --locked -- --ignored
 step 'cargo build (release)' cargo build --workspace --release --locked
 refuse_test_faults() {
     if out=$(cargo check --release --all-features -p utsushi-process --locked 2>&1); then return 1; fi

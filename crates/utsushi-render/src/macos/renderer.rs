@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
 use utsushi_ipc::{ColorMatrix, Message, PixelFormat, PoolInit};
@@ -17,6 +18,9 @@ use crate::matrix::{ColorSetting, ResolvedMatrix, resolve, shader_params_for_for
 
 /// Format de sortie unique : fenêtre et relecture passent par le même pipeline.
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// Pas des tentatives de [`Renderer::refresh`] : assez court pour que le retour de la fenêtre ne se voie pas.
+const EXPOSURE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, Default)]
 pub struct RendererConfig {
@@ -45,7 +49,7 @@ pub struct Release {
 pub enum Presented {
     /// Image présentée, ou retenue pour [`Renderer::capture`] quand il n'y a pas de fenêtre.
     Yes,
-    /// Fenêtre masquée ou réduite : rien n'a été dessiné, l'image montrée avant reste tenue.
+    /// Fenêtre masquée ou réduite : l'image est retenue, [`Renderer::refresh`] la dessine au retour.
     Skipped,
 }
 
@@ -86,7 +90,7 @@ struct Shown {
     release: Option<Release>,
     /// Proportions figées quand son fils a été remplacé ; sinon celles de la vidéo en cours.
     aspect: Option<(u32, u32)>,
-    /// Vrai quand le GPU a fini de la lire.
+    /// Vrai quand le GPU n'a plus à la lire.
     is_read: Arc<AtomicBool>,
 }
 
@@ -102,6 +106,8 @@ pub struct Renderer {
     surface: Option<Surface>,
     pool: Option<Pool>,
     shown: Option<Shown>,
+    /// Dernier dessin refusé, fenêtre masquée : ce qu'elle montre n'est plus à jour.
+    missed: Option<Instant>,
     retired: Vec<(Release, Arc<AtomicBool>)>,
     display_aspect: Option<(u32, u32)>,
     pipeline: wgpu::RenderPipeline,
@@ -127,6 +133,7 @@ impl Renderer {
             surface,
             pool: None,
             shown: None,
+            missed: None,
             retired: Vec::new(),
             display_aspect: None,
             layout: pipeline.get_bind_group_layout(0),
@@ -200,8 +207,8 @@ impl Renderer {
         self.display_aspect = (aspect.0 > 0 && aspect.1 > 0).then_some(aspect);
     }
 
-    /// Montre `image`, reçue avec le `FrameReady` de `slot`. Si la fenêtre est masquée, rien n'est retenu : l'appelant
-    /// garde l'image et la remontre plus tard.
+    /// Montre `image`, reçue avec le `FrameReady` de `slot`. Si la fenêtre est masquée, elle est retenue sans être dessinée :
+    /// la lecture continue, et l'emplacement se rend comme les autres.
     pub fn show(&mut self, slot: u32, fence_val: u64, image: &Image) -> Result<Presented, RenderError> {
         self.gpu.check()?;
         let pool = self.pool.as_ref().filter(|pool| !pool.is_retired);
@@ -234,15 +241,14 @@ impl Renderer {
             height: pool.height,
             release: Some(Release { slot, fence_val }),
             aspect: None,
-            is_read: Arc::default(),
+            // Rien à attendre du GPU tant qu'elle n'est pas dessinée.
+            is_read: Arc::new(true.into()),
         };
-        if self.draw(Some(&mut shown))? == Presented::Skipped {
-            return Ok(Presented::Skipped);
-        }
+        let presented = self.draw(Some(&mut shown))?;
         if let Some(Shown { release: Some(release), is_read, .. }) = self.shown.replace(shown) {
             self.retired.push((release, is_read));
         }
-        Ok(Presented::Yes)
+        Ok(presented)
     }
 
     fn bind(&self, planes: &[wgpu::Texture; 2]) -> wgpu::BindGroup {
@@ -269,6 +275,12 @@ impl Renderer {
         let presented = self.draw(shown.as_mut());
         self.shown = shown;
         presented
+    }
+
+    /// Dessine ce qui n'a pas pu l'être tant que la fenêtre était masquée. À appeler régulièrement : rien n'annonce son
+    /// retour au fil de rendu.
+    pub fn refresh(&mut self) -> Result<(), RenderError> {
+        if self.missed.is_some_and(|since| since.elapsed() >= EXPOSURE_POLL) { self.redraw().map(drop) } else { Ok(()) }
     }
 
     /// Nouvelle taille de la vue, en pixels physiques ; sans effet à taille nulle (fenêtre réduite).
@@ -330,18 +342,15 @@ impl Renderer {
     }
 
     /// Dessine `shown`, ou du noir, dans la fenêtre. Sans fenêtre, il n'y a rien à lire.
-    fn draw(&self, shown: Option<&mut Shown>) -> Result<Presented, RenderError> {
+    fn draw(&mut self, shown: Option<&mut Shown>) -> Result<Presented, RenderError> {
         // Le fil de rendu n'a pas de boucle d'événements d'AppKit pour vider ce que le système y laisse à chaque image.
-        autoreleasepool(|_| self.draw_in_window(shown))
+        let presented = autoreleasepool(|_| self.draw_in_window(shown))?;
+        self.missed = (presented == Presented::Skipped).then(Instant::now);
+        Ok(presented)
     }
 
     fn draw_in_window(&self, shown: Option<&mut Shown>) -> Result<Presented, RenderError> {
-        let Some(Surface { surface, config, .. }) = self.surface.as_ref() else {
-            if let Some(shown) = shown {
-                shown.is_read = Arc::new(true.into());
-            }
-            return Ok(Presented::Yes);
-        };
+        let Some(Surface { surface, config, .. }) = self.surface.as_ref() else { return Ok(Presented::Yes) };
         let Some(frame) = self.next_frame(surface, config)? else { return Ok(Presented::Skipped) };
         let viewport = shown.as_ref().and_then(|shown| {
             let (width, height) = shown.aspect.or(self.display_aspect).unwrap_or((shown.width, shown.height));

@@ -4,7 +4,7 @@
 //! les touches sont lues dans `ActionTable::inputs_of`, et les libellés viennent de `Texts` (`ui/texts.slint`,
 //! traduits en français et en anglais).
 
-use crate::actions::{ActionId, ActionTable};
+use crate::actions::{ActionId, ActionTable, MacShortcut};
 
 /// Catégorie d'affichage dans le panneau « Raccourcis clavier ».
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,4 +147,29 @@ pub fn entries_from_table(table: &ActionTable) -> Vec<ShortcutEntry> {
         }
     }
     entries
+}
+
+/// Comme [`entries_from_table`], avec une seule touche par action, écrite comme dans les menus de macOS. Les gestes de souris
+/// n'y sont pas.
+pub fn macos_entries(table: &ActionTable) -> Vec<ShortcutEntry> {
+    let with_key =
+        |entry: ShortcutEntry| Some(ShortcutEntry { keys: MacShortcut::of(table, entry.action)?.to_string(), ..entry });
+    entries_from_table(table).into_iter().filter_map(with_key).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn les_raccourcis_de_macos_ont_leurs_signes_et_aucun_doublon() {
+        let entries = macos_entries(&ActionTable::macos().unwrap());
+        let mut keys: Vec<_> = entries.iter().map(|entry| entry.keys.as_str()).collect();
+        assert!(keys.contains(&"⌃⌘F") && keys.contains(&"⇧⌘O"));
+        assert!(keys.iter().all(|key| !key.contains("Ctrl") && !key.contains("Click")));
+        keys.sort_unstable();
+        let count = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), count);
+    }
 }

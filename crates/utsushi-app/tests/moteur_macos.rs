@@ -5,38 +5,24 @@
 
 #![cfg(target_os = "macos")]
 
+mod macos_commun;
+
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use utsushi_analyze::corpus_mov::{SynthMovSpec, build_synth_mov};
 use utsushi_app::macos::engine::{Command, Engine, EngineConfig, Event, Started};
-use utsushi_ipc::{Codec, PixelFormat};
-use utsushi_media::macos::synth::Recipe;
 use utsushi_process::Timeouts;
 use utsushi_render::ColorSetting;
 use utsushi_ui::ErrorKind;
 
+use macos_commun::{FRAME_US, Scratch, executable, film};
+
 const LIMIT: Duration = Duration::from_secs(20);
-const FRAME_US: i64 = 40_000;
 /// 10 s à 25 images par seconde.
 const FILM_US: i64 = 250 * FRAME_US;
-
-/// Un exécutable livré, à côté des tests. Cargo ne donne pas à un test ceux d'une autre crate : ils sont construits ici.
-fn executable(name: &str) -> PathBuf {
-    static BUILD: Once = Once::new();
-    let test = std::env::current_exe().expect("exécutable du test");
-    let profile = test.ancestors().find(|dir| dir.ends_with("debug") || dir.ends_with("release")).expect("profil");
-    BUILD.call_once(|| {
-        let mut build = std::process::Command::new(env!("CARGO"));
-        build.args(["build", "--quiet", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze"]);
-        build.args(["-p", "utsushi-process"]).args(profile.ends_with("release").then_some("--release"));
-        assert!(build.status().expect("cargo").success(), "construction des fils");
-    });
-    profile.join(name)
-}
 
 fn config() -> EngineConfig {
     EngineConfig {
@@ -48,60 +34,19 @@ fn config() -> EngineConfig {
     }
 }
 
-/// Un film H.264 avec des images B, dans un MOV.
-fn film() -> &'static [u8] {
-    static FILM: OnceLock<Vec<u8>> = OnceLock::new();
-    FILM.get_or_init(|| {
-        let (width, height, count) = (640, 360, 250);
-        let format = PixelFormat::Nv12;
-        let recipe = Recipe { codec: Codec::H264, format, width, height, count, keyframe_every: 25, reordered: true };
-        let clip = recipe.encode();
-        let offsets: Vec<i32> = clip.frames.iter().zip(0..).map(|(frame, dts)| frame.number as i32 - dts).collect();
-        let delay = -offsets.iter().min().unwrap();
-        build_synth_mov(&SynthMovSpec {
-            codec_fourcc: *b"avc1",
-            config_fourcc: *b"avcC",
-            config_bytes: clip.codec_private,
-            width: width as u16,
-            height: height as u16,
-            timescale: 25_000,
-            frame_delta: 1_000,
-            ctts_pattern: offsets.iter().map(|offset| (offset + delay) * 1_000).collect(),
-            simple_edts_media_time: Some(delay * 1_000),
-            samples: clip.frames.into_iter().map(|frame| (frame.data, frame.is_key)).collect(),
-            ..SynthMovSpec::default()
-        })
-    })
-}
-
-/// Un fichier temporaire, effacé à la fin du test.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str, bytes: &[u8]) -> Scratch {
-        let path = std::env::temp_dir().join(format!("DEMO-utsushi-{}-{name}", std::process::id()));
-        std::fs::write(&path, bytes).expect("écriture");
-        Scratch(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 struct Player {
     engine: Engine,
     events: Receiver<Event>,
     serial: u32,
+    /// Taille du dernier fichier reconnu, avec la série de sa demande.
+    probed: Cell<Option<(u32, u64)>>,
 }
 
 impl Player {
     fn new(config: EngineConfig) -> Player {
         let (sender, events) = mpsc::channel();
         let engine = Engine::start(config, None, move |event| drop(sender.send(event))).expect("moteur");
-        Player { engine, events, serial: 0 }
+        Player { engine, events, serial: 0, probed: Cell::default() }
     }
 
     fn open(&mut self, path: &Path) {
@@ -114,8 +59,14 @@ impl Player {
         self.engine.send(Command::Seek { target_us, serial: self.serial });
     }
 
+    /// Le prochain événement, sauf la sonde, seulement retenue.
     fn next(&self) -> Event {
-        self.events.recv_timeout(LIMIT).expect("aucun événement")
+        loop {
+            match self.events.recv_timeout(LIMIT).expect("aucun événement") {
+                Event::Probed { file_size, serial, .. } => self.probed.set(file_size.map(|size| (serial, size))),
+                event => return event,
+            }
+        }
     }
 
     fn started(&self) -> Started {
@@ -174,6 +125,7 @@ fn un_film_se_lit_a_sa_vitesse_jusqu_a_la_fin_puis_se_relit() {
     let started = player.started();
     assert_eq!((started.serial, started.width, started.height, started.aspect), (1, 640, 360, (16, 9)));
     assert!((started.duration_us - FILM_US).abs() < 100_000, "{started:?}");
+    assert_eq!(player.probed.get(), Some((1, film().len() as u64)), "les propriétés arrivent avant l'image");
 
     let begin = Instant::now();
     let first = player.position();
@@ -185,6 +137,13 @@ fn un_film_se_lit_a_sa_vitesse_jusqu_a_la_fin_puis_se_relit() {
     }
     let elapsed = begin.elapsed().as_micros() as i64;
     assert!((elapsed - (last - first)).abs() < 300_000, "{last} us de film en {elapsed} us");
+
+    player.engine.send(Command::Stats);
+    let answers = player.during(Duration::from_millis(300));
+    let bitrate = answers.iter().find_map(|event| if let Event::Bitrate(bitrate) = event { *bitrate } else { None });
+    let average = film().len() as f64 * 8.0 / (FILM_US as f64 / 1e6);
+    let ratio = bitrate.map(f64::from).unwrap_or_default() / average;
+    assert!((0.5..2.0).contains(&ratio), "{bitrate:?} pour {average} en moyenne");
 
     // La fin, puis un retour au début sans rouvrir le fichier.
     player.seek(FILM_US - 400_000);

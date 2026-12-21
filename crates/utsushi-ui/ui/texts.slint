@@ -5,13 +5,15 @@
 //
 // Les textes que le programme principal affiche (erreurs, note de matrice, filtres du dialogue) passent par ici
 // aussi : Rust ne transmet qu'un identifiant stable (`ErrorKind::id`), jamais un texte.
+import { Platform } from "platform.slint";
+
 export global Texts {
     out property <string> app-title: "Utsushi";
 
     // --- Etat vide, ouverture, erreur ---
     out property <string> empty-title: @tr("" => "Aucun fichier ouvert");
-    out property <string> empty-hint: @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 (H.264), AVI (H.264, Xvid, DivX), MKV et MOV (H.264, HEVC).");
-    out property <string> empty-shortcut: @tr("" => "Raccourci : Ctrl+O");
+    out property <string> empty-hint: Platform.macos ? @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC).") : @tr("" => "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 (H.264), AVI (H.264, Xvid, DivX), MKV et MOV (H.264, HEVC).");
+    out property <string> empty-shortcut: Platform.macos ? @tr("" => "Raccourci : ⌘O") : @tr("" => "Raccourci : Ctrl+O");
     out property <string> open-file: @tr("" => "Ouvrir un fichier");
     out property <string> open-folder: @tr("" => "Ouvrir un dossier");
     out property <string> opening: @tr("" => "Ouverture du fichier...");
@@ -197,6 +199,10 @@ export global Texts {
     }
 
     public pure function error-detail(kind: string) -> string {
+        if (Platform.macos && kind == "unsupported") { return @tr("" => "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1)."); }
+        if (Platform.macos && kind == "location-failed") { return @tr("" => "Le Finder n'a pas pu montrer ce fichier. Le fichier reste ouvert."); }
+        if (Platform.macos && kind == "decoder-failed") { return @tr("" => "Le décodeur vidéo de macOS n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
+        if (Platform.macos && kind == "system-extension-missing") { return @tr("" => "Ce Mac ne sait pas décoder ce format vidéo."); }
         if (kind == "corrupt") { return @tr("" => "Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau."); }
         if (kind == "gpu-unsuitable") { return @tr("" => "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."); }
         if (kind == "unsupported") { return @tr("" => "Cette version lit les fichiers MP4 (H.264), AVI (H.264, Xvid, DivX), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, WMV ou AV1)."); }
@@ -553,6 +559,61 @@ export global Texts {
         if (reason == "refused") { return @tr("" => "refusée par le décodeur"); }
         if (reason == "rate") { return @tr("" => "fréquence non prise en charge"); }
         return @tr("" => "piste non désignable");
+    }
+
+    // --- Barre des menus de macOS (maquette M.7) : le nom d'une action, d'un menu ou d'une commande du systeme ---
+    public pure function mac-menu(kind: string) -> string {
+        if (kind == "about") { return @tr("" => "À propos d'Utsushi"); }
+        if (kind == "preferences") { return @tr("" => "Préférences..."); }
+        if (kind == "hide") { return @tr("" => "Masquer Utsushi"); }
+        if (kind == "hide-others") { return @tr("" => "Masquer les autres"); }
+        if (kind == "show-all") { return @tr("" => "Tout afficher"); }
+        if (kind == "app-quit") { return @tr("" => "Quitter Utsushi"); }
+        if (kind == "file") { return @tr("" => "Fichier"); }
+        if (kind == "open") { return @tr("" => "Ouvrir un fichier..."); }
+        if (kind == "open-folder") { return @tr("" => "Ouvrir un dossier..."); }
+        if (kind == "next-file") { return @tr("" => "Fichier suivant"); }
+        if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
+        if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
+        if (kind == "open-location") { return @tr("" => "Afficher dans le Finder"); }
+        if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
+        if (kind == "playback") { return @tr("" => "Lecture"); }
+        if (kind == "play-pause") { return @tr("" => "Lecture ou pause"); }
+        if (kind == "back") { return @tr("" => "Reculer de 5 s"); }
+        if (kind == "forward") { return @tr("" => "Avancer de 5 s"); }
+        if (kind == "back-medium") { return @tr("" => "Reculer de 30 s"); }
+        if (kind == "forward-medium") { return @tr("" => "Avancer de 30 s"); }
+        if (kind == "back-long") { return @tr("" => "Reculer de 5 min"); }
+        if (kind == "forward-long") { return @tr("" => "Avancer de 5 min"); }
+        if (kind == "step-frame") { return @tr("" => "Image suivante"); }
+        if (kind == "start") { return @tr("" => "Début"); }
+        if (kind == "end") { return @tr("" => "Fin"); }
+        if (kind == "next-chapter") { return @tr("" => "Chapitre suivant"); }
+        if (kind == "previous-chapter") { return @tr("" => "Chapitre précédent"); }
+        if (kind == "goto-time") { return @tr("" => "Aller à un temps..."); }
+        if (kind == "faster") { return @tr("" => "Plus vite"); }
+        if (kind == "slower") { return @tr("" => "Moins vite"); }
+        if (kind == "normal-rate") { return @tr("" => "Vitesse normale"); }
+        if (kind == "set-marker-a") { return @tr("" => "Poser le repère A"); }
+        if (kind == "set-marker-b") { return @tr("" => "Poser le repère B"); }
+        if (kind == "clear-markers") { return @tr("" => "Effacer les repères A et B"); }
+        if (kind == "toggle-file-loop") { return @tr("" => "Boucle du fichier"); }
+        if (kind == "cycle-end-action") { return @tr("" => "Action de fin suivante"); }
+        if (kind == "open-end-choice") { return @tr("" => "Choisir l'action de fin..."); }
+        if (kind == "view") { return @tr("" => "Présentation"); }
+        if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
+        if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
+        if (kind == "toggle-playlist") { return @tr("" => "Liste de lecture"); }
+        if (kind == "toggle-playlist-shuffle") { return @tr("" => "Ordre aléatoire"); }
+        if (kind == "toggle-remaining") { return @tr("" => "Afficher le temps restant"); }
+        if (kind == "toggle-bitrate") { return @tr("" => "Afficher le débit vidéo"); }
+        if (kind == "window") { return @tr("" => "Fenêtre"); }
+        if (kind == "minimize") { return @tr("" => "Placer dans le Dock"); }
+        if (kind == "toggle-always-on-top") { return @tr("" => "Toujours au-dessus"); }
+        if (kind == "help") { return @tr("" => "Aide"); }
+        if (kind == "shortcuts") { return @tr("" => "Raccourcis clavier"); }
+        if (kind == "choose") { return @tr("" => "Ouvrir"); }
+        return kind;
     }
 
     // Section Sous-titres du menu (lot ST.11) : l'entree du premier niveau, « Desactives », les pastilles, la raison d'une

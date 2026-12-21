@@ -9,6 +9,7 @@ use utsushi_ipc::packet::{PacketMessage, PacketSession, StreamInit, VideoPacket,
 use utsushi_ipc::{ErrorCode, Message, PoolInit, Role, SeekMode, write_message};
 use utsushi_process::child_side::{FILE_FROM_CHANNEL, FileChannel};
 
+use super::bitrate::Bitrate;
 use super::inbox::{Event, Inbox, Packet};
 use super::parameters::{Entry, Parameters};
 use super::reorder::Reorder;
@@ -201,6 +202,7 @@ struct Playback {
     bad_images: u32,
     failing_since_us: i64,
     waits_since: Option<Instant>,
+    bitrate: Bitrate,
 }
 
 impl Playback {
@@ -220,6 +222,7 @@ impl Playback {
             bad_images: 0,
             failing_since_us: 0,
             waits_since: None,
+            bitrate: Bitrate::default(),
         }
     }
 
@@ -332,9 +335,9 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
                 }
                 Ok(())
             }
-            // Débit inconnu, comme sous Windows par le même chemin.
             Message::Stats { epoch } if epoch == current => {
-                self.send(&Message::StatsReply { epoch, video_bitrate_bps: 0, audio_bitrate_bps: 0 })
+                let video_bitrate_bps = self.playback.bitrate.bits_per_second().unwrap_or(0);
+                self.send(&Message::StatsReply { epoch, video_bitrate_bps, audio_bitrate_bps: 0 })
             }
             Message::FrameRelease { epoch, .. } if epoch < current => Ok(()),
             Message::FrameRelease { epoch, slot, fence_val } if epoch == current => {
@@ -355,7 +358,10 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         match packet.message {
             PacketMessage::Hello { .. } => {}
             PacketMessage::StreamInit(init) => self.begin(init)?,
-            PacketMessage::VideoPacket(packet) => self.decode(&packet)?,
+            PacketMessage::VideoPacket(packet) => {
+                self.playback.bitrate.add(packet.pts_us, packet.data.len());
+                self.decode(&packet)?;
+            }
             PacketMessage::Eos { .. } => self.finish()?,
             PacketMessage::Cancel { .. } => return Err(Exit::PeerGone),
             PacketMessage::Error { code } => return Err(code.into()),
@@ -679,7 +685,8 @@ mod tests {
         assert_eq!(bench.shown(4), [0, 10, 20, 30]);
         assert_eq!(bench.hear(), Message::Eos { epoch: 1 });
         bench.say(Message::Stats { epoch: 1 });
-        assert!(matches!(bench.hear(), Message::StatsReply { epoch: 1, .. }));
+        // 4 images de 6 octets en 40 us.
+        assert_eq!(bench.hear(), Message::StatsReply { epoch: 1, video_bitrate_bps: 4_800_000, audio_bitrate_bps: 0 });
         assert_eq!(bench.end(), Exit::PeerGone);
     }
 
