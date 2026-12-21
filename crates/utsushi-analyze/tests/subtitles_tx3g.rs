@@ -41,6 +41,8 @@ fn given_un_echantillon_utf8_avec_boites_when_il_est_analyse_then_le_texte_est_r
     assert_eq!((cue.start_ms, cue.end_ms), (1_000, 3_000));
     assert_eq!(cue.plain_text(), "ZZ-TEST-Bonjour\nSeconde ligne");
     assert_eq!(cue.lines.len(), 2);
+    assert_eq!(cue.alignment, None);
+    assert_eq!(cue.lines[0].spans[0].color, None);
 
     let mut huge_boxes = valid_sample("ZZ-TEST-texte");
     huge_boxes.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, b's', b't', b'y', b'l']);

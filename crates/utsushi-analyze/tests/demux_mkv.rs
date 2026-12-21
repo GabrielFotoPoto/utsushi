@@ -949,3 +949,50 @@ fn cf2c_3_given_cluster_taille_inconnue_suivi_cues_when_ouvert_then_ok_et_zero_l
     assert_eq!(demux2.cues_count(), 1, "seul le CuePoint vérifié doit être retenu");
     assert!(!demux2.into_inner().touched_forbidden, "aucune lecture sur le 2e Cluster non vérifiable à l'ouverture");
 }
+
+#[test]
+fn given_mkv_hevc_and_subtitle_tracks_when_opened_then_video_codec_is_hevc_and_subtitles_are_unknown() {
+    let mut info_body = ebml_uint(0x2A_D7B1, 1_000_000);
+    info_body.extend_from_slice(&ebml_elem(0x4489, &2000.0f64.to_be_bytes()));
+    let info = ebml_elem(0x1549_A966, &info_body);
+
+    let mut video_body = ebml_uint(0xD7, 1);
+    video_body.extend_from_slice(&ebml_uint(0x83, 1)); // video
+    video_body.extend_from_slice(&ebml_elem(0x86, b"V_MPEGH/ISO/HEVC"));
+    video_body.extend_from_slice(&ebml_elem(0x63A2, &[0x01, 0x01, 0x60, 0x00]));
+    let mut px = ebml_uint(0xB0, 1920);
+    px.extend_from_slice(&ebml_uint(0xBA, 1080));
+    video_body.extend_from_slice(&ebml_elem(0xE0, &px));
+
+    let mut pgs_body = ebml_uint(0xD7, 2);
+    pgs_body.extend_from_slice(&ebml_uint(0x83, 17)); // subtitle
+    pgs_body.extend_from_slice(&ebml_elem(0x86, b"S_HDMV/PGS"));
+
+    let mut unknown_sub_body = ebml_uint(0xD7, 3);
+    unknown_sub_body.extend_from_slice(&ebml_uint(0x83, 17)); // subtitle
+    unknown_sub_body.extend_from_slice(&ebml_elem(0x86, b"S_ZZ_UNKNOWN"));
+
+    let mut tracks_body = ebml_elem(0xAE, &video_body);
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &pgs_body));
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &unknown_sub_body));
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x26, 0x01])));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&info);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&cluster);
+
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let demux = MkvDemuxer::open(Cursor::new(mkv)).expect("ouverture MKV HEVC + sous-titres");
+    let parsed_tracks = demux.tracks();
+    assert_eq!(parsed_tracks.len(), 3);
+    assert_eq!(parsed_tracks[0].codec, Codec::Hevc);
+    assert_eq!(parsed_tracks[1].codec, Codec::Unknown);
+    assert_eq!(parsed_tracks[2].codec, Codec::Unknown);
+}

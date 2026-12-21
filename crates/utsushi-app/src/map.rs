@@ -27,6 +27,9 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         ErrorCode::UnsupportedAudio => ErrorKind::UnsupportedAudio,
         ErrorCode::UnsupportedBitDepth => ErrorKind::UnsupportedBitDepth,
         ErrorCode::UnsupportedChroma => ErrorKind::UnsupportedChroma,
+        // Avis distincts par format de sous-titres : lots d'interface suivants (ST.0 ne fait que transporter le code).
+        ErrorCode::UnsupportedSubtitle => ErrorKind::Unsupported,
+        ErrorCode::SubtitleTooLarge => ErrorKind::LimitExceeded,
     }
 }
 
@@ -39,7 +42,9 @@ pub fn kind_of_failure(failure: &Failure) -> ErrorKind {
         Failure::Ipc(_) => ErrorKind::DecoderFault,
         Failure::Reported(code) => kind_of_code(*code),
         Failure::Exited(_) | Failure::Lost | Failure::Overloaded => ErrorKind::DecoderStopped,
-        Failure::HandshakeTimeout | Failure::ProbeTimeout | Failure::NoFrame => ErrorKind::Timeout,
+        Failure::HandshakeTimeout | Failure::ProbeTimeout | Failure::NoFrame | Failure::SubtitleWindowTimeout => {
+            ErrorKind::Timeout
+        }
         Failure::FenceTimeout => ErrorKind::DisplayFault,
     }
 }
