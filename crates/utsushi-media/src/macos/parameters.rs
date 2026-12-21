@@ -53,17 +53,15 @@ impl Parameters {
         self.with(&found).map(Some)
     }
 
-    /// Un nouveau SPS remplace tout jeu de même type que ceux de `found` ; un PPS seul ne remplace que son homonyme.
+    /// Chaque jeu de `found` remplace son homonyme : même type et même identifiant.
     fn with(&self, found: &[&[u8]]) -> Result<Parameters, ErrorCode> {
-        let has_sps = found.iter().any(|nal| self.nal_type(nal) == self.sps_type());
-        let same = |new: &[u8], old: &[u8]| {
-            self.nal_type(new) == self.nal_type(old) && (has_sps || self.first_id(new) == self.first_id(old))
-        };
-        let replaced = |old: &Vec<u8>| found.iter().any(|new| same(new, old));
-        let mut sets: Vec<Vec<u8>> = self.sets.iter().filter(|nal| !replaced(nal)).cloned().collect();
+        let mut sets = self.sets.clone();
         for nal in found.iter().filter(|nal| self.is_parameter_set(nal)) {
-            if !sets.iter().any(|known| known == nal) {
-                sets.push(nal.to_vec());
+            let name = |nal: &[u8]| (self.nal_type(nal), self.set_id(nal));
+            let id = self.set_id(nal).ok_or(ErrorCode::CorruptMedia)?;
+            match sets.iter_mut().find(|old| name(old) == (self.nal_type(nal), Some(id))) {
+                Some(old) => *old = nal.to_vec(),
+                None => sets.push(nal.to_vec()),
             }
             if sets.len() > MAX_SETS || sets.iter().map(Vec::len).sum::<usize>() > MAX_CODEC_PRIVATE_LEN {
                 return Err(ErrorCode::LimitExceeded);
@@ -103,9 +101,17 @@ impl Parameters {
         nals(data, self.length_size).find_map(entry).unwrap_or(Entry::Dependent)
     }
 
-    /// `pic_parameter_set_id` d'un PPS (premier champ, Exp-Golomb).
-    fn first_id(&self, pps: &[u8]) -> Option<u32> {
-        let body = pps.get(if self.codec == Codec::H264 { 1 } else { 2 }..)?;
+    /// Identifiant d'un jeu de paramètres parmi ceux de son type.
+    fn set_id(&self, nal: &[u8]) -> Option<u32> {
+        // Place de l'identifiant, un entier Exp-Golomb, sauf pour les VPS et SPS de HEVC.
+        let start = match (self.codec, self.nal_type(nal)?) {
+            (Codec::H264, 7) => 4,
+            (Codec::H264, _) => 1,
+            (_, 32) => return nal.get(2).map(|byte| u32::from(byte >> 4)),
+            (_, 33) => return hevc::sps_id(nal).ok(),
+            _ => 2,
+        };
+        let body = nal.get(start..).filter(|body| !body.is_empty())?;
         let bits = body.iter().chain(&[0; 4]).take(4).fold(0, |bits, byte| (bits << 8) | u32::from(*byte));
         let zeros = bits.leading_zeros();
         (zeros <= 8).then(|| (bits >> (31 - 2 * zeros)) - 1)
@@ -259,24 +265,30 @@ mod tests {
         assert_eq!(updated.sets, [SPS.to_vec(), other.to_vec()]);
         let unsupported = [0x67, 110, 0, 40, 0xA6, 0xC0];
         assert_eq!(parameters.updated_by(&packet(&[&unsupported])), Err(ErrorCode::UnsupportedBitDepth));
-        let many: Vec<[u8; 3]> = (0..=MAX_SETS as u8).map(|n| [0x68, n, 1]).collect();
+        let pps = |id: u16| {
+            let [high, low] = ((id + 1) << (15 - 2 * (id + 1).ilog2())).to_be_bytes();
+            [0x68, high, low]
+        };
+        let many: Vec<[u8; 3]> = (0..=MAX_SETS as u16).map(pps).collect();
         let many: Vec<&[u8]> = many.iter().map(<[u8; 3]>::as_slice).collect();
         assert_eq!(parameters.updated_by(&packet(&many)), Err(ErrorCode::LimitExceeded));
     }
 
     #[test]
-    fn a_lone_pps_only_replaces_the_one_with_its_identifier() {
+    fn a_set_only_replaces_the_one_with_its_identifier() {
         // PPS 0 et PPS 1.
         let second = [0x68, 0x4E, 0x3C, 0x80];
         let parameters = Parameters::parse(Codec::H264, &avcc(&[&SPS], &[&PPS, &second])).unwrap();
         let other = [0x68, 0x4F, 0x3C, 0x80];
         let updated = parameters.updated_by(&packet(&[&other])).unwrap().unwrap();
         assert_eq!(updated.sets, [SPS.to_vec(), PPS.to_vec(), other.to_vec()]);
-        // Un nouveau SPS annonce un jeu complet.
+        // Un SPS aussi : les PPS qu'un paquet ne répète pas servent encore.
         let mut sps = SPS;
         sps[3] = 31;
         let updated = parameters.updated_by(&packet(&[&sps, &PPS])).unwrap().unwrap();
-        assert_eq!(updated.sets, [sps.to_vec(), PPS.to_vec()]);
+        assert_eq!(updated.sets, [sps.to_vec(), PPS.to_vec(), second.to_vec()]);
+        let updated = parameters.updated_by(&packet(&[&SPS, &other])).unwrap().unwrap();
+        assert_eq!(updated.sets, [SPS.to_vec(), PPS.to_vec(), other.to_vec()]);
     }
 
     #[test]

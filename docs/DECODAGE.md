@@ -123,7 +123,7 @@ Sous-lot M.5c du [portage](LOT-MACOS.md). Code : `crates/utsushi-media/src/macos
 
 **Groupe ouvert.** Après un saut sur une image clé qui n'est pas une IDR, les images qui la suivent dans le fichier et s'affichent avant elle dépendent d'images jamais reçues : elles sont sautées.
 
-**Fichier abîmé.** Une image indécodable est sautée ; 30 de suite, ou aucune image lisible jusqu'à la fin, donnent `CorruptMedia`. Le matériel s'arrête parfois sur des données abîmées : la lecture reprend alors avec un décodeur neuf à l'image clé suivante. Un paquet dont les longueurs sont fausses arrête la lecture, comme sous Windows (contrat des paquets).
+**Fichier abîmé.** Une image indécodable est sautée. Un en-tête de flux abîmé, ou un arrêt du matériel, coûte un groupe : la lecture reprend à l'image clé suivante, avec un décodeur neuf. Elle s'arrête sur une erreur typée après 30 échecs de suite, après 3 échecs étalés sur plus de 10 s de film, si aucune image n'est lisible jusqu'à la fin, ou si plus de 16 images de suite arrivent après leur tour (heures du fichier fausses). Un paquet dont les longueurs sont fausses arrête la lecture, comme sous Windows (contrat des paquets).
 
 **Mesuré** (vidéos de synthèse, construction de développement, puce de ce Mac) : 700 à 1 100 images par seconde en 1080p selon la charge, 15 Mio de mémoire résidente dans le fils, stable sur 3 000 images.
 

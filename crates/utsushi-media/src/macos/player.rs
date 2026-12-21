@@ -4,6 +4,7 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use utsushi_ipc::h264::MAX_REORDER;
 use utsushi_ipc::packet::{PacketMessage, PacketSession, StreamInit, VideoPacket, write_packet_message};
 use utsushi_ipc::{ErrorCode, Message, PoolInit, Role, SeekMode, write_message};
 use utsushi_process::child_side::{FILE_FROM_CHANNEL, FileChannel};
@@ -20,6 +21,9 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(12);
 const PACKET_TIMEOUT: Duration = Duration::from_secs(4);
 /// Images indécodables de suite avant de renoncer. En deçà elles sont sautées : un fichier abîmé reste lisible.
 const MAX_BAD_IMAGES: u32 = 30;
+/// Renonce aussi après `MAX_FAILED_RESTARTS` échecs étalés sur plus de `MAX_FROZEN_US` : l'écran est figé depuis.
+const MAX_FAILED_RESTARTS: u32 = 3;
+const MAX_FROZEN_US: i64 = 10_000_000;
 
 /// Pourquoi la session s'arrête.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +46,18 @@ pub(super) enum Undecoded {
     Image,
     /// Le décodeur s'est arrêté : à reconfigurer, puis à reprendre sur une image clé.
     Session,
-    /// Rien de ce flux ne se décodera.
+    /// Format refusé : rien de ce flux ne se décodera, sauf si l'en-tête était abîmé.
     Stream(ErrorCode),
+}
+
+impl From<ErrorCode> for Undecoded {
+    /// Paramètres abîmés, ou décodeur pas encore redevenu libre : la prochaine image clé peut mieux faire.
+    fn from(code: ErrorCode) -> Undecoded {
+        match code {
+            ErrorCode::CorruptMedia | ErrorCode::DecoderFailed => Undecoded::Session,
+            code => Undecoded::Stream(code),
+        }
+    }
 }
 
 pub(super) trait Decoder {
@@ -123,9 +137,34 @@ struct Stream<I> {
     images: Reorder<I>,
     /// Images tenues par le principal : jamais réécrites avant leur retour.
     slots: [Option<(u64, I)>; POOL_SLOTS],
+    /// Une image au moins a été décodée : le flux est lisible, une faute ne vient plus que de ses données.
+    has_decoded: bool,
 }
 
 impl<I> Stream<I> {
+    /// Décode un paquet, avec un décodeur neuf si `is_fresh`, et suit les paramètres qu'il apporte.
+    fn decode(
+        &mut self,
+        decoder: &mut impl Decoder<Image = I>,
+        packet: &VideoPacket,
+        is_fresh: bool,
+    ) -> Result<(), Undecoded> {
+        let updated = self.parameters.updated_by(&packet.data)?;
+        if updated.is_some() || is_fresh {
+            let parameters = updated.unwrap_or_else(|| self.parameters.clone());
+            if decoder.configure(&parameters, self.full_range, is_fresh)? != self.size {
+                return Err(Undecoded::Stream(ErrorCode::UnsupportedFormat));
+            }
+            self.images.grow(parameters.reorder_depth());
+            self.parameters = parameters;
+        }
+        if let Some(image) = decoder.decode(&packet.data, packet.pts_us)? {
+            self.images.push(packet.pts_us, image);
+        }
+        self.has_decoded = true;
+        Ok(())
+    }
+
     fn free_slot(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
     }
@@ -146,16 +185,20 @@ struct Playback {
     /// Images que `Step` autorise encore ; `None` en lecture normale.
     budget: Option<u32>,
     awaits_init: bool,
-    /// Le prochain paquet ne suit pas le précédent.
-    restarts: bool,
+    /// Rien à décoder avant la prochaine image clé.
+    needs_key: bool,
+    /// Le décodeur s'est arrêté : il en faut un neuf.
+    has_lost_decoder: bool,
     /// Les paquets plus anciens dépendent d'images jamais reçues.
     decodable_from_us: i64,
     last_shown_us: i64,
+    /// Images de suite arrivées après leur tour.
+    late_images: usize,
     end: End,
+    has_received: bool,
+    /// Images indécodables de suite, et l'heure de la première.
     bad_images: u32,
-    has_decoded: bool,
-    /// Le décodeur s'est arrêté : rien à décoder avant la prochaine image clé.
-    has_lost_decoder: bool,
+    failing_since_us: i64,
     waits_since: Option<Instant>,
 }
 
@@ -166,27 +209,36 @@ impl Playback {
             show_from_us,
             budget: None,
             awaits_init: true,
-            restarts: true,
+            needs_key: true,
+            has_lost_decoder: false,
             decodable_from_us: i64::MIN,
             last_shown_us: i64::MIN,
+            late_images: 0,
             end: End::NotYet,
+            has_received: false,
             bad_images: 0,
-            has_decoded: false,
-            has_lost_decoder: false,
+            failing_since_us: 0,
             waits_since: None,
         }
     }
 
-    /// Saute une image que le décodeur n'a pas su lire, tant qu'elles ne s'accumulent pas.
-    fn skip(&mut self, cause: Undecoded) -> Result<(), Exit> {
-        if let Undecoded::Stream(code) = cause {
-            return Err(code.into());
-        }
-        if self.bad_images == MAX_BAD_IMAGES {
-            return Err(ErrorCode::CorruptMedia.into());
+    /// Saute une image que le décodeur n'a pas su lire, tant qu'elles ne s'accumulent pas. `is_readable` : le flux a
+    /// déjà donné des images, donc même un refus du format peut venir de données abîmées.
+    fn skip(&mut self, cause: Undecoded, pts_us: i64, is_readable: bool) -> Result<(), Exit> {
+        if self.bad_images == 0 {
+            self.failing_since_us = pts_us;
         }
         self.bad_images += 1;
-        self.has_lost_decoder = cause == Undecoded::Session;
+        let is_frozen =
+            self.bad_images >= MAX_FAILED_RESTARTS && pts_us.saturating_sub(self.failing_since_us) > MAX_FROZEN_US;
+        let is_refused = matches!(cause, Undecoded::Stream(_)) && !is_readable;
+        if is_refused || is_frozen || self.bad_images > MAX_BAD_IMAGES {
+            let code = if let Undecoded::Stream(code) = cause { code } else { ErrorCode::CorruptMedia };
+            return Err(code.into());
+        }
+        if cause != Undecoded::Image {
+            (self.needs_key, self.has_lost_decoder) = (true, true);
+        }
         Ok(())
     }
 }
@@ -323,8 +375,14 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         if self.stream.as_ref().is_some_and(changed) {
             return Err(ErrorCode::UnsupportedFormat.into());
         }
-        let size = self.decoder.configure(&parameters, init.full_range, false)?;
         self.playback.awaits_init = false;
+        let configured = self.decoder.configure(&parameters, init.full_range, false);
+        if configured == Err(ErrorCode::DecoderFailed) && self.stream.is_some() {
+            // Pas encore redevenu libre après un arrêt : la première image clé réessaiera.
+            self.playback.has_lost_decoder = true;
+            return Ok(());
+        }
+        let size = configured?;
         if let Some(stream) = &mut self.stream {
             stream.images.grow(parameters.reorder_depth());
             stream.parameters = parameters;
@@ -352,6 +410,7 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
             full_range: init.full_range,
             size,
             slots: Default::default(),
+            has_decoded: false,
         });
         self.send(&pool)
     }
@@ -360,15 +419,17 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         let (Some(stream), playback) = (&mut self.stream, &mut self.playback) else {
             return Err(ErrorCode::CorruptMedia.into());
         };
-        if playback.has_lost_decoder && !packet.is_keyframe {
+        playback.has_received = true;
+        playback.needs_key |= packet.discontinuity;
+        // Le fichier peut mal marquer ses images clés, le flux non.
+        let entry = stream.parameters.entry(&packet.data);
+        if playback.needs_key && !packet.is_keyframe && entry == Entry::Dependent {
             return Ok(());
         }
-        let entry = stream.parameters.entry(&packet.data);
         if entry != Entry::Dependent {
             stream.images.flush();
         }
-        let has_lost_decoder = std::mem::take(&mut playback.has_lost_decoder);
-        let restarts = std::mem::take(&mut playback.restarts) || packet.discontinuity || has_lost_decoder;
+        let restarts = std::mem::take(&mut playback.needs_key);
         match entry {
             Entry::Clean => playback.decodable_from_us = i64::MIN,
             Entry::Broken => playback.decodable_from_us = packet.pts_us,
@@ -378,35 +439,20 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         if packet.pts_us < playback.decodable_from_us {
             return Ok(());
         }
-        let updated = stream.parameters.updated_by(&packet.data)?;
-        let restart = has_lost_decoder || (restarts && entry == Entry::Dependent);
-        if updated.is_some() || restart {
-            let parameters = updated.unwrap_or_else(|| stream.parameters.clone());
-            match self.decoder.configure(&parameters, stream.full_range, restart) {
-                Ok(size) if size == stream.size => {}
-                Ok(_) => return Err(ErrorCode::UnsupportedFormat.into()),
-                // Paramètres abîmés, ou décodeur pas encore redevenu libre : la prochaine image clé peut mieux faire.
-                Err(ErrorCode::CorruptMedia | ErrorCode::DecoderFailed) => return playback.skip(Undecoded::Session),
-                Err(code) => return Err(code.into()),
-            }
-            stream.images.grow(parameters.reorder_depth());
-            stream.parameters = parameters;
-        }
-        match self.decoder.decode(&packet.data, packet.pts_us) {
-            Ok(image) => {
+        let has_lost_decoder = std::mem::take(&mut playback.has_lost_decoder);
+        let is_fresh = has_lost_decoder || (restarts && entry == Entry::Dependent);
+        match stream.decode(&mut self.decoder, packet, is_fresh) {
+            Ok(()) => {
                 playback.bad_images = 0;
-                playback.has_decoded = true;
-                if let Some(image) = image {
-                    stream.images.push(packet.pts_us, image);
-                }
                 Ok(())
             }
-            Err(cause) => playback.skip(cause),
+            Err(cause) => playback.skip(cause, packet.pts_us, stream.has_decoded),
         }
     }
 
     fn finish(&mut self) -> Result<(), Exit> {
-        if self.playback.bad_images > 0 && !self.playback.has_decoded {
+        let is_readable = self.stream.as_ref().is_some_and(|stream| stream.has_decoded);
+        if self.playback.has_received && !is_readable {
             return Err(ErrorCode::CorruptMedia.into());
         }
         if let Some(stream) = &mut self.stream {
@@ -420,11 +466,13 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         let (Some(stream), playback) = (&mut self.stream, &mut self.playback) else { return Ok(()) };
         let (Some(slot), Some((pts_us, image))) = (stream.free_slot(), stream.images.pop()) else { return Ok(()) };
         if pts_us < playback.last_shown_us {
-            // Le flux réordonne plus qu'il ne l'annonce : cette image arrive trop tard, les suivantes non.
+            // Le flux réordonne plus qu'il ne l'annonce : cette image arrive trop tard, les suivantes non. Au-delà, les
+            // heures du fichier sont fausses, et l'écran resterait figé.
             stream.images.deepen();
-            return Ok(());
+            playback.late_images += 1;
+            return if playback.late_images > MAX_REORDER { Err(ErrorCode::CorruptMedia.into()) } else { Ok(()) };
         }
-        playback.last_shown_us = pts_us;
+        (playback.last_shown_us, playback.late_images) = (pts_us, 0);
         if pts_us < playback.show_from_us {
             return Ok(());
         }
@@ -459,31 +507,44 @@ mod tests {
     const PPS: [u8; 4] = [0x68, 0xEE, 0x3C, 0x80];
     const IDR: u8 = 0x65;
     const SLICE: u8 = 0x41;
+    /// Image clé d'un groupe ouvert : marquée par le fichier, mais pas une IDR.
+    const OPEN: u8 = 0x21;
     /// Unité que le faux décodeur ne sait pas lire.
     const BAD: u8 = 0x42;
     /// Unité qui l'arrête.
     const FATAL: u8 = 0x43;
+    /// Pareil, et il refuse la configuration suivante.
+    const BUSY: u8 = 0x44;
+    /// IDR qu'il ne sait pas lire.
+    const IDR_BAD: u8 = 0x45;
 
     /// Rend chaque paquet comme image, sauf `BAD` et `FATAL` ; arrêté, il ne décode plus rien avant `configure`.
     #[derive(Default)]
     struct Fake {
         is_stopped: bool,
+        is_busy: bool,
     }
 
     impl Decoder for Fake {
         type Image = ();
 
         fn configure(&mut self, parameters: &Parameters, _: bool, _: bool) -> Result<(u32, u32), ErrorCode> {
+            if std::mem::take(&mut self.is_busy) {
+                return Err(ErrorCode::DecoderFailed);
+            }
             self.is_stopped = false;
             // Le niveau du SPS sert de largeur : un test peut ainsi changer de dimensions.
             Ok((u32::from(parameters.sets[0][3]) * 2, 64))
         }
 
         fn decode(&mut self, data: &[u8], _: i64) -> Result<Option<()>, Undecoded> {
-            self.is_stopped |= data[4] == FATAL;
-            match data[4] {
+            // L'image suit les jeux de paramètres.
+            let kind = data[data.len() - 2];
+            self.is_busy |= kind == BUSY;
+            self.is_stopped |= matches!(kind, FATAL | BUSY);
+            match kind {
                 _ if self.is_stopped => Err(Undecoded::Session),
-                BAD => Err(Undecoded::Image),
+                BAD | IDR_BAD => Err(Undecoded::Image),
                 _ => Ok(Some(())),
             }
         }
@@ -527,7 +588,7 @@ mod tests {
             epoch,
             pts_us,
             dts_us: None,
-            is_keyframe: kind == IDR,
+            is_keyframe: matches!(kind, IDR | OPEN),
             discontinuity: false,
             data: vec![0, 0, 0, 2, kind, 0x88],
         })
@@ -634,7 +695,10 @@ mod tests {
         assert_eq!(bench.answer(), window);
         // Des restes de l'ancienne époque, puis un groupe ouvert : les images qui précèdent l'image clé manquent.
         bench.feed([picture(1, SLICE, 3), PacketMessage::Eos { epoch: 1 }, init(2)]);
-        bench.feed([(SLICE, 400), (SLICE, 380), (SLICE, 390), (SLICE, 410)].map(|(kind, pts)| picture(2, kind, pts)));
+        bench.feed(
+            [(SLICE, 370), (OPEN, 400), (SLICE, 380), (SLICE, 390), (SLICE, 410)]
+                .map(|(kind, pts)| picture(2, kind, pts)),
+        );
         bench.feed([PacketMessage::Eos { epoch: 2 }]);
         assert_eq!(bench.shown(2), [400, 410]);
         assert_eq!(bench.hear(), Message::Eos { epoch: 2 });
@@ -675,7 +739,7 @@ mod tests {
         assert_eq!(bench.hear(), Message::Eos { epoch: 1 });
 
         let mut bench = Bench::new(0);
-        bench.feed([picture(1, BAD, 0), PacketMessage::Eos { epoch: 1 }]);
+        bench.feed([picture(1, IDR_BAD, 0), PacketMessage::Eos { epoch: 1 }]);
         assert_eq!(bench.failure(), ErrorCode::CorruptMedia);
 
         let mut bench = Bench::new(0);
@@ -703,20 +767,82 @@ mod tests {
         assert_eq!(bench.shown(1), [0]);
     }
 
+    /// Une IDR précédée d'un SPS.
+    fn picture_with(sps: &[u8], pts_us: i64) -> PacketMessage {
+        let PacketMessage::VideoPacket(mut packet) = picture(1, IDR, pts_us) else { unreachable!() };
+        packet.data.splice(0..0, [&(sps.len() as u32).to_be_bytes(), sps].concat());
+        PacketMessage::VideoPacket(packet)
+    }
+
+    fn resized() -> Vec<u8> {
+        codec_private(40)[8..17].to_vec()
+    }
+
+    #[test]
+    fn a_damaged_header_costs_a_readable_film_one_group() {
+        let high_10 = [0x67, 110, 0, 40, 0xA6, 0xC0];
+        for sps in [&[0x67, 77][..], &high_10, &resized()] {
+            let mut bench = Bench::new(0);
+            bench.feed([picture(1, IDR, 0), picture_with(sps, 1), picture(1, SLICE, 2), picture(1, IDR, 3)]);
+            bench.feed([PacketMessage::Eos { epoch: 1 }]);
+            assert_eq!(bench.shown(2), [0, 3]);
+            assert_eq!(bench.hear(), Message::Eos { epoch: 1 });
+        }
+        // Le format a vraiment changé : l'écran ne reste pas figé jusqu'à la fin.
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 0)]);
+        bench.feed((1..=3).map(|n| picture_with(&high_10, n * 6_000_000)));
+        assert_eq!(bench.shown(1), [0]);
+        assert_eq!(bench.failure(), ErrorCode::UnsupportedBitDepth);
+    }
+
+    #[test]
+    fn a_key_image_that_the_file_does_not_mark_is_still_one() {
+        let mut bench = Bench::new(0);
+        let unmarked = |pts_us| {
+            let PacketMessage::VideoPacket(packet) = picture(1, IDR, pts_us) else { unreachable!() };
+            PacketMessage::VideoPacket(VideoPacket { is_keyframe: false, ..packet })
+        };
+        bench.feed([unmarked(0), picture(1, FATAL, 1), picture(1, SLICE, 2), unmarked(3)]);
+        bench.feed([PacketMessage::Eos { epoch: 1 }]);
+        assert_eq!(bench.shown(2), [0, 3]);
+    }
+
+    #[test]
+    fn a_seek_into_a_damaged_end_is_not_an_unreadable_file() {
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 0), picture(1, IDR, 1)]);
+        assert_eq!(bench.shown(1), [0]);
+        (0..2).for_each(|_| drop(bench.answer()));
+        bench.say(Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 });
+        bench.feed([init(2), picture(2, IDR_BAD, 5), PacketMessage::Eos { epoch: 2 }]);
+        assert_eq!(bench.hear(), Message::Eos { epoch: 2 });
+    }
+
+    #[test]
+    fn one_wrong_time_does_not_freeze_the_film_silently() {
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 3_600_000)]);
+        bench.feed((0..=MAX_REORDER as i64).map(|pts| picture(1, IDR, pts)));
+        assert_eq!(bench.shown(1), [3_600_000]);
+        assert_eq!(bench.failure(), ErrorCode::CorruptMedia);
+    }
+
+    #[test]
+    fn a_seek_survives_a_decoder_that_is_not_free_yet() {
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 0), picture(1, IDR, 1), picture(1, BUSY, 2)]);
+        assert_eq!(bench.shown(1), [0]);
+        (0..3).for_each(|_| drop(bench.answer()));
+        bench.say(Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 });
+        bench.feed([init(2), picture(2, IDR, 5), PacketMessage::Eos { epoch: 2 }]);
+        assert_eq!(bench.shown(1), [5]);
+    }
+
     #[test]
     fn a_change_of_size_or_a_misplaced_message_is_a_typed_error() {
         let mut bench = Bench::new(0);
-        let mut packet = vec![0, 0, 0, 9];
-        packet.extend_from_slice(&codec_private(40)[8..17]);
-        packet.extend_from_slice(&[0, 0, 0, 2, IDR, 0x88]);
-        bench.feed([PacketMessage::VideoPacket(VideoPacket {
-            epoch: 1,
-            pts_us: 0,
-            dts_us: None,
-            is_keyframe: true,
-            discontinuity: false,
-            data: packet,
-        })]);
+        bench.feed([picture_with(&resized(), 0)]);
         assert_eq!(bench.failure(), ErrorCode::UnsupportedFormat);
 
         let mut bench = Bench::new(0);

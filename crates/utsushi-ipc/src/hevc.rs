@@ -93,14 +93,23 @@ fn hvcc_header_format(hvcc: &[u8]) -> Result<HvccFormat, MalformedHvcc> {
     Ok(HvccFormat { chroma_format_idc, bit_depth_luma, bit_depth_chroma })
 }
 
-/// Nombre d'images décodées à retenir pour les rendre dans l'ordre d'affichage, d'après un SPS (unité NAL complète) :
-/// `sps_max_num_reorder_pics` de la plus haute couche temporelle (H.265 7.3.2.2).
-pub fn reorder_depth(sps: &[u8]) -> Result<usize, MalformedSps> {
+/// `sps_seq_parameter_set_id` d'un SPS (unité NAL complète).
+pub fn sps_id(sps: &[u8]) -> Result<u32, MalformedSps> {
+    let rbsp = sps_body(sps)?;
+    let mut bits = BitReader::new(&rbsp);
+    skip_to_sps_id(&mut bits)?;
+    bits.ue()
+}
+
+fn sps_body(sps: &[u8]) -> Result<Vec<u8>, MalformedSps> {
     if sps.len() > MAX_HVCC_LEN || sps.first().is_none_or(|header| (header >> 1) & 0x3F != 33) {
         return Err(MalformedSps);
     }
-    let rbsp = unescape(sps.get(2..).ok_or(MalformedSps)?);
-    let mut bits = BitReader::new(&rbsp);
+    Ok(unescape(sps.get(2..).ok_or(MalformedSps)?))
+}
+
+/// Passe les profils et niveaux ; rend `sps_max_sub_layers_minus1`.
+fn skip_to_sps_id(bits: &mut BitReader<'_>) -> Result<u32, MalformedSps> {
     bits.u(4)?;
     let layers = bits.u(3)?; // sps_max_sub_layers_minus1
     if layers > 6 {
@@ -108,7 +117,7 @@ pub fn reorder_depth(sps: &[u8]) -> Result<usize, MalformedSps> {
     }
     bits.u(1)?;
     let profile = |bits: &mut BitReader<'_>| [32, 32, 24].iter().try_for_each(|count| bits.u(*count).map(drop));
-    profile(&mut bits)?;
+    profile(bits)?;
     bits.u(8)?; // niveau
     let mut present = Vec::new();
     for _ in 0..layers {
@@ -119,12 +128,21 @@ pub fn reorder_depth(sps: &[u8]) -> Result<usize, MalformedSps> {
     }
     for (has_profile, has_level) in present {
         if has_profile {
-            profile(&mut bits)?;
+            profile(bits)?;
         }
         if has_level {
             bits.u(8)?;
         }
     }
+    Ok(layers)
+}
+
+/// Nombre d'images décodées à retenir pour les rendre dans l'ordre d'affichage, d'après un SPS (unité NAL complète) :
+/// `sps_max_num_reorder_pics` de la plus haute couche temporelle (H.265 7.3.2.2).
+pub fn reorder_depth(sps: &[u8]) -> Result<usize, MalformedSps> {
+    let rbsp = sps_body(sps)?;
+    let mut bits = BitReader::new(&rbsp);
+    let layers = skip_to_sps_id(&mut bits)?;
     bits.ue()?; // sps_seq_parameter_set_id
     if bits.ue()? == 3 {
         bits.u(1)?;
@@ -235,7 +253,7 @@ mod tests {
             0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5D,
             0xA0, 0x02, 0x80, 0x80, 0x2D, 0x16, 0x59, 0x59, 0xA4, 0x93, 0x2B, 0xC0, 0x40, 0x40, 0x00,
         ];
-        assert_eq!(reorder_depth(&sps), Ok(2));
+        assert_eq!((reorder_depth(&sps), sps_id(&sps)), (Ok(2), Ok(0)));
         for cut in 0..sps.len() {
             let _ = reorder_depth(&sps[..cut]);
         }

@@ -117,6 +117,16 @@ fn les_images_b_sont_a_l_heure(step: u32) {
     assert!(after[0].discontinuity && !after[1].discontinuity);
 }
 
+/// Un bit faux dans le compteur d'une image ne change pas l'heure des autres.
+#[test]
+fn une_image_abimee_ne_decale_pas_tout_le_film() {
+    let slice = |n: u32| synth_slice(n == 0, true, if n == 5 { 11 } else { 2 * n });
+    let first = annexb(&[&synth_sps(), &PPS, &slice(0)]);
+    let frames = (0..30).map(|n| (if n == 0 { first.clone() } else { annexb(&[&slice(n)]) }, n == 0)).collect();
+    let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    assert_eq!(times_ms(&packets(&mut demuxer)), (0..30).map(|n| n * 40).collect::<Vec<_>>());
+}
+
 /// Le compteur d'ordre repart de 0 toutes les 32 images avec 6 bits.
 #[test]
 fn un_long_groupe_d_images_garde_des_heures_croissantes() {
