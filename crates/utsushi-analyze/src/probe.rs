@@ -1463,6 +1463,7 @@ fn map_mkv_demux_error(err: MkvDemuxError) -> ProbeError {
         MkvDemuxError::Truncated => ProbeError::Truncated,
         MkvDemuxError::UnsupportedContainer
         | MkvDemuxError::UnsupportedCodec
+        | MkvDemuxError::UnsupportedProfile
         | MkvDemuxError::UnsupportedEncoding
         | MkvDemuxError::UnsupportedLacing
         | MkvDemuxError::NoVideoTrack => ProbeError::UnsupportedContainer,
