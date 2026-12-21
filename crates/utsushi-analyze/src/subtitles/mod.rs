@@ -2,6 +2,7 @@
 
 pub mod ass;
 pub mod cue;
+pub mod dispatch;
 pub mod image;
 pub mod pgs;
 pub mod srt;

@@ -20,6 +20,7 @@ pub mod power;
 pub mod properties;
 pub mod seek;
 pub mod shortcuts;
+pub mod subtitles;
 pub mod temps;
 pub mod theme;
 pub mod wheel;

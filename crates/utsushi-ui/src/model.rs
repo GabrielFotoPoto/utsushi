@@ -142,6 +142,8 @@ pub enum Effect {
     OpenContextMenu,
     /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
     NextAudioTrack,
+    /// Ouvrir le sélecteur de fichier de sous-titres (lot T.2b).
+    OpenSubtitleDialog,
     /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
     SetShortcutsOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
@@ -718,6 +720,7 @@ impl Model {
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
             ActionId::NextAudioTrack => self.on_video(Effect::NextAudioTrack),
+            ActionId::OpenSubtitles => self.on_video(Effect::OpenSubtitleDialog),
             ActionId::ToggleMinimal => {
                 // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
                 if self.minimal {
