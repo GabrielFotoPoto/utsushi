@@ -13,7 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
 
-use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, nal_type};
+use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, is_parameter_set, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
 use crate::avi::video_codec_from_fourcc;
 use crate::limits::{MAX_AVI_CHUNKS, MAX_CODEC_PRIVATE_BYTES, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES};
@@ -401,14 +401,25 @@ impl<R: Read + Seek> Source<R> {
 
     /// Présente à `visit` chaque bloc vidéo d'un segment, jusqu'à ce qu'elle rende `false`. Un bloc qui déborde du
     /// segment arrête le parcours.
-    fn walk(&mut self, (mut pos, end): (u64, u64), stream: usize, visit: &mut Visit<'_, R>) -> Result<()> {
+    fn walk(&mut self, (mut pos, segment_end): (u64, u64), stream: usize, visit: &mut Visit<'_, R>) -> Result<()> {
+        let mut end = segment_end;
+        // Où reprendre après la liste `rec ` en cours, même si elle finit par des octets qui ne sont pas un bloc.
+        let mut after_record = None;
         loop {
             let chunk = match self.chunk(pos, end) {
                 Ok(Some(chunk)) => chunk,
-                Ok(None) | Err(DemuxError::Truncated) => return Ok(()),
+                Ok(None) | Err(DemuxError::Truncated) => {
+                    let Some(next) = after_record.take() else { return Ok(()) };
+                    (pos, end) = (next, segment_end);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if chunk.id == *b"LIST" && self.list(&chunk)?.0 == *b"rec " {
+                if after_record.is_none() {
+                    after_record = Some(chunk.next);
+                    end = chunk.end()?;
+                }
                 pos = chunk.start.saturating_add(4);
                 continue;
             }
@@ -440,7 +451,7 @@ impl<R: Read + Seek> Source<R> {
     pub(super) fn parameter_sets(&mut self, data: &[(u64, u64)], stream: usize, mut sets: Vec<u8>) -> Result<Vec<u8>> {
         let is_complete = |sets: &[u8]| {
             let nals = annexb_nals(sets);
-            [NAL_SPS, NAL_PPS].iter().all(|kind| nals.iter().any(|nal| nal_type(nal) == *kind))
+            [NAL_SPS, NAL_PPS].iter().all(|kind| nals.iter().any(|nal| nal_type(nal) == *kind && is_parameter_set(nal)))
         };
         let mut left = PARAMETER_SEARCH;
         for part in data {
@@ -450,9 +461,12 @@ impl<R: Read + Seek> Source<R> {
                 }
                 left = left.saturating_sub(1);
                 let start = source.read_vec(chunk.start, (chunk.size as usize).min(PARAMETER_BYTES))?;
-                for nal in annexb_nals(&start).into_iter().filter(|nal| matches!(nal_type(nal), NAL_SPS | NAL_PPS)) {
-                    sets.extend_from_slice(&[0, 0, 1]);
-                    sets.extend_from_slice(nal);
+                for nal in annexb_nals(&start).into_iter().filter(|nal| is_parameter_set(nal)) {
+                    // Bornés : `sets` est relu à chaque image, et un fichier hostile peut n'être fait que de paramètres.
+                    if sets.len().saturating_add(nal.len()) <= MAX_CODEC_PRIVATE_BYTES {
+                        sets.extend_from_slice(&[0, 0, 1]);
+                        sets.extend_from_slice(nal);
+                    }
                 }
                 Ok(true)
             })?;

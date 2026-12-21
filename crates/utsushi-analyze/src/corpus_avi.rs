@@ -37,6 +37,8 @@ pub struct SynthAviSpec {
     pub sound_first: bool,
     /// Range les images dans des listes `rec `.
     pub records: bool,
+    /// Octets nuls ajoutés à la fin de chaque liste `rec `.
+    pub record_padding: usize,
     /// Nombre d'images du premier segment ; les suivantes vont dans des segments `AVIX`.
     pub segment: Option<usize>,
 }
@@ -54,6 +56,7 @@ impl Default for SynthAviSpec {
             index: AviIndex::FromMovi,
             sound_first: false,
             records: false,
+            record_padding: 0,
             segment: None,
         }
     }
@@ -207,7 +210,12 @@ pub fn build_synth_avi(spec: &SynthAviSpec) -> Vec<u8> {
             if spec.sound_first {
                 chunk.extend(riff_chunk(b"00wb", &[0x55; 7]));
             }
-            data.extend(if spec.records { riff_list(b"rec ", &chunk) } else { chunk });
+            data.extend(if spec.records {
+                chunk.resize(chunk.len() + spec.record_padding, 0);
+                riff_list(b"rec ", &chunk)
+            } else {
+                chunk
+            });
         }
         if spec.index == AviIndex::OpenDml {
             let index_at = u64::from(movi_at) + 4 + data.len() as u64;

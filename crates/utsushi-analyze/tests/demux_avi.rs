@@ -316,6 +316,53 @@ fn des_images_annexb_malgre_un_avcc_sont_converties() {
     assert_eq!(packets(&mut demuxer), reference);
 }
 
+/// Des octets en trop à la fin d'une liste `rec ` ne décalent pas la suite.
+#[test]
+fn les_listes_d_images_mal_remplies_ne_perdent_aucune_image() {
+    for record_padding in [1, 2, 6, 7] {
+        let spec = SynthAviSpec { records: true, record_padding, index: AviIndex::Missing, ..Default::default() };
+        assert_eq!(packets(&mut open(&spec).expect("AVI")).len(), 12, "{record_padding} octets");
+    }
+}
+
+#[test]
+fn un_fichier_fait_de_parametres_repetes_est_vite_refuse() {
+    let sets = annexb(&[&synth_sps()]).repeat(4000);
+    let frames = vec![(sets, true); 300];
+    let start = std::time::Instant::now();
+    let error = open(&SynthAviSpec { frames, ..Default::default() }).err();
+    assert_eq!(error, Some(DemuxError::MalformedData), "aucun PPS");
+    assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// Des données quelconques peuvent ressembler à un SPS : elles ne décrivent pas la piste.
+#[test]
+fn un_faux_sps_n_est_pas_retenu() {
+    let reference = open(&SynthAviSpec::default()).expect("AVI").video_config().codec_private.clone();
+    let mut frames = synth_frames(12, 6);
+    frames[0].0 = [annexb(&[&[0x67, 0xFF], &[0xE7, 1, 2, 3]]), frames[0].0.clone()].concat();
+    let demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    assert_eq!(demuxer.video_config().codec_private, reference);
+    // Un `avcC` sans SPS ne décrit rien non plus : les paramètres du flux servent.
+    let extra = vec![1, 100, 0, 40, 0xFF, 0xE0, 0];
+    let demuxer = open(&SynthAviSpec { extra, ..Default::default() }).expect("AVI");
+    assert_eq!(demuxer.video_config().codec_private, reference);
+}
+
+/// Une longueur de 256 à 511 octets ressemble à un code de départ, même suivie d'un octet de bourrage ; un vrai code
+/// peut suivre des zéros.
+#[test]
+fn le_format_des_images_est_reconnu_malgre_le_bourrage() {
+    let avcc = open(&SynthAviSpec::default()).expect("AVI").video_config().codec_private.clone();
+    let mut slice = synth_slice(true, true, 0);
+    slice.resize(300, 0x5A);
+    let expected = prefixed(&[&slice]);
+    for frame in [[expected.clone(), vec![0]].concat(), [vec![0, 0], annexb(&[&slice])].concat()] {
+        let spec = SynthAviSpec { extra: avcc.clone(), frames: vec![(frame, true)], ..Default::default() };
+        assert_eq!(packets(&mut open(&spec).expect("AVI"))[0].data, expected);
+    }
+}
+
 #[test]
 fn un_saut_part_de_l_image_cle_precedente() {
     let mut demuxer = open(&SynthAviSpec::default()).expect("AVI");

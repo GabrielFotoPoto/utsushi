@@ -9,7 +9,7 @@
 )]
 
 use utsushi_ipc::Codec;
-use utsushi_ipc::h264::avcc_sps_formats;
+use utsushi_ipc::h264::{avcc_sps_formats, sps_format};
 use utsushi_ipc::packet::nal_length_size_from_codec_private;
 
 use super::{DemuxError, Result};
@@ -50,13 +50,25 @@ impl NalFormat {
 }
 
 pub(super) fn is_avcc(extra: &[u8]) -> bool {
-    extra.first() == Some(&1) && avcc_sps_formats(extra).is_ok()
+    extra.first() == Some(&1) && avcc_sps_formats(extra).is_ok_and(|sps| !sps.is_empty())
+}
+
+/// Un SPS lisible, ou un PPS : des données quelconques peuvent en avoir l'en-tête.
+pub(super) fn is_parameter_set(nal: &[u8]) -> bool {
+    match nal_type(nal) {
+        // Son en-tête, son profil, ses contraintes et son niveau vont dans l'`avcC`.
+        NAL_SPS => nal.len() >= 4 && sps_format(nal).is_ok(),
+        NAL_PPS => nal.first().is_some_and(|header| header & 0x80 == 0),
+        _ => false,
+    }
 }
 
 /// Un `avcC` peut accompagner des images en Annex B : la première image tranche.
 pub(super) fn with_avcc(mut extra: Vec<u8>, image: &[u8]) -> Result<(Vec<u8>, NalFormat)> {
     let size = nal_length_size_from_codec_private(Codec::H264, &extra).ok_or(DemuxError::MalformedData)?;
-    let start_code = image.starts_with(&[0, 0, 1]) || image.starts_with(&[0, 0, 0, 1]);
+    // Un code de départ peut suivre des zéros de bourrage.
+    let zeros = image.iter().take_while(|byte| **byte == 0).count();
+    let start_code = zeros >= 2 && image.get(zeros) == Some(&1);
     // Une longueur de 256 à 511 octets ressemble à un code de départ.
     if !start_code || lengths_add_up(image, size) {
         return Ok((extra, NalFormat::Prefixed(size)));
@@ -116,11 +128,12 @@ pub(super) fn prefixed_nals(mut data: &[u8], size: usize) -> Vec<&[u8]> {
     nals
 }
 
-pub(super) fn lengths_add_up(mut data: &[u8], size: usize) -> bool {
+/// Les longueurs mènent-elles à la fin de l'image, à quelques zéros de bourrage près ?
+fn lengths_add_up(mut data: &[u8], size: usize) -> bool {
     while let Some(rest) = split_length(data, size).and_then(|(len, rest)| rest.get(len..)) {
         data = rest;
     }
-    data.is_empty()
+    data.len() < size && data.iter().all(|byte| *byte == 0)
 }
 
 /// Un paquet, avec des longueurs de `size` octets.
@@ -149,7 +162,7 @@ pub(super) fn length_prefixed(nals: &[&[u8]], size: usize) -> Result<Vec<u8>> {
 pub(super) fn avcc_from(nals: &[&[u8]]) -> Result<Vec<u8>> {
     let of = |kind: u8, max: usize| {
         let mut found: Vec<&[u8]> = Vec::new();
-        for nal in nals.iter().filter(|nal| nal_type(nal) == kind) {
+        for nal in nals.iter().filter(|nal| nal_type(nal) == kind && is_parameter_set(nal)) {
             if !found.contains(nal) && found.len() < max {
                 found.push(nal);
             }
