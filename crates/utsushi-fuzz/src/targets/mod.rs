@@ -641,6 +641,14 @@ mod tests {
         }
         let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
         assert!(!srt.skeleton);
+        let webvtt = ALL.iter().find(|t| t.name == "webvtt").expect("cible webvtt presente");
+        assert!(!webvtt.skeleton);
+        let webvtt_seeds = (webvtt.seeds)();
+        assert_eq!(webvtt_seeds.len(), 6);
+        for seed in &webvtt_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((webvtt.check)(seed), Ok(()));
+        }
         let tx3g = ALL.iter().find(|t| t.name == "tx3g").expect("cible tx3g presente");
         assert!(!tx3g.skeleton);
         let tx3g_seeds = (tx3g.seeds)();
@@ -649,7 +657,7 @@ mod tests {
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
-        for skeleton in ["webvtt", "ass", "pgs", "vobsub"] {
+        for skeleton in ["ass", "pgs", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
             assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
