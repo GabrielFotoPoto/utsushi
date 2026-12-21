@@ -1,0 +1,5 @@
+[Script Info]
+Title: ZZ-TEST
+
+[Events]
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,ZZ-TEST,0,0,0,,ZZ-TEST-sans-format-event

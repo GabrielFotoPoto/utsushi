@@ -14,7 +14,10 @@ use std::fmt;
 pub use super::cue::{
     Alignment, Color, Cue, CueLine, CueSpan, MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_TIME_MS,
 };
-use super::text::{MAX_TEXT_BYTES, decode_text, normalize_newlines, sanitize_segment};
+pub use super::text::MAX_TAGS_PER_FILE;
+use super::text::{
+    MAX_RAW_LINE_BYTES, MAX_TEXT_BYTES, MAX_TOTAL_LINES, decode_text, normalize_newlines, sanitize_segment,
+};
 
 /// Taille maximale du fichier ASS/SSA externe (8 Mio).
 pub const MAX_ASS_BYTES: usize = MAX_TEXT_BYTES;
@@ -24,12 +27,6 @@ pub const MAX_EVENTS: usize = 20_000;
 pub const MAX_STYLES: usize = 1_024;
 /// Profondeur maximale d'accolades `{...}` (cadrage 4.3).
 pub const MAX_BRACE_DEPTH: usize = 64;
-/// Nombre maximal de balises analysées dans un fichier.
-pub const MAX_TAGS_PER_FILE: usize = 100_000;
-/// Taille maximale d'une ligne brute (128 Kio).
-const MAX_RAW_LINE_BYTES: usize = 128 * 1024;
-/// Nombre maximal total de lignes dans un fichier ASS.
-const MAX_TOTAL_LINES: usize = 300_000;
 
 /// Alignement retenu selon le réglage « respecter le style du fichier » (critère 3.5 / CT8) :
 /// si faux, renvoie `None` afin que le style de l'utilisateur s'applique.
@@ -182,7 +179,7 @@ pub fn parse_ass_header(bytes: &[u8]) -> Result<AssHeader, AssError> {
             if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
                 style_cols = Some(parse_style_format(rest));
             } else if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Style:") {
-                let cols = style_cols.as_ref().ok_or(AssError::InvalidFormat)?;
+                let Some(cols) = style_cols.as_ref() else { continue };
                 if header.styles.len() >= MAX_STYLES {
                     return Err(AssError::TooManyStyles);
                 }
@@ -215,6 +212,7 @@ pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
     let mut style_cols: Option<StyleColumns> = None;
     let mut event_cols = EventColumns::default_v4_plus();
     let mut cues = Vec::new();
+    let mut processed_events = 0usize;
     let mut tag_count = 0usize;
 
     for (line_idx, raw_line) in normalized.split('\n').enumerate() {
@@ -256,12 +254,18 @@ pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
                 if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
                     event_cols = parse_event_format(rest);
                 } else if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Dialogue:") {
-                    if cues.len() >= MAX_EVENTS {
+                    processed_events += 1;
+                    if processed_events > MAX_EVENTS {
                         return Err(AssError::TooManyEvents);
                     }
                     let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                    if let Some(cue) = parse_dialogue_line(rest, &event_cols, &header, &mut tag_count)? {
-                        cues.push(cue);
+                    // Un événement fautif (horodatage, durée nulle/trop longue, texte trop long) est ignoré
+                    // sans faire échouer le fichier entier ; les plafonds globaux restent fatals.
+                    match parse_dialogue_line(rest, &event_cols, &header, &mut tag_count) {
+                        Ok(Some(cue)) => cues.push(cue),
+                        Ok(None) => {}
+                        Err(err @ (AssError::BraceNestingTooDeep | AssError::TooManyTags)) => return Err(err),
+                        Err(_) => {}
                     }
                 }
             }
@@ -295,7 +299,8 @@ pub fn parse_mkv_ass_block(
     if end_ms - start_ms > MAX_CUE_DURATION_MS {
         return Err(AssError::CueTooLong);
     }
-    let decoded = decode_text(block, MAX_RAW_LINE_BYTES).map_err(|_| AssError::CueTooLarge)?;
+    // Un bloc MKV S_TEXT/ASS est toujours encodé en UTF-8 (spécification Matroska).
+    let decoded = String::from_utf8_lossy(block);
     let trimmed = decoded.trim_end_matches(['\r', '\n', '\0']);
     // Format MKV S_TEXT/ASS : 9 champs séparés par virgule (Text est le 9e, peut contenir des virgules).
     let fields: Vec<&str> = trimmed.splitn(9, ',').collect();
@@ -541,8 +546,9 @@ fn parse_cue_text(
             }
             let block_start = idx + 1;
             idx += 1;
-            // Balaye jusqu'au '}' correspondant en suivant la profondeur d'accolades.
-            while idx < text.len() && brace_depth > 0 {
+            // Ferme au premier `}` (comportement libass), tout en bornant les `{` imbriquées sans fermeture.
+            let mut closed = false;
+            while idx < text.len() {
                 match bytes[idx] {
                     b'{' => {
                         brace_depth += 1;
@@ -550,12 +556,17 @@ fn parse_cue_text(
                             return Err(AssError::BraceNestingTooDeep);
                         }
                     }
-                    b'}' => brace_depth -= 1,
+                    b'}' => {
+                        brace_depth = 0;
+                        closed = true;
+                        idx += 1;
+                        break;
+                    }
                     _ => {}
                 }
                 idx += 1;
             }
-            let block_end = if brace_depth == 0 { idx - 1 } else { idx };
+            let block_end = if closed { idx - 1 } else { idx };
             let block = &text[block_start..block_end];
             apply_override_block(
                 block,
@@ -650,7 +661,7 @@ fn apply_override_block(
             match bytes[i] {
                 b'(' => paren_depth += 1,
                 b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'\\' if paren_depth == 0 => break,
+                b'\\' | b'{' if paren_depth == 0 => break,
                 _ => {}
             }
             i += 1;

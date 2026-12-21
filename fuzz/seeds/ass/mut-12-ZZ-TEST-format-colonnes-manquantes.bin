@@ -1,0 +1,10 @@
+[Script Info]
+Title: ZZ-TEST
+
+[V4+ Styles]
+Format: Name, Fontname
+Style: Default,ZZ-TEST
+
+[Events]
+Format: Layer, Start, End, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,ZZ-TEST-manquant
