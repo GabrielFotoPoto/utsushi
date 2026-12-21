@@ -387,9 +387,48 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
   - Afficher un lien cliquable vers le Microsoft Store quand l'extension MPEG-2 manque (contraire à C18 zéro réseau et à D-F6).
   - Ajouter un chemin de décodage vidéo CPU pour WMV7/WMV8 ou autres flux sans sortie GPU (plus de code et un chemin de plus à sécuriser ; à revoir si l'utilisateur croise de tels fichiers).
 
-### Lot dédié hors v1 : Modules externes (DivX / Xvid, FLV, DTS, TrueHD)
+### F.6b : AVI MPEG-4 Part 2 (Xvid / DivX) via `Mpeg4s Decoder MFT` (cadrage apres spike)
 
-- **Statut** : hors v1 (D-F5 et révision D-F1 du 2026-12-14). Tout chargement de module externe ou nouvelle dépendance pour **DivX/Xvid (MPEG-4 Part 2)**, **FLV**, **DTS** et **TrueHD** fera l'objet de son propre lot dédié après stabilisation de la v1 (validation de dépendance, confinement sans droit disque/réseau, vérification d'intégrité, révision de `docs/MODELE-MENACE.md`, jamais téléchargé automatiquement par Utsushi, #15).
+*Spike valide le 2026-12-21 en **GO conditionnel** (`spikes/avi-mpeg4-asp/RAPPORT.md`). Ce cadrage prepare la prise en charge des AVI Xvid/DivX (MPEG-4 Part 2 ASP) via le decodeur systeme Windows `Mpeg4s Decoder MFT` (`System32\mp4sdecd.dll`) sans nouvelle dependance Cargo ni FFmpeg embarque (conforme a `docs/CADRAGE.md:69`).*
+
+- **Intention** : lire les fichiers AVI encodes en MPEG-4 Part 2 (FourCC `XVID`, `DIVX`, `DX50`, `MP4V`, `FMP4` presentes en `MP4V`) avec B-frames et packed bitstream grace au decodeur Windows `Mpeg4s Decoder MFT` (`CLSID {5686A0D9-FE39-409F-9DFF-3FDBC849F9F5}` dans `System32\mp4sdecd.dll`), accompagnes de leur piste audio MP3 (tag `0x0055`, CBR/ABR/VBR), tout en restant confine dans AppContainer `utsushi.decode` et `utsushi.audio` sans nouvelle dependance.
+- **Constats du spike (`spikes/avi-mpeg4-asp/RAPPORT.md`)** :
+  - `Mpeg4s Decoder MFT` se charge directement depuis `System32\mp4sdecd.dll` dans l'AppContainer `utsushi.decode` (0 capacite), decode les 88 images d'un flux Xvid ASP L5 `512x272` `29.97` fps avec packed bitstream (91 paquets `00dc` dont 32 N-VOPs) avec 0 inversion PTS ni visuelle, et reprend proprement apres `MFT_MESSAGE_COMMAND_FLUSH` sur keyframe. Les N-VOPs doivent etre transmis tels quels (les filtrer casse la monotonie PTS).
+  - `MF_SA_D3D11_AWARE = 0` : la MFT est **100 % logicielle CPU** (sortie `NV12` / `YV12`, `provides_samples = false`). Elle requiert une derogation ciblee a D2 (copie CPU `NV12` vers texture partagee D3D11 dans `utsushi-decode`, limitee a ce decodeur).
+  - L'audio MP3 ABR/VBR dans AVI **n'est pas lu aujourd'hui** : `crates/utsushi-audio/Cargo.toml:18-28` n'a pas de demultiplexeur AVI, `crates/utsushi-audio/src/decode.rs:110-135` passe uniquement par Symphonia, et `crates/utsushi-analyze/src/avi.rs:265-289` ne parse pas `WAVEFORMATEX` (`0x0055`) sur les pistes `auds`.
+- **Hors perimetre** :
+  - code de production dans cette PR de cadrage ;
+  - toute nouvelle dependance Cargo, FFmpeg/libxvid embarque, ou filtre DirectShow ;
+  - macOS et Linux ;
+  - DTS, TrueHD et FLV (restent dans le lot modules externes hors v1) ;
+  - options MPEG-4 ASP **QPel** et **GMC** (refusees proprement a la sonde/ouverture) ;
+  - codecs voisins MSMPEG4v1/v2/v3 (`DIV3`, `DIV4`, `DIV5`, `MP42`, `MP43`, `MPG4`) qui restent refuses ;
+  - encodage, remuxage et pistes audio AVI autres que celles deja prises en charge (PCM, MP3).
+- **Criteres** :
+  - **CF6b-1** *(lecture nominale AVI Xvid/DivX packed bitstream + MP3 ABR/VBR)* GIVEN un fichier de synthese `ZZ-TEST-xvid-packed-mp3.avi` (FourCC `XVID` ou `DIVX`/`DX50`, MPEG-4 ASP L5, B-frames, packed bitstream avec N-VOPs, sans QPel/GMC, audio MP3 `0x0055` ABR 128 kb/s 48 kHz stereo) WHEN il est ouvert, lu et repositionne (`Seek` sur keyframe puis lecture jusqu'a `Eos`) THEN les images sont decodees en `NV12` par `Mpeg4s Decoder MFT` dans l'ordre visuel avec 0 inversion PTS, la reprise apres `FLUSH` est propre, et la piste MP3 ABR/VBR est demultiplexee et jouee synchronisee.
+  - **CF6b-2** *(erreur, fichier corrompu ou tronque)* GIVEN un fichier `ZZ-TEST-xvid-corrompu.avi` (en-tete RIFF/AVI tronque, taille de chunk `00dc`/`01wb` depassant la taille du fichier ou index `idx1` falsifie) WHEN il est sonde ou ouvert THEN `utsushi-analyze` ou `utsushi-decode` renvoie une erreur typee (`CorruptMedia` ou `LimitExceeded`), sans chemin dans le message ni le journal (C29), 0 panique, 0 fuite de poignee, principal vivant.
+  - **CF6b-3** *(erreur, dimensions excessives)* GIVEN un fichier `ZZ-TEST-xvid-geant.avi` annoncant des dimensions depassant `MAX_DIMENSION` (dans l'en-tete AVI `strf` ou le VOL header MPEG-4) WHEN il est sonde ou ouvert THEN il est rejete avant toute allocation de tampon ou ouverture de la MFT avec `LimitExceeded` ou `UnsupportedProfile`, 0 fuite de poignee.
+  - **CF6b-4** *(erreur, MFT absente)* GIVEN un environnement depourvu de `System32\mp4sdecd.dll` (ou chargement direct refuse) WHEN l'ouverture d'un AVI Xvid/DivX est tentee THEN `utsushi-decode` renvoie une erreur typee (`DecoderFailed` ou `UnsupportedFormat`) traduite FR/EN (C104, sans chemin C29), sans charger de MFT tierce ni DirectShow, avec 0 socket reseau (C18).
+  - **CF6b-5** *(erreur, codec voisin et options non supportees toujours refuses)* GIVEN un fichier `ZZ-TEST-div3.avi` (MSMPEG4v3 `DIV3`, `DIV4`, `DIV5`, `MP43`, `MP42` ou `MPG4`) ou `ZZ-TEST-xvid-qpel-gmc.avi` (MPEG-4 ASP avec drapeau QPel ou GMC dans le VOL header) WHEN il est ouvert THEN il est refuse proprement (`UnsupportedFormat` ou `UnsupportedProfile`), sans appel a `Mpeg4s Decoder MFT` ni chargement de codec tiers.
+  - **CF6b-6** *(securite, confinement AppContainer et liste blanche MFT)* GIVEN `utsushi-decode` confine sous AppContainer `utsushi.decode` (`Policies::STRICT`, 0 capacite) ouvrant un AVI Xvid/DivX WHEN la MFT est instanciee THEN seule la DLL canonique `System32\mp4sdecd.dll` portant exactement `CLSID {5686A0D9-FE39-409F-9DFF-3FDBC849F9F5}` est chargee par `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `DllGetClassObject` (aucune enumeration COM/registre ni MFT tierce), et toute tentative d'acces disque par chemin ou de socket reseau (C18) est bloquee par l'OS.
+- **Alternatives ecartees** :
+  - Embarquer FFmpeg ou `libxvid` (surface d'attaque C large, licence/brevets, contraire a `docs/CADRAGE.md:57,69`).
+  - Utiliser DirectShow ou des codecs tiers installes sur Windows (menace 6 de `MODELE-MENACE.md`, vecteur de detournement de DLL).
+  - Ecrire un decodeur MPEG-4 Part 2 ASP en Rust pur (complexite elevee et exposition brevets par rapport au decodeur deja fourni par Windows).
+  - Filtrer les paquets N-VOP de 7 octets avant envoi a la MFT (mesure dans le spike : introduit 29 PTS non monotones).
+- **Impact sur `docs/MODELE-MENACE.md`** :
+  - **Entrees non fiables** : `mp4sdecd.dll` est un parseur/decodeur C++ Microsoft ancien expose a des flux elementaires MPEG-4 ASP non fiables.
+  - **Reduction de surface (menaces 1, 6, 11)** : chargement direct strict par chemin canonique `System32\mp4sdecd.dll` + CLSID unique (comme `mft_aac.rs`), zero enumeration MFT/DirectShow, execution confinee dans AppContainer `utsushi.decode` (0 capacite, `Policies::STRICT`, Job Object memoire), pre-validation bornee du conteneur AVI et du VOL header (dimensions `<= MAX_DIMENSION`, rejet QPel/GMC) dans `utsushi-analyze` (0 `unsafe`), et cible de fuzzing dediee pour le demultiplexeur AVI.
+  - **Derogation ciblee a D2** : copie CPU `NV12` -> texture D3D11 bornee aux dimensions validees, limitee a `Mpeg4s Decoder MFT` (les codecs H.264/HEVC/AV1/VP9/VC-1 restent 100 % GPU sans retour CPU).
+- **Decoupage en petits lots** :
+  1. **F.6b.1 - Audio MP3 en AVI** : parser `WAVEFORMATEX` (`wFormatTag = 0x0055`) dans `crates/utsushi-analyze/src/avi.rs` + demultiplexeur AVI audio borne (`01wb`, `idx1`, `dwScale`/`dwRate` pour CBR/ABR/VBR) alimentant le decodeur MP3 Symphonia existant dans `utsushi-audio` + tests unitaires et corpus corrompu.
+  2. **F.6b.2 - Demultiplexeur video AVI borne dans `utsushi-analyze`** : extraction des paquets `00dc` (N-VOPs conserves) et `idx1` (keyframes), pre-validation VOL header (dimensions `<= MAX_DIMENSION`, rejet QPel/GMC, rejet `DIV3`/`MP43`), branchement sur le canal de paquets v1 (F.2a) + cible de fuzzing `demux_avi`.
+  3. **F.6b.3 - Adaptateur `Mpeg4s Decoder MFT` liste blanche dans `utsushi-decode`** : chargement direct `System32\mp4sdecd.dll` (`CLSID {5686A0D9-FE39-409F-9DFF-3FDBC849F9F5}`), entree `MP4V`, gestion `FLUSH`/`DRAIN`, upload CPU `NV12` -> texture partagee D3D11, tests de confinement AppContainer et de non-fuite au seek (>= 10 cycles).
+  4. **F.6b.4 - Integration moteur/UI, `MODELE-MENACE.md` et recette** : autoriser `XVID`/`DIVX`/`DX50`/`MP4V`/`FMP4` dans le chemin AVI dedie (en gardant `DIV3`/`MP43` refuses), mettre a jour `docs/MODELE-MENACE.md`, traduire les messages (FR/EN) et valider la recette bout en bout sur `ZZ-TEST-xvid-packed-mp3.avi` (video + audio MP3 ABR/VBR + seek).
+
+### Lot dédié hors v1 : Modules externes (FLV, DTS, TrueHD)
+
+- **Statut** : hors v1 (D-F5 et révision D-F1 du 2026-12-14 ; DivX/Xvid en AVI sort de ce lot pour passer en **F.6b** via `Mpeg4s Decoder MFT` après le spike du 2026-12-21). Tout chargement de module externe ou nouvelle dépendance pour **FLV**, **DTS** et **TrueHD** fera l'objet de son propre lot dédié après stabilisation de la v1 (validation de dépendance, confinement sans droit disque/réseau, vérification d'intégrité, révision de `docs/MODELE-MENACE.md`, jamais téléchargé automatiquement par Utsushi, #15).
 
 ---
 
