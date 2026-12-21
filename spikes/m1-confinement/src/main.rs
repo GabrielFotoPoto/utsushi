@@ -54,14 +54,15 @@ fn cm5_refused(r: &Report, name: &str) -> bool {
     }
 }
 
-/// Le fils dit-il que sa sortie d'erreur est /dev/null ?
-fn stderr_is_devnull(r: &Report) -> bool {
+/// Le fils dit-il que son entree et sa sortie d'erreur sont /dev/null ?
+fn stdin_and_stderr_are_devnull(r: &Report) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let path = std::ffi::CString::new("/dev/null").unwrap();
     if unsafe { libc::stat(path.as_ptr(), &mut st) } != 0 {
         return false;
     }
-    r.lines.iter().any(|l| l == &format!("FD2 true {}", st.st_rdev))
+    let is_null = |fd: u8| r.lines.iter().any(|l| l == &format!("FD{fd} true {}", st.st_rdev));
+    is_null(0) && is_null(2)
 }
 
 fn print_probes(r: &Report) {
@@ -83,7 +84,7 @@ fn essai_droits() -> Res {
         print_probes(&r);
         expect(r.refusal.is_none() && r.file_sent, "confinement prouve par le systeme, fichier transmis")?;
         expect(r.fds("AVANT") == Some("[0, 1, 2, 3]"), "CM3 avant : entree, sortie, erreur, canal")?;
-        expect(stderr_is_devnull(&r), "CM3 sortie d'erreur vers /dev/null (aucun canal de plus)")?;
+        expect(stdin_and_stderr_are_devnull(&r), "CM3 entree et sortie d'erreur vers /dev/null (aucun canal de plus)")?;
         expect(r.lines.iter().any(|l| l == "FICHIER ordinaire"), "CM3 descripteur recu : fichier ordinaire")?;
         let after = r.fds("APRES").unwrap_or("");
         expect(
@@ -175,6 +176,21 @@ fn essai_cm26() -> Res {
         r.refusal == Some(Refusal::ConfinementNotProven(sandbox::Proof::WrongProfile)) && !r.file_sent,
         "fils de decodage confine par le profil de l'analyse : refuse, rien transmis",
     )?;
+    // Profil du bon role, elargi : memes services media (l'ancienne signature l'acceptait), plus le reseau et la
+    // lecture des composants audio. La signature etendue le refuse.
+    for (extra, label) in [
+        ("(allow network-outbound)", "reseau sortant"),
+        ("(allow file-read-data (subpath \"/System/Library/Components\"))", "lecture des composants audio"),
+    ] {
+        let wider = format!("{}{extra}\n", sandbox::profile(Role::Decode, &os::exe()));
+        std::fs::write(&other, wider).map_err(|e| e.to_string())?;
+        let r = sup.session(Role::Decode, &format!("profil:{}", other.display()), 0, &t, 0, false)?;
+        let _ = std::fs::remove_file(&other);
+        expect(
+            r.refusal == Some(Refusal::ConfinementNotProven(sandbox::Proof::WrongProfile)) && !r.file_sent,
+            &format!("profil de decodage elargi ({label}) : refuse, rien transmis"),
+        )?;
+    }
     // Fils mort entre READY et le constat : sandbox_check repondrait 1, la preuve le refuse.
     let mut paused = Supervisor::start()?;
     paused.pause_before_proof = Some(Duration::from_millis(300));
@@ -213,30 +229,52 @@ fn essai_cm7() -> Res {
     let mut text = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !text.contains('\n') && Instant::now() < deadline {
+        if !os::readable(f.as_raw_fd(), Duration::from_millis(100)) {
+            continue;
+        }
         let mut buf = [0u8; 256];
         match std::io::Read::read(&mut f, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
         }
     }
-    let words: Vec<libc::pid_t> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    let first = text.lines().next().unwrap_or("").to_string();
+    let words: Vec<libc::pid_t> = first.split_whitespace().filter_map(|w| w.parse().ok()).collect();
     let [child_pid, other_pid, reaper_pid] = words[..] else {
         return Err(format!("cm7 : sortie inattendue {text:?}"));
     };
     println!("  fils obstines {child_pid} et {other_pid}, faucheur {reaper_pid}, principal {main}");
-    // Laisse le principal entrer dans son attente W avant de le tuer.
-    std::thread::sleep(Duration::from_millis(200));
+    // Laisse le principal entrer dans son attente W avant de le tuer (le principal annonce l'envoi de W ; le
+    // faucheur y entre aussitot, l'attente durant 5 s).
+    while !text.contains("W envoye") && Instant::now() < deadline {
+        if !os::readable(f.as_raw_fd(), Duration::from_millis(100)) {
+            continue;
+        }
+        let mut buf = [0u8; 256];
+        match std::io::Read::read(&mut f, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+    expect(text.contains("W envoye"), "principal entre dans son attente W")?;
+    std::thread::sleep(Duration::from_millis(100));
     unsafe { libc::kill(main, libc::SIGKILL) };
     let killed_at = Instant::now();
-    os::wait(main)?;
+    let status = os::wait(main)?;
+    expect(os::describe(status) == "signal 9", "principal tue par SIGKILL")?;
+    // Le principal tue n'a pas pu retirer ses cibles d'essai : l'essai, qui l'a lance, s'en charge.
+    supervisor::remove_targets(main as u32);
     let gone = |pid| unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     while !(gone(child_pid) && gone(other_pid) && gone(reaper_pid)) && killed_at.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let delay = killed_at.elapsed();
     expect(
-        gone(child_pid) && gone(other_pid),
-        &format!("deux fils obstines termines, faucheur pris pendant une attente W ({} ms)", delay.as_millis()),
+        gone(child_pid) && gone(other_pid) && delay < Duration::from_secs(2),
+        &format!(
+            "deux fils obstines termines en moins de 2 s, faucheur pris pendant une attente W ({} ms)",
+            delay.as_millis()
+        ),
     )?;
     expect(gone(reaper_pid), "faucheur termine (aucun orphelin)")?;
     Ok(())
@@ -253,6 +291,7 @@ fn cm7_principal() -> Res {
     }
     println!("{} {} {}", a.pid, d.pid, sup.reaper);
     // Le faucheur est occupe a attendre un fils qui ne finira pas (commande W, 5 s) quand le principal est tue.
+    println!("W envoye");
     let _ = sup.wait(a.pid);
     std::thread::sleep(Duration::from_secs(60));
     Ok(())
@@ -309,7 +348,9 @@ fn essai_cm8_depassement() -> Res {
     let sup = Supervisor::start()?;
     let t = Targets::new()?;
     // Resultats bruts gardes pour relecture : cas, essai, depart, tranches annoncees, statut, duree de la session.
-    let raw_path = std::path::Path::new("target/cm8-depassement.csv");
+    // Un fichier par serie (horodate) : les series precedentes ne sont jamais ecrasees.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let raw_path = std::path::PathBuf::from(format!("target/cm8-depassement-{stamp}.csv"));
     let mut raw = String::from("cas,essai,pic_noyau_mio,depassement_mio,statut,session_ms\n");
     for spec in ["alloc:16:8", "alloc:8:16", "alloc:4:32"] {
         let mut overshoot = Vec::with_capacity(RUNS);
@@ -337,7 +378,7 @@ fn essai_cm8_depassement() -> Res {
             overshoot[RUNS - 1]
         );
     }
-    std::fs::write(raw_path, raw).map_err(|e| format!("resultats bruts : {e}"))?;
+    std::fs::write(&raw_path, raw).map_err(|e| format!("resultats bruts : {e}"))?;
     println!("  resultats bruts : {}", raw_path.display());
     Ok(())
 }
@@ -410,11 +451,13 @@ fn essai_media() -> Res {
 /// Ecrit l'etat de sortie du fils, ses lignes MEDIA, et si la memoire partagee a ete ecrite.
 fn essai_profil(role: &str, file: &str) -> Res {
     let role = Role::parse(role).ok_or("role inconnu")?;
-    let sup = Supervisor::start()?;
+    let mut sup = Supervisor::start()?;
+    sup.confinement_only = true;
     let t = Targets::new()?;
     let shm = media::create_shm()?;
     let r = sup.session_with(role, &format!("profil:{file}"), 0, &t, 0, false, Some(shm.as_raw_fd()))?;
     println!("STATUT {}", r.status.as_deref().unwrap_or("?"));
+    println!("PREUVE {:?}", r.proof_result);
     for l in r.lines.iter().filter(|l| l.starts_with("MEDIA")) {
         println!("{l}");
     }

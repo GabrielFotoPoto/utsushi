@@ -24,9 +24,9 @@ essai() {
 }
 
 essai droits 70    # CM3, CM4, CM5 et stockage CM9 sur les trois roles, plus temoin non confine
-essai cm26 7       # non confine, mauvais profil, fils mort avant le constat : rien transmis
+essai cm26 9       # non confine, mauvais profil, profil elargi, fils mort avant le constat : rien transmis
 essai cm6 3        # profil refuse : fils arrete avant READY, aucune relance sans confinement
-essai cm7 2        # principal tue pendant une attente du faucheur : deux fils obstines et faucheur termines
+essai cm7 4        # principal tue pendant une attente du faucheur : deux fils obstines et faucheur termines
 essai cm8 8        # limite memoire noyau : pic lu par le noyau, temoin sans limite
 essai cm8-depassement 0  # allocations concurrentes : depassement du pic noyau (mesure, resultats bruts)
 essai cm9 7        # un fils ne peut ni signaler, ni inspecter, ni lire le stockage d'un autre ; temoins
