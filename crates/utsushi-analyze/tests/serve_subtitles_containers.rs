@@ -578,3 +578,42 @@ fn st7b_given_mkv_header_strip_trop_grand_when_servi_then_subtitle_too_large_san
     assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
     assert!(cues_of(&messages).is_empty());
 }
+
+#[test]
+fn st7b_given_mkv_header_strip_trop_grand_suivi_second_content_encodings_when_servi_then_subtitle_too_large() {
+    let video = make_video_track_entry(&SynthVideoTrack {
+        track_num: 1,
+        codec_id: "V_MPEG4/ISO/AVC",
+        codec_private: &avcc_high_8_bit(),
+        width: 1280,
+        height: 720,
+        content_encodings: None,
+    });
+    let sub = make_subtitle_track_entry(&SynthSubtitleTrack {
+        track_num: 2,
+        codec_id: "S_TEXT/UTF8",
+        language: Some(b"fre"),
+        name: Some(b"ZZ-TEST-strip-double-enc"),
+        flag_default: Some(1),
+        flag_forced: None,
+        flag_hearing_impaired: None,
+        raw_flags: [make_header_strip_encoding(&[b'Z'; 65]), make_header_strip_encoding(b"AA")].concat(),
+    });
+    let video_block = ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0xAA]));
+    let sub_block = ebml_elem(0xA3, &make_block_payload(2, 1000, 0x80, b"ZZ-TEST-strip"));
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&video_block);
+    cluster_body.extend_from_slice(&sub_block);
+
+    let mut seg = make_info(1_000_000, 8_000.0);
+    seg.extend_from_slice(&ebml_elem(0x1654_AE6B, &[video, sub].concat()));
+    seg.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_body));
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    // La premiere erreur de plafond (HeaderStripTooLarge) prime sur le second ContentEncodings.
+    assert_eq!(read_container_subtitle_track(Cursor::new(mkv.clone()), 2), Err(ErrorCode::LimitExceeded));
+    let messages = serve_container(&open_track(2, Codec::Srt), mkv);
+    assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
+    assert!(cues_of(&messages).is_empty());
+}

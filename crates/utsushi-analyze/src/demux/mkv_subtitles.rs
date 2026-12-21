@@ -244,6 +244,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             return Err(DemuxError::LimitExceeded);
         }
         scan.blocks.sort_by_key(|b| b.start_us);
+        if (scan.elapsed)() >= scan.limits.max_duration {
+            return Err(DemuxError::LimitExceeded);
+        }
         Ok(SubtitleScan { blocks: scan.blocks, partial: scan.partial })
     }
 

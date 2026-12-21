@@ -1497,9 +1497,10 @@ fn parse_track_entry<R: Read + Seek>(
                 height = h;
             }
             ID_CONTENT_ENCODINGS => {
-                // Deux `ContentEncodings` dans une même piste : ambigu, donc non pris en charge.
+                // Deux `ContentEncodings` dans une même piste : ambigu, donc non pris en charge,
+                // sans écraser une première erreur de plafond (`HeaderStripTooLarge`).
                 if std::mem::replace(&mut seen_encodings, true) {
-                    has_encoding_error = Some(DemuxError::UnsupportedEncoding);
+                    has_encoding_error.get_or_insert(DemuxError::UnsupportedEncoding);
                 } else {
                     match parse_content_encodings(cursor, elem_end, budget) {
                         Ok(strip) => header_strip = strip,
