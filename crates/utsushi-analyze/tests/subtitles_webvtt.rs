@@ -229,6 +229,9 @@ fn given_fuzz_seeds_webvtt_when_parsed_then_no_panic_and_valid_seeds_succeed() {
     let mut count = 0usize;
     for entry in std::fs::read_dir(&dir).expect("dossier fuzz/seeds/webvtt") {
         let path = entry.expect("entree").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("vtt") {
+            continue;
+        }
         let bytes = std::fs::read(&path).expect("lecture graine");
         let name = path.file_name().unwrap().to_string_lossy();
         let res = parse_webvtt(&bytes);

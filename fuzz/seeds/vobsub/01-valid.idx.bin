@@ -1,0 +1,6 @@
+# VobSub index file, v7 (do not modify this line!)
+# ZZ-TEST-vobsub-index
+size: 720x576
+palette: 000000, ffffff, 808080, 404040, 101010, 202020, 303030, 606060, 707070, 909090, a0a0a0, b0b0b0, c0c0c0, d0d0d0, e0e0e0, f0f0f0
+id: zz, index: 0
+timestamp: 00:00:01:000, filepos: 000000000
