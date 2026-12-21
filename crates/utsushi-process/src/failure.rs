@@ -28,6 +28,8 @@ pub enum Failure {
     NoFrame,
     /// Une fence annoncée n'a pas été signalée dans le délai (C13).
     FenceTimeout,
+    /// Aucune réponse à une fenêtre d'images de sous-titres dans le délai (v8, ST.0).
+    SubtitleWindowTimeout,
     /// Le fils ne lit plus ses commandes : la file d'envoi est pleine.
     Overloaded,
 }
@@ -54,6 +56,7 @@ impl Failure {
             Failure::HandshakeTimeout | Failure::ProbeTimeout => "Le processus de lecture ne répond pas.",
             Failure::NoFrame => "La lecture est bloquée : aucune image reçue depuis trop longtemps.",
             Failure::FenceTimeout => "La carte graphique ne termine pas une image : lecture arrêtée.",
+            Failure::SubtitleWindowTimeout => "Les sous-titres en image ne répondent plus : ils sont arrêtés.",
             Failure::Overloaded => "Le processus de lecture ne répond plus aux commandes.",
         }
     }
@@ -80,6 +83,8 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedChroma => {
             "Cette chrominance vidéo (hors 4:2:0) n'est pas prise en charge par cette version."
         }
+        ErrorCode::UnsupportedSubtitle => "Ce format de sous-titres n'est pas pris en charge par cette version.",
+        ErrorCode::SubtitleTooLarge => "Ces sous-titres dépassent les limites prises en charge.",
     }
 }
 

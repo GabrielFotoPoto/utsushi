@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use commun::{Scratch, collect_until_failed, expect_message, process_gone, spawn, spawn_with, supervisor};
-use utsushi_ipc::{ErrorCode, IpcError, Kind, Message, Peer, Role, SeekMode};
+use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, Peer, Role, SeekMode};
 use utsushi_process::{Event, Failure, Policies, SendError, Timeouts};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -27,6 +27,7 @@ fn short(frame: u64, fence: u64, handshake: u64) -> Timeouts {
         probe: Duration::from_secs(10),
         frame: Duration::from_millis(frame),
         fence: Duration::from_millis(fence),
+        ..Timeouts::default()
     }
 }
 
@@ -254,17 +255,17 @@ fn hostile_frames_kill_the_child() {
     hostile_case("trailing", IpcError::TrailingBytes(Kind::Eos));
     hostile_case("truncated", IpcError::Truncated);
     hostile_case("oversize-control", IpcError::FrameTooLarge(300));
-    hostile_case("version", IpcError::UnsupportedVersion(6));
-    hostile_case("version-future", IpcError::UnsupportedVersion(8));
+    hostile_case("version", IpcError::UnsupportedVersion(7));
+    hostile_case("version-future", IpcError::UnsupportedVersion(9));
     hostile_case("badrole", IpcError::RoleMismatch);
 }
 
-// C44. GIVEN un décodeur d'une autre livraison (version 6, ou 8) WHEN la poignée de main a lieu THEN la version est
+// C44. GIVEN un décodeur d'une autre livraison (version 7, ou 9) WHEN la poignée de main a lieu THEN la version est
 // refusée (`UnsupportedVersion`), le fils est arrêté, l'erreur est reconnue comme « composant incompatible » et le
 // principal reste utilisable (il lance un autre fils sans problème).
 #[test]
 fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible() {
-    for (kind, version) in [("version", 6u16), ("version-future", 8)] {
+    for (kind, version) in [("version", 7u16), ("version-future", 9)] {
         let mut child = spawn("hostile", &["--kind", kind], Peer::Decode, Timeouts::default());
         let pid = child.pid();
         let (_, failure) = collect_until_failed(&mut child, long_wait());
@@ -825,4 +826,28 @@ fn reopen_failure_before_handoff_returns_handoff_error() {
     let err = child.open(&file, 1, 0).expect_err("ReOpenFile doit echouer sur un fichier sans partage");
     assert!(matches!(err, SendError::Handoff(_)), "SendError::Handoff attendu, recu {err:?}");
     child.stop();
+}
+
+// ST.0 (critère 0.6). GIVEN deux fenêtres d'images demandées à un vrai fils WHEN il répond à la première et se tait sur
+// la seconde THEN les messages de la première sont livrés, puis `SubtitleWindowTimeout` à l'échéance de la seconde
+// (2 s par défaut, 400 ms ici), le fils est arrêté ; et une session sans fenêtre ne s'arrête jamais.
+#[test]
+fn a_silent_image_window_is_killed_after_the_window_delay() {
+    let timeouts = Timeouts { subtitle_window: Duration::from_millis(400), ..Timeouts::default() };
+    let mut child = spawn("subtitle-images", &[], Peer::Subtitles, timeouts);
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child
+        .send(Message::OpenSubtitles { epoch: 1, file_handle: 77, aux_handle: 0, track_id: 3, format_hint: Codec::Pgs })
+        .expect("OpenSubtitles");
+    // Sans fenêtre demandée : aucune échéance.
+    assert!(child.next_event(Duration::from_millis(800)).is_none());
+    child.send(Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 30_000 }).expect("fenêtre 1");
+    child.send(Message::SubtitleWindow { epoch: 1, from_ms: 30_000, to_ms: 60_000 }).expect("fenêtre 2");
+    expect_message(&mut child, Kind::SubtitleImage);
+    expect_message(&mut child, Kind::SubtitleImageData);
+    expect_message(&mut child, Kind::SubtitleWindowDone);
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::SubtitleWindowTimeout);
+    assert!(process_gone(pid));
 }

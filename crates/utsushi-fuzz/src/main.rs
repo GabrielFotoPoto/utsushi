@@ -34,6 +34,10 @@ mod cli {
         println!("graine {} ; {:?} par cible", config.seed, config.time_per_target);
         let mut failed = false;
         for target in targets::ALL.iter().filter(|t| only.as_deref().is_none_or(|name| name == t.name)) {
+            if target.skeleton {
+                println!("{:<12} squelette, ignore", target.name);
+                continue;
+            }
             let report = fuzz(target, &config);
             match report.failure {
                 None => println!("{:<12} {:>9} entrées, aucun défaut", report.target, report.iterations),
@@ -73,5 +77,22 @@ mod cli {
             }
         }
         Some((config, only))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use super::run;
+
+        #[test]
+        fn given_cible_squelette_en_cli_when_lancee_then_retourne_0_sans_attendre() {
+            for skeleton in ["webvtt", "ass", "tx3g", "pgs", "vobsub"] {
+                let started = Instant::now();
+                let code = run(["--only", skeleton, "--seconds", "5"].into_iter().map(str::to_owned));
+                assert_eq!(code, 0, "squelette {skeleton}");
+                assert!(started.elapsed() < Duration::from_secs(1), "squelette {skeleton} trop lent");
+            }
+        }
     }
 }
