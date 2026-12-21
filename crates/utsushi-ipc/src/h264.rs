@@ -124,6 +124,98 @@ pub fn sps_format(nal: &[u8]) -> Result<SpsFormat, MalformedSps> {
     Ok(SpsFormat { chroma_format_idc, bit_depth_luma, bit_depth_chroma })
 }
 
+/// Ce qu'il faut savoir du SPS pour lire le compteur d'ordre d'affichage d'une image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureOrder {
+    frame_num_bits: u32,
+    /// `None` : l'ordre n'est pas écrit dans les images (types 1 et 2).
+    lsb_bits: Option<u32>,
+    separate_planes: bool,
+    frames_only: bool,
+}
+
+impl PictureOrder {
+    /// Le compteur repart de 0 après cette valeur.
+    pub fn lsb_range(&self) -> i64 {
+        1 << self.lsb_bits.unwrap_or(0)
+    }
+}
+
+/// Lit dans un SPS (unité NAL complète) comment l'ordre d'affichage est codé.
+pub fn picture_order(nal: &[u8]) -> Result<PictureOrder, MalformedSps> {
+    sps_format(nal)?;
+    let rbsp = unescape(nal.get(1..).ok_or(MalformedSps)?);
+    let mut bits = BitReader { data: &rbsp, pos: 0 };
+    let profile_idc = bits.u(8)?;
+    bits.u(16)?;
+    bits.ue()?;
+    let mut separate_planes = false;
+    if has_chroma_info(profile_idc) {
+        let chroma = bits.ue()?;
+        separate_planes = chroma == 3 && bits.u(1)? == 1;
+        bits.ue()?;
+        bits.ue()?;
+        bits.u(1)?; // qpprime_y_zero_transform_bypass_flag
+        if bits.u(1)? == 1 {
+            for list in 0..if chroma == 3 { 12 } else { 8 } {
+                if bits.u(1)? == 1 {
+                    skip_scaling_list(&mut bits, if list < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    let field_bits = |minus4: u32| if minus4 <= 12 { Ok(minus4 + 4) } else { Err(MalformedSps) };
+    let frame_num_bits = field_bits(bits.ue()?)?;
+    if bits.ue()? != 0 {
+        return Ok(PictureOrder { frame_num_bits, lsb_bits: None, separate_planes, frames_only: true });
+    }
+    let lsb_bits = Some(field_bits(bits.ue()?)?);
+    bits.ue()?; // max_num_ref_frames
+    bits.u(1)?; // gaps_in_frame_num_value_allowed_flag
+    bits.ue()?; // largeur
+    bits.ue()?; // hauteur
+    let frames_only = bits.u(1)? == 1;
+    Ok(PictureOrder { frame_num_bits, lsb_bits, separate_planes, frames_only })
+}
+
+fn skip_scaling_list(bits: &mut BitReader<'_>, size: u32) -> Result<(), MalformedSps> {
+    let (mut last, mut next) = (8i64, 8i64);
+    for _ in 0..size {
+        if next != 0 {
+            let code = i64::from(bits.ue()?);
+            let delta = if code % 2 == 0 { -(code / 2) } else { code / 2 + 1 };
+            next = (last + delta).rem_euclid(256);
+        }
+        if next != 0 {
+            last = next;
+        }
+    }
+    Ok(())
+}
+
+/// `pic_order_cnt_lsb` d'une tranche (unité NAL de type 1 ou 5), ou `None` si le flux ne l'écrit pas.
+pub fn slice_order_lsb(nal: &[u8], order: &PictureOrder) -> Result<Option<u32>, MalformedSps> {
+    let Some(lsb_bits) = order.lsb_bits else { return Ok(None) };
+    let header = *nal.first().ok_or(MalformedSps)?;
+    // L'en-tête lu ici tient dans ses premiers octets, échappements compris.
+    let rbsp = unescape(nal.get(1..nal.len().min(64)).ok_or(MalformedSps)?);
+    let mut bits = BitReader { data: &rbsp, pos: 0 };
+    bits.ue()?; // first_mb_in_slice
+    bits.ue()?; // slice_type
+    bits.ue()?; // pic_parameter_set_id
+    if order.separate_planes {
+        bits.u(2)?;
+    }
+    bits.u(order.frame_num_bits)?;
+    if !order.frames_only && bits.u(1)? == 1 {
+        bits.u(1)?; // bottom_field_flag
+    }
+    if header & 0x1F == 5 {
+        bits.ue()?; // idr_pic_id
+    }
+    bits.u(lsb_bits).map(Some)
+}
+
 fn has_chroma_info(profile_idc: u32) -> bool {
     matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135)
 }
@@ -331,5 +423,52 @@ mod tests {
         short[first_end] = 0xFF;
         short[first_end + 1] = 0xFF;
         assert_eq!(avcc_sps_formats(&short), Err(MalformedSps));
+    }
+
+    fn order_sps(profile: u32, scaling: bool, poc_type: u32, frames_only: u32) -> Vec<u8> {
+        let mut bits = Bits::default().u(profile, 8).u(0, 8).u(40, 8).ue(0);
+        if has_chroma_info(profile) {
+            bits = bits.ue(1).ue(0).ue(0).u(0, 1).u(u32::from(scaling), 1);
+            if scaling {
+                // Première liste : un pas de -8 (code 16) la termine. Les sept autres sont absentes.
+                bits = bits.u(1, 1).ue(16).u(0, 7);
+            }
+        }
+        bits = bits.ue(1).ue(poc_type);
+        if poc_type == 0 {
+            bits = bits.ue(2);
+        }
+        let mut nal = vec![0x67];
+        nal.extend(bits.ue(3).u(0, 1).ue(39).ue(22).u(frames_only, 1).bytes());
+        nal
+    }
+
+    #[test]
+    fn picture_order_is_read_with_and_without_scaling_lists() {
+        let expected = PictureOrder { frame_num_bits: 5, lsb_bits: Some(6), separate_planes: false, frames_only: true };
+        for (profile, scaling) in [(66, false), (100, false), (100, true)] {
+            assert_eq!(picture_order(&order_sps(profile, scaling, 0, 1)), Ok(expected), "{profile} {scaling}");
+        }
+        assert_eq!(expected.lsb_range(), 64);
+        assert_eq!(picture_order(&order_sps(66, false, 2, 1)).map(|order| order.lsb_bits), Ok(None));
+        let sps = order_sps(100, true, 0, 1);
+        for len in 0..sps.len() - 1 {
+            assert!(picture_order(&sps[..len]).is_err(), "{len} octets");
+        }
+    }
+
+    #[test]
+    fn slice_order_is_read_for_every_kind_of_slice() {
+        let slice = |header: u8, bits: Bits| [&[header][..], &bits.bytes()].concat();
+        let start = || Bits::default().ue(0).ue(7).ue(0).u(9, 5);
+        let frames = picture_order(&order_sps(66, false, 0, 1)).unwrap();
+        assert_eq!(slice_order_lsb(&slice(0x41, start().u(42, 6)), &frames), Ok(Some(42)));
+        assert_eq!(slice_order_lsb(&slice(0x65, start().ue(3).u(42, 6)), &frames), Ok(Some(42)));
+        let fields = picture_order(&order_sps(66, false, 0, 0)).unwrap();
+        assert_eq!(slice_order_lsb(&slice(0x41, start().u(0, 1).u(42, 6)), &fields), Ok(Some(42)));
+        assert_eq!(slice_order_lsb(&slice(0x41, start().u(3, 2).u(42, 6)), &fields), Ok(Some(42)));
+        let unwritten = picture_order(&order_sps(66, false, 2, 1)).unwrap();
+        assert_eq!(slice_order_lsb(&[0x41], &unwritten), Ok(None));
+        assert!(slice_order_lsb(&[], &frames).is_err() && slice_order_lsb(&[0x41], &frames).is_err());
     }
 }

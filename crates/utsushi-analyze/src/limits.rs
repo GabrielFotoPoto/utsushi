@@ -60,4 +60,14 @@ pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
 /// Nombre maximal d'éléments EBML sautés entre deux paquets vidéo lors de la lecture MKV.
 pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;
 
+/// Nombre maximal d'images d'un MP4 ou d'un AVI lu par paquets (sous-lot M.5) : plus de 4 h à 60 images par seconde.
+/// [`MAX_INDEX_ENTRIES`], gardée pour MOV, refuserait un film de 70 min à 24 images par seconde.
+pub const MAX_LONG_INDEX_ENTRIES: u32 = 1_000_000;
+
+/// Taille maximale de `moov` et de `stbl` d'un MP4 lu par paquets : celle que la sonde accepte.
+pub const MAX_LONG_MOOV_BYTES: u64 = MAX_MOOV_SIZE;
+
+/// Nombre maximal de blocs AVI examinés à l'ouverture : les images et les blocs de son entrelacés.
+pub const MAX_AVI_CHUNKS: u32 = 4_000_000;
+
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.
