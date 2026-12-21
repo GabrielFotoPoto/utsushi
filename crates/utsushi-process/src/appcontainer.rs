@@ -429,13 +429,36 @@ mod tests {
         let _ = std::fs::remove_file(&allowed_file);
         assert_eq!(verdict_ok, Ok(DaclVerdict::Allowed), "CD15 : acces autorise attendu");
 
-        // Cas 3 : impossible de calculer (ACL malformee -> GetEffectiveRightsFromAclW echoue avec ERROR_INVALID_ACL).
-        let bad_acl = ACL { AclRevision: 99, Sbz1: 0, AclSize: 8, AceCount: 1, Sbz2: 0 };
-        let err = evaluate_dacl_for_sids(&raw const bad_acl, sid.raw())
+        // Cas 3 : impossible de calculer (tampon ACL complet de 32 octets contenant 1 ACE avec un SID
+        // de revision invalide = 99, 1 sous-autorite -> 12 octets, aucune lecture hors tampon).
+        #[repr(C)]
+        struct MalformedAcl {
+            header: ACL,
+            ace_type: u8,
+            ace_flags: u8,
+            ace_size: u16,
+            mask: u32,
+            sid: [u8; 16],
+        }
+        let mut sid_bytes = [0u8; 16];
+        sid_bytes[0] = 99; // Revision != SID_REVISION (1)
+        sid_bytes[1] = 1; // SubAuthorityCount = 1 (12 octets <= 16)
+        let bad_acl = MalformedAcl {
+            header: ACL { AclRevision: 2, Sbz1: 0, AclSize: size_of::<MalformedAcl>() as u16, AceCount: 1, Sbz2: 0 },
+            ace_type: 0, // ACCESS_ALLOWED_ACE_TYPE
+            ace_flags: 0,
+            ace_size: (size_of::<MalformedAcl>() - size_of::<ACL>()) as u16,
+            mask: 0,
+            sid: sid_bytes,
+        };
+        let err = evaluate_dacl_for_sids(&raw const bad_acl.header, sid.raw())
             .expect_err("CD11 : une erreur de calcul DACL ne doit jamais produire un faux refus");
-        assert!(
-            matches!(err, SpawnError::ExecutableAccessCheckFailed { code: Some(_) }),
-            "CD11 : ExecutableAccessCheckFailed attendu, recu {err:?}"
+        assert_eq!(
+            err,
+            SpawnError::ExecutableAccessCheckFailed {
+                code: Some(windows::Win32::Foundation::ERROR_INVALID_SID.0 as i32),
+            },
+            "CD11 : ExecutableAccessCheckFailed(ERROR_INVALID_SID) attendu, recu {err:?}"
         );
         assert_ne!(err, SpawnError::ExecutableUnreadableByAppContainer);
     }
