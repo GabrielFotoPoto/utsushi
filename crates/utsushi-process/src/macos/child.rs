@@ -421,11 +421,13 @@ impl Child {
     fn kill(&mut self) {
         self.session.close();
         self.held.fill(None);
+        // Les images encore dans la file du port retiendraient leur mémoire jusqu'à la destruction de `self`.
+        self.images = None;
         // Une erreur dit seulement que sa fin n'est pas connue : le fils est mort.
         let _ = self.process.stop();
     }
 
-    fn check_running(&self) -> Result<(), SendError> {
+    pub(super) fn check_running(&self) -> Result<(), SendError> {
         match &self.failure {
             Some(failure) => Err(SendError::Dead(failure.clone())),
             None if self.stopped => Err(SendError::Dead(Failure::Lost)),

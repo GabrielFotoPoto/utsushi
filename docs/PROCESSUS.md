@@ -138,7 +138,7 @@ flowchart LR
 1. Avant de lancer un fils de décodage, le principal enregistre un nom de rendez-vous aléatoire (128 bits) et le lui donne par le canal du lancement.
 2. Le fils s'y présente **avant de se confiner** : son profil lui interdit ensuite de chercher un service. Rien ne vient encore du média.
 3. Une fois le confinement prouvé, le principal lui envoie un port privé et retire le nom. L'émetteur de chaque message est identifié par le jeton d'audit du noyau, pas par ce qu'il déclare.
-4. Le fils envoie chaque IOSurface **avant** son `FrameReady`, avec le même `fence_val`. Il n'y a pas de fence GPU : il n'annonce une image qu'une fois décodée.
+4. Le fils envoie chaque IOSurface **avant** son `FrameReady`, avec le même `fence_val`. Il n'y a pas de fence GPU : il n'annonce une image qu'une fois décodée. Le principal appelle quand même `Child::fence_signaled` dès qu'il a pris l'image, sinon le délai de 2 s tue le fils.
 5. Le principal compare l'objet du système au `PoolInit` (format, dimensions, plans, longueur des lignes, taille, positions), sans croire l'annonce. Une surface absente, d'un autre numéro ou hors contrat tue le fils (`Failure::Ipc(InvalidField("surface..."))`, CM13).
 6. `Child::image` rend l'image d'un emplacement jusqu'à son `FrameRelease` ou au prochain `Seek`.
 

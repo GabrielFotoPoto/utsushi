@@ -64,9 +64,10 @@ impl DemuxChild {
 
     /// Déplace la lecture, une fois la sonde reçue, sous une époque strictement supérieure.
     pub fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        self.child.check_running()?;
         let state = self.child.session().state();
         // Pour la session, l'analyse finit avec la sonde ; ce fils continue, sans rien répondre d'autre qu'une erreur.
-        if self.child.is_running() && state != State::Done {
+        if state != State::Done {
             return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::Seek, state }));
         }
         if epoch <= self.epoch {
