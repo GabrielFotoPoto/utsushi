@@ -193,6 +193,24 @@ mod scenario {
             self.check_playlist().await;
             self.check_fullscreen().await;
             self.check_truncated_file().await;
+            self.check_slow_opening().await;
+        }
+
+        /// Un fichier encore en cours d'ouverture se ferme, et cède la place à une demande refusée.
+        async fn check_slow_opening(&self) {
+            let film = folder().join("DEMO-1.mov");
+            self.app.open_path(film.clone());
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            pause(700).await;
+            assert_eq!(*self.app.model().screen(), Screen::Empty, "le film fermé ne revient pas");
+
+            let empty = folder().join("DEMO-vide");
+            std::fs::create_dir(&empty).expect("dossier vide");
+            self.app.open_path(film);
+            self.app.open_path(empty);
+            assert!(self.app.model().error().is_some());
+            pause(700).await;
+            assert!(self.app.model().error().is_some(), "le film précédent ne chasse pas l'erreur");
         }
 
         /// CM15 : « À propos », « Préférences » et « Quitter » sont là, et chaque menu a un nom.
@@ -221,6 +239,10 @@ mod scenario {
         }
 
         async fn check_playback(&self) {
+            // ⌃ appartient au système : la touche seule n'agit pas.
+            self.press("⌃␣");
+            pause(200).await;
+            assert!(self.app.model().is_playing());
             self.expect("␣", |model| !model.is_playing()).await;
             let paused_at = self.app.model().position_us();
             self.expect("⌘→", |model| model.position_us() > paused_at).await;

@@ -108,7 +108,7 @@ pub enum Event {
     /// Heure de l'image montrée.
     Position { us: i64, serial: u32 },
     /// La dernière image a été montrée.
-    Ended,
+    Ended { serial: u32 },
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
 }
@@ -679,7 +679,7 @@ impl Play {
             if let Some(started) = self.announcement.take() {
                 sink(Event::Started(Started { serial, ..started }));
             }
-            sink(Event::Ended);
+            sink(Event::Ended { serial });
         }
         Ok(())
     }

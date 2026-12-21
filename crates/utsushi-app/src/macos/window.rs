@@ -34,6 +34,8 @@ pub fn view_of(window: &slint::Window) -> Option<Retained<NSView>> {
 struct Wanted {
     frame: NSRect,
     is_visible: bool,
+    /// Le clavier demandé avant que la fenêtre système n'existe.
+    wants_focus: bool,
 }
 
 /// Une fenêtre Slint sans cadre, attachée à la fenêtre du lecteur. Cachée, elle n'est pas détruite.
@@ -60,7 +62,7 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
         component.window().set_size(LogicalSize::new(frame.size.width as f32, frame.size.height as f32));
         component.window().set_position(from_top_left(frame, MainThreadMarker::from(&*window)));
         component.show()?;
-        let wanted = Rc::new(Cell::new(Wanted { frame, is_visible: true }));
+        let wanted = Rc::new(Cell::new(Wanted { frame, is_visible: true, wants_focus: takes_focus }));
         let child = ChildWindow { component, parent: window, wanted, takes_focus };
         child.settle();
         Ok(child)
@@ -85,10 +87,13 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
 
     pub fn show(&self, frame: NSRect) {
         let was_visible = self.is_visible();
-        self.wanted.set(Wanted { frame, is_visible: true });
+        self.wanted.set(Wanted { frame, is_visible: true, wants_focus: self.takes_focus });
         if was_visible {
             if let Some(window) = view_of(self.component.window()).and_then(|view| view.window()) {
                 window.setFrame_display(frame, true);
+                if self.takes_focus {
+                    window.makeKeyWindow();
+                }
             }
         } else {
             self.settle();
@@ -98,7 +103,7 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
     pub fn hide(&self) {
         let wanted = self.wanted.get();
         if wanted.is_visible {
-            self.wanted.set(Wanted { is_visible: false, ..wanted });
+            self.wanted.set(Wanted { is_visible: false, wants_focus: false, ..wanted });
             self.settle();
         }
     }
@@ -108,11 +113,12 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
         if let Some(window) = view_of(self.component.window()).and_then(|view| view.window()) {
             window.makeKeyWindow();
         }
+        self.wanted.set(Wanted { wants_focus: true, ..self.wanted.get() });
     }
 
     fn settle(&self) {
         let (component, parent) = (self.component.as_weak(), self.parent.clone());
-        settle(component, parent, self.wanted.clone(), self.takes_focus, 0);
+        settle(component, parent, self.wanted.clone(), 0);
     }
 }
 
@@ -127,17 +133,16 @@ fn settle<C: ComponentHandle + 'static>(
     component: slint::Weak<C>,
     parent: Retained<NSWindow>,
     wanted: Rc<Cell<Wanted>>,
-    takes_focus: bool,
     tries: u32,
 ) {
     let Some(handle) = component.upgrade() else { return };
     let Some(window) = view_of(handle.window()).and_then(|view| view.window()) else {
         if tries < MAX_TRIES {
-            Timer::single_shot(RETRY, move || settle(component, parent, wanted, takes_focus, tries + 1));
+            Timer::single_shot(RETRY, move || settle(component, parent, wanted, tries + 1));
         }
         return;
     };
-    let Wanted { frame, is_visible } = wanted.get();
+    let Wanted { frame, is_visible, wants_focus } = wanted.get();
     if is_visible {
         window.setFrame_display(frame, true);
         // Attachée ici et non à sa création : winit la rendrait visible avant que l'accessibilité ne soit prête.
@@ -147,7 +152,7 @@ fn settle<C: ComponentHandle + 'static>(
             unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
         }
         // winit donne le clavier à toute fenêtre qu'il montre.
-        if takes_focus { window.makeKeyWindow() } else { parent.makeKeyWindow() }
+        if wants_focus { window.makeKeyWindow() } else { parent.makeKeyWindow() }
     } else {
         let had_focus = window.isKeyWindow();
         parent.removeChildWindow(&window);

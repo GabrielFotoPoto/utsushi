@@ -438,6 +438,10 @@ impl App {
 
     fn on_key(&self, text: &str, modifiers: Modifiers, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
+        // Slint ne dit rien de ⌃, qui appartient au système.
+        if self.is_control_held.get() {
+            return false;
+        }
         let Some(input) = input_from_slint_on_macos(text, modifiers) else { return false };
         {
             let mut model = self.model.borrow_mut();
@@ -486,6 +490,8 @@ impl App {
             }
         };
         match closing {
+            // Pas encore de vidéo : le modèle n'aurait rien à fermer.
+            Some(ActionId::CloseFile) if !self.model.borrow().has_video() => self.close_file(),
             Some(action) => self.change(|model| model.perform(action)),
             None => self.quit(),
         }
@@ -589,6 +595,9 @@ impl App {
     // --- Fichiers -------------------------------------------------------------------------------------------------
 
     fn pick(&self, kind: Pick) {
+        if self.window.attachedSheet().is_some() {
+            return;
+        }
         let prompt = self.main.global::<Texts>().get_open();
         system::pick(&self.window, kind, &prompt, self.callback(|app, path| app.open_path(path)));
     }
@@ -622,7 +631,7 @@ impl App {
                     self.main.set_folder_notice_ignored(ignored);
                 } else {
                     self.main.set_error_ignored_count(ignored);
-                    self.change(|model| model.failed(UserError::new(error.kind())));
+                    self.refuse(error.kind());
                 }
             }
         }
@@ -640,7 +649,7 @@ impl App {
         self.main.set_error_ignored_count(0);
         // Même contrôle que la ligne de commande (C42).
         let Ok(path) = checked_path(path.into_os_string()) else {
-            return self.change(|model| model.failed(UserError::new(ErrorKind::OpenFailed)));
+            return self.refuse(ErrorKind::OpenFailed);
         };
         let effects = self.model.borrow_mut().opening();
         let serial = self.model.borrow().seek_serial();
@@ -752,7 +761,9 @@ impl App {
                     self.show_osd(message);
                 }
             }
-            Event::Ended => self.change(Model::ended),
+            // Un saut ou un autre fichier demandé entre-temps : ce n'est plus la fin.
+            Event::Ended { serial } if serial < self.model.borrow().seek_serial() => {}
+            Event::Ended { .. } => self.change(Model::ended),
             Event::Failed { error, serial } => {
                 if self.is_current(serial) {
                     self.on_failed(error);
@@ -782,6 +793,14 @@ impl App {
             self.change(|model| model.perform(ActionId::ToggleFullscreen));
         }
         self.follow_fullscreen();
+    }
+
+    /// Une demande refusée avant d'atteindre le moteur : le fichier qu'il ouvrait encore ne doit pas la recouvrir.
+    fn refuse(&self, kind: ErrorKind) {
+        self.send(EngineCommand::Close);
+        self.forget_file();
+        self.wants_fullscreen.set(false);
+        self.change(|model| model.failed(UserError::new(kind)));
     }
 
     fn on_failed(&self, error: UserError) {
@@ -1012,7 +1031,8 @@ impl App {
         }
         let frame = centered(self.window.frame(), SHORTCUTS_SIZE);
         if let Some(panel) = self.shortcuts.borrow().as_ref() {
-            return panel.show(frame);
+            panel.show(frame);
+            return panel.component().invoke_take_focus();
         }
         let Ok(panel) = ChildWindow::create(self.main.window(), frame, true, ShortcutsWindow::new) else {
             self.model.borrow_mut().close_shortcuts();
@@ -1212,6 +1232,7 @@ impl App {
             | ActionId::ToggleAlwaysOnTop => true,
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
+            ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
             ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
             _ => has_file,
         };

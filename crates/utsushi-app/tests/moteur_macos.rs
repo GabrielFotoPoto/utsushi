@@ -148,7 +148,7 @@ fn un_film_se_lit_a_sa_vitesse_jusqu_a_la_fin_puis_se_relit() {
     // La fin, puis un retour au début sans rouvrir le fichier.
     player.seek(FILM_US - 400_000);
     let events = player.during(Duration::from_millis(1_500));
-    assert_eq!(events.last(), Some(&Event::Ended), "{events:?}");
+    assert_eq!(events.last(), Some(&Event::Ended { serial: player.serial }), "{events:?}");
     player.seek(0);
     assert_eq!(image(player.position()), 0);
 
