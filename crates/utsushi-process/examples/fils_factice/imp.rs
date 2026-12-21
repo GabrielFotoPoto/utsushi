@@ -180,6 +180,11 @@ pub(crate) fn main() {
     match options.mode.as_str() {
         "crash" => std::process::exit(7),
         "report-error" => send(&mut output, Message::Error { code: ErrorCode::CorruptMedia }),
+        "report-error-after-pool" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            send(&mut output, Message::Error { code: ErrorCode::CorruptMedia });
+            std::process::exit(0);
+        }
         "no-pool" => park(),
         "read-file" => {
             read_file(file_handle, &mut input, &mut report);
