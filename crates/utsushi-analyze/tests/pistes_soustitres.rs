@@ -1,4 +1,4 @@
-//! Sonde des pistes de sous-titres (lot T.2a, protocole v6) : drapeaux `forced` et `hearing_impaired` lus dans les
+//! Sonde des pistes de sous-titres (lot T.2a, protocole v7) : drapeaux `forced` et `hearing_impaired` lus dans les
 //! `TrackEntry` MKV (`FlagForced` 0x55AA, `FlagHearingImpaired` 0x55AB). Un drapeau douteux vaut sa valeur par défaut
 //! (faux) sans jamais refuser le fichier. Fichiers fabriqués par du code (aucun média réel, noms `ZZ-TEST`).
 
