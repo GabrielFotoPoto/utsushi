@@ -21,8 +21,10 @@ use utsushi_analyze::corpus_mkv::{
 use utsushi_analyze::corpus_mov::{SynthMovSpec, build_synth_mov};
 use utsushi_analyze::demux_stream::{DemuxStreamConfig, serve_demux_stream};
 use utsushi_ipc::{Codec, ErrorCode, Message, PixelFormat, PoolInit, Role, SeekMode, write_message};
-use utsushi_media::macos::synth::{Clip, Recipe, number};
+use utsushi_media::macos::synth::{BANDS, BRIGHT, CHROMA, Clip, DARK, Recipe, number};
 use utsushi_process::{Child, ChildRole, ChildSpec, Event, Failure, Launcher, Timeouts, packet_link};
+use utsushi_render::matrix::yuv_to_rgb;
+use utsushi_render::{Capture, Matrix, Renderer, RendererConfig};
 
 const LIMIT: Duration = Duration::from_secs(15);
 const FRAME_US: i64 = 40_000;
@@ -364,6 +366,49 @@ impl Film {
     fn play(mut self) -> Vec<(i64, u32)> {
         self.pool();
         self.rest()
+    }
+}
+
+/// Le numéro lu dans une image affichée, si ses couleurs sont celles du motif.
+fn displayed_number(capture: &Capture, matrix: Matrix) -> Option<u32> {
+    let rgb = |luma| yuv_to_rgb(matrix, false, [luma, CHROMA.0, CHROMA.1]);
+    let (bright, dark) = (rgb(BRIGHT), rgb(DARK));
+    let bands = BANDS as u32;
+    (0..bands).try_fold(0, |number, band| {
+        let pixel = capture.rgb((2 * band + 1) * capture.width / (2 * bands), capture.height / 2);
+        let is = |color: [u8; 3]| pixel.iter().zip(color).all(|(value, expected)| value.abs_diff(expected) <= 16);
+        (is(bright) || is(dark)).then(|| number << 1 | u32::from(is(bright)))
+    })
+}
+
+/// CM12 et CM14 : du fichier à l'écran, avec le vrai décodeur confiné. Le rendu ne libère que ce qu'il ne montre plus, et
+/// le décodeur continue avec ses cinq surfaces.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn un_film_decode_sous_confinement_s_affiche_avec_ses_couleurs() {
+    let main10 = Recipe { codec: Codec::Hevc, format: PixelFormat::P010, ..FILM };
+    for recipe in [FILM, main10] {
+        let mut film = Film::open(mov(&recipe, &recipe.encode()), 0);
+        let mut renderer = Renderer::new(RendererConfig::default(), None).expect("GPU");
+        let matrix = renderer.import_pool(&film.pool()).expect("pool").matrix.matrix;
+        for (epoch, first) in [(1, 0), (2, 31)] {
+            if epoch > 1 {
+                renderer.quiesce_for_seek().expect("saut");
+                film.seek(epoch, SeekMode::Precise, i64::from(first) * FRAME_US);
+            }
+            let mut shown = Vec::new();
+            while let Event::Message(Message::FrameReady { slot, fence_val, .. }) =
+                film.child.next_event(LIMIT).expect("aucun événement")
+            {
+                renderer.show(slot, fence_val, film.child.image(slot).expect("image")).expect("affichage");
+                shown.push(displayed_number(&renderer.capture().expect("relecture"), matrix));
+                for release in renderer.take_releasable().expect("libérations") {
+                    let (slot, fence_val) = (release.slot, release.fence_val);
+                    film.child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("libération");
+                }
+            }
+            assert_eq!(shown, (first..recipe.count).map(Some).collect::<Vec<_>>(), "{:?}", recipe.codec);
+        }
     }
 }
 

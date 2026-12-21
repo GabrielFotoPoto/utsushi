@@ -1,0 +1,96 @@
+//! `NSView` fille qui porte la vidéo, équivalent de la fenêtre fille de Windows : posée au-dessus de l'interface, elle
+//! laisse passer les clics. Elle appartient au fil principal ; le fil de rendu ne reçoit que sa couche Metal.
+#![allow(unsafe_code)]
+
+use objc2::rc::Retained;
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CALayer, CAMetalLayer};
+
+use crate::geometry::PhysicalRect;
+
+define_class!(
+    // SAFETY : `NSView` n'impose rien à ses sous-classes, et `MetalView` n'a pas de `Drop`.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<CAMetalLayer>]
+    struct MetalView;
+
+    // SAFETY : signatures d'`NSView`.
+    impl MetalView {
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            Retained::into_super(self.ivars().clone())
+        }
+
+        /// Jamais touchée : la souris va à l'interface, dessous.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+
+    // SAFETY : `NSObjectProtocol` n'impose rien.
+    unsafe impl NSObjectProtocol for MetalView {}
+);
+
+/// La vue de la vidéo dans la fenêtre du lecteur. Retirée de la fenêtre quand elle est libérée.
+pub struct VideoView(Retained<MetalView>);
+
+impl VideoView {
+    /// Pose la vue au-dessus des autres vues de `parent`, vide jusqu'au premier [`VideoView::place`].
+    pub fn create(parent: &NSView) -> VideoView {
+        let view = MetalView::alloc(parent.mtm()).set_ivars(CAMetalLayer::new());
+        let empty = NSRect::new(NSPoint::ZERO, NSSize::ZERO);
+        // SAFETY : initialisation désignée d'`NSView`.
+        let view: Retained<MetalView> = unsafe { msg_send![super(view), initWithFrame: empty] };
+        view.setWantsLayer(true);
+        // Le contenu ne vient que du rendu.
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+        parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
+        VideoView(view)
+    }
+
+    /// Place la vue sur la zone de la vidéo, en pixels physiques depuis le coin haut gauche de la vue parente.
+    pub fn place(&self, rect: PhysicalRect) {
+        // SAFETY : la vue parente, si elle existe encore, est vivante pendant l'appel.
+        let Some(parent) = (unsafe { self.0.superview() }) else { return };
+        let scale = self.0.window().map_or(1.0, |window| window.backingScaleFactor());
+        let points = |pixels: f64| pixels / scale;
+        let size = NSSize::new(points(rect.width.into()), points(rect.height.into()));
+        let (x, top) = (points(rect.x.into()), points(rect.y.into()));
+        let y = if parent.isFlipped() { top } else { parent.bounds().size.height - top - size.height };
+        self.0.ivars().setContentsScale(scale);
+        self.0.setFrame(NSRect::new(NSPoint::new(x, y), size));
+    }
+
+    /// Cible à confier au rendu, avec la taille donnée à [`VideoView::place`].
+    pub fn target(&self, width: u32, height: u32) -> WindowTarget {
+        WindowTarget { layer: self.0.ivars().clone(), width, height }
+    }
+}
+
+impl Drop for VideoView {
+    fn drop(&mut self) {
+        self.0.removeFromSuperview();
+    }
+}
+
+/// Couche Metal sur laquelle présenter, et sa taille en pixels physiques. Elle garde la couche vivante, même après la
+/// fermeture de la fenêtre.
+pub struct WindowTarget {
+    layer: Retained<CAMetalLayer>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+// SAFETY : `CAMetalLayer` s'utilise hors du fil principal (documentation d'Apple) et son compte de références est
+// atomique ; le fil de rendu ne s'en sert que par wgpu.
+unsafe impl Send for WindowTarget {}
+
+impl WindowTarget {
+    pub(super) fn layer_ptr(&self) -> *mut std::ffi::c_void {
+        Retained::as_ptr(&self.layer).cast_mut().cast()
+    }
+}

@@ -212,7 +212,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-analyze` | processus d'analyse confiné `utsushi-analyze-child` : sonde bornée, démultiplexage, analyse SRT et boucle IPC |
 | `utsushi-media` | processus de décodage vidéo confiné `utsushi-decode` (Media Foundation, NV12 et P010) |
 | `utsushi-audio` | processus de décodage audio confiné `utsushi-audio` (Symphonia, MFT AAC, `oxideav-ac3`, downmix BS.775) |
-| `utsushi-render` | rendu GPU `wgpu`, synchronisation sur horloge audio maître, surface dédiée |
+| `utsushi-render` | rendu GPU `wgpu` (DX12 sous Windows, Metal sur macOS), synchronisation sur horloge audio maître, surface dédiée |
 | `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes Sumi Prune, traductions `@tr`/`.po` FR et EN, clavier |
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture, liste de lecture, instance unique |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture HMAC, fichiers récents, journal borné ([documentation](docs/DONNEES-LOCALES.md)) |

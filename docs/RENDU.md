@@ -59,3 +59,25 @@ Voir `spikes/c37-fenetre-possedee/README.md` et, pour le choix du moteur (mesure
 - Le GPU intégré (Radeon) : les tests ont tourné sur la RTX 5070 Ti seule.
 - Mode HDR, plage complète en vrai, 10 bits, rognage de 1088 à 1080 lignes (C6 : l'annonce ne porte qu'une taille ; relève de 1.4 et du contrat), DPI à plusieurs écrans, perte réelle du GPU (TDR) : seule la destruction du périphérique est simulée.
 - Redimensionnement à la souris (fluidité), occlusion de la fenêtre (`Presented::Skipped`) : non essayés à la main.
+
+## macOS
+
+Sous-lot M.6 du [portage](LOT-MACOS.md). Code : `crates/utsushi-render/src/macos/`. `matrix`, `geometry`, `pacer`, `error` et le shader sont communs avec Windows ; l'API garde les mêmes noms et les mêmes règles, avec ces différences.
+
+| Sujet | Windows | macOS |
+|---|---|---|
+| Images | pool de textures ouvert à `import_pool` | une surface par image, donnée à `show` ; elle arrive déjà vérifiée par `utsushi-process` (`Image`, CM13) |
+| Fin d'écriture | fence attendue par `show` | le décodeur n'annonce que des images finies : rien à attendre |
+| Lecture par le GPU | texture partagée NV12 ou P010 | deux textures Metal sur la même mémoire, en lecture seule ; aucun pixel copié (CM12) |
+| Vue | fenêtre fille `STATIC` | `VideoView`, `NSView` portée par un `CAMetalLayer` ; les clics la traversent |
+| Remplacement du décodeur | l'ancien pool est gardé | l'image à l'écran porte sa surface, elle suffit |
+
+- **Fils d'exécution** : `VideoView` se crée, se place et se détruit sur le fil principal. Le fil de rendu ne reçoit que `WindowTarget`, qui garde la couche Metal vivante : l'ordre de destruction n'importe pas.
+- **Libération (CM14)** : une image n'est rendue au décodeur que remplacée à l'écran et lue en entier par le GPU. Après `quiesce_for_seek`, plus rien n'est lu ni rendu.
+- **Couleurs** : la sortie est annoncée en sRGB au système, qui l'adapte à l'écran.
+- **Fenêtre masquée** : `show` rend `Skipped` sans rien retenir ; l'appelant remontre l'image plus tard.
+- **`unsafe`** : `gpu.rs` (périphérique, import des plans) et `view.rs` (vue AppKit) seulement.
+
+**Tests** : `tests/gpu_macos.rs` (surfaces fabriquées, 8 essais) et, du fichier à l'image affichée avec le vrai fils confiné, `un_film_decode_sous_confinement_s_affiche_avec_ses_couleurs` dans `crates/utsushi-media/tests/decodage_macos.rs`. Ils exigent un GPU ou le décodeur matériel : ignorés par défaut, lancés par `scripts/verify.sh`. Fenêtre : `cargo run -p utsushi-render --example fenetre_nue -- 5`. Mesuré à 60 images par seconde en 720p, fenêtre redimensionnée chaque seconde : 257 images montrées, 5 jetées (une par redimensionnement), aucune fausse.
+
+**Non vérifié** : placement et couleurs à l'œil, ou au colorimètre ; clics à travers la vue ; écran sans Retina ou changement d'écran ; fenêtre masquée ; vraie perte du GPU ; débit en 4K dans une fenêtre. Quand le système n'a plus d'image à fournir pour la fenêtre, wgpu attend sans limite de durée : le fil de rendu pourrait alors rester bloqué.

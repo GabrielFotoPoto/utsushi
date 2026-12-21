@@ -55,10 +55,10 @@ pub struct Frame {
 }
 
 /// Bandes verticales, claires ou sombres : les bits du numéro, poids fort à gauche.
-const BANDS: usize = 8;
-const BRIGHT: u8 = 200;
-const DARK: u8 = 50;
-const CHROMA: (u8, u8) = (90, 170);
+pub const BANDS: usize = 8;
+pub const BRIGHT: u8 = 200;
+pub const DARK: u8 = 50;
+pub const CHROMA: (u8, u8) = (90, 170);
 
 impl Recipe {
     pub fn encode(&self) -> Clip {
