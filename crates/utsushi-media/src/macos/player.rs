@@ -76,7 +76,8 @@ pub(super) trait Decoder {
 /// Sert le principal jusqu'à son départ ou une faute, qu'il annonce lui-même.
 pub fn run(mut channel: FileChannel, input: impl Read + Send + 'static, output: impl Write) -> Exit {
     let Some(images) = channel.take_images() else { return Exit::PeerGone };
-    serve(VideoToolbox::new(images), input, output, |handle| {
+    // `move` : le canal est fermé dès la liaison reçue.
+    serve(VideoToolbox::new(images), input, output, move |handle| {
         if handle != FILE_FROM_CHANNEL {
             return Err(io::ErrorKind::InvalidInput.into());
         }

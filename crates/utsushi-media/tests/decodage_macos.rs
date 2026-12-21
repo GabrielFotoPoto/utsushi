@@ -240,6 +240,19 @@ fn le_fils_s_arrete_quand_le_demultiplexeur_part() {
     assert_eq!(child.next_event(LIMIT), Some(Event::Failed(Failure::Exited(0))));
 }
 
+/// CM3 : la liaison reçue, le fils n'a plus aucune socket.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn le_fils_ferme_le_canal_du_principal_une_fois_la_liaison_recue() {
+    let mut film = Film::open(mov(&FILM, &FILM.encode()), 0);
+    film.pool();
+    let lsof = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-n", "-P", "-a", "-U", "-p", &film.child.pid().to_string()])
+        .output()
+        .expect("lsof");
+    assert_eq!(String::from_utf8_lossy(&lsof.stdout), "");
+}
+
 #[test]
 fn un_argument_est_refuse() {
     let exe = env!("CARGO_BIN_EXE_utsushi-decode").into();
