@@ -26,7 +26,9 @@ fn check_pgs_cues(cues: &[ImageCue]) -> Result<(), String> {
     for cue in cues {
         cue.validate().map_err(|e| format!("invariant PGS viole : {e}"))?;
         for img in &cue.images {
-            total_indexed_bytes = total_indexed_bytes.saturating_add(img.pixels.len());
+            total_indexed_bytes = total_indexed_bytes
+                .saturating_add(img.pixels.len())
+                .saturating_add(img.palette.len().saturating_mul(4));
         }
     }
     if total_indexed_bytes > MAX_LIVE_INDEXED_BYTES {

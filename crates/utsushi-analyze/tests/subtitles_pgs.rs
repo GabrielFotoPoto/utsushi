@@ -704,9 +704,55 @@ fn given_beaucoup_d_objets_4_mpx_when_decodes_then_plafonne_a_32_mio_vivants() {
         );
     }
 
-    assert_eq!(dec.live_indexed_bytes(), 8 * 4_000_000);
+    assert_eq!(dec.live_indexed_bytes(), 8 * 4_000_000 + 256 * 4);
     assert_eq!(dec.budget_discarded_display_sets(), 4);
     assert_eq!(dec.discarded_display_sets(), 4);
+}
+
+#[test]
+fn given_450_cues_de_100_ko_when_videes_au_fil_de_l_eau_par_drain_cues_then_aucune_cue_perdue() {
+    // 450 cues de 500 x 200 = 100 000 octets chacune (~45 Mo > 32 Mio).
+    // En vidant regulierement via drain_cues(), le budget vivant reste bien sous 32 Mio et 0 cue est perdue.
+    let rle_100k = encode_rle_solid(500, 200, 1);
+    let mut dec = PgsDecoder::new();
+    let mut total_cues = 0usize;
+
+    let mut init = Vec::new();
+    init.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 1, 0x80, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    init.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(1, 235, 128, 128, 255)])));
+    init.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, 500, 200, &rle_100k)));
+    init.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000, &init).expect("init");
+
+    let mut reuse = Vec::new();
+    reuse.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 2, 0x00, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    reuse.extend_from_slice(&mkv_segment(SEG_END, &[]));
+
+    for i in 1u64..450 {
+        dec.push_mkv_block(1_000 + i * 100, &reuse).expect("cue valide");
+        assert!(dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES);
+        if i % 20 == 0 {
+            let drained = dec.drain_cues();
+            assert!(!drained.is_empty());
+            total_cues += drained.len();
+        }
+    }
+
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 3, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000 + 450 * 100, &clear).expect("clear");
+
+    assert_eq!(dec.budget_discarded_display_sets(), 0, "aucune cue ne doit etre perdue avec drain_cues()");
+    assert_eq!(dec.discarded_display_sets(), 0);
+    total_cues += dec.finish().len();
+    assert_eq!(total_cues, 450);
 }
 
 #[test]

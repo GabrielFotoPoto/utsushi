@@ -21,8 +21,10 @@ pub use super::image::{MAX_CUE_DURATION_MS, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE
 pub const MAX_PGS_BLOCK_BYTES: usize = 1024 * 1024;
 /// Volume maximal d'octets lus sur un flux / une fenetre PGS (64 Mio, section 4.3).
 pub const MAX_PGS_STREAM_BYTES: usize = 64 * 1024 * 1024;
-/// Budget cumule maximal d'octets de pixels indexes vivants (objets d'epoque + cues retenues, 32 Mio, section 4.3).
+/// Budget cumule maximal d'octets de pixels indexes et palettes vivants (epoque + cues retenues, 32 Mio, section 4.3).
 pub const MAX_LIVE_INDEXED_BYTES: usize = 32 * 1024 * 1024;
+const PALETTE_ENTRY_BYTES: usize = 4;
+const EPOCH_PALETTE_BYTES: usize = MAX_PALETTE_ENTRIES * PALETTE_ENTRY_BYTES;
 /// Dimension maximale (largeur ou hauteur) d'une image ou d'un canevas PGS (section 4.3).
 pub const MAX_IMAGE_DIM: u16 = 4_096;
 const _: () = assert!(MAX_IMAGE_DIM as u32 == MAX_IMAGE_DIM_U32);
@@ -186,6 +188,10 @@ impl EpochState {
         }
         self.objects_bytes = self.objects_bytes.saturating_add(new_len);
     }
+
+    fn live_bytes(&self) -> usize {
+        self.objects_bytes.saturating_add(self.palettes.len().saturating_mul(EPOCH_PALETTE_BYTES))
+    }
 }
 
 #[derive(Default)]
@@ -213,8 +219,11 @@ impl DisplaySetBuilder {
     }
 }
 
-fn cue_indexed_bytes(cue: &ImageCue) -> usize {
-    cue.images.iter().map(|img| img.pixels.len()).sum()
+fn cue_live_bytes(cue: &ImageCue) -> usize {
+    cue.images
+        .iter()
+        .map(|img| img.pixels.len().saturating_add(img.palette.len().saturating_mul(PALETTE_ENTRY_BYTES)))
+        .sum()
 }
 
 /// Decodeur PGS incremental par segments ou blocs d'ensemble d'affichage.
@@ -223,6 +232,7 @@ pub struct PgsDecoder {
     ds: DisplaySetBuilder,
     cues: Vec<ImageCue>,
     cues_indexed_bytes: usize,
+    emitted_cues: usize,
     open_cue: Option<ImageCue>,
     open_cue_indexed_bytes: usize,
     total_bytes_read: usize,
@@ -241,6 +251,7 @@ impl fmt::Debug for PgsDecoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PgsDecoder")
             .field("cues_len", &self.cues.len())
+            .field("emitted_cues", &self.emitted_cues)
             .field("has_open_cue", &self.open_cue.is_some())
             .field("live_indexed_bytes", &self.live_indexed_bytes())
             .field("total_bytes_read", &self.total_bytes_read)
@@ -260,6 +271,7 @@ impl PgsDecoder {
             ds: DisplaySetBuilder::default(),
             cues: Vec::new(),
             cues_indexed_bytes: 0,
+            emitted_cues: 0,
             open_cue: None,
             open_cue_indexed_bytes: 0,
             total_bytes_read: 0,
@@ -287,10 +299,20 @@ impl PgsDecoder {
         self.dropped_cues
     }
 
-    /// Nombre total d'octets de pixels indexes vivants (objets d'epoque + cues retenues).
+    /// Nombre total d'octets de pixels indexes et palettes actuellement vivants (epoque + cues retenues).
     #[must_use]
     pub fn live_indexed_bytes(&self) -> usize {
-        self.epoch.objects_bytes.saturating_add(self.cues_indexed_bytes).saturating_add(self.open_cue_indexed_bytes)
+        self.epoch.live_bytes().saturating_add(self.cues_indexed_bytes).saturating_add(self.open_cue_indexed_bytes)
+    }
+
+    /// Vide et renvoie les cues terminees deja accumulees, liberant leurs octets du budget vivant.
+    ///
+    /// La cue eventuellement encore ouverte (en attente de son instant de fin) reste dans le decodeur.
+    /// Le plafond cumule [`MAX_IMAGE_CUES`] reste applique sur l'ensemble du flux.
+    #[must_use]
+    pub fn drain_cues(&mut self) -> Vec<ImageCue> {
+        self.cues_indexed_bytes = 0;
+        std::mem::take(&mut self.cues)
     }
 
     /// Injecte un segment PGS brut (tel que contenu dans un bloc MKV `S_HDMV/PGS` ou un `.sup`).
@@ -406,7 +428,7 @@ impl PgsDecoder {
         Ok(())
     }
 
-    /// Termine le flux et renvoie les cues d'images produites.
+    /// Termine le flux et renvoie les cues d'images restantes (non encore videes par [`Self::drain_cues`]).
     #[must_use]
     pub fn finish(mut self) -> Vec<ImageCue> {
         if let Some(mut cue) = self.open_cue.take() {
@@ -414,9 +436,10 @@ impl PgsDecoder {
             self.open_cue_indexed_bytes = 0;
             let fallback_end = cue.start_ms.saturating_add(DEFAULT_OPEN_CUE_DURATION_MS).min(MAX_TIME_MS);
             if fallback_end > cue.start_ms {
-                if self.cues.len() < MAX_IMAGE_CUES {
+                if self.emitted_cues < MAX_IMAGE_CUES {
                     cue.end_ms = fallback_end;
                     self.cues.push(cue);
+                    self.emitted_cues = self.emitted_cues.saturating_add(1);
                     self.cues_indexed_bytes = self.cues_indexed_bytes.saturating_add(cue_bytes);
                 } else {
                     self.dropped_cues = self.dropped_cues.saturating_add(1);
@@ -455,12 +478,13 @@ impl PgsDecoder {
         if clamped_end <= cue.start_ms {
             return;
         }
-        if self.cues.len() >= MAX_IMAGE_CUES {
+        if self.emitted_cues >= MAX_IMAGE_CUES {
             self.dropped_cues = self.dropped_cues.saturating_add(1);
             return;
         }
         cue.end_ms = clamped_end;
         self.cues.push(cue);
+        self.emitted_cues = self.emitted_cues.saturating_add(1);
         self.cues_indexed_bytes = self.cues_indexed_bytes.saturating_add(cue_bytes);
     }
 
@@ -548,29 +572,34 @@ impl PgsDecoder {
                 .sum();
             self.epoch.objects_bytes.saturating_sub(replaced)
         };
-        let Some(projected_epoch_bytes) = kept_epoch_bytes.checked_add(new_ods_bytes) else {
+        let projected_epoch_palettes_bytes = final_palettes.saturating_mul(EPOCH_PALETTE_BYTES);
+        let Some(projected_epoch_bytes) =
+            kept_epoch_bytes.checked_add(new_ods_bytes).and_then(|v| v.checked_add(projected_epoch_palettes_bytes))
+        else {
             self.discard_budget_display_set();
             return;
         };
 
         let will_keep_open_cue = self.open_cue.as_ref().is_some_and(|cue| {
-            if pcs.pts_ms <= cue.start_ms || self.cues.len() >= MAX_IMAGE_CUES {
+            if pcs.pts_ms <= cue.start_ms || self.emitted_cues >= MAX_IMAGE_CUES {
                 return false;
             }
             let clamped_end = pcs.pts_ms.min(cue.start_ms.saturating_add(MAX_CUE_DURATION_MS)).min(MAX_TIME_MS);
             clamped_end > cue.start_ms
         });
-        let projected_cues_len = self.cues.len().saturating_add(usize::from(will_keep_open_cue));
+        let projected_emitted_cues = self.emitted_cues.saturating_add(usize::from(will_keep_open_cue));
         let projected_cues_bytes = if will_keep_open_cue {
             self.cues_indexed_bytes.saturating_add(self.open_cue_indexed_bytes)
         } else {
             self.cues_indexed_bytes
         };
 
-        let composed_cue_bytes = if pcs.objects.is_empty() || projected_cues_len >= MAX_IMAGE_CUES {
+        let composed_cue_bytes = if pcs.objects.is_empty() || projected_emitted_cues >= MAX_IMAGE_CUES {
             0
         } else {
-            estimate_composed_cue_bytes(&pcs, &self.ds.pending_ods, &self.epoch, is_epoch_start).unwrap_or(0)
+            estimate_composed_cue_bytes(&pcs, &self.ds.pending_ods, &self.epoch, is_epoch_start)
+                .map(|area| area.saturating_add(EPOCH_PALETTE_BYTES))
+                .unwrap_or(0)
         };
 
         let Some(projected_total) =
@@ -622,7 +651,7 @@ impl PgsDecoder {
             return;
         }
 
-        if self.cues.len() >= MAX_IMAGE_CUES {
+        if self.emitted_cues >= MAX_IMAGE_CUES {
             self.dropped_cues = self.dropped_cues.saturating_add(1);
             return;
         }
@@ -630,7 +659,7 @@ impl PgsDecoder {
         let remaining = MAX_LIVE_INDEXED_BYTES.saturating_sub(self.live_indexed_bytes());
         match compose_cue(&pcs, &self.epoch, remaining) {
             ComposeResult::Ok(cue) => {
-                self.open_cue_indexed_bytes = cue_indexed_bytes(&cue);
+                self.open_cue_indexed_bytes = cue_live_bytes(&cue);
                 self.open_cue = Some(cue);
             }
             ComposeResult::BudgetExceeded => {
@@ -645,6 +674,11 @@ impl PgsDecoder {
 }
 
 /// Analyse un flux PGS complet au format `.sup` (segments prefixes par `"PG"`, PTS, DTS).
+///
+/// Le budget cumule de 32 Mio ([`MAX_LIVE_INDEXED_BYTES`]) s'applique a tout ce qui est garde en
+/// memoire d'un seul coup. Pour un flux long depassant ce volume d'images decodees, utiliser
+/// [`PgsDecoder`] et appeler [`PgsDecoder::drain_cues`] au fil de l'eau afin de liberer les cues
+/// deja livrees du budget vivant.
 pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<ImageCue>, PgsError> {
     if data.len() > MAX_PGS_STREAM_BYTES {
         return Err(PgsError::StreamTooLarge);
@@ -1139,7 +1173,7 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState, max_bytes: usize) -> Compose
     let Some(out_area) = check_dimensions(out_w, out_h) else {
         return ComposeResult::Invalid;
     };
-    if out_area > max_bytes {
+    if out_area.saturating_add(EPOCH_PALETTE_BYTES) > max_bytes {
         return ComposeResult::BudgetExceeded;
     }
 
