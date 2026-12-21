@@ -30,11 +30,12 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `next-file`, `previous-file`, `next-chapter`, `previous-chapter` (chapitres, #76), `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `step-frame` (2.9), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), `open-folder`, `toggle-playlist`, `toggle-playlist-shuffle`, `close-playlist`, `playlist-up`, `playlist-down`, `playlist-first`, `playlist-last`, `playlist-play` (liste de lecture, S.7 vidéo), `context-menu` (lot M.0), `next-audio-track` (lot M.1), `open-subtitles` (lot T.2b), `shortcuts`, `close-shortcuts` (raccourcis clavier, lot T1), `properties`, `close-properties` (Propriétés, lot T2). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
 
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
+| Ctrl+P | ouvre la fenêtre Propriétés du fichier (`properties`, lot T2) | toujours |
 | Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) ; active d'office « Fin : Fichier suivant » | toujours |
 | Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
 | Ctrl+Maj+S | activer ou désactiver le mode aléatoire de la liste de lecture (`toggle-playlist-shuffle`, permutation sans remise, sans couper la lecture, OSD 1,5 s) | toujours |
@@ -51,6 +52,8 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
 | Ctrl+PageSuivante, Ctrl+PagePrécédente | fichier suivant, précédent du dossier (ordre naturel, sans boucle ; au bout de la liste rien ne se passe) | toujours |
+| PageSuivante, Alt+Droite | chapitre suivant : saute au début du chapitre suivant (rien au dernier chapitre ou sans chapitre) | toujours |
+| PagePrécédente, Alt+Gauche | chapitre précédent, ou début du chapitre courant s'il est commencé depuis plus de 3 s (rien avant le premier chapitre) | toujours |
 | Ctrl+E | ouvrir l'emplacement : l'Explorateur montre le fichier sélectionné | toujours |
 | Ctrl+W | fermer le fichier sans quitter le lecteur | toujours |
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
@@ -77,7 +80,10 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
 | Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
-| Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
+| F1, Maj+? | affiche ou referme l'écran « Raccourcis clavier » (`shortcuts`, la lecture continue) | toujours |
+| Échap, F1 | ferme l'écran « Raccourcis clavier » | écran des raccourcis ouvert |
+| Échap | ferme la fenêtre Propriétés | fenêtre Propriétés ouverte |
+| Échap | quitte la vue minimale | vue minimale (quand aucun autre écran prioritaire n'est ouvert) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
 Ces quatre actions agissent sur le fichier affiché (champ `file` d'`App`, qui survit à la fin du flux) et ne font rien sans vidéo ou sous un panneau. Une erreur de dossier illisible ou d'emplacement impossible s'affiche **par-dessus** la vidéo ouverte (`Model::report`) : lecture en pause, Échap revient à la vidéo. Vérification manuelle de l'Explorateur (elle ouvre une fenêtre) : `cargo test -p utsushi-app --lib -- --ignored explorer_shows`, puis lire `FocusedItem` de la fenêtre par `Shell.Application`.
