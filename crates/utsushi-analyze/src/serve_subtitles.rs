@@ -1,54 +1,363 @@
-//! Boucle du processus d'analyse de sous-titres (lot T.2b) : poignée de main, `Open` (le fichier SRT, par poignée en
-//! lecture seule), lecture **bornée**, analyse (`subtitles::srt`), puis les cues en lots (`SubtitleCues`) ou une erreur
-//! typée. Comme `serve`, elle ne connaît ni tube ni poignée du système : l'ouverture est un paramètre.
+//! Boucle du processus d'analyse de sous-titres (lots T.2b et ST.9) : poignée de main, ouverture (`Open` pour un fichier
+//! SRT, ou `OpenSubtitles` du protocole v8), lecture **bornée**, choix du format par le **contenu**, puis :
+//!
+//! - **texte** (indice `Srt`, `Ass`, `WebVtt`, `Tx3g`, inconnu, ou `Open`) : les cues en lots (`SubtitleCues`) jusqu'à
+//!   `last`, puis le fils a fini ;
+//! - **image** (indice `Pgs`) : un flux de fenêtres de temps. Chaque `SubtitleWindow` reçoit les images de son
+//!   intervalle (en-tête, morceaux de 15 Kio) puis `SubtitleWindowDone` ; une fenêtre d'une époque supérieure abandonne
+//!   le travail en cours. Le décodage se fait à la première fenêtre, donc sous l'échéance de 2 s du chien de garde du
+//!   principal ; le fils ne se donne aucun délai de plus.
+//!
+//! Comme `serve`, elle ne connaît ni tube ni poignée du système : l'ouverture est un paramètre. Une piste d'un conteneur
+//! (`track_id` non nul) passe par un second paramètre qui lit ses blocs (ST.7 pour MKV, ST.8 pour MP4).
 //!
 //! Aucun chemin n'arrive ici, et aucun texte du fichier ne sort dans une erreur : un code (`ErrorCode`) seulement.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
-use utsushi_ipc::{ErrorCode, Message};
+use utsushi_ipc::limits::MAX_OUTSTANDING_WINDOWS;
+use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, Role, is_image_subtitle_codec, read_message};
 
-use crate::serve::{ServeError, hello_and_open, send};
-use crate::subtitles::srt::{MAX_SRT_BYTES, SrtError, parse_srt};
-use crate::subtitles::transport::cue_messages;
+use crate::serve::{ServeError, send};
+use crate::subtitles::cue::Cue;
+use crate::subtitles::dispatch::{
+    SubtitleFormat, TrackCues, TrackData, detect_format, parse_images, parse_text, track_cues,
+};
+use crate::subtitles::image::ImageCue;
+use crate::subtitles::pgs::MAX_PGS_STREAM_BYTES;
+use crate::subtitles::text::MAX_TEXT_BYTES;
+use crate::subtitles::transport::{check_wire_limits, cue_messages, image_messages, select_window_images};
 
-/// Sert une analyse de sous-titres. Seules les fautes de protocole du principal sont renvoyées en `Err` ; un fichier
-/// illisible, trop gros ou invalide reçoit une réponse `Error`.
+/// Messages du principal gardés en attente entre deux lectures du service.
+const MAX_QUEUED_MESSAGES: usize = 16;
+
+/// Ce qui arrive du principal : en bloc (lecture directe) ou par un fil de lecture (annulation en cours de fenêtre).
+trait Incoming {
+    /// Le message suivant, en attendant.
+    fn next(&mut self) -> Result<Message, ServeError>;
+    /// Un message déjà arrivé, sans attendre.
+    fn poll(&mut self) -> Result<Option<Message>, ServeError>;
+}
+
+/// Lecture directe : jamais de message « déjà arrivé », donc aucune annulation en cours de fenêtre.
+struct Direct<'a, I: Read>(&'a mut I);
+
+impl<I: Read> Incoming for Direct<'_, I> {
+    fn next(&mut self) -> Result<Message, ServeError> {
+        read_message(&mut self.0).map_err(ServeError::Ipc)?.ok_or(ServeError::Disconnected)
+    }
+
+    fn poll(&mut self) -> Result<Option<Message>, ServeError> {
+        Ok(None)
+    }
+}
+
+/// Un fil lit les messages du principal et les remet dans un canal : le service peut ainsi voir, entre deux images,
+/// qu'une fenêtre d'une époque supérieure est arrivée.
+struct Threaded {
+    messages: Receiver<Result<Message, ServeError>>,
+}
+
+impl Threaded {
+    fn spawn(mut input: impl Read + Send + 'static) -> Result<Threaded, ServeError> {
+        // File bornée : un principal qui inonde de messages bloque le fil de lecture, il ne fait pas grossir la mémoire.
+        let (sender, messages) = sync_channel(MAX_QUEUED_MESSAGES);
+        std::thread::Builder::new()
+            .name("sous-titres-lecture".to_owned())
+            .spawn(move || {
+                loop {
+                    let item = match read_message(&mut input) {
+                        Ok(Some(message)) => Ok(message),
+                        Ok(None) => Err(ServeError::Disconnected),
+                        Err(error) => Err(ServeError::Ipc(error)),
+                    };
+                    let last = item.is_err();
+                    if sender.send(item).is_err() || last {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| ServeError::Disconnected)?;
+        Ok(Threaded { messages })
+    }
+}
+
+impl Incoming for Threaded {
+    fn next(&mut self) -> Result<Message, ServeError> {
+        self.messages.recv().unwrap_or(Err(ServeError::Disconnected))
+    }
+
+    fn poll(&mut self) -> Result<Option<Message>, ServeError> {
+        match self.messages.try_recv() {
+            // La fin du flux n'interrompt pas le travail en cours : `next` la rapportera une fois la file vidée.
+            Ok(Err(ServeError::Disconnected)) => Ok(None),
+            Ok(item) => item.map(Some),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+}
+
+/// Sert une session de sous-titres, sans lecteur de pistes de conteneur : un `track_id` non nul reçoit
+/// `Error(UnsupportedSubtitle)`. Lecture directe : pas d'annulation en cours de fenêtre.
+///
+/// Seules les fautes de protocole du principal sont renvoyées en `Err` ; un fichier illisible, trop gros ou invalide
+/// reçoit une réponse `Error`.
 pub fn serve_subtitles<R: Read>(
     input: &mut impl Read,
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
 ) -> Result<(), ServeError> {
-    let file_handle = hello_and_open(input, output)?;
-    let reader = match open(file_handle) {
-        Ok(reader) => reader,
-        Err(_) => return send(output, &Message::Error { code: ErrorCode::OpenFailed }),
-    };
-    // Un octet de plus que la borne suffit à savoir que le fichier est trop gros : la lecture ne va jamais au-delà, même
-    // sur une source sans fin.
-    let mut bytes = Vec::new();
-    if reader.take(MAX_SRT_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
-        return send(output, &Message::Error { code: ErrorCode::OpenFailed });
+    serve_subtitles_tracks(input, output, open, |_, _| Err(ErrorCode::UnsupportedSubtitle))
+}
+
+/// Comme [`serve_subtitles`], avec un lecteur de pistes de conteneur : `tracks(fichier, track_id)` rend les blocs de la
+/// piste choisie par le principal.
+pub fn serve_subtitles_tracks<R: Read>(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    open: impl FnOnce(u64) -> io::Result<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<(), ServeError> {
+    serve_core(&mut Direct(input), output, open, tracks)
+}
+
+/// Comme [`serve_subtitles_tracks`], avec un fil de lecture : une fenêtre d'époque supérieure abandonne le travail en
+/// cours. C'est la boucle du fils livré.
+pub fn serve_subtitles_session<R: Read>(
+    input: impl Read + Send + 'static,
+    output: &mut impl Write,
+    open: impl FnOnce(u64) -> io::Result<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<(), ServeError> {
+    serve_core(&mut Threaded::spawn(input)?, output, open, tracks)
+}
+
+/// Ce que le principal a demandé en ouvrant.
+struct Request {
+    epoch: u32,
+    file_handle: u64,
+    track_id: u32,
+    hint: Codec,
+    /// Ouverture par l'ancien `Open` (T.2b) : le principal d'aujourd'hui ne connaît que `CorruptMedia` pour un fichier
+    /// qui n'est pas du texte reconnu ; `OpenSubtitles` reçoit le code précis `UnsupportedSubtitle`.
+    legacy: bool,
+}
+
+fn serve_core<R: Read>(
+    input: &mut impl Incoming,
+    output: &mut impl Write,
+    open: impl FnOnce(u64) -> io::Result<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<(), ServeError> {
+    let request = hello_and_open(input, output)?;
+    let images = is_image_subtitle_codec(request.hint);
+    // Seul PGS est lu en images pour l'instant (VobSub : ST.6).
+    if images && request.hint != Codec::Pgs {
+        return fail(output, ErrorCode::UnsupportedSubtitle);
     }
-    match parse_srt(&bytes) {
-        Ok(cues) => {
-            for message in cue_messages(&cues) {
+    let reader = match open(request.file_handle) {
+        Ok(reader) => reader,
+        Err(_) => return fail(output, ErrorCode::OpenFailed),
+    };
+    let source = if request.track_id == 0 { Source::File(reader) } else { Source::Track(reader, request.track_id) };
+    if images {
+        return serve_windows(input, output, request.epoch, source, tracks);
+    }
+    let prepared = text_cues(source, tracks).and_then(|cues| {
+        let messages = cue_messages(&cues);
+        check_wire_limits(&messages)?;
+        Ok(messages)
+    });
+    match prepared {
+        Ok(messages) => {
+            for message in messages {
                 send(output, &message)?;
             }
             Ok(())
         }
-        Err(error) => send(output, &Message::Error { code: code_of(&error) }),
+        Err(code) => fail(output, report_code(code, request.legacy)),
     }
 }
 
-/// Dépassement d'une borne : `LimitExceeded` ; tout le reste (vide, minutage, structure) : `CorruptMedia`.
-fn code_of(error: &SrtError) -> ErrorCode {
-    match error {
-        SrtError::TooLarge
-        | SrtError::TooManyCues
-        | SrtError::CueTooLarge
-        | SrtError::TooManyTags
-        | SrtError::TagNestingTooDeep => ErrorCode::LimitExceeded,
-        _ => ErrorCode::CorruptMedia,
+/// Le code d'erreur annoncé au principal. L'ancien `Open` (T.2b) ne connaît que `CorruptMedia` et `LimitExceeded` ;
+/// `OpenSubtitles` reçoit les codes précis de la v8 : `UnsupportedSubtitle` et `SubtitleTooLarge`.
+fn report_code(code: ErrorCode, legacy: bool) -> ErrorCode {
+    match code {
+        ErrorCode::UnsupportedSubtitle if legacy => ErrorCode::CorruptMedia,
+        ErrorCode::LimitExceeded if !legacy => ErrorCode::SubtitleTooLarge,
+        other => other,
+    }
+}
+
+fn fail(output: &mut impl Write, code: ErrorCode) -> Result<(), ServeError> {
+    send(output, &Message::Error { code })
+}
+
+/// Poignée de main puis ouverture : `Open` (SRT, T.2b) ou `OpenSubtitles` (v8). Le fichier n'est jamais atteint par un
+/// chemin : seule la valeur de poignée est rendue.
+fn hello_and_open(input: &mut impl Incoming, output: &mut impl Write) -> Result<Request, ServeError> {
+    match input.next() {
+        Ok(Message::Hello { role: Role::Main }) => {}
+        Ok(other) => return Err(ServeError::Unexpected(other.kind())),
+        Err(error @ ServeError::Ipc(IpcError::UnsupportedVersion(_))) => {
+            // Annonce notre propre Hello pour qu'un principal d'une version future diagnostique l'incompatibilité.
+            let _ = send(output, &Message::Hello { role: Role::Analyze });
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
+    send(output, &Message::Hello { role: Role::Analyze })?;
+    match input.next()? {
+        Message::Open { epoch, file_handle, .. } => {
+            Ok(Request { epoch, file_handle, track_id: 0, hint: Codec::Unknown, legacy: true })
+        }
+        Message::OpenSubtitles { epoch, file_handle, track_id, format_hint, .. } => {
+            Ok(Request { epoch, file_handle, track_id, hint: format_hint, legacy: false })
+        }
+        other => Err(ServeError::Unexpected(other.kind())),
+    }
+}
+
+/// D'où viennent les sous-titres : le fichier ouvert, ou une de ses pistes.
+enum Source<R> {
+    File(R),
+    Track(R, u32),
+}
+
+/// Lit au plus `max` octets, plus un pour savoir que la source est trop longue (même sans fin).
+fn read_bounded(reader: impl Read, max: usize) -> Result<Vec<u8>, ErrorCode> {
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|_| ErrorCode::OpenFailed)?;
+    if bytes.len() > max {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    Ok(bytes)
+}
+
+/// Les cues d'une session texte : le contenu décide du format, et il doit être du texte.
+fn text_cues<R: Read>(
+    source: Source<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<Vec<Cue>, ErrorCode> {
+    match source {
+        Source::File(reader) => {
+            let bytes = read_bounded(reader, MAX_TEXT_BYTES)?;
+            match detect_format(&bytes) {
+                Some(format) if !format.is_image() => parse_text(format, &bytes),
+                _ => Err(ErrorCode::UnsupportedSubtitle),
+            }
+        }
+        Source::Track(reader, track_id) => match track_cues(&tracks(reader, track_id)?)? {
+            TrackCues::Text(cues) => Ok(cues),
+            TrackCues::Images(_) => Err(ErrorCode::UnsupportedSubtitle),
+        },
+    }
+}
+
+/// Les cues d'une session image : un flux `.sup` (le contenu doit être PGS) ou une piste PGS.
+fn image_cues<R: Read>(
+    source: Source<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<Vec<ImageCue>, ErrorCode> {
+    match source {
+        Source::File(reader) => {
+            let bytes = read_bounded(reader, MAX_PGS_STREAM_BYTES)?;
+            match detect_format(&bytes) {
+                Some(SubtitleFormat::Pgs) => parse_images(&bytes),
+                _ => Err(ErrorCode::UnsupportedSubtitle),
+            }
+        }
+        Source::Track(reader, track_id) => match track_cues(&tracks(reader, track_id)?)? {
+            TrackCues::Images(cues) => Ok(cues),
+            TrackCues::Text(_) => Err(ErrorCode::UnsupportedSubtitle),
+        },
+    }
+}
+
+/// Une fenêtre demandée : époque, début et fin en millisecondes.
+type Window = (u32, i64, i64);
+
+/// L'état d'une session image : l'époque courante et les fenêtres en attente.
+struct Windows {
+    epoch: u32,
+    queue: VecDeque<Window>,
+}
+
+impl Windows {
+    /// Lit ce qui est déjà arrivé et dit si une fenêtre d'une époque supérieure à `window_epoch` a pris la place.
+    fn takes_over(&mut self, input: &mut impl Incoming, window_epoch: u32) -> Result<bool, ServeError> {
+        while let Some(message) = input.poll()? {
+            self.accept(message)?;
+        }
+        Ok(self.epoch != window_epoch)
+    }
+
+    /// Prend en compte un message du principal : seule une fenêtre est permise, d'une époque qui ne recule jamais ; une
+    /// époque supérieure abandonne les fenêtres en attente.
+    fn accept(&mut self, message: Message) -> Result<(), ServeError> {
+        let Message::SubtitleWindow { epoch, from_ms, to_ms } = message else {
+            return Err(ServeError::Unexpected(message.kind()));
+        };
+        if epoch < self.epoch {
+            return Err(ServeError::Unexpected(Kind::SubtitleWindow));
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.queue.clear();
+        } else if self.queue.len() >= MAX_OUTSTANDING_WINDOWS {
+            return Err(ServeError::Unexpected(Kind::SubtitleWindow));
+        }
+        self.queue.push_back((epoch, from_ms, to_ms));
+        Ok(())
+    }
+}
+
+fn serve_windows<R: Read>(
+    input: &mut impl Incoming,
+    output: &mut impl Write,
+    epoch: u32,
+    source: Source<R>,
+    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+) -> Result<(), ServeError> {
+    let mut state = Windows { epoch, queue: VecDeque::new() };
+    // Le décodage attend la première fenêtre : la lecture et l'analyse se font sous son échéance.
+    let mut pending = Some((source, tracks));
+    let mut cues: Option<Vec<ImageCue>> = None;
+    loop {
+        let Some((window_epoch, from_ms, to_ms)) = state.queue.pop_front() else {
+            match input.next() {
+                Ok(message) => state.accept(message)?,
+                Err(ServeError::Disconnected) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            continue;
+        };
+        if cues.is_none()
+            && let Some((source, tracks)) = pending.take()
+        {
+            match image_cues(source, tracks) {
+                Ok(decoded) => cues = Some(decoded),
+                Err(code) => return fail(output, report_code(code, false)),
+            }
+        }
+        let decoded = cues.as_deref().unwrap_or_default();
+        let mut abandoned = false;
+        'images: for image in select_window_images(decoded, from_ms, to_ms) {
+            for message in image_messages(window_epoch, &image) {
+                // Une fenêtre d'une époque supérieure arrivée entre deux messages abandonne celle-ci, même au milieu
+                // d'une image : le principal compte chaque message périmé (64 au plus avant `StaleFlood`), une image de
+                // 1080p en a jusqu'à 274.
+                if state.takes_over(input, window_epoch)? {
+                    abandoned = true;
+                    break 'images;
+                }
+                send(output, &message)?;
+            }
+        }
+        if !abandoned && !state.takes_over(input, window_epoch)? {
+            send(output, &Message::SubtitleWindowDone { epoch: window_epoch, from_ms })?;
+        }
     }
 }

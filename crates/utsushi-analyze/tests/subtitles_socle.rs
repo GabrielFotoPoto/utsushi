@@ -90,18 +90,15 @@ fn given_cues_avec_et_sans_style_etendu_when_transportees_then_transmises_inchan
     assert_eq!(cues[1].lines[0].spans[0].text, "ZZ-TEST-style");
     assert!(cues[1].lines[0].spans[0].italic && cues[1].lines[0].spans[0].underline);
 
-    // M7 : dans ST.1, couleur et alignement ne sont pas encore transmis sur le fil IPC v8 (identite octet a octet).
-    let meme_sans_style = sans.clone();
-    let mut meme_avec_style = sans;
-    meme_avec_style.lines[0].spans[0].color = Some(Color { r: 255, g: 200, b: 0 });
-    meme_avec_style.alignment = Some(Alignment::TopCenter);
-    let mut fil_sans = Vec::new();
-    let mut fil_avec = Vec::new();
-    encode_frame(&cue_messages(&[meme_sans_style])[0], &mut fil_sans).expect("encodage sans style");
-    encode_frame(&cue_messages(&[meme_avec_style])[0], &mut fil_avec).expect("encodage avec style");
-    assert_eq!(fil_sans, fil_avec, "couleur et alignement ne doivent pas changer la trame emise par transport.rs");
-    // Prefixe(4) + kind(1) + last(1) + count(2) + start(8) + end(8) + align_trunc(1) + lines(1) + spans(1) + flags(1) + len(2) + text(14)
-    assert_eq!(fil_sans.len(), 4 + 1 + 1 + 2 + 8 + 8 + 1 + 1 + 1 + 1 + 2 + "ZZ-TEST-neutre".len());
+    // ST.9 : l'alignement (1 a 9) et la couleur (0xRRGGBB) du fichier sont transmis sur le fil IPC v8.
+    assert_eq!(cues[0].alignment, 0, "sans style de fichier : aucun alignement");
+    assert_eq!(cues[0].lines[0].spans[0].color, None);
+    assert_eq!(cues[1].alignment, 8, "TopCenter = pave numerique 8");
+    assert_eq!(cues[1].lines[0].spans[0].color, Some(0xFF_C8_00));
+    // Une cue stylee s'encode (couleur sur 3 octets, alignement dans l'octet de drapeaux) et se relit a l'identique.
+    let mut fil = Vec::new();
+    encode_frame(&messages[0], &mut fil).expect("encodage");
+    assert_eq!(utsushi_ipc::decode_frame(&fil[4..]).expect("relecture"), messages[0]);
 }
 
 #[test]
