@@ -14,6 +14,10 @@ use super::{CONTROL_FD, os};
 /// Code de sortie d'un fils que le système a refusé de confiner (le même que sous Windows, `child_main.rs`).
 pub const EXIT_NOT_CONFINED: u8 = 4;
 
+/// Valeur de `file_handle` dans les messages d'ouverture sur macOS : le fichier n'est pas désigné par une valeur, il
+/// arrive par le canal ([`FileChannel::take_file`]). Le contrat IPC refuse 0.
+pub const FILE_FROM_CHANNEL: u64 = 1;
+
 /// Annonce du fils, une fois confiné.
 pub(super) const READY: &[u8; 16] = b"UTSUSHI-READY-1\n";
 /// Message du principal qui porte le descripteur du fichier.

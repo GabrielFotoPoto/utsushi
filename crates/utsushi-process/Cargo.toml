@@ -31,6 +31,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }
 libc = "0.2.191"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
