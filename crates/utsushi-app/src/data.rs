@@ -342,6 +342,12 @@ impl Data {
         Data::from_dir(default_dir(), now)
     }
 
+    /// Les mêmes réglages, pour cette session seulement : un autre lecteur ouvert tient les fichiers (macOS).
+    #[cfg(target_os = "macos")]
+    pub fn for_this_session(self) -> Data {
+        Data { memory: Preferences { private_mode: true, ..self.preferences() }, store: None }
+    }
+
     /// Le dossier des données est introuvable : la session est en mode privé, l'interface le dit.
     pub fn storage_unavailable(&self) -> bool {
         self.store.is_none()

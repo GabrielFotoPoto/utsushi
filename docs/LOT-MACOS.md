@@ -337,7 +337,12 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 `crates/utsushi-app/src/macos/storage.rs` relie la fenêtre aux règles de `data.rs`, communes avec Windows : préférences, message de première utilisation, fichiers récents, reprise, dossiers exclus, mode privé, effacement.
 
 - **Un fichier compte à sa première image** : avant, il n'entre pas dans les récents et sa position gardée ne change pas.
-- **Place de la fenêtre** : en points, comptés depuis le bas de l'écran principal. Si les écrans ont changé, elle s'ouvre au centre. Rien n'est gardé en plein écran ni depuis le Dock.
+- **Place de la fenêtre** : en points, comptés depuis le bas de l'écran principal. Elle y revient tant que 100 points de sa barre de titre restent visibles et qu'elle tient dans un écran ; sinon elle s'ouvre au centre. Rien n'est gardé en plein écran ni depuis le Dock.
+- **Effacer vaut pour le fichier ouvert** : après « Effacer la reprise », « Effacer l'historique » ou un passage par le mode privé, la position du fichier ouvert n'est pas réécrite quand on le quitte.
+- **Reprise et préférences** : un fichier qui démarre pendant que les préférences sont ouvertes reprend à leur fermeture.
+- **Deux lecteurs ouverts** : chacun réécrirait les fichiers en entier. Le premier les tient par un verrou (`fr.utsushi.lecteur.lock`, vide, dans le dossier temporaire de l'utilisateur) ; le second reprend les réglages, ne garde rien et affiche le message du stockage indisponible. L'instance unique (M.11) remplacera cette règle.
+- **Dialogue d'ouverture** : AppKit note le dernier dossier visité dans les réglages de l'application. Le lecteur efface cette note après chaque dialogue, au démarrage et à la fermeture (clés `NSNavLastRootDirectory`, `NSNavLastCurrentDirectory`, `NSOSPLastRootDirectory`). L'effacement n'a pas été observé avec un vrai dialogue.
+- **Chemins** : les `..` sont retirés à l'ouverture, pour qu'un fichier n'ait qu'une position et qu'une ligne.
 - **Fermeture par le système** (« Quitter » du Dock, extinction) : la position est gardée aussi ; macOS arrête alors l'application sans rendre la main à sa boucle d'événements.
 - **Essais** : le scénario de la fenêtre couvre CM21 (rien n'est écrit au premier lancement, récents, reprise, mode privé, effacement) ; la recette du paquet couvre la fermeture par le système, avec un dossier personnel temporaire. CM22 est couvert dans `utsushi-store`.
 - **Non vérifié** : le panneau et les dialogues à la souris, l'ajout d'un dossier exclu par le dialogue, l'effet du dialogue d'ouverture sur les « Éléments récents » du système, plusieurs écrans réels.

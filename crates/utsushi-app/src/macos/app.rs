@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,6 +118,10 @@ pub fn run(command: Command) -> Result<(), StartError> {
     // Lancé par un lien symbolique, macOS donne le chemin du lien.
     let exe = exe.canonicalize().unwrap_or(exe);
     let data = Data::open_default(storage::now());
+    // Chaque lecteur réécrit ses fichiers en entier : un seul les tient, l'autre ne garde rien.
+    let only = system::only_reader();
+    system::forget_dialog_folder();
+    let data = if only.is_some() { data } else { data.for_this_session() };
     launch(Launch { command, data, children: children_of(&exe), is_background: false, on_ready: None })
 }
 
@@ -211,6 +215,29 @@ struct OpenFile {
     probe: Option<(Box<ProbeInfo>, Option<u64>)>,
     /// Une image a été montrée : le fichier est dans les récents et sa position compte.
     is_presented: bool,
+    /// Vu en mode privé, ou ouvert quand l'utilisateur a effacé ses positions : la sienne ne sera pas gardée.
+    is_untracked: bool,
+    /// Reprise annoncée, pas encore faite : un panneau ouvert refuse les sauts.
+    resume_at: Option<i64>,
+}
+
+/// Chemin complet, sans `..` : un même fichier n'a ainsi qu'une position gardée et qu'une ligne dans les récents. Un lien
+/// symbolique garde son nom, sauf si le `..` qui le suit mène ailleurs que son écriture ne le dit.
+fn resolved(path: PathBuf) -> PathBuf {
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            plain.pop();
+        } else {
+            plain.push(part);
+        }
+    }
+    match path.canonicalize() {
+        Ok(real) if plain.canonicalize().is_ok_and(|other| other == real) => plain,
+        Ok(real) => real,
+        Err(_) => path,
+    }
 }
 
 pub struct App {
@@ -433,8 +460,8 @@ impl App {
             move || run(())
         };
         main.on_clear_recents(button(|app| app.storage.erase(Data::clear_recents)));
-        main.on_clear_resume(button(|app| app.storage.erase(Data::clear_resume)));
-        main.on_erase_history(button(|app| app.storage.erase(Data::erase_history)));
+        main.on_clear_resume(button(|app| app.erase_positions(Data::clear_resume)));
+        main.on_erase_history(button(|app| app.erase_positions(Data::erase_history)));
         main.on_reset_confirmed(button(|app| app.storage.reset()));
         main.on_replace_faulty(button(|app| app.storage.replace_faulty_file()));
         main.on_acknowledge_first_use(button(|app| app.storage.dismiss(Notice::FirstUse)));
@@ -678,7 +705,7 @@ impl App {
                     let is_on_top = self.settings.get().is_always_on_top;
                     self.on_preference("always-on-top", i32::from(!is_on_top));
                 }
-                Effect::OpenPreferences => self.storage.show(&self.main),
+                Effect::OpenPreferences => self.storage.open_panel(&self.main),
                 Effect::NextFile => self.open_neighbor(Direction::Next),
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
@@ -699,6 +726,7 @@ impl App {
                 | Effect::NextSubtitleTrack => {}
             }
         }
+        self.resume_playback();
         self.refresh();
     }
 
@@ -720,8 +748,7 @@ impl App {
 
     /// Fichier ou dossier : ligne de commande, dialogue et glisser-déposer suivent ce seul chemin.
     pub fn open_path(&self, path: PathBuf) {
-        // Donné relatif par un terminal, il n'aurait pas de dossier où chercher le fichier suivant.
-        let path = std::path::absolute(&path).unwrap_or(path);
+        let path = resolved(path);
         if path.is_dir() {
             return self.open_folder(&path);
         }
@@ -772,7 +799,14 @@ impl App {
         self.leave_file();
         let effects = self.model.borrow_mut().opening();
         let serial = self.model.borrow().seek_serial();
-        *self.file.borrow_mut() = Some(OpenFile { path: path.clone(), serial, probe: None, is_presented: false });
+        *self.file.borrow_mut() = Some(OpenFile {
+            path: path.clone(),
+            serial,
+            probe: None,
+            is_presented: false,
+            is_untracked: false,
+            resume_at: None,
+        });
         self.show_matrix_notice(None);
         self.show_properties();
         self.send(EngineCommand::Open { path, serial });
@@ -818,7 +852,8 @@ impl App {
     /// On quitte le fichier, ou il est fini : sa position est gardée ou oubliée. Sans image montrée, rien ne change.
     fn leave_file(&self) {
         let model = self.model.borrow();
-        if let Some(file) = self.file.borrow().as_ref().filter(|file| file.is_presented && model.has_video()) {
+        let counts = |file: &&OpenFile| file.is_presented && !file.is_untracked && file.resume_at.is_none();
+        if let Some(file) = self.file.borrow().as_ref().filter(counts).filter(|_| model.has_video()) {
             self.storage.on_leave(&file.path, model.position_us(), model.duration_us(), model.is_ended());
         }
     }
@@ -928,10 +963,10 @@ impl App {
         }
         self.show_matrix_notice(Some(started));
         let resume = self.shown_path().and_then(|path| self.storage.resume_target(&path, started.duration_us));
-        if let Some(target) = resume {
-            self.main.set_notice_resume(format_time(target).into());
-            self.change(|model| model.seek_absolute(target));
+        if let Some(file) = self.file.borrow_mut().as_mut() {
+            file.resume_at = resume;
         }
+        self.resume_playback();
         self.refresh();
         let is_fullscreen = self.model.borrow().is_fullscreen();
         if self.wants_fullscreen.replace(false) && !is_fullscreen {
@@ -948,11 +983,26 @@ impl App {
         self.change(|model| model.failed(UserError::new(kind)));
     }
 
+    /// Reprend où l'utilisateur s'était arrêté, dès que plus rien ne s'y oppose.
+    fn resume_playback(&self) {
+        let Some(target) = self.file.borrow().as_ref().and_then(|file| file.resume_at) else { return };
+        let effects = self.model.borrow_mut().seek_absolute(target);
+        if effects.is_empty() {
+            return;
+        }
+        if let Some(file) = self.file.borrow_mut().as_mut() {
+            file.resume_at = None;
+        }
+        self.main.set_notice_resume(format_time(target).into());
+        self.apply(effects);
+    }
+
     /// Une image du fichier ouvert est à l'écran ; la première fois, il entre dans les récents.
     fn on_presented(&self) {
         let path = match self.file.borrow_mut().as_mut() {
             Some(file) if !file.is_presented => {
                 file.is_presented = true;
+                file.is_untracked |= self.storage.is_private();
                 file.path.clone()
             }
             _ => return,
@@ -1329,7 +1379,23 @@ impl App {
 
     fn on_preference(&self, name: &str, value: i32) {
         if self.storage.change(name, value) {
+            if self.storage.is_private() {
+                self.stop_tracking();
+            }
             self.apply_settings();
+        }
+    }
+
+    /// Effacer vaut aussi pour le fichier ouvert : le quitter ne doit rien réécrire.
+    fn erase_positions(&self, erase: impl FnOnce(&mut Data) -> bool) {
+        self.stop_tracking();
+        self.storage.erase(erase);
+    }
+
+    fn stop_tracking(&self) {
+        if let Some(file) = self.file.borrow_mut().as_mut() {
+            file.is_untracked = true;
+            file.resume_at = None;
         }
     }
 
@@ -1441,6 +1507,7 @@ impl App {
     /// Ce qu'on retrouvera à la prochaine ouverture : la position du fichier et la place de la fenêtre.
     fn save_session(&self) {
         self.leave_file();
+        system::forget_dialog_folder();
         if let Some(placement) = window::placement_of(&self.window) {
             self.storage.remember_window(placement);
         }
@@ -1534,6 +1601,23 @@ fn is_scroll(event: &objc2_app_kit::NSEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_fichier_garde_un_seul_chemin() {
+        let root = std::env::temp_dir().join(format!("ZZ-TEST-chemin-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/film.mov"), b"DEMO").unwrap();
+        std::fs::write(root.join("film.mov"), b"DEMO").unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("lien")).unwrap();
+        let film = root.join("a/film.mov");
+        assert_eq!(resolved(film.clone()), film);
+        assert_eq!(resolved(root.join("a/b/../film.mov")), film);
+        // Par le lien, `..` est le parent de sa cible : a/film.mov, pas film.mov.
+        assert_eq!(resolved(root.join("lien/../film.mov")), film.canonicalize().unwrap());
+        let missing = root.join("a/../absent.mov");
+        assert_eq!(resolved(missing.clone()), missing);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn les_fils_sont_a_cote_du_lecteur_ou_dans_le_paquet() {

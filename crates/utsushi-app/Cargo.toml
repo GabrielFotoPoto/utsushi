@@ -93,7 +93,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "std", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
-  "NSURL", "objc2-core-foundation",
+  "NSURL", "NSUserDefaults", "objc2-core-foundation",
 ] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

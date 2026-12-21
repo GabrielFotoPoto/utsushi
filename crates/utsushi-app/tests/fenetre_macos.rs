@@ -404,6 +404,26 @@ mod scenario {
             self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;
             assert!(self.main().get_notice_resume().contains("0:09"), "{}", self.main().get_notice_resume());
 
+            // Préférences ouvertes pendant l'ouverture : la reprise attend leur fermeture.
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            self.app.open_path(long.clone());
+            self.expect("⌘,", Model::preferences_open).await;
+            self.until_model("ouverture sous le panneau", Model::has_video).await;
+            assert!(self.app.model().position_us() < 9_000_000);
+            self.expect("⎋", |model| !model.preferences_open()).await;
+            self.until_model("reprise retardée", |model| model.position_us() >= 9_000_000).await;
+
+            // Effacer vaut pour le fichier ouvert : le quitter ne réécrit rien.
+            self.main().invoke_clear_resume();
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            assert!(!data_folder().join("resume.dat").exists() && !data_folder().join("resume.key").exists());
+
+            // Le même fichier par un chemin détourné : une seule ligne.
+            let count = stored().recents().len();
+            self.app.open_path(folder().join("..").join(folder().file_name().expect("nom")).join("DEMO-long.mov"));
+            self.until_model("chemin détourné", |model| model.is_playing() && model.position_us() > 200_000).await;
+            assert_eq!(stored().recents().len(), count, "{:?}", stored().recents());
+
             self.main().invoke_pref_set("private".into(), 1);
             assert!(self.main().get_private_mode() && !self.main().get_recents_enabled());
             let before = stored().recents();

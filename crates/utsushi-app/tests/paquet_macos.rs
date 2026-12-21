@@ -59,7 +59,13 @@ impl Running {
     /// `home` remplace le dossier personnel : l'essai ne touche pas aux données de l'utilisateur.
     fn open(film: &Path, home: &Path) -> Running {
         let mut command = Command::new(package().join("Contents/MacOS/utsushi"));
-        let child = command.arg(film).env("HOME", home).stderr(Stdio::inherit()).spawn().expect("lancement");
+        let child = command
+            .arg(film)
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("lancement");
         Running(child)
     }
 

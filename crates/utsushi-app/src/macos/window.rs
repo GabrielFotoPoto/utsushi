@@ -268,13 +268,19 @@ pub fn restore(window: &NSWindow, placement: WindowPlacement) {
     window.setFrame_display(restored_frame(placement, &screens, main.visibleFrame()), true);
 }
 
+/// Ce qu'il faut voir de la barre de titre pour déplacer la fenêtre.
+const GRIP: NSSize = NSSize::new(100.0, 28.0);
+
+/// La place gardée, tant que la barre de titre reste assez visible pour attraper la fenêtre ; sinon, le centre.
 fn restored_frame(placement: WindowPlacement, screens: &[NSRect], main: NSRect) -> NSRect {
     let origin = NSPoint::new(placement.x.into(), placement.y.into());
     let width = f64::from(placement.width).max(MIN_SIZE.width);
     let height = f64::from(placement.height).max(MIN_SIZE.height);
     let wanted = NSRect::new(origin, NSSize::new(width, height));
-    let seen: f64 = screens.iter().map(|screen| common_area(wanted, *screen)).sum();
-    if seen >= width * height - 1.0 {
+    let title = NSRect::new(NSPoint::new(origin.x, origin.y + height - GRIP.height), NSSize::new(width, GRIP.height));
+    let seen: f64 = screens.iter().map(|screen| common_area(title, *screen)).sum();
+    let fits = screens.iter().any(|screen| width <= screen.size.width && height <= screen.size.height);
+    if fits && seen >= GRIP.width * GRIP.height - 1.0 {
         return wanted;
     }
     centered(main, NSSize::new(width.min(main.size.width), height.min(main.size.height)))
@@ -326,6 +332,14 @@ mod tests {
         // À cheval sur deux écrans : elle y reste.
         let across = WindowPlacement { x: -400, ..placed };
         assert_eq!(restored_frame(across, &[main, left], main).origin.x, -400.0);
+        // En partie hors de l'écran, là où l'utilisateur l'a laissée.
+        let aside = WindowPlacement { x: 700, y: -200, ..placed };
+        assert_eq!(restored_frame(aside, &[main], main).origin, NSPoint::new(700.0, -200.0));
+        // Barre de titre hors d'atteinte, au-dessus ou sur le côté.
+        for (x, y) in [(100, 500), (1_450, 100)] {
+            let lost = WindowPlacement { x, y, ..placed };
+            assert_eq!(restored_frame(lost, &[main], main), centered(main, wanted.size), "{x} {y}");
+        }
         // Plus grande que l'écran qui reste.
         let huge = WindowPlacement { x: 0, y: 0, width: 5000, height: 3000 };
         assert_eq!(restored_frame(huge, &[main], main), main);

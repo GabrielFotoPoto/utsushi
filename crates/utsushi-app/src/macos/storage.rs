@@ -78,6 +78,10 @@ impl Storage {
         }
     }
 
+    pub fn is_private(&self) -> bool {
+        self.data.borrow().is_private()
+    }
+
     pub fn starts_fullscreen(&self, is_asked: bool) -> bool {
         crate::data::starts_fullscreen(is_asked, &self.data.borrow().preferences())
     }
@@ -154,6 +158,12 @@ impl Storage {
     fn tell(&self, note: PanelNote, exclusion: ExclusionNote) {
         self.note.set(note);
         self.exclusion_note.set(exclusion);
+    }
+
+    /// Le panneau s'ouvre : ce qu'il disait la dernière fois n'est plus vrai.
+    pub fn open_panel(&self, main: &MainWindow) {
+        self.tell(PanelNote::None, ExclusionNote::None);
+        self.show(main);
     }
 
     /// Recopie l'état des données dans la fenêtre.

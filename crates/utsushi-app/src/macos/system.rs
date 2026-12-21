@@ -2,6 +2,8 @@
 //! connaître la langue et empêcher la veille.
 #![allow(unsafe_code)]
 
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
@@ -11,7 +13,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSWindow, NSWorkspace};
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSLocale, NSObjectProtocol,
-    NSProcessInfo, NSString, NSURL,
+    NSProcessInfo, NSString, NSURL, NSUserDefaults,
 };
 use utsushi_ui::Language;
 use utsushi_ui::power::{ExecutionState, Mode};
@@ -32,6 +34,7 @@ pub fn pick(window: &NSWindow, pick: Pick, prompt: &str, then: impl Fn(PathBuf) 
     panel.setPrompt(Some(&NSString::from_str(prompt)));
     let answered = panel.clone();
     let handler = RcBlock::new(move |response| {
+        forget_dialog_folder();
         if response == NSModalResponseOK
             && let Some(path) = answered.URLs().firstObject().and_then(|url| url.to_file_path())
         {
@@ -39,6 +42,33 @@ pub fn pick(window: &NSWindow, pick: Pick, prompt: &str, then: impl Fn(PathBuf) 
         }
     });
     panel.beginSheetModalForWindow_completionHandler(window, &handler);
+}
+
+/// Le dialogue retient le dernier dossier visité, en clair, dans les réglages de l'application : ni le mode privé ni les
+/// dossiers exclus ne l'en empêchent. À appeler après chaque dialogue, et au démarrage et à la fermeture au cas où AppKit
+/// écrirait après sa réponse.
+pub fn forget_dialog_folder() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    for key in ["NSNavLastRootDirectory", "NSNavLastCurrentDirectory", "NSOSPLastRootDirectory"] {
+        defaults.removeObjectForKey(&NSString::from_str(key));
+    }
+}
+
+/// Le verrou du seul lecteur qui écrit les données de l'utilisateur, tant que la valeur vit. `None` : un autre le tient. Un
+/// verrou impossible à créer ne prive de rien. L'instance unique viendra avec M.11.
+pub fn only_reader() -> Option<Option<File>> {
+    lock_in(&std::env::temp_dir())
+}
+
+fn lock_in(dir: &Path) -> Option<Option<File>> {
+    let path = dir.join("fr.utsushi.lecteur.lock");
+    let options = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).to_owned();
+    let Ok(file) = options.open(path) else { return Some(None) };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(_)) => Some(None),
+        Ok(()) => Some(Some(file)),
+    }
 }
 
 /// Montre le fichier dans le Finder. Faux s'il n'existe plus.
@@ -114,6 +144,19 @@ mod tests {
         assert!(is_held());
         activity.set(Mode::Release);
         assert!(!is_held());
+    }
+
+    #[test]
+    fn un_seul_lecteur_tient_les_donnees() {
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-verrou-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = lock_in(&dir);
+        assert!(matches!(first, Some(Some(_))));
+        assert!(lock_in(&dir).is_none());
+        drop(first);
+        assert!(matches!(lock_in(&dir), Some(Some(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(lock_in(&dir), Some(None)), "sans dossier temporaire, le lecteur garde ses données");
     }
 
     #[test]
