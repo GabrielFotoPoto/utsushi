@@ -390,6 +390,39 @@ fn given_une_piste_integree_when_le_fils_ne_sait_pas_la_lire_then_erreur_unsuppo
     }
 }
 
+/// ST.7b : lecture de bout en bout d'une piste MKV (SRT) et d'une piste MP4 (`tx3g`) dans le vrai fils confine
+/// (`utsushi-analyze-child --subtitles`), plus refus `Unsupported` sur une piste MKV compressee zlib.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_mkv_et_un_mp4_valides_when_piste_integree_lue_par_le_fils_confine_then_cues_et_zlib_refuse() {
+    use utsushi_analyze::corpus_subtitles::{reference_mkv_compressed, reference_mkv_subtitles, reference_mp4_tx3g};
+
+    let dir = Scratch::new("st7b-conteneurs");
+    let mkv_path = dir.write("ZZ-TEST-sous-titres.mkv", &reference_mkv_subtitles());
+    let mkv_cues =
+        analyse_track(&config(), &File::open(&mkv_path).expect("mkv"), Some((2, Codec::Srt)), &AtomicBool::new(false))
+            .expect("piste SRT MKV lue par le fils confine");
+    assert_eq!(mkv_cues.len(), 1);
+    assert_eq!((mkv_cues[0].start_ms, mkv_cues[0].end_ms), (4_000, 6_000));
+
+    let mp4_path = dir.write("ZZ-TEST-film.mp4", &reference_mp4_tx3g());
+    let mp4_cues =
+        analyse_track(&config(), &File::open(&mp4_path).expect("mp4"), Some((2, Codec::Tx3g)), &AtomicBool::new(false))
+            .expect("piste tx3g MP4 lue par le fils confine");
+    assert_eq!(mp4_cues.len(), 3);
+    assert_eq!(mp4_cues[0].lines[0].spans[0].text, "ZZ-TEST Bonjour");
+
+    let zlib_path = dir.write("ZZ-TEST-compresse.mkv", &reference_mkv_compressed());
+    let err = analyse_track(
+        &config(),
+        &File::open(&zlib_path).expect("mkv zlib"),
+        Some((2, Codec::Srt)),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(err, SubtitleError::Unsupported);
+}
+
 /// 10.4 : un travail annulé (changement de fichier, fermeture, autre choix) s'arrête tout de suite, sans lancer le fils.
 #[test]
 fn given_un_travail_annule_when_l_analyse_demarre_then_elle_s_arrete_sans_lancer_le_fils() {
