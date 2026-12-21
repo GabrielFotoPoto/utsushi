@@ -337,7 +337,7 @@ impl Data {
         dir.map_or_else(|_| Data::unavailable(), |dir| Data::new(Store::open(dir, now)))
     }
 
-    /// Ouvre le stockage dans `%LOCALAPPDATA%\Utsushi\`.
+    /// Ouvre le stockage dans le dossier de l'utilisateur (`utsushi_store::default_dir`).
     pub fn open_default(now: u64) -> Data {
         Data::from_dir(default_dir(), now)
     }
@@ -573,6 +573,7 @@ impl Data {
     }
 }
 
+#[cfg(windows)]
 impl Data {
     /// Instance unique (2.2) : l'événement fixe de C54 ou C55 va au journal, jamais en mode privé, jamais avec un chemin.
     pub fn instance_notice(&mut self, notice: crate::single::Notice) {
@@ -640,6 +641,11 @@ mod tests {
         }
     }
 
+    /// Un chemin fictif du système où tournent les essais.
+    fn video(name: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { r"C:\Videos" } else { "/Videos" }).join(name)
+    }
+
     impl Drop for TempDir {
         fn drop(&mut self) {
             if let Some(root) = self.0.parent() {
@@ -649,7 +655,7 @@ mod tests {
     }
 
     fn film() -> PathBuf {
-        PathBuf::from(format!(r"C:\Videos\{MARKER}.mp4"))
+        video(&format!("{MARKER}.mp4"))
     }
 
     fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -661,7 +667,7 @@ mod tests {
 
     /// Un chemin avec un caractère de contrôle : le stockage refuse de l'enregistrer.
     fn unrecordable() -> PathBuf {
-        PathBuf::from(format!(r"C:\Videos\{MARKER}") + "\n.mp4")
+        video(&format!("{MARKER}\n.mp4"))
     }
 
     fn log_text(dir: &TempDir) -> String {
@@ -707,6 +713,7 @@ mod tests {
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 
+    #[cfg(windows)]
     #[test]
     fn given_the_two_single_instance_notices_when_reported_then_fixed_events_are_logged_and_nothing_in_private_mode() {
         use crate::single::Notice;
@@ -1132,7 +1139,7 @@ mod tests {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
         for n in 0..12u64 {
-            let _ = data.on_started(Path::new(&format!(r"C:\Videos\ZZ-TEST-{n:02}.mp4")), DURATION, NOW + n);
+            let _ = data.on_started(&video(&format!("ZZ-TEST-{n:02}.mp4")), DURATION, NOW + n);
         }
         let names: Vec<String> = data.recents().into_iter().map(|r| r.name).collect();
         assert_eq!(names.len(), 10);

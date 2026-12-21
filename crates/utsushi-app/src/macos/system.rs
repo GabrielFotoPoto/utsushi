@@ -9,7 +9,10 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSWindow, NSWorkspace};
-use objc2_foundation::{NSActivityOptions, NSArray, NSLocale, NSObjectProtocol, NSProcessInfo, NSString, NSURL};
+use objc2_foundation::{
+    NSActivityOptions, NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSLocale, NSObjectProtocol,
+    NSProcessInfo, NSString, NSURL,
+};
 use utsushi_ui::Language;
 use utsushi_ui::power::{ExecutionState, Mode};
 
@@ -43,6 +46,20 @@ pub fn reveal(path: &Path) -> bool {
     let Some(url) = path.exists().then(|| NSURL::from_file_path(path)).flatten() else { return false };
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
     true
+}
+
+/// Ouvre un dossier dans le Finder.
+pub fn open_folder(path: &Path) {
+    if let Some(url) = NSURL::from_directory_path(path) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
+/// Le jour d'un instant Unix, écrit selon les réglages régionaux de l'utilisateur.
+pub fn short_date(unix_secs: u64) -> String {
+    let date = NSDate::dateWithTimeIntervalSince1970(unix_secs as f64);
+    let (day, time) = (NSDateFormatterStyle::ShortStyle, NSDateFormatterStyle::NoStyle);
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(&date, day, time).to_string()
 }
 
 /// Copie un texte brut. Faux si le presse-papiers le refuse.
@@ -97,6 +114,12 @@ mod tests {
         assert!(is_held());
         activity.set(Mode::Release);
         assert!(!is_held());
+    }
+
+    #[test]
+    fn une_date_ne_montre_que_le_jour() {
+        let shown = short_date(1_800_000_000);
+        assert!(shown.contains("15") && !shown.contains(':'), "{shown}");
     }
 
     #[test]

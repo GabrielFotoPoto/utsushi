@@ -36,13 +36,15 @@ mod scenario {
         NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSString};
-    use slint::{ComponentHandle, Timer};
+    use slint::{ComponentHandle, Model as _, Timer};
+    use utsushi_app::data::{Data, RecentItem};
     use utsushi_app::macos::app::{App, Launch, launch};
+    use utsushi_app::macos::storage;
     use utsushi_app::macos::window::view_of;
     use utsushi_ui::cmdline::Command;
     use utsushi_ui::{ErrorKind, MainWindow, Model, Screen};
 
-    use super::macos_commun::{executable, film};
+    use super::macos_commun::{executable, film, film_of};
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -51,6 +53,7 @@ mod scenario {
         std::panic::set_hook(Box::new(|panic| {
             eprintln!("fenetre_macos : {panic}");
             let _ = std::fs::remove_dir_all(folder());
+            let _ = std::fs::remove_dir_all(data_folder());
             std::process::exit(101);
         }));
         let children = executable("utsushi-decode").parent().unwrap().to_owned();
@@ -66,8 +69,12 @@ mod scenario {
             slint::spawn_local(scenario).expect("boucle d'événements");
         };
         let command = Command::default();
-        launch(Launch { command, children, is_background: true, on_ready: Some(Box::new(on_ready)) }).expect("lecteur");
+        let data = Data::from_dir(Ok(data_folder()), storage::now());
+        launch(Launch { command, data, children, is_background: true, on_ready: Some(Box::new(on_ready)) })
+            .expect("lecteur");
         assert!(*is_over.borrow(), "le lecteur s'est fermé avant la fin de l'essai");
+        assert!(stored().preferences().window.is_some(), "la place de la fenêtre est gardée en quittant");
+        std::fs::remove_dir_all(data_folder()).expect("nettoyage");
         println!("fenetre_macos : ok");
     }
 
@@ -181,6 +188,8 @@ mod scenario {
         async fn run(&self) {
             self.check_menus();
             self.press("⌘B");
+            assert!(self.main().get_first_use());
+            assert!(!data_folder().exists(), "CM21 : rien à écrire, aucun dossier");
             assert!(self.app.model().marker_a_us().is_none(), "sans vidéo, rien ne se règle");
 
             let folder = Folder::new();
@@ -192,6 +201,7 @@ mod scenario {
             self.check_playlist().await;
             self.check_fullscreen().await;
             self.check_truncated_file().await;
+            self.check_storage().await;
             self.check_slow_opening().await;
         }
 
@@ -348,12 +358,13 @@ mod scenario {
             if self.reaches_fullscreen().await {
                 self.until("barre du plein écran", App::is_bar_visible).await;
                 self.until("barre masquée sans activité", |app| !app.is_bar_visible()).await;
+                self.expect("⎋", |model| !model.is_fullscreen()).await;
             } else {
                 println!(
                     "fenetre_macos : NON VÉRIFIÉ, le plein écran et sa barre (refusé par macOS : écran verrouillé ou scénario en arrière-plan)"
                 );
+                self.until_model("fenêtre rétablie sans transition", |model| !model.is_fullscreen()).await;
             }
-            self.expect("⎋", |model| !model.is_fullscreen()).await;
             // Le temps que macOS ramène la fenêtre sur son bureau.
             pause(1_500).await;
             self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
@@ -369,6 +380,42 @@ mod scenario {
                 pause(50).await;
             }
             true
+        }
+
+        /// CM21 : récents et reprise d'un fichier à l'autre, sans chemin dans la reprise ; rien en mode privé.
+        async fn check_storage(&self) {
+            self.main().invoke_acknowledge_first_use();
+            assert!(!self.main().get_first_use());
+
+            let long = folder().join("DEMO-long.mov");
+            std::fs::write(&long, film_of(500)).expect("film");
+            self.app.open_path(long.clone());
+            self.until("récent", |_| is_first_recent(&long)).await;
+            self.main().invoke_seek_to(9.0);
+            self.until_model("saut", |model| model.position_us() >= 9_000_000).await;
+            self.app.open_path(folder().join("DEMO-1.mov"));
+            self.until("autre récent", |_| !is_first_recent(&long)).await;
+            let resume = std::fs::read_to_string(data_folder().join("resume.dat")).expect("reprise");
+            assert!(!resume.contains("DEMO") && resume.lines().count() == 2, "{resume}");
+
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            assert!(self.main().get_recents().row_data(1).is_some_and(|row| row.name == "DEMO-long.mov"));
+            self.main().invoke_open_recent(1);
+            self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;
+            assert!(self.main().get_notice_resume().contains("0:09"), "{}", self.main().get_notice_resume());
+
+            self.main().invoke_pref_set("private".into(), 1);
+            assert!(self.main().get_private_mode() && !self.main().get_recents_enabled());
+            let before = stored().recents();
+            self.app.open_path(folder().join("DEMO-2.mov"));
+            self.until_model("lecture privée", |model| model.is_playing() && model.position_us() > 200_000).await;
+            assert_eq!(stored().recents(), before, "le mode privé n'écrit rien");
+            self.main().invoke_pref_set("private".into(), 0);
+
+            self.main().invoke_pref_set("theme".into(), 1);
+            assert_eq!(stored().preferences().theme, utsushi_store::Theme::Light);
+            self.main().invoke_erase_history();
+            assert!(stored().recents().is_empty() && !data_folder().join("resume.key").exists());
         }
 
         /// CM16 : un message lisible, sans chemin, et la fenêtre répond.
@@ -425,6 +472,19 @@ mod scenario {
 
     fn folder() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("DEMO-utsushi-dossier-{}", std::process::id()))
+    }
+
+    fn data_folder() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("DEMO-utsushi-donnees-{}", std::process::id()))
+    }
+
+    /// Ce qu'une prochaine ouverture lirait sur le disque.
+    fn stored() -> Data {
+        Data::from_dir(Ok(data_folder()), storage::now())
+    }
+
+    fn is_first_recent(path: &Path) -> bool {
+        stored().recents().first().is_some_and(|item: &RecentItem| item.path == path)
     }
 
     /// Un dossier de deux films, effacé à la fin.

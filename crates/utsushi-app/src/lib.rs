@@ -21,7 +21,7 @@ pub mod audio;
 pub mod clock;
 #[cfg(windows)]
 pub mod current;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod data;
 #[cfg(windows)]
 pub mod dialog;

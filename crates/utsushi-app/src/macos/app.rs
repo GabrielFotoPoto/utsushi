@@ -23,7 +23,7 @@ use slint::winit_030::winit::window::WindowLevel;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use utsushi_ipc::ProbeInfo;
-use utsushi_render::{ColorSetting, LogicalRect, Matrix, VideoView, to_physical};
+use utsushi_render::{LogicalRect, Matrix, VideoView, to_physical};
 use utsushi_ui::actions::input_from_slint_on_macos;
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
@@ -35,15 +35,18 @@ use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
     ActionId, ActionTable, BarWindow, ContextState, Effect, ErrorKind, Gesture, Input, Language, MainWindow, Model,
     Modifiers, Platform, PropertiesWindow, Screen, ShortcutsWindow, Texts, UserError, apply_theme_to_bar,
-    apply_theme_to_main, apply_theme_to_properties, apply_theme_to_shortcuts, sanitize_display_name,
+    apply_theme_to_main, apply_theme_to_properties, apply_theme_to_shortcuts, format_time, sanitize_display_name,
     wire_seek_time_bar, wire_seek_time_main,
 };
 
 use super::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started};
 use super::menu::{Commands, ItemState, Menus};
 use super::osd::Overlay;
+use super::storage;
+use super::storage::{Notice, Settings, Storage};
 use super::system::{self, Activity, Pick};
-use super::window::{self, ChildWindow, FullscreenWatch, bottom_strip, centered};
+use super::window::{self, ChildWindow, Watch, bottom_strip, centered};
+use crate::data::{Data, ExclusionNote};
 use crate::folder::{self, Direction};
 use crate::panels;
 
@@ -84,21 +87,12 @@ fn window_error(error: impl fmt::Display) -> StartError {
     StartError::Window(error.to_string())
 }
 
-/// Ce que l'utilisateur règle, le temps de la session.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Preferences {
-    /// `None` : celle du système.
-    language: Option<Language>,
-    theme: ThemeId,
-    color: ColorSetting,
-    is_always_on_top: bool,
-}
-
 type OnReady = Box<dyn FnOnce(&Rc<App>)>;
 
 /// Comment lancer l'application.
 pub struct Launch {
     pub command: Command,
+    pub data: Data,
     /// Dossier des exécutables des processus fils.
     pub children: PathBuf,
     /// Sans icône dans le Dock et sans prendre le premier plan (tests).
@@ -123,7 +117,8 @@ pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
     // Lancé par un lien symbolique, macOS donne le chemin du lien.
     let exe = exe.canonicalize().unwrap_or(exe);
-    launch(Launch { command, children: children_of(&exe), is_background: false, on_ready: None })
+    let data = Data::open_default(storage::now());
+    launch(Launch { command, data, children: children_of(&exe), is_background: false, on_ready: None })
 }
 
 /// Où sont les fils du lecteur `exe` : à côté de lui, ou dans `Contents/Helpers` du paquet. Dans `Contents/MacOS`, macOS
@@ -137,11 +132,14 @@ fn children_of(exe: &Path) -> PathBuf {
 }
 
 pub fn launch(launch: Launch) -> Result<(), StartError> {
-    let theme = Theme::builtin(ThemeId::default()).map_err(|error| StartError::Theme(error.to_string()))?;
+    let Launch { command, data, children, is_background, on_ready } = launch;
+    let storage = Storage::new(data);
+    let settings = storage.settings();
+    let theme = Theme::builtin(settings.theme).map_err(|error| StartError::Theme(error.to_string()))?;
     let mut event_loop = EventLoop::with_user_event();
     // Notre barre des menus remplace celle de winit.
     event_loop.with_default_menu(false);
-    if launch.is_background {
+    if is_background {
         event_loop.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
     }
     slint::BackendSelector::new()
@@ -152,7 +150,7 @@ pub fn launch(launch: Launch) -> Result<(), StartError> {
         .map_err(window_error)?;
 
     let main = MainWindow::new().map_err(window_error)?;
-    system::language().apply().map_err(window_error)?;
+    settings.language.apply().map_err(window_error)?;
     announce_platform(&main.global::<Platform>());
     apply_theme_to_main(&main, &theme);
     wire_seek_time_main(&main);
@@ -160,7 +158,8 @@ pub fn launch(launch: Launch) -> Result<(), StartError> {
 
     // La vue AppKit n'existe qu'après un tour de la boucle d'événements : la suite s'y fait.
     let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
-    finish_when_ready(Rc::new(RefCell::new(Some((main, theme, launch)))), failure.clone());
+    let start = Start { main, theme, storage, command, children, on_ready };
+    finish_when_ready(Rc::new(RefCell::new(Some(start))), failure.clone());
     let result = slint::run_event_loop().map_err(window_error);
     if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
         app.shut_down();
@@ -168,19 +167,29 @@ pub fn launch(launch: Launch) -> Result<(), StartError> {
     failure.take().map_or(result, Err)
 }
 
-type Pending = Rc<RefCell<Option<(MainWindow, Theme, Launch)>>>;
+/// Ce qui attend que la fenêtre existe.
+struct Start {
+    main: MainWindow,
+    theme: Theme,
+    storage: Storage,
+    command: Command,
+    children: PathBuf,
+    on_ready: Option<OnReady>,
+}
+
+type Pending = Rc<RefCell<Option<Start>>>;
 
 fn finish_when_ready(pending: Pending, failure: Rc<RefCell<Option<StartError>>>) {
     Timer::single_shot(Duration::from_millis(1), move || {
         let is_ready = pending
             .borrow()
             .as_ref()
-            .is_some_and(|(main, ..)| window::view_of(main.window()).and_then(|view| view.window()).is_some());
+            .is_some_and(|start| window::view_of(start.main.window()).and_then(|view| view.window()).is_some());
         if !is_ready {
             return finish_when_ready(pending, failure);
         }
-        let Some((main, theme, launch)) = pending.take() else { return };
-        if let Err(error) = App::start(main, theme, launch) {
+        let Some(start) = pending.take() else { return };
+        if let Err(error) = App::start(start) {
             *failure.borrow_mut() = Some(error);
             let _ = slint::quit_event_loop();
         }
@@ -191,7 +200,7 @@ fn announce_platform(platform: &Platform<'_>) {
     platform.set_macos(true);
     platform.set_has_sound(false);
     platform.set_has_subtitles(false);
-    platform.set_has_storage(false);
+    platform.set_has_storage(true);
 }
 
 /// Le fichier ouvert ou en cours d'ouverture.
@@ -200,6 +209,8 @@ struct OpenFile {
     /// Les événements d'une demande plus ancienne ne le concernent pas.
     serial: u32,
     probe: Option<(Box<ProbeInfo>, Option<u64>)>,
+    /// Une image a été montrée : le fichier est dans les récents et sa position compte.
+    is_presented: bool,
 }
 
 pub struct App {
@@ -208,7 +219,8 @@ pub struct App {
     window: Retained<NSWindow>,
     mtm: MainThreadMarker,
     model: RefCell<Model>,
-    preferences: Cell<Preferences>,
+    storage: Storage,
+    settings: Cell<Settings>,
     theme: RefCell<Theme>,
     /// Arrêté avant que la vue ne soit libérée.
     engine: RefCell<Option<Engine>>,
@@ -239,19 +251,25 @@ pub struct App {
     last_drop: Cell<Option<Instant>>,
     wants_fullscreen: Cell<bool>,
     /// Dernier plein écran demandé ici, tant que macOS ne l'a pas atteint.
-    asked_fullscreen: Cell<Option<(bool, Instant)>>,
-    fullscreen_watch: RefCell<Option<FullscreenWatch>>,
+    asked_fullscreen: Cell<Option<bool>>,
+    fullscreen_timer: Timer,
+    watches: RefCell<Vec<Watch>>,
     origin: Instant,
 }
 
 impl App {
-    fn start(main: MainWindow, theme: Theme, launch: Launch) -> Result<(), StartError> {
+    fn start(start: Start) -> Result<(), StartError> {
+        let Start { main, theme, storage, command, children, on_ready } = start;
         let missing = || StartError::Window("vue introuvable".into());
         let view = window::view_of(main.window()).ok_or_else(missing)?;
         let window = view.window().ok_or_else(missing)?;
         let mtm = MainThreadMarker::from(&*window);
         let table = ActionTable::macos().map_err(window_error)?;
 
+        let settings = storage.settings();
+        if let Some(placement) = storage.window() {
+            window::restore(&window, placement);
+        }
         let video = VideoView::create(&view);
         video.set_visible(false);
         let overlay = Overlay::create(&view, &theme);
@@ -260,11 +278,11 @@ impl App {
         let size = main.window().size();
         let engine = Engine::start(
             EngineConfig {
-                reaper_exe: launch.children.join("utsushi-reaper"),
-                analyze_exe: launch.children.join("utsushi-analyze-child"),
-                decode_exe: launch.children.join("utsushi-decode"),
+                reaper_exe: children.join("utsushi-reaper"),
+                analyze_exe: children.join("utsushi-analyze-child"),
+                decode_exe: children.join("utsushi-decode"),
                 timeouts: utsushi_process::Timeouts::default(),
-                color: ColorSetting::default(),
+                color: settings.color,
             },
             Some(video.target(size.width.max(1), size.height.max(1))),
             move |event| {
@@ -282,7 +300,7 @@ impl App {
             window,
             mtm,
             model: RefCell::new(Model::new(table)),
-            preferences: Cell::default(),
+            settings: Cell::new(settings),
             theme: RefCell::new(theme),
             engine: RefCell::new(Some(engine)),
             events,
@@ -309,14 +327,18 @@ impl App {
             is_control_held: Cell::default(),
             is_control_click: Cell::default(),
             last_drop: Cell::default(),
-            wants_fullscreen: Cell::new(launch.command.fullscreen),
+            wants_fullscreen: Cell::new(storage.starts_fullscreen(command.fullscreen)),
+            storage,
             asked_fullscreen: Cell::default(),
-            fullscreen_watch: RefCell::default(),
+            fullscreen_timer: Timer::default(),
+            watches: RefCell::default(),
             origin: Instant::now(),
         });
         app.wire();
         let on_settled = app.callback(|app, is_full| app.on_fullscreen_settled(is_full));
-        *app.fullscreen_watch.borrow_mut() = Some(FullscreenWatch::new(&app.window, on_settled));
+        let on_end = app.callback(|app, ()| app.save_session());
+        *app.watches.borrow_mut() =
+            vec![Watch::fullscreen(&app.window, on_settled), Watch::termination(move || on_end(()))];
         let menus = Menus::install(mtm, app.model.borrow().table(), &app.menu_labels(), MenuCommands(app.weak.clone()));
         *app.menus.borrow_mut() = Some(menus);
         APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -327,12 +349,13 @@ impl App {
             width: main.get_vw(),
             height: main.get_vh(),
         });
-        app.show_preferences();
+        app.apply_window_level();
+        app.storage.show(main);
         app.refresh();
-        if let Some(path) = launch.command.open {
+        if let Some(path) = command.open {
             app.open_path(path);
         }
-        if let Some(on_ready) = launch.on_ready {
+        if let Some(on_ready) = on_ready {
             on_ready(&app);
         }
         Ok(())
@@ -388,6 +411,7 @@ impl App {
         main.on_pointer_moved(move || on_moved(()));
         let on_set = self.callback(|app, (name, value): (slint::SharedString, i32)| app.on_preference(&name, value));
         main.on_pref_set(move |name, value| on_set((name, value)));
+        self.wire_storage();
         main.window().on_close_requested(|| {
             let _ = slint::quit_event_loop();
             CloseRequestResponse::HideWindow
@@ -396,6 +420,49 @@ impl App {
         main.window().on_winit_window_event(move |_, event| {
             weak.upgrade().map_or(EventResult::Propagate, |app| app.on_window_event(event))
         });
+    }
+
+    /// Les boutons de l'écran d'accueil et des préférences qui touchent aux données gardées.
+    fn wire_storage(&self) {
+        let main = &self.main;
+        let button = |run: fn(&App)| {
+            let run = self.callback(move |app, ()| {
+                run(app);
+                app.apply_settings();
+            });
+            move || run(())
+        };
+        main.on_clear_recents(button(|app| app.storage.erase(Data::clear_recents)));
+        main.on_clear_resume(button(|app| app.storage.erase(Data::clear_resume)));
+        main.on_erase_history(button(|app| app.storage.erase(Data::erase_history)));
+        main.on_reset_confirmed(button(|app| app.storage.reset()));
+        main.on_replace_faulty(button(|app| app.storage.replace_faulty_file()));
+        main.on_acknowledge_first_use(button(|app| app.storage.dismiss(Notice::FirstUse)));
+        main.on_dismiss_fault(button(|app| app.storage.dismiss(Notice::FaultyFile)));
+        main.on_dismiss_storage_notice(button(|app| app.storage.dismiss(Notice::NoFolder)));
+        main.on_add_excluded(button(App::exclude_folder));
+        main.on_retry_excluded(button(|app| {
+            app.storage.change_exclusions(|data| {
+                data.reload_exclusions();
+                ExclusionNote::None
+            });
+        }));
+        main.on_open_data_folder(button(|app| {
+            if let Some(folder) = app.storage.folder() {
+                system::open_folder(&folder);
+            }
+        }));
+        main.on_remove_excluded(self.callback(|app, index: i32| {
+            app.storage.change_exclusions(|data| {
+                usize::try_from(index).map_or(ExclusionNote::NotAFolder, |index| data.remove_exclusion(index))
+            });
+            app.storage.show(&app.main);
+        }));
+        main.on_open_recent(self.callback(|app, index| {
+            if let Some(path) = app.storage.recent(index) {
+                app.open_path(path);
+            }
+        }));
     }
 
     // --- Entrées ------------------------------------------------------------------------------------------------
@@ -505,10 +572,11 @@ impl App {
         if action != ActionId::CloseFile {
             return self.change(|model| model.perform(action));
         }
-        if let Some(sheet) = self.window.attachedSheet() {
+        let key_window = NSApplication::sharedApplication(self.mtm).keyWindow();
+        let is_key = |window: &NSWindow| key_window.as_ref().is_none_or(|key| std::ptr::eq(&**key, window));
+        if let Some(sheet) = self.window.attachedSheet().filter(|sheet| is_key(sheet)) {
             return self.window.endSheet_returnCode(&sheet, NSModalResponseCancel);
         }
-        let key_window = NSApplication::sharedApplication(self.mtm).keyWindow();
         if let Some(other) = key_window.as_ref().filter(|window| !self.owns(window)) {
             // « À propos », par exemple.
             return other.performClose(None);
@@ -607,10 +675,10 @@ impl App {
                 Effect::Osd(message) => self.show_osd(message),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
                 Effect::ToggleAlwaysOnTop => {
-                    let is_on_top = self.preferences.get().is_always_on_top;
+                    let is_on_top = self.settings.get().is_always_on_top;
                     self.on_preference("always-on-top", i32::from(!is_on_top));
                 }
-                Effect::OpenPreferences => self.show_preferences(),
+                Effect::OpenPreferences => self.storage.show(&self.main),
                 Effect::NextFile => self.open_neighbor(Direction::Next),
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
@@ -701,9 +769,10 @@ impl App {
         let Ok(path) = checked_path(path.into_os_string()) else {
             return self.refuse(ErrorKind::OpenFailed);
         };
+        self.leave_file();
         let effects = self.model.borrow_mut().opening();
         let serial = self.model.borrow().seek_serial();
-        *self.file.borrow_mut() = Some(OpenFile { path: path.clone(), serial, probe: None });
+        *self.file.borrow_mut() = Some(OpenFile { path: path.clone(), serial, probe: None, is_presented: false });
         self.show_matrix_notice(None);
         self.show_properties();
         self.send(EngineCommand::Open { path, serial });
@@ -746,12 +815,22 @@ impl App {
         self.file.borrow().as_ref().map(|file| file.path.clone())
     }
 
+    /// On quitte le fichier, ou il est fini : sa position est gardée ou oubliée. Sans image montrée, rien ne change.
+    fn leave_file(&self) {
+        let model = self.model.borrow();
+        if let Some(file) = self.file.borrow().as_ref().filter(|file| file.is_presented && model.has_video()) {
+            self.storage.on_leave(&file.path, model.position_us(), model.duration_us(), model.is_ended());
+        }
+    }
+
     fn close_file(&self) {
+        self.leave_file();
         self.send(EngineCommand::Close);
         self.bitrate_timer.stop();
         self.forget_file();
         self.clear_playlist();
         self.clear_folder_notice();
+        self.storage.show(&self.main);
         self.change(Model::closed);
     }
 
@@ -803,7 +882,12 @@ impl App {
                     self.on_started(&started);
                 }
             }
-            Event::Position { us, serial } => self.change(|model| model.position(us, serial)),
+            Event::Position { us, serial } => {
+                if self.is_current(serial) {
+                    self.on_presented();
+                }
+                self.change(|model| model.position(us, serial));
+            }
             Event::Limited { percent, requested } => self.change(|model| model.limited(percent, requested)),
             Event::Bitrate(value) => {
                 let message = self.model.borrow().bitrate_message(value);
@@ -813,7 +897,13 @@ impl App {
             }
             // Un saut ou un autre fichier demandé entre-temps : ce n'est plus la fin.
             Event::Ended { serial } if serial < self.model.borrow().seek_serial() => {}
-            Event::Ended { .. } => self.change(Model::ended),
+            Event::Ended { .. } => {
+                self.change(Model::ended);
+                // Une boucle ou le fichier suivant de la liste ne finissent pas la lecture.
+                if self.model.borrow().is_ended() {
+                    self.leave_file();
+                }
+            }
             Event::Failed { error, serial } => {
                 if self.is_current(serial) {
                     self.on_failed(error);
@@ -837,6 +927,11 @@ impl App {
             }
         }
         self.show_matrix_notice(Some(started));
+        let resume = self.shown_path().and_then(|path| self.storage.resume_target(&path, started.duration_us));
+        if let Some(target) = resume {
+            self.main.set_notice_resume(format_time(target).into());
+            self.change(|model| model.seek_absolute(target));
+        }
         self.refresh();
         let is_fullscreen = self.model.borrow().is_fullscreen();
         if self.wants_fullscreen.replace(false) && !is_fullscreen {
@@ -851,6 +946,19 @@ impl App {
         self.forget_file();
         self.wants_fullscreen.set(false);
         self.change(|model| model.failed(UserError::new(kind)));
+    }
+
+    /// Une image du fichier ouvert est à l'écran ; la première fois, il entre dans les récents.
+    fn on_presented(&self) {
+        let path = match self.file.borrow_mut().as_mut() {
+            Some(file) if !file.is_presented => {
+                file.is_presented = true;
+                file.path.clone()
+            }
+            _ => return,
+        };
+        self.storage.note_presented(&path);
+        self.storage.show(&self.main);
     }
 
     fn on_failed(&self, error: UserError) {
@@ -875,6 +983,7 @@ impl App {
             Matrix::Bt601 => "BT.601",
             Matrix::Bt709 => "BT.709",
         });
+        self.main.set_notice_resume("".into());
         self.main.set_notice_matrix(name.into());
         self.main.set_notice_lines(guessed.map_or(0, |started| i32::try_from(started.height).unwrap_or(i32::MAX)));
     }
@@ -977,7 +1086,14 @@ impl App {
     /// Le plein écran de macOS : la fenêtre a son propre bureau.
     fn set_fullscreen(&self, on: bool) {
         if self.is_window_fullscreen() != on || self.asked_fullscreen.get().is_some() {
-            self.asked_fullscreen.set(Some((on, Instant::now())));
+            self.asked_fullscreen.set(Some(on));
+            // macOS n'annonce pas une transition qu'il refuse.
+            let on_limit = self.callback(|app, ()| {
+                if app.asked_fullscreen.take().is_some() {
+                    app.on_fullscreen_settled(app.is_window_fullscreen());
+                }
+            });
+            self.fullscreen_timer.start(TimerMode::SingleShot, FULLSCREEN_LIMIT, move || on_limit(()));
         }
         self.main.window().set_fullscreen(on);
         if on {
@@ -996,15 +1112,12 @@ impl App {
     /// Le bouton vert ou Mission Control ont pu changer l'état sans passer par le modèle. `is_full` : ce que macOS a
     /// atteint, sa transition finie. Pendant qu'elle dure, seule compte la dernière demande faite ici.
     fn follow_fullscreen(&self, is_full: bool) {
-        if let Some((asked, at)) = self.asked_fullscreen.get()
-            && at.elapsed() < FULLSCREEN_LIMIT
-        {
+        if let Some(asked) = self.asked_fullscreen.get() {
             if asked == is_full {
                 self.asked_fullscreen.set(None);
             }
             return;
         }
-        self.asked_fullscreen.set(None);
         let (is_known, has_video) = {
             let model = self.model.borrow();
             (model.is_fullscreen(), model.has_video())
@@ -1211,64 +1324,47 @@ impl App {
     // --- Préférences ----------------------------------------------------------------------------------------------
 
     fn language(&self) -> Language {
-        Language::resolve(self.preferences.get().language, system::language())
+        self.settings.get().language
     }
 
     fn on_preference(&self, name: &str, value: i32) {
-        let mut preferences = self.preferences.get();
-        match (name, value) {
-            ("language", 1) => preferences.language = Some(Language::French),
-            ("language", 2) => preferences.language = Some(Language::English),
-            ("language", _) => preferences.language = None,
-            ("theme", 1) => preferences.theme = ThemeId::Light,
-            ("theme", 2) => preferences.theme = ThemeId::HighContrast,
-            ("theme", _) => preferences.theme = ThemeId::Dark,
-            ("matrix", 1) => preferences.color = ColorSetting::Bt601,
-            ("matrix", 2) => preferences.color = ColorSetting::Bt709,
-            ("matrix", _) => preferences.color = ColorSetting::Auto,
-            ("always-on-top", _) => preferences.is_always_on_top = value != 0,
-            _ => return,
+        if self.storage.change(name, value) {
+            self.apply_settings();
         }
-        let before = self.preferences.replace(preferences);
-        if before.language != preferences.language {
+    }
+
+    /// Les données ont changé : la fenêtre et le moteur suivent.
+    fn apply_settings(&self) {
+        let settings = self.storage.settings();
+        let before = self.settings.replace(settings);
+        if before.language != settings.language {
             self.apply_language();
         }
-        if before.theme != preferences.theme {
-            self.apply_theme(preferences.theme);
+        if before.theme != settings.theme {
+            self.apply_theme(settings.theme);
         }
-        if before.color != preferences.color {
-            self.send(EngineCommand::SetColor(preferences.color));
+        if before.color != settings.color {
+            self.send(EngineCommand::SetColor(settings.color));
         }
-        if before.is_always_on_top != preferences.is_always_on_top {
+        if before.is_always_on_top != settings.is_always_on_top {
             self.apply_window_level();
         }
-        self.show_preferences();
+        self.storage.show(&self.main);
     }
 
     fn apply_window_level(&self) {
-        let is_on_top = self.preferences.get().is_always_on_top;
+        let is_on_top = self.settings.get().is_always_on_top;
         let level = if is_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
         self.main.window().with_winit_window(|window| window.set_window_level(level));
     }
 
-    fn show_preferences(&self) {
-        let preferences = self.preferences.get();
-        self.main.set_pref_language(match preferences.language {
-            None => 0,
-            Some(Language::French) => 1,
-            Some(Language::English) => 2,
+    fn exclude_folder(&self) {
+        let prompt = self.main.global::<Texts>().get_add_folder();
+        let then = self.callback(|app, path: PathBuf| {
+            app.storage.change_exclusions(|data| data.add_exclusion(&path));
+            app.storage.show(&app.main);
         });
-        self.main.set_pref_theme(match preferences.theme {
-            ThemeId::Dark => 0,
-            ThemeId::Light => 1,
-            ThemeId::HighContrast => 2,
-        });
-        self.main.set_pref_matrix(match preferences.color {
-            ColorSetting::Auto => 0,
-            ColorSetting::Bt601 => 1,
-            ColorSetting::Bt709 => 2,
-        });
-        self.main.set_pref_always_on_top(preferences.is_always_on_top);
+        system::pick(&self.window, Pick::Folder, &prompt, then);
     }
 
     fn menu_labels(&self) -> impl Fn(&str) -> String {
@@ -1330,7 +1426,7 @@ impl App {
             ActionId::TogglePlaylistShuffle => model.playlist().is_shuffled(),
             ActionId::ToggleRemaining => model.remaining(),
             ActionId::ToggleBitrate => model.is_bitrate_shown(),
-            ActionId::ToggleAlwaysOnTop => self.preferences.get().is_always_on_top,
+            ActionId::ToggleAlwaysOnTop => self.settings.get().is_always_on_top,
             _ => false,
         };
         ItemState { is_enabled, is_checked }
@@ -1342,14 +1438,24 @@ impl App {
         let _ = slint::quit_event_loop();
     }
 
+    /// Ce qu'on retrouvera à la prochaine ouverture : la position du fichier et la place de la fenêtre.
+    fn save_session(&self) {
+        self.leave_file();
+        if let Some(placement) = window::placement_of(&self.window) {
+            self.storage.remember_window(placement);
+        }
+    }
+
     /// Le moteur s'arrête avant que la vue ne disparaisse.
     fn shut_down(&self) {
+        self.save_session();
         self.guard.borrow_mut().update(false);
         self.idle_timer.stop();
+        self.fullscreen_timer.stop();
         self.osd_timer.stop();
         self.bitrate_timer.stop();
         drop(self.engine.take());
-        *self.fullscreen_watch.borrow_mut() = None;
+        self.watches.borrow_mut().clear();
         *self.bar.borrow_mut() = None;
         *self.shortcuts.borrow_mut() = None;
         *self.properties.borrow_mut() = None;
@@ -1375,7 +1481,7 @@ impl App {
     }
 
     pub fn is_always_on_top(&self) -> bool {
-        self.preferences.get().is_always_on_top
+        self.settings.get().is_always_on_top
     }
 
     pub fn is_bar_visible(&self) -> bool {

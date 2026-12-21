@@ -12,8 +12,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDidEnterFullScreenNotification,
-    NSWindowDidExitFullScreenNotification, NSWindowOrderingMode,
+    NSApplication, NSApplicationWillTerminateNotification, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNotificationName, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -21,6 +22,7 @@ use objc2_foundation::{
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, PlatformError, Timer};
+use utsushi_store::WindowPlacement;
 
 /// Attente de la fenêtre système : elle n'existe qu'après un tour de la boucle d'événements.
 const RETRY: Duration = Duration::from_millis(5);
@@ -68,13 +70,13 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
         let missing = || PlatformError::Other("fenêtre du lecteur introuvable".into());
         let view = view_of(parent).ok_or_else(missing)?;
         let window = view.window().ok_or_else(missing)?;
-        let had_focus = NSApplication::sharedApplication(window.mtm()).keyWindow();
+        let had_focus = NSApplication::sharedApplication(window.mtm()).keyWindow().unwrap_or_else(|| window.clone());
         let component = build()?;
         component.window().set_size(LogicalSize::new(frame.size.width as f32, frame.size.height as f32));
         component.window().set_position(from_top_left(frame, MainThreadMarker::from(&*window)));
         component.show()?;
         let wanted = Rc::new(Cell::new(Wanted { frame, is_visible: true, wants_focus: takes_focus }));
-        let had_focus = Rc::new(RefCell::new(had_focus));
+        let had_focus = Rc::new(RefCell::new(Some(had_focus)));
         let child = ChildWindow { component, parent: window, wanted, takes_focus, had_focus };
         child.settle();
         Ok(child)
@@ -167,9 +169,10 @@ fn settle<C: ComponentHandle + 'static>(
         if wants_focus {
             window.makeKeyWindow();
         } else if let Some(previous) = had_focus.take()
-            && window.isKeyWindow()
+            && (window.isKeyWindow() || NSApplication::sharedApplication(window.mtm()).keyWindow().is_none())
         {
-            // winit donne le clavier à toute fenêtre qu'il crée : il revient à celle qui l'avait, panneau compris.
+            // winit donne le clavier à toute fenêtre qu'il crée, même dans une application qui n'est plus devant : il revient
+            // à celle qui l'avait, panneau compris.
             previous.makeKeyWindow();
         }
     } else {
@@ -182,11 +185,27 @@ fn settle<C: ComponentHandle + 'static>(
     }
 }
 
-/// Prévient quand macOS a fini d'entrer en plein écran (`true`) ou d'en sortir, quelle qu'en soit l'origine.
-pub struct FullscreenWatch(Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>);
+/// Ce qu'AppKit annonce et que ni winit ni Slint ne transmettent.
+pub struct Watch(Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>);
 
-impl FullscreenWatch {
-    pub fn new(window: &NSWindow, on_settled: impl Fn(bool) + 'static) -> FullscreenWatch {
+impl Watch {
+    /// macOS termine l'application (extinction, « Quitter » du Dock) : la boucle d'événements ne rendra pas la main.
+    pub fn termination(on_end: impl Fn() + 'static) -> Watch {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| on_end());
+        // SAFETY : constante d'AppKit, toujours présente ; annonce publiée sur le fil principal, où vit ce que le bloc retient.
+        let observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationWillTerminateNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        Watch(vec![observer])
+    }
+
+    /// macOS a fini d'entrer en plein écran (`true`) ou d'en sortir, quelle qu'en soit l'origine.
+    pub fn fullscreen(window: &NSWindow, on_settled: impl Fn(bool) + 'static) -> Watch {
         let on_settled = Rc::new(on_settled);
         // SAFETY : constantes d'AppKit, toujours présentes.
         let names =
@@ -208,11 +227,11 @@ impl FullscreenWatch {
                 )
             }
         };
-        FullscreenWatch(names.into_iter().map(observe).collect())
+        Watch(names.into_iter().map(observe).collect())
     }
 }
 
-impl Drop for FullscreenWatch {
+impl Drop for Watch {
     fn drop(&mut self) {
         for observer in &self.0 {
             let observer: &AnyObject = observer.as_ref();
@@ -220,6 +239,53 @@ impl Drop for FullscreenWatch {
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer) };
         }
     }
+}
+
+/// Plus petite fenêtre rouverte, en points.
+const MIN_SIZE: NSSize = NSSize::new(640.0, 420.0);
+
+/// Le cadre de la fenêtre en points d'AppKit (depuis le bas de l'écran principal), cadre du système compris. `None` en plein
+/// écran ou dans le Dock : ce n'est pas la place que l'utilisateur lui a donnée.
+pub fn placement_of(window: &NSWindow) -> Option<WindowPlacement> {
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) || window.isMiniaturized() {
+        return None;
+    }
+    let NSRect { origin, size } = window.frame();
+    let placement = WindowPlacement {
+        x: origin.x.round() as i32,
+        y: origin.y.round() as i32,
+        width: size.width.round() as u32,
+        height: size.height.round() as u32,
+    };
+    placement.in_bounds().then_some(placement)
+}
+
+/// Rouvre la fenêtre à sa place, ou au centre de l'écran principal si les écrans ont changé.
+pub fn restore(window: &NSWindow, placement: WindowPlacement) {
+    let mtm = window.mtm();
+    let screens: Vec<NSRect> = NSScreen::screens(mtm).iter().map(|screen| screen.frame()).collect();
+    let Some(main) = NSScreen::mainScreen(mtm) else { return };
+    window.setFrame_display(restored_frame(placement, &screens, main.visibleFrame()), true);
+}
+
+fn restored_frame(placement: WindowPlacement, screens: &[NSRect], main: NSRect) -> NSRect {
+    let origin = NSPoint::new(placement.x.into(), placement.y.into());
+    let width = f64::from(placement.width).max(MIN_SIZE.width);
+    let height = f64::from(placement.height).max(MIN_SIZE.height);
+    let wanted = NSRect::new(origin, NSSize::new(width, height));
+    let seen: f64 = screens.iter().map(|screen| common_area(wanted, *screen)).sum();
+    if seen >= width * height - 1.0 {
+        return wanted;
+    }
+    centered(main, NSSize::new(width.min(main.size.width), height.min(main.size.height)))
+}
+
+fn common_area(a: NSRect, b: NSRect) -> f64 {
+    let along = |start: f64, length: f64, other: f64, other_length: f64| {
+        ((start + length).min(other + other_length) - start.max(other)).max(0.0)
+    };
+    along(a.origin.x, a.size.width, b.origin.x, b.size.width)
+        * along(a.origin.y, a.size.height, b.origin.y, b.size.height)
 }
 
 /// `size` au centre de `around`.
@@ -247,6 +313,24 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    #[test]
+    fn la_fenetre_revient_a_sa_place_ou_au_centre_si_l_ecran_a_disparu() {
+        let main = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 982.0));
+        let left = NSRect::new(NSPoint::new(-1920.0, 0.0), NSSize::new(1920.0, 1080.0));
+        let placed = WindowPlacement { x: -1000, y: 100, width: 900, height: 600 };
+        let wanted = NSRect::new(NSPoint::new(-1000.0, 100.0), NSSize::new(900.0, 600.0));
+        assert_eq!(restored_frame(placed, &[main, left], main), wanted);
+        assert_eq!(restored_frame(placed, &[main], main), centered(main, wanted.size));
+        // À cheval sur deux écrans : elle y reste.
+        let across = WindowPlacement { x: -400, ..placed };
+        assert_eq!(restored_frame(across, &[main, left], main).origin.x, -400.0);
+        // Plus grande que l'écran qui reste.
+        let huge = WindowPlacement { x: 0, y: 0, width: 5000, height: 3000 };
+        assert_eq!(restored_frame(huge, &[main], main), main);
+        let tiny = WindowPlacement { x: 0, y: 0, width: 10, height: 10 };
+        assert_eq!(restored_frame(tiny, &[main], main).size, MIN_SIZE);
     }
 
     #[test]

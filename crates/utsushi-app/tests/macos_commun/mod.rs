@@ -24,30 +24,50 @@ pub fn executable(name: &str) -> PathBuf {
     profile.join(name)
 }
 
-/// Un film H.264 avec des images B, dans un MOV.
+/// Un film de 10 secondes.
 pub fn film() -> &'static [u8] {
     static FILM: OnceLock<Vec<u8>> = OnceLock::new();
-    FILM.get_or_init(|| {
-        let (width, height, count) = (640, 360, 250);
-        let format = PixelFormat::Nv12;
-        let recipe = Recipe { codec: Codec::H264, format, width, height, count, keyframe_every: 25, reordered: true };
-        let clip = recipe.encode();
-        let offsets: Vec<i32> = clip.frames.iter().zip(0..).map(|(frame, dts)| frame.number as i32 - dts).collect();
-        let delay = -offsets.iter().min().unwrap();
-        build_synth_mov(&SynthMovSpec {
-            codec_fourcc: *b"avc1",
-            config_fourcc: *b"avcC",
-            config_bytes: clip.codec_private,
-            width: width as u16,
-            height: height as u16,
-            timescale: 25_000,
-            frame_delta: 1_000,
-            ctts_pattern: offsets.iter().map(|offset| (offset + delay) * 1_000).collect(),
-            simple_edts_media_time: Some(delay * 1_000),
-            samples: clip.frames.into_iter().map(|frame| (frame.data, frame.is_key)).collect(),
-            ..SynthMovSpec::default()
-        })
+    FILM.get_or_init(|| film_of(250))
+}
+
+/// Un film H.264 avec des images B, dans un MOV.
+pub fn film_of(count: u32) -> Vec<u8> {
+    let (width, height) = (640, 360);
+    let format = PixelFormat::Nv12;
+    let recipe = Recipe { codec: Codec::H264, format, width, height, count, keyframe_every: 25, reordered: true };
+    let clip = recipe.encode();
+    let offsets: Vec<i32> = clip.frames.iter().zip(0..).map(|(frame, dts)| frame.number as i32 - dts).collect();
+    let delay = -offsets.iter().min().unwrap();
+    build_synth_mov(&SynthMovSpec {
+        codec_fourcc: *b"avc1",
+        config_fourcc: *b"avcC",
+        config_bytes: clip.codec_private,
+        width: width as u16,
+        height: height as u16,
+        timescale: 25_000,
+        frame_delta: 1_000,
+        ctts_pattern: offsets.iter().map(|offset| (offset + delay) * 1_000).collect(),
+        simple_edts_media_time: Some(delay * 1_000),
+        samples: clip.frames.into_iter().map(|frame| (frame.data, frame.is_key)).collect(),
+        ..SynthMovSpec::default()
     })
+}
+
+/// Un dossier temporaire vide, effacé à la fin du test.
+pub struct ScratchFolder(pub PathBuf);
+
+impl ScratchFolder {
+    pub fn new(name: &str) -> ScratchFolder {
+        let path = std::env::temp_dir().join(format!("DEMO-utsushi-{}-{name}", std::process::id()));
+        std::fs::create_dir(&path).expect("dossier");
+        ScratchFolder(path)
+    }
+}
+
+impl Drop for ScratchFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Un fichier temporaire, effacé à la fin du test.
