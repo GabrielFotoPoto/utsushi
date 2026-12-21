@@ -2,11 +2,11 @@
 //!
 //! 100 % donnees synthetiques (`ZZ-TEST-*`), aucun acces reseau ni disque.
 
-use utsushi_analyze::subtitles::image::{ImageCue, PalettedImage, Rgba, SubtitleRect};
+use utsushi_analyze::subtitles::image::{ImageCue, ImageError, PalettedImage, Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::vobsub::{
-    ImageValidationError, MAX_CUE_DURATION_MS, MAX_IDX_BYTES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE,
+    MAX_CUE_DURATION_MS, MAX_IDX_BYTES, MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGES_PER_CUE, MAX_LIVE_INDEXED_BYTES,
     MAX_PALETTE_ENTRIES, MAX_SPU_BYTES, MAX_SUB_BYTES, MAX_TIME_MS, VobSubDecoder, VobSubError, parse_idx,
-    parse_vobsub_pair, rgb_nibble_alpha_to_premultiplied, validate_image_cue, validate_image_dimensions_u32,
+    parse_vobsub_pair, rgb_nibble_alpha_to_premultiplied,
 };
 
 /// Construit un paquet SPU synthetique valide avec les parametres donnes.
@@ -154,7 +154,6 @@ fn given_idx_et_sub_synthetiques_when_decodes_then_image_4_couleurs_position_pal
     let cues = parse_vobsub_pair(idx.as_bytes(), &sub).expect("decodage paire VobSub valide");
     assert_eq!(cues.len(), 1);
     let cue = &cues[0];
-    assert_eq!(validate_image_cue(cue), Ok(()));
     assert_eq!(cue.validate(), Ok(()));
     assert_eq!(cue.start_ms, 1_000);
     assert_eq!(cue.end_ms, 1_000 + (180 * 1_024) / 90);
@@ -340,92 +339,212 @@ fn given_spu_ou_sub_au_dela_des_plafonds_when_soumis_then_erreur_typee() {
 }
 
 // =================================================================================================
-// Plafonds section 4.3 : tests TDD dedies par variante d'ImageValidationError
+// Budget memoire vivant (32 Mio), drain_cues et MAX_IMAGE_CUES (50 000)
 // =================================================================================================
 
-#[test]
-fn given_dimensions_overflow_u32_when_validees_then_dimension_overflow_distinct_de_pixel_count_mismatch() {
-    assert_eq!(
-        validate_image_dimensions_u32(70_000, 70_000, 1920, 1080, 0, 0),
-        Err(ImageValidationError::DimensionOverflow)
-    );
-    assert_eq!(
-        validate_image_dimensions_u32(100, 100, 1920, 1080, u32::MAX, 0),
-        Err(ImageValidationError::DimensionOverflow)
-    );
+/// Construit un SPU valide de dimensions `width x height` (hauteur paire >= 2) en RLE compact
+/// (code fin de ligne `0x00, 0x01` pour chaque ligne de chaque champ).
+fn build_large_compact_spu(width: u16, height: u16, stop_ticks: Option<u16>) -> Vec<u8> {
+    let field_rows = usize::from(height) / 2;
+    let mut field_rle = Vec::with_capacity(field_rows * 2);
+    for _ in 0..field_rows {
+        field_rle.extend_from_slice(&[0x00, 0x01]);
+    }
+    build_spu(
+        0,
+        0,
+        width - 1,
+        height - 1,
+        [0, 1, 2, 3],
+        [0, 15, 15, 15],
+        &field_rle,
+        &field_rle,
+        0,
+        stop_ticks,
+        false,
+        false,
+    )
 }
 
 #[test]
-fn given_chaque_plafond_section_4_3_depasse_when_valide_then_erreur_exacte() {
+fn given_spu_annoncant_grande_taille_sans_donnees_rle_when_soumis_then_rejete_sans_allocation_et_suivant_lu() {
+    let idx = b"# ZZ-TEST-vobsub\nsize: 2000x2000\n";
+    let mut dec = VobSubDecoder::from_codec_private(idx).expect("idx valide");
+
+    // Annonce une zone 2000x2000 (4 Mio de pixels) mais seulement 2 octets de RLE tronque par champ.
+    let hostile = build_spu(
+        0,
+        0,
+        1_999,
+        1_999,
+        [0, 1, 2, 3],
+        [0, 15, 15, 15],
+        &[0x00, 0x01],
+        &[0x00, 0x01],
+        0,
+        Some(90),
+        false,
+        false,
+    );
+    dec.push_mkv_block(1_000, &hostile).expect("rejete sans panique");
+    assert_eq!(dec.live_indexed_bytes(), 0);
+    assert_eq!(dec.discarded_packets(), 1);
+    assert_eq!(dec.budget_discarded_packets(), 0);
+
+    // Un paquet valide suivant est bien decode.
+    let good = sample_spu_4x2(Some(90));
+    dec.push_mkv_block(2_000, &good).expect("paquet valide suivant lu");
+    let cues = dec.finish();
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].start_ms, 2_000);
+}
+
+#[test]
+fn given_grosses_cues_depassant_32_mio_when_non_videes_then_budget_plafonne_et_drain_libere() {
+    let mut dec = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
+    // 720 x 120 = 86 400 pixels + 16 octets de palette = 86 416 octets par cue.
+    // 32 Mio / 86 416 = 388 cues vivantes au maximum.
+    let big_spu = build_large_compact_spu(720, 120, Some(90));
+    let expected_max = MAX_LIVE_INDEXED_BYTES / (720 * 120 + 16);
+
+    for i in 0..(expected_max + 10) {
+        let pts = (i as u64) * 2_000;
+        dec.push_mkv_block(pts, &big_spu).expect("aucune erreur fatale sur depassement de budget");
+        assert!(dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES);
+    }
+
+    assert_eq!(dec.budget_discarded_packets(), 10);
+    let drained = dec.drain_cues();
+    assert_eq!(drained.len(), expected_max);
+    assert_eq!(dec.live_indexed_bytes(), 0);
+
+    // Apres drain_cues(), le budget est libere et une nouvelle grosse cue est acceptee.
+    dec.push_mkv_block(1_000_000, &big_spu).expect("nouvelle cue acceptee apres drain");
+    let rest = dec.finish();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].start_ms, 1_000_000);
+}
+
+#[test]
+fn given_flux_plus_de_400_grosses_cues_when_vide_regulierement_par_drain_cues_then_aucune_perte() {
+    let mut dec = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
+    let big_spu = build_large_compact_spu(720, 120, Some(90));
+    let total_cues = 450usize; // ~38,9 Mio cumules > 32 Mio
+    let mut collected = 0usize;
+
+    for i in 0..total_cues {
+        let pts = (i as u64) * 2_000;
+        dec.push_mkv_block(pts, &big_spu).expect("bloc valide");
+        assert!(dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES);
+        if (i + 1) % 50 == 0 {
+            let batch = dec.drain_cues();
+            collected += batch.len();
+            assert_eq!(dec.live_indexed_bytes(), 0);
+        }
+    }
+    collected += dec.finish().len();
+
+    assert_eq!(collected, total_cues);
+}
+
+#[test]
+fn given_plus_de_50_000_cues_when_decodees_then_50_000_premieres_conservees_et_surplus_compte() {
+    let mut dec = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
+    let small_spu = sample_spu_4x2(Some(90));
+    let extra = 5usize;
+    let mut total_collected = 0usize;
+
+    for i in 0..(MAX_IMAGE_CUES + extra) {
+        let pts = (i as u64) * 1_500;
+        dec.push_mkv_block(pts, &small_spu).expect("plafond MAX_IMAGE_CUES sans erreur fatale");
+        if (i + 1) % 10_000 == 0 {
+            total_collected += dec.drain_cues().len();
+        }
+    }
+    assert_eq!(dec.dropped_cues(), extra as u64);
+    total_collected += dec.finish().len();
+    assert_eq!(total_collected, MAX_IMAGE_CUES);
+}
+
+// =================================================================================================
+// Plafonds section 4.3 : reutilisation directe de `subtitles/image.rs::validate`
+// =================================================================================================
+
+#[test]
+fn given_dimensions_overflow_u32_when_validees_via_socle_image_then_dimension_overflow_distinct_de_pixel_count_mismatch()
+ {
+    let mut img = sample_valid_image();
+    img.rect.width = 70_000;
+    img.rect.height = 70_000;
+    assert_eq!(img.validate(), Err(ImageError::DimensionOverflow));
+}
+
+#[test]
+fn given_chaque_plafond_section_4_3_depasse_when_valide_via_socle_image_then_erreur_exacte() {
     // Dimension nulle.
     let mut cue = sample_valid_cue();
     cue.images[0].rect.width = 0;
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::ZeroDimension));
+    assert_eq!(cue.validate(), Err(ImageError::EmptyRect));
 
     // Cote > 4 096.
-    assert_eq!(
-        validate_image_dimensions_u32(u32::from(MAX_IMAGE_DIM) + 1, 1, u32::from(MAX_IMAGE_DIM), 1080, 0, 0),
-        Err(ImageValidationError::DimensionTooLarge)
-    );
+    let mut img = sample_valid_image();
+    img.rect.width = u32::from(MAX_IMAGE_DIM) + 1;
+    img.rect.height = 1;
+    assert_eq!(img.validate(), Err(ImageError::DimensionTooLarge));
 
     // Aire > 4 Mpx (2 001 x 2 000 = 4 002 000 > 4 000 000).
-    assert_eq!(
-        validate_image_dimensions_u32(2_001, 2_000, 2_001, 2_000, 0, 0),
-        Err(ImageValidationError::AreaTooLarge)
-    );
-    assert_eq!(validate_image_dimensions_u32(2_000, 2_000, 2_000, 2_000, 0, 0), Ok(MAX_IMAGE_PIXELS));
+    let mut img = sample_valid_image();
+    img.canvas_width = 2_001;
+    img.canvas_height = 2_000;
+    img.rect = SubtitleRect { x: 0, y: 0, width: 2_001, height: 2_000 };
+    assert_eq!(img.validate(), Err(ImageError::AreaTooLarge));
 
     // Rectangle hors du canevas.
     let mut cue = sample_valid_cue();
     cue.images[0].rect.x = 718; // 718 + 4 = 722 > 720
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::CanvasOutOfBounds));
+    assert_eq!(cue.validate(), Err(ImageError::OutOfBounds));
 
     // Palette vide.
     let mut cue = sample_valid_cue();
     cue.images[0].palette.clear();
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::EmptyPalette));
+    assert_eq!(cue.validate(), Err(ImageError::EmptyPalette));
 
     // Palette > 256 entrees.
     let mut cue = sample_valid_cue();
     cue.images[0].palette = vec![Rgba::default(); MAX_PALETTE_ENTRIES + 1];
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::PaletteTooLarge));
-
-    // Couleur non premultipliee (r > a).
-    let mut cue = sample_valid_cue();
-    cue.images[0].palette[1] = Rgba { r: 200, g: 0, b: 0, a: 100 };
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::NonPremultipliedColor));
+    assert_eq!(cue.validate(), Err(ImageError::PaletteTooLarge));
 
     // Nombre de pixels incoherent.
     let mut cue = sample_valid_cue();
     cue.images[0].pixels.pop();
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::PixelCountMismatch));
+    assert_eq!(cue.validate(), Err(ImageError::PixelCountMismatch));
 
     // Index de palette hors bornes.
     let mut cue = sample_valid_cue();
     cue.images[0].pixels[0] = 4; // palette.len() == 4
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::PaletteIndexOutOfBounds));
+    assert_eq!(cue.validate(), Err(ImageError::InvalidPixelIndex));
 
     // Ordre temporel invalide (start >= end).
     let mut cue = sample_valid_cue();
     cue.end_ms = cue.start_ms;
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::InvalidTimingOrder));
+    assert_eq!(cue.validate(), Err(ImageError::InvalidTimingOrder));
 
     // Horodatage > 7 jours.
     let mut cue = sample_valid_cue();
     cue.start_ms = MAX_TIME_MS;
     cue.end_ms = MAX_TIME_MS + 1;
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::TimestampOutOfRange));
+    assert_eq!(cue.validate(), Err(ImageError::TimestampOutOfRange));
 
     // Duree > 1 heure.
     let mut cue = sample_valid_cue();
     cue.start_ms = 1_000;
     cue.end_ms = 1_000 + MAX_CUE_DURATION_MS + 1;
-    assert_eq!(validate_image_cue(&cue), Err(ImageValidationError::CueTooLong));
+    assert_eq!(cue.validate(), Err(ImageError::CueTooLong));
 
     // Trop d'images dans une ImageCue (> 16).
     let cue_too_many =
         ImageCue { start_ms: 1_000, end_ms: 3_000, images: vec![sample_valid_image(); MAX_IMAGES_PER_CUE + 1] };
-    assert_eq!(validate_image_cue(&cue_too_many), Err(ImageValidationError::TooManyImages));
+    assert_eq!(cue_too_many.validate(), Err(ImageError::TooManyImages));
     let cue_ok = ImageCue { start_ms: 1_000, end_ms: 3_000, images: vec![sample_valid_image(); MAX_IMAGES_PER_CUE] };
-    assert_eq!(validate_image_cue(&cue_ok), Ok(()));
+    assert_eq!(cue_ok.validate(), Ok(()));
 }

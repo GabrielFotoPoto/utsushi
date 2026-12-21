@@ -2,7 +2,7 @@
 
 use utsushi_analyze::subtitles::image::ImageCue;
 use utsushi_analyze::subtitles::vobsub::{
-    MAX_IMAGE_CUES, VobSubDecoder, parse_idx, parse_vobsub_pair, validate_image_cue,
+    MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, VobSubDecoder, parse_idx, parse_vobsub_pair,
 };
 
 use crate::harness::Target;
@@ -11,12 +11,12 @@ pub const VOBSUB: Target = Target { name: "vobsub", seeds: vobsub_seeds, check: 
 
 fn vobsub_seeds() -> Vec<Vec<u8>> {
     vec![
-        include_bytes!("../../../../fuzz/seeds/vobsub/01-idx-sub-valid.bin").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/vobsub/02-mkv-spu-valid.spu").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/vobsub/03-cyclic-ctrl.spu").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/vobsub/04-hostile-rle.spu").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/vobsub/05-bad-coords-offsets.spu").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/vobsub/06-truncated-idx.idx").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-01-ZZ-TEST-idx-sub-valid.bin").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-02-ZZ-TEST-mkv-spu-valid.spu").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-03-ZZ-TEST-cyclic-ctrl.spu").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-04-ZZ-TEST-hostile-rle.spu").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-05-ZZ-TEST-bad-coords-offsets.spu").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-06-ZZ-TEST-truncated-idx.idx").to_vec(),
     ]
 }
 
@@ -24,8 +24,22 @@ fn check_vobsub_cues(cues: &[ImageCue]) -> Result<(), String> {
     if cues.len() > MAX_IMAGE_CUES {
         return Err("nombre de cues VobSub accepte hors bornes".to_owned());
     }
+    let mut total_indexed_bytes = 0usize;
     for cue in cues {
-        validate_image_cue(cue).map_err(|e| format!("invariant VobSub viole : {e}"))?;
+        cue.validate().map_err(|e| format!("invariant VobSub viole : {e}"))?;
+        for img in &cue.images {
+            for color in &img.palette {
+                if color.r > color.a || color.g > color.a || color.b > color.a {
+                    return Err("couleur de palette VobSub non premultipliee".to_owned());
+                }
+            }
+            total_indexed_bytes = total_indexed_bytes
+                .saturating_add(img.pixels.len())
+                .saturating_add(img.palette.len().saturating_mul(4));
+        }
+    }
+    if total_indexed_bytes > MAX_LIVE_INDEXED_BYTES {
+        return Err("budget memoire cumule des cues VobSub depasse".to_owned());
     }
     Ok(())
 }
