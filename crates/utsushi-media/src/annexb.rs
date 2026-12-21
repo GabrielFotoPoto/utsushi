@@ -247,7 +247,7 @@ impl CodecConfig {
     /// Verifie la coherence du VOL MPEG-4 Part 2 avec les dimensions annoncees par `StreamInit`
     /// avant toute ouverture ou reinitialisation (`FLUSH`) de la MFT.
     pub fn validate_stream_dimensions(&self, width: u32, height: u32) -> Result<(), Fail> {
-        if let Some(vol) = self.mpeg4_vol
+        if let Some(ref vol) = self.mpeg4_vol
             && (vol.width != width || vol.height != height)
         {
             return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol dimensions mismatch"));
@@ -437,8 +437,9 @@ pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: boo
         if packet.is_empty() {
             return Err(Fail::new(ErrorCode::CorruptMedia, "empty mpeg4 packet"));
         }
-        let expected_vol = config.mpeg4_vol.ok_or_else(|| Fail::new(ErrorCode::Internal, "missing mpeg4 vol"))?;
-        validate_packet_vols(&expected_vol, packet).map_err(map_vol_error)?;
+        let expected_vol =
+            config.mpeg4_vol.as_ref().ok_or_else(|| Fail::new(ErrorCode::Internal, "missing mpeg4 vol"))?;
+        validate_packet_vols(expected_vol, packet).map_err(map_vol_error)?;
         return Ok(packet.to_vec());
     }
     if !matches!(config.nal_length_size, 1 | 2 | 4) {

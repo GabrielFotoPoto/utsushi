@@ -17,8 +17,8 @@ use utsushi_media::gpu::{Gpu, validate_nv12_upload_layout};
 use utsushi_media::mft::MftDecoder;
 use utsushi_media::mft_mpeg4s::{
     ALLOWED_MPEG4S_MFT_CLSID, ALLOWED_MPEG4S_MFT_DLL, ALLOWED_MPEG4S_MFT_NAME, MAX_MPEG4S_OUTPUT_BUFFER_BYTES,
-    Mpeg4sMft, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll, validate_lock2d_bounds, validate_mpeg4s_dimensions,
-    validate_negotiated_nv12_params, validate_output_buffer_size,
+    Mpeg4sMft, has_split_mpeg4_header, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll, validate_lock2d_bounds,
+    validate_mpeg4s_dimensions, validate_negotiated_nv12_params, validate_output_buffer_size,
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_process::{
@@ -386,7 +386,7 @@ fn given_corrupt_mpeg4_packets_when_decoded_then_exact_typed_errors_and_no_panic
     assert_eq!(err_trunc.code, ErrorCode::CorruptMedia);
     assert_eq!(err_trunc.at, "mpeg4 vol truncated");
 
-    let err_malformed = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0xFF, 0x00, 0xAA], 33_367).unwrap_err();
+    let err_malformed = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00, 0x84, 0x00, 0x00], 33_367).unwrap_err();
     assert_eq!(err_malformed.code, ErrorCode::CorruptMedia);
     assert_eq!(err_malformed.at, "mpeg4 vol malformed");
 
@@ -655,10 +655,14 @@ fn synth_vol(width: u16, height: u16, chroma: u8, bpp: u8, interlaced: bool, gmc
         bw.put(5, 4);
         bw.put(u32::from(bpp), 4);
     }
-    bw.put(0, 1);
+    bw.put(0, 1); // quant_type = 0
     bw.put(u32::from(qpel), 1);
-    bw.put(1, 1);
-    bw.put(1, 1);
+    bw.put(1, 1); // complexity_estimation_disable = 1
+    bw.put(1, 1); // resync_marker_disable = 1
+    bw.put(0, 1); // data_partitioned = 0
+    bw.put(0, 1); // newpred_enable = 0 (verid != 1)
+    bw.put(0, 1); // reduced_resolution_vop_enable = 0 (verid != 1)
+    bw.put(0, 1); // scalability = 0
     out.extend_from_slice(&bw.finish());
     out
 }
@@ -783,4 +787,68 @@ fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_dif
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::UnsupportedProfile);
     assert_eq!(err.at, "mpeg4 vol qpel");
+}
+
+#[test]
+fn given_split_mpeg4_header_across_packets_when_checked_then_all_offsets_and_b5_detected() {
+    // 3 decoupages possibles d'un start code VOL (00 00 01 20..=2F).
+    assert!(has_split_mpeg4_header(&[0xAA, 0x00], &[0x00, 0x01, 0x20, 0x08]));
+    assert!(has_split_mpeg4_header(&[0x00, 0x00], &[0x01, 0x20, 0x08]));
+    assert!(has_split_mpeg4_header(&[0x00, 0x00, 0x01], &[0x20, 0x08]));
+    assert!(has_split_mpeg4_header(&[0x00, 0x00, 0x01], &[0x2F, 0x08]));
+    // Start code Visual Object (00 00 01 B5) coupe sur les 3 decoupages.
+    assert!(has_split_mpeg4_header(&[0x00], &[0x00, 0x01, 0xB5, 0x09]));
+    assert!(has_split_mpeg4_header(&[0x00, 0x00], &[0x01, 0xB5, 0x09]));
+    assert!(has_split_mpeg4_header(&[0x00, 0x00, 0x01], &[0xB5, 0x09]));
+    // Cas negatifs : VOP (B6) autorise, queue vide, paquets normaux, start code complet dans un seul paquet.
+    assert!(!has_split_mpeg4_header(&[0x00, 0x00, 0x01], &[0xB6, 0x00]));
+    assert!(!has_split_mpeg4_header(&[], &[0x00, 0x00, 0x01, 0x20]));
+    assert!(!has_split_mpeg4_header(&[0x00, 0x00, 0x01], &[]));
+    assert!(!has_split_mpeg4_header(&[0x12, 0x34, 0x56], &[0x00, 0x00, 0x01, 0x20]));
+}
+
+#[test]
+fn given_split_vol_start_code_across_two_packets_when_pushed_to_mft_then_refused_and_flush_resets_tail() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let vol_ref = synth_vol(512, 272, 1, 8, false, false, false);
+    let vol_other = synth_vol(640, 360, 1, 8, false, false, false);
+
+    // 1. Les 3 decoupages (00 | 00 01 20, 00 00 | 01 20, 00 00 01 | 20) sont refuses avant ProcessInput.
+    for split in [1usize, 2, 3] {
+        let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        let parsed_ref = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_ref).expect("parse vol_ref");
+        mft.set_reference_vol(&parsed_ref).expect("set_reference_vol");
+
+        let mut p1 = vec![0x00, 0x00, 0x01, 0xB6, 0x50];
+        p1.extend_from_slice(&vol_other[..split]);
+        let p2 = &vol_other[split..];
+
+        assert!(mft.try_push_input(&p1, 0).expect("p1 accepted"));
+        let err = mft.try_push_input(p2, 33_367).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CorruptMedia, "split={split}");
+        assert_eq!(err.at, "mpeg4 split header across packets", "split={split}");
+    }
+
+    // 2. Coupure sur 3 paquets courts ([0x00], [0x00], [0x01, 0x20, ...]) egalement refusee.
+    {
+        let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        assert!(mft.try_push_input(&[0x00], 0).expect("p1"));
+        assert!(mft.try_push_input(&[0x00], 33_367).expect("p2"));
+        let err = mft.try_push_input(&vol_other[2..], 66_734).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CorruptMedia);
+        assert_eq!(err.at, "mpeg4 split header across packets");
+    }
+
+    // 3. Apres flush(), la queue est reinitialisee : un paquet commencant par 0x20 n'est plus
+    // combine avec le 00 00 01 d'avant le seek.
+    {
+        let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        assert!(mft.try_push_input(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x01], 0).expect("pre-flush"));
+        mft.flush().expect("flush");
+        let res = mft.try_push_input(&[0x20, 0x00, 0x00], 33_367);
+        assert!(
+            !matches!(res, Err(ref e) if e.at == "mpeg4 split header across packets"),
+            "flush doit reinitialiser la queue de jonction : {res:?}"
+        );
+    }
 }

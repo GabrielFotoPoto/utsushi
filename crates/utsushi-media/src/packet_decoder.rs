@@ -63,8 +63,9 @@ impl<'a> PacketDecoder<'a> {
             PacketMessage::StreamInit(init) => {
                 let config = CodecConfig::parse(init.codec, &init.codec_private)?;
                 config.validate_stream_dimensions(init.width, init.height)?;
-                if let (Some(prev), Some(next)) = (self.config.as_ref().and_then(|c| c.mpeg4_vol), config.mpeg4_vol)
-                    && !prev.same_stream_params(&next)
+                if let (Some(prev), Some(next)) =
+                    (self.config.as_ref().and_then(|c| c.mpeg4_vol.as_ref()), config.mpeg4_vol.as_ref())
+                    && !prev.same_stream_params(next)
                 {
                     return Err(Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol changed on stream init"));
                 }
@@ -72,7 +73,7 @@ impl<'a> PacketDecoder<'a> {
                     Some(mft)
                         if mft.codec() == init.codec && mft.width() == init.width && mft.height() == init.height =>
                     {
-                        if let Some(vol) = config.mpeg4_vol {
+                        if let Some(ref vol) = config.mpeg4_vol {
                             mft.set_mpeg4_vol(vol)?;
                         }
                         mft.reset_for_seek(self.gpu)?;
@@ -86,7 +87,7 @@ impl<'a> PacketDecoder<'a> {
                             init.height,
                             self.hevc_store_dir.as_deref(),
                         )?;
-                        if let Some(vol) = config.mpeg4_vol {
+                        if let Some(ref vol) = config.mpeg4_vol {
                             mft.set_mpeg4_vol(vol)?;
                         }
                         self.mft = Some(mft);

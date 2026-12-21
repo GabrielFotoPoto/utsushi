@@ -140,6 +140,33 @@ pub fn validate_lock2d_bounds(
     validate_nv12_upload_layout(width, height, pitch as u32, accessible)
 }
 
+/// Detecte un code de depart VOL (`00 00 01 20..=2F`) ou Visual Object (`00 00 01 B5`) coupe
+/// a cheval sur deux paquets consecutifs (`prev_tail` = jusqu'aux 3 derniers octets du paquet
+/// precedent, `next_packet` = paquet courant).
+pub fn has_split_mpeg4_header(prev_tail: &[u8], next_packet: &[u8]) -> bool {
+    let p_len = prev_tail.len().min(3);
+    let n_len = next_packet.len().min(3);
+    let total = p_len + n_len;
+    if p_len == 0 || n_len == 0 || total < 4 {
+        return false;
+    }
+    let mut buf = [0u8; 6];
+    buf[..p_len].copy_from_slice(&prev_tail[prev_tail.len() - p_len..]);
+    buf[p_len..total].copy_from_slice(&next_packet[..n_len]);
+    for i in 0..=(total - 4) {
+        if i < p_len
+            && i + 4 > p_len
+            && buf[i] == 0x00
+            && buf[i + 1] == 0x00
+            && buf[i + 2] == 0x01
+            && ((0x20..=0x2F).contains(&buf[i + 3]) || buf[i + 3] == 0xB5)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn map_vol_reject(reject: VolReject) -> Fail {
     match reject {
         VolReject::DimensionsTooLarge => Fail::new(ErrorCode::LimitExceeded, "mpeg4 vol dimensions > MAX_DIMENSION"),
@@ -374,6 +401,8 @@ pub struct Mpeg4sMft {
     min_output_bytes: u32,
     negotiated_stride: Option<u32>,
     reference_vol: Option<VolInfo>,
+    prev_tail: [u8; 3],
+    prev_tail_len: usize,
     _module: Arc<LoadedMpeg4sLibrary>,
 }
 
@@ -445,6 +474,8 @@ impl Mpeg4sMft {
                 min_output_bytes,
                 negotiated_stride,
                 reference_vol: None,
+                prev_tail: [0u8; 3],
+                prev_tail_len: 0,
                 _module: module,
             })
         }
@@ -460,17 +491,17 @@ impl Mpeg4sMft {
 
     /// Fixe ou reverifie le VOL de reference (issu de `StreamInit`, y compris apres `FLUSH`)
     /// avant tout envoi a la MFT.
-    pub fn set_reference_vol(&mut self, vol: VolInfo) -> Result<(), Fail> {
+    pub fn set_reference_vol(&mut self, vol: &VolInfo) -> Result<(), Fail> {
         vol.validate_supported().map_err(map_vol_reject)?;
         if vol.width != self.width || vol.height != self.height {
             return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 vol dimensions mismatch"));
         }
-        if let Some(prev) = self.reference_vol
-            && !prev.same_stream_params(&vol)
+        if let Some(ref prev) = self.reference_vol
+            && !prev.same_stream_params(vol)
         {
             return Err(Fail::new(ErrorCode::UnsupportedProfile, "mpeg4 vol changed"));
         }
-        self.reference_vol = Some(vol);
+        self.reference_vol = Some(vol.clone());
         Ok(())
     }
 
@@ -480,6 +511,7 @@ impl Mpeg4sMft {
 
     /// Purge la MFT au seek (`MFT_MESSAGE_COMMAND_FLUSH`) sans recreeer l'instance ni le pool.
     pub fn flush(&mut self) -> Result<(), Fail> {
+        self.prev_tail_len = 0;
         let mft = self.mft()?;
         // SAFETY : appels COM/MF sur instance active.
         unsafe {
@@ -512,19 +544,38 @@ impl Mpeg4sMft {
         Ok(())
     }
 
+    fn update_tail(&mut self, packet: &[u8]) {
+        if packet.len() >= 3 {
+            self.prev_tail.copy_from_slice(&packet[packet.len() - 3..]);
+            self.prev_tail_len = 3;
+        } else {
+            let mut combined = [0u8; 6];
+            combined[..self.prev_tail_len].copy_from_slice(&self.prev_tail[..self.prev_tail_len]);
+            combined[self.prev_tail_len..self.prev_tail_len + packet.len()].copy_from_slice(packet);
+            let total = self.prev_tail_len + packet.len();
+            let keep = total.min(3);
+            self.prev_tail[..keep].copy_from_slice(&combined[total - keep..total]);
+            self.prev_tail_len = keep;
+        }
+    }
+
     /// Verifie tout VOL present dans `packet` contre le VOL de reference avant `ProcessInput`,
-    /// puis tente d'injecter le paquet brut `00dc` (N-VOPs conserves tels quels) dans la MFT.
+    /// refuse tout start code VOL/B5 coupe a cheval sur deux paquets, puis tente d'injecter
+    /// le paquet brut `00dc` (N-VOPs conserves tels quels) dans la MFT.
     /// Retourne `Ok(true)` si accepte, `Ok(false)` sur `MF_E_NOTACCEPTING`.
     pub fn try_push_input(&mut self, packet: &[u8], pts_us: i64) -> Result<bool, Fail> {
         if packet.is_empty() {
             return Err(Fail::new(ErrorCode::CorruptMedia, "empty mpeg4 packet"));
         }
-        if let Some(expected) = self.reference_vol {
-            validate_packet_vols(&expected, packet).map_err(map_vol_error)?;
+        if has_split_mpeg4_header(&self.prev_tail[..self.prev_tail_len], packet) {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 split header across packets"));
+        }
+        if let Some(ref expected) = self.reference_vol {
+            validate_packet_vols(expected, packet).map_err(map_vol_error)?;
         } else {
             match find_and_parse_vol(packet) {
                 Ok(vol) => {
-                    self.set_reference_vol(vol)?;
+                    self.set_reference_vol(&vol)?;
                     validate_packet_vols(&vol, packet).map_err(map_vol_error)?;
                 }
                 Err(VolError::NotFound) => {}
@@ -574,7 +625,10 @@ impl Mpeg4sMft {
                 hresult: Some(e.code().0),
             })?;
             match mft.ProcessInput(0, &sample, 0) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    self.update_tail(packet);
+                    Ok(true)
+                }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),
                 Err(e) => {
                     Err(Fail { code: ErrorCode::DecoderFailed, at: "ProcessInput mp4s", hresult: Some(e.code().0) })
