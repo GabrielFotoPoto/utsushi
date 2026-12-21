@@ -6,3 +6,4 @@ pub mod pgs;
 pub mod srt;
 pub mod text;
 pub mod transport;
+pub mod webvtt;

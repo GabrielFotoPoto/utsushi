@@ -639,7 +639,7 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        for active in ["srt", "pgs"] {
+        for active in ["srt", "webvtt", "pgs"] {
             let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
             assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
             let seeds = (target.seeds)();
@@ -649,7 +649,7 @@ mod tests {
                 assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
             }
         }
-        for skeleton in ["webvtt", "ass", "tx3g", "vobsub"] {
+        for skeleton in ["ass", "tx3g", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
             assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
