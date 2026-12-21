@@ -4,6 +4,7 @@
 import { Theme } from "theme.slint";
 import { Button, Focus, SeekBar, SeekTime } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
+import { SubtitleStyleView } from "subtitle_style.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
@@ -13,7 +14,7 @@ import { MenuRow, MenuWindow } from "menu.slint";
 import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
 import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -140,6 +141,9 @@ export component MainWindow inherits Window {
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
     in property <bool> pref-magnetic-edges: true;
+    // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
+    in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
+    in property <bool> pref-subtitle-image-track: false;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -706,6 +710,8 @@ export component MainWindow inherits Window {
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
             magnetic-edges: root.pref-magnetic-edges;
+            subtitle: root.pref-subtitle;
+            subtitle-image-track: root.pref-subtitle-image-track;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;

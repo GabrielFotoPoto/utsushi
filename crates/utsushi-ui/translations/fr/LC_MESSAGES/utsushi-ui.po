@@ -1024,3 +1024,109 @@ msgstr "Sous-titres SRT (*.srt)"
 
 msgid "Ouvrir un fichier de sous-titres"
 msgstr "Ouvrir un fichier de sous-titres"
+
+
+msgid "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+msgstr "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+
+msgid "Marge"
+msgstr "Marge"
+
+msgid "Couleur du texte"
+msgstr "Couleur du texte"
+
+msgid "Fond"
+msgstr "Fond"
+
+msgid "Couleur du fond"
+msgstr "Couleur du fond"
+
+msgid "Position"
+msgstr "Position"
+
+msgid "Respecter le style du fichier"
+msgstr "Respecter le style du fichier"
+
+msgid "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+msgstr "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+
+msgid "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+msgstr "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+
+msgid "Ne s'applique pas aux sous-titres en image."
+msgstr "Ne s'applique pas aux sous-titres en image."
+
+msgid "Réinitialiser le style"
+msgstr "Réinitialiser le style"
+
+msgid "Blanc"
+msgstr "Blanc"
+
+msgid "Jaune"
+msgstr "Jaune"
+
+msgid "Cyan"
+msgstr "Cyan"
+
+msgid "Vert clair"
+msgstr "Vert clair"
+
+msgid "Aucun"
+msgstr "Aucun"
+
+msgid "Semi-transparent"
+msgstr "Semi-transparent"
+
+msgid "Opaque"
+msgstr "Opaque"
+
+msgid "Noir"
+msgstr "Noir"
+
+msgid "Bleu nuit"
+msgstr "Bleu nuit"
+
+msgid "Rouge sombre"
+msgstr "Rouge sombre"
+
+msgid "Haut"
+msgstr "Haut"
+
+msgid "Bas"
+msgstr "Bas"
+
+msgid "Langue préférée des sous-titres"
+msgstr "Langue préférée des sous-titres"
+
+msgid "Aucune préférence"
+msgstr "Aucune préférence"
+
+msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+msgstr "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+
+msgid "{} %"
+msgstr "{} %"
+
+msgid "{},{} %"
+msgstr "{},{} %"
+
+msgid "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+msgstr "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+
+msgid "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+msgstr "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+
+msgid "Bonjour, ceci est un aperçu de vos sous-titres."
+msgstr "Bonjour, ceci est un aperçu de vos sous-titres."
+
+msgid "Réduire la taille"
+msgstr "Réduire la taille"
+
+msgid "Agrandir la taille"
+msgstr "Agrandir la taille"
+
+msgid "Réduire la marge"
+msgstr "Réduire la marge"
+
+msgid "Augmenter la marge"
+msgstr "Augmenter la marge"
