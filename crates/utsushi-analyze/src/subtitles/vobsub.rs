@@ -16,7 +16,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use super::image::{ImageCue, MAX_IMAGE_DIM as MAX_IMAGE_DIM_U32, PalettedImage, Rgba, SubtitleRect};
+use super::image::{
+    ImageCue, MAX_IMAGE_DIM as MAX_IMAGE_DIM_U32, PalettedImage, Rgba, SubtitleRect, is_track_partially_read,
+};
 pub use super::image::{MAX_CUE_DURATION_MS, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE, MAX_PALETTE_ENTRIES, MAX_TIME_MS};
 
 /// Taille maximale d'un fichier `.idx` externe (8 Mio, section 4.3).
@@ -988,6 +990,12 @@ impl VobSubDecoder {
     #[must_use]
     pub fn dropped_cues(&self) -> u64 {
         self.dropped_cues
+    }
+
+    /// Indique si le flux n'a ete lu que partiellement (depassement de budget memoire ou de [`MAX_IMAGE_CUES`]).
+    #[must_use]
+    pub fn is_partially_read(&self) -> bool {
+        is_track_partially_read(self.budget_discarded_packets, self.dropped_cues)
     }
 
     /// Nombre total d'octets de pixels indexes et palettes actuellement vivants dans le decodeur.
