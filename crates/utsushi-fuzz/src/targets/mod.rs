@@ -23,7 +23,7 @@ use utsushi_audio::ac3::Ac3Decoder;
 use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
 use utsushi_ipc::{
     Codec, ColorMatrix, Container, ErrorCode, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, SeekMode,
-    SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+    SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
 };
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
@@ -474,6 +474,29 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
             sample_rate: 0,
             channels: 0,
         },
+        Message::OpenSubtitles {
+            epoch: 1,
+            file_handle: 0x1C8,
+            aux_handle: 0x1D0,
+            track_id: 3,
+            format_hint: Codec::VobSub,
+        },
+        Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 30_000 },
+        Message::SubtitleImage(SubtitleImageHeader {
+            epoch: 1,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            x: 100,
+            y: 900,
+            width: 8,
+            height: 4,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            palette_len: 2,
+            data_len: 40,
+        }),
+        Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 40] },
+        Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));
@@ -482,6 +505,8 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
     let cue = |start_ms: i64, end_ms: i64, texte: &str| SubtitleCue {
         start_ms,
         end_ms,
+        alignment: 0,
+        truncated: false,
         lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(texte)] }],
     };
     messages.push(Message::SubtitleCues {

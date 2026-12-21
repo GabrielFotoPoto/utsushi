@@ -1,4 +1,4 @@
-//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v7 (trames, session
+//! T.2a : de l'analyseur SRT au principal. Les cues que produit `parse_srt` traversent le contrat IPC v8 (trames, session
 //! de sous-titres) et la revalidation du principal sans rien perdre ; un fichier piégé reste borné de bout en bout.
 //! Données fictives `ZZ-TEST-*`.
 
@@ -100,6 +100,8 @@ fn given_un_srt_sans_cue_utile_when_empaquete_then_un_lot_vide_termine_la_sessio
 #[test]
 fn given_des_cues_forgees_a_la_main_when_elles_arrivent_au_principal_then_elles_sont_revalidees() {
     let forgee = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1_000,
         lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("ZZ-TEST \u{202E}piege\u{0007}\u{200F}")] }],

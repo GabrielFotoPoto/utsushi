@@ -87,7 +87,7 @@ fn given_cues_avec_et_sans_style_etendu_when_transportees_then_transmises_inchan
     assert_eq!(cues[1].lines[0].spans[0].text, "ZZ-TEST-style");
     assert!(cues[1].lines[0].spans[0].italic && cues[1].lines[0].spans[0].underline);
 
-    // M7 : couleur et alignement ne sont pas transmis sur le fil IPC v7 (identite octet a octet).
+    // M7 : dans ST.1, couleur et alignement ne sont pas encore transmis sur le fil IPC v8 (identite octet a octet).
     let meme_sans_style = sans.clone();
     let mut meme_avec_style = sans;
     meme_avec_style.lines[0].spans[0].color = Some(Color { r: 255, g: 200, b: 0 });
@@ -96,9 +96,9 @@ fn given_cues_avec_et_sans_style_etendu_when_transportees_then_transmises_inchan
     let mut fil_avec = Vec::new();
     encode_frame(&cue_messages(&[meme_sans_style])[0], &mut fil_sans).expect("encodage sans style");
     encode_frame(&cue_messages(&[meme_avec_style])[0], &mut fil_avec).expect("encodage avec style");
-    assert_eq!(fil_sans, fil_avec, "couleur et alignement ne doivent pas changer la trame IPC v7");
-    // Prefixe(4) + kind(1) + last(1) + count(2) + start(8) + end(8) + lines(1) + spans(1) + flags(1) + len(2) + text(14)
-    assert_eq!(fil_sans.len(), 4 + 1 + 1 + 2 + 8 + 8 + 1 + 1 + 1 + 2 + "ZZ-TEST-neutre".len());
+    assert_eq!(fil_sans, fil_avec, "couleur et alignement ne doivent pas changer la trame emise par transport.rs");
+    // Prefixe(4) + kind(1) + last(1) + count(2) + start(8) + end(8) + align_trunc(1) + lines(1) + spans(1) + flags(1) + len(2) + text(14)
+    assert_eq!(fil_sans.len(), 4 + 1 + 1 + 2 + 8 + 8 + 1 + 1 + 1 + 1 + 2 + "ZZ-TEST-neutre".len());
 }
 
 #[test]

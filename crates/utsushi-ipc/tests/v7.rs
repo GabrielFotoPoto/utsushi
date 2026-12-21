@@ -14,6 +14,8 @@ fn lire(octets: &[u8]) -> Result<Option<Message>, IpcError> {
 
 fn cue(start_ms: i64, end_ms: i64, texte: &str) -> SubtitleCue {
     SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms,
         end_ms,
         lines: texte.split('\n').map(|ligne| SubtitleLine { spans: vec![SubtitleSpan::plain(ligne)] }).collect(),
@@ -32,17 +34,19 @@ fn texte_de(cue: &SubtitleCue) -> String {
 
 #[test]
 fn given_la_version_courante_when_on_la_lit_then_c_est_la_7() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+    const { assert!(PROTOCOL_VERSION >= 7) };
 }
 
 /// 6.3 GIVEN un fils en v6 ou un principal en v7 WHEN ils se rencontrent THEN refus de version propre, dans les deux sens.
 #[test]
 fn given_un_hello_v6_when_lu_par_le_nouveau_pair_then_unsupported_version() {
     for role in [1u8, 2, 3, 4] {
-        let frame = trame_brute(1, &charge_hello(6, role));
-        assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(6)), "rôle {role}");
+        for version in [6u16, 7] {
+            let frame = trame_brute(1, &charge_hello(version, role));
+            assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "rôle {role}");
+        }
     }
-    let frame = trame_brute(1, &charge_hello(7, 2));
+    let frame = trame_brute(1, &charge_hello(8, 2));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Analyze })));
 }
 
@@ -50,7 +54,7 @@ fn given_un_hello_v6_when_lu_par_le_nouveau_pair_then_unsupported_version() {
 fn given_un_hello_v7_when_un_ancien_pair_v6_le_lit_then_il_le_refuse() {
     let mut hello = Vec::new();
     write_message(&mut hello, &Message::Hello { role: Role::Main }).unwrap();
-    assert_eq!(u16::from_le_bytes([hello[9], hello[10]]), 7, "un pair v6 lit 6 et refuse");
+    assert_eq!(u16::from_le_bytes([hello[9], hello[10]]), 8, "un pair v6 ou v7 lit 8 et refuse");
 }
 
 // ---- Drapeaux de piste (6.4, côté contrat) -----------------------------------------------------------
@@ -112,12 +116,14 @@ fn given_trois_cues_when_envoyees_then_le_principal_recoit_trois_cues_identiques
         cue(1_000, 2_500, "ZZ-TEST premiere"),
         cue(3_000, 4_000, "ZZ-TEST seconde ligne un\nZZ-TEST seconde ligne deux"),
         SubtitleCue {
+            alignment: 0,
+            truncated: false,
             start_ms: 5_000,
             end_ms: 6_000,
             lines: vec![SubtitleLine {
                 spans: vec![
-                    SubtitleSpan { text: "gras ".into(), bold: true, italic: false, underline: false },
-                    SubtitleSpan { text: "italique".into(), bold: false, italic: true, underline: true },
+                    SubtitleSpan { text: "gras ".into(), bold: true, italic: false, underline: false, color: None },
+                    SubtitleSpan { text: "italique".into(), bold: false, italic: true, underline: true, color: None },
                 ],
             }],
         },
@@ -162,6 +168,8 @@ fn given_beaucoup_de_grosses_cues_when_empaquetees_then_chaque_trame_tient_en_16
 #[test]
 fn given_une_trame_de_cues_trop_grande_when_encodee_then_refusee_sans_rien_ecrire() {
     let trop = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1,
         lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(&"a".repeat(MAX_CUE_TEXT_BYTES))] }],
@@ -186,10 +194,15 @@ fn given_les_bornes_de_forme_when_depassees_then_invalid_field() {
     let ok = cue(0, 1_000, "ZZ-TEST");
     let ligne = || SubtitleLine { spans: vec![SubtitleSpan::plain("x")] };
     let cas: Vec<(&str, SubtitleCue)> = vec![
-        ("lines", SubtitleCue { lines: vec![ligne(); MAX_CUE_LINES + 1], ..ok.clone() }),
+        (
+            "lines",
+            SubtitleCue { alignment: 0, truncated: false, lines: vec![ligne(); MAX_CUE_LINES + 1], ..ok.clone() },
+        ),
         (
             "spans",
             SubtitleCue {
+                alignment: 0,
+                truncated: false,
                 lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("x"); MAX_CUE_SPANS + 1] }],
                 ..ok.clone()
             },
@@ -197,11 +210,21 @@ fn given_les_bornes_de_forme_when_depassees_then_invalid_field() {
         (
             "text",
             SubtitleCue {
+                alignment: 0,
+                truncated: false,
                 lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(&"a".repeat(MAX_CUE_TEXT_BYTES + 1))] }],
                 ..ok.clone()
             },
         ),
-        ("text", SubtitleCue { lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("")] }], ..ok.clone() }),
+        (
+            "text",
+            SubtitleCue {
+                alignment: 0,
+                truncated: false,
+                lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("")] }],
+                ..ok.clone()
+            },
+        ),
     ];
     for (champ, mauvaise) in cas {
         let message = Message::SubtitleCues { last: true, cues: vec![mauvaise] };
@@ -229,7 +252,7 @@ fn given_un_octet_de_style_inconnu_ou_un_drapeau_last_hors_0_et_1_when_lu_then_i
     // Dernier octet de la charge : un bit de style inconnu (au-delà de gras, italique, souligné).
     let mut mauvais_style = buf.clone();
     let dernier = mauvais_style.len() - 4;
-    mauvais_style[dernier] = 0x08;
+    mauvais_style[dernier] = 0x10;
     assert_eq!(lire(&mauvais_style), Err(IpcError::InvalidField("style")));
 }
 
@@ -360,6 +383,8 @@ fn given_des_cues_forgees_when_revalidees_then_les_minutages_invalides_sont_ecar
 #[test]
 fn given_des_cues_a_plus_de_lignes_et_de_texte_que_permis_when_revalidees_then_elles_sont_bornees() {
     let hostile = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1_000,
         lines: (0..40)
@@ -376,10 +401,12 @@ fn given_des_cues_a_plus_de_lignes_et_de_texte_que_permis_when_revalidees_then_e
 #[test]
 fn given_un_saut_de_ligne_dans_un_fragment_when_revalide_then_il_devient_une_espace_et_les_styles_sont_gardes() {
     let c = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 10,
         lines: vec![SubtitleLine {
-            spans: vec![SubtitleSpan { text: "a\nb".into(), bold: true, italic: false, underline: true }],
+            spans: vec![SubtitleSpan { text: "a\nb".into(), bold: true, italic: false, underline: true, color: None }],
         }],
     };
     let sortie = revalidate_cues(vec![c]);
@@ -439,6 +466,8 @@ fn given_trop_d_octets_de_texte_cumules_when_les_lots_s_enchainent_then_la_sessi
 fn given_trop_de_fragments_cumules_when_les_lots_s_enchainent_then_la_session_est_fermee_sur_spans() {
     let mut s = session_sous_titres();
     let fragments = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1,
         lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain("a"); MAX_CUE_SPANS] }],
@@ -458,6 +487,8 @@ fn given_trop_de_fragments_cumules_when_les_lots_s_enchainent_then_la_session_es
 #[test]
 fn given_un_fragment_saut_de_ligne_seul_when_revalide_then_il_n_est_pas_un_texte() {
     let blanc = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1_000,
         lines: vec![
@@ -468,6 +499,8 @@ fn given_un_fragment_saut_de_ligne_seul_when_revalide_then_il_n_est_pas_un_texte
     assert!(revalidate_cues(vec![blanc]).is_empty());
     // Une espace entre deux fragments stylés d'une ligne qui a du texte reste : « gras italique » ne perd pas son espace.
     let mixte = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1_000,
         lines: vec![SubtitleLine {
@@ -482,6 +515,8 @@ fn given_un_fragment_saut_de_ligne_seul_when_revalide_then_il_n_est_pas_un_texte
 fn given_un_fragment_a_plus_de_dix_sauts_de_ligne_when_revalide_then_le_texte_n_est_pas_tronque_au_dixieme() {
     let mots: Vec<String> = (0..15).map(|i| format!("m{i}")).collect();
     let c = SubtitleCue {
+        alignment: 0,
+        truncated: false,
         start_ms: 0,
         end_ms: 1_000,
         lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(&mots.join("\n"))] }],
