@@ -389,7 +389,7 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
 
 ### F.6b : AVI MPEG-4 Part 2 (Xvid / DivX) via `Mpeg4s Decoder MFT` (cadrage apres spike)
 
-*Spike valide le 2026-12-21 en **GO conditionnel** (`spikes/avi-mpeg4-asp/RAPPORT.md`). Ce cadrage prepare la prise en charge des AVI Xvid/DivX (MPEG-4 Part 2 ASP) via le decodeur systeme Windows `Mpeg4s Decoder MFT` (`System32\mp4sdecd.dll`) sans nouvelle dependance Cargo ni FFmpeg embarque (conforme a `docs/CADRAGE.md:69`).*
+*Spike valide le 2026-12-21 en **GO conditionnel** (`spikes/avi-mpeg4-asp/RAPPORT.md`). **Accord de l'utilisateur du 2026-12-21** pour les 4 lots F.6b (Xvid/DivX sous Windows), derogation ciblee a D2 comprise (upload CPU `NV12` -> D3D11 limite a ce decodeur). Ce cadrage prepare la prise en charge des AVI Xvid/DivX (MPEG-4 Part 2 ASP) via le decodeur systeme Windows `Mpeg4s Decoder MFT` (`System32\mp4sdecd.dll`) sans nouvelle dependance Cargo ni FFmpeg embarque (conforme a `docs/CADRAGE.md:69`).*
 
 - **Intention** : lire les fichiers AVI encodes en MPEG-4 Part 2 (FourCC `XVID`, `DIVX`, `DX50`, `MP4V`, `FMP4` presentes en `MP4V`) avec B-frames et packed bitstream grace au decodeur Windows `Mpeg4s Decoder MFT` (`CLSID {5686A0D9-FE39-409F-9DFF-3FDBC849F9F5}` dans `System32\mp4sdecd.dll`), accompagnes de leur piste audio MP3 (tag `0x0055`, CBR/ABR/VBR), tout en restant confine dans AppContainer `utsushi.decode` et `utsushi.audio` sans nouvelle dependance.
 - **Constats du spike (`spikes/avi-mpeg4-asp/RAPPORT.md`)** :
@@ -420,6 +420,20 @@ Aucun nouveau bouton, panneau ni changement de mise en page : **pas de maquette 
   - **Entrees non fiables** : `mp4sdecd.dll` est un parseur/decodeur C++ Microsoft ancien expose a des flux elementaires MPEG-4 ASP non fiables.
   - **Reduction de surface (menaces 1, 6, 11)** : chargement direct strict par chemin canonique `System32\mp4sdecd.dll` + CLSID unique (comme `mft_aac.rs`), zero enumeration MFT/DirectShow, execution confinee dans AppContainer `utsushi.decode` (0 capacite, `Policies::STRICT`, Job Object memoire), pre-validation bornee du conteneur AVI et du VOL header (dimensions `<= MAX_DIMENSION`, rejet QPel/GMC) dans `utsushi-analyze` (0 `unsafe`), et cible de fuzzing dediee pour le demultiplexeur AVI.
   - **Derogation ciblee a D2** : copie CPU `NV12` -> texture D3D11 bornee aux dimensions validees, limitee a `Mpeg4s Decoder MFT` (les codecs H.264/HEVC/AV1/VP9/VC-1 restent 100 % GPU sans retour CPU).
+- **Contrat d'interface entre F.6b.2 (`utsushi-analyze`) et F.6b.3 (`utsushi-decode`)** :
+  - **Canal** : canal de paquets `utsushi-ipc` (`crates/utsushi-ipc/src/packet.rs`), sans modification de la structure binaire des trames `StreamInit` et `VideoPacket`.
+  - **Configuration (`StreamInit`)** :
+    - `codec = Codec::Mpeg4Part2` (nouvelle variante `= 22` dans `crates/utsushi-ipc/src/message.rs:82-105`, a autoriser dans `PacketMessage::validate()` a `crates/utsushi-ipc/src/packet.rs:172-174`).
+    - `width`, `height` : dimensions deja validees par F.6b.2 (`1..=MAX_DIMENSION`, issues de `strf` et coherentes avec le VOL header), et **revalidees** par F.6b.3 avant toute allocation de tampon ou ouverture MFT (`CF6b-3`).
+    - `codec_private` (`1..=64 Kio`, non vide) : octets bruts de l'en-tete VOL MPEG-4 Part 2 (Video Object Layer, code de debut `00 00 01 20..2F`), extrait par F.6b.2 depuis `strf` extradata ou depuis le debut de la premiere image cle `00dc`, apres verification de l'absence de QPel et GMC.
+  - **Paquets video (`VideoPacket`)** :
+    - `data` (`1..=16 Mio`) : charge brute du chunk AVI `00dc` (ou `00db`), **paquets N-VOP conserves tels quels** (ne pas les filtrer : leur suppression casse la monotonie PTS de `Mpeg4s Decoder MFT`).
+    - `pts_us` (`0..=MAX_POSITION_US`) : horodatage en microsecondes calcule par F.6b.2 a partir de l'indice de trame AVI et `dwScale`/`dwRate` ; converti par F.6b.3 en unites 100 ns (`pts_us * 10`).
+    - `dts_us` : `None` (AVI ne porte pas de table `ctts`).
+    - `is_keyframe` : issu du drapeau `AVIIF_KEYFRAME` (`0x10`) dans `idx1` (obligatoire sur le premier paquet apres `Seek`).
+    - `discontinuity` : `true` sur le premier paquet apres un `Seek` (declenche `MFT_MESSAGE_COMMAND_FLUSH` cote F.6b.3 puis reprise sur keyframe).
+  - **Erreurs typees (`ErrorCode`)** : `LimitExceeded` / `UnsupportedProfile` (dimensions `> MAX_DIMENSION` ou QPel/GMC), `DecoderFailed` / `UnsupportedFormat` (`System32\mp4sdecd.dll` absente ou MFT hors liste blanche), `CorruptMedia` (paquet ou flux invalide).
+  - **Impact IPC (a trancher avant de coder F.6b.2 / F.6b.3)** : requiert d'ajouter `Codec::Mpeg4Part2 = 22` dans `crates/utsushi-ipc/src/message.rs` et de l'accepter dans `PacketMessage::validate()` (`crates/utsushi-ipc/src/packet.rs`), avec decision sur l'increment de version IPC (`PROTOCOL_VERSION` 8 -> 9 et `PACKET_PROTOCOL_VERSION` 1 -> 2 selon D11).
 - **Decoupage en petits lots** :
   1. **F.6b.1 - Audio MP3 en AVI** : parser `WAVEFORMATEX` (`wFormatTag = 0x0055`) dans `crates/utsushi-analyze/src/avi.rs` + demultiplexeur AVI audio borne (`01wb`, `idx1`, `dwScale`/`dwRate` pour CBR/ABR/VBR) alimentant le decodeur MP3 Symphonia existant dans `utsushi-audio` + tests unitaires et corpus corrompu.
   2. **F.6b.2 - Demultiplexeur video AVI borne dans `utsushi-analyze`** : extraction des paquets `00dc` (N-VOPs conserves) et `idx1` (keyframes), pre-validation VOL header (dimensions `<= MAX_DIMENSION`, rejet QPel/GMC, rejet `DIV3`/`MP43`), branchement sur le canal de paquets v1 (F.2a) + cible de fuzzing `demux_avi`.
