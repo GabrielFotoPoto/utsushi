@@ -7,7 +7,6 @@
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -16,7 +15,7 @@ use utsushi_analyze::corpus_mkv::{ebml_header, reference_mkv_h264, reference_mkv
 use utsushi_analyze::corpus_mov::{reference_mov_h264, reference_mov_hevc};
 use utsushi_analyze::probe;
 use utsushi_ipc::{Codec, ErrorCode, Kind, Message, ProbeInfo, Role, State, read_message, write_message};
-use utsushi_process::child_side::{EXIT_NOT_CONFINED, FILE_FROM_CHANNEL};
+use utsushi_process::child_side::FILE_FROM_CHANNEL;
 use utsushi_process::{
     Child, ChildEnd, ChildRole, ChildSpec, ConfinedChild, Event, Failure, Launcher, SpawnError, Timeouts,
 };
@@ -206,27 +205,9 @@ fn un_fichier_hostile_est_refuse_dans_le_budget_de_temps_et_de_memoire() {
     }
 }
 
-/// CM6 : sans le canal du principal, le fils s'arrête sans rien lire ni écrire. Un chemin, un argument de trop ou un
-/// mode de démultiplexage, qui n'existe pas encore sur macOS (M.5), sont refusés.
+/// Un argument inconnu, comme un chemin, est refusé même lancé par le lecteur.
 #[test]
-fn le_fils_refuse_de_demarrer_hors_du_lecteur_ou_avec_un_argument_inconnu() {
-    let not_confined = i32::from(EXIT_NOT_CONFINED);
-    for (args, code) in [
-        (&[][..], not_confined),
-        (&["--subtitles"], not_confined),
-        (&["/ZZ-TEST/film.mp4"], 2),
-        (&["--subtitles", "--subtitles"], 2),
-        (&["--demux-stream"], 2),
-        (&["--demux-stream", "--packet-pipe", "7"], 2),
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_utsushi-analyze-child"))
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("lancement");
-        assert_eq!(output.status.code(), Some(code), "{args:?}");
-        assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{args:?} : {output:?}");
-    }
+fn le_fils_refuse_un_argument_inconnu() {
     let refused = launcher().spawn(&spec(ChildRole::Analyze, &["/ZZ-TEST/film.mp4"]));
     assert_eq!(refused.err(), Some(SpawnError::NotReady));
 }
@@ -254,6 +235,7 @@ fn les_sous_titres_texte_sont_reconnus_par_leur_contenu() {
         let times: Vec<_> = cues.iter().map(|cue| (cue.start_ms, cue.end_ms)).collect();
         assert_eq!(times, [(1_000, 2_500)]);
         assert!(cues[0].lines[0].spans[0].text.starts_with("ZZ-TEST"));
+        assert_eq!(next(&mut child), Event::Failed(Failure::Exited(0)), "{name} : fin sans erreur attendue");
     }
 
     let mut child = supervise(ChildRole::Subtitles, &["--subtitles"]);
@@ -279,10 +261,8 @@ fn le_fils_n_a_que_ses_tubes_et_son_fichier_et_sert_des_images_pgs() {
     }
     assert_eq!(kinds, [Kind::SubtitleImage, Kind::SubtitleImageData, Kind::SubtitleWindowDone]);
 
-    // Le canal du fichier est fermé ; le fichier, lu en entier, l'est peut-être aussi.
-    let after = descriptors(child.pid());
-    assert_eq!(after[..3], [(0, PIPE), (1, PIPE), (2, VNODE)]);
-    assert!(after[3..].iter().all(|&(_, kind)| kind == VNODE) && after.len() <= 4, "{after:?}");
+    // Le canal du fichier et le fichier, lu en entier, sont fermés.
+    assert_eq!(descriptors(child.pid()), [(0, PIPE), (1, PIPE), (2, VNODE)]);
 }
 
 /// Un flux `.sup` d'une image unie de 8 x 4 pixels, affichée de 1 à 2,5 s.

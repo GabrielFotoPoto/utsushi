@@ -1,6 +1,6 @@
 # Lot macOS : cadrage du portage sur macOS (Apple Silicon)
 
-Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; les sous-lots M.4 à M.12 restent à l'état de proposition de cadrage (le lecteur macOS n'est pas disponible). Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request ; rien n'est codé pour M.4 à M.12 avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
+Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; M.4 est codé et vérifié sur un Mac ; les sous-lots M.5 à M.12 restent à l'état de proposition de cadrage (le lecteur macOS n'est pas disponible). Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request ; rien n'est codé pour M.5 à M.12 avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
 
 Ordre des systèmes : Windows d'abord, puis macOS, puis Linux (décision #14 du 2026-12-10, `docs/CADRAGE.md:68`). Méthode (`docs/METHODE.md`) : intention, hors périmètre, critères GIVEN / WHEN / THEN (au moins un cas d'erreur ou de droits par brique, chacun deviendra un test), alternatives écartées en une ligne, petits sous-lots vérifiés, précédés de spikes pour lever les inconnues bloquantes.
 
