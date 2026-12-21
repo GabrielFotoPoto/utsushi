@@ -37,8 +37,14 @@ pub fn display_label(raw: &str) -> String {
 }
 
 /// Les entrées d'action du premier niveau, dans l'ordre d'affichage (la ligne « Audio » vient après).
-const ENTRIES: [ActionId; 5] =
-    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
+const ENTRIES: [ActionId; 6] = [
+    ActionId::Open,
+    ActionId::OpenFolder,
+    ActionId::OpenSubtitles,
+    ActionId::TogglePlaylist,
+    ActionId::Properties,
+    ActionId::Shortcuts,
+];
 
 /// Pourquoi une piste audio n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +109,22 @@ pub enum MenuTarget {
     AudioSubmenu,
     /// Une piste audio, par son identifiant de conteneur.
     AudioTrack(u32),
+    /// La piste de sous-titres externe chargée (lot T.2b) : la choisir la montre ou la cache.
+    SubtitleTrack,
+}
+
+/// La piste de sous-titres externe telle que le menu la reçoit : son nom d'affichage (sans chemin) et si elle est affichée.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubtitleMenuEntry {
+    pub label: String,
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for SubtitleMenuEntry {
+    /// Sans le nom, venu d'un fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SubtitleMenuEntry(enabled: {})", self.enabled)
+    }
 }
 
 /// Une ligne du menu.
@@ -155,6 +177,7 @@ impl MenuItem {
             MenuTarget::Action(action) => action.name(),
             MenuTarget::AudioSubmenu => "audio-submenu",
             MenuTarget::AudioTrack(_) => "audio-track",
+            MenuTarget::SubtitleTrack => "subtitles-track",
         }
     }
 }
@@ -186,6 +209,8 @@ pub enum MenuStep {
     Perform(ActionId),
     /// Fermer le menu et passer à cette piste audio (identifiant de conteneur).
     SelectAudioTrack(u32),
+    /// Fermer le menu et montrer ou cacher la piste de sous-titres externe.
+    ToggleSubtitles,
     /// Fermer le menu sans rien faire.
     Close,
 }
@@ -224,7 +249,8 @@ impl ContextMenu {
                     action,
                     shortcut_of(action),
                     action == ActionId::TogglePlaylist && playlist.is_open(),
-                    action == ActionId::TogglePlaylist && playlist.is_empty(),
+                    // Sans vidéo connue, « Ouvrir un fichier de sous-titres... » est barrée (`with_subtitles` la libère).
+                    (action == ActionId::TogglePlaylist && playlist.is_empty()) || action == ActionId::OpenSubtitles,
                 )
             })
             .collect();
@@ -241,6 +267,31 @@ impl ContextMenu {
         }
         let audio = audio.into_iter().map(Self::audio_item).collect();
         ContextMenu { main, audio, level: MenuLevel::Main, selected: 0, main_selected: 0 }
+    }
+
+    /// Dit au menu s'il y a une vidéo (sans elle, « Ouvrir un fichier de sous-titres... » reste barrée) et quelle piste de
+    /// sous-titres externe est chargée : elle suit la ligne d'ouverture, cochée quand elle est affichée.
+    pub fn with_subtitles(mut self, has_video: bool, track: Option<SubtitleMenuEntry>) -> ContextMenu {
+        let Some(open) = self.main.iter().position(|item| item.target == MenuTarget::Action(ActionId::OpenSubtitles))
+        else {
+            return self;
+        };
+        self.main[open].unavailable = !has_video;
+        if let Some(entry) = track {
+            self.main.insert(
+                open + 1,
+                MenuItem {
+                    target: MenuTarget::SubtitleTrack,
+                    label: display_label(&entry.label),
+                    shortcut: String::new(),
+                    checked: entry.enabled,
+                    unavailable: false,
+                    reason: None,
+                    detail: String::new(),
+                },
+            );
+        }
+        self
     }
 
     fn audio_item(entry: AudioMenuEntry) -> MenuItem {
@@ -333,6 +384,7 @@ impl ContextMenu {
                 return match item.target {
                     MenuTarget::AudioSubmenu => self.open_audio_level(),
                     MenuTarget::Action(_) | MenuTarget::AudioTrack(_) if item.unavailable => MenuStep::Stay,
+                    MenuTarget::SubtitleTrack => MenuStep::ToggleSubtitles,
                     MenuTarget::Action(action) => MenuStep::Perform(action),
                     // La piste jouée : rien à demander.
                     MenuTarget::AudioTrack(_) if item.checked => MenuStep::Close,

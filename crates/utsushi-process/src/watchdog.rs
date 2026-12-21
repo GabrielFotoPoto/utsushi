@@ -29,6 +29,9 @@ pub struct Timeouts {
     pub frame: Duration,
     /// Entre un `FrameReady` et la signalisation de sa fence.
     pub fence: Duration,
+    /// Entre une fenêtre d'images de sous-titres demandée et sa réponse complète (`SubtitleWindowDone`) : une échéance
+    /// par fenêtre, qui part quand la fenêtre devient la première en attente.
+    pub subtitle_window: Duration,
 }
 
 impl Default for Timeouts {
@@ -39,6 +42,7 @@ impl Default for Timeouts {
             probe: Duration::from_secs(10),
             frame: Duration::from_secs(20),
             fence: Duration::from_secs(2),
+            subtitle_window: Duration::from_secs(2),
         }
     }
 }
@@ -62,11 +66,25 @@ pub(crate) struct Watchdog {
     stepping: bool,
     /// Une sélection de piste audio attend sa réponse : un bloc déjà en vol ne lève pas le délai.
     select_pending: bool,
+    /// Fenêtres d'images de sous-titres en attente de réponse, époque des fenêtres et échéance de la première.
+    windows: usize,
+    window_epoch: u32,
+    window_deadline: Option<Instant>,
 }
 
 impl Watchdog {
     pub(crate) fn new(peer: Peer, timeouts: Timeouts) -> Watchdog {
-        Watchdog { peer, timeouts, phase: None, fences: VecDeque::new(), stepping: false, select_pending: false }
+        Watchdog {
+            peer,
+            timeouts,
+            phase: None,
+            fences: VecDeque::new(),
+            stepping: false,
+            select_pending: false,
+            windows: 0,
+            window_epoch: 0,
+            window_deadline: None,
+        }
     }
 
     /// À appeler après chaque message accepté par `session`.
@@ -86,6 +104,29 @@ impl Watchdog {
                     Peer::Analyze | Peer::Subtitles => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
                 }
+            }
+            // Sous-titres en images (v8) : pas de sonde attendue, mais une échéance par fenêtre demandée.
+            Trigger::Sent(Message::OpenSubtitles { format_hint, .. }) => {
+                if !utsushi_ipc::is_image_subtitle_codec(*format_hint) {
+                    self.arm(now, self.timeouts.probe, Failure::ProbeTimeout);
+                }
+            }
+            Trigger::Sent(Message::SubtitleWindow { epoch, .. }) => {
+                if *epoch != self.window_epoch {
+                    // Un saut : les fenêtres de l'ancienne époque sont abandonnées avec leur échéance.
+                    self.window_epoch = *epoch;
+                    self.windows = 0;
+                    self.window_deadline = None;
+                }
+                self.windows += 1;
+                if self.window_deadline.is_none() {
+                    self.window_deadline = Some(now + self.timeouts.subtitle_window);
+                }
+            }
+            Trigger::Received(Message::SubtitleWindowDone { .. }) => {
+                self.windows = self.windows.saturating_sub(1);
+                // La fenêtre suivante, si elle attend, repart pour toute la durée.
+                self.window_deadline = (self.windows > 0).then_some(now + self.timeouts.subtitle_window);
             }
             Trigger::Sent(Message::Step { .. }) => {
                 self.stepping = true;
@@ -145,6 +186,8 @@ impl Watchdog {
             // lots au compte-gouttes ne la prolonge pas) ; elle est levée au dernier lot.
             Trigger::Received(Message::SubtitleCues { last: true, .. }) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
+                self.windows = 0;
+                self.window_deadline = None;
                 self.select_pending = false;
                 self.phase = None;
                 self.fences.clear();
@@ -162,11 +205,14 @@ impl Watchdog {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let fence = self.fences.front().map(|(_, at)| *at);
         let phase = self.phase.as_ref().map(|(at, _)| *at);
-        fence.into_iter().chain(phase).min()
+        fence.into_iter().chain(phase).chain(self.window_deadline).min()
     }
 
     /// La défaillance de la première échéance dépassée à `now`, s'il y en a une.
     pub(crate) fn expired(&self, now: Instant) -> Option<Failure> {
+        if self.window_deadline.is_some_and(|at| at <= now) {
+            return Some(Failure::SubtitleWindowTimeout);
+        }
         let fence = self.fences.iter().find(|(_, at)| *at <= now).map(|_| Failure::FenceTimeout);
         let phase = self.phase.as_ref().filter(|(at, _)| *at <= now).map(|(_, failure)| failure.clone());
         match (fence, phase) {
@@ -315,10 +361,7 @@ mod tests {
     // même (jamais réarmée par un lot) ; le dernier lot, arrivé à temps, la lève.
     #[test]
     fn subtitle_deadline_is_global_and_not_extended_by_slow_batches() {
-        let lot = |last| Message::SubtitleCues {
-            last,
-            cues: vec![utsushi_ipc::SubtitleCue { start_ms: 0, end_ms: 1, lines: vec![] }],
-        };
+        let lot = |last| Message::SubtitleCues { last, cues: vec![utsushi_ipc::SubtitleCue::new(0, 1, vec![])] };
         let mut rig = Rig::new(Peer::Subtitles);
         rig.send(Message::Hello { role: Role::Main }, secs(0));
         rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
@@ -332,10 +375,7 @@ mod tests {
 
     #[test]
     fn subtitle_last_batch_in_time_lifts_the_deadline() {
-        let lot = |last| Message::SubtitleCues {
-            last,
-            cues: vec![utsushi_ipc::SubtitleCue { start_ms: 0, end_ms: 1, lines: vec![] }],
-        };
+        let lot = |last| Message::SubtitleCues { last, cues: vec![utsushi_ipc::SubtitleCue::new(0, 1, vec![])] };
         let mut rig = Rig::new(Peer::Subtitles);
         rig.send(Message::Hello { role: Role::Main }, secs(0));
         rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
@@ -668,5 +708,91 @@ mod tests {
         rig.send(Message::AudioBlockRelease { epoch: 1, offset_bytes: 0, frames: 960 }, secs(3));
         rig.receive(Message::Eos { epoch: 1 }, secs(4));
         assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    fn images_opened() -> Rig {
+        let mut rig = Rig::new(Peer::Subtitles);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+        rig.send(
+            Message::OpenSubtitles {
+                epoch: 1,
+                file_handle: 77,
+                aux_handle: 0,
+                track_id: 3,
+                format_hint: utsushi_ipc::Codec::Pgs,
+            },
+            secs(0),
+        );
+        rig
+    }
+
+    fn window(epoch: u32, from_ms: i64) -> Message {
+        Message::SubtitleWindow { epoch, from_ms, to_ms: from_ms + 30_000 }
+    }
+
+    // GIVEN des sous-titres en images ouverts WHEN aucune fenêtre n'est demandée THEN aucune échéance, même après une heure.
+    #[test]
+    fn image_subtitles_without_a_window_never_expire() {
+        let rig = images_opened();
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN une fenêtre demandée WHEN le fils ne répond pas en 2 s THEN SubtitleWindowTimeout ; pas avant.
+    #[test]
+    fn a_silent_window_expires_after_two_seconds() {
+        let mut rig = images_opened();
+        rig.send(window(1, 0), secs(10));
+        assert_eq!(rig.failure_at(secs(11)), None);
+        assert_eq!(rig.failure_at(secs(12)), Some(Failure::SubtitleWindowTimeout));
+    }
+
+    // GIVEN une fenêtre terminée WHEN plus rien n'est en attente THEN l'échéance est levée.
+    #[test]
+    fn a_finished_window_clears_the_deadline() {
+        let mut rig = images_opened();
+        rig.send(window(1, 0), secs(10));
+        rig.receive(Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }, secs(11));
+        assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN deux fenêtres WHEN la première se termine THEN la seconde repart pour 2 s pleines.
+    #[test]
+    fn the_second_window_gets_a_full_delay_when_the_first_finishes() {
+        let mut rig = images_opened();
+        rig.send(window(1, 0), secs(10));
+        rig.send(window(1, 30_000), secs(10));
+        rig.receive(Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }, millis(11_500));
+        assert_eq!(rig.failure_at(millis(13_000)), None);
+        assert_eq!(rig.failure_at(millis(13_500)), Some(Failure::SubtitleWindowTimeout));
+    }
+
+    // GIVEN une fenêtre en attente WHEN un saut (époque supérieure) THEN l'échéance repart de la nouvelle fenêtre seule.
+    #[test]
+    fn a_seek_abandons_the_old_windows_and_their_deadline() {
+        let mut rig = images_opened();
+        rig.send(window(1, 0), secs(10));
+        rig.send(window(2, 600_000), millis(11_500));
+        assert_eq!(rig.failure_at(millis(13_000)), None, "l'ancienne échéance est abandonnée");
+        assert_eq!(rig.failure_at(millis(13_500)), Some(Failure::SubtitleWindowTimeout));
+    }
+
+    // GIVEN un sous-titre texte ouvert par OpenSubtitles WHEN la sonde tarde THEN ProbeTimeout, comme avec Open.
+    #[test]
+    fn text_subtitles_opened_with_open_subtitles_keep_the_probe_deadline() {
+        let mut rig = Rig::new(Peer::Subtitles);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+        rig.send(
+            Message::OpenSubtitles {
+                epoch: 1,
+                file_handle: 77,
+                aux_handle: 0,
+                track_id: 0,
+                format_hint: utsushi_ipc::Codec::Srt,
+            },
+            secs(0),
+        );
+        assert_eq!(rig.failure_at(secs(3600)), Some(Failure::ProbeTimeout));
     }
 }

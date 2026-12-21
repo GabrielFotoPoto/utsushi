@@ -1,14 +1,16 @@
-//! Du côté du processus d'analyse : les cues de l'analyseur SRT en messages du contrat IPC v7 (lot T.2a).
+//! Du côté du processus d'analyse : les cues des analyseurs en messages du contrat IPC v8 (lot T.2a / ST.1).
 //!
 //! Les bornes de l'analyseur et celles du contrat sont les mêmes (10 lignes, 2 048 octets, 50 000 cues), sauf le
 //! nombre de fragments de style par cue, que le contrat plafonne à `MAX_CUE_SPANS` : un excédent est fusionné dans le
-//! dernier fragment gardé (le texte reste entier, seul le style de la fin se perd). Le principal revalide tout.
+//! dernier fragment gardé (le texte reste entier, seul le style de la fin se perd). Dans ST.1, `transport.rs` continue
+//! d'émettre `color: None`, `alignment: 0` et `truncated: false` (le branchement complet vient avec ST.9). Le principal
+//! revalide tout.
 
 use utsushi_ipc::limits::MAX_CUE_SPANS;
 use utsushi_ipc::subtitle::pack_cues;
 use utsushi_ipc::{Message, SubtitleCue, SubtitleLine, SubtitleSpan};
 
-use super::srt::Cue;
+use super::cue::Cue;
 
 /// Les messages à envoyer au principal pour ces cues, dans l'ordre, le dernier portant `last`.
 pub fn cue_messages(cues: &[Cue]) -> Vec<Message> {
@@ -35,13 +37,14 @@ fn to_wire(cue: &Cue) -> SubtitleCue {
                 bold: span.bold,
                 italic: span.italic,
                 underline: span.underline,
+                color: None,
             });
         }
         if !spans.is_empty() {
             lines.push(SubtitleLine { spans });
         }
     }
-    SubtitleCue { start_ms: signed(cue.start_ms), end_ms: signed(cue.end_ms), lines }
+    SubtitleCue::new(signed(cue.start_ms), signed(cue.end_ms), lines)
 }
 
 fn signed(ms: u64) -> i64 {

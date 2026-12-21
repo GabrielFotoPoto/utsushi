@@ -180,6 +180,11 @@ export global Texts {
         if (kind == "audio-track-skipped") { return @tr("" => "Une autre piste audio est lue"); }
         if (kind == "folder-empty") { return @tr("" => "Dossier sans fichier lisible"); }
         if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
+        if (kind == "subtitles-unreadable") { return @tr("" => "Sous-titres illisibles"); }
+        if (kind == "subtitles-network") { return @tr("" => "Sous-titres sur le réseau refusés"); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Fichier de sous-titres trop grand"); }
+        if (kind == "subtitles-invalid") { return @tr("" => "Fichier de sous-titres invalide"); }
+        if (kind == "subtitles-failed") { return @tr("" => "Sous-titres indisponibles"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -210,6 +215,11 @@ export global Texts {
         if (kind == "audio-track-skipped") { return @tr("" => "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."); }
         if (kind == "folder-empty") { return @tr("" => "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."); }
         if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
+        if (kind == "subtitles-unreadable") { return @tr("" => "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."); }
+        if (kind == "subtitles-network") { return @tr("" => "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."); }
+        if (kind == "subtitles-invalid") { return @tr("" => "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."); }
+        if (kind == "subtitles-failed") { return @tr("" => "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 
@@ -345,6 +355,10 @@ export global Texts {
     }
 
     // --- Menu contextuel (lot M.0) ---
+    out property <string> menu-open-subtitles: @tr("" => "Ouvrir un fichier de sous-titres...");
+    out property <string> menu-subtitles-need-video: @tr("" => "ouvrez d'abord une vidéo");
+    out property <string> menu-subtitles-external: @tr("" => "externe");
+    out property <string> dialog-subtitles: @tr("" => "Sous-titres SRT (*.srt)");
     out property <string> menu-title: @tr("" => "Menu contextuel");
     out property <string> menu-open-file: @tr("" => "Ouvrir un fichier...");
     out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
@@ -390,6 +404,7 @@ export global Texts {
     public pure function action-label(kind: string) -> string {
         if (kind == "open") { return @tr("" => "Ouvrir un fichier"); }
         if (kind == "open-folder") { return @tr("" => "Ouvrir un dossier"); }
+        if (kind == "open-subtitles") { return @tr("" => "Ouvrir un fichier de sous-titres"); }
         if (kind == "play-pause") { return @tr("" => "Lecture / Pause"); }
         if (kind == "back") { return @tr("" => "Reculer de 5 s"); }
         if (kind == "forward") { return @tr("" => "Avancer de 5 s"); }

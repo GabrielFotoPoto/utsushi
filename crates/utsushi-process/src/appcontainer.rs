@@ -94,6 +94,15 @@ impl AppContainerSid {
         }
     }
 
+    /// Derive le SID d'un profil AppContainer en lecture seule (sans jamais creer de profil ni de dossier).
+    pub(crate) fn derive(profile: &AppContainerProfile) -> Result<Self, SpawnError> {
+        let name = HSTRING::from(profile.name());
+        // SAFETY : derivation pure du SID depuis le nom du profil ; libere par `FreeSid` dans `Drop`.
+        let sid = unsafe { DeriveAppContainerSidFromAppContainerName(&name) }
+            .map_err(|err| SpawnError::AppContainerProfileFailed { code: Some(err.code().0) })?;
+        Ok(Self(sid))
+    }
+
     pub(crate) fn raw(&self) -> PSID {
         self.0
     }
@@ -211,6 +220,14 @@ pub(crate) fn exe_readable_by_appcontainer(exe: &Path, profile_sid: PSID) -> Res
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     verdict
+}
+
+/// Verifie en lecture seule (sans modifier aucune ACL ni creer de profil) si `exe` est lisible et executable
+/// par `profile` ou par `ALL APPLICATION PACKAGES` (`S-1-15-2-1`).
+#[doc(hidden)]
+pub fn is_exe_readable_by_appcontainer(exe: &Path, profile: &AppContainerProfile) -> Result<bool, SpawnError> {
+    let sid = AppContainerSid::derive(profile)?;
+    Ok(exe_readable_by_appcontainer(exe, sid.0)? == DaclVerdict::Allowed)
 }
 
 /// Dossier `AC` nativement cree par Windows pour le profil AppContainer (`%LOCALAPPDATA%\Packages\<profil>\AC`).
@@ -449,5 +466,17 @@ mod tests {
         let current = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
         assert!(!token_matches_appcontainer_profile(current, &AppContainerProfile::DECODE).unwrap());
         assert!(!token_matches_appcontainer_profile(current, &AppContainerProfile::ANALYZE).unwrap());
+    }
+
+    #[test]
+    fn given_nonexistent_profile_when_is_exe_readable_called_then_no_profile_folder_is_created() {
+        let name = format!("ZZ-TEST.readonly.dacl.{}", std::process::id());
+        let profile = AppContainerProfile::new(name.clone()).expect("nom valide");
+        let exe = std::env::current_exe().expect("exe courant");
+        let _ = is_exe_readable_by_appcontainer(&exe, &profile).expect("controle DACL lecture seule");
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let pkg_dir = std::path::PathBuf::from(local).join("Packages").join(&name);
+            assert!(!pkg_dir.exists(), "le controle lecture seule ne doit creer aucun dossier de profil: {pkg_dir:?}");
+        }
     }
 }

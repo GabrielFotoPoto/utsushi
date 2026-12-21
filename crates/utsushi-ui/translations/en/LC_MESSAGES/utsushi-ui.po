@@ -979,3 +979,48 @@ msgstr "Order: Shuffle"
 
 msgid "Ordre : Séquentiel"
 msgstr "Order: Sequential"
+
+msgid "Sous-titres illisibles"
+msgstr "Subtitles unreadable"
+
+msgid "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+msgstr "The subtitle file could not be read. Check that it still exists and that you are allowed to read it."
+
+msgid "Sous-titres sur le réseau refusés"
+msgstr "Subtitles on the network refused"
+
+msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+msgstr "For security, Utsushi does not open subtitle files on the network. Copy the file to a local disk."
+
+msgid "Fichier de sous-titres trop grand"
+msgstr "Subtitle file too large"
+
+msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+msgstr "This file exceeds the supported limits (size or number of subtitles). Choose a smaller one."
+
+msgid "Fichier de sous-titres invalide"
+msgstr "Invalid subtitle file"
+
+msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+msgstr "This is not a readable SRT subtitle file. Other formats will come in a later version."
+
+msgid "Sous-titres indisponibles"
+msgstr "Subtitles unavailable"
+
+msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+msgstr "Reading the subtitle file stopped unexpectedly. The video keeps playing without subtitles."
+
+msgid "Ouvrir un fichier de sous-titres..."
+msgstr "Open a subtitle file..."
+
+msgid "ouvrez d'abord une vidéo"
+msgstr "open a video first"
+
+msgid "externe"
+msgstr "external"
+
+msgid "Sous-titres SRT (*.srt)"
+msgstr "SRT subtitles (*.srt)"
+
+msgid "Ouvrir un fichier de sous-titres"
+msgstr "Open a subtitle file"

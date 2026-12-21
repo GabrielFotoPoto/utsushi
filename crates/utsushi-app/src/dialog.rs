@@ -72,6 +72,34 @@ pub fn pick_file(owner: Option<HWND>, names: &FilterNames) -> Result<Option<Path
     }
 }
 
+/// Les noms des filtres du dialogue de sous-titres, dans la langue de l'interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFilterNames {
+    pub subtitles: String,
+    pub all_files: String,
+}
+
+/// Affiche le dialogue de choix d'un fichier de sous-titres (lot T.2b) : filtre « .srt » d'abord, puis tous les fichiers.
+/// Mêmes options que `pick_file` (fichier existant du système de fichiers, jamais dans les documents récents).
+pub fn pick_subtitle_file(owner: Option<HWND>, names: &SubtitleFilterNames) -> Result<Option<PathBuf>, DialogError> {
+    // SAFETY : mêmes garanties que `pick_file` (COM de ce fil, objets locaux, chaîne du système copiée puis libérée).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(DialogError)?;
+        let current = dialog.GetOptions().map_err(DialogError)?;
+        dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | REQUIRED_OPTIONS.0)).map_err(DialogError)?;
+        let (subtitles, all_files) = (HSTRING::from(names.subtitles.as_str()), HSTRING::from(names.all_files.as_str()));
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(subtitles.as_ptr()), pszSpec: w!("*.srt") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all_files.as_ptr()), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filters).map_err(DialogError)?;
+        dialog.SetFileTypeIndex(1).map_err(DialogError)?;
+        show_and_read(&dialog, owner)
+    }
+}
+
 /// Affiche le dialogue de choix d'un dossier (sous-lot 2.7), modal par rapport à `owner`. `Ok(None)` : annulé.
 pub fn pick_folder(owner: Option<HWND>, title: &str) -> Result<Option<PathBuf>, DialogError> {
     // SAFETY : mêmes garanties que `pick_file` (COM de ce fil, objets locaux, chaîne du système copiée puis libérée).
