@@ -27,3 +27,6 @@
 !fuzz/fuzz_targets/**/*.rs
 !fuzz/seeds/**/*.bin
 !fuzz/seeds/**/*.srt
+!fuzz/seeds/**/*.sup
+!fuzz/seeds/**/*.vtt
+!fuzz/seeds/**/*.ass

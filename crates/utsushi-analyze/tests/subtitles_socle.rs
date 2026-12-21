@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use utsushi_analyze::subtitles::cue::{Alignment, Color, Cue, CueLine, CueSpan};
-use utsushi_analyze::subtitles::image::{ImageCue, ImageError, MAX_PALETTE_ENTRIES, PalettedImage, Rgba, SubtitleRect};
+use utsushi_analyze::subtitles::image::{
+    ImageCue, ImageError, MAX_CUE_DURATION_MS, MAX_IMAGE_DIM, MAX_IMAGES_PER_CUE, MAX_PALETTE_ENTRIES, MAX_TIME_MS,
+    PalettedImage, Rgba, SubtitleRect,
+};
 use utsushi_analyze::subtitles::text::{MAX_TEXT_BYTES, TextError, decode_text, normalize_newlines, sanitize_segment};
 use utsushi_analyze::subtitles::transport::cue_messages;
 use utsushi_ipc::{Message, encode_frame};
@@ -183,4 +186,97 @@ fn given_image_palette_valide_ou_invalide_when_validee_then_resultat_type() {
 
     let cue_bad = ImageCue { start_ms: 500, end_ms: 500, images: vec![] };
     assert_eq!(cue_bad.validate(), Err(ImageError::InvalidTimingOrder));
+}
+
+fn valid_paletted_image() -> PalettedImage {
+    PalettedImage {
+        canvas_width: 1920,
+        canvas_height: 1080,
+        rect: SubtitleRect { x: 10, y: 20, width: 4, height: 2 },
+        palette: vec![Rgba { r: 0, g: 0, b: 0, a: 0 }, Rgba { r: 255, g: 255, b: 255, a: 255 }],
+        pixels: vec![1u8; 8],
+    }
+}
+
+#[test]
+fn given_rect_dimensions_overflow_u32_when_valide_then_dimension_overflow() {
+    // Depassement u32 sur width * height -> DimensionOverflow (distinct de PixelCountMismatch)
+    let mut overflow = valid_paletted_image();
+    overflow.rect.width = 100_000;
+    overflow.rect.height = 100_000;
+    assert_eq!(overflow.validate(), Err(ImageError::DimensionOverflow));
+}
+
+#[test]
+fn given_canvas_dimensions_overflow_u32_when_valide_then_dimension_overflow() {
+    // Depassement u32 sur canvas_width * canvas_height -> DimensionOverflow
+    let mut canvas_overflow = valid_paletted_image();
+    canvas_overflow.canvas_width = 100_000;
+    canvas_overflow.canvas_height = 100_000;
+    assert_eq!(canvas_overflow.validate(), Err(ImageError::DimensionOverflow));
+}
+
+#[test]
+fn given_cote_image_depasse_4096_when_valide_then_dimension_too_large() {
+    let mut wide = valid_paletted_image();
+    wide.rect.x = 0;
+    wide.rect.y = 0;
+    wide.rect.width = MAX_IMAGE_DIM + 1;
+    wide.rect.height = 1;
+    assert_eq!(wide.validate(), Err(ImageError::DimensionTooLarge));
+}
+
+#[test]
+fn given_aire_image_depasse_4_mpx_when_valide_then_area_too_large() {
+    // 2500 * 2000 = 5 Mpx alors que chaque cote <= 4 096 -> AreaTooLarge
+    let mut big_area = valid_paletted_image();
+    big_area.canvas_width = 2500;
+    big_area.canvas_height = 2000;
+    big_area.rect = SubtitleRect { x: 0, y: 0, width: 2500, height: 2000 };
+    assert_eq!(big_area.validate(), Err(ImageError::AreaTooLarge));
+}
+
+#[test]
+fn given_canevas_cote_depasse_4096_when_valide_then_out_of_bounds() {
+    let mut wide_canvas = valid_paletted_image();
+    wide_canvas.canvas_width = MAX_IMAGE_DIM + 1;
+    wide_canvas.canvas_height = 100;
+    assert_eq!(wide_canvas.validate(), Err(ImageError::OutOfBounds));
+}
+
+#[test]
+fn given_canevas_aire_depasse_4_mpx_when_valide_then_out_of_bounds() {
+    let mut big_canvas = valid_paletted_image();
+    big_canvas.canvas_width = 3000;
+    big_canvas.canvas_height = 2000;
+    assert_eq!(big_canvas.validate(), Err(ImageError::OutOfBounds));
+}
+
+#[test]
+fn given_palette_vide_when_valide_then_empty_palette() {
+    let mut empty_pal = valid_paletted_image();
+    empty_pal.palette.clear();
+    assert_eq!(empty_pal.validate(), Err(ImageError::EmptyPalette));
+}
+
+#[test]
+fn given_plus_de_16_images_par_cue_when_valide_then_too_many_images() {
+    let valid = valid_paletted_image();
+    let cue_ok = ImageCue { start_ms: 1_000, end_ms: 3_000, images: vec![valid.clone(); MAX_IMAGES_PER_CUE] };
+    assert_eq!(cue_ok.validate(), Ok(()));
+    let cue_too_many = ImageCue { start_ms: 1_000, end_ms: 3_000, images: vec![valid; MAX_IMAGES_PER_CUE + 1] };
+    assert_eq!(cue_too_many.validate(), Err(ImageError::TooManyImages));
+}
+
+#[test]
+fn given_horodatage_au_dela_7_jours_when_valide_then_timestamp_out_of_range() {
+    let cue_range = ImageCue { start_ms: MAX_TIME_MS, end_ms: MAX_TIME_MS + 1, images: vec![valid_paletted_image()] };
+    assert_eq!(cue_range.validate(), Err(ImageError::TimestampOutOfRange));
+}
+
+#[test]
+fn given_duree_cue_au_dela_1_heure_when_valide_then_cue_too_long() {
+    let cue_long =
+        ImageCue { start_ms: 1_000, end_ms: 1_000 + MAX_CUE_DURATION_MS + 1, images: vec![valid_paletted_image()] };
+    assert_eq!(cue_long.validate(), Err(ImageError::CueTooLong));
 }

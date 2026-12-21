@@ -639,16 +639,33 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        for active in ["srt", "vobsub"] {
+        for active in ["srt", "webvtt", "pgs", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
             assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+            let seeds = (target.seeds)();
+            assert!(seeds.len() >= 6, "{active} doit exposer au moins 6 graines");
+            for (idx, seed) in seeds.iter().enumerate() {
+                assert!(!seed.is_empty(), "{active} : graine #{idx} vide");
+                assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
+            }
         }
-        for skeleton in ["webvtt", "ass", "tx3g", "pgs"] {
-            let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
-            assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
-            assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
-            assert_eq!((target.check)(&[]), Ok(()));
+        let ass = ALL.iter().find(|t| t.name == "ass").expect("cible ass presente");
+        assert!(!ass.skeleton);
+        let ass_seeds = (ass.seeds)();
+        assert_eq!(ass_seeds.len(), 3);
+        for seed in &ass_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((ass.check)(seed), Ok(()));
         }
+        let tx3g = ALL.iter().find(|t| t.name == "tx3g").expect("cible tx3g presente");
+        assert!(!tx3g.skeleton);
+        let tx3g_seeds = (tx3g.seeds)();
+        assert!(tx3g_seeds.len() >= 6, "tx3g doit avoir au moins 6 graines");
+        assert!(tx3g_seeds.iter().all(|seed| !seed.is_empty()), "tx3g ne doit pas avoir de graine vide");
+        for seed in &tx3g_seeds {
+            assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
+        }
+        assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
 
     #[test]

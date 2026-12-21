@@ -83,6 +83,7 @@ impl Env {
     }
 
     fn launch_with_env(&self, options: &[&str], variables: &[(&str, &str)], files: &[&Path]) -> Child {
+        commun::assert_children_readable_by_appcontainer();
         let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
         command
             .args(options)

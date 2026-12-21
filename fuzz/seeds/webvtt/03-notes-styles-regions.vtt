@@ -1,0 +1,14 @@
+WEBVTT - ZZ-TEST
+
+NOTE commentaire multi-lignes
+a ignorer
+
+STYLE
+::cue { color: white; }
+
+REGION
+id:r1
+width:50%
+
+00:05.000 --> 00:08.000
+Replique apres blocs ignores
