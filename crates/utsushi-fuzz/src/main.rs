@@ -87,7 +87,7 @@ mod cli {
 
         #[test]
         fn given_cible_squelette_en_cli_when_lancee_then_retourne_0_sans_attendre() {
-            for skeleton in ["webvtt", "ass", "tx3g", "pgs", "vobsub"] {
+            for skeleton in ["ass", "tx3g", "pgs", "vobsub"] {
                 let started = Instant::now();
                 let code = run(["--only", skeleton, "--seconds", "5"].into_iter().map(str::to_owned));
                 assert_eq!(code, 0, "squelette {skeleton}");

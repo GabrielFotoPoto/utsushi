@@ -4,6 +4,12 @@ use std::fmt;
 
 /// Taille maximale par defaut d'un flux texte externe (8 Mio).
 pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Taille maximale d'une ligne brute (128 Kio).
+pub const MAX_RAW_LINE_BYTES: usize = 128 * 1024;
+/// Nombre maximal total de lignes dans un fichier de sous-titres texte.
+pub const MAX_TOTAL_LINES: usize = 300_000;
+/// Nombre maximal de balises analysees dans un fichier de sous-titres texte.
+pub const MAX_TAGS_PER_FILE: usize = 100_000;
 
 /// Erreur typee lors du decodage borne d'un flux texte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

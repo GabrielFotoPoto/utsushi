@@ -1,0 +1,10 @@
+WEBVTT - ZZ-TEST
+
+00:01.000 --> 00:02.000 line:0
+En haut ligne 0
+
+00:03.000 --> 00:04.000 position:50% line:5%
+En haut 5 pour cent
+
+00:05.000 --> 00:06.000 line:80%
+En bas
