@@ -657,7 +657,15 @@ mod tests {
             assert!(!seed.is_empty());
             assert_eq!((ass.check)(seed), Ok(()));
         }
-        for skeleton in ["tx3g", "vobsub"] {
+        let tx3g = ALL.iter().find(|t| t.name == "tx3g").expect("cible tx3g presente");
+        assert!(!tx3g.skeleton);
+        let tx3g_seeds = (tx3g.seeds)();
+        assert!(tx3g_seeds.len() >= 6, "tx3g doit avoir au moins 6 graines");
+        assert!(tx3g_seeds.iter().all(|seed| !seed.is_empty()), "tx3g ne doit pas avoir de graine vide");
+        for seed in &tx3g_seeds {
+            assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
+        }
+        for skeleton in ["vobsub"] {
             let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
             assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
             assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
