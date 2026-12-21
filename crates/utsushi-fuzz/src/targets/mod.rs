@@ -32,6 +32,7 @@ use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
 
 pub mod ass;
+pub mod ass_scene;
 pub mod pgs;
 pub mod srt;
 pub mod tx3g;
@@ -39,6 +40,7 @@ pub mod vobsub;
 pub mod webvtt;
 
 pub use ass::ass_check;
+pub use ass_scene::ass_scene_check;
 pub use pgs::pgs_check;
 pub use srt::srt_check;
 pub use tx3g::tx3g_check;
@@ -62,6 +64,7 @@ pub const ALL: &[Target] = &[
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
+    ass_scene::ASS_SCENE,
     tx3g::TX3G,
     pgs::PGS,
     vobsub::VOBSUB,
@@ -758,6 +761,7 @@ mod tests {
             assert_eq!(srt_check(input), Ok(()));
             assert_eq!(webvtt_check(input), Ok(()));
             assert_eq!(ass_check(input), Ok(()));
+            assert_eq!(ass_scene_check(input), Ok(()));
             assert_eq!(tx3g_check(input), Ok(()));
             assert_eq!(pgs_check(input), Ok(()));
             assert_eq!(vobsub_check(input), Ok(()));
@@ -795,6 +799,14 @@ mod tests {
         assert!(tx3g_seeds.iter().all(|seed| !seed.is_empty()), "tx3g ne doit pas avoir de graine vide");
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
+        }
+        let ass_scene = ALL.iter().find(|t| t.name == "ass_scene").expect("cible ass_scene presente");
+        assert!(!ass_scene.skeleton);
+        let ass_scene_seeds = (ass_scene.seeds)();
+        assert_eq!(ass_scene_seeds.len(), 3);
+        for seed in &ass_scene_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((ass_scene.check)(seed), Ok(()));
         }
         assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
