@@ -64,5 +64,11 @@ fn codec_name(codec: Codec) -> &'static str {
         Codec::Alac => "alac",
         Codec::Ac3 => "ac3",
         Codec::Eac3 => "eac3",
+        Codec::Srt => "srt",
+        Codec::Ass => "ass",
+        Codec::WebVtt => "webvtt",
+        Codec::Tx3g => "tx3g",
+        Codec::Pgs => "pgs",
+        Codec::VobSub => "vobsub",
     }
 }

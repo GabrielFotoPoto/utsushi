@@ -1,7 +1,7 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Seuls la sonde (pistes et chapitres titrés) et un lot de cues de sous-titres peuvent dépasser [`MAX_CONTROL_FRAME_LEN`] : au
+/// Seuls la sonde (pistes et chapitres titrés), un lot de cues et un morceau d'image de sous-titres peuvent dépasser [`MAX_CONTROL_FRAME_LEN`] : au
 /// pire 14 620 octets pour la sonde (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste et deux
 /// drapeaux compris), donc 16 Kio avec de la marge.
 pub const MAX_FRAME_LEN: usize = 16 * 1024;
@@ -79,5 +79,23 @@ pub const MAX_SUBTITLE_BATCHES: usize = 2_048;
 pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 /// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
 pub const MAX_SUBTITLE_SPANS: usize = 200_000;
+/// Bornes de l'ouverture d'une piste intégrée et des images de sous-titres (contrat IPC v8, lot ST.0).
+/// Durée d'une fenêtre de temps demandée au fils (30 s en usage ; la borne laisse de la marge, un saut en demande une).
+pub const MAX_SUBTITLE_WINDOW_MS: i64 = 120_000;
+/// Fenêtres demandées et pas encore terminées : la courante et la suivante.
+pub const MAX_OUTSTANDING_WINDOWS: usize = 2;
+/// Côté maximal d'une image de sous-titres, en pixels, et nombre de pixels (4 mégapixels).
+pub const MAX_IMAGE_SIDE: u16 = 4_096;
+pub const MAX_IMAGE_PIXELS: u32 = 4 * 1024 * 1024;
+/// Entrées de palette d'une image (RGBA, 4 octets chacune) et côté maximal du canevas de référence.
+pub const MAX_IMAGE_PALETTE: u16 = 256;
+pub const MAX_CANVAS_SIDE: u16 = 8_192;
+/// Octets de données d'un morceau d'image : 15 Kio, sous la trame de 16 Kio.
+pub const MAX_IMAGE_CHUNK: usize = 15 * 1024;
+/// Images d'une même fenêtre et octets cumulés (palette et pixels) par fenêtre ; l'automate ferme la session au-delà.
+pub const MAX_WINDOW_IMAGES: usize = 2_048;
+pub const MAX_WINDOW_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Images affichées en même temps au plus (comme `MAX_SIMULTANEOUS_CUES`) : une de plus ferme la session.
+pub const MAX_LIVE_IMAGES: usize = 16;
 /// Cues affichées en même temps au plus : une cue de plus à l'instant de son début est écartée (le rendu reste borné).
 pub const MAX_SIMULTANEOUS_CUES: usize = 16;

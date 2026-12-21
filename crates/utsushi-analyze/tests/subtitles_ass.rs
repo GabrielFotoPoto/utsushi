@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use utsushi_analyze::subtitles::ass::{
-    AssAlignment, AssColor, AssError, MAX_ASS_BYTES, MAX_EVENTS, parse_ass, parse_ass_header, parse_mkv_ass_block,
+    Alignment, AssError, Color, MAX_ASS_BYTES, MAX_EVENTS, parse_ass, parse_ass_header, parse_mkv_ass_block,
+    resolved_alignment,
 };
 
 /// 3.1 : [Script Info], [V4+ Styles], Format: aux colonnes réordonnées, Dialogue:, \N, \b \i \u \c \an.
@@ -28,24 +29,24 @@ Comment: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,Ignore\r\n";
 
     assert_eq!(cues[0].start_ms, 1_250);
     assert_eq!(cues[0].end_ms, 4_500);
-    assert_eq!(cues[0].alignment, AssAlignment::new(2));
+    assert_eq!(cues[0].alignment, Alignment::from_ass_an(2));
     assert_eq!(cues[0].plain_text(), "Bonjour\nmonde!");
     assert_eq!(cues[0].lines.len(), 2);
     // Ligne 1 : style Default (bold=true, green).
     let s0 = &cues[0].lines[0].spans[0];
     assert_eq!(s0.text, "Bonjour");
     assert!(s0.bold && !s0.italic && !s0.underline);
-    assert_eq!(s0.color, Some(AssColor { r: 0, g: 255, b: 0 }));
+    assert_eq!(s0.color, Some(Color { r: 0, g: 255, b: 0 }));
     // Ligne 2 : "monde" en italic + bleu (&HFF0000 = BGR bleu), "!" en bold=false + underline=true.
     let s1 = &cues[0].lines[1].spans[0];
     assert_eq!(s1.text, "monde");
     assert!(s1.bold && s1.italic && !s1.underline);
-    assert_eq!(s1.color, Some(AssColor { r: 0, g: 0, b: 255 }));
+    assert_eq!(s1.color, Some(Color { r: 0, g: 0, b: 255 }));
     let s2 = &cues[0].lines[1].spans[1];
     assert_eq!(s2.text, "!");
     assert!(!s2.bold && s2.italic && s2.underline);
 
-    assert_eq!(cues[1].alignment, AssAlignment::new(8));
+    assert_eq!(cues[1].alignment, Alignment::from_ass_an(8));
     assert!(cues[1].alignment.unwrap().is_top());
 }
 
@@ -64,10 +65,10 @@ Style: Panneau, &H000000FF, -1, 0, 0, 8\n";
 
     assert_eq!(cue.start_ms, 12_340);
     assert_eq!(cue.end_ms, 15_670);
-    assert_eq!(cue.alignment, AssAlignment::new(8));
+    assert_eq!(cue.alignment, Alignment::from_ass_an(8));
     assert_eq!(cue.plain_text(), "ZZ-TEST, texte avec virgule\nligne 2");
     assert!(cue.lines[0].spans[0].bold);
-    assert_eq!(cue.lines[0].spans[0].color, Some(AssColor { r: 255, g: 0, b: 0 }));
+    assert_eq!(cue.lines[0].spans[0].color, Some(Color { r: 255, g: 0, b: 0 }));
 }
 
 /// 3.3 : \p1, \fn, \move, \t, \clip, [Fonts] retirés, texte restant conservé en texte brut (CT15).
@@ -132,7 +133,7 @@ Dialogue: -5,0:00:01.00,0:00:03.00,StyleInexistant,,0,0,0,,{\\c&HZZZZZZ&}ZZ-TEST
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].plain_text(), "ZZ-TEST-repli");
     assert!(cues[0].lines[0].spans[0].bold, "repli sur Default (bold)");
-    assert_eq!(cues[0].lines[0].spans[0].color, Some(AssColor { r: 0, g: 255, b: 0 }), "couleur invalide ignoree");
+    assert_eq!(cues[0].lines[0].spans[0].color, Some(Color { r: 0, g: 255, b: 0 }), "couleur invalide ignoree");
 
     // Aucune fuite de texte dans les erreurs.
     let err = parse_ass(b"ZZ-TEST-SECRET-BINAIRE").expect_err("format invalide");
@@ -148,7 +149,7 @@ fn given_an8_cue_when_respect_file_style_toggled_then_top_or_user_default() {
     let input = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8}ZZ-TEST-haut\n";
     let cues = parse_ass(input).expect("cue \\an8");
     assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].resolved_alignment(true), AssAlignment::new(8));
-    assert!(cues[0].resolved_alignment(true).unwrap().is_top());
-    assert_eq!(cues[0].resolved_alignment(false), None);
+    assert_eq!(resolved_alignment(&cues[0], true), Alignment::from_ass_an(8));
+    assert!(resolved_alignment(&cues[0], true).unwrap().is_top());
+    assert_eq!(resolved_alignment(&cues[0], false), None);
 }
