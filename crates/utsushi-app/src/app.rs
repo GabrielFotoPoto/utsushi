@@ -1652,6 +1652,9 @@ impl App {
     /// La langue est appliquée par le sous-lot 1.8 (le choix est déjà enregistré et affiché dans le panneau).
     fn apply_preferences(&self) {
         let prefs = self.data.borrow().preferences();
+        if let Some(overlay) = self.overlay.borrow().as_ref() {
+            overlay.set_subtitle_style(crate::subtitle_style::view_of(&prefs));
+        }
         let id = theme_id_of(prefs.theme);
         if let Ok(theme) = Theme::builtin(id) {
             apply_theme_to_main(&self.main, &theme);
@@ -1705,6 +1708,7 @@ impl App {
         main.set_pref_always_on_top(prefs.always_on_top);
         main.set_pref_start_fullscreen(prefs.start_fullscreen);
         main.set_pref_magnetic_edges(prefs.magnetic_edges);
+        main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
         snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
@@ -2795,6 +2799,7 @@ impl App {
     fn create_overlay(&self, rect: Rect) -> bool {
         match Overlay::create(self.main_hwnd, rect, &self.theme.borrow()) {
             Ok(overlay) => {
+                overlay.set_subtitle_style(crate::subtitle_style::view_of(&self.data.borrow().preferences()));
                 *self.overlay.borrow_mut() = Some(overlay);
                 true
             }

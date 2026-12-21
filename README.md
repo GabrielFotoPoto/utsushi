@@ -102,6 +102,10 @@ Ce tableau rassemble les raccourcis principaux ; la référence complète (y com
 |---|---|
 | ![Panneau des préférences en français](docs/captures/lecteur-preferences.png) | ![Preferences panel in English](docs/captures/lecteur-preferences-en.png) |
 
+**Sous-titres** : une section en bas du panneau règle le style des sous-titres texte, avec un aperçu en direct sur une image claire et une image sombre : taille (3 à 10 % de la hauteur de l'image, donc proportionnelle à la fenêtre et au plein écran), couleur du texte, fond (aucun, semi-transparent, opaque) et sa couleur, position (haut ou bas), marge (0 à 30 %) et « Respecter le style du fichier » (sous-titres ASS). Le contraste est mesuré contre le pire fond possible et signalé s'il manque (moins de 4,5 pour 1). Pour des sous-titres en image, taille, couleurs et fond ne s'appliquent pas (le panneau le dit). La **langue préférée** (aucune, français, anglais, japonais, allemand, espagnol, italien) ne fait que proposer une piste : un sous-titre n'est jamais affiché d'office. Tout se règle au clavier (Tab, Espace, Entrée) ; en mode privé, rien n'est enregistré.
+
+![Section Sous-titres du panneau des préférences : aperçu, taille, couleurs, fond, position, marge, langue préférée](docs/captures/lecteur-preferences-sous-titres.png)
+
 - **Langue** : langue du système (français, sinon anglais), Français ou English. Le changement est immédiat, sans relancer ; le nom de chaque langue s'écrit dans cette langue.
 - **Thème** : sombre ou clair (« Sumi Prune » : papier, encre et indigo), ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
 - **Matrice de couleur** : automatique (d'après la taille de l'image, quand le fichier n'indique rien), BT.601 ou BT.709. Elle s'applique à l'image affichée et aux suivantes.
@@ -122,7 +126,7 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
 
-À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé, style des sous-titres et langue préférée) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 
