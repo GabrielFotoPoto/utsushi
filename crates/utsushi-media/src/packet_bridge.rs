@@ -236,20 +236,29 @@ fn spawn_packet_reader(input: impl Read + Send + 'static, shared: Arc<(Mutex<Bri
             };
             match read_packet_message_with_scratch_budget(&mut reader, &mut scratch, budget, nal_length_size) {
                 Ok(Some(msg)) => {
-                    if let PacketMessage::StreamInit(ref init) = msg {
-                        nal_length_size = nal_length_size_from_codec_private(init.codec, &init.codec_private);
-                    } else if matches!(msg, PacketMessage::Cancel { .. }) {
-                        nal_length_size = None;
-                    }
                     let bytes = msg.queued_bytes();
+                    let next_nal = match &msg {
+                        PacketMessage::StreamInit(init) => {
+                            Some(nal_length_size_from_codec_private(init.codec, &init.codec_private))
+                        }
+                        PacketMessage::Cancel { .. } => Some(None),
+                        _ => None,
+                    };
                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     if st.stopped {
                         return;
                     }
+                    let stale = st.is_stale(&msg);
                     if let Err(err) = st.admit(msg, bytes) {
                         st.packet_err = Some(err);
                         shared.1.notify_one();
                         return;
+                    }
+                    // La taille de prefixe NALU ne change que si le message n'est pas perime,
+                    // sous le meme verrou que `admit` (empeche un StreamInit perime de desactiver
+                    // la validation NALU des paquets de l'epoque courante).
+                    if !stale && let Some(updated) = next_nal {
+                        nal_length_size = updated;
                     }
                     shared.1.notify_one();
                 }
@@ -1245,5 +1254,76 @@ mod tests {
         admit(&mut shared, video(1, big)).unwrap();
         admit(&mut shared, video(1, big)).unwrap();
         assert!(matches!(admit(&mut shared, video(1, 1)), Err(PacketError::QueueLimitExceeded { .. })));
+    }
+
+    /// GIVEN un `Seek` vers l'epoque N=2 WHEN un producteur compromis envoie `StreamInit(H264, 2)`
+    /// puis un `StreamInit(Mpeg4Part2, 1)` perime, suivi d'un `VideoPacket` H.264 sans prefixes NALU
+    /// valides THEN le `StreamInit` perime ne doit pas ecraser `nal_length_size` a `Some(0)` et le
+    /// paquet H.264 malforme doit etre rejete avec `PacketError::InvalidNalu`.
+    #[test]
+    fn given_stale_mpeg4_stream_init_after_h264_when_invalid_h264_packet_follows_then_rejected_as_invalid_nalu() {
+        use std::io::Cursor;
+        use utsushi_ipc::{ColorMatrix, Rotation, Sar};
+
+        let mut wire = Vec::new();
+        write_packet_message(&mut wire, &PacketMessage::Hello { role: Role::Analyze }).unwrap();
+        // avcC minimal valide avec lengthSizeMinusOne = 3 -> nal_length_size = 4.
+        let avcc = vec![0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28];
+        write_packet_message(
+            &mut wire,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 2,
+                codec: Codec::H264,
+                width: 1920,
+                height: 1080,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: avcc,
+            }),
+        )
+        .unwrap();
+        // StreamInit Mpeg4Part2 d'epoque perimee (1 < min_epoch = 2).
+        write_packet_message(
+            &mut wire,
+            &PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::Mpeg4Part2,
+                width: 512,
+                height: 272,
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: vec![0x00, 0x00, 0x01, 0x20, 0x00],
+            }),
+        )
+        .unwrap();
+        // Paquet H.264 avec prefixe NALU 4 octets invalide (0x7FFFFFFF depasse la taille du paquet).
+        write_packet_message(
+            &mut wire,
+            &PacketMessage::VideoPacket(utsushi_ipc::packet::VideoPacket {
+                epoch: 2,
+                pts_us: 33_333,
+                dts_us: None,
+                is_keyframe: true,
+                discontinuity: false,
+                data: vec![0x7F, 0xFF, 0xFF, 0xFF, 0x65],
+            }),
+        )
+        .unwrap();
+
+        let shared = Arc::new((Mutex::new(BridgeShared::new()), Condvar::new()));
+        shared.0.lock().unwrap().seek_window(2, None);
+        spawn_packet_reader(Cursor::new(wire), Arc::clone(&shared));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut st = shared.0.lock().unwrap();
+        while st.packet_err.is_none() && !st.packet_eof && Instant::now() < deadline {
+            let (guard, _) = shared.1.wait_timeout(st, Duration::from_millis(50)).unwrap();
+            st = guard;
+        }
+        assert_eq!(st.packet_err, Some(PacketError::InvalidNalu));
     }
 }

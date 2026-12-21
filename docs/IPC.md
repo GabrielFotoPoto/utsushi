@@ -218,7 +218,7 @@ Contrat distinct du tube de contrôle ci-dessus (qui reste plafonné à `MAX_CON
 ```
 
 - La longueur compte l'étiquette et la charge (hors préfixe de 4 octets). Elle est contrôlée **avant toute allocation** : nulle (`EmptyFrame`), supérieure à la borne de l'étiquette (`FrameTooLarge`) ou supérieure au budget restant de la file en places ou en octets (`QueueLimitExceeded` via `read_packet_message_bounded` / `read_packet_message_validated`, appliqué à **tous** les types de trames).
-- Pour `VideoPacket` (H.264/HEVC), `read_packet_message_validated` valide également chaque préfixe NALU (1, 2 ou 4 octets, déduit de `StreamInit` via `nal_length_size_from_codec_private`) contre les octets restants avant d'allouer ou de copier le NALU (`PacketError::InvalidNalu` -> `ErrorCode::CorruptMedia`).
+- Pour `VideoPacket` (H.264/HEVC), `read_packet_message_validated` valide également chaque préfixe NALU (1, 2 ou 4 octets, déduit de `StreamInit` via `nal_length_size_from_codec_private`) contre les octets restants avant d'allouer ou de copier le NALU (`PacketError::InvalidNalu` -> `ErrorCode::CorruptMedia`). Pour `Codec::Mpeg4Part2`, `nal_length_size_from_codec_private` renvoie `Some(0)` : flux élémentaire brut sans préfixe de longueur NALU (bornes `MAX_VIDEO_PACKET_LEN` et budget file vérifiées avant allocation), distinct de `None` qui indique un canal non initialisé (avant `StreamInit` ou après `Cancel`, rejeté `OutOfSequence`).
 - **Marqueur** : `UTPK` (4 octets, distinct de `UTSU` du tube de contrôle).
 - **Version exacte** : `PACKET_PROTOCOL_VERSION = 2`, sans négociation (D11). Toute autre version renvoie `PacketError::UnsupportedVersion(v)` (`Incompatible`), tout autre marqueur renvoie `PacketError::BadMagic` (`Incompatible`).
 

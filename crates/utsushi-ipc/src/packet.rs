@@ -537,8 +537,12 @@ pub fn read_packet_message_bounded(
     read_packet_message_validated(r, remaining_items, remaining_bytes, None)
 }
 
-/// Comme [`read_packet_message_bounded`], et si `nal_length_size` est fourni (`Some(1 | 2 | 4)`),
-/// valide toute la structure NALU (tailles et préfixes) avant d'allouer le paquet de sortie.
+/// Comme [`read_packet_message_bounded`], et selon `nal_length_size` :
+/// - `Some(1 | 2 | 4)` (H.264/HEVC) : valide toute la structure NALU (tailles et préfixes) avant d'allouer le paquet ;
+/// - `Some(0)` (MPEG-4 Part 2) : flux élémentaire brut sans préfixe de longueur NALU (`data_len` borné contre
+///   `MAX_VIDEO_PACKET_LEN` et `remaining_bytes` avant allocation) ;
+/// - `None` : utilisé sans `scratch` pour la lecture libre, ou avec `scratch` pour refuser (`OutOfSequence`)
+///   tout `VideoPacket` reçu avant `StreamInit` ou après `Cancel`.
 pub fn read_packet_message_validated(
     r: &mut impl Read,
     remaining_items: usize,
