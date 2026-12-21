@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use utsushi_ipc::packet::{
-    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, PacketError, PacketMessage, nal_length_size_from_codec_private,
-    read_packet_message_with_scratch_budget,
+    MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PacketError, PacketMessage,
+    nal_length_size_from_codec_private, read_packet_message_with_scratch_budget,
 };
 use utsushi_ipc::{Message, read_message};
 
@@ -159,7 +159,8 @@ impl Inbox {
         let shared = Arc::clone(&self.0);
         thread::spawn(move || {
             let mut input = BufReader::new(input);
-            let mut scratch = Vec::new();
+            // Sa capacité borne aussi la taille des paquets acceptés.
+            let mut scratch = Vec::with_capacity(MAX_VIDEO_PACKET_LEN);
             let mut length_size = None;
             let end = loop {
                 let room = || lock(&shared).room();

@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -81,8 +82,8 @@ type Output = Mutex<Result<Option<CFRetained<CVPixelBuffer>>, i32>>;
 struct Session {
     session: CFRetained<VTDecompressionSession>,
     description: CFRetained<CMFormatDescription>,
-    /// Adresse connue du rappel : la boîte vit autant que la session.
-    output: Box<Output>,
+    /// Adresse connue du rappel : elle vit autant que la session.
+    output: Rc<Output>,
 }
 
 impl Session {
@@ -104,10 +105,10 @@ impl Session {
         };
         let specification = dictionary(&[(hardware, CFBoolean::new(true).as_ref())]);
         let attributes = dictionary(&[(pixel_format, format.as_ref()), (surface, no_properties.as_ref())]);
-        let output: Box<Output> = Box::new(Mutex::new(Ok(None)));
+        let output: Rc<Output> = Rc::new(Mutex::new(Ok(None)));
         let callback = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(on_decoded),
-            decompressionOutputRefCon: ptr::from_ref::<Output>(&output).cast_mut().cast(),
+            decompressionOutputRefCon: Rc::as_ptr(&output).cast_mut().cast(),
         };
         let mut session = ptr::null_mut();
         // SAFETY : arguments valides ; `output` vit autant que la session, invalidée avant lui (`Drop`).
@@ -168,7 +169,7 @@ unsafe extern "C-unwind" fn on_decoded(
     _pts: CMTime,
     _duration: CMTime,
 ) {
-    // SAFETY : `output` est la boîte de `Session`, vivante jusqu'à l'invalidation de la session.
+    // SAFETY : `output` appartient à `Session`, vivant jusqu'à l'invalidation de la session.
     let output = unsafe { &*output.cast_const().cast::<Output>() };
     let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
     *output = if status == 0 {

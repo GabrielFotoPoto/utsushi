@@ -161,8 +161,8 @@ impl<I> Stream<I> {
         }
         if let Some(image) = decoder.decode(&packet.data, packet.pts_us)? {
             self.images.push(packet.pts_us, image);
+            self.has_decoded = true;
         }
-        self.has_decoded = true;
         Ok(())
     }
 
@@ -447,7 +447,11 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
                 playback.bad_images = 0;
                 Ok(())
             }
-            Err(cause) => playback.skip(cause, packet.pts_us, stream.has_decoded),
+            Err(cause) => {
+                // Sans image de départ, les suivantes seraient refusées une à une, ou décodées d'après une autre scène.
+                playback.needs_key |= restarts || entry != Entry::Dependent;
+                playback.skip(cause, packet.pts_us, stream.has_decoded)
+            }
         }
     }
 
@@ -748,6 +752,16 @@ mod tests {
         assert_eq!(bench.shown(1), [0]);
         bench.feed((2..=i64::from(MAX_BAD_IMAGES) + 2).map(|pts| picture(1, BAD, pts)));
         assert_eq!(bench.failure(), ErrorCode::CorruptMedia);
+    }
+
+    #[test]
+    fn a_damaged_key_image_hides_the_images_that_depend_on_it() {
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 0), picture(1, IDR_BAD, 1)]);
+        bench.feed((2..=i64::from(MAX_BAD_IMAGES) + 9).map(|pts| picture(1, SLICE, pts)));
+        bench.feed([picture(1, IDR, 100), picture(1, SLICE, 101), PacketMessage::Eos { epoch: 1 }]);
+        assert_eq!(bench.shown(3), [0, 100, 101]);
+        assert_eq!(bench.hear(), Message::Eos { epoch: 1 });
     }
 
     #[test]

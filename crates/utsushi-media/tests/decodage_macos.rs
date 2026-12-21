@@ -94,6 +94,7 @@ impl Film {
             Event::Message(Message::FrameReady { epoch, slot, fence_val, pts_us }) => {
                 let image = self.child.image(slot).expect("image");
                 let number = number(image.surface()).unwrap_or(u32::MAX);
+                self.child.fence_signaled(fence_val);
                 self.child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("libération");
                 Ok(Some((pts_us, number)))
             }
@@ -238,6 +239,22 @@ fn le_fils_s_arrete_quand_le_demultiplexeur_part() {
     child.open_packets(&mut Some(for_decoder), 1, 0).expect("ouverture");
     drop(for_demuxer);
     assert_eq!(child.next_event(LIMIT), Some(Event::Failed(Failure::Exited(0))));
+}
+
+/// Une image clé d'un vrai film dépasse souvent 64 Kio, ce que des images de synthèse n'atteignent pas.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn des_images_de_plusieurs_centaines_de_kio_sont_lues() {
+    let mut clip = FILM.encode();
+    for frame in clip.frames.iter_mut().step_by(7) {
+        // Unité de bourrage (type 12), que le décodeur ignore.
+        let filler = [&[0x0C][..], &[0xFF; 300 * 1024], &[0x80]].concat();
+        frame.data.extend((filler.len() as u32).to_be_bytes());
+        frame.data.extend(filler);
+    }
+    let mut film = Film::open(mov(&FILM, &clip), 0);
+    film.pool();
+    assert_eq!(numbers(&film.rest()), (0..FILM.count).collect::<Vec<_>>());
 }
 
 /// CM3 : la liaison reçue, le fils n'a plus aucune socket.
