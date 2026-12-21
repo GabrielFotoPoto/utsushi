@@ -88,3 +88,32 @@ C14 garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le
 - Le mode non confiné (`Confinement::Unconfined`) reste disponible pour les tests unitaires / harnais internes, mais les lancements produit dans `crates/utsushi-app/src/engine.rs` imposent toujours `Confinement::AppContainer` (`ANALYZE` et `DECODE`).
 - Les autres créations de processus du principal (autre module, bibliothèque) ne passent pas par le verrou de lancement : tout lancement de fils doit passer par `Supervisor`.
 - **CFG est partiel.** La politique `CONTROL_FLOW_GUARD_ALWAYS_ON` est posée à la création, et `.cargo/config.toml` compile les exécutables avec `-C control-flow-guard` (le test `child_executables_are_built_with_control_flow_guard` lit le drapeau Guard CF de l'en-tête PE). Mais la bibliothèque standard de Rust est livrée précompilée **sans** instrumentation CFG : les appels indirects dans son code ne sont pas vérifiés. Une variable `RUSTFLAGS` dans l'environnement remplace cette configuration : le test échoue alors, ce qui est voulu.
+
+## macOS : lancement confiné (sous-lot M.3a)
+
+Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : aucun fils livré ne s'en sert avant M.4.
+
+Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, parent de tous les fils) et le fils (`child_side`).
+
+1. Le principal démarre le faucheur, avec un canal de commande (paire `AF_UNIX` anonyme).
+2. `Launcher::spawn` demande un fils. Le faucheur le lance par `posix_spawn` : environnement vide, dossier `/`, seuls descripteurs 0 (entrée), 1 (sortie), 2 (`/dev/null`) et 3 (canal du fichier), plafond mémoire noyau **déduit du rôle** (audio 32 Mio, sous-titres 256 Mio, comme sous Windows).
+3. Le fils appelle `child_side::confine` en première instruction : profil Seatbelt de son rôle, en refus par défaut, puis annonce.
+4. Le principal **ne croit pas l'annonce** : il demande au système si ce processus, vivant et enfant du faucheur, est confiné par le profil de son rôle. Sans preuve, le fils est tué et rien n'est transmis (CM26). `ConfinedChild` n'existe qu'après cette preuve.
+5. `ConfinedChild::send_file` transmet le fichier une seule fois, et seulement un fichier ordinaire ouvert en lecture seule.
+
+| Windows | macOS |
+|---|---|
+| Job object `KILL_ON_JOB_CLOSE` | le faucheur, dans sa propre session, surveille le principal et tue tous les fils à sa mort ou à la coupure du canal |
+| Plafond de mémoire engagée, allocation refusée | plafond d'empreinte physique, fils tué (`SIGKILL`), dépassement possible si les allocations sont concurrentes |
+| AppContainer posé à la création | profil appliqué par le fils, prouvé avant tout envoi |
+| `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | `POSIX_SPAWN_CLOEXEC_DEFAULT` et liste explicite |
+
+Tests : `tests/confinement_macos.rs`, avec de vrais processus et un témoin non confiné qui montre que les sondes voient bien un accès permis (CM3 à CM9, CM26). Lancer d'abord `cargo build -p utsushi-process --examples` pour un test isolé. Ils tournent dans la CI `macos`. Les fautes d'essai demandent `test-faults`, refusée en release.
+
+Limites connues :
+
+- **Mort du faucheur seul** (tué ou en panne, le principal restant en vie) : un fils qui ignore la fermeture de ses tubes lui survivrait. Le principal le détecte à la demande suivante (`ReaperLost`), sans plus. À traiter en M.3b, avec les délais de session et l'arrêt d'un fils muet ou qui inonde (issue #198).
+- La preuve porte sur les opérations que le système sait dire (services Mach, réseau, `fork`, lecture et écriture de quelques chemins : dossier personnel, `/Users`, `/Volumes`, `/private/tmp`, `/private/etc/hosts`). Elle ne voit pas un accès ajouté à un autre dossier, ni la règle IOKit, ni l'exécution ; cette dernière est éprouvée par un test. Elle repose donc aussi sur la confiance dans le binaire du fils, qui contient son profil.
+- `sandbox_check` et `posix_spawnattr_setjetsam_ext` sont des interfaces privées d'Apple : absentes, le fils est refusé.
+- Le descripteur transmis partage sa position de lecture avec celui du principal.
+- Le décodage matériel et le son sous ces profils ne sont pas testés ici (éprouvés par les spikes, à reprendre en M.5 et M.10).
