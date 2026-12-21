@@ -688,7 +688,7 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        for active in ["srt", "webvtt", "pgs"] {
+        for active in ["srt", "webvtt", "pgs", "vobsub"] {
             let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
             assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
             let seeds = (target.seeds)();
@@ -714,11 +714,7 @@ mod tests {
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
-        let skeleton = "vobsub";
-        let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
-        assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
-        assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
-        assert_eq!((target.check)(&[]), Ok(()));
+        assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
 
     #[test]

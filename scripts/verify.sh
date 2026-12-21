@@ -17,6 +17,11 @@ step 'dependances Windows hors du graphe macOS' sh scripts/check-macos-deps.sh
 step 'cargo clippy' cargo clippy --workspace --all-targets --locked -- -D warnings
 step 'cargo test' cargo test --workspace --locked
 step 'cargo build (release)' cargo build --workspace --release --locked
+refuse_test_faults() {
+    if out=$(cargo check --release --all-features -p utsushi-process --locked 2>&1); then return 1; fi
+    printf '%s\n' "$out" | grep -q 'test-faults'
+}
+step 'refus de test-faults en release (CD8)' refuse_test_faults
 if command -v cargo-deny >/dev/null 2>&1; then
     step 'cargo deny' cargo deny --manifest-path Cargo.toml --all-features check
     echo 'verify.sh : tout est vert.'

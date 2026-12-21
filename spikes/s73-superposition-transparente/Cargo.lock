@@ -4547,6 +4547,7 @@ version = "0.3.0-rc.1"
 name = "utsushi-process"
 version = "0.3.0-rc.1"
 dependencies = [
+ "libc",
  "utsushi-ipc",
  "windows",
 ]

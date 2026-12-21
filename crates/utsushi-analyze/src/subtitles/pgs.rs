@@ -307,8 +307,13 @@ impl PgsDecoder {
 
     /// Vide et renvoie les cues terminees deja accumulees, liberant leurs octets du budget vivant.
     ///
+    /// **Contrat d'appel** : cette methode ne doit etre appelee **que si l'appelant libere aussitot**
+    /// les cues livrees (par exemple apres envoi IPC ou rendu), sans les re-accumuler en memoire.
+    ///
     /// La cue eventuellement encore ouverte (en attente de son instant de fin) reste dans le decodeur.
-    /// Le plafond cumule [`MAX_IMAGE_CUES`] reste applique sur l'ensemble du flux.
+    /// Les plafonds cumules [`MAX_IMAGE_CUES`] et [`MAX_PGS_STREAM_BYTES`] restent appliques sur
+    /// l'ensemble du flux et ne sont jamais remis a zero par cet appel ; seul le budget vivant
+    /// [`MAX_LIVE_INDEXED_BYTES`] est libere des octets des cues rendues.
     #[must_use]
     pub fn drain_cues(&mut self) -> Vec<ImageCue> {
         self.cues_indexed_bytes = 0;
