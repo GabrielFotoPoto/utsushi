@@ -2,7 +2,7 @@
 //! un fichier sans aucune cue valide renvoie la premiere erreur rencontree, et le nombre de cues ignorees
 //! est expose sans changer la signature de `parse_srt`. Donnees fictives ZZ-TEST-*.
 
-use utsushi_analyze::subtitles::srt::{SrtError, parse_srt, parse_srt_report};
+use utsushi_analyze::subtitles::srt::{MAX_CUES, SrtError, parse_srt, parse_srt_report};
 
 fn horodatage(ms: u64) -> String {
     format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000)
@@ -82,4 +82,15 @@ fn given_une_cue_ignoree_avec_trop_de_balises_when_analyse_then_plafond_de_balis
     srt.push_str(&cue_valide(2, 4_000, "ZZ-TEST-apres"));
     assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
     assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyTags);
+}
+
+#[test]
+fn given_des_blocs_ignores_au_dela_du_plafond_when_analyse_then_erreur_de_plafond_fatale() {
+    let mut srt = String::new();
+    for indexe in 0..MAX_CUES {
+        srt.push_str(&format!("{indexe}\n00:AA:02,000 --> 00:00:03,000\nZZ-TEST-fautive\n\n"));
+    }
+    srt.push_str(&cue_valide(MAX_CUES as u32, 4_000, "ZZ-TEST-apres"));
+    assert!(srt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    assert_eq!(parse_srt_report(srt.as_bytes()).unwrap_err(), SrtError::TooManyCues);
 }
