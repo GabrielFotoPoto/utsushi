@@ -8,7 +8,7 @@
 //! Rien n'est écrit sur le disque : ni piste choisie, ni langue.
 
 use utsushi_ipc::{Codec, TrackInfo, TrackKind};
-use utsushi_ui::menu::display_label;
+use utsushi_ui::menu::{SubtitleMenuReason, SubtitleTrackMenuEntry, display_label};
 
 /// Pourquoi une piste n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +116,11 @@ impl SubtitleTracks {
         &self.entries
     }
 
+    /// Le rang de la piste intégrée retenue, s'il y en a une (affichée ou non : voir `Shown`).
+    pub fn active_index(&self) -> Option<usize> {
+        self.active
+    }
+
     /// L'identifiant de la piste qui s'affiche, s'il y en a une.
     pub fn active_track_id(&self) -> Option<u32> {
         self.active.and_then(|index| self.entries[index].track_id)
@@ -146,6 +151,48 @@ impl SubtitleTracks {
         }
     }
 
+    /// Ce que le menu montre (ST.11) : l'active cochée seulement si l'affichage est activé, les illisibles et les images avec
+    /// leur raison, les pistes de la langue préférée marquées (elles ne sont jamais activées pour autant).
+    pub fn menu_entries(&self, enabled: bool, preferred: Option<&str>) -> Vec<SubtitleTrackMenuEntry> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| SubtitleTrackMenuEntry {
+                track_id: entry.track_id,
+                label: entry.label.clone(),
+                active: enabled && self.active == Some(index),
+                reason: menu_reason(entry),
+                codec: codec_name(entry.codec).to_owned(),
+                default: entry.default,
+                forced: entry.forced,
+                hearing_impaired: entry.hearing_impaired,
+                preferred: preferred.is_some_and(|code| entry.language.as_deref() == Some(code)),
+            })
+            .collect()
+    }
+
+    /// La suite du cycle « piste suivante » (ST.11) : Désactivés, puis chaque piste activable dans l'ordre du fichier, puis la
+    /// piste externe chargée, puis Désactivés. Les pistes barrées (illisibles, refusées, en images) sont sautées. `None` quand
+    /// il n'y a rien à proposer (le cycle ne ferait que rester sur « Désactivés »).
+    pub fn next_choice(&self, shown: Shown, has_external: bool) -> Option<NextChoice> {
+        let mut cycle = vec![(Shown::Off, NextChoice::Off)];
+        cycle.extend(
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| selectable(entry))
+                .filter_map(|(index, entry)| Some((Shown::Track(index), NextChoice::Track(entry.track_id?)))),
+        );
+        if has_external {
+            cycle.push((Shown::External, NextChoice::External));
+        }
+        if cycle.len() == 1 {
+            return None;
+        }
+        let current = cycle.iter().position(|(position, _)| *position == shown).unwrap_or(0);
+        Some(cycle[(current + 1) % cycle.len()].1)
+    }
+
     /// La piste de rang `index` s'affiche.
     pub fn set_active(&mut self, index: usize) {
         self.active = (index < self.entries.len()).then_some(index);
@@ -166,6 +213,62 @@ impl SubtitleTracks {
             self.active = None;
         }
     }
+}
+
+/// Ce qui s'affiche en ce moment, pour savoir où l'on en est dans le cycle de [`SubtitleTracks::next_choice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// Rien.
+    Off,
+    /// La piste intégrée de ce rang.
+    Track(usize),
+    /// La piste externe chargée.
+    External,
+}
+
+/// Le prochain choix du cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextChoice {
+    Off,
+    /// La piste intégrée d'identifiant de conteneur `track_id`.
+    Track(u32),
+    External,
+}
+
+/// Une piste qu'on peut proposer : lisible, désignable et affichable (les images attendent leur dessin, ST.14).
+fn selectable(entry: &SubtitleTrackEntry) -> bool {
+    entry.reason.is_none() && entry.track_id.is_some() && !utsushi_ipc::is_image_subtitle_codec(entry.codec)
+}
+
+fn menu_reason(entry: &SubtitleTrackEntry) -> Option<SubtitleMenuReason> {
+    match entry.reason {
+        Some(SubtitleReason::Codec) => Some(SubtitleMenuReason::Codec),
+        Some(SubtitleReason::Unidentified) => Some(SubtitleMenuReason::Unknown),
+        Some(SubtitleReason::Refused) => Some(SubtitleMenuReason::Refused),
+        None if utsushi_ipc::is_image_subtitle_codec(entry.codec) => Some(SubtitleMenuReason::Image),
+        None => None,
+    }
+}
+
+/// Nom du format dans le menu (vide si inconnu).
+fn codec_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Srt => "SRT",
+        Codec::Ass => "ASS",
+        Codec::WebVtt => "WebVTT",
+        Codec::Tx3g => "tx3g",
+        Codec::Pgs => "PGS",
+        Codec::VobSub => "VobSub",
+        _ => "",
+    }
+}
+
+/// Rang (de 1 à 6) d'une langue dans la liste fermée des langues préférées ; 0 si le code est vide, inconnu ou hors liste.
+/// Le panneau de style s'en sert pour proposer « Utiliser X par défaut ».
+pub fn language_rank(code: &str) -> i32 {
+    utsushi_store::prefs::SubtitleLanguage::from_code(code)
+        .and_then(|language| utsushi_store::prefs::SubtitleLanguage::ALL.iter().position(|l| *l == language))
+        .map_or(0, |index| i32::try_from(index + 1).unwrap_or(0))
 }
 
 /// Intitulé affichable : « langue - titre » (ou l'un des deux), sans caractère de contrôle ni de sens d'écriture, tronqué.
@@ -275,6 +378,98 @@ mod tests {
         assert_eq!(tracks.check(5), Err(SelectRefusal::ImageNotDisplayable));
         assert_eq!(tracks.active_track_id(), Some(3), "la piste précédente reste active");
         assert_eq!(tracks.entries()[1].reason, None, "la piste image reste listée et lisible pour la sonde");
+    }
+
+    fn track_in(language: &[u8; 3], codec: Codec, track_id: u32) -> TrackInfo {
+        TrackInfo { language: Some(*language), ..track(codec, track_id, false, false) }
+    }
+
+    fn three_tracks() -> SubtitleTracks {
+        SubtitleTracks::from_probe(&[
+            track_in(b"fra", Codec::Srt, 3),
+            track_in(b"eng", Codec::Ass, 4),
+            track_in(b"fra", Codec::Pgs, 5),
+        ])
+    }
+
+    /// 11.1 : le menu montre les pistes avec leurs marques ; la piste image porte sa raison ; rien n'est coché d'office.
+    #[test]
+    fn given_the_probed_tracks_when_the_menu_entries_are_built_then_marks_reasons_and_no_active_track_appear() {
+        let tracks = SubtitleTracks::from_probe(&[
+            track(Codec::Srt, 3, true, false),
+            track(Codec::Ass, 4, false, true),
+            track(Codec::Pgs, 5, false, false),
+            track(Codec::Unknown, 6, false, false),
+        ]);
+        let entries = tracks.menu_entries(true, None);
+        assert!(entries.iter().all(|entry| !entry.active), "aucune piste n'est cochée d'office");
+        assert_eq!((entries[0].codec.as_str(), entries[0].default), ("SRT", true));
+        assert_eq!((entries[1].codec.as_str(), entries[1].forced), ("ASS", true));
+        assert_eq!(entries[2].reason, Some(SubtitleMenuReason::Image), "image : barrée, raison « en images »");
+        assert_eq!(entries[3].reason, Some(SubtitleMenuReason::Codec));
+        assert_eq!(entries[0].reason, None);
+    }
+
+    /// La piste active n'est cochée que si l'affichage est activé (désactiver ne change pas la piste retenue, la décoche).
+    #[test]
+    fn given_an_active_track_when_the_display_is_disabled_then_the_menu_does_not_check_it() {
+        let mut tracks = three_tracks();
+        tracks.set_active(0);
+        assert!(tracks.menu_entries(true, None)[0].active);
+        assert!(!tracks.menu_entries(false, None)[0].active);
+    }
+
+    /// 11.4 : la langue préférée marque les pistes de cette langue, sans en activer aucune ; une langue absente ne marque rien.
+    #[test]
+    fn given_a_preferred_language_when_the_menu_entries_are_built_then_matching_tracks_are_marked_but_none_is_active() {
+        let tracks = three_tracks();
+        let entries = tracks.menu_entries(true, Some("fra"));
+        assert_eq!(entries.iter().map(|entry| entry.preferred).collect::<Vec<_>>(), [true, false, true]);
+        assert!(entries.iter().all(|entry| !entry.active));
+        assert!(tracks.menu_entries(true, Some("jpn")).iter().all(|entry| !entry.preferred));
+        assert!(tracks.menu_entries(true, None).iter().all(|entry| !entry.preferred));
+    }
+
+    /// 11.3 : le cycle va de Désactivés à chaque piste activable, puis à la piste externe, puis revient à Désactivés ; la piste
+    /// en images est sautée.
+    #[test]
+    fn given_two_readable_tracks_and_an_image_track_when_cycling_then_off_one_two_off_and_the_image_is_skipped() {
+        let tracks = three_tracks();
+        assert_eq!(tracks.next_choice(Shown::Off, false), Some(NextChoice::Track(3)));
+        assert_eq!(tracks.next_choice(Shown::Track(0), false), Some(NextChoice::Track(4)));
+        assert_eq!(tracks.next_choice(Shown::Track(1), false), Some(NextChoice::Off), "la piste 3 (images) est sautée");
+    }
+
+    #[test]
+    fn given_an_external_track_when_cycling_then_it_comes_after_the_embedded_tracks() {
+        let tracks = three_tracks();
+        assert_eq!(tracks.next_choice(Shown::Track(1), true), Some(NextChoice::External));
+        assert_eq!(tracks.next_choice(Shown::External, true), Some(NextChoice::Off));
+        let none = SubtitleTracks::default();
+        assert_eq!(none.next_choice(Shown::Off, true), Some(NextChoice::External));
+        assert_eq!(none.next_choice(Shown::External, true), Some(NextChoice::Off));
+    }
+
+    /// 11.3, cas d'erreur : sans aucune piste activable ni externe, il n'y a rien à proposer (« Aucun sous-titre dans ce fichier »).
+    #[test]
+    fn given_no_selectable_track_when_cycling_then_there_is_nothing_to_propose() {
+        assert_eq!(SubtitleTracks::default().next_choice(Shown::Off, false), None);
+        let only_images =
+            SubtitleTracks::from_probe(&[track(Codec::Pgs, 5, false, false), track(Codec::Unknown, 6, false, false)]);
+        assert_eq!(only_images.next_choice(Shown::Off, false), None, "images et illisibles : rien à proposer");
+        let mut refused = SubtitleTracks::from_probe(&[track(Codec::Srt, 3, false, false)]);
+        refused.mark_refused(0);
+        assert_eq!(refused.next_choice(Shown::Off, false), None, "une piste refusée par le fils n'est plus proposée");
+    }
+
+    /// 12 (relais) : le rang de la langue dans la liste fermée, 0 pour tout le reste.
+    #[test]
+    fn given_a_language_code_when_ranked_then_only_the_six_known_languages_have_a_rank() {
+        assert_eq!(language_rank("fra"), 1);
+        assert_eq!(language_rank("ita"), 6);
+        for code in ["", "FRA", "fr", "fre", "zzz", "fra\u{0}"] {
+            assert_eq!(language_rank(code), 0, "{code:?}");
+        }
     }
 
     /// Relais pour ST.12 : piste active en image ou non, et sa langue.

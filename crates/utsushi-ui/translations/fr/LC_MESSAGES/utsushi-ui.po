@@ -1135,3 +1135,45 @@ msgstr "Piste de sous-titres non prise en charge"
 
 msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
 msgstr "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+
+msgid "Sous-titres : désactivés"
+msgstr "Sous-titres : désactivés"
+
+msgid "Aucun sous-titre dans ce fichier"
+msgstr "Aucun sous-titre dans ce fichier"
+
+msgid "Sous-titres : {}"
+msgstr "Sous-titres : {}"
+
+msgid "Piste de sous-titres suivante"
+msgstr "Piste de sous-titres suivante"
+
+msgid "Désactivés"
+msgstr "Désactivés"
+
+msgid "Défaut"
+msgstr "Défaut"
+
+msgid "Forcés"
+msgstr "Forcés"
+
+msgid "SDH"
+msgstr "SDH"
+
+msgid "Langue préférée"
+msgstr "Langue préférée"
+
+msgid "sous-titre en images : pas encore pris en charge"
+msgstr "sous-titre en images : pas encore pris en charge"
+
+msgid "refusée à l'ouverture"
+msgstr "refusée à l'ouverture"
+
+msgid "Utiliser {} par défaut"
+msgstr "Utiliser {} par défaut"
+
+msgid "La piste active est {}."
+msgstr "La piste active est {}."
+
+msgid "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
+msgstr "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."

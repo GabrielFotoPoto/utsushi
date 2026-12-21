@@ -89,9 +89,11 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::CloseGoto
         | ActionId::ToggleRemaining => ShortcutGroup::Navigation,
 
-        ActionId::VolumeUp | ActionId::VolumeDown | ActionId::ToggleMute | ActionId::NextAudioTrack => {
-            ShortcutGroup::Audio
-        }
+        ActionId::VolumeUp
+        | ActionId::VolumeDown
+        | ActionId::ToggleMute
+        | ActionId::NextAudioTrack
+        | ActionId::NextSubtitleTrack => ShortcutGroup::Audio,
 
         ActionId::ToggleFullscreen
         | ActionId::ExitFullscreen

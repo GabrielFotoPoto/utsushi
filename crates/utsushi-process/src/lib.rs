@@ -13,57 +13,84 @@
 //!
 //! Côté fils, [`child_side`] ferme la recherche de DLL (C17) et relit les politiques reçues.
 //!
-//! Windows seulement (lot 1). Le code `unsafe` tient dans `job`, `launch` et `child_side`, commenté.
+//! Le code `unsafe` tient dans `job`, `launch` et `child_side`, commenté.
+//!
+//! Tout ce qui précède décrit Windows. Sur macOS (`macos`, sous-lot M.3 de `docs/LOT-MACOS.md`), un `Launcher` lance les
+//! fils confinés par Seatbelt et les supervise avec les mêmes règles, les mêmes délais et les mêmes [`Failure`].
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 #![deny(unsafe_code)]
 
 #[cfg(all(feature = "test-faults", not(debug_assertions)))]
 compile_error!("La feature `test-faults` est reservee aux tests (debug) et interdite en build release (CD8).");
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod acl_repair;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod appcontainer;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod appx;
+#[cfg(windows)]
 mod child;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod child_side;
 mod failure;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod job;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod launch;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod pipe;
 mod watchdog;
 
+#[cfg(windows)]
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub use acl_repair::repair_packaged_in_for_test;
+#[cfg(windows)]
 pub use acl_repair::{DELIVERABLE_EXES, RefusalReason, RepairError, RepairOutcome, repair_packaged_executables};
+#[cfg(windows)]
 pub use appcontainer::{
     AppContainerProfile, TokenInfo, ensure_appcontainer_profile, is_exe_readable_by_appcontainer, profile_ac_dir,
 };
+#[cfg(windows)]
 pub use appx::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
     query_verified_appx_package, query_verified_appx_package_with_entry_hook, query_verified_hevc_appx_package,
 };
+#[cfg(windows)]
 pub use child::{
     AUDIO_MEMORY_LIMIT_BYTES, Child, DemuxChild, Event, PacketChild, SUBTITLE_MEMORY_LIMIT_BYTES, SendError,
     Supervisor, memory_limit_of,
 };
 pub use failure::Failure;
+#[cfg(windows)]
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reopen_read_only};
+#[cfg(windows)]
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};
+#[cfg(windows)]
 pub use pipe::{DuplexPipeEnd, DuplexPipeReader, DuplexPipeWriter, create_duplex_pipe};
 pub use watchdog::Timeouts;
 
+#[cfg(windows)]
 /// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
 pub const DECODE_HANDLE_RECYCLE_THRESHOLD: u32 = 5_000;
 
+#[cfg(windows)]
 /// Accès à demander à [`Child::import_handle`] pour les objets D3D annoncés par `PoolInit` : le principal ne
 /// demande que ce qu'il utilise, jamais l'accès de la source.
 pub mod access {
