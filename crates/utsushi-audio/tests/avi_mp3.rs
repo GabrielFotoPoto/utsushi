@@ -1163,3 +1163,312 @@ fn f6b1_given_cbsize_ge_12_and_cbsize_0_when_opened_then_accepted() {
     // cbSize = 18 mais chunk strf trop court (30 octets < 18 + 18) -> refuse.
     assert!(AudioDecoderSession::open_bytes(build_with_strf(&strf_gt12[..30]), Some("avi")).is_err());
 }
+
+/// Construit un AVI avec 2 pistes audio MP3 distinctes (`01wb` = track_id 2, `02wb` = track_id 3)
+/// et `idx1` optionnel.
+fn build_avi_two_mp3_tracks(
+    track1_sr: u32,
+    track1_ch: u16,
+    track1_chunks: &[Vec<u8>],
+    track2_sr: u32,
+    track2_ch: u16,
+    track2_chunks: &[Vec<u8>],
+    with_idx1: bool,
+) -> Vec<u8> {
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&3u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut vid_strh = [0u8; 56];
+    vid_strh[0..4].copy_from_slice(b"vids");
+    vid_strh[4..8].copy_from_slice(b"XVID");
+    vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    vid_strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    let mut vid_strf = [0u8; 40];
+    vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    vid_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    vid_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    vid_strf[16..20].copy_from_slice(b"XVID");
+    let mut vid_strl = Vec::new();
+    push_chunk(&mut vid_strl, b"strh", &vid_strh);
+    push_chunk(&mut vid_strl, b"strf", &vid_strf);
+
+    let make_aud_strl = |sr: u32, ch: u16, count: usize| -> Vec<u8> {
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"auds");
+        strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&sr.to_le_bytes());
+        strh[32..36].copy_from_slice(&u32::try_from(count).unwrap().to_le_bytes());
+        let mut strf = [0u8; 30];
+        strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        strf[2..4].copy_from_slice(&ch.to_le_bytes());
+        strf[4..8].copy_from_slice(&sr.to_le_bytes());
+        strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+        strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+        strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", &strf);
+        strl
+    };
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &vid_strl));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_aud_strl(track1_sr, track1_ch, track1_chunks.len())));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_aud_strl(track2_sr, track2_ch, track2_chunks.len())));
+
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    let mut emit = |id: &[u8; 4], payload: &[u8]| {
+        let off = 4u32 + u32::try_from(movi_body.len()).unwrap();
+        push_chunk(&mut movi_body, id, payload);
+        idx1_body.extend_from_slice(id);
+        idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+        idx1_body.extend_from_slice(&off.to_le_bytes());
+        idx1_body.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    };
+
+    emit(b"00dc", b"ZZ-TEST-V");
+    let max_len = track1_chunks.len().max(track2_chunks.len());
+    for i in 0..max_len {
+        if let Some(c) = track1_chunks.get(i) {
+            emit(b"01wb", c);
+        }
+        if let Some(c) = track2_chunks.get(i) {
+            emit(b"02wb", c);
+        }
+    }
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+    if with_idx1 {
+        push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+    }
+
+    let mut avi = b"RIFF".to_vec();
+    avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+    avi.extend_from_slice(&riff_payload);
+    avi
+}
+
+/// Refactor `audio-riff` TDD (a) : GIVEN un AVI multi-pistes (avec et sans `idx1`) ouvert une premiere fois
+/// WHEN on reouvre via l'index en cache (`open_with_index`) ou qu'on bascule de piste (piste 2 -> piste 3)
+/// THEN aucun re-parcours de `idx1` ni de `movi` n'est effectue (comptage I/O) et chaque piste lit uniquement
+/// SES propres chunks audio.
+#[test]
+fn audio_riff_reopen_and_track_switch_reuse_index_without_rescanning() {
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use symphonia::core::formats::FormatReader;
+    use symphonia::core::io::MediaSource;
+    use utsushi_audio::avi::AviAudioReader;
+
+    struct CountingCursor {
+        inner: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+        seeks: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingCursor {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for CountingCursor {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.seeks.fetch_add(1, Ordering::SeqCst);
+            self.inner.seek(pos)
+        }
+    }
+
+    impl MediaSource for CountingCursor {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    // Piste 2 (01wb) : 40 trames 48 kHz stereo ; Piste 3 (02wb) : 25 trames 44.1 kHz mono.
+    let t1_chunks: Vec<Vec<u8>> = (0..40).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    let t2_chunks: Vec<Vec<u8>> = (0..25).map(|_| make_mp3_frame_custom(9, 0, true)).collect();
+
+    for with_idx1 in [true, false] {
+        let avi = build_avi_two_mp3_tracks(48_000, 2, &t1_chunks, 44_100, 1, &t2_chunks, with_idx1);
+
+        // 1re ouverture : piste 2 (par defaut).
+        let r1 = Arc::new(AtomicUsize::new(0));
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let reader1 = AviAudioReader::open(
+            Box::new(CountingCursor {
+                inner: Cursor::new(avi.clone()),
+                reads: Arc::clone(&r1),
+                seeks: Arc::clone(&s1),
+            }),
+            None,
+        )
+        .expect("1re ouverture AVI 2 pistes");
+        let open_reads = r1.load(Ordering::SeqCst);
+        let open_seeks = s1.load(Ordering::SeqCst);
+        assert!(open_reads > 10, "la 1re ouverture doit lire l'en-tete et l'index/movi (reads={open_reads})");
+        let cached_index = reader1.index();
+        drop(reader1);
+
+        // Reouverture sur la piste 3 (changement de piste) avec l'index en cache : O(1) I/O, aucun re-parcours.
+        let r2 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let mut reader2 = AviAudioReader::open_with_index(
+            Box::new(CountingCursor {
+                inner: Cursor::new(avi.clone()),
+                reads: Arc::clone(&r2),
+                seeks: Arc::clone(&s2),
+            }),
+            Arc::clone(&cached_index),
+            Some(3),
+        )
+        .expect("reouverture piste 3 avec cache");
+        let reopen_reads = r2.load(Ordering::SeqCst);
+        let reopen_seeks = s2.load(Ordering::SeqCst);
+        assert!(
+            reopen_reads <= 2 && reopen_seeks <= 2,
+            "with_idx1={with_idx1}: reopen avec cache ne doit pas reparcourir idx1/movi (reads={reopen_reads}, seeks={reopen_seeks}, 1re ouverture={open_reads}/{open_seeks})"
+        );
+
+        // Verifier que la piste 3 lit exactement SES 25 trames (44.1 kHz mono), et pas celles de la piste 2.
+        let mut count_t2 = 0usize;
+        while let Some(pkt) = reader2.next_packet().expect("lecture piste 3") {
+            assert_eq!(pkt.track_id, 3);
+            count_t2 += 1;
+        }
+        assert_eq!(count_t2, 25, "la piste 3 doit lire exactement ses 25 trames");
+
+        // Reouverture retour sur la piste 2 avec le meme cache : exactement 40 trames.
+        let r3 = Arc::new(AtomicUsize::new(0));
+        let s3 = Arc::new(AtomicUsize::new(0));
+        let mut reader3 = AviAudioReader::open_with_index(
+            Box::new(CountingCursor { inner: Cursor::new(avi), reads: Arc::clone(&r3), seeks: Arc::clone(&s3) }),
+            cached_index,
+            Some(2),
+        )
+        .expect("reouverture piste 2 avec cache");
+        assert!(r3.load(Ordering::SeqCst) <= 2 && s3.load(Ordering::SeqCst) <= 2);
+        let mut count_t1 = 0usize;
+        while let Some(pkt) = reader3.next_packet().expect("lecture piste 2") {
+            assert_eq!(pkt.track_id, 2);
+            count_t1 += 1;
+        }
+        assert_eq!(count_t1, 40, "la piste 2 doit lire exactement ses 40 trames");
+    }
+}
+
+/// Refactor `audio-riff` TDD (a bis) : GIVEN un fichier AVI reel a 2 pistes audio distinctes
+/// WHEN `AudioDecoderSession::select_track` bascule de piste puis revient
+/// THEN chaque piste decode son propre format (48 kHz stereo vs 44.1 kHz mono) et sa propre duree.
+#[test]
+fn audio_riff_session_select_track_switches_between_avi_tracks_via_file() {
+    let t1_chunks: Vec<Vec<u8>> = (0..20).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    let t2_chunks: Vec<Vec<u8>> = (0..12).map(|_| make_mp3_frame_custom(9, 0, true)).collect();
+    let avi = build_avi_two_mp3_tracks(48_000, 2, &t1_chunks, 44_100, 1, &t2_chunks, true);
+
+    let tmp_path = std::env::temp_dir().join(format!("ZZ-TEST-audio-riff-tracks-{}.avi", std::process::id()));
+    std::fs::write(&tmp_path, &avi).expect("ecriture avi temp");
+    let file = std::fs::File::open(&tmp_path).expect("ouverture avi temp");
+
+    let mut session = AudioDecoderSession::open_track(file, 0, Some(2)).expect("ouverture piste 2");
+    assert_eq!(session.track_id(), 2);
+    assert_eq!(session.sample_rate(), 48_000);
+    assert_eq!(session.channels(), 2);
+
+    // Bascule vers la piste 3 (44.1 kHz mono, 12 trames).
+    session.select_track(3).expect("select_track(3)");
+    assert_eq!(session.track_id(), 3);
+    assert_eq!(session.sample_rate(), 44_100);
+    assert_eq!(session.channels(), 1);
+    let (frames_t3, _, _) = drain_all(&mut session);
+    assert_eq!(frames_t3, 12 * 1152);
+
+    // Seek a 0 puis bascule retour vers la piste 2 (48 kHz stereo, 20 trames).
+    session.seek(0).expect("seek(0) apres EOF");
+    session.select_track(2).expect("select_track(2)");
+    assert_eq!(session.track_id(), 2);
+    assert_eq!(session.sample_rate(), 48_000);
+    assert_eq!(session.channels(), 2);
+    let (frames_t2, _, _) = drain_all(&mut session);
+    assert_eq!(frames_t2, 20 * 1152);
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// Refactor `audio-riff` TDD (b) : GIVEN un AVI avec `idx1` geometriquement continu
+/// WHEN l'en-tete RIFF reel d'un chunk au milieu du flux diverge de `idx1` (FourCC ou taille)
+/// THEN l'ouverture reussit (pas de sondage complet a l'ouverture) et la lecture renvoie `CorruptMedia` exact.
+#[test]
+fn audio_riff_mid_stream_header_mismatch_returns_corrupt_media() {
+    let chunks: Vec<Vec<u8>> = (0..10).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    let base_avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+
+    // Trouver la position du 6e chunk `01wb` dans `movi` (avant `idx1`).
+    let idx1_pos = base_avi.windows(4).rposition(|w| w == b"idx1").unwrap();
+    let wb_positions: Vec<usize> =
+        base_avi[..idx1_pos].windows(4).enumerate().filter_map(|(i, w)| (w == b"01wb").then_some(i)).collect();
+    assert_eq!(wb_positions.len(), 10);
+    let mid_chunk_pos = wb_positions[5];
+
+    // Cas 1 : FourCC reel modifie (`01wb` -> `01xx`) au milieu du flux, `idx1` inchange.
+    let mut bad_fourcc = base_avi.clone();
+    bad_fourcc[mid_chunk_pos..mid_chunk_pos + 4].copy_from_slice(b"01xx");
+    let mut s1 = AudioDecoderSession::open_bytes(bad_fourcc, Some("avi"))
+        .expect("l'ouverture ne doit pas sonder le milieu de movi");
+    let mut buf = Vec::new();
+    let mut err1 = None;
+    loop {
+        match s1.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err1 = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err1, Some(ErrorCode::CorruptMedia), "divergence FourCC au milieu du flux -> CorruptMedia exact");
+
+    // Cas 2 : taille reelle modifiee dans l'en-tete du 6e chunk `01wb`, `idx1` inchange.
+    let mut bad_size = base_avi;
+    bad_size[mid_chunk_pos + 4..mid_chunk_pos + 8].copy_from_slice(&360u32.to_le_bytes());
+    let mut s2 = AudioDecoderSession::open_bytes(bad_size, Some("avi"))
+        .expect("l'ouverture ne doit pas sonder le milieu de movi");
+    let mut err2 = None;
+    loop {
+        match s2.next_block(&mut buf) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err2 = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err2, Some(ErrorCode::CorruptMedia), "divergence taille au milieu du flux -> CorruptMedia exact");
+}

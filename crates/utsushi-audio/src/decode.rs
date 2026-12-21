@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use crate::ac3::{Ac3Decoder, Ac3Error};
 use symphonia::core::codecs::audio::well_known::{
@@ -74,6 +75,9 @@ pub struct AudioDecoderSession {
     /// Copie de la poignée du fichier : le lecteur MP4 de Symphonia ne se repositionne plus une fois le fichier lu
     /// jusqu'au bout (isomp4: no atom pending read), il est donc rouvert avant un saut qui suit la fin du flux.
     reopen: Option<File>,
+    /// Index AVI audio deja calcule lors de la premiere ouverture (evite tout re-parcours `idx1`/`movi`
+    /// lors de `reopen_demuxer` ou `select_track`).
+    avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
 }
 
 /// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
@@ -122,7 +126,7 @@ impl AudioDecoderSession {
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
 
         let reopen = file.try_clone().ok();
-        Self::open_source(Box::new(file), Hint::new(), start_us, reopen, track_id)
+        Self::open_source(Box::new(file), Hint::new(), start_us, reopen, track_id, None)
     }
 
     /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
@@ -138,7 +142,7 @@ impl AudioDecoderSession {
         if let Some(ext) = hint_ext {
             hint.with_extension(ext);
         }
-        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None)
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None, None)
     }
 
     fn open_source(
@@ -147,8 +151,9 @@ impl AudioDecoderSession {
         start_us: i64,
         reopen: Option<File>,
         wanted_track: Option<u32>,
+        cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
     ) -> Result<Self, ErrorCode> {
-        let format = open_format_reader(source, hint, wanted_track)?;
+        let (format, avi_index) = open_format_reader(source, hint, wanted_track, cached_avi_index)?;
 
         let track = match wanted_track {
             Some(id) => audio_track_by_id(format.as_ref(), id).ok_or(ErrorCode::UnsupportedAudio)?,
@@ -178,6 +183,7 @@ impl AudioDecoderSession {
             bitrate_bps: 0,
             bytes_read: 0,
             reopen,
+            avi_index,
         };
 
         if start_us > 0 {
@@ -240,7 +246,8 @@ impl AudioDecoderSession {
         // plafond mémoire du fils (32 Mio). Un échec le rétablit ci-dessous.
         self.format = None;
         self.pending.clear();
-        match Self::open_source(Box::new(file), Hint::new(), position_us, reopen, Some(track_id)) {
+        let cached_avi_index = self.avi_index.clone();
+        match Self::open_source(Box::new(file), Hint::new(), position_us, reopen, Some(track_id), cached_avi_index) {
             Ok(fresh) => {
                 *self = fresh;
                 Ok(())
@@ -322,16 +329,21 @@ impl AudioDecoderSession {
 
     /// Rouvre le démultiplexeur sur la même poignée (pistes et décodeur inchangés) afin qu'un fichier MP4/AAC
     /// lu jusqu'au bout se repositionne sans erreur `no atom pending read`.
+    /// Pour AVI, reutilise l'index en cache sans re-parcourir `idx1`/`movi`.
     fn reopen_demuxer(&mut self) -> Result<(), ErrorCode> {
         let Some(file) = self.reopen.as_ref() else { return Ok(()) };
         let mut file = file.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
         // Liberer l'ancien FormatReader avant probe() pour ne pas doubler la memoire sous le plafond 32 Mio.
         self.format = None;
-        let format = open_format_reader(Box::new(file), Hint::new(), Some(self.track_id))?;
+        let (format, avi_index) =
+            open_format_reader(Box::new(file), Hint::new(), Some(self.track_id), self.avi_index.clone())?;
         let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
+        if self.avi_index.is_none() {
+            self.avi_index = avi_index;
+        }
         Ok(())
     }
 
@@ -504,12 +516,20 @@ impl AudioDecoderSession {
     }
 }
 
-/// Ouvre le lecteur de format : demultiplexeur AVI borne si en-tete `RIFF....AVI `, sinon sonde Symphonia.
+type OpenedFormat = (Box<dyn FormatReader>, Option<Arc<crate::avi::AviAudioIndex>>);
+
+/// Ouvre le lecteur de format : demultiplexeur AVI borne si en-tete `RIFF....AVI ` (avec reutilisation
+/// de l'index AVI deja calcule si present), sinon sonde Symphonia.
 fn open_format_reader(
     mut source: Box<dyn MediaSource>,
     hint: Hint,
     wanted_track: Option<u32>,
-) -> Result<Box<dyn FormatReader>, ErrorCode> {
+    cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
+) -> Result<OpenedFormat, ErrorCode> {
+    if let Some(index) = cached_avi_index {
+        let reader = crate::avi::AviAudioReader::open_with_index(source, Arc::clone(&index), wanted_track)?;
+        return Ok((Box::new(reader), Some(index)));
+    }
     let mut head = [0u8; 12];
     let mut read = 0usize;
     while read < head.len() {
@@ -522,12 +542,14 @@ fn open_format_reader(
     source.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
     if crate::avi::is_avi_header(&head[..read]) {
         let reader = crate::avi::AviAudioReader::open(source, wanted_track)?;
-        return Ok(Box::new(reader));
+        let index = reader.index();
+        return Ok((Box::new(reader), Some(index)));
     }
     let mss = MediaSourceStream::new(source, Default::default());
-    symphonia::default::get_probe()
+    let reader = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| map_probe_error(&e))
+        .map_err(|e| map_probe_error(&e))?;
+    Ok((reader, None))
 }
 
 /// Construit le décodeur d'une piste audio : applique les refus de codec, de fréquence et de canaux (CS5, B4, B5) puis
@@ -881,5 +903,94 @@ mod tests {
             assert_eq!(seek_calls.load(Ordering::SeqCst), 1, "format.seek doit avoir ete appele directement");
             assert_eq!(err, ErrorCode::CorruptMedia);
         }
+    }
+
+    /// GIVEN une session AVI ouverte sur un `File` a 2 pistes audio
+    /// WHEN `seek` (qui appelle `reopen_demuxer`) et `select_track` sont appeles
+    /// THEN l'instance `Arc<AviAudioIndex>` est strictement reutilisee (`Arc::ptr_eq`), sans re-parcours `idx1`/`movi`.
+    #[test]
+    fn given_avi_file_session_when_reopen_and_select_track_then_reuses_same_avi_index() {
+        let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+            dst.extend_from_slice(id);
+            dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            dst.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                dst.push(0);
+            }
+        };
+        let make_list = |list_type: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(4 + body.len());
+            payload.extend_from_slice(list_type);
+            payload.extend_from_slice(body);
+            let mut out = Vec::new();
+            push_chunk(&mut out, b"LIST", &payload);
+            out
+        };
+        let mut frame = vec![0u8; 384];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = (9 << 4) | 0x04; // 128 kbps, 48 kHz
+        frame[3] = 0x04;
+
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+
+        let make_aud_strl = || {
+            let mut strh = [0u8; 56];
+            strh[0..4].copy_from_slice(b"auds");
+            strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+            strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+            strh[32..36].copy_from_slice(&6u32.to_le_bytes());
+            let mut strf = [0u8; 30];
+            strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+            strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+            strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+            strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+            let mut strl = Vec::new();
+            push_chunk(&mut strl, b"strh", &strh);
+            push_chunk(&mut strl, b"strf", &strf);
+            strl
+        };
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &make_aud_strl()));
+        hdrl_body.extend_from_slice(&make_list(b"strl", &make_aud_strl()));
+
+        let mut movi_body = Vec::new();
+        for _ in 0..6 {
+            push_chunk(&mut movi_body, b"00wb", &frame);
+            push_chunk(&mut movi_body, b"01wb", &frame);
+        }
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+        avi.extend_from_slice(&riff_payload);
+
+        let tmp = std::env::temp_dir().join(format!("ZZ-TEST-decode-reopen-cache-{}.avi", std::process::id()));
+        std::fs::write(&tmp, &avi).expect("write temp avi");
+        let file = std::fs::File::open(&tmp).expect("open temp avi");
+
+        let mut session = AudioDecoderSession::open_track(file, 0, Some(1)).expect("open track 1");
+        let initial_idx = Arc::clone(session.avi_index.as_ref().expect("avi_index present"));
+
+        session.seek(48_000).expect("seek avec reopen_demuxer");
+        assert!(
+            Arc::ptr_eq(&initial_idx, session.avi_index.as_ref().expect("avi_index apres seek")),
+            "reopen_demuxer doit reutiliser le meme Arc<AviAudioIndex>"
+        );
+
+        session.select_track(2).expect("select_track(2)");
+        assert_eq!(session.track_id(), 2);
+        assert!(
+            Arc::ptr_eq(&initial_idx, session.avi_index.as_ref().expect("avi_index apres select_track")),
+            "select_track doit reutiliser le meme Arc<AviAudioIndex>"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

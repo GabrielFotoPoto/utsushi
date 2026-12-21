@@ -84,6 +84,37 @@ pub fn parse_idx1<R, F>(
     movi_end: u64,
     max_entries: usize,
     max_gap_chunks: u32,
+    keep: F,
+) -> Result<Option<Vec<IndexedChunk>>, RiffError>
+where
+    R: Read + Seek,
+    F: FnMut([u8; 4]) -> bool,
+{
+    parse_idx1_with_chunk_limit(
+        source,
+        idx_start,
+        idx_len,
+        movi_body_start,
+        movi_end,
+        max_entries,
+        max_gap_chunks,
+        u32::MAX,
+        keep,
+    )
+}
+
+/// Comme [`parse_idx1`], en rejetant immediatement par [`RiffError::LimitExceeded`] toute entree
+/// conservee (`keep(id) == true`) dont la taille declaree depasse `max_chunk_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_idx1_with_chunk_limit<R, F>(
+    source: &mut R,
+    idx_start: u64,
+    idx_len: u64,
+    movi_body_start: u64,
+    movi_end: u64,
+    max_entries: usize,
+    max_gap_chunks: u32,
+    max_chunk_bytes: u32,
     mut keep: F,
 ) -> Result<Option<Vec<IndexedChunk>>, RiffError>
 where
@@ -136,6 +167,11 @@ where
                 continue;
             }
 
+            let is_kept = keep(entry_id);
+            if is_kept && size > max_chunk_bytes {
+                return Err(RiffError::LimitExceeded);
+            }
+
             let resolved_base = match base {
                 Some(b) => b,
                 None => {
@@ -178,7 +214,7 @@ where
             };
             cursor = padded_end;
 
-            if keep(entry_id) {
+            if is_kept {
                 if kept.len() >= max_entries {
                     return Err(RiffError::IndexTooLarge);
                 }
