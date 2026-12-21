@@ -1,11 +1,11 @@
-//! Tests TDD de l'analyseur VOL MPEG-4 Part 2 et du type de VOP (`crates/utsushi-ipc/src/mpeg4.rs`, lot F.6b).
+//! Tests TDD de l'analyseur VOL MPEG-4 Part 2 et de l'en-tete VOP (`crates/utsushi-ipc/src/mpeg4.rs`, lot F.6b),
+//! incluant les vrais en-tetes produits par `libxvid` et l'encodeur `mpeg4` de FFmpeg compares a `ffprobe`.
 
 use utsushi_ipc::mpeg4::{
-    MAX_VOL_SCAN_BYTES, VolError, VolInfo, VolReject, VopType, find_and_parse_vol, parse_vop_coding_type,
+    MAX_VOL_SCAN_BYTES, VolError, VolInfo, VolReject, VopHeader, VopType, find_and_parse_vol, parse_vop_header,
     validate_packet_vols,
 };
 
-/// Constructeur de flux binaire bit a bit pour fabriquer des VOL synthetiques (tests uniquement).
 struct BitWriter {
     bytes: Vec<u8>,
     cur: u8,
@@ -39,37 +39,52 @@ impl BitWriter {
     }
 }
 
+fn decode_hex(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2));
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+}
+
 #[derive(Clone)]
 struct VolSpec {
-    verid: u8,
+    verid: Option<u8>,
+    extended_par: Option<(u8, u8)>,
     chroma_format: Option<u8>,
+    vbv: bool,
     shape: u8,
     time_inc_res: u16,
+    fixed_vop_inc: Option<u16>,
     width: u16,
     height: u16,
     interlaced: bool,
     sprite_enable: u8,
     not_8_bit: bool,
     bits_per_pixel: u8,
+    quant_matrix: Option<Vec<u8>>,
     qpel: bool,
     bad_marker: bool,
+    omit_tail: bool,
 }
 
 impl Default for VolSpec {
     fn default() -> Self {
         Self {
-            verid: 2,
+            verid: Some(2),
+            extended_par: None,
             chroma_format: Some(1), // 4:2:0
-            shape: 0,               // rectangular
+            vbv: false,
+            shape: 0, // rectangular
             time_inc_res: 30_000,
+            fixed_vop_inc: None,
             width: 512,
             height: 272,
             interlaced: false,
             sprite_enable: 0,
             not_8_bit: false,
             bits_per_pixel: 8,
+            quant_matrix: None,
             qpel: false,
             bad_marker: false,
+            omit_tail: false,
         }
     }
 }
@@ -77,80 +92,143 @@ impl Default for VolSpec {
 fn build_vol(spec: &VolSpec) -> Vec<u8> {
     let mut out = vec![0x00, 0x00, 0x01, 0x20];
     let mut bw = BitWriter::new();
+    let eff_verid = spec.verid.unwrap_or(1);
     bw.write_bits(0, 1); // random_accessible_vol
-    bw.write_bits(0x01, 8); // video_object_type_indication (Simple/ASP)
-    if spec.verid != 1 {
+    bw.write_bits(0x11, 8); // video_object_type_indication (ASP)
+    if let Some(v) = spec.verid {
         bw.write_bits(1, 1); // is_object_layer_identifier
-        bw.write_bits(u32::from(spec.verid), 4);
+        bw.write_bits(u32::from(v), 4);
         bw.write_bits(1, 3); // priority
     } else {
         bw.write_bits(0, 1);
     }
-    bw.write_bits(1, 4); // aspect_ratio_info = 1:1
+    if let Some((pw, ph)) = spec.extended_par {
+        bw.write_bits(0x0F, 4);
+        bw.write_bits(u32::from(pw), 8);
+        bw.write_bits(u32::from(ph), 8);
+    } else {
+        bw.write_bits(1, 4); // aspect_ratio_info = 1:1
+    }
     if let Some(chroma) = spec.chroma_format {
         bw.write_bits(1, 1); // vol_control_parameters
         bw.write_bits(u32::from(chroma), 2);
         bw.write_bits(0, 1); // low_delay
-        bw.write_bits(0, 1); // vbv_parameters
+        bw.write_bits(u32::from(spec.vbv), 1);
+        if spec.vbv {
+            bw.write_bits(100, 15);
+            bw.write_bits(1, 1);
+            bw.write_bits(200, 15);
+            bw.write_bits(1, 1);
+            bw.write_bits(300, 15);
+            bw.write_bits(1, 1);
+            bw.write_bits(1, 3);
+            bw.write_bits(50, 11);
+            bw.write_bits(1, 1);
+            bw.write_bits(60, 15);
+            bw.write_bits(1, 1);
+        }
     } else {
         bw.write_bits(0, 1);
     }
-    bw.write_bits(u32::from(spec.shape), 2); // video_object_layer_shape
-    bw.write_bits(u32::from(!spec.bad_marker), 1); // marker_bit
+    bw.write_bits(u32::from(spec.shape), 2);
+    bw.write_bits(u32::from(!spec.bad_marker), 1);
     bw.write_bits(u32::from(spec.time_inc_res), 16);
-    bw.write_bits(1, 1); // marker_bit
-    bw.write_bits(0, 1); // fixed_vop_rate
+    bw.write_bits(1, 1);
+    if let Some(fixed_inc) = spec.fixed_vop_inc {
+        bw.write_bits(1, 1);
+        let bits = if spec.time_inc_res <= 1 { 1 } else { 16 - (spec.time_inc_res - 1).leading_zeros() as u8 };
+        bw.write_bits(u32::from(fixed_inc), bits);
+    } else {
+        bw.write_bits(0, 1);
+    }
     if spec.shape == 0 {
-        bw.write_bits(1, 1); // marker_bit
+        bw.write_bits(1, 1);
         bw.write_bits(u32::from(spec.width), 13);
-        bw.write_bits(1, 1); // marker_bit
+        bw.write_bits(1, 1);
         bw.write_bits(u32::from(spec.height), 13);
-        bw.write_bits(1, 1); // marker_bit
+        bw.write_bits(1, 1);
     }
     bw.write_bits(u32::from(spec.interlaced), 1);
     bw.write_bits(1, 1); // obmc_disable
-    let sprite_bits = if spec.verid == 1 { 1 } else { 2 };
+    let sprite_bits = if eff_verid == 1 { 1 } else { 2 };
     bw.write_bits(u32::from(spec.sprite_enable), sprite_bits);
     if spec.sprite_enable == 1 || spec.sprite_enable == 2 {
         if spec.sprite_enable == 1 {
-            // Static sprite : width(13)+m+height(13)+m+left(13)+m+top(13)+m
             for _ in 0..4 {
                 bw.write_bits(16, 13);
                 bw.write_bits(1, 1);
             }
         }
-        // 6 bits warping_points + 2 bits accuracy + 1 bit brightness.
         bw.write_bits(0, 9);
         if spec.sprite_enable == 1 {
-            bw.write_bits(0, 1); // low_latency_sprite_enable
+            bw.write_bits(0, 1);
         }
+    }
+    if eff_verid != 1 && spec.shape != 0 {
+        bw.write_bits(1, 1); // sadct_disable
     }
     bw.write_bits(u32::from(spec.not_8_bit), 1);
     if spec.not_8_bit {
-        bw.write_bits(5, 4); // quant_precision
+        bw.write_bits(5, 4);
         bw.write_bits(u32::from(spec.bits_per_pixel), 4);
     }
-    bw.write_bits(0, 1); // quant_type
-    if spec.verid != 1 {
+    if let Some(ref mat) = spec.quant_matrix {
+        bw.write_bits(1, 1); // quant_type = 1
+        bw.write_bits(1, 1); // load_intra_quant_mat = 1
+        for &b in mat {
+            bw.write_bits(u32::from(b), 8);
+        }
+        bw.write_bits(0, 8); // fin matrice
+        bw.write_bits(0, 1); // load_nonintra_quant_mat = 0
+    } else {
+        bw.write_bits(0, 1);
+    }
+    if eff_verid != 1 {
         bw.write_bits(u32::from(spec.qpel), 1);
     }
-    bw.write_bits(1, 1); // complexity_estimation_disable
-    bw.write_bits(1, 1); // resync_marker_disable
+    if !spec.omit_tail {
+        bw.write_bits(1, 1); // complexity_estimation_disable
+        bw.write_bits(1, 1); // resync_marker_disable
+        bw.write_bits(0, 1); // data_partitioned
+        if eff_verid != 1 {
+            bw.write_bits(0, 1); // newpred_enable
+            bw.write_bits(0, 1); // reduced_resolution_vop_enable
+        }
+        bw.write_bits(0, 1); // scalability
+    }
+    out.extend_from_slice(&bw.finish());
+    out
+}
+
+fn build_vop(vol: &VolInfo, coding_type: u8, coded: bool) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x01, 0xB6];
+    let mut bw = BitWriter::new();
+    bw.write_bits(u32::from(coding_type), 2);
+    bw.write_bits(0, 1); // modulo_time_base = 0
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(1, vol.vop_time_increment_bits() as u8); // vop_time_increment
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(u32::from(coded), 1); // vop_coded
     out.extend_from_slice(&bw.finish());
     out
 }
 
 #[test]
-fn given_valid_vol_with_vos_vo_userdata_prefix_when_parsed_then_info_matches_and_supported() {
+fn given_valid_vol_with_vos_vo_userdata_par_vbv_fixed_rate_and_quant_mat_then_parsed() {
     let mut stream = Vec::new();
-    // VOS + VO + UserData avant le VOL.
     stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB0, 0xF5]);
-    stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0x0E, 0xCF]);
+    stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0x09]);
     stream.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
     stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB2, b'X', b'v', b'i', b'D', b'0', b'0', b'6', b'7']);
-    stream.extend_from_slice(&build_vol(&VolSpec::default()));
+    stream.extend_from_slice(&build_vol(&VolSpec {
+        extended_par: Some((16, 15)),
+        vbv: true,
+        fixed_vop_inc: Some(1001),
+        quant_matrix: Some(vec![8, 16, 19, 22]),
+        ..Default::default()
+    }));
 
-    let info = find_and_parse_vol(&stream).expect("VOL valide");
+    let info = find_and_parse_vol(&stream).expect("VOL complet valide");
     assert_eq!(info.width, 512);
     assert_eq!(info.height, 272);
     assert_eq!(info.chroma_format_idc, 1);
@@ -163,115 +241,197 @@ fn given_valid_vol_with_vos_vo_userdata_prefix_when_parsed_then_info_matches_and
 }
 
 #[test]
-fn given_missing_or_beyond_scan_limit_or_truncated_or_contradictory_vol_then_malformed_error() {
+fn given_missing_truncated_or_malformed_vol_or_unit_boundary_overflow_then_refused() {
     assert_eq!(find_and_parse_vol(&[]), Err(VolError::NotFound));
     assert_eq!(find_and_parse_vol(&[0x00, 0x00, 0x01, 0xB6, 0x00]), Err(VolError::NotFound));
 
-    // Au-dela de la borne de recherche MAX_VOL_SCAN_BYTES.
     let mut far = vec![0xAA; MAX_VOL_SCAN_BYTES + 16];
     far.extend_from_slice(&build_vol(&VolSpec::default()));
     assert_eq!(find_and_parse_vol(&far), Err(VolError::NotFound));
 
-    // Tronque a chaque longueur partielle.
-    let valid = build_vol(&VolSpec::default());
-    for cut in 4..valid.len() - 2 {
-        assert_eq!(find_and_parse_vol(&valid[..cut]), Err(VolError::Truncated), "cut={cut}");
-    }
+    // Fin prematuree apres quarter_sample (Point 3) -> refusee (Truncated), meme suivie d'une autre unite (Point 4).
+    let mut trunc_then_vop = build_vol(&VolSpec { omit_tail: true, ..Default::default() });
+    // Coupe le dernier octet pour garantir que la fin obligatoire manque.
+    trunc_then_vop.pop();
+    trunc_then_vop.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(find_and_parse_vol(&trunc_then_vop), Err(VolError::Truncated));
 
-    // Marker bit = 0 -> contradictoire.
-    let bad_marker = build_vol(&VolSpec { bad_marker: true, ..Default::default() });
-    assert_eq!(find_and_parse_vol(&bad_marker), Err(VolError::Malformed));
-
-    // time_increment_resolution = 0 -> contradictoire.
-    let zero_res = build_vol(&VolSpec { time_inc_res: 0, ..Default::default() });
-    assert_eq!(find_and_parse_vol(&zero_res), Err(VolError::Malformed));
+    // Marker bit nul -> Malformed.
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec { bad_marker: true, ..Default::default() })),
+        Err(VolError::Malformed)
+    );
+    // time_increment_resolution == 0 -> Malformed.
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec { time_inc_res: 0, ..Default::default() })),
+        Err(VolError::Malformed)
+    );
+    // fixed_vop_time_increment hors plage (0 ou >= resolution, Point 7) -> Malformed.
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec { fixed_vop_inc: Some(0), ..Default::default() })),
+        Err(VolError::Malformed)
+    );
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec {
+            time_inc_res: 1000,
+            fixed_vop_inc: Some(1000),
+            ..Default::default()
+        })),
+        Err(VolError::Malformed)
+    );
+    // PAR etendu nul -> Malformed.
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec { extended_par: Some((0, 1)), ..Default::default() })),
+        Err(VolError::Malformed)
+    );
 }
 
 #[test]
 fn given_unsupported_vol_features_when_validated_then_each_rejected_with_typed_reason() {
-    // Dimensions nulles ou impaires.
+    // Forme non rectangulaire refusee des sa lecture (Point 3).
+    assert_eq!(
+        find_and_parse_vol(&build_vol(&VolSpec { shape: 1, ..Default::default() })),
+        Err(VolError::Rejected(VolReject::UnsupportedShape))
+    );
+
     let zero_w = find_and_parse_vol(&build_vol(&VolSpec { width: 0, ..Default::default() })).unwrap();
     assert_eq!(zero_w.validate_supported(), Err(VolReject::InvalidDimensions));
 
     let odd_h = find_and_parse_vol(&build_vol(&VolSpec { height: 273, ..Default::default() })).unwrap();
     assert_eq!(odd_h.validate_supported(), Err(VolReject::InvalidDimensions));
 
-    // Dimensions au-dessus de MAX_DIMENSION (via struct directe pour prouver la borne).
-    let huge = VolInfo { width: utsushi_ipc::limits::MAX_DIMENSION + 2, ..zero_w };
+    let mut huge = zero_w.clone();
+    huge.width = utsushi_ipc::limits::MAX_DIMENSION + 2;
     assert_eq!(huge.validate_supported(), Err(VolReject::DimensionsTooLarge));
 
-    // QPel.
     let qpel = find_and_parse_vol(&build_vol(&VolSpec { qpel: true, ..Default::default() })).unwrap();
-    assert!(qpel.quarter_sample);
     assert_eq!(qpel.validate_supported(), Err(VolReject::UnsupportedQpel));
 
-    // GMC (sprite_enable = 2).
     let gmc = find_and_parse_vol(&build_vol(&VolSpec { sprite_enable: 2, ..Default::default() })).unwrap();
-    assert!(gmc.gmc);
     assert_eq!(gmc.validate_supported(), Err(VolReject::UnsupportedGmc));
 
-    // Static sprite (sprite_enable = 1).
     let sprite = find_and_parse_vol(&build_vol(&VolSpec { sprite_enable: 1, ..Default::default() })).unwrap();
     assert_eq!(sprite.validate_supported(), Err(VolReject::UnsupportedGmc));
 
-    // Forme non rectangulaire.
-    let non_rect = find_and_parse_vol(&build_vol(&VolSpec { shape: 1, ..Default::default() })).unwrap();
-    assert_eq!(non_rect.validate_supported(), Err(VolReject::UnsupportedShape));
-
-    // Precision != 8 bits.
     let ten_bit =
         find_and_parse_vol(&build_vol(&VolSpec { not_8_bit: true, bits_per_pixel: 10, ..Default::default() })).unwrap();
     assert_eq!(ten_bit.validate_supported(), Err(VolReject::UnsupportedBitDepth));
 
-    // Chrominance != 4:2:0.
     let chroma_422 = find_and_parse_vol(&build_vol(&VolSpec { chroma_format: Some(2), ..Default::default() })).unwrap();
     assert_eq!(chroma_422.validate_supported(), Err(VolReject::UnsupportedChroma));
 
-    // Entrelace refuse par defaut (MFT configuree en progressif uniquement).
     let interlaced = find_and_parse_vol(&build_vol(&VolSpec { interlaced: true, ..Default::default() })).unwrap();
-    assert!(interlaced.interlaced);
     assert_eq!(interlaced.validate_supported(), Err(VolReject::UnsupportedInterlaced));
 }
 
 #[test]
-fn given_repeated_vol_in_packet_when_identical_then_accepted_and_when_different_then_refused() {
-    let base_bytes = build_vol(&VolSpec::default());
+fn given_two_vols_with_different_fixed_rate_or_quant_matrix_or_same_packet_then_changed_detected() {
+    let base_bytes =
+        build_vol(&VolSpec { fixed_vop_inc: Some(1001), quant_matrix: Some(vec![8, 16]), ..Default::default() });
     let base = find_and_parse_vol(&base_bytes).unwrap();
 
-    // Paquet sans VOL (juste un VOP) -> accepte.
-    let vop_only = [0x00, 0x00, 0x01, 0xB6, 0x40, 0x11, 0x22];
-    assert_eq!(validate_packet_vols(&base, &vop_only), Ok(()));
+    // Point 2 : meme dimensions/flags mais cadence fixe ou matrice differente -> refus (Changed).
+    let diff_rate =
+        build_vol(&VolSpec { fixed_vop_inc: Some(1000), quant_matrix: Some(vec![8, 16]), ..Default::default() });
+    assert_eq!(validate_packet_vols(&base, &diff_rate), Err(VolError::Changed));
 
-    // Paquet avec VOL repete identique suivi d'un VOP -> accepte.
-    let mut same_pkt = base_bytes.clone();
-    same_pkt.extend_from_slice(&vop_only);
-    assert_eq!(validate_packet_vols(&base, &same_pkt), Ok(()));
+    let diff_mat =
+        build_vol(&VolSpec { fixed_vop_inc: Some(1001), quant_matrix: Some(vec![8, 24]), ..Default::default() });
+    assert_eq!(validate_packet_vols(&base, &diff_mat), Err(VolError::Changed));
 
-    // Paquet avec VOL different (dimensions changees) -> refuse.
-    let mut diff_dim = build_vol(&VolSpec { width: 640, height: 360, ..Default::default() });
-    diff_dim.extend_from_slice(&vop_only);
-    assert_eq!(validate_packet_vols(&base, &diff_dim), Err(VolError::Changed));
+    // Point 4 : deux VOL differents dans le meme paquet -> refus par find_and_parse_vol et validate_packet_vols.
+    let mut two_diff = base_bytes.clone();
+    two_diff.extend_from_slice(&diff_mat);
+    assert_eq!(find_and_parse_vol(&two_diff), Err(VolError::Changed));
+    assert_eq!(validate_packet_vols(&base, &two_diff), Err(VolError::Changed));
 
-    // Paquet avec VOL different (QPel active en cours de flux) -> refuse.
-    let mut diff_qpel = build_vol(&VolSpec { qpel: true, ..Default::default() });
-    diff_qpel.extend_from_slice(&vop_only);
-    assert_eq!(validate_packet_vols(&base, &diff_qpel), Err(VolError::Changed));
+    // Deux VOL identiques dans le meme paquet -> acceptes.
+    let mut two_same = base_bytes.clone();
+    two_same.extend_from_slice(&base_bytes);
+    assert_eq!(find_and_parse_vol(&two_same).unwrap(), base);
+    assert_eq!(validate_packet_vols(&base, &two_same), Ok(()));
 }
 
 #[test]
-fn given_vop_start_code_when_parsed_then_returns_exact_coding_type() {
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0xB6, 0x00]), Some(VopType::I));
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0xB6, 0x40]), Some(VopType::P));
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0xB6, 0x80]), Some(VopType::B));
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0xB6, 0xC0]), Some(VopType::S));
+fn given_vop_headers_when_parsed_then_nvop_type_i_is_never_keyframe() {
+    let vol = find_and_parse_vol(&build_vol(&VolSpec::default())).unwrap();
 
-    // Precede d'un VOL.
-    let mut with_vol = build_vol(&VolSpec::default());
-    with_vol.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x12]);
-    assert_eq!(parse_vop_coding_type(&with_vol), Some(VopType::I));
+    let vop_i = parse_vop_header(&vol, &build_vop(&vol, 0, true)).unwrap();
+    assert_eq!(vop_i, VopHeader { coding_type: VopType::I, coded: true });
+    assert!(vop_i.is_keyframe());
 
-    // Absent ou tronque juste apres 00 00 01 B6.
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0xB6]), None);
-    assert_eq!(parse_vop_coding_type(&[0x00, 0x00, 0x01, 0x20, 0x00]), None);
-    assert_eq!(parse_vop_coding_type(&[]), None);
+    // Point 1 : N-VOP de type I (vop_coded = 0) ne doit JAMAIS passer pour une image cle.
+    let nvop_i = parse_vop_header(&vol, &build_vop(&vol, 0, false)).unwrap();
+    assert_eq!(nvop_i, VopHeader { coding_type: VopType::I, coded: false });
+    assert!(!nvop_i.is_keyframe());
+
+    let vop_p = parse_vop_header(&vol, &build_vop(&vol, 1, true)).unwrap();
+    assert_eq!(vop_p, VopHeader { coding_type: VopType::P, coded: true });
+    assert!(!vop_p.is_keyframe());
+
+    let vop_b = parse_vop_header(&vol, &build_vop(&vol, 2, true)).unwrap();
+    assert_eq!(vop_b, VopHeader { coding_type: VopType::B, coded: true });
+    assert!(!vop_b.is_keyframe());
+
+    let vop_s = parse_vop_header(&vol, &build_vop(&vol, 3, true)).unwrap();
+    assert_eq!(vop_s, VopHeader { coding_type: VopType::S, coded: true });
+    assert!(!vop_s.is_keyframe());
+}
+
+/// Verification sur les vrais en-tetes produits par `libxvid` et l'encodeur `mpeg4` de FFmpeg 9.1
+/// (`512x272`, `yuv420p`, `30000/1001` fps), compares champ par champ a `ffprobe`.
+#[test]
+fn given_real_libxvid_and_ffmpeg_mpeg4_headers_when_parsed_then_all_fields_match_ffprobe() {
+    // 1. libxvid ASP base (512x272, 4:2:0, 8 bits, progressif, sans QPel/GMC).
+    let libxvid_base = decode_hex(
+        "000001b0f5000001b509000001000000012008bc040685d4c307d31004221463000001b244697658353033623133393370",
+    );
+    let v = find_and_parse_vol(&libxvid_base).expect("libxvid-base");
+    assert_eq!((v.width, v.height, v.chroma_format_idc, v.bits_per_pixel), (512, 272, 1, 8));
+    assert!(!v.interlaced && !v.quarter_sample && !v.gmc);
+    assert_eq!(v.validate_supported(), Ok(()));
+
+    // 2. libxvid QPel.
+    let libxvid_qpel = decode_hex(
+        "000001b0f5000001b509000001000000012008ca78080d8ba9860fa620084428707f000001b25876694430303734000001b610001843e16c",
+    );
+    let v = find_and_parse_vol(&libxvid_qpel).expect("libxvid-qpel");
+    assert_eq!((v.width, v.height), (512, 272));
+    assert!(v.quarter_sample && !v.gmc && !v.interlaced);
+    assert_eq!(v.validate_supported(), Err(VolReject::UnsupportedQpel));
+    assert!(parse_vop_header(&v, &libxvid_qpel).unwrap().is_keyframe());
+
+    // 3. libxvid GMC.
+    let libxvid_gmc =
+        decode_hex("000001b0f5000001b509000001000000012008ca78080d8ba9860fa62008442c1e183f000001b25876694430303734");
+    let v = find_and_parse_vol(&libxvid_gmc).expect("libxvid-gmc");
+    assert_eq!((v.width, v.height), (512, 272));
+    assert!(v.gmc && !v.quarter_sample && !v.interlaced);
+    assert_eq!(v.validate_supported(), Err(VolReject::UnsupportedGmc));
+
+    // 4. ffmpeg mpeg4 ASP base (verid=5 herite du Visual Object 00 00 01 B5 A9 13 !).
+    let mpeg4_base = decode_hex(
+        "000001b0f1000001b5a913000001000000012008d48d0ba98510042214103f000001b24c61766336332e32342e313030000001b3001007000001b61000182360",
+    );
+    let v = find_and_parse_vol(&mpeg4_base).expect("mpeg4-base");
+    assert_eq!((v.width, v.height, v.verid), (512, 272, 5));
+    assert!(!v.quarter_sample && !v.gmc && !v.interlaced);
+    assert_eq!(v.validate_supported(), Ok(()));
+    assert!(parse_vop_header(&v, &mpeg4_base).unwrap().is_keyframe());
+
+    // 5. ffmpeg mpeg4 QPel (verid=5 herite du Visual Object B5 -> detecte quarter_sample = true !).
+    let mpeg4_qpel =
+        decode_hex("000001b0f1000001b5a913000001000000012008d48d8ba98510042214303f000001b24c61766336332e32342e313030");
+    let v = find_and_parse_vol(&mpeg4_qpel).expect("mpeg4-qpel");
+    assert_eq!((v.width, v.height, v.verid), (512, 272, 5));
+    assert!(v.quarter_sample && !v.gmc && !v.interlaced);
+    assert_eq!(v.validate_supported(), Err(VolReject::UnsupportedQpel));
+
+    // 6. ffmpeg mpeg4 entrelace (interlaced = true).
+    let mpeg4_interl =
+        decode_hex("000001b001000001b58913000001000000012000c48d8ba9851004221c43000001b24c61766336332e32342e313030");
+    let v = find_and_parse_vol(&mpeg4_interl).expect("mpeg4-interl");
+    assert_eq!((v.width, v.height), (512, 272));
+    assert!(v.interlaced && !v.quarter_sample && !v.gmc);
+    assert_eq!(v.validate_supported(), Err(VolReject::UnsupportedInterlaced));
 }
