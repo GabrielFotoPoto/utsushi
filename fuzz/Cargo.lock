@@ -1156,6 +1156,7 @@ version = "0.3.0-rc.1"
 name = "utsushi-store"
 version = "0.3.0-rc.1"
 dependencies = [
+ "objc2-foundation",
  "windows",
 ]
 
