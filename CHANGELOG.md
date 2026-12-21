@@ -21,6 +21,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 ### Code, tests et cadrage
 
 - Semences de fuzzing pour les messages du protocole IPC v7 : `SubtitleCues` (lot courant et lot final vide) et sonde portant les drapeaux `forced`/`hearing_impaired` des pistes (`crates/utsushi-fuzz/src/targets.rs`) ; deux commentaires obsolètes disant « contrat IPC v6 » corrigés (`crates/utsushi-ipc/src/limits.rs`, `crates/utsushi-analyze/src/subtitles/transport.rs`).
+- Sous-titres, corpus de régression et graines de fuzz (lot ST.20) : 6 graines par format (dont 6 paires `.idx`/`.sub` pour VobSub) et 50 fichiers mutés synthétiques par format dans `fuzz/seeds/{srt,webvtt,ass,tx3g,pgs,vobsub}/`, tous fictifs `ZZ-TEST-*` et sans donnée personnelle ; `crates/utsushi-analyze/tests/corpus_sous_titres.rs` vérifie l'inventaire et l'absence de données personnelles, rejoue SRT activement, et garde WebVTT, ASS, tx3g, PGS et VobSub ignorés avec le lot attendu (ST.2 à ST.6) jusqu'à la fusion de leur analyseur. Aucune dépendance, aucun fichier existant modifié hors ce journal.
 
 ## [0.3.0-rc.1] - 2026-12-20
 

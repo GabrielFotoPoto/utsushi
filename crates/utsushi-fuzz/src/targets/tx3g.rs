@@ -10,9 +10,9 @@ pub const TX3G: Target = Target { name: "tx3g", seeds: tx3g_seeds, check: tx3g_c
 
 fn tx3g_seeds() -> Vec<Vec<u8>> {
     vec![
-        include_bytes!("../../../../fuzz/seeds/tx3g/01-valid.bin").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/tx3g/02-bom-utf8.bin").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/tx3g/03-utf16le.bin").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/tx3g/st4-01-valid.bin").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/tx3g/st4-02-bom-utf8.bin").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/tx3g/st4-03-utf16le.bin").to_vec(),
         include_bytes!("../../../../fuzz/seeds/tx3g/04-windows1252.bin").to_vec(),
         include_bytes!("../../../../fuzz/seeds/tx3g/05-hostile-boxes.bin").to_vec(),
         include_bytes!("../../../../fuzz/seeds/tx3g/06-invalid-length.bin").to_vec(),
