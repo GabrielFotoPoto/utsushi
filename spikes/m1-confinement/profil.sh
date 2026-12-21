@@ -20,14 +20,24 @@ expected() {
     esac
 }
 
-holds() { # $1 role, $2 fichier de profil : 0 si tout le resultat attendu est present ; 2 si le banc est en panne
+# 0 : tout le resultat attendu est present. 1 : resultat degrade alors que le profil a bien ete applique et que
+# les controles media ont ete atteints, ou fils tombe sur un signal. 2 : banc en panne (essai qui ne s'execute
+# pas, profil refuse par Seatbelt, confinement non constate, ou controles media jamais atteints sans signal).
+holds() { # $1 role, $2 fichier de profil
     out=$("$B" essai profil "$1" "$2" 2>/dev/null) || return 2
     printf '%s\n' "$out" | grep -q '^STATUT ' || return 2
+    printf '%s\n' "$out" | grep -q '^STATUT sortie 6$' && return 2
+    if printf '%s\n' "$out" | grep -q '^PREUVE Some('; then
+        printf '%s\n' "$out" | grep -qxF 'PREUVE Some(Confined)' || return 2
+    fi
     old_ifs=$IFS
     IFS='|'
     for want in $(expected "$1"); do
         IFS=$old_ifs
-        printf '%s\n' "$out" | grep -qxF "$want" || return 1
+        if ! printf '%s\n' "$out" | grep -qxF "$want"; then
+            printf '%s\n' "$out" | grep -qE '^(MEDIA debut|STATUT signal )' && return 1
+            return 2
+        fi
     done
     IFS=$old_ifs
     return 0
@@ -66,7 +76,7 @@ narrower() { # $1 role, $2 regle retenue (motif grep), $3 regle plus etroite qui
 }
 V='/System/Library/Video/Plug-Ins'
 narrower decode "$V" '(allow file-read-data (subpath "/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle"))' "greffon AppleVideoDecoder seul"
-narrower decode "$V" '(allow file-read-data (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks"))' "Frameworks et PrivateFrameworks au lieu de Video"
+narrower decode "$V" '(allow file-read-data (subpath "/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle") (subpath "/System/Library/Video/Plug-Ins/AppleGVAHEVCDecoder.bundle"))' "greffons AppleVideoDecoder et AppleGVAHEVCDecoder seuls"
 narrower audio 'Components' '(allow file-read-data file-read-metadata (subpath "/System/Library/Components"))' "Components seul"
 narrower audio 'Components' '(allow file-read-data file-read-metadata (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks/AudioToolbox.framework"))' "Components et AudioToolbox.framework seul"
 

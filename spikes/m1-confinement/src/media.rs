@@ -260,7 +260,8 @@ fn aac_decode() -> (OSStatus, OSStatus) {
         if rc != 0 {
             return (rc, rc);
         }
-        let mut out = vec![0f32; 2048];
+        // Tampon rempli d'une valeur temoin (NaN) : un PCM fini prouve que le decodeur a bien ecrit.
+        let mut out = vec![f32::NAN; 2048];
         let mut list = AudioBufferList {
             count: 1,
             buffers: [AudioBuffer { channels: 2, size: (out.len() * 4) as u32, data: out.as_mut_ptr().cast() }],
