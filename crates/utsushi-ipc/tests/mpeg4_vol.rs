@@ -589,3 +589,92 @@ fn given_different_vol_beyond_64kib_when_validated_then_changed_detected() {
     pkt.extend_from_slice(&qpel_vol);
     assert_eq!(validate_packet_vols(&base, &pkt), Err(VolError::Changed));
 }
+
+#[test]
+fn given_b5_verid_2_in_packet_then_same_vol_in_next_packet_when_validated_then_refused() {
+    // VOL sans is_object_layer_identifier : lu avec verid=1, valide sans QPel ;
+    // lu avec verid=2, le bit suivant active QPel (ou change la structure).
+    let vol_verid1_bytes = build_vol(&VolSpec { verid: None, ..Default::default() });
+    let expected = find_and_parse_vol(&vol_verid1_bytes).expect("VOL verid=1 valide");
+    assert_eq!(expected.verid, 1);
+    assert!(!expected.quarter_sample);
+    assert_eq!(expected.validate_supported(), Ok(()));
+
+    // B5 annoncant visual_object_verid = 2 (`1 | 0010 | 001 | ...` = 0x91, 0x13).
+    let b5_verid2 = [0x00, 0x00, 0x01, 0xB5, 0x91, 0x13];
+    // Preuve du risque : meme VOL lu avec B5(verid=2) devant n'est pas le meme flux (verid=2).
+    let mut combined = b5_verid2.to_vec();
+    combined.extend_from_slice(&vol_verid1_bytes);
+    if let Ok(reinterpreted) = find_and_parse_vol(&combined) {
+        assert_eq!(reinterpreted.verid, 2);
+        assert!(!expected.same_stream_params(&reinterpreted));
+    }
+
+    // Paquet 1 contenant B5(verid=2) seul : doit etre refuse immediatement par validate_packet_vols.
+    assert_eq!(validate_packet_vols(&expected, &b5_verid2), Err(VolError::Changed));
+}
+
+#[test]
+fn given_b5_with_different_verid_after_vol_in_codec_private_when_parsed_then_refused() {
+    // B5(verid=2) place apres un VOL(verid=1) dans codec_private : refuse des l'ouverture.
+    let mut codec_private = build_vol(&VolSpec { verid: None, ..Default::default() });
+    codec_private.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0x91, 0x13]); // B5 verid=2
+    assert_eq!(find_and_parse_vol(&codec_private), Err(VolError::Changed));
+}
+
+#[test]
+fn given_repeated_identical_b5_in_packet_when_validated_then_accepted() {
+    // 1. Flux verid=1 : B5 sans identifiant (verid=1) repete -> accepte.
+    let vol_v1 = find_and_parse_vol(&build_vol(&VolSpec { verid: None, ..Default::default() })).unwrap();
+    assert_eq!(vol_v1.visual_object_verid, 1);
+    let b5_v1 = [0x00, 0x00, 0x01, 0xB5, 0x09];
+    assert_eq!(validate_packet_vols(&vol_v1, &b5_v1), Ok(()));
+
+    // 2. Flux FFmpeg mpeg4 (verid=5 herite de B5) : B5(verid=5) repete et VOL repete sans B5 -> acceptes.
+    let b5_v5 = [0x00, 0x00, 0x01, 0xB5, 0xA9, 0x13];
+    // VOL valide sans is_object_layer_identifier mais encode avec la syntaxe verid != 1 (sprite 2 bits, qpel, newpred).
+    let mut vol_v5_body = vec![0x00, 0x00, 0x01, 0x20];
+    let mut bw = BitWriter::new();
+    bw.write_bits(0, 1); // random_accessible_vol
+    bw.write_bits(0x01, 8); // video_object_type_indication
+    bw.write_bits(0, 1); // is_object_layer_identifier = 0 (herite verid=5 du B5)
+    bw.write_bits(1, 4); // aspect_ratio_info
+    bw.write_bits(0, 1); // vol_control_parameters
+    bw.write_bits(0, 2); // rectangular
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(30_000, 16); // vop_time_increment_resolution
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 1); // fixed_vop_rate
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(512, 13); // width
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(272, 13); // height
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 1); // interlaced
+    bw.write_bits(1, 1); // obmc_disable
+    bw.write_bits(0, 2); // sprite_enable (2 bits car verid=5 != 1)
+    bw.write_bits(0, 1); // not_8_bit
+    bw.write_bits(0, 1); // quant_type
+    bw.write_bits(0, 1); // quarter_sample = false (present car verid=5 != 1)
+    bw.write_bits(1, 1); // complexity_estimation_disable
+    bw.write_bits(1, 1); // resync_marker_disable
+    bw.write_bits(0, 1); // data_partitioned
+    bw.write_bits(0, 1); // newpred_enable (verid != 1)
+    bw.write_bits(0, 1); // reduced_resolution_vop_enable (verid != 1)
+    bw.write_bits(0, 1); // scalability
+    vol_v5_body.extend_from_slice(&bw.finish());
+
+    let mut codec_private_v5 = b5_v5.to_vec();
+    codec_private_v5.extend_from_slice(&vol_v5_body);
+    let vol_v5 = find_and_parse_vol(&codec_private_v5).expect("VOL heritant de B5 verid=5");
+    assert_eq!((vol_v5.verid, vol_v5.visual_object_verid), (5, 5));
+    assert_eq!(vol_v5.validate_supported(), Ok(()));
+    assert_eq!(validate_packet_vols(&vol_v5, &b5_v5), Ok(()));
+    assert_eq!(validate_packet_vols(&vol_v5, &vol_v5_body), Ok(()));
+    assert_eq!(validate_packet_vols(&vol_v5, &codec_private_v5), Ok(()));
+
+    // Un B5(verid=2) ou B5 sans identifiant (verid=1) sur ce flux verid=5 est refuse.
+    let b5_v2 = [0x00, 0x00, 0x01, 0xB5, 0x91, 0x13];
+    assert_eq!(validate_packet_vols(&vol_v5, &b5_v2), Err(VolError::Changed));
+    assert_eq!(validate_packet_vols(&vol_v5, &b5_v1), Err(VolError::Changed));
+}

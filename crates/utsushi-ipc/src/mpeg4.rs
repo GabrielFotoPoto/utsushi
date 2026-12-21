@@ -68,6 +68,8 @@ pub struct VolInfo {
     /// Valeur brute de `sprite_enable` (`0` = aucun, `1` = static sprite, `2` = GMC, `3` = reserve).
     pub sprite_enable: u8,
     pub verid: u8,
+    /// Dernier `visual_object_verid` (`00 00 01 B5`) herite a la fin de `codec_private` (`1` par defaut).
+    pub visual_object_verid: u8,
     pub vop_time_increment_resolution: u16,
     /// Octets bruts du corps du VOL jusqu'au dernier octet lu (masque aux bits consommes) :
     /// garantit que toute difference influant sur le decodage (cadence fixe, matrices, PAR, VBV,
@@ -142,9 +144,12 @@ impl VolInfo {
         Ok(())
     }
 
-    /// Compare les octets exacts consommes des deux VOL (y compris cadence fixe, matrices, VBV, PAR, verid).
+    /// Compare les octets exacts consommes des deux VOL (y compris cadence fixe, matrices, VBV, PAR,
+    /// verid et dernier `visual_object_verid` herite).
     pub fn same_stream_params(&self, other: &VolInfo) -> bool {
-        self.verid == other.verid && self.vol_bytes == other.vol_bytes
+        self.verid == other.verid
+            && self.visual_object_verid == other.visual_object_verid
+            && self.vol_bytes == other.vol_bytes
     }
 
     /// Nombre de bits de `vop_time_increment` deduit de `vop_time_increment_resolution` (ISO/IEC 14496-2 6.2.3).
@@ -267,17 +272,24 @@ fn parse_visual_object_verid(body: &[u8]) -> u8 {
     1
 }
 
+enum ScannedUnit<'a> {
+    VisualObject(u8),
+    Vol(&'a [u8], u8),
+}
+
 /// Parcourt en une seule passe lineaire O(N) tous les start codes `00 00 01 <code>` dans `data[..limit]`,
-/// en maintenant `current_verid` au fil des `B5` et en bornant chaque unite au start code suivant.
+/// en partant de `initial_verid`, en mettant a jour `current_verid` au fil des `B5` et en bornant
+/// chaque unite au start code suivant.
 /// La recherche suivante repart a `body_start - 1` pour detecter les codes qui se chevauchent
 /// (ex. `00 00 01 00 00 01 20`), avec `unit_end = (next_sc - 4).max(body_start)` pour eviter toute panique.
 fn scan_units_linear(
     data: &[u8],
     limit: usize,
-    mut on_vol: impl FnMut(&[u8], u8) -> Result<(), VolError>,
+    initial_verid: u8,
+    mut on_unit: impl FnMut(ScannedUnit<'_>) -> Result<(), VolError>,
 ) -> Result<(), VolError> {
     let bound = data.len().min(limit);
-    let mut current_verid = 1u8;
+    let mut current_verid = initial_verid;
     let mut sc_pos = find_start_code_in(data, 0, bound, |_| true);
     while let Some(body_start) = sc_pos {
         let code = data[body_start - 1];
@@ -286,8 +298,9 @@ fn scan_units_linear(
         let body = &data[body_start..unit_end];
         if code == VISUAL_OBJECT_START_CODE {
             current_verid = parse_visual_object_verid(body);
+            on_unit(ScannedUnit::VisualObject(current_verid))?;
         } else if is_vol_start_code(code) {
-            on_vol(body, current_verid)?;
+            on_unit(ScannedUnit::Vol(body, current_verid))?;
         }
         sc_pos = next_sc;
     }
@@ -297,35 +310,58 @@ fn scan_units_linear(
 /// Recherche le premier en-tete VOL (`00 00 01 20..=2F`) dans la borne `MAX_VOL_SCAN_BYTES`
 /// (meme precede de VOS `B0`, Visual Object `B5`, VO `00..=1F` ou UserData `B2`) et l'analyse.
 /// Si le bloc contient plusieurs VOL, tous doivent etre identiques (sinon `Err(VolError::Changed)`).
+/// Un `B5` place apres le VOL avec un `verid` different de celui utilise par ce VOL est refuse
+/// des l'ouverture (`Err(VolError::Changed)`).
 pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
     let mut first: Option<VolInfo> = None;
-    scan_units_linear(data, MAX_VOL_SCAN_BYTES, |body, verid| {
-        let vol = parse_vol_body(body, verid)?;
-        if let Some(ref expected) = first {
-            if !expected.same_stream_params(&vol) {
-                return Err(VolError::Changed);
+    scan_units_linear(data, MAX_VOL_SCAN_BYTES, 1, |unit| match unit {
+        ScannedUnit::VisualObject(b5_verid) => {
+            if let Some(ref mut vol) = first {
+                if b5_verid != vol.verid {
+                    return Err(VolError::Changed);
+                }
+                vol.visual_object_verid = b5_verid;
             }
-        } else {
-            first = Some(vol);
+            Ok(())
         }
-        Ok(())
+        ScannedUnit::Vol(body, inherited_verid) => {
+            let vol = parse_vol_body(body, inherited_verid)?;
+            if let Some(ref expected) = first {
+                if !expected.same_stream_params(&vol) {
+                    return Err(VolError::Changed);
+                }
+            } else {
+                first = Some(vol);
+            }
+            Ok(())
+        }
     })?;
     first.ok_or(VolError::NotFound)
 }
 
-/// Verifie tous les en-tetes VOL eventuellement repetes dans **tout** le paquet `00dc` (parcours
-/// lineaire O(N) sur l'integralite du paquet, deja borne par `MAX_VIDEO_PACKET_LEN` = 16 Mio) :
+/// Verifie tous les en-tetes `B5` et VOL eventuellement repetes dans **tout** le paquet `00dc`
+/// (parcours lineaire O(N) sur l'integralite du paquet, deja borne par `MAX_VIDEO_PACKET_LEN` = 16 Mio) :
+/// - tout `B5` dont le `verid` differe de `expected.visual_object_verid` -> `Err(VolError::Changed)` ;
+/// - un `B5` repete avec le meme `verid` -> accepte ;
 /// - aucun VOL dans le paquet -> `Ok(())` ;
 /// - un ou plusieurs VOL -> chacun doit etre syntaxiquement valide, supporte, et identique a `expected`
 ///   (sinon `Err(VolError::Changed)` ou erreur de syntaxe/rejet).
 pub fn validate_packet_vols(expected: &VolInfo, packet: &[u8]) -> Result<(), VolError> {
-    scan_units_linear(packet, packet.len(), |body, verid| {
-        let vol = parse_vol_body(body, verid)?;
-        if !expected.same_stream_params(&vol) {
-            return Err(VolError::Changed);
+    scan_units_linear(packet, packet.len(), expected.visual_object_verid, |unit| match unit {
+        ScannedUnit::VisualObject(b5_verid) => {
+            if b5_verid != expected.visual_object_verid {
+                return Err(VolError::Changed);
+            }
+            Ok(())
         }
-        vol.validate_supported().map_err(VolError::Rejected)?;
-        Ok(())
+        ScannedUnit::Vol(body, inherited_verid) => {
+            let vol = parse_vol_body(body, inherited_verid)?;
+            if !expected.same_stream_params(&vol) {
+                return Err(VolError::Changed);
+            }
+            vol.validate_supported().map_err(VolError::Rejected)?;
+            Ok(())
+        }
     })
 }
 
@@ -526,6 +562,7 @@ fn parse_vol_body(body: &[u8], inherited_verid: u8) -> Result<VolInfo, VolError>
         gmc,
         sprite_enable,
         verid,
+        visual_object_verid: inherited_verid,
         vop_time_increment_resolution,
         vol_bytes,
     })

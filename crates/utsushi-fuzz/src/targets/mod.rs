@@ -143,6 +143,16 @@ fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
         ],
         // Suite de codes de debut chevauchants sans panique.
         vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
+        // B5(verid=2) suivi d'un VOL sans is_object_layer_identifier (reinterpretation verid/QPel).
+        vec![
+            0x00, 0x00, 0x01, 0xB5, 0x91, 0x13, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44,
+            0x11, 0x14, 0x63,
+        ],
+        // VOL(verid=1) suivi d'un B5(verid=2) dans codec_private (refuse des l'ouverture).
+        vec![
+            0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01,
+            0xB5, 0x91, 0x13,
+        ],
     ]
 }
 
@@ -176,7 +186,9 @@ pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
                 return Err("VOL accepte hors bornes F.6b".to_owned());
             }
             let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
-            if utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix).is_err() {
+            if let Err(e) = utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix)
+                && e != utsushi_ipc::mpeg4::VolError::Changed
+            {
                 return Err("validate_packet_vols a echoue sur son propre VOL valide".to_owned());
             }
             let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
