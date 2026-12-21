@@ -2,10 +2,14 @@
 //! `Codec::Mpeg4Part2 = 22`, `StreamInit` acceptant uniquement `H264`, `Hevc` et `Mpeg4Part2`,
 //! et versions exactes `PROTOCOL_VERSION = 9` et `PACKET_PROTOCOL_VERSION = 2` (D11).
 
+use std::io::Cursor;
+
 use utsushi_ipc::limits::MAX_DIMENSION;
 use utsushi_ipc::packet::{
-    MAX_CODEC_PRIVATE_LEN, PACKET_MAGIC, PACKET_PROTOCOL_VERSION, PacketError, PacketKind, PacketMessage, StreamInit,
-    decode_packet_frame, encode_packet_frame,
+    MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC,
+    PACKET_PROTOCOL_VERSION, PacketError, PacketKind, PacketMessage, StreamInit, VideoPacket, decode_packet_frame,
+    encode_packet_frame, nal_length_size_from_codec_private, read_packet_message_with_scratch_budget,
+    write_packet_message,
 };
 use utsushi_ipc::{
     Codec, ColorMatrix, Container, IpcError, Message, PROTOCOL_VERSION, PixelFormat, ProbeInfo, Role, Rotation, Sar,
@@ -130,4 +134,86 @@ fn given_stream_init_mpeg4_part2_when_validated_then_accepted_with_bounds_and_vp
     let mut vp9 = sample_mpeg4_stream_init(1);
     vp9.codec = Codec::Vp9;
     assert_eq!(PacketMessage::StreamInit(vp9).validate(), Err(PacketError::InvalidField("codec")));
+}
+
+/// Branche `Some(0)` de `read_video_packet_direct` (MPEG-4 Part 2 brut avec `scratch`) :
+/// cas nominal, `data_len == 0`, `data_len > MAX_VIDEO_PACKET_LEN`, et `data_len` incoherent avec la trame.
+#[test]
+fn given_mpeg4_raw_branch_some_zero_when_read_with_scratch_then_nominal_and_bounds_enforced() {
+    let init = sample_mpeg4_stream_init(1);
+    assert_eq!(nal_length_size_from_codec_private(init.codec, &init.codec_private), Some(0));
+    assert_eq!(nal_length_size_from_codec_private(Codec::Mpeg4Part2, &[]), None);
+
+    let mut scratch = Vec::with_capacity(64);
+    let budget = || (MAX_PACKET_QUEUE_ITEMS, MAX_PACKET_QUEUE_BYTES);
+
+    // 1. Cas nominal Mpeg4Part2 (ex. N-VOP 7 octets) avec `Some(0)`.
+    let pkt = PacketMessage::VideoPacket(VideoPacket {
+        epoch: 1,
+        pts_us: 33_367,
+        dts_us: None,
+        is_keyframe: false,
+        discontinuity: false,
+        data: vec![0x00, 0x00, 0x01, 0xB6, 0x50, 0x00, 0x1F],
+    });
+    let mut wire = Vec::new();
+    write_packet_message(&mut wire, &pkt).unwrap();
+    let got = read_packet_message_with_scratch_budget(&mut Cursor::new(wire), &mut scratch, budget, Some(0))
+        .expect("lecture nominale Some(0)");
+    assert_eq!(got, Some(pkt));
+
+    // Helper : construit une trame VideoPacket brute avec `frame_len` et `data_len` choisis.
+    let raw_video_frame = |frame_len: u32, data_len: u32, payload: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&frame_len.to_le_bytes());
+        out.push(PacketKind::VideoPacket as u8);
+        out.extend_from_slice(&1u32.to_le_bytes()); // epoch
+        out.extend_from_slice(&0i64.to_le_bytes()); // pts_us
+        out.extend_from_slice(&0i64.to_le_bytes()); // dts_us
+        out.push(0u8); // flags
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    };
+
+    // 2. data_len nul (trame de 26 octets = en-tete sans charge) -> Truncated avant allocation.
+    let zero_len = raw_video_frame(1 + 25, 0, &[]);
+    assert_eq!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(zero_len), &mut scratch, budget, Some(0)),
+        Err(PacketError::Truncated)
+    );
+
+    // 3. data_len au-dessus de MAX_VIDEO_PACKET_LEN -> FrameTooLarge avant allocation.
+    let oversized_frame_len = (1 + 25 + MAX_VIDEO_PACKET_LEN + 1) as u32;
+    let mut huge = Vec::new();
+    huge.extend_from_slice(&oversized_frame_len.to_le_bytes());
+    huge.push(PacketKind::VideoPacket as u8);
+    assert!(matches!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(huge), &mut scratch, budget, Some(0)),
+        Err(PacketError::FrameTooLarge { .. })
+    ));
+
+    // 4. data_len incoherent avec la trame (data_len > expected_data_len -> Truncated ;
+    //    data_len < expected_data_len -> TrailingBytes).
+    let too_big_data_len = raw_video_frame(1 + 25 + 4, 8, &[0xAA; 4]);
+    assert_eq!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(too_big_data_len), &mut scratch, budget, Some(0)),
+        Err(PacketError::Truncated)
+    );
+    let too_small_data_len = raw_video_frame(1 + 25 + 4, 2, &[0xAA; 4]);
+    assert_eq!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(too_small_data_len), &mut scratch, budget, Some(0)),
+        Err(PacketError::TrailingBytes(PacketKind::VideoPacket))
+    );
+
+    // 5. data_len superieur au budget restant (`remaining_bytes`) -> QueueLimitExceeded avant allocation.
+    let over_budget = raw_video_frame(1 + 25 + 16, 16, &[0xAA; 16]);
+    let small_budget = || (MAX_PACKET_QUEUE_ITEMS, 8usize);
+    assert_eq!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(over_budget), &mut scratch, small_budget, Some(0)),
+        Err(PacketError::QueueLimitExceeded {
+            queued_packets: MAX_PACKET_QUEUE_ITEMS,
+            queued_bytes: MAX_PACKET_QUEUE_BYTES.saturating_add(16),
+        })
+    );
 }
