@@ -76,6 +76,151 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}ZZ-TEST ass
     assert_eq!((cues.len(), cues[0].alignment), (1, 8));
 }
 
+// ---- ST.9 : OpenSubtitles, .sup et fenêtres d'images avec le vrai fils confiné --------------------------------------
+
+use std::fs::File;
+use std::time::Instant;
+
+use utsushi_ipc::{Codec, ErrorCode, Message, Peer};
+use utsushi_process::{AppContainerProfile, Child, ChildSpec, Confinement, Event, Failure, Policies, Supervisor};
+
+fn spawn_subtitles_child() -> (Supervisor, Child) {
+    let supervisor = Supervisor::new().expect("job object");
+    let spec = ChildSpec {
+        exe: child_exe("utsushi-analyze-child"),
+        args: vec!["--subtitles".into()],
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
+    };
+    let mut child = supervisor.spawn(&spec, Peer::Subtitles, Timeouts::default()).expect("fils lancé");
+    // La poignée de main du fils précède toute ouverture.
+    wait_for(&mut child, |event| matches!(event, Event::Message(Message::Hello { .. })));
+    (supervisor, child)
+}
+
+/// Lit les événements jusqu'à celui que `until` accepte (ou une défaillance, ou 20 s) et rend tous ceux lus avant lui.
+fn wait_for(child: &mut Child, until: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(event) = child.next_event(Duration::from_millis(100)) {
+            let done = until(&event) || matches!(event, Event::Failed(_));
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    }
+    panic!("événement attendu non reçu : {seen:?}");
+}
+
+fn sup_segment(pts_ms: u64, seg_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = b"PG".to_vec();
+    out.extend_from_slice(&u32::try_from(pts_ms * 90).unwrap().to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.push(seg_type);
+    out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Un flux `.sup` synthétique de `count` sous-titres d'une image 8 x 4 (le n-ième de `2 000 n + 1 000` à `+ 2 500` ms).
+fn sup_stream(count: u64) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for n in 0..count {
+        let start = 2_000 * n + 1_000;
+        let mut pcs = Vec::new();
+        for v in [1920u16, 1080] {
+            pcs.extend_from_slice(&v.to_be_bytes());
+        }
+        pcs.push(0x10);
+        pcs.extend_from_slice(&u16::try_from(2 * n + 1).unwrap().to_be_bytes());
+        pcs.extend_from_slice(&[0x80, 0x00, 0, 1]);
+        pcs.extend_from_slice(&0u16.to_be_bytes());
+        pcs.extend_from_slice(&[0, 0x00]);
+        pcs.extend_from_slice(&100u16.to_be_bytes());
+        pcs.extend_from_slice(&100u16.to_be_bytes());
+        let mut wds = vec![1u8, 0];
+        for v in [100u16, 100, 8, 4] {
+            wds.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut rle = Vec::new();
+        for _ in 0..4 {
+            rle.extend_from_slice(&[0x00, 0x88, 1, 0x00, 0x00]);
+        }
+        let mut ods = vec![0u8, 0, 0, 0xC0];
+        let total = 4 + rle.len();
+        ods.extend_from_slice(&[(total >> 16) as u8, (total >> 8) as u8, total as u8]);
+        ods.extend_from_slice(&8u16.to_be_bytes());
+        ods.extend_from_slice(&4u16.to_be_bytes());
+        ods.extend_from_slice(&rle);
+        let pds = [0u8, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255];
+        let mut clear = Vec::new();
+        for v in [1920u16, 1080] {
+            clear.extend_from_slice(&v.to_be_bytes());
+        }
+        clear.push(0x10);
+        clear.extend_from_slice(&u16::try_from(2 * n + 2).unwrap().to_be_bytes());
+        clear.extend_from_slice(&[0x00, 0x00, 0, 0]);
+        stream.extend_from_slice(&sup_segment(start, 0x16, &pcs));
+        stream.extend_from_slice(&sup_segment(start, 0x17, &wds));
+        stream.extend_from_slice(&sup_segment(start, 0x14, &pds));
+        stream.extend_from_slice(&sup_segment(start, 0x15, &ods));
+        stream.extend_from_slice(&sup_segment(start, 0x80, &[]));
+        stream.extend_from_slice(&sup_segment(start + 1_500, 0x16, &clear));
+        stream.extend_from_slice(&sup_segment(start + 1_500, 0x80, &[]));
+    }
+    stream
+}
+
+/// ST.9 (9.2, 9.3, 9.5) : un `.sup` ouvert par `OpenSubtitles` dans le vrai fils confiné (poignée en lecture seule, fil de
+/// lecture du service sous AppContainer) : deux fenêtres reçoivent leurs images puis `SubtitleWindowDone`, et chaque
+/// message passe par l'automate du principal (`Child::next_event`), qui refuserait tout écart au contrat.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_sup_when_open_subtitles_et_deux_fenetres_then_les_images_arrivent_puis_window_done() {
+    let dir = Scratch::new("st-sup");
+    let path = dir.write("ZZ-TEST-film.sup", &sup_stream(4));
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open_subtitles(&file, 1, 0, Codec::Pgs).expect("OpenSubtitles");
+
+    child.send(Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 4_000 }).expect("fenêtre 1");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleWindowDone { .. })));
+    let images = events.iter().filter(|e| matches!(e, Event::Message(Message::SubtitleImage(_)))).count();
+    assert_eq!(images, 2, "cues de 1 000 et de 3 000 : {events:?}");
+    assert!(matches!(events.last(), Some(Event::Message(Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }))));
+
+    // Un saut : une fenêtre d'une époque supérieure est servie à son tour.
+    child.send(Message::SubtitleWindow { epoch: 2, from_ms: 6_000, to_ms: 9_000 }).expect("fenêtre 2");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleWindowDone { .. })));
+    assert!(events.iter().any(|e| matches!(e, Event::Message(Message::SubtitleImage(h)) if h.epoch == 2)));
+    assert!(matches!(events.last(), Some(Event::Message(Message::SubtitleWindowDone { epoch: 2, from_ms: 6_000 }))));
+}
+
+/// ST.9 (9.2) : un contenu inconnu, ou un `.sup` dans une session texte, reçoit `UnsupportedSubtitle` du vrai fils ; un
+/// WebVTT sans indice est lu en cues.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_open_subtitles_when_le_contenu_est_inconnu_ou_vtt_then_erreur_typee_ou_cues() {
+    let dir = Scratch::new("st-open-subtitles");
+    let inconnu = dir.write("ZZ-TEST-inconnu.srt", b"ZZ-TEST rien de connu ici\n");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open_subtitles(&File::open(&inconnu).unwrap(), 1, 0, Codec::Srt).expect("OpenSubtitles");
+    let events = wait_for(&mut child, |_| false);
+    assert!(
+        matches!(events.last(), Some(Event::Failed(Failure::Reported(ErrorCode::UnsupportedSubtitle)))),
+        "{events:?}"
+    );
+
+    let vtt = dir.write("ZZ-TEST-film.vtt", b"WEBVTT\n\n00:01.000 --> 00:02.500\nZZ-TEST vtt\n");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open_subtitles(&File::open(&vtt).unwrap(), 1, 0, Codec::Unknown).expect("OpenSubtitles");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleCues { last: true, .. })));
+    assert!(matches!(events.last(), Some(Event::Message(Message::SubtitleCues { cues, .. })) if cues.len() == 1));
+}
+
 /// CT11 : fichier qui n'est pas du SRT (ou vide, ou texte binaire) : erreur typée, jamais de plantage.
 #[test]
 #[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]

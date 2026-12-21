@@ -113,7 +113,12 @@ fn rle_solid(width: u16, height: u16, color: u8) -> Vec<u8> {
     let mut out = Vec::new();
     for _ in 0..height {
         out.push(0x00);
-        out.push(0x80 | u8::try_from(width).unwrap());
+        if width <= 63 {
+            out.push(0x80 | u8::try_from(width).unwrap());
+        } else {
+            out.push(0xC0 | u8::try_from(width >> 8).unwrap());
+            out.push(u8::try_from(width & 0xFF).unwrap());
+        }
         out.push(color);
         out.extend_from_slice(&[0x00, 0x00]);
     }
@@ -122,31 +127,36 @@ fn rle_solid(width: u16, height: u16, color: u8) -> Vec<u8> {
 
 /// Un flux `.sup` de `count` sous-titres d'une image 8 x 4, le n-ième de `2 000 * n + 1 000` à `2 000 * n + 2 500` ms.
 fn sup_stream(count: u64) -> Vec<u8> {
+    sup_stream_sized(count, 8, 4)
+}
+
+/// Comme [`sup_stream`] avec des images de `width` x `height` pixels.
+fn sup_stream_sized(count: u64, width: u16, height: u16) -> Vec<u8> {
     let mut stream = Vec::new();
     for n in 0..count {
         let start = 2_000 * n + 1_000;
         let wds = {
             let mut w = vec![1u8, 0];
-            for v in [100u16, 900, 8, 4] {
+            for v in [100u16, 100, width, height] {
                 w.extend_from_slice(&v.to_be_bytes());
             }
             w
         };
-        let rle = rle_solid(8, 4, 1);
+        let rle = rle_solid(width, height, 1);
         let mut ods = Vec::new();
         ods.extend_from_slice(&0u16.to_be_bytes());
         ods.push(0);
         ods.push(0xC0);
         let total = 4 + rle.len();
         ods.extend_from_slice(&[(total >> 16) as u8, (total >> 8) as u8, total as u8]);
-        ods.extend_from_slice(&8u16.to_be_bytes());
-        ods.extend_from_slice(&4u16.to_be_bytes());
+        ods.extend_from_slice(&width.to_be_bytes());
+        ods.extend_from_slice(&height.to_be_bytes());
         ods.extend_from_slice(&rle);
         let pds = [0u8, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255];
         stream.extend_from_slice(&sup_segment(
             start,
             0x16,
-            &pcs((1920, 1080), 2 * n as u16 + 1, 0x80, Some((100, 900))),
+            &pcs((1920, 1080), 2 * n as u16 + 1, 0x80, Some((100, 100))),
         ));
         stream.extend_from_slice(&sup_segment(start, 0x17, &wds));
         stream.extend_from_slice(&sup_segment(start, 0x14, &pds));
@@ -259,7 +269,7 @@ fn given_oversized_or_unreadable_files_when_opened_then_typed_errors_and_bounded
     let mut output = Vec::new();
     let result = serve_subtitles(&mut input.as_slice(), &mut output, |_| Ok(Endless));
     assert!(result.is_ok());
-    assert_eq!(sent(&output)[1], Message::Error { code: ErrorCode::LimitExceeded });
+    assert_eq!(sent(&output)[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
 
     let input = frames(&[hello(), open_subtitles(Codec::Srt, 0)]);
     let mut output = Vec::new();
@@ -306,7 +316,7 @@ fn given_a_pgs_file_when_a_window_arrives_then_images_in_chunks_then_window_done
         panic!("une image attendue")
     };
     assert_eq!((header.start_ms, header.end_ms), (1_000, 2_500));
-    assert_eq!((header.x, header.y, header.width, header.height), (100, 900, 8, 4));
+    assert_eq!((header.x, header.y, header.width, header.height), (100, 100, 8, 4));
     assert_eq!((header.canvas_width, header.canvas_height), (1920, 1080));
     assert_eq!(header.data_len, 2 * 4 + 8 * 4);
     principal_accepts(&open, &windows, &replies);
@@ -359,90 +369,117 @@ fn given_more_images_than_the_limits_when_selected_then_the_window_stays_accepta
     assert_eq!(select_window_images(&line, 1_999, 5_000).len(), 1);
 }
 
-/// 9.3 GIVEN une fenêtre en cours WHEN une fenêtre d'époque supérieure arrive THEN le travail en cours est abandonné
-/// (aucun `SubtitleWindowDone` de l'ancienne époque) et la nouvelle fenêtre est servie.
-#[test]
-fn given_a_window_in_progress_when_a_higher_epoch_window_arrives_then_the_old_work_is_cancelled() {
-    /// Un tube d'octets alimenté depuis le test : la lecture bloque tant qu'il reste un émetteur.
-    struct ChannelRead {
-        pending: Cursor<Vec<u8>>,
-        rx: Receiver<Vec<u8>>,
-        consumed: Sender<()>,
-    }
-    impl Read for ChannelRead {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            loop {
-                let n = self.pending.read(buf)?;
-                if n > 0 {
-                    return Ok(n);
-                }
-                match self.rx.recv() {
-                    Ok(bytes) => {
-                        self.pending = Cursor::new(bytes);
-                        let _ = self.consumed.send(());
-                    }
-                    Err(_) => return Ok(0),
-                }
-            }
-        }
-    }
-    /// Sortie qui, à la première image écrite, fait « arriver » la fenêtre d'époque 2 : l'annulation est déterministe.
-    struct Trigger {
-        out: Vec<u8>,
-        tx: Option<Sender<Vec<u8>>>,
-        consumed: Receiver<()>,
-        frame: Vec<u8>,
-        armed: bool,
-    }
-    impl io::Write for Trigger {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.out.extend_from_slice(buf);
-            if self.armed {
-                let mut reader = self.out.as_slice();
-                let mut image_seen = false;
-                while let Ok(Some(message)) = read_message(&mut reader) {
-                    image_seen |= message.kind() == Kind::SubtitleImage;
-                }
-                if image_seen {
-                    self.armed = false;
-                    if let Some(tx) = self.tx.take() {
-                        tx.send(std::mem::take(&mut self.frame)).unwrap();
-                        // Attend que le fil de lecture du fils ait pris la fenêtre, puis lui laisse le temps de la remettre.
-                        self.consumed.recv_timeout(std::time::Duration::from_secs(5)).expect("fenêtre lue");
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                }
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
+/// Un tube d'octets alimenté depuis le test : la lecture bloque tant qu'il reste un émetteur.
+struct ChannelRead {
+    pending: Cursor<Vec<u8>>,
+    rx: Receiver<Vec<u8>>,
+    consumed: Sender<()>,
+}
 
+impl Read for ChannelRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.pending.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(bytes) => {
+                    self.pending = Cursor::new(bytes);
+                    let _ = self.consumed.send(());
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// Sortie qui, dès qu'un message de la sorte `on` est écrit, fait « arriver » la fenêtre d'époque 2 : l'annulation est
+/// déterministe (elle attend que le fil de lecture du fils ait pris la fenêtre).
+struct Trigger {
+    out: Vec<u8>,
+    on: Kind,
+    tx: Option<Sender<Vec<u8>>>,
+    consumed: Receiver<()>,
+    frame: Vec<u8>,
+}
+
+impl io::Write for Trigger {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.extend_from_slice(buf);
+        let arrived = self.tx.is_some() && sent(&self.out).iter().any(|m| m.kind() == self.on);
+        if arrived && let Some(tx) = self.tx.take() {
+            tx.send(std::mem::take(&mut self.frame)).unwrap();
+            self.consumed.recv_timeout(std::time::Duration::from_secs(5)).expect("fenêtre lue");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sert la fenêtre `[0, 100 000[` d'époque 1 ; quand un message de la sorte `on` sort, la fenêtre `[20 000, 50 000[` de
+/// l'époque 2 arrive. Rend tout ce que le fils a écrit.
+fn cancelled_after(on: Kind, file: Vec<u8>) -> Vec<Message> {
     let (tx, rx) = channel();
     let (consumed_tx, consumed_rx) = channel();
     let first = frames(&[hello(), open_subtitles(Codec::Pgs, 0), window(1, 0, 100_000)]);
     let input = ChannelRead { pending: Cursor::new(first), rx, consumed: consumed_tx };
     let mut output = Trigger {
         out: Vec::new(),
+        on,
         tx: Some(tx),
         consumed: consumed_rx,
         frame: frames(&[window(2, 20_000, 50_000)]),
-        armed: true,
     };
     let result = serve_subtitles_session(
         input,
         &mut output,
-        |_| Ok(Cursor::new(sup_stream(20))),
+        |_| Ok(Cursor::new(file)),
         |_, _| Err(ErrorCode::UnsupportedSubtitle),
     );
     assert!(result.is_ok() || matches!(result, Err(ServeError::Disconnected)), "{result:?}");
-    let replies = sent(&output.out);
-    let dones: Vec<&Message> = replies.iter().filter(|m| m.kind() == Kind::SubtitleWindowDone).collect();
-    assert_eq!(dones, [&Message::SubtitleWindowDone { epoch: 2, from_ms: 20_000 }], "{replies:?}");
+    sent(&output.out)
+}
+
+fn done_epochs(replies: &[Message]) -> Vec<(u32, i64)> {
+    replies
+        .iter()
+        .filter_map(|m| match m {
+            Message::SubtitleWindowDone { epoch, from_ms } => Some((*epoch, *from_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 9.3 GIVEN une fenêtre en cours WHEN une fenêtre d'époque supérieure arrive THEN le travail en cours est abandonné
+/// (aucun `SubtitleWindowDone` de l'ancienne époque) et la nouvelle fenêtre est servie.
+#[test]
+fn given_a_window_in_progress_when_a_higher_epoch_window_arrives_then_the_old_work_is_cancelled() {
+    let replies = cancelled_after(Kind::SubtitleImage, sup_stream(20));
+    assert_eq!(done_epochs(&replies), [(2, 20_000)], "{replies:?}");
     // Les images de l'ancienne époque déjà écrites restent possibles (le principal les jette) ; celles de l'époque 2 suivent.
     assert!(replies.iter().any(|m| matches!(m, Message::SubtitleImage(h) if h.epoch == 2)));
+}
+
+/// Revue de #259 : l'annulation joue aussi **entre les morceaux** d'une image (un 1080p a jusqu'à 274 morceaux, plus que
+/// les 64 messages périmés que le principal tolère) et juste avant `SubtitleWindowDone`.
+#[test]
+fn given_a_multi_chunk_image_when_a_higher_epoch_window_arrives_then_no_more_chunks_of_the_old_epoch_are_sent() {
+    // 200 x 200 pixels : 40 000 + 8 octets, soit 3 morceaux de 15 Kio au plus.
+    let replies = cancelled_after(Kind::SubtitleImageData, sup_stream_sized(20, 200, 200));
+    let old_chunks = replies.iter().filter(|m| matches!(m, Message::SubtitleImageData { epoch: 1, .. })).count();
+    assert_eq!(old_chunks, 1, "le premier morceau est parti, pas le deuxième : {old_chunks}");
+    assert_eq!(done_epochs(&replies), [(2, 20_000)]);
+}
+
+#[test]
+fn given_the_last_chunk_sent_when_a_higher_epoch_window_arrives_then_the_old_window_done_is_not_sent() {
+    // Une seule image d'un seul morceau dans l'ancienne fenêtre : l'arrivée est vue avant `SubtitleWindowDone`.
+    let replies = cancelled_after(Kind::SubtitleImageData, sup_stream(1));
+    assert!(!done_epochs(&replies).contains(&(1, 0)), "{replies:?}");
 }
 
 /// Hostile : une fenêtre d'époque inférieure, un message hors séquence ou une fenêtre dans une session texte sont des
@@ -510,6 +547,32 @@ fn block(start_ms: u64, duration_ms: u64, data: &[u8]) -> TrackBlock {
     TrackBlock { start_ms, duration_ms, data: data.to_vec() }
 }
 
+/// Blocs MKV d'un flux `.sup` : segments (type, longueur, charge) sans l'en-tête `.sup`, un bloc par ensemble
+/// d'affichage (jusqu'au segment de fin).
+fn sup_to_blocks(sup: &[u8]) -> Vec<TrackBlock> {
+    let mut blocks = Vec::new();
+    let mut pos = 0;
+    let mut current: Vec<u8> = Vec::new();
+    let mut pts = 0u64;
+    while pos < sup.len() {
+        let t = u32::from_be_bytes([sup[pos + 2], sup[pos + 3], sup[pos + 4], sup[pos + 5]]);
+        let ty = sup[pos + 10];
+        let len = usize::from(u16::from_be_bytes([sup[pos + 11], sup[pos + 12]]));
+        if current.is_empty() {
+            pts = u64::from(t) / 90;
+        }
+        current.push(ty);
+        current.extend_from_slice(&(len as u16).to_be_bytes());
+        current.extend_from_slice(&sup[pos + 13..pos + 13 + len]);
+        pos += 13 + len;
+        if ty == 0x80 {
+            blocks.push(block(pts, 0, &current));
+            current.clear();
+        }
+    }
+    blocks
+}
+
 /// 9.1 GIVEN OpenSubtitles avec le track_id d'une piste SRT WHEN le fils sert la session THEN des cues par lots jusqu'à
 /// `last`, minutées, assainies (BiDi retiré) et bornées.
 #[test]
@@ -558,29 +621,7 @@ fn given_ass_and_tx3g_tracks_when_served_then_style_and_block_timing_are_used() 
 /// 9.1 GIVEN une piste PGS (blocs de segments) WHEN une fenêtre arrive THEN les images de l'intervalle.
 #[test]
 fn given_a_pgs_track_when_a_window_arrives_then_its_images_are_served() {
-    // Blocs MKV : segments (type, longueur, charge) sans l'en-tête `.sup`, un bloc par ensemble d'affichage.
-    let sup = sup_stream(2);
-    let mut blocks = Vec::new();
-    let mut pos = 0;
-    let mut current: Vec<u8> = Vec::new();
-    let mut pts = 0u64;
-    while pos < sup.len() {
-        let t = u32::from_be_bytes([sup[pos + 2], sup[pos + 3], sup[pos + 4], sup[pos + 5]]);
-        let ty = sup[pos + 10];
-        let len = usize::from(u16::from_be_bytes([sup[pos + 11], sup[pos + 12]]));
-        if current.is_empty() {
-            pts = u64::from(t) / 90;
-        }
-        current.push(ty);
-        current.extend_from_slice(&(len as u16).to_be_bytes());
-        current.extend_from_slice(&sup[pos + 13..pos + 13 + len]);
-        pos += 13 + len;
-        if ty == 0x80 {
-            blocks.push(block(pts, 0, &current));
-            current.clear();
-        }
-    }
-    let track = TrackData { codec: Codec::Pgs, codec_private: Vec::new(), blocks };
+    let track = TrackData { codec: Codec::Pgs, codec_private: Vec::new(), blocks: sup_to_blocks(&sup_stream(2)) };
     let replies = serve_track(Codec::Pgs, 5, Ok(track), &[window(1, 0, 30_000)]);
     assert_eq!(replies.iter().filter(|m| m.kind() == Kind::SubtitleImage).count(), 2, "{replies:?}");
     assert_eq!(replies.last(), Some(&Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }));
@@ -593,7 +634,7 @@ fn given_an_unreadable_or_mismatched_track_when_served_then_typed_error() {
     let replies = serve_track(Codec::Srt, 9, Err(ErrorCode::UnsupportedSubtitle), &[]);
     assert_eq!(replies[1], Message::Error { code: ErrorCode::UnsupportedSubtitle });
     let replies = serve_track(Codec::Srt, 9, Err(ErrorCode::LimitExceeded), &[]);
-    assert_eq!(replies[1], Message::Error { code: ErrorCode::LimitExceeded });
+    assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
     // Une piste PGS demandée dans une session texte.
     let pgs = TrackData { codec: Codec::Pgs, codec_private: Vec::new(), blocks: Vec::new() };
     let replies = serve_track(Codec::Srt, 9, Ok(pgs), &[]);
@@ -621,4 +662,107 @@ fn given_open_subtitles_when_the_file_is_opened_then_only_the_received_handle_va
     let mut buffer = Vec::new();
     write_message(&mut buffer, &Message::Hello { role: Role::Analyze }).unwrap();
     assert_eq!(&output[..buffer.len()], &buffer[..]);
+}
+
+// ---- Revue de #259 : plafonds cumulés des pistes de conteneur --------------------------------------------------------
+
+/// Budget des octets vivants : 40 ensembles d'affichage de 1 000 x 500 pixels (500 Kio chacun) ne font pas retenir plus
+/// de 32 Mio (plus un `drain_cues` qui remettrait le compteur à zéro n'est appelé en cours de route).
+#[test]
+fn given_a_hostile_pgs_track_when_decoded_then_the_live_byte_budget_holds() {
+    use utsushi_analyze::subtitles::dispatch::{TrackCues, track_cues};
+    use utsushi_analyze::subtitles::pgs::MAX_LIVE_INDEXED_BYTES;
+    let track = TrackData {
+        codec: Codec::Pgs,
+        codec_private: Vec::new(),
+        blocks: sup_to_blocks(&sup_stream_sized(150, 1_000, 500)),
+    };
+    let TrackCues::Images(cues) = track_cues(&track).expect("piste lue") else { panic!("des images") };
+    let kept: usize = cues.iter().flat_map(|c| &c.images).map(|i| i.pixels.len() + i.palette.len() * 4).sum();
+    assert!(kept <= MAX_LIVE_INDEXED_BYTES, "{kept} octets gardés");
+    assert!(!cues.is_empty());
+    assert!(cues.len() < 150, "le surplus est écarté ({} cues gardées)", cues.len());
+}
+
+/// Les compteurs de balises et de blocs valent pour toute la piste, pas pour un bloc : 3 000 blocs de 50 balises passent
+/// chacun sous le plafond d'un bloc, mais pas celui de la piste ; 20 001 événements ASS dépassent `MAX_EVENTS`.
+#[test]
+fn given_a_text_track_over_the_global_caps_when_served_then_a_typed_too_large_error() {
+    let mut body = String::new();
+    for _ in 0..50 {
+        body.push_str("<b>x</b>");
+    }
+    let blocks: Vec<TrackBlock> = (0..3_000u64).map(|n| block(n * 1_000, 500, body.as_bytes())).collect();
+    let track = TrackData { codec: Codec::Srt, codec_private: Vec::new(), blocks };
+    let replies = serve_track(Codec::Srt, 3, Ok(track), &[]);
+    assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
+
+    let header = b"[Script Info]\n\n[V4+ Styles]\nFormat: Name, PrimaryColour, Bold, Italic, Underline, Alignment\nStyle: Default, &H00FFFFFF, 0, 0, 0, 2\n".to_vec();
+    let blocks: Vec<TrackBlock> = (0..20_001u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
+    let track = TrackData { codec: Codec::Ass, codec_private: header.clone(), blocks };
+    let replies = serve_track(Codec::Ass, 2, Ok(track), &[]);
+    assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
+    // À la limite exacte : servi.
+    let blocks: Vec<TrackBlock> = (0..20_000u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
+    let track = TrackData { codec: Codec::Ass, codec_private: header, blocks };
+    let replies = serve_track(Codec::Ass, 2, Ok(track), &[]);
+    assert_eq!(cues_of(&replies).len(), 20_000);
+}
+
+/// Les plafonds du fil (lots, fragments, octets, cues) sont vérifiés avant l'envoi : un dépassement est une erreur typée.
+#[test]
+fn given_messages_over_the_wire_caps_when_checked_then_limit_exceeded() {
+    use utsushi_analyze::subtitles::transport::check_wire_limits;
+    use utsushi_ipc::limits::{MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_SPANS};
+    use utsushi_ipc::{SubtitleCue, SubtitleLine, SubtitleSpan};
+    let cue = |spans: usize| {
+        SubtitleCue::new(0, 1_000, vec![SubtitleLine { spans: (0..spans).map(|_| SubtitleSpan::plain("x")).collect() }])
+    };
+    let ok = vec![Message::SubtitleCues { last: true, cues: vec![cue(3)] }];
+    assert_eq!(check_wire_limits(&ok), Ok(()));
+    let batches: Vec<Message> = (0..=MAX_SUBTITLE_BATCHES)
+        .map(|n| Message::SubtitleCues { last: n == MAX_SUBTITLE_BATCHES, cues: Vec::new() })
+        .collect();
+    assert_eq!(check_wire_limits(&batches), Err(ErrorCode::LimitExceeded));
+    let per_cue = 64;
+    let cues_needed = MAX_SUBTITLE_SPANS / per_cue + 1;
+    let many_spans: Vec<Message> = (0..cues_needed / 400 + 1)
+        .map(|n| Message::SubtitleCues {
+            last: false,
+            cues: (0..400.min(cues_needed - n * 400)).map(|_| cue(per_cue)).collect(),
+        })
+        .collect();
+    assert_eq!(check_wire_limits(&many_spans), Err(ErrorCode::LimitExceeded));
+}
+
+/// Un bloc dont une ligne contient `-->` reste du texte (elle n'est plus supprimée).
+#[test]
+fn given_a_block_line_with_an_arrow_when_served_then_the_text_is_kept() {
+    let track = TrackData {
+        codec: Codec::Srt,
+        codec_private: Vec::new(),
+        blocks: vec![block(1_000, 1_000, b"ZZ-TEST a --> b"), block(3_000, 1_000, b"ZZ-TEST WEBVTT --> fin")],
+    };
+    let cues = cues_of(&serve_track(Codec::Srt, 3, Ok(track), &[]));
+    assert_eq!(cues.len(), 2, "{cues:?}");
+    assert_eq!(cues[0].lines[0].spans[0].text, "ZZ-TEST a --> b");
+}
+
+/// Revue de #259 : `detect_format` n'accepte que ce que l'analyseur accepte ensuite, et ne prend pas du HTML pour du SRT.
+#[test]
+fn given_near_miss_contents_when_detected_then_they_are_not_misclassified() {
+    // Espaces avant WEBVTT, UTF-16 : `parse_webvtt` les refuserait.
+    assert_eq!(detect_format(b"  \nWEBVTT\n\n00:01.000 --> 00:02.000\nx\n"), None);
+    let utf16: Vec<u8> =
+        [0xFF, 0xFE].into_iter().chain("WEBVTT\n\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    assert_eq!(detect_format(&utf16), None);
+    // HTML ou prose qui contient « --> » et une virgule.
+    assert_eq!(detect_format(b"<html><!-- a, b --> <body>ZZ-TEST</body></html>"), None);
+    assert_eq!(detect_format(b"ZZ-TEST, voir 1 --> 2\n"), None);
+    // Un vrai minutage SRT, avec ou sans numéro, et en UTF-16 avec BOM.
+    assert_eq!(detect_format(b"00:00:01,000 --> 00:00:02,000\nx\n"), Some(SubtitleFormat::Srt));
+    let srt16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(SRT.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    assert_eq!(detect_format(&srt16), Some(SubtitleFormat::Srt));
+    // WEBVTT collé à autre chose n'est pas du WebVTT.
+    assert_eq!(detect_format(b"WEBVTTX\n\n"), None);
 }

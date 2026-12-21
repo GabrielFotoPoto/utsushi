@@ -8,9 +8,12 @@
 //! images vivantes, 2 048 images et 32 Mio par fenêtre), puis chaque image part en un en-tête et des morceaux de 15 Kio.
 //! Le principal revalide tout.
 
-use utsushi_ipc::limits::{MAX_CUE_SPANS, MAX_IMAGE_CHUNK, MAX_LIVE_IMAGES, MAX_WINDOW_IMAGE_BYTES, MAX_WINDOW_IMAGES};
+use utsushi_ipc::limits::{
+    MAX_CUE_SPANS, MAX_IMAGE_CHUNK, MAX_LIVE_IMAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES,
+    MAX_SUBTITLE_SPANS, MAX_WINDOW_IMAGE_BYTES, MAX_WINDOW_IMAGES,
+};
 use utsushi_ipc::subtitle::pack_cues;
-use utsushi_ipc::{Message, SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan};
+use utsushi_ipc::{ErrorCode, Message, SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan};
 
 use super::cue::{Color, Cue};
 use super::image::{ImageCue, PalettedImage};
@@ -58,6 +61,28 @@ fn rgb(color: Color) -> u32 {
 
 fn signed(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// Les plafonds **globaux** d'une session de cues que le principal fait respecter en fermant la session (lots, fragments,
+/// octets de texte, cues) : contrôlés avant l'envoi pour répondre une erreur typée plutôt que de se faire couper.
+pub fn check_wire_limits(messages: &[Message]) -> Result<(), ErrorCode> {
+    let (mut cues, mut spans, mut bytes) = (0usize, 0usize, 0usize);
+    for message in messages {
+        let Message::SubtitleCues { cues: batch, .. } = message else { continue };
+        cues += batch.len();
+        for line in batch.iter().flat_map(|cue| &cue.lines) {
+            spans += line.spans.len();
+            bytes += line.spans.iter().map(|span| span.text.len()).sum::<usize>();
+        }
+    }
+    if messages.len() > MAX_SUBTITLE_BATCHES
+        || cues > MAX_SUBTITLE_CUES
+        || spans > MAX_SUBTITLE_SPANS
+        || bytes > MAX_SUBTITLE_BYTES
+    {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    Ok(())
 }
 
 /// Une image d'un sous-titre image, avec le minutage de sa cue, choisie pour une fenêtre.

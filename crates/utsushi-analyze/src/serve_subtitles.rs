@@ -28,7 +28,7 @@ use crate::subtitles::dispatch::{
 use crate::subtitles::image::ImageCue;
 use crate::subtitles::pgs::MAX_PGS_STREAM_BYTES;
 use crate::subtitles::text::MAX_TEXT_BYTES;
-use crate::subtitles::transport::{cue_messages, image_messages, select_window_images};
+use crate::subtitles::transport::{check_wire_limits, cue_messages, image_messages, select_window_images};
 
 /// Messages du principal gardés en attente entre deux lectures du service.
 const MAX_QUEUED_MESSAGES: usize = 16;
@@ -165,15 +165,29 @@ fn serve_core<R: Read>(
     if images {
         return serve_windows(input, output, request.epoch, source, tracks);
     }
-    match text_cues(source, tracks) {
-        Ok(cues) => {
-            for message in cue_messages(&cues) {
+    let prepared = text_cues(source, tracks).and_then(|cues| {
+        let messages = cue_messages(&cues);
+        check_wire_limits(&messages)?;
+        Ok(messages)
+    });
+    match prepared {
+        Ok(messages) => {
+            for message in messages {
                 send(output, &message)?;
             }
             Ok(())
         }
-        Err(ErrorCode::UnsupportedSubtitle) if request.legacy => fail(output, ErrorCode::CorruptMedia),
-        Err(code) => fail(output, code),
+        Err(code) => fail(output, report_code(code, request.legacy)),
+    }
+}
+
+/// Le code d'erreur annoncé au principal. L'ancien `Open` (T.2b) ne connaît que `CorruptMedia` et `LimitExceeded` ;
+/// `OpenSubtitles` reçoit les codes précis de la v8 : `UnsupportedSubtitle` et `SubtitleTooLarge`.
+fn report_code(code: ErrorCode, legacy: bool) -> ErrorCode {
+    match code {
+        ErrorCode::UnsupportedSubtitle if legacy => ErrorCode::CorruptMedia,
+        ErrorCode::LimitExceeded if !legacy => ErrorCode::SubtitleTooLarge,
+        other => other,
     }
 }
 
@@ -272,6 +286,14 @@ struct Windows {
 }
 
 impl Windows {
+    /// Lit ce qui est déjà arrivé et dit si une fenêtre d'une époque supérieure à `window_epoch` a pris la place.
+    fn takes_over(&mut self, input: &mut impl Incoming, window_epoch: u32) -> Result<bool, ServeError> {
+        while let Some(message) = input.poll()? {
+            self.accept(message)?;
+        }
+        Ok(self.epoch != window_epoch)
+    }
+
     /// Prend en compte un message du principal : seule une fenêtre est permise, d'une époque qui ne recule jamais ; une
     /// époque supérieure abandonne les fenêtres en attente.
     fn accept(&mut self, message: Message) -> Result<(), ServeError> {
@@ -317,26 +339,24 @@ fn serve_windows<R: Read>(
         {
             match image_cues(source, tracks) {
                 Ok(decoded) => cues = Some(decoded),
-                Err(code) => return fail(output, code),
+                Err(code) => return fail(output, report_code(code, false)),
             }
         }
         let decoded = cues.as_deref().unwrap_or_default();
         let mut abandoned = false;
-        for image in select_window_images(decoded, from_ms, to_ms) {
-            // Une fenêtre d'une époque supérieure arrivée entre deux images abandonne celle-ci : le principal a déjà
-            // oublié ses images (elles seraient jetées comme périmées).
-            while let Some(message) = input.poll()? {
-                state.accept(message)?;
-            }
-            if state.epoch != window_epoch {
-                abandoned = true;
-                break;
-            }
+        'images: for image in select_window_images(decoded, from_ms, to_ms) {
             for message in image_messages(window_epoch, &image) {
+                // Une fenêtre d'une époque supérieure arrivée entre deux messages abandonne celle-ci, même au milieu
+                // d'une image : le principal compte chaque message périmé (64 au plus avant `StaleFlood`), une image de
+                // 1080p en a jusqu'à 274.
+                if state.takes_over(input, window_epoch)? {
+                    abandoned = true;
+                    break 'images;
+                }
                 send(output, &message)?;
             }
         }
-        if !abandoned {
+        if !abandoned && !state.takes_over(input, window_epoch)? {
             send(output, &Message::SubtitleWindowDone { epoch: window_epoch, from_ms })?;
         }
     }

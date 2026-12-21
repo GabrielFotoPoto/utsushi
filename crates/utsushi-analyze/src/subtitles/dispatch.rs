@@ -7,12 +7,12 @@
 
 use utsushi_ipc::{Codec, ErrorCode};
 
-use super::ass::{AssError, parse_ass, parse_ass_header, parse_mkv_ass_block};
+use super::ass::{AssError, MAX_EVENTS, parse_ass, parse_ass_header, parse_mkv_ass_block};
 use super::cue::{Cue, MAX_CUE_DURATION_MS, MAX_CUES, MAX_TIME_MS};
 use super::image::ImageCue;
 use super::pgs::{MAX_PGS_STREAM_BYTES, PgsDecoder, PgsError, parse_pgs_sup};
 use super::srt::{SrtError, parse_srt};
-use super::text::{MAX_TEXT_BYTES, decode_text};
+use super::text::{MAX_TAGS_PER_FILE, MAX_TEXT_BYTES, decode_text};
 use super::tx3g;
 use super::webvtt::{WebVttError, parse_webvtt};
 
@@ -45,13 +45,15 @@ pub fn detect_format(bytes: &[u8]) -> Option<SubtitleFormat> {
     if is_sup_header(head) {
         return Some(SubtitleFormat::Pgs);
     }
-    let text = decode_text(head, DETECT_BYTES).ok()?;
-    let text = text.trim_start_matches('\u{FEFF}').trim_start();
-    if let Some(rest) = text.strip_prefix("WEBVTT")
-        && (rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
+    // WebVTT : exactement ce que `parse_webvtt` accepte (UTF-8, BOM optionnel, `WEBVTT` en tout premier).
+    let raw = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    if let Some(rest) = raw.strip_prefix(b"WEBVTT")
+        && (rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'\n' | b'\r'))
     {
         return Some(SubtitleFormat::WebVtt);
     }
+    let text = decode_text(head, DETECT_BYTES).ok()?;
+    let text = text.trim_start_matches('\u{FEFF}').trim_start();
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     // Un script ASS commence par sa section (des commentaires `;` peuvent la précéder).
     let first = lines.clone().find(|line| !line.starts_with(';'));
@@ -60,10 +62,25 @@ pub fn detect_format(bytes: &[u8]) -> Option<SubtitleFormat> {
     {
         return Some(SubtitleFormat::Ass);
     }
-    if lines.by_ref().take(DETECT_LINES).any(|line| line.contains("-->") && line.contains(',')) {
+    if lines.by_ref().take(DETECT_LINES).any(is_srt_timing) {
         return Some(SubtitleFormat::Srt);
     }
     None
+}
+
+/// Une ligne de minutage SRT : `HH:MM:SS,mmm --> HH:MM:SS,mmm` (jamais une ligne de HTML ou de prose qui contient `-->`).
+fn is_srt_timing(line: &str) -> bool {
+    fn clock(token: &str) -> bool {
+        let Some((hms, millis)) = token.split_once(',') else { return false };
+        let parts: Vec<&str> = hms.split(':').collect();
+        parts.len() == 3
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            && !millis.is_empty()
+            && millis.len() <= 3
+            && millis.bytes().all(|b| b.is_ascii_digit())
+    }
+    let Some((left, right)) = line.split_once("-->") else { return false };
+    clock(left.trim()) && right.split_whitespace().next().is_some_and(clock)
 }
 
 /// `PG`, puis PTS et DTS (8 octets), puis un type de segment connu.
@@ -184,31 +201,23 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
             if total > MAX_PGS_STREAM_BYTES {
                 return Err(ErrorCode::LimitExceeded);
             }
+            // Pas de `drain_cues` en cours de route : il remettrait à zéro le budget d'octets vivants (32 Mio) et laisserait
+            // une piste hostile en allouer plusieurs Gio. Le décodeur garde tout et écarte lui-même ce qui dépasse.
             let mut decoder = PgsDecoder::new();
-            let mut cues = Vec::new();
             for block in &track.blocks {
                 decoder.push_mkv_block(block.start_ms, &block.data).map_err(|e| pgs_code(&e))?;
-                cues.extend(decoder.drain_cues());
             }
-            cues.extend(decoder.finish());
-            Ok(TrackCues::Images(cues))
+            Ok(TrackCues::Images(decoder.finish()))
         }
         Codec::Srt | Codec::WebVtt => {
-            if total > MAX_TEXT_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
+            check_text_caps(track, total, MAX_CUES, b'<')?;
             Ok(TrackCues::Text(text_blocks(track)))
         }
         Codec::Ass => {
-            if total > MAX_TEXT_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
+            check_text_caps(track, total, MAX_EVENTS, b'\\')?;
             let header = parse_ass_header(&track.codec_private).map_err(|e| ass_code(&e))?;
             let mut cues = Vec::new();
             for block in &track.blocks {
-                if cues.len() >= MAX_CUES {
-                    break;
-                }
                 let Some((start, end)) = block_span(block) else { continue };
                 if let Ok(Some(cue)) = parse_mkv_ass_block(&block.data, start, end, &header) {
                     cues.push(cue);
@@ -217,9 +226,7 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
             Ok(TrackCues::Text(cues))
         }
         Codec::Tx3g => {
-            if total > MAX_TEXT_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
+            check_text_caps(track, total, MAX_CUES, 0)?;
             let cues = track
                 .blocks
                 .iter()
@@ -227,12 +234,28 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
                     let (start, end) = block_span(block)?;
                     tx3g::parse_sample(&block.data, start, end)
                 })
-                .take(MAX_CUES)
                 .collect();
             Ok(TrackCues::Text(cues))
         }
         _ => Err(ErrorCode::UnsupportedSubtitle),
     }
+}
+
+/// Plafonds **cumulés sur toute la piste**, comme ceux d'un fichier externe : les analyseurs de bloc repartent de zéro à
+/// chaque bloc, le total se contrôle donc ici. Octets de texte (8 Mio), nombre de blocs (`max_blocks` : 50 000 cues, ou
+/// 20 000 événements ASS) et nombre de balises (au plus `MAX_TAGS_PER_FILE` ; `marker` est l'octet qui ouvre une balise
+/// du format, compté largement : un octet de plus que de balises, jamais moins). Dépassement : `LimitExceeded`.
+fn check_text_caps(track: &TrackData, total: usize, max_blocks: usize, marker: u8) -> Result<(), ErrorCode> {
+    if total > MAX_TEXT_BYTES || track.blocks.len() > max_blocks {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    if marker != 0 {
+        let markers: usize = track.blocks.iter().map(|b| b.data.iter().filter(|&&byte| byte == marker).count()).sum();
+        if markers > MAX_TAGS_PER_FILE {
+            return Err(ErrorCode::LimitExceeded);
+        }
+    }
+    Ok(())
 }
 
 /// Début et fin d'un bloc, ou `None` s'il n'a pas de durée ou sort des bornes (7 jours, 1 heure).
@@ -248,14 +271,10 @@ fn text_blocks(track: &TrackData) -> Vec<Cue> {
     let vtt = track.codec == Codec::WebVtt;
     let mut cues = Vec::new();
     for block in &track.blocks {
-        if cues.len() >= MAX_CUES {
-            break;
-        }
         let Some((start, end)) = block_span(block) else { continue };
         let text = String::from_utf8_lossy(&block.data);
-        // Une ligne vide terminerait la cue : elle est retirée.
-        let body: Vec<&str> =
-            text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty() && !line.contains("-->")).collect();
+        // Une ligne vide terminerait la cue : elle est retirée (une ligne qui contient `-->` reste du texte).
+        let body: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).collect();
         if body.is_empty() {
             continue;
         }
