@@ -7,20 +7,15 @@ use std::fmt;
 pub use super::cue::{
     Alignment, Cue, CueLine, CueSpan, MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS,
 };
-use super::text::{MAX_TEXT_BYTES, normalize_newlines, sanitize_segment};
+pub use super::text::MAX_TAGS_PER_FILE;
+use super::text::{MAX_RAW_LINE_BYTES, MAX_TEXT_BYTES, MAX_TOTAL_LINES, normalize_newlines, sanitize_segment};
 
 /// Taille maximale du fichier WebVTT externe (8 Mio).
 pub const MAX_VTT_BYTES: usize = MAX_TEXT_BYTES;
 /// Profondeur maximale d'imbrication des balises.
 pub const MAX_TAG_DEPTH: usize = 16;
-/// Nombre maximal de balises analysées dans un fichier.
-pub const MAX_TAGS_PER_FILE: usize = 100_000;
 /// Nombre maximal de lignes brutes dans un bloc ignoré (`NOTE`, `STYLE`, `REGION`, en-tête).
 const MAX_SKIPPED_BLOCK_LINES: usize = 4_096;
-/// Taille maximale d'une ligne brute (128 Kio).
-const MAX_RAW_LINE_BYTES: usize = 128 * 1024;
-/// Nombre maximal total de lignes dans un fichier WebVTT.
-const MAX_TOTAL_LINES: usize = 300_000;
 
 /// Erreur typée de l'analyseur WebVTT. Aucun message ne contient d'extrait venu du fichier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +83,7 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
     if body.is_empty() {
         return Err(WebVttError::Empty);
     }
+    // La specification W3C WebVTT impose UTF-8 uniquement (BOM UTF-8 optionnel retire ; octets invalides -> U+FFFD).
     let decoded = String::from_utf8_lossy(body);
     let normalized = normalize_newlines(&decoded);
 
@@ -104,7 +100,11 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
     }
 
     let mut total_lines = 1usize;
-    // En-tête optionnel (ex. Kind:, Language:, X-TIMESTAMP-MAP) jusqu'à la première ligne vide.
+    let mut cues = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    let mut processed_blocks = 0usize;
+    // En-tête optionnel (ex. Kind:, Language:, X-TIMESTAMP-MAP) jusqu'à la première ligne vide
+    // ou la première ligne portant `-->` (pour ne pas avaler une cue collée à l'en-tête).
     let mut header_lines = 0usize;
     for line in &mut lines {
         total_lines += 1;
@@ -117,14 +117,16 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
         if line.trim_matches([' ', '\t']).is_empty() {
             break;
         }
+        if line.contains("-->") {
+            block.push(line);
+            break;
+        }
         header_lines += 1;
         if header_lines > MAX_SKIPPED_BLOCK_LINES {
             return Err(WebVttError::CueTooLarge);
         }
     }
 
-    let mut cues = Vec::new();
-    let mut block: Vec<&str> = Vec::new();
     let mut skipping_block = false;
     let mut skipped_lines = 0usize;
     let mut tag_count = 0usize;
@@ -142,12 +144,11 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
                 skipping_block = false;
                 skipped_lines = 0;
             } else if !block.is_empty() {
-                if cues.len() >= MAX_CUES {
+                processed_blocks += 1;
+                if processed_blocks > MAX_CUES {
                     return Err(WebVttError::TooManyCues);
                 }
-                if let Some(cue) = parse_block(&block, &mut tag_count)? {
-                    cues.push(cue);
-                }
+                consume_block(&block, &mut cues, &mut tag_count)?;
                 block.clear();
             }
             continue;
@@ -165,26 +166,47 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
                 skipped_lines = 1;
                 continue;
             }
-            if cues.len() >= MAX_CUES {
+            if processed_blocks >= MAX_CUES {
                 return Err(WebVttError::TooManyCues);
             }
         }
         if block.len() >= 2 + MAX_CUE_LINES {
-            return Err(WebVttError::CueTooLarge);
+            // Cue de trop de lignes : ignorée sans faire échouer le fichier entier, tout en bornant le bloc.
+            processed_blocks += 1;
+            if processed_blocks > MAX_CUES {
+                return Err(WebVttError::TooManyCues);
+            }
+            skipping_block = true;
+            skipped_lines = block.len() + 1;
+            block.clear();
+            continue;
         }
         block.push(line);
     }
 
     if !skipping_block && !block.is_empty() {
-        if cues.len() >= MAX_CUES {
+        processed_blocks += 1;
+        if processed_blocks > MAX_CUES {
             return Err(WebVttError::TooManyCues);
         }
-        if let Some(cue) = parse_block(&block, &mut tag_count)? {
-            cues.push(cue);
-        }
+        consume_block(&block, &mut cues, &mut tag_count)?;
     }
 
     Ok(cues)
+}
+
+/// Analyse un bloc cue : une cue fautive (horodatage, durée, taille de texte) est ignorée sans faire échouer
+/// le fichier, tandis que les plafonds globaux (`TooManyTags`, `TagNestingTooDeep`) restent fatals.
+fn consume_block(block: &[&str], cues: &mut Vec<Cue>, tag_count: &mut usize) -> Result<(), WebVttError> {
+    match parse_block(block, tag_count) {
+        Ok(Some(cue)) => {
+            cues.push(cue);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(err @ (WebVttError::TooManyTags | WebVttError::TagNestingTooDeep)) => Err(err),
+        Err(_) => Ok(()),
+    }
 }
 
 /// La première ligne doit commencer par `WEBVTT`, suivi de fin de ligne, espace ou tabulation (W3C WebVTT).
@@ -285,13 +307,33 @@ fn is_top_line_setting(value: &str) -> bool {
         return true;
     }
     if let Some(pct_str) = value.strip_suffix('%')
-        && !pct_str.starts_with('-')
-        && !pct_str.starts_with('+')
-        && let Ok(pct) = pct_str.parse::<f64>()
+        && let Some(pct) = parse_vtt_percentage(pct_str)
     {
-        return pct.is_finite() && (0.0..=10.0).contains(&pct);
+        return (0.0..=10.0).contains(&pct);
     }
     false
+}
+
+/// Pourcentage WebVTT strict `[0-9]+(\.[0-9]+)?` (refuse `1e1`, `+5`, `-0`, `NaN`, `.5`, `5.`).
+fn parse_vtt_percentage(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut parts = s.split('.');
+    let int_part = parts.next()?;
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(frac_part) = parts.next() {
+        if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    let val = s.parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
 }
 
 /// Analyse un horodatage WebVTT : `mm:ss.mmm` ou `hh:mm:ss.mmm` (point obligatoire).
@@ -352,8 +394,8 @@ enum StyleTag {
 
 fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, WebVttError> {
     let mut spans: Vec<CueSpan> = Vec::new();
+    let mut open_tags: Vec<String> = Vec::new();
     let mut style_stack: Vec<StyleTag> = Vec::new();
-    let mut open_depth: usize = 0;
     let bytes = line.as_bytes();
     let mut index = 0usize;
 
@@ -380,37 +422,27 @@ fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, WebVttE
                     name_part.split(|c: char| c.is_whitespace() || c == '.').next().unwrap_or("").to_ascii_lowercase();
 
                 if !closing && matches!(base_name.as_str(), "script" | "style") {
-                    let close_needle = format!("</{base_name}");
-                    let rest = &line[end + 1..];
-                    let lower_rest = rest.to_ascii_lowercase();
-                    index = match lower_rest.find(&close_needle) {
-                        Some(relative) => {
-                            let after = &rest[relative..];
-                            match after.find('>') {
-                                Some(close_end) => end + 1 + relative + close_end + 1,
-                                None => line.len(),
-                            }
-                        }
-                        None => line.len(),
-                    };
+                    index = skip_raw_tag_body(line, end + 1, &base_name, tag_count)?;
                     continue;
                 }
 
                 if closing {
-                    open_depth = open_depth.saturating_sub(1);
-                    if let Some(tag) = style_tag(&base_name)
-                        && let Some(pos) = style_stack.iter().rposition(|open| *open == tag)
-                    {
-                        style_stack.remove(pos);
+                    if let Some(open_pos) = open_tags.iter().rposition(|open| open == &base_name) {
+                        open_tags.remove(open_pos);
+                        if let Some(tag) = style_tag(&base_name)
+                            && let Some(pos) = style_stack.iter().rposition(|open| *open == tag)
+                        {
+                            style_stack.remove(pos);
+                        }
                     }
                 } else if !base_name.is_empty() {
-                    open_depth += 1;
-                    if open_depth > MAX_TAG_DEPTH {
+                    if open_tags.len() >= MAX_TAG_DEPTH || style_stack.len() >= MAX_TAG_DEPTH {
                         return Err(WebVttError::TagNestingTooDeep);
                     }
                     if let Some(tag) = style_tag(&base_name) {
                         style_stack.push(tag);
                     }
+                    open_tags.push(base_name);
                 }
                 index = end + 1;
                 continue;
@@ -431,6 +463,51 @@ fn parse_text_line(line: &str, tag_count: &mut usize) -> Result<CueLine, WebVttE
     }
 
     Ok(CueLine { spans })
+}
+
+/// Saute le corps d'une balise `<script>`/`<style>` en O(n) sans allocation, en comptant la balise fermante.
+fn skip_raw_tag_body(line: &str, start: usize, tag_name: &str, tag_count: &mut usize) -> Result<usize, WebVttError> {
+    let mut scan = start;
+    while let Some(rel_lt) = line[scan..].find('<') {
+        let lt = scan + rel_lt;
+        let Some(rel_gt) = line[lt + 1..].find('>') else {
+            return Ok(line.len());
+        };
+        let gt = lt + 1 + rel_gt;
+        let between = &line[lt + 1..gt];
+        if let Some(rel_inner_lt) = between.rfind('<') {
+            let candidate = &between[rel_inner_lt + 1..];
+            if is_matching_close_tag(candidate, tag_name) {
+                *tag_count = tag_count.saturating_add(1);
+                if *tag_count > MAX_TAGS_PER_FILE {
+                    return Err(WebVttError::TooManyTags);
+                }
+                return Ok(gt + 1);
+            }
+            scan = gt + 1;
+            continue;
+        }
+        if is_matching_close_tag(between, tag_name) {
+            *tag_count = tag_count.saturating_add(1);
+            if *tag_count > MAX_TAGS_PER_FILE {
+                return Err(WebVttError::TooManyTags);
+            }
+            return Ok(gt + 1);
+        }
+        scan = gt + 1;
+    }
+    Ok(line.len())
+}
+
+fn is_matching_close_tag(inner: &str, tag_name: &str) -> bool {
+    let Some(after_slash) = inner.trim().strip_prefix('/') else {
+        return false;
+    };
+    after_slash
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == '.')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(tag_name))
 }
 
 fn is_inline_timestamp_tag(content: &str) -> bool {

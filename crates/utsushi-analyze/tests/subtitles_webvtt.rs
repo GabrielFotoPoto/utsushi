@@ -3,7 +3,9 @@
 
 use std::time::Instant;
 
-use utsushi_analyze::subtitles::webvtt::{Alignment, MAX_CUES, MAX_VTT_BYTES, WebVttError, parse_webvtt};
+use utsushi_analyze::subtitles::webvtt::{
+    Alignment, MAX_CUES, MAX_TAGS_PER_FILE, MAX_VTT_BYTES, WebVttError, parse_webvtt,
+};
 
 /// 2.1 : en-tête WEBVTT, deux formes d'horodatage (mm:ss.mmm et hh:mm:ss.mmm), <b> <i> <u> et <v Voix>.
 #[test]
@@ -83,13 +85,12 @@ fn given_hostile_inputs_when_parsed_then_bounded_and_fast() {
     huge_cue.extend(std::iter::repeat_n(b'x', 1024 * 1024));
     assert_eq!(parse_webvtt(&huge_cue), Err(WebVttError::CueTooLarge));
 
-    // 100 000 lignes dans un fichier.
+    // 100 000 lignes dans un fichier (200 001 lignes avec les lignes vides) : accepte (0 cues).
     let mut many_lines = b"WEBVTT\n\n".to_vec();
     for _ in 0..100_000 {
         many_lines.extend_from_slice(b"NOTE x\n\n");
     }
-    // Soit accepté (0 cues) soit refusé en TooManyCues, jamais de panique ni de lenteur.
-    let _ = parse_webvtt(&many_lines);
+    assert_eq!(parse_webvtt(&many_lines), Ok(Vec::new()));
 
     // > MAX_CUES (50 001 cues) : refusé en TooManyCues.
     let mut many_cues = String::from("WEBVTT\n\n");
@@ -98,20 +99,22 @@ fn given_hostile_inputs_when_parsed_then_bounded_and_fast() {
     }
     assert_eq!(parse_webvtt(many_cues.as_bytes()), Err(WebVttError::TooManyCues));
 
-    // Minutage négatif.
-    assert_eq!(parse_webvtt(b"WEBVTT\n\n-00:01.000 --> 00:02.000\nTest\n"), Err(WebVttError::NegativeTimestamp));
+    // Cues fautives (minutage négatif, > 7 j, fin <= début, durée > 1 h, 00:61.000, un chiffre, bloc invalide) :
+    // ignorées sans faire échouer les cues valides du fichier.
+    let mixed_faulty = b"WEBVTT\n\n\
+-00:01.000 --> 00:02.000\nNegatif\n\n\
+200:00:00.000 --> 200:00:02.000\nTrop tard\n\n\
+00:05.000 --> 00:05.000\nDuree nulle\n\n\
+00:00.000 --> 01:00:01.000\nTrop long\n\n\
+00:61.000 --> 00:62.000\nSecondes 61\n\n\
+0:01.000 --> 00:02.000\nUn seul chiffre\n\n\
+bloc sans horodatage\n\n\
+00:10.000 --> 00:12.000\nZZ-TEST-valide\n";
+    let cues = parse_webvtt(mixed_faulty).expect("cues fautives ignorees");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].plain_text(), "ZZ-TEST-valide");
 
-    // Minutage au-delà de 7 jours (168 h -> 200 h).
-    assert_eq!(
-        parse_webvtt(b"WEBVTT\n\n200:00:00.000 --> 200:00:02.000\nTest\n"),
-        Err(WebVttError::TimestampOutOfRange)
-    );
-
-    // Fin <= début et durée > 1 h.
-    assert_eq!(parse_webvtt(b"WEBVTT\n\n00:05.000 --> 00:05.000\nTest\n"), Err(WebVttError::InvalidTimingOrder));
-    assert_eq!(parse_webvtt(b"WEBVTT\n\n00:00.000 --> 01:00:01.000\nTest\n"), Err(WebVttError::CueTooLong));
-
-    // 10 000 niveaux de balises imbriquées (style et non-style).
+    // 10 000 niveaux de balises imbriquées (style et non-style) et fermeture non appariée `</x>`.
     let mut nested_b = String::from("WEBVTT\n\n00:01.000 --> 00:02.000\n");
     for _ in 0..10_000 {
         nested_b.push_str("<b>");
@@ -125,6 +128,39 @@ fn given_hostile_inputs_when_parsed_then_bounded_and_fast() {
     }
     nested_v.push('x');
     assert_eq!(parse_webvtt(nested_v.as_bytes()), Err(WebVttError::TagNestingTooDeep));
+
+    // `</x>` ne doit pas dépiler `<b>` : 16 `<b>` + `</x>` + `<b>` dépasse MAX_TAG_DEPTH.
+    let mut unmatched_close = String::from("WEBVTT\n\n00:01.000 --> 00:02.000\n");
+    for _ in 0..16 {
+        unmatched_close.push_str("<b>");
+    }
+    unmatched_close.push_str("</x><b>z");
+    assert_eq!(parse_webvtt(unmatched_close.as_bytes()), Err(WebVttError::TagNestingTooDeep));
+
+    // TooManyTags : > MAX_TAGS_PER_FILE balises sur le fichier.
+    let mut many_tags = String::from("WEBVTT\n\n");
+    let per_cue = 1_000;
+    let cue_count = (MAX_TAGS_PER_FILE / (per_cue * 2)) + 2;
+    for i in 0..cue_count {
+        many_tags.push_str(&format!("00:{:02}.000 --> 00:{:02}.500\n", i % 59, i % 59));
+        for _ in 0..per_cue {
+            many_tags.push_str("<b></b>");
+        }
+        many_tags.push_str("a\n\n");
+    }
+    assert_eq!(parse_webvtt(many_tags.as_bytes()), Err(WebVttError::TooManyTags));
+
+    // B1 : 7 000 `<script></script>` sur une ligne (119 Kio < 128 Kio), coût linéaire en moins de 2 s.
+    let script_start = Instant::now();
+    let mut many_scripts = String::from("WEBVTT\n\n00:01.000 --> 00:02.000\n");
+    for _ in 0..7_000 {
+        many_scripts.push_str("<script></script>");
+    }
+    many_scripts.push_str("ZZ-TEST-ok\n");
+    let script_cues = parse_webvtt(many_scripts.as_bytes()).expect("7000 script/script lineaire");
+    assert_eq!(script_cues.len(), 1);
+    assert_eq!(script_cues[0].plain_text(), "ZZ-TEST-ok");
+    assert!(script_start.elapsed().as_secs() < 2, "script repete trop lent: {:?}", script_start.elapsed());
 
     // UTF-8 invalide dans une cue : U+FFFD, pas de panique.
     let mut bad_utf8 = b"WEBVTT\n\n00:01.000 --> 00:02.000\nZZ-TEST-".to_vec();
@@ -141,7 +177,16 @@ fn given_hostile_inputs_when_parsed_then_bounded_and_fast() {
     assert!(start.elapsed().as_secs() < 2, "analyse hostile trop lente: {:?}", start.elapsed());
 }
 
-/// 2.5 : `line:0` ou `line:5%` -> en haut (`Top`) ; toute autre valeur -> en bas (`Bottom`).
+/// Cue collée à l'en-tête sans ligne vide : ne doit pas être avalée.
+#[test]
+fn given_cue_glued_to_header_when_parsed_then_cue_is_kept() {
+    let input = b"WEBVTT\n00:01.000 --> 00:02.000\nZZ-TEST-collee\n";
+    let cues = parse_webvtt(input).expect("cue collee a l'en-tete");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].plain_text(), "ZZ-TEST-collee");
+}
+
+/// 2.5 : `line:0` ou `line:0%..=10%` -> en haut (`TopCenter`) ; toute autre valeur (dont `1e1%`, `10.1%`) -> en bas (`None`).
 #[test]
 fn given_line_settings_when_parsed_then_top_only_for_zero_or_top_percent() {
     let input = b"WEBVTT\n\n\
@@ -149,24 +194,33 @@ fn given_line_settings_when_parsed_then_top_only_for_zero_or_top_percent() {
 Haut 0\n\n\
 00:03.000 --> 00:04.000 position:50% line:5% align:center\n\
 Haut 5%\n\n\
-00:05.000 --> 00:06.000 line:50%\n\
+00:05.000 --> 00:06.000 line:10%\n\
+Haut 10%\n\n\
+00:07.000 --> 00:08.000 line:10.1%\n\
+Borne 10.1% -> bas\n\n\
+00:09.000 --> 00:10.000 line:1e1%\n\
+Notation scientifique -> bas\n\n\
+00:11.000 --> 00:12.000 line:50%\n\
 Milieu -> bas\n\n\
-00:07.000 --> 00:08.000 line:-1\n\
+00:13.000 --> 00:14.000 line:-1\n\
 Negatif -> bas\n\n\
-00:09.000 --> 00:10.000 line:2\n\
+00:15.000 --> 00:16.000 line:2\n\
 Ligne 2 -> bas\n\n\
-00:11.000 --> 00:12.000 line:auto\n\
+00:17.000 --> 00:18.000 line:auto\n\
 Auto -> bas\n";
 
     let cues = parse_webvtt(input).expect("reglages line:");
-    assert_eq!(cues.len(), 6);
+    assert_eq!(cues.len(), 9);
     assert_eq!(cues[0].alignment, Some(Alignment::TopCenter));
     assert!(cues[0].alignment.unwrap().is_top());
     assert_eq!(cues[1].alignment, Some(Alignment::TopCenter));
-    assert_eq!(cues[2].alignment, None);
+    assert_eq!(cues[2].alignment, Some(Alignment::TopCenter));
     assert_eq!(cues[3].alignment, None);
     assert_eq!(cues[4].alignment, None);
     assert_eq!(cues[5].alignment, None);
+    assert_eq!(cues[6].alignment, None);
+    assert_eq!(cues[7].alignment, None);
+    assert_eq!(cues[8].alignment, None);
 }
 
 #[test]
