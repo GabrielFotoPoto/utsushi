@@ -13,9 +13,9 @@ use objc2_media_player::{
 
 use crate::media_controls::{MediaCommand, PlaybackState, SmtcBackend, SmtcError};
 
-/// Une touche du système : ce qu'elle veut dire dépend de la lecture en cours.
+/// Une demande du système : ce qu'elle veut dire dépend de la lecture en cours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
+pub enum SystemRequest {
     Command(MediaCommand),
     /// La touche Lecture d'un clavier ou d'un casque.
     PlayPause,
@@ -27,25 +27,25 @@ pub struct NowPlaying {
 }
 
 impl NowPlaying {
-    /// `on_key` peut être appelé depuis un autre fil d'exécution.
-    pub fn new(on_key: impl Fn(Key) + Clone + Send + 'static) -> NowPlaying {
+    /// `on_request` peut être appelé depuis un autre fil d'exécution.
+    pub fn new(on_request: impl Fn(SystemRequest) + Clone + Send + 'static) -> NowPlaying {
         // SAFETY : objets partagés de MediaPlayer, toujours présents.
         let (center, remote) =
             unsafe { (MPNowPlayingInfoCenter::defaultCenter(), MPRemoteCommandCenter::sharedCommandCenter()) };
         // SAFETY : simples accesseurs. Toute autre commande du système reste sans effet (C99).
         let accepted = unsafe {
             [
-                (remote.playCommand(), Key::Command(MediaCommand::Play)),
-                (remote.pauseCommand(), Key::Command(MediaCommand::Pause)),
-                (remote.togglePlayPauseCommand(), Key::PlayPause),
-                (remote.nextTrackCommand(), Key::Command(MediaCommand::Next)),
-                (remote.previousTrackCommand(), Key::Command(MediaCommand::Previous)),
+                (remote.playCommand(), SystemRequest::Command(MediaCommand::Play)),
+                (remote.pauseCommand(), SystemRequest::Command(MediaCommand::Pause)),
+                (remote.togglePlayPauseCommand(), SystemRequest::PlayPause),
+                (remote.nextTrackCommand(), SystemRequest::Command(MediaCommand::Next)),
+                (remote.previousTrackCommand(), SystemRequest::Command(MediaCommand::Previous)),
             ]
         };
-        let listen = |(command, key): (Retained<MPRemoteCommand>, Key)| {
-            let on_key = on_key.clone();
+        let listen = |(command, request): (Retained<MPRemoteCommand>, SystemRequest)| {
+            let on_request = on_request.clone();
             let handler = RcBlock::new(move |_event| {
-                on_key(key);
+                on_request(request);
                 MPRemoteCommandHandlerStatus::Success
             });
             // SAFETY : le bloc a la signature attendue ; il est `Send` et MediaPlayer le garde jusqu'à `removeTarget:`.

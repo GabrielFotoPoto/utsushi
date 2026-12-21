@@ -546,6 +546,10 @@ impl Play {
                 SoundEvent::SingleTrack => Event::AudioTrackSingle { serial },
             });
         }
+        if sound.take_restart() {
+            // Le temps que le son revienne, l'image repart de celle qui est montrée.
+            self.pacer.reset();
+        }
     }
 
     /// L'image montrée, ou celle que le dernier saut demande.

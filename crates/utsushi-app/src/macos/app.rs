@@ -41,7 +41,7 @@ use utsushi_ui::{
 use super::documents;
 use super::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started};
 use super::menu::{Commands, ItemState, Menus};
-use super::now_playing::{Key, NowPlaying};
+use super::now_playing::{NowPlaying, SystemRequest};
 use super::osd::Overlay;
 use super::storage;
 use super::storage::{Notice, Settings, Storage};
@@ -379,8 +379,8 @@ impl App {
             playlist_opening: Cell::default(),
             playlist_auto_advance: Cell::default(),
             guard: RefCell::new(SleepGuard::new(Activity::default())),
-            now_playing: RefCell::new(SystemControls::from_backend(NowPlaying::new(|key| {
-                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_media_key(key)));
+            now_playing: RefCell::new(SystemControls::from_backend(NowPlaying::new(|request| {
+                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_system_request(request)));
             }))),
             bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
             cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
@@ -518,6 +518,7 @@ impl App {
                 data.reload_exclusions();
                 ExclusionNote::None
             });
+            app.on_exclusions_changed();
         }));
         main.on_open_data_folder(button(|app| {
             if let Some(folder) = app.storage.folder() {
@@ -1163,17 +1164,17 @@ impl App {
     }
 
     /// Une touche multimédia, d'un clavier, d'un casque ou du centre de contrôle. Refusée quand rien n'est publié.
-    pub fn on_media_key(&self, key: Key) {
+    pub fn on_system_request(&self, request: SystemRequest) {
         if self.storage.is_private() || self.file.borrow().as_ref().is_none_or(|file| file.is_excluded) {
             return;
         }
         let action = {
             let model = self.model.borrow();
             let is_playing = model.is_playing();
-            let command = match key {
-                Key::Command(command) => command,
-                Key::PlayPause if is_playing => MediaCommand::Pause,
-                Key::PlayPause => MediaCommand::Play,
+            let command = match request {
+                SystemRequest::Command(command) => command,
+                SystemRequest::PlayPause if is_playing => MediaCommand::Pause,
+                SystemRequest::PlayPause => MediaCommand::Play,
             };
             resolve_action(command, model.has_video(), is_playing, model.is_ended())
         };
@@ -1537,6 +1538,8 @@ impl App {
             self.apply_window_level();
         }
         self.storage.show(&self.main);
+        // Le mode privé et la langue valent aussi pour ce que macOS affiche.
+        self.refresh();
     }
 
     fn apply_window_level(&self) {

@@ -415,6 +415,11 @@ impl<S: OutputStream> OutputState<S> {
             return Ok(());
         }
         let Some(stream) = &self.stream else {
+            // Sur macOS, la sortie est peut-être en train de changer : la reprise suivante lancera la nouvelle.
+            if cfg!(target_os = "macos") && self.is_device_lost() {
+                self.playing = true;
+                return Ok(());
+            }
             return Err(AudioOutputError::DeviceUnavailable);
         };
         let res = OutputStream::play(stream);
@@ -1086,6 +1091,10 @@ mod tests {
         let err_held = state.check_and_recover_with(|_c, _lost| panic!("ne doit pas ouvrir")).expect_err("trop tôt");
         assert!(matches!(err_held, AudioOutputError::DeviceUnavailable) && state.is_device_lost());
         drop(still_held);
+        // Une reprise de lecture demandée entre-temps n'est pas une faute.
+        state.playing = false;
+        assert_eq!(state.play().is_ok(), cfg!(target_os = "macos"));
+        state.playing = true;
 
         // 3e tentative : périphérique revenu -> réouverture réussie, play() relancé, format mis à jour.
         let ok_plays = Arc::new(AtomicUsize::new(0));
