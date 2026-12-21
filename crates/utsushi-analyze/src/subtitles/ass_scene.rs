@@ -201,7 +201,7 @@ pub enum DrawingCommand {
     CubicTo(f32, f32, f32, f32, f32, f32),
 }
 
-/// Fragment de texte résolu dans une scène à l'instant `T`.
+/// Fragment de texte résolu dans une scène à l'instant `T` (`Debug` porte du texte issu du fichier : à ne pas journaliser).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneSpan {
     pub text: String,
@@ -258,7 +258,8 @@ impl SceneItem {
     }
 }
 
-/// Scène complète évaluée à l'instant `time_ms` pour une vidéo `video_width x video_height`.
+/// Scène complète évaluée à l'instant `time_ms` pour une vidéo `video_width x video_height`
+/// (`Debug` porte du texte issu du fichier : à ne pas journaliser).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssScene {
     pub time_ms: u64,
@@ -755,7 +756,9 @@ fn scale_coord(v: f32, factor: f32) -> f32 {
 }
 
 fn sanitize_font_name(raw: &str) -> String {
-    sanitize_segment(raw.trim()).chars().take(MAX_FONT_NAME_BYTES).collect()
+    let cleaned = sanitize_segment(raw.trim());
+    let end = cleaned.floor_char_boundary(MAX_FONT_NAME_BYTES.min(cleaned.len()));
+    cleaned[..end].to_owned()
 }
 
 #[derive(Default)]
@@ -1472,7 +1475,7 @@ fn parse_override_block(
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())
         {
-            *drawing_scale = rest.parse::<u8>().unwrap_or(1).min(8);
+            *drawing_scale = rest.parse::<u32>().unwrap_or(8).min(8) as u8;
             continue;
         }
         if let Some(rest) = tag.strip_prefix('r') {

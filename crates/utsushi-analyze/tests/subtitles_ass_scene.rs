@@ -3,10 +3,10 @@
 
 use std::time::Instant;
 
-use utsushi_analyze::subtitles::ass::Alignment;
+use utsushi_analyze::subtitles::ass::{Alignment, MAX_STYLES, MAX_TAGS_PER_FILE};
 use utsushi_analyze::subtitles::ass_scene::{
-    AssSceneScript, DrawingCommand, MAX_BLUR, MAX_EVENTS, MAX_SCALE_PERCENT, MAX_SCENE_ITEMS, MAX_TRANSFORMS_PER_EVENT,
-    Rgba, SceneError,
+    AssSceneScript, DrawingCommand, MAX_BLUR, MAX_BRACE_DEPTH, MAX_CUE_TEXT_BYTES, MAX_EVENTS, MAX_SCALE_PERCENT,
+    MAX_SCENE_ITEMS, MAX_SPANS_PER_EVENT, MAX_TRANSFORMS_PER_EVENT, Rgba, SceneError,
 };
 
 /// 16.1 : \pos, \an, marges, \fad(200,200), \t sur 1 s, \k (karaoké) et mise à l'échelle PlayRes -> vidéo.
@@ -90,11 +90,11 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Second bas\n";
     );
 }
 
-/// 16.3 : \t imbriqués à 1 000 niveaux, \p1 avec 1 million de points, \blur 10 000, \fscx 100 000,
-/// script avec > MAX_EVENTS -> plafonds 4.3 tenus, < 50 ms par événement.
+/// 16.3 : \t imbriqués à 1 000 niveaux, \p1 avec > 10 000 points, \blur 10 000, \fscx 100 000,
+/// script avec > MAX_EVENTS -> plafonds 4.3 tenus dans le budget de temps.
 #[test]
-fn given_hostile_scene_inputs_when_built_then_capped_or_typed_error_under_50ms() {
-    // 1) \t imbriqués à 1 000 niveaux -> TransformNestingTooDeep en < 50 ms.
+fn given_hostile_scene_inputs_when_built_then_capped_or_typed_error_within_budget() {
+    // 1) \t imbriqués à 1 000 niveaux -> TransformNestingTooDeep.
     let t0 = Instant::now();
     let mut nested_t = String::from("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{");
     for _ in 0..1_000 {
@@ -108,14 +108,14 @@ fn given_hostile_scene_inputs_when_built_then_capped_or_typed_error_under_50ms()
     assert_eq!(AssSceneScript::parse(nested_t.as_bytes()).unwrap_err(), SceneError::TransformNestingTooDeep);
     assert!(t0.elapsed().as_millis() < 2_000, "nested \\t trop lent: {:?}", t0.elapsed());
 
-    // 2) \p1 avec > 10 000 points (15 000 points, ou 1M refusé par LineTooLarge / TooManyDrawingPoints).
+    // 2) \p1 avec > 10 000 points sur une ligne < 128 Kio -> TooManyDrawingPoints (et non LineTooLarge).
     let t1 = Instant::now();
     let mut drawing = String::from("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l ");
-    for i in 0..15_000 {
-        drawing.push_str(&format!("{i} {i} "));
+    for _ in 0..10_005 {
+        drawing.push_str("1 1 ");
     }
-    let res = AssSceneScript::parse(drawing.as_bytes());
-    assert!(matches!(res, Err(SceneError::TooManyDrawingPoints | SceneError::LineTooLarge)), "res={res:?}");
+    assert!(drawing.len() < 128 * 1024);
+    assert_eq!(AssSceneScript::parse(drawing.as_bytes()).unwrap_err(), SceneError::TooManyDrawingPoints);
     assert!(t1.elapsed().as_millis() < 2_000, "drawing trop lent: {:?}", t1.elapsed());
 
     // 3) \blur10000 et \fscx100000 -> plafonnés à MAX_BLUR (32) et MAX_SCALE_PERCENT (1000).
@@ -302,4 +302,82 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an5}Milieu2\n",
     assert!((s_an.items[2].x - 960.0).abs() < 0.01);
     assert_eq!(s_an.items[7].alignment, Alignment::TopCenter);
     assert!((s_an.items[7].y - 30.0).abs() < 0.01);
+}
+
+/// Tests directs des plafonds restants, UTF-8 octets sur font_name, \p9999, NaN/inf, PlayResX: 0, video_width 0/MAX.
+#[test]
+fn given_remaining_limits_and_edge_cases_when_parsed_and_evaluated_then_safe_and_bounded() {
+    // 1) MAX_FONT_NAME_BYTES en octets sur frontière UTF-8 (128 caractères 4 octets -> <= 128 octets).
+    let long_emoji_font = "😀".repeat(128);
+    let font_script = format!(
+        "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default, {long_emoji_font}\n\n\
+[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ZZ-TEST\n"
+    );
+    let script = AssSceneScript::parse(font_script.as_bytes()).expect("police UTF-8 tronquee en octets");
+    let scene = script.scene_at(1_500, 1_280, 720);
+    let fname = &scene.items[0].lines[0].spans[0].style.font_name;
+    assert!(fname.len() <= 128, "font_name depasse 128 octets: {}", fname.len());
+    assert!(!fname.is_empty());
+
+    // 2) \p9999 borné à l'échelle 8 (diviseur 2^7 = 128, et non repli sur 1).
+    let p_high = b"[Script Info]\nPlayResX: 1000\nPlayResY: 500\n\n\
+[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p9999}m 0 0 l 128 0\n";
+    let script_p = AssSceneScript::parse(p_high).expect("\\p9999 borne a 8");
+    let scene_p = script_p.scene_at(1_500, 1_000, 500);
+    assert_eq!(
+        scene_p.items[0].lines[0].spans[0].drawing,
+        vec![DrawingCommand::MoveTo(0.0, 0.0), DrawingCommand::LineTo(1.0, 0.0)]
+    );
+
+    // 3) MAX_SPANS_PER_EVENT et MAX_CUE_TEXT_BYTES : événements dépassant le plafond ignorés, valide conservé.
+    let mut too_many_spans = String::from("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,");
+    for i in 0..=MAX_SPANS_PER_EVENT {
+        too_many_spans.push_str(&format!("{{\\b{}}}x", i % 2));
+    }
+    too_many_spans.push_str("\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,");
+    too_many_spans.push_str(&"a".repeat(MAX_CUE_TEXT_BYTES + 1));
+    too_many_spans.push_str("\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ZZ-TEST-ok\n");
+    let script_s = AssSceneScript::parse(too_many_spans.as_bytes()).expect("spans/texte hors bornes ignores");
+    assert_eq!(script_s.event_count(), 1);
+    assert_eq!(script_s.scene_at(1_500, 1_280, 720).items[0].plain_text(), "ZZ-TEST-ok");
+
+    // 4) MAX_BRACE_DEPTH, MAX_STYLES, MAX_TAGS_PER_FILE -> erreurs globales typées.
+    let deep_braces =
+        format!("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{}x\n", "{".repeat(MAX_BRACE_DEPTH + 1));
+    assert_eq!(AssSceneScript::parse(deep_braces.as_bytes()).unwrap_err(), SceneError::BraceNestingTooDeep);
+
+    let mut too_many_styles = String::from("[V4+ Styles]\nFormat: Name\n");
+    for i in 0..=MAX_STYLES {
+        too_many_styles.push_str(&format!("Style: S{i}\n"));
+    }
+    assert_eq!(AssSceneScript::parse(too_many_styles.as_bytes()).unwrap_err(), SceneError::TooManyStyles);
+
+    let mut too_many_tags = String::from("[Events]\n");
+    let per_ev = 1_000;
+    for _ in 0..=(MAX_TAGS_PER_FILE / per_ev) {
+        too_many_tags.push_str("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{");
+        for _ in 0..per_ev {
+            too_many_tags.push_str("\\b1");
+        }
+        too_many_tags.push_str("}a\n");
+    }
+    assert_eq!(AssSceneScript::parse(too_many_tags.as_bytes()).unwrap_err(), SceneError::TooManyTags);
+
+    // 5) NaN, inf, PlayResX: 0, PlayResY: 0, video_width 0 et u32::MAX -> toutes sorties finies et bornées.
+    let edge_num = b"[Script Info]\nPlayResX: 0\nPlayResY: 0\n\n[Events]\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(NaN,inf)\\blurNaN\\bordinf\\fscxNaN\\fscyinf\\fsNaN}ZZ-TEST\n";
+    let script_e = AssSceneScript::parse(edge_num).expect("NaN/inf/PlayRes0");
+    assert_eq!(script_e.play_res_x, 384);
+    assert_eq!(script_e.play_res_y, 288);
+    for (vw, vh) in [(0u32, 0u32), (u32::MAX, u32::MAX)] {
+        let sc = script_e.scene_at(1_500, vw, vh);
+        assert_eq!(sc.items.len(), 1);
+        let it = &sc.items[0];
+        assert!(it.x.is_finite() && it.y.is_finite() && it.opacity.is_finite());
+        let st = &it.lines[0].spans[0].style;
+        assert!(st.font_size.is_finite() && st.font_size >= 1.0);
+        assert!(st.blur.is_finite() && (0.0..=MAX_BLUR).contains(&st.blur));
+        assert!(st.scale_x.is_finite() && (0.0..=MAX_SCALE_PERCENT).contains(&st.scale_x));
+        assert!(st.scale_y.is_finite() && (0.0..=MAX_SCALE_PERCENT).contains(&st.scale_y));
+    }
 }
