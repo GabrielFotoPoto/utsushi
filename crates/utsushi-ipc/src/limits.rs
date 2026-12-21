@@ -1,8 +1,9 @@
 //! Bornes du contrat. Toute valeur reçue hors de ces bornes est refusée sans être utilisée.
 
 /// Taille maximale d'une trame, longueur de l'étiquette et de la charge comprise (hors préfixe de 4 octets).
-/// Seule la sonde (pistes et chapitres titrés) peut dépasser [`MAX_CONTROL_FRAME_LEN`] : au pire 14 492 octets
-/// (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste compris), donc 16 Kio avec de la marge.
+/// Seuls la sonde (pistes et chapitres titrés), un lot de cues et un morceau d'image de sous-titres peuvent dépasser [`MAX_CONTROL_FRAME_LEN`] : au
+/// pire 14 620 octets pour la sonde (64 pistes et 128 chapitres aux titres de 64 octets, identifiant de piste et deux
+/// drapeaux compris), donc 16 Kio avec de la marge.
 pub const MAX_FRAME_LEN: usize = 16 * 1024;
 
 /// Taille maximale d'une trame de tout message autre que la sonde. Le plus gros (`PoolInit` à 16 poignées et nom
@@ -54,3 +55,47 @@ pub const MAX_AUDIO_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
 /// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
 pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
+
+/// Bornes du transport des cues de sous-titres (contrat IPC v7, lot T.2a ; mêmes valeurs que l'analyseur SRT).
+/// Lignes de texte d'une cue.
+pub const MAX_CUE_LINES: usize = 10;
+/// Fragments de style (gras, italique, souligné) d'une cue, toutes lignes confondues.
+pub const MAX_CUE_SPANS: usize = 64;
+/// Octets de texte d'une cue, tous fragments confondus.
+pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
+/// Cues dans une seule trame : le message n'est jamais plus gros que `MAX_FRAME_LEN`, mais ce nombre est borné
+/// avant toute réservation.
+pub const MAX_CUES_PER_FRAME: usize = 512;
+/// Cues d'un même fichier de sous-titres, tous lots confondus : l'automate ferme la session au-delà.
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+/// Durée maximale d'une cue (1 heure) et position maximale d'un horodatage (7 jours), en millisecondes.
+pub const MAX_CUE_DURATION_MS: i64 = 60 * 60 * 1_000;
+pub const MAX_TIME_MS: i64 = MAX_DURATION_MS as i64;
+/// Plafonds **globaux** d'une session de sous-titres, tenus par l'automate et repris par la revalidation (défense en
+/// profondeur) : les bornes par cue ne suffisent pas, 50 000 cues pleines feraient plus de 100 Mio.
+/// Lots d'une session (un lot compte au moins une cue et tient dans 16 Kio : le légitime en fait au plus un millier).
+pub const MAX_SUBTITLE_BATCHES: usize = 2_048;
+/// Octets de texte cumulés (même borne que l'analyseur SRT, 8 Mio).
+pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
+/// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
+pub const MAX_SUBTITLE_SPANS: usize = 200_000;
+/// Bornes de l'ouverture d'une piste intégrée et des images de sous-titres (contrat IPC v8, lot ST.0).
+/// Durée d'une fenêtre de temps demandée au fils (30 s en usage ; la borne laisse de la marge, un saut en demande une).
+pub const MAX_SUBTITLE_WINDOW_MS: i64 = 120_000;
+/// Fenêtres demandées et pas encore terminées : la courante et la suivante.
+pub const MAX_OUTSTANDING_WINDOWS: usize = 2;
+/// Côté maximal d'une image de sous-titres, en pixels, et nombre de pixels (4 mégapixels).
+pub const MAX_IMAGE_SIDE: u16 = 4_096;
+pub const MAX_IMAGE_PIXELS: u32 = 4 * 1024 * 1024;
+/// Entrées de palette d'une image (RGBA, 4 octets chacune) et côté maximal du canevas de référence.
+pub const MAX_IMAGE_PALETTE: u16 = 256;
+pub const MAX_CANVAS_SIDE: u16 = 8_192;
+/// Octets de données d'un morceau d'image : 15 Kio, sous la trame de 16 Kio.
+pub const MAX_IMAGE_CHUNK: usize = 15 * 1024;
+/// Images d'une même fenêtre et octets cumulés (palette et pixels) par fenêtre ; l'automate ferme la session au-delà.
+pub const MAX_WINDOW_IMAGES: usize = 2_048;
+pub const MAX_WINDOW_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Images affichées en même temps au plus (comme `MAX_SIMULTANEOUS_CUES`) : une de plus ferme la session.
+pub const MAX_LIVE_IMAGES: usize = 16;
+/// Cues affichées en même temps au plus : une cue de plus à l'instant de son début est écartée (le rendu reste borné).
+pub const MAX_SIMULTANEOUS_CUES: usize = 16;

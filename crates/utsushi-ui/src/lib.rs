@@ -17,7 +17,10 @@ pub mod model;
 pub mod osd;
 pub mod playlist;
 pub mod power;
+pub mod properties;
 pub mod seek;
+pub mod shortcuts;
+pub mod subtitles;
 pub mod temps;
 pub mod theme;
 pub mod wheel;
@@ -26,7 +29,9 @@ pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, 
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
-pub use model::{Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status};
+pub use model::{
+    CHAPTER_PREV_THRESHOLD_US, Chapter, Effect, EndAction, MarkerError, MarkerErrorKind, Model, Screen, Status,
+};
 pub use playlist::{
     MAX_CONSECUTIVE_FAILURES, MAX_DISPLAY_NAME_CHARS, MAX_PLAYLIST_ENTRIES, PlaylistEntry, PlaylistState,
     PlaylistWindow, PlaylistWindowRow, WINDOW_HALF_SPAN, sanitize_display_name,
@@ -39,7 +44,10 @@ pub mod view {
     slint::include_modules!();
 }
 
-pub use view::{BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Texts};
+pub use view::{
+    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow,
+    PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
+};
 
 use slint::{Color, ComponentHandle};
 
@@ -112,6 +120,16 @@ pub fn apply_theme_to_osd(window: &OsdWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre du menu contextuel (lot M.0).
 pub fn apply_theme_to_menu(window: &MenuWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre flottante des raccourcis clavier.
+pub fn apply_theme_to_shortcuts(window: &ShortcutsWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre Propriétés (lot T2).
+pub fn apply_theme_to_properties(window: &PropertiesWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 

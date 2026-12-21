@@ -85,6 +85,145 @@ fn critere_2_h264_ac3_plays_video_with_sound_and_emits_no_notice() {
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
 
+/// Attend un événement de piste audio (changée ou unique) après une commande ; rend aussi le délai écoulé.
+fn wait_audio_track_event(harness: &mut Harness) -> (Event, Duration) {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for event in harness.collect(Duration::from_millis(20)) {
+            if matches!(event, Event::AudioTrack { .. } | Event::AudioTrackSingle { .. }) {
+                return (event, start.elapsed());
+            }
+        }
+    }
+    panic!("aucun événement de piste audio en 5 s");
+}
+
+/// M.1 4.1/4.2 : GIVEN trois pistes dont la 2 est illisible (Opus) WHEN piste suivante THEN la 3 joue (mono 44,1 kHz,
+/// « eng - Commentary »), un second appui revient à la 1 (« eng - Original ») ; le tout sans arrêter la vidéo.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn m1_next_audio_track_cycles_and_skips_the_unreadable_one() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-m1-trois-pistes.mkv");
+    harness.engine.send(Command::NextAudioTrack);
+    let (event, elapsed) = wait_audio_track_event(&mut harness);
+    assert!(
+        matches!(&event, Event::AudioTrack { index: 3, total: 3, label, .. } if label.0 == "eng - Commentary"),
+        "{event:?}"
+    );
+    eprintln!("bascule piste suivante : {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500), "bascule trop lente : {elapsed:?}");
+    harness.engine.send(Command::NextAudioTrack);
+    let (event, _) = wait_audio_track_event(&mut harness);
+    assert!(
+        matches!(&event, Event::AudioTrack { index: 1, total: 3, label, .. } if label.0 == "eng - Original"),
+        "{event:?}"
+    );
+    let after = harness.collect(Duration::from_millis(800));
+    assert!(!positions(&after).is_empty(), "la vidéo continue après les bascules : {after:?}");
+    assert!(failure_kind(&after).is_none(), "{after:?}");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// M.2 : GIVEN trois pistes dont une Opus WHEN le fichier s'ouvre THEN le moteur publie les pistes du menu (la 1 active,
+/// la 2 illisible avec sa raison) et, sur demande par identifiant, bascule sur la 3 puis republie.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn m2_the_engine_publishes_the_menu_tracks_and_switches_by_track_id() {
+    use utsushi_ui::menu::AudioReason;
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-m1-trois-pistes.mkv"));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    events.extend(harness.collect(Duration::from_millis(300)));
+    let entries = events
+        .iter()
+        .rev()
+        .find_map(|e| if let Event::AudioTracks { entries, .. } = e { Some(entries.clone()) } else { None })
+        .expect("pistes publiées à l'ouverture");
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries[0].active && !entries[1].active && !entries[2].active);
+    assert_eq!((entries[1].reason, entries[1].codec.as_str()), (Some(AudioReason::Codec), "Opus"));
+    assert_eq!(entries[0].label, "eng - Original");
+    // La piste illisible est ignorée ; la 3 (identifiant de conteneur 4) est choisie.
+    let readable_id = entries[2].track_id.expect("identifiant");
+    harness.engine.send(Command::SelectAudioTrack { track_id: entries[1].track_id.expect("identifiant") });
+    harness.engine.send(Command::SelectAudioTrack { track_id: readable_id });
+    let mut after = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(after.iter().any(|e| matches!(e, Event::AudioTrack { index: 3, total: 3, .. }))
+            && after.iter().any(|e| matches!(e, Event::AudioTracks { .. })))
+    {
+        after.extend(harness.collect(Duration::from_millis(50)));
+    }
+    assert!(after.iter().any(|e| matches!(e, Event::AudioTrack { index: 3, total: 3, .. })), "{after:?}");
+    after.extend(harness.collect(Duration::from_millis(300)));
+    let republished = after
+        .iter()
+        .rev()
+        .find_map(|e| if let Event::AudioTracks { entries, .. } = e { Some(entries.clone()) } else { None })
+        .expect("pistes republiées");
+    assert!(republished[2].active && !republished[0].active);
+    assert!(failure_kind(&after).is_none(), "{after:?}");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// M.1 4.3 : GIVEN une seule piste audio lisible WHEN piste suivante THEN « une seule piste », la lecture continue.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn m1_next_audio_track_with_a_single_readable_track_says_so() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-r4-opus-puis-flac.mkv");
+    harness.engine.send(Command::NextAudioTrack);
+    let (event, _) = wait_audio_track_event(&mut harness);
+    assert!(matches!(event, Event::AudioTrackSingle { .. }), "{event:?}");
+    let after = harness.collect(Duration::from_millis(500));
+    assert!(failure_kind(&after).is_none(), "{after:?}");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// R4 3.1 : GIVEN une vidéo dont la piste audio par défaut est illisible (Opus) puis une piste FLAC WHEN on l'ouvre THEN la
+/// FLAC joue (un fils audio tourne), un seul avis « autre piste » est émis et la vidéo avance.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn r4_opus_default_then_flac_plays_the_second_track_with_one_notice() {
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-r4-opus-puis-flac.mkv"));
+    let mut all = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(all.iter().any(is_started), "lecture non démarrée : {all:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !audio_notices(&all).contains(&ErrorKind::AudioTrackSkipped) {
+        all.extend(harness.collect(Duration::from_millis(100)));
+    }
+    all.extend(harness.collect(Duration::from_millis(600)));
+    assert_eq!(audio_notices(&all), [ErrorKind::AudioTrackSkipped], "un seul avis attendu : {all:?}");
+    assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
+    assert_eq!(audio_children().len(), 1, "le son joue sur la piste FLAC");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// R4 3.3 : GIVEN une vidéo dont l'unique piste audio est illisible (Opus) WHEN on l'ouvre THEN vidéo sans son, un avis
+/// « format audio non pris en charge », aucun fils audio.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn r4_opus_only_plays_video_without_sound_and_one_notice() {
+    let mut harness = Harness::new();
+    harness.open(&fixture("ZZ-TEST-r4-opus-seul.mkv"));
+    let mut all = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(all.iter().any(is_started), "lecture non démarrée : {all:?}");
+    all.extend(harness.collect(Duration::from_millis(1200)));
+    assert_eq!(audio_notices(&all), [ErrorKind::UnsupportedAudio], "{all:?}");
+    assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
+    assert!(audio_children().is_empty(), "aucun fils audio");
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
 /// Critère 3 : GIVEN une vidéo H.264+AAC en cours de lecture WHEN pause, saut, reprise et fermeture THEN
 /// le fil audio suit et à la fermeture il ne reste aucun processus orphelin.
 #[test]

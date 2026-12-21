@@ -112,6 +112,10 @@ export global Texts {
     public pure function limited(rate: int, requested: int) -> string {
         return @tr("" => "Vitesse réelle {}x ({}x demandée)", speed-number(rate), speed-number(requested));
     }
+    public pure function chapter(index: int, total: int, title: string) -> string {
+        if (title == "") { return @tr("" => "Chap. {}/{}", index, total); }
+        return @tr("" => "Chap. {}/{} : {}", index, total, title);
+    }
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "rate") { return speed(amount); }
         if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
@@ -121,7 +125,20 @@ export global Texts {
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
+        if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
+        if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
+        if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
+        if (kind == "playlist-shuffle-on") { return @tr("" => "Ordre : Aléatoire"); }
+        if (kind == "playlist-shuffle-off") { return @tr("" => "Ordre : Séquentiel"); }
         return "";
+    }
+    // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
+    public pure function audio-track(label: string, index: int, total: int) -> string {
+        return @tr("" => "Audio : {} ({}/{})", label, index, total);
+    }
+    // Piste de sous-titres choisie (lot ST.11) : `label` est un texte brut de la piste, deja assaini.
+    public pure function subtitle-track(label: string) -> string {
+        return @tr("" => "Sous-titres : {}", label);
     }
     // Message de la fenetre du lecteur quand la superposition n'a pas pu etre creee (C62) : la lecture continue.
     out property <string> osd-unavailable: @tr("" => "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement.");
@@ -166,8 +183,15 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Vidéo 10 bits non prise en charge"); }
         if (kind == "unsupported-chroma") { return @tr("" => "Chrominance vidéo non prise en charge"); }
         if (kind == "audio-stopped") { return @tr("" => "Le son s'est arrêté"); }
+        if (kind == "audio-track-skipped") { return @tr("" => "Une autre piste audio est lue"); }
         if (kind == "folder-empty") { return @tr("" => "Dossier sans fichier lisible"); }
         if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
+        if (kind == "subtitles-unreadable") { return @tr("" => "Sous-titres illisibles"); }
+        if (kind == "subtitles-network") { return @tr("" => "Sous-titres sur le réseau refusés"); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Fichier de sous-titres trop grand"); }
+        if (kind == "subtitles-invalid") { return @tr("" => "Fichier de sous-titres invalide"); }
+        if (kind == "subtitles-failed") { return @tr("" => "Sous-titres indisponibles"); }
+        if (kind == "subtitles-unsupported") { return @tr("" => "Piste de sous-titres non prise en charge"); }
         return @tr("" => "Erreur interne");
     }
 
@@ -195,8 +219,15 @@ export global Texts {
         if (kind == "unsupported-bit-depth") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre."); }
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }
+        if (kind == "audio-track-skipped") { return @tr("" => "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."); }
         if (kind == "folder-empty") { return @tr("" => "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."); }
         if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
+        if (kind == "subtitles-unreadable") { return @tr("" => "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."); }
+        if (kind == "subtitles-network") { return @tr("" => "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."); }
+        if (kind == "subtitles-invalid") { return @tr("" => "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."); }
+        if (kind == "subtitles-failed") { return @tr("" => "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."); }
+        if (kind == "subtitles-unsupported") { return @tr("" => "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");
     }
 
@@ -235,6 +266,7 @@ export global Texts {
     out property <string> pref-window: @tr("" => "Fenêtre");
     out property <string> pref-always-on-top: @tr("" => "Toujours au-dessus des autres fenêtres");
     out property <string> pref-start-fullscreen: @tr("" => "Ouvrir en plein écran au démarrage");
+    out property <string> pref-magnetic-edges: @tr("" => "Bords magnétiques");
     out property <string> start-fullscreen-hint: @tr("" => "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage.");
     out property <string> window-hint: @tr("" => "La position et la taille de la fenêtre sont retenues ; l'image s'ouvre toujours ajustée à la fenêtre. Si l'écran retenu n'existe plus, la fenêtre s'ouvre sur l'écran principal. Rien n'est enregistré en mode privé.");
     out property <string> exit-minimal: @tr("" => "Quitter la vue minimale");
@@ -308,6 +340,73 @@ export global Texts {
         return @tr("" => "Les réglages ont été réinitialisés.");
     }
 
+    // --- Sous-titres : style, apercu et langue preferee (lot ST.12) ---
+    out property <string> pref-subtitles: @tr("" => "Sous-titres");
+    out property <string> sub-preview-sample: @tr("" => "Bonjour, ceci est un aperçu de vos sous-titres.");
+    out property <string> sub-size-less: @tr("" => "Réduire la taille");
+    out property <string> sub-size-more: @tr("" => "Agrandir la taille");
+    out property <string> sub-margin-less: @tr("" => "Réduire la marge");
+    out property <string> sub-margin-more: @tr("" => "Augmenter la marge");
+    // Symboles des boutons de reglage, identiques dans les deux langues (comme check-mark).
+    out property <string> stepper-minus: "-";
+    out property <string> stepper-plus: "+";
+    out property <string> sub-preview-hint: @tr("" => "Aperçu sur une image claire (à gauche) et sombre (à droite).");
+    out property <string> sub-size: @tr("" => "Taille");
+    out property <string> sub-margin: @tr("" => "Marge");
+    out property <string> sub-text-color: @tr("" => "Couleur du texte");
+    out property <string> sub-fill: @tr("" => "Fond");
+    out property <string> sub-back-color: @tr("" => "Couleur du fond");
+    out property <string> sub-position: @tr("" => "Position");
+    out property <string> sub-respect: @tr("" => "Respecter le style du fichier");
+    out property <string> sub-respect-hint: @tr("" => "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris.");
+    out property <string> sub-size-hint: @tr("" => "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran.");
+    out property <string> sub-image-note: @tr("" => "Ne s'applique pas aux sous-titres en image.");
+    out property <string> sub-reset: @tr("" => "Réinitialiser le style");
+    out property <string> sub-color-white: @tr("" => "Blanc");
+    out property <string> sub-color-yellow: @tr("" => "Jaune");
+    out property <string> sub-color-cyan: @tr("" => "Cyan");
+    out property <string> sub-color-green: @tr("" => "Vert clair");
+    out property <string> sub-fill-none: @tr("" => "Aucun");
+    out property <string> sub-fill-translucent: @tr("" => "Semi-transparent");
+    out property <string> sub-fill-opaque: @tr("" => "Opaque");
+    out property <string> sub-back-black: @tr("" => "Noir");
+    out property <string> sub-back-navy: @tr("" => "Bleu nuit");
+    out property <string> sub-back-maroon: @tr("" => "Rouge sombre");
+    out property <string> sub-back-white: @tr("" => "Blanc");
+    out property <string> sub-position-top: @tr("" => "Haut");
+    out property <string> sub-position-bottom: @tr("" => "Bas");
+    out property <string> sub-language: @tr("" => "Langue préférée des sous-titres");
+    out property <string> sub-language-none: @tr("" => "Aucune préférence");
+    out property <string> sub-language-hint: @tr("" => "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office.");
+    // Bouton « Utiliser X par defaut » (lot ST.12 / ST.11, maquette ST.12) : `name` est le nom de la langue de la piste active.
+    public pure function sub-language-use(name: string) -> string {
+        return @tr("" => "Utiliser {} par défaut", name);
+    }
+    public pure function sub-language-active(name: string) -> string {
+        return @tr("" => "La piste active est {}.", name);
+    }
+    out property <string> sub-language-use-hint: @tr("" => "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue.");
+    out property <string> sub-language-japanese: "日本語";
+    out property <string> sub-language-german: "Deutsch";
+    out property <string> sub-language-spanish: "Español";
+    out property <string> sub-language-italian: "Italiano";
+
+    // Pourcentage d'une taille en dixiemes (50 : « 5 % », 55 : « 5,5 % ») ou d'une marge entiere.
+    public pure function sub-percent(tenths: int) -> string {
+        if (Math.mod(tenths, 10) == 0) { return @tr("" => "{} %", tenths / 10); }
+        return @tr("" => "{},{} %", Math.floor(tenths / 10), Math.mod(tenths, 10));
+    }
+
+    public pure function sub-whole-percent(value: int) -> string {
+        return @tr("" => "{} %", value);
+    }
+
+    // Rapports de contraste (en dixiemes : 57 pour 5,7) contre le pire fond possible, et leur seuil de 4,5 pour 1.
+    public pure function sub-contrast(on-white: int, on-black: int) -> string {
+        return @tr("" => "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1.", Math.floor(on-white / 10), Math.mod(on-white, 10), Math.floor(on-black / 10), Math.mod(on-black, 10));
+    }
+    out property <string> sub-contrast-low: @tr("" => "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur.");
+
     // Raison pour laquelle le fichier de preferences est illisible (code stable `fault_code`, jamais son contenu).
     public pure function fault(code: int) -> string {
         if (code == 1) { return @tr("" => "Le fichier de préférences est trop gros."); }
@@ -331,16 +430,150 @@ export global Texts {
     }
 
     // --- Menu contextuel (lot M.0) ---
+    out property <string> menu-open-subtitles: @tr("" => "Ouvrir un fichier de sous-titres...");
+    out property <string> menu-subtitles-need-video: @tr("" => "ouvrez d'abord une vidéo");
+    out property <string> menu-subtitles-external: @tr("" => "externe");
+    out property <string> dialog-subtitles: @tr("" => "Sous-titres SRT (*.srt)");
     out property <string> menu-title: @tr("" => "Menu contextuel");
     out property <string> menu-open-file: @tr("" => "Ouvrir un fichier...");
     out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
     out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
+    out property <string> menu-shortcuts: @tr("" => "Raccourcis clavier");
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
+    out property <string> menu-properties: @tr("" => "Propriétés...");
+
+    // --- Fenetre Proprietes (lot T2) ---
+    out property <string> properties-title: @tr("" => "Propriétés");
+    out property <string> properties-file: @tr("" => "Fichier");
+    out property <string> properties-size: @tr("" => "Taille");
+    out property <string> properties-container: @tr("" => "Conteneur");
+    out property <string> properties-duration: @tr("" => "Durée");
+    out property <string> properties-video: @tr("" => "Vidéo");
+    out property <string> properties-tracks: @tr("" => "Pistes");
+    out property <string> properties-track-video: @tr("" => "Vidéo");
+    out property <string> properties-track-audio: "Audio";
+    out property <string> properties-track-subtitle: @tr("" => "Sous-titres");
+    out property <string> properties-track-other: @tr("" => "Autre");
+    out property <string> properties-track-language: @tr("" => "Langue");
+    out property <string> properties-track-channels: @tr("" => "Canaux");
+    out property <string> properties-track-sample-rate: @tr("" => "Fréquence");
+    out property <string> properties-track-default: @tr("" => "par défaut");
+    out property <string> properties-chapters: @tr("" => "Chapitres");
+    out property <string> properties-copy: @tr("" => "Copier");
+    out property <string> properties-copied: @tr("" => "Copié");
+    out property <string> properties-copy-failed: @tr("" => "Copie impossible");
+
+    // --- Ecran Raccourcis clavier ---
+    out property <string> shortcuts-button: "?";
+    out property <string> shortcuts-title: @tr("" => "Raccourcis clavier");
+    out property <string> shortcuts-close: @tr("" => "Fermer (Échap)");
+
+    public pure function shortcut-group(group: string) -> string {
+        if (group == "playback") { return @tr("" => "LECTURE"); }
+        if (group == "navigation") { return @tr("" => "NAVIGATION"); }
+        if (group == "audio") { return @tr("" => "SON"); }
+        if (group == "display") { return @tr("" => "AFFICHAGE"); }
+        return @tr("" => "FICHIERS");
+    }
+
+    public pure function action-label(kind: string) -> string {
+        if (kind == "open") { return @tr("" => "Ouvrir un fichier"); }
+        if (kind == "open-folder") { return @tr("" => "Ouvrir un dossier"); }
+        if (kind == "open-subtitles") { return @tr("" => "Ouvrir un fichier de sous-titres"); }
+        if (kind == "play-pause") { return @tr("" => "Lecture / Pause"); }
+        if (kind == "back") { return @tr("" => "Reculer de 5 s"); }
+        if (kind == "forward") { return @tr("" => "Avancer de 5 s"); }
+        if (kind == "back-medium") { return @tr("" => "Reculer de 30 s"); }
+        if (kind == "forward-medium") { return @tr("" => "Avancer de 30 s"); }
+        if (kind == "back-long") { return @tr("" => "Reculer de 5 min"); }
+        if (kind == "forward-long") { return @tr("" => "Avancer de 5 min"); }
+        if (kind == "next-chapter") { return @tr("" => "Chapitre suivant"); }
+        if (kind == "previous-chapter") { return @tr("" => "Chapitre précédent"); }
+        if (kind == "start") { return @tr("" => "Aller au début"); }
+        if (kind == "end") { return @tr("" => "Aller à la fin"); }
+        if (kind == "goto-time") { return @tr("" => "Aller à un temps"); }
+        if (kind == "close-goto") { return @tr("" => "Fermer « Aller à un temps »"); }
+        if (kind == "toggle-remaining") { return @tr("" => "Basculer durée / temps restant"); }
+        if (kind == "step-frame") { return @tr("" => "Image suivante"); }
+        if (kind == "faster") { return @tr("" => "Accélérer la lecture"); }
+        if (kind == "slower") { return @tr("" => "Ralentir la lecture"); }
+        if (kind == "normal-rate") { return @tr("" => "Vitesse normale (1x)"); }
+        if (kind == "set-marker-a") { return @tr("" => "Poser le repère A"); }
+        if (kind == "set-marker-b") { return @tr("" => "Poser le repère B"); }
+        if (kind == "clear-markers") { return @tr("" => "Effacer les repères A-B"); }
+        if (kind == "toggle-file-loop") { return @tr("" => "Boucle du fichier"); }
+        if (kind == "cycle-end-action") { return @tr("" => "Changer l'action de fin"); }
+        if (kind == "open-end-choice") { return @tr("" => "Choisir l'action de fin"); }
+        if (kind == "end-choice-left") { return @tr("" => "Action de fin précédente"); }
+        if (kind == "end-choice-right") { return @tr("" => "Action de fin suivante"); }
+        if (kind == "end-choice-confirm") { return @tr("" => "Valider l'action de fin"); }
+        if (kind == "close-end-choice") { return @tr("" => "Fermer le choix de fin"); }
+        if (kind == "volume-up") { return @tr("" => "Augmenter le volume"); }
+        if (kind == "volume-down") { return @tr("" => "Diminuer le volume"); }
+        if (kind == "toggle-mute") { return @tr("" => "Couper / rétablir le son"); }
+        if (kind == "next-audio-track") { return @tr("" => "Piste audio suivante"); }
+        if (kind == "next-subtitle-track") { return @tr("" => "Piste de sous-titres suivante"); }
+        if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
+        if (kind == "exit-fullscreen") { return @tr("" => "Quitter le plein écran"); }
+        if (kind == "toggle-always-on-top") { return @tr("" => "Toujours au-dessus"); }
+        if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
+        if (kind == "exit-minimal") { return @tr("" => "Quitter la vue minimale"); }
+        if (kind == "toggle-bitrate") { return @tr("" => "Afficher le débit vidéo"); }
+        if (kind == "focus-bar") { return @tr("" => "Accéder à la barre en plein écran"); }
+        if (kind == "preferences") { return @tr("" => "Préférences"); }
+        if (kind == "close-preferences") { return @tr("" => "Fermer les préférences"); }
+        if (kind == "dismiss-error") { return @tr("" => "Fermer le message d'erreur"); }
+        if (kind == "context-menu") { return @tr("" => "Menu contextuel"); }
+        if (kind == "shortcuts") { return @tr("" => "Afficher les raccourcis clavier"); }
+        if (kind == "close-shortcuts") { return @tr("" => "Fermer les raccourcis clavier"); }
+        if (kind == "next-file") { return @tr("" => "Fichier suivant"); }
+        if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
+        if (kind == "open-location") { return @tr("" => "Ouvrir l'emplacement du fichier"); }
+        if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
+        if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
+        if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
+        if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
+        if (kind == "toggle-playlist-shuffle") { return @tr("" => "Lecture aléatoire de la liste"); }
+        if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
+        if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }
+        if (kind == "playlist-down") { return @tr("" => "Entrée suivante de la liste"); }
+        if (kind == "playlist-first") { return @tr("" => "Première entrée de la liste"); }
+        if (kind == "playlist-last") { return @tr("" => "Dernière entrée de la liste"); }
+        if (kind == "playlist-play") { return @tr("" => "Lire l'entrée sélectionnée"); }
+        return kind;
+    }
+
+    // Section Audio du menu (lot M.2) : l'entree du premier niveau et la raison d'une piste non activable.
+    out property <string> menu-audio: @tr("" => "Audio");
+    public pure function menu-track-note(reason: string, detail: string) -> string {
+        if (reason == "codec") { return detail == "" ? @tr("" => "format non pris en charge") : @tr("" => "format non pris en charge ({})", detail); }
+        if (reason == "layout") { return @tr("" => "disposition des canaux non prise en charge"); }
+        if (reason == "refused") { return @tr("" => "refusée par le décodeur"); }
+        if (reason == "rate") { return @tr("" => "fréquence non prise en charge"); }
+        return @tr("" => "piste non désignable");
+    }
+
+    // Section Sous-titres du menu (lot ST.11) : l'entree du premier niveau, « Desactives », les pastilles, la raison d'une
+    // piste non activable et le texte de la piste externe.
+    out property <string> menu-subtitles: @tr("" => "Sous-titres");
+    out property <string> menu-subtitles-off: @tr("" => "Désactivés");
+    out property <string> menu-subtitles-default: @tr("" => "Défaut");
+    out property <string> menu-subtitles-forced: @tr("" => "Forcés");
+    out property <string> menu-subtitles-sdh: @tr("" => "SDH");
+    out property <string> menu-subtitles-preferred: @tr("" => "Langue préférée");
+    public pure function menu-subtitle-note(reason: string, detail: string) -> string {
+        if (reason == "image") { return @tr("" => "sous-titre en images : pas encore pris en charge"); }
+        if (reason == "refused") { return @tr("" => "refusée à l'ouverture"); }
+        if (reason == "codec") { return @tr("" => "format non pris en charge"); }
+        return @tr("" => "piste non désignable");
+    }
 
     // --- Liste de lecture d'un dossier (S.7 video, D20) ---
     out property <string> playlist: @tr("" => "Liste");
     out property <string> playlist-title: @tr("" => "Liste de lecture");
     out property <string> playlist-close: @tr("" => "Fermer la liste de lecture");
+    out property <string> playlist-shuffle: @tr("" => "Aléatoire");
+    out property <string> playlist-shuffle-label: @tr("" => "Lecture aléatoire de la liste");
     out property <string> playlist-current: @tr("" => "En cours");
     out property <string> playlist-unreadable: @tr("" => "Illisible");
     out property <string> playlist-memory-only: @tr("" => "Rien n'est enregistré sur le disque.");
@@ -355,6 +588,10 @@ export global Texts {
 
     public pure function playlist-position(current: int, total: int) -> string {
         return @tr("" => "Entrée {} sur {}.", current, total);
+    }
+
+    public pure function playlist-shuffle-progress(pos: int, total: int) -> string {
+        return @tr("" => "Aléatoire : {} / {}", pos, total);
     }
 
     public pure function playlist-ignored(count: int) -> string {

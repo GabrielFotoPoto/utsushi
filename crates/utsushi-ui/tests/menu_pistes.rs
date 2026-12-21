@@ -1,0 +1,212 @@
+//! Tests TDD du lot M.2 (`docs/LOT-PISTES-AUDIO.md`) : la section Audio du menu contextuel, sans fenêtre.
+use utsushi_ui::menu::{AudioMenuEntry, AudioReason, ContextMenu, MenuLevel, MenuPress, MenuStep, MenuTarget};
+use utsushi_ui::{ActionId, ActionTable, Model};
+
+fn model() -> Model {
+    Model::new(ActionTable::standard().expect("table"))
+}
+
+fn entry(track_id: u32, label: &str, active: bool) -> AudioMenuEntry {
+    AudioMenuEntry { track_id: Some(track_id), label: label.to_owned(), active, reason: None, codec: String::new() }
+}
+
+fn unreadable(track_id: u32, label: &str, reason: AudioReason, codec: &str) -> AudioMenuEntry {
+    AudioMenuEntry {
+        track_id: Some(track_id),
+        label: label.to_owned(),
+        active: false,
+        reason: Some(reason),
+        codec: codec.to_owned(),
+    }
+}
+
+/// 5.1 : trois pistes, la 1 active, la 3 illisible.
+fn three_tracks() -> Vec<AudioMenuEntry> {
+    vec![
+        entry(1, "fra - Version originale", true),
+        entry(2, "eng - Commentary", false),
+        unreadable(3, "fra - Doublage", AudioReason::Codec, "DTS"),
+    ]
+}
+
+fn menu_with(audio: Vec<AudioMenuEntry>) -> ContextMenu {
+    let m = model();
+    ContextMenu::open_with_audio(m.playlist(), m.table(), audio)
+}
+
+/// 5.1 GIVEN un fichier avec trois pistes audio WHEN le menu s'ouvre THEN une entrée « Audio » suit les actions.
+#[test]
+fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_actions() {
+    let menu = menu_with(three_tracks());
+    let targets: Vec<MenuTarget> = menu.items().iter().map(|i| i.target).collect();
+    assert_eq!(
+        targets,
+        [
+            MenuTarget::Action(ActionId::Open),
+            MenuTarget::Action(ActionId::OpenFolder),
+            MenuTarget::Action(ActionId::TogglePlaylist),
+            MenuTarget::Action(ActionId::Properties),
+            MenuTarget::Action(ActionId::Shortcuts),
+            MenuTarget::AudioSubmenu
+        ]
+    );
+    assert_eq!(menu.level(), MenuLevel::Main);
+}
+
+/// 4.6 GIVEN aucun fichier ou aucune piste audio WHEN le menu s'ouvre THEN pas d'entrée « Audio ».
+#[test]
+fn given_no_audio_tracks_when_the_menu_opens_then_there_is_no_audio_entry() {
+    assert_eq!(menu_with(Vec::new()).items().len(), 5);
+}
+
+/// 5.2/5.3 GIVEN le menu WHEN Droite sur « Audio » THEN le sous-menu liste les trois pistes (la piste active cochée,
+/// sélectionnée) ; Gauche revient à « Audio » ; Échap au premier niveau ferme.
+#[test]
+fn given_the_audio_entry_when_right_then_the_submenu_opens_and_left_or_escape_goes_back() {
+    let mut menu = menu_with(three_tracks());
+    menu.on_key(MenuPress::Last);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert_eq!(menu.level(), MenuLevel::Audio);
+    assert_eq!(menu.items().len(), 3);
+    assert_eq!(menu.selected(), 0, "la piste active est sélectionnée");
+    assert!(menu.items()[0].checked && !menu.items()[1].checked);
+    assert_eq!(menu.on_key(MenuPress::Left), MenuStep::Reshape);
+    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, 5), "retour sur « Audio »");
+    menu.on_key(MenuPress::Right);
+    assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Reshape, "Échap revient d'un niveau");
+    assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Close, "Échap au premier niveau ferme");
+}
+
+/// 5.2 GIVEN le sous-menu WHEN Bas / Haut THEN le focus parcourt toutes les lignes, barrées comprises, en cycle.
+#[test]
+fn given_the_submenu_when_up_and_down_then_every_row_is_reached_including_the_unreadable_one() {
+    let mut menu = menu_with(three_tracks());
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Activate);
+    assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(1));
+    assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(2));
+    assert!(menu.items()[2].unavailable);
+    assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(0), "cycle");
+    assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(2));
+}
+
+/// 5.2 GIVEN le sous-menu WHEN Entrée sur la piste 2 THEN elle est sélectionnée (par son identifiant) ; sur la piste 3
+/// (illisible) rien ne change, le menu reste ouvert ; sur la piste active, le menu se ferme sans rien demander.
+#[test]
+fn given_the_submenu_when_enter_then_a_readable_track_is_selected_and_an_unreadable_one_is_not() {
+    let mut menu = menu_with(three_tracks());
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Right);
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Close, "la piste active : rien à demander");
+    menu.on_key(MenuPress::Down);
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::SelectAudioTrack(2));
+    menu.on_key(MenuPress::Down);
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay, "piste illisible : le menu reste ouvert");
+    assert_eq!(menu.level(), MenuLevel::Audio);
+    let row = &menu.items()[2];
+    assert_eq!((row.reason, row.detail.as_str()), (Some(AudioReason::Codec), "DTS"), "la raison est affichée");
+}
+
+/// Clic de souris : comme Entrée sur la ligne ; le survol sélectionne.
+#[test]
+fn given_the_main_menu_when_the_audio_row_is_clicked_then_the_submenu_opens() {
+    let mut menu = menu_with(three_tracks());
+    assert_eq!(menu.activate(5), MenuStep::Reshape);
+    assert_eq!(menu.level(), MenuLevel::Audio);
+}
+
+/// Gauche et Droite sur les autres lignes du premier niveau ne font rien.
+#[test]
+fn given_a_plain_row_when_left_or_right_then_nothing_happens() {
+    let mut menu = menu_with(three_tracks());
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Stay);
+    assert_eq!(menu.on_key(MenuPress::Left), MenuStep::Stay);
+}
+
+/// Une piste sans identifiant de conteneur est atteignable mais non activable (raison : inconnue).
+#[test]
+fn given_a_track_without_container_id_when_enter_then_nothing_is_selected() {
+    let mut menu = menu_with(vec![
+        entry(1, "a", true),
+        AudioMenuEntry { track_id: None, label: "b".to_owned(), active: false, reason: None, codec: String::new() },
+    ]);
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Right);
+    menu.on_key(MenuPress::Down);
+    assert!(menu.items()[1].unavailable);
+    assert_eq!(menu.items()[1].reason, Some(AudioReason::Unknown));
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay);
+}
+
+/// 4.5 Hostile : le menu est une frontière d'affichage : un intitulé venu du moteur est assaini de nouveau (contrôles,
+/// sens d'écriture, caractères invisibles) et tronqué à 40 caractères avec « ... ».
+#[test]
+fn given_a_hostile_label_when_listed_then_it_is_sanitized_and_truncated() {
+    let hostile = format!("\u{202E}{}\u{7}\u{200B}\u{FEFF}{}", "a".repeat(30), "b".repeat(30));
+    let mut menu = menu_with(vec![entry(1, &hostile, true), entry(2, "{\\rtf %s}\u{2067}x", false)]);
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Right);
+    let label = &menu.items()[0].label;
+    assert_eq!(label.chars().count(), 40, "{label}");
+    assert!(label.ends_with("..."), "{label}");
+    assert!(!label.chars().any(|c| c.is_control() || utsushi_ui::menu::is_invisible_char(c)), "{label:?}");
+    assert_eq!(menu.items()[1].label, "{\\rtf %s}x", "texte brut conservé, caractères de sens d'écriture retirés");
+}
+
+/// Un menu à une seule piste : « Audio » existe, le sous-menu a une ligne (la piste jouée, cochée), Bas et Haut
+/// restent sur elle, Entrée ferme sans rien demander.
+#[test]
+fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_enter_closes() {
+    let mut menu = menu_with(vec![entry(7, "fra - Seule", true)]);
+    menu.on_key(MenuPress::Last);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert_eq!(menu.items().len(), 1);
+    assert!(menu.items()[0].checked);
+    assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(0));
+    assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(0));
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Close);
+}
+
+/// Chaque raison d'une piste non activable (codec, disposition, fréquence, refusée, non désignable) est portée par la
+/// ligne avec son détail, a un identifiant distinct et un texte dans la fenêtre (affiché et annoncé).
+#[test]
+fn given_every_reason_when_listed_then_the_row_carries_it_and_the_window_has_a_text_for_it() {
+    let reasons = [
+        (AudioReason::Codec, "codec"),
+        (AudioReason::Layout, "layout"),
+        (AudioReason::Rate, "rate"),
+        (AudioReason::Refused, "refused"),
+        (AudioReason::Unknown, "unknown"),
+    ];
+    let texts = include_str!("../ui/texts.slint");
+    let menu_slint = include_str!("../ui/menu.slint");
+    for (reason, id) in reasons {
+        assert_eq!(reason.id(), id);
+        let mut menu = menu_with(vec![entry(1, "a", true), unreadable(2, "b", reason, "Opus")]);
+        menu.on_key(MenuPress::Last);
+        menu.on_key(MenuPress::Right);
+        let row = &menu.items()[1];
+        assert!(row.unavailable, "{id}");
+        assert_eq!((row.reason, row.detail.as_str()), (Some(reason), "Opus"));
+        if reason != AudioReason::Unknown {
+            assert!(texts.contains(&format!("reason == \"{id}\"")), "pas de texte pour la raison {id}");
+        }
+    }
+    // La raison est écrite sous la ligne et ajoutée au libellé d'accessibilité (annoncée).
+    assert!(menu_slint.contains("note-of(row)"));
+    assert!(
+        menu_slint
+            .contains("accessible-label: root.text-of(row) + root.badges-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
+    );
+}
+
+/// Revue #236 (C29) : le `Debug` du menu et de ses pistes ne recopie jamais un intitulé de piste.
+#[test]
+fn given_a_track_label_when_debug_printed_then_it_is_never_copied() {
+    let menu = menu_with(vec![entry(1, "secret-DEMO-titre", true)]);
+    let mut menu = menu;
+    menu.on_key(MenuPress::Last);
+    menu.on_key(MenuPress::Right);
+    assert!(!format!("{menu:?}").contains("secret"));
+    assert!(!format!("{:?}", entry(1, "secret-DEMO-titre", true)).contains("secret"));
+}

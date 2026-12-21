@@ -151,6 +151,7 @@ fn given_a_playing_video_when_forward_is_pressed_then_the_overlay_shows_on_the_v
     std::fs::create_dir_all(&local).expect("dossier");
     let video = root.join("ZZ-TEST-osd.mp4");
     std::fs::copy(commun::video(commun::LONG), &video).expect("copie de la vidéo de synthèse");
+    commun::assert_children_readable_by_appcontainer();
     let child = Command::new(env!("CARGO_BIN_EXE_utsushi"))
         .arg(&video)
         .current_dir(&root)

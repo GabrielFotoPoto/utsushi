@@ -626,6 +626,13 @@ impl<R: Read + Seek> Prober<R> {
                     if duration_ms > MAX_DURATION_MS {
                         Err(ProbeError::DurationOutOfRange)
                     } else {
+                        let chapters = demux
+                            .chapters()
+                            .iter()
+                            .filter(|c| duration_ms == 0 || c.start_ms <= duration_ms)
+                            .take(MAX_CHAPTERS)
+                            .cloned()
+                            .collect();
                         Ok(ProbeInfo {
                             container: Container::Mkv,
                             duration_ms,
@@ -642,7 +649,7 @@ impl<R: Read + Seek> Prober<R> {
                                 forget_duplicate_track_ids(&mut tracks);
                                 tracks
                             },
-                            chapters: Vec::new(),
+                            chapters,
                         })
                     }
                 }
@@ -901,6 +908,7 @@ impl<R: Read + Seek> Prober<R> {
             return Ok(ParsedTrack { info, video: None });
         }
         let sample = media.sample.ok_or(ProbeError::MissingSampleEntry)?;
+        info.codec = sample.codec;
         let rotation = match tkhd {
             Some(tkhd) => self.parse_tkhd(&tkhd)?,
             None => Rotation::Deg0,

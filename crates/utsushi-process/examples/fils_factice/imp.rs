@@ -13,7 +13,9 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::time::Duration;
 
-use utsushi_ipc::{ColorMatrix, ErrorCode, Message, PoolInit, Role, encode_frame, read_message, write_message};
+use utsushi_ipc::{
+    ColorMatrix, ErrorCode, Message, PoolInit, Role, SubtitleImageHeader, encode_frame, read_message, write_message,
+};
 use utsushi_process::child_side;
 use windows::Win32::Foundation::{CloseHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::System::JobObjects::{
@@ -33,6 +35,7 @@ struct Options {
     report: Option<String>,
     probes: Vec<usize>,
     harden: bool,
+    exit_code: Option<u32>,
 }
 
 fn options() -> Options {
@@ -47,6 +50,7 @@ fn options() -> Options {
             .map(|list| list.split(',').filter_map(|v| v.parse().ok()).collect())
             .unwrap_or_default(),
         harden: value("--harden").as_deref() != Some("0"),
+        exit_code: value("--exit-code").and_then(|v| v.parse().ok()),
     }
 }
 
@@ -62,6 +66,36 @@ impl<R: Read> Read for Tee<R> {
         self.seen.extend_from_slice(&buf[..n]);
         Ok(n)
     }
+}
+
+/// Fils de sous-titres en images (v8) : lit `OpenSubtitles` et deux fenêtres, répond à la première (une image puis
+/// `SubtitleWindowDone`) et se tait sur la seconde, pour que le chien de garde l'arrête à l'échéance de la fenêtre.
+fn subtitle_images(input: &mut impl Read, output: &mut impl Write) -> ! {
+    let Message::OpenSubtitles { epoch, .. } = expect(read_message(input).expect("lecture de OpenSubtitles")) else {
+        panic!("OpenSubtitles attendu");
+    };
+    let Message::SubtitleWindow { from_ms, .. } = expect(read_message(input).expect("lecture de la fenêtre")) else {
+        panic!("SubtitleWindow attendu");
+    };
+    let header = SubtitleImageHeader {
+        epoch,
+        start_ms: from_ms + 1_000,
+        end_ms: from_ms + 2_000,
+        x: 100,
+        y: 900,
+        width: 4,
+        height: 4,
+        canvas_width: 1920,
+        canvas_height: 1080,
+        palette_len: 2,
+        data_len: 2 * 4 + 4 * 4,
+    };
+    send(output, Message::SubtitleImage(header));
+    send(output, Message::SubtitleImageData { epoch, index: 0, bytes: vec![1; 24] });
+    send(output, Message::SubtitleWindowDone { epoch, from_ms });
+    // La seconde fenêtre reste sans réponse.
+    while let Ok(Some(_)) = read_message(input) {}
+    std::process::exit(0)
 }
 
 fn park() -> ! {
@@ -93,6 +127,18 @@ pub(crate) fn main() {
     if options.mode == "silent-handshake" {
         park();
     }
+    if options.mode == "exit-before-hello" {
+        // Simule un arret premature avant Hello (ex. code 4 d'echec de confinement/durcissement, ou 0).
+        std::process::exit(options.exit_code.unwrap_or(4) as i32);
+    }
+    if options.mode == "close-stdout-before-hello" {
+        // Ferme la sortie standard sans quitter pour tester la perte du tube sur un fils encore vivant.
+        let raw = io::stdout().as_raw_handle();
+        drop(output);
+        // SAFETY : `raw` est la poignee stdout valide du processus courant, fermee une seule fois ici.
+        let _ = unsafe { CloseHandle(HANDLE(raw)) };
+        park();
+    }
     if options.mode == "exit-on-hello" {
         // Simule un ancien fils (ex. v2) qui lit le Hello v3 du principal et quitte sans répondre.
         let _ = read_message(&mut input);
@@ -109,8 +155,8 @@ pub(crate) fn main() {
         "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
-    // C44 : un fils d'une autre livraison, plus ancien (version 4, la dernière avant le H.264 10 bits) ou plus récent (version 6).
-    for (kind, version) in [("version", 4u8), ("version-future", 7)] {
+    // C44 : un fils d'une autre livraison, plus ancien (version 7, celle d avant ST.0) ou plus récent (version 9).
+    for (kind, version) in [("version", 7u8), ("version-future", 9)] {
         if options.mode == "hostile" && options.kind == kind {
             raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
             park();
@@ -138,12 +184,21 @@ pub(crate) fn main() {
         park();
     }
 
+    if options.mode == "subtitle-images" {
+        subtitle_images(&mut input, &mut output);
+    }
+
     let Message::Open { epoch, file_handle, .. } = expect(read_message(&mut input).expect("lecture de l'Open")) else {
         panic!("Open attendu");
     };
     match options.mode.as_str() {
         "crash" => std::process::exit(7),
         "report-error" => send(&mut output, Message::Error { code: ErrorCode::CorruptMedia }),
+        "report-error-after-pool" => {
+            send(&mut output, Message::PoolInit(pool(epoch)));
+            send(&mut output, Message::Error { code: ErrorCode::CorruptMedia });
+            std::process::exit(0);
+        }
         "no-pool" => park(),
         "read-file" => {
             read_file(file_handle, &mut input, &mut report);

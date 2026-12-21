@@ -55,14 +55,28 @@ pub enum ErrorKind {
     UnsupportedChroma,
     /// Le processus audio confiné s'est arrêté ou a échoué pendant la lecture : la vidéo continue sans son (S.3).
     AudioStopped,
+    /// La piste audio par défaut est illisible : une autre piste du fichier est lue à sa place (R4, avis unique).
+    AudioTrackSkipped,
     /// Le dossier ouvert ne contient aucun fichier vidéo lisible par cette version (S.7 vidéo).
     FolderEmpty,
     /// Le dossier ouvert est sur un partage réseau UNC, refusé par sécurité (CS23, C18).
     FolderNetworkRefused,
+    /// Le fichier de sous-titres est illisible (lot T.2b, sous-titres externes).
+    SubtitlesUnreadable,
+    /// Le fichier de sous-titres est sur un partage réseau, refusé par sécurité (lot T.2b, sous-titres externes).
+    SubtitlesNetwork,
+    /// Le fichier de sous-titres dépasse les bornes (taille, nombre de sous-titres) (lot T.2b, sous-titres externes).
+    SubtitlesTooLarge,
+    /// Le contenu n'est pas du SRT lisible (lot T.2b, sous-titres externes).
+    SubtitlesInvalid,
+    /// Le processus d'analyse des sous-titres a échoué ou été arrêté : la lecture continue (lot T.2b, sous-titres externes).
+    SubtitlesFailed,
+    /// La piste de sous-titres choisie n'est pas lisible par cette version (codec, ou refusée par le fils) : la précédente reste (ST.10).
+    SubtitlesUnsupported,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 26] = [
+    pub const ALL: [ErrorKind; 33] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -87,8 +101,15 @@ impl ErrorKind {
         ErrorKind::UnsupportedBitDepth,
         ErrorKind::UnsupportedChroma,
         ErrorKind::AudioStopped,
+        ErrorKind::AudioTrackSkipped,
         ErrorKind::FolderEmpty,
         ErrorKind::FolderNetworkRefused,
+        ErrorKind::SubtitlesUnreadable,
+        ErrorKind::SubtitlesNetwork,
+        ErrorKind::SubtitlesTooLarge,
+        ErrorKind::SubtitlesInvalid,
+        ErrorKind::SubtitlesFailed,
+        ErrorKind::SubtitlesUnsupported,
     ];
 
     /// Identifiant stable du genre : l'interface traduit les textes à partir de lui (`ui/texts.slint`), jamais de
@@ -119,6 +140,13 @@ impl ErrorKind {
             ErrorKind::UnsupportedBitDepth => "unsupported-bit-depth",
             ErrorKind::UnsupportedChroma => "unsupported-chroma",
             ErrorKind::AudioStopped => "audio-stopped",
+            ErrorKind::AudioTrackSkipped => "audio-track-skipped",
+            ErrorKind::SubtitlesUnreadable => "subtitles-unreadable",
+            ErrorKind::SubtitlesNetwork => "subtitles-network",
+            ErrorKind::SubtitlesTooLarge => "subtitles-too-large",
+            ErrorKind::SubtitlesInvalid => "subtitles-invalid",
+            ErrorKind::SubtitlesFailed => "subtitles-failed",
+            ErrorKind::SubtitlesUnsupported => "subtitles-unsupported",
             ErrorKind::FolderEmpty => "folder-empty",
             ErrorKind::FolderNetworkRefused => "folder-network-refused",
         }
@@ -220,9 +248,37 @@ impl ErrorKind {
                 "Le son s'est arrêté",
                 "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son.",
             ),
+            ErrorKind::AudioTrackSkipped => (
+                "Une autre piste audio est lue",
+                "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place.",
+            ),
             ErrorKind::FolderEmpty => {
                 ("Dossier sans fichier lisible", "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire.")
             }
+            ErrorKind::SubtitlesUnreadable => (
+                "Sous-titres illisibles",
+                "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire.",
+            ),
+            ErrorKind::SubtitlesNetwork => (
+                "Sous-titres sur le réseau refusés",
+                "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local.",
+            ),
+            ErrorKind::SubtitlesTooLarge => (
+                "Fichier de sous-titres trop grand",
+                "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit.",
+            ),
+            ErrorKind::SubtitlesInvalid => (
+                "Fichier de sous-titres invalide",
+                "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version.",
+            ),
+            ErrorKind::SubtitlesUnsupported => (
+                "Piste de sous-titres non prise en charge",
+                "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une.",
+            ),
+            ErrorKind::SubtitlesFailed => (
+                "Sous-titres indisponibles",
+                "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres.",
+            ),
             ErrorKind::FolderNetworkRefused => (
                 "Dossier réseau refusé",
                 "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local.",

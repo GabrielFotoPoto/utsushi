@@ -149,10 +149,14 @@ fn given_the_french_file_when_read_then_it_repeats_the_source_text_and_english_r
     for (id, value) in &french {
         assert_eq!(id, value, "le français est la langue source");
     }
-    // Les seuls textes identiques dans les deux langues : un mot commun aux deux, et le symbole « x » d'une vitesse
+    // Les seuls textes identiques dans les deux langues : des mots communs aux deux (Audio, Pause, Cyan, Opaque, Position, SDH, Semi-transparent), et le symbole « x » d'une vitesse
     // (son nombre est déjà mis en forme selon la langue, voir `Texts.speed-number`).
     let same: Vec<_> = english.iter().filter(|(id, value)| id == value).map(|(id, _)| id.as_str()).collect();
-    assert_eq!(same, ["Pause", "{}x"], "textes non traduits en anglais : {same:?}");
+    assert_eq!(
+        same,
+        ["Audio", "Cyan", "NAVIGATION", "Opaque", "Pause", "Position", "SDH", "Semi-transparent", "{}x"],
+        "textes non traduits en anglais : {same:?}"
+    );
 }
 
 #[test]

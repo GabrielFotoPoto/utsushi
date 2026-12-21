@@ -74,7 +74,7 @@ fn given_une_longueur_nulle_when_lue_then_refusee() {
 
 #[test]
 fn given_une_etiquette_inconnue_when_lue_then_refusee() {
-    for tag in [0u8, 20, 21, 100, 255] {
+    for tag in [0u8, 26, 27, 100, 255] {
         assert_eq!(lire(&trame_brute(tag, &[0, 0, 0, 0])), Err(IpcError::UnknownTag(tag)));
     }
 }
@@ -136,7 +136,8 @@ fn given_une_trame_tronquee_a_n_importe_quel_point_when_lue_dans_un_flux_then_tr
 
 #[test]
 fn given_une_charge_coupee_when_decodee_sans_en_tete_then_refusee() {
-    for msg in tous_les_exemples() {
+    // Les octets d'un morceau d'image occupent le reste de la trame : une charge plus courte reste valide.
+    for msg in tous_les_exemples().into_iter().filter(|m| m.kind() != Kind::SubtitleImageData) {
         let frame = trame(&msg);
         for k in 1..frame.len() - 4 {
             let err = decode_frame(&frame[4..4 + k]).unwrap_err();
@@ -151,7 +152,8 @@ fn given_une_charge_coupee_when_decodee_sans_en_tete_then_refusee() {
 
 #[test]
 fn given_des_octets_en_trop_apres_la_charge_when_decode_then_trailing_bytes() {
-    for msg in tous_les_exemples() {
+    // Un morceau d'image prend tout le reste de la trame : pas d'octets en trop possibles.
+    for msg in tous_les_exemples().into_iter().filter(|m| m.kind() != Kind::SubtitleImageData) {
         let mut frame = trame(&msg);
         frame.push(0);
         let len = (frame.len() - 4) as u32;

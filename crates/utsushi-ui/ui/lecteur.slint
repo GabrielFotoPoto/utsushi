@@ -4,14 +4,17 @@
 import { Theme } from "theme.slint";
 import { Button, Focus, SeekBar, SeekTime } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
+import { SubtitleStyleView } from "subtitle_style.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
 import { Texts } from "texts.slint";
 import { OsdWindow } from "osd.slint";
 import { MenuRow, MenuWindow } from "menu.slint";
+import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
+import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, RecentRow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -119,6 +122,8 @@ export component MainWindow inherits Window {
     in property <int> playlist-hidden-before: 0;
     in property <int> playlist-hidden-after: 0;
     in property <bool> playlist-stopped-failures: false;
+    in property <bool> playlist-shuffle: false;
+    in property <int> playlist-shuffle-position: 0;
     in property <[PlaylistRow]> playlist-rows;
     property <int> playlist-focus-tick: 0;
     callback playlist-pick(int);
@@ -135,6 +140,10 @@ export component MainWindow inherits Window {
     in property <bool> private-mode: false;
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
+    in property <bool> pref-magnetic-edges: true;
+    // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
+    in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
+    in property <bool> pref-subtitle-image-track: false;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -154,7 +163,20 @@ export component MainWindow inherits Window {
     callback dismiss-osd-notice();
     // Avis audio non bloquant (lot son S.3 : AC-3, DTS ou panne du module audio) : la video continue sans son.
     in property <string> audio-notice-id;
+    // Avis du dernier chargement de sous-titres externes (lot T.2b) : genre d'erreur (`ErrorKind::id`), vide : aucun.
+    in property <string> subtitle-notice-id;
+    // Piste de sous-titres active (lot ST.10, lue par ST.12) : vrai si elle est en image (PGS, VobSub), et sa langue ISO 639-2
+    // sur trois lettres (vide si inconnue ou aucune piste integree).
+    in property <bool> subtitle-image-track: false;
+    in property <string> subtitle-language;
+    // Rang de cette langue dans la liste fermee des langues preferees (0 : aucune ou hors liste) : lu par le panneau.
+    in property <int> subtitle-language-rank: 0;
+    // Piste audio jouee (lot M.1) : rang de 1 a `audio-track-total` (0 : aucune a montrer) et intitule brut deja assaini.
+    in property <int> audio-track-index: 0;
+    in property <int> audio-track-total: 0;
+    in property <string> audio-track-label;
     callback dismiss-audio-notice();
+    callback dismiss-subtitle-notice();
     callback pref-set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -278,6 +300,12 @@ export component MainWindow inherits Window {
                                     text: Texts.open-folder;
                                     clicked => { root.action("open-folder"); }
                                 }
+                                Button {
+                                    name: "home-shortcuts";
+                                    text: Texts.shortcuts-button;
+                                    label: Texts.shortcuts-title;
+                                    clicked => { root.action("shortcuts"); }
+                                }
                             }
                         }
                     }
@@ -370,6 +398,8 @@ export component MainWindow inherits Window {
                     hidden-before: root.playlist-hidden-before;
                     hidden-after: root.playlist-hidden-after;
                     stopped-after-failures: root.playlist-stopped-failures;
+                    shuffle: root.playlist-shuffle;
+                    shuffle-position: root.playlist-shuffle-position;
                     rows: root.playlist-rows;
                     focus-tick: root.playlist-focus-tick;
                     pick(index) => { root.playlist-pick(index); }
@@ -415,6 +445,13 @@ export component MainWindow inherits Window {
                 detail: Texts.error-detail(root.audio-notice-id);
                 primary-text: Texts.close;
                 primary => { root.dismiss-audio-notice(); }
+            }
+
+            if root.subtitle-notice-id != "" && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
+                text: Texts.error-title(root.subtitle-notice-id);
+                detail: Texts.error-detail(root.subtitle-notice-id);
+                primary-text: Texts.close;
+                primary => { root.dismiss-subtitle-notice(); }
             }
             if root.folder-notice-kind != "" && !root.fullscreen && !root.prefs-open && !root.minimal : Notice {
                 text: Texts.error-title(root.folder-notice-kind);
@@ -535,6 +572,12 @@ export component MainWindow inherits Window {
                         enabled: root.playlist-total > 0;
                         clicked => { root.action("toggle-playlist"); }
                     }
+                    Button {
+                        name: "shortcuts";
+                        text: Texts.shortcuts-button;
+                        label: Texts.shortcuts-title;
+                        clicked => { root.action("shortcuts"); }
+                    }
                 }
                 if root.screen == 2 : HorizontalLayout {
                     Button {
@@ -584,6 +627,14 @@ export component MainWindow inherits Window {
                         enabled: root.screen == 2;
                         clicked => { root.action("open-end-choice"); }
                     }
+                    Button {
+                        name: "playlist-shuffle";
+                        text: Texts.playlist-shuffle;
+                        label: Texts.playlist-shuffle-label;
+                        primary: root.playlist-shuffle;
+                        enabled: root.screen == 2 && root.playlist-total > 0;
+                        clicked => { root.action("toggle-playlist-shuffle"); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.end-choice-open : EndChoiceRow {
@@ -600,8 +651,9 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: Theme.spacing;
                     Text {
-                        text: root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
-                            (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status);
+                        text: (root.screen == 2 && root.rate != 100 ? Texts.status(root.status) + "   " +
+                            (root.rate == root.requested-rate ? Texts.speed(root.rate) : Texts.limited(root.rate,root.requested-rate)) : Texts.status(root.status))
+                            + (root.audio-track-index > 0 ? "   " + Texts.audio-track(root.audio-track-label, root.audio-track-index, root.audio-track-total) : "");
                         color: Theme.text-muted;
                         font-size: Theme.font-size;
                         accessible-role: none;
@@ -622,6 +674,13 @@ export component MainWindow inherits Window {
                     }
                     if root.file-loop : Text {
                         text: Texts.file-loop-badge;
+                        color: Theme.accent;
+                        font-size: Theme.font-size;
+                        font-weight: 600;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.playlist-shuffle && root.playlist-total > 0 : Text {
+                        text: Texts.playlist-shuffle-progress(root.playlist-shuffle-position, root.playlist-total);
                         color: Theme.accent;
                         font-size: Theme.font-size;
                         font-weight: 600;
@@ -656,6 +715,10 @@ export component MainWindow inherits Window {
             private-mode: root.private-mode;
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
+            magnetic-edges: root.pref-magnetic-edges;
+            subtitle: root.pref-subtitle;
+            subtitle-image-track: root.pref-subtitle-image-track;
+            subtitle-active-language: root.subtitle-language-rank;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;
@@ -701,7 +764,7 @@ export component BarWindow inherits Window {
     callback pointer-moved();
 
     // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
-    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || leave.has-focus;
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || shortcuts.has-focus || leave.has-focus;
     public function focus-first() { play.take-focus(); }
 
     root-focus := FocusScope {
@@ -763,6 +826,12 @@ export component BarWindow inherits Window {
                     font-size: Theme.font-size;
                     vertical-alignment: center;
                     accessible-role: text;
+                }
+                shortcuts := Button {
+                    name: "bar-shortcuts";
+                    text: Texts.shortcuts-button;
+                    label: Texts.shortcuts-title;
+                    clicked => { root.action("shortcuts"); }
                 }
                 leave := Button {
                     name: "bar-exit-fullscreen";

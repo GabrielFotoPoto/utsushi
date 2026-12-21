@@ -69,6 +69,23 @@ impl Status {
     }
 }
 
+/// Seuil pour « Chapitre précédent » (#76) : au-delà de 3 s dans le chapitre courant, revient au début de ce chapitre.
+pub const CHAPTER_PREV_THRESHOLD_US: i64 = 3_000_000;
+
+/// Chapitre d'un fichier vidéo transmis au modèle UI (#76) : temps de début en microsecondes et titre déjà assaini.
+/// `Debug` masque le texte du titre (donnée issue du fichier, règle C29).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub start_us: i64,
+    pub title: String,
+}
+
+impl std::fmt::Debug for Chapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter").field("start_us", &self.start_us).field("title_bytes", &self.title.len()).finish()
+    }
+}
+
 /// Ce que le programme doit faire en réponse à une action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -123,6 +140,20 @@ pub enum Effect {
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
     OpenContextMenu,
+    /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
+    NextAudioTrack,
+    /// Passer à la piste de sous-titres suivante, en cycle (lot ST.11) : le programme connaît les pistes et répond par un
+    /// retour à l'écran.
+    NextSubtitleTrack,
+    /// Ouvrir le sélecteur de fichier de sous-titres (lot T.2b).
+    OpenSubtitleDialog,
+    /// Afficher la piste de sous-titres intégrée d'identifiant `track_id` (lot ST.10) : produit par le menu et le raccourci
+    /// de piste (ST.11) ; refusé avec un avis si la piste est illisible, la précédente reste alors active.
+    SelectSubtitleTrack(u32),
+    /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
+    SetShortcutsOpen(bool),
+    /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
+    OpenProperties,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -218,6 +249,7 @@ pub struct Model {
     /// Indicateur de débit montré ou non (2.16, C74). Jamais retenu d'un fichier à l'autre.
     bitrate_shown: bool,
     preferences_open: bool,
+    shortcuts_open: bool,
     bar_focused: bool,
     control_focused: bool,
     seek_serial: u32,
@@ -246,6 +278,8 @@ pub struct Model {
     muted: bool,
     /// Liste de lecture du dossier ouvert, en mémoire seulement (S.7 vidéo, D20).
     playlist: PlaylistState,
+    /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
+    chapters: Vec<Chapter>,
 }
 
 impl Model {
@@ -261,6 +295,7 @@ impl Model {
             minimal: false,
             bitrate_shown: false,
             preferences_open: false,
+            shortcuts_open: false,
             bar_focused: false,
             control_focused: false,
             seek_serial: 0,
@@ -281,6 +316,7 @@ impl Model {
             volume: 100,
             muted: false,
             playlist: PlaylistState::new(),
+            chapters: Vec::new(),
         }
     }
 
@@ -288,6 +324,18 @@ impl Model {
 
     pub fn screen(&self) -> &Screen {
         &self.screen
+    }
+
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
+    /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
+    pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
+        chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
+        chapters.sort_by_key(|c| c.start_us);
+        chapters.dedup_by_key(|c| c.start_us);
+        self.chapters = chapters;
     }
 
     pub fn has_video(&self) -> bool {
@@ -353,6 +401,25 @@ impl Model {
 
     pub fn playlist_mut(&mut self) -> &mut PlaylistState {
         &mut self.playlist
+    }
+
+    /// Charge un dossier comme liste de lecture et active d'office « Fin : Fichier suivant » (modifiable ensuite).
+    pub fn load_playlist(&mut self, folder_name: &str, names: Vec<String>, ignored_count: usize, truncated: bool) {
+        self.playlist.load(folder_name, names, ignored_count, truncated);
+        if !self.playlist.is_empty() {
+            self.end_action = EndAction::NextFile;
+        }
+    }
+
+    /// Bascule le mode aleatoire avec une graine fixe (tests deterministes) sans couper la lecture.
+    pub fn toggle_playlist_shuffle_with_seed(&mut self, seed: u64) -> Vec<Effect> {
+        if !self.video_interactive() {
+            return Vec::new();
+        }
+        match self.playlist.toggle_shuffle_with_seed(seed) {
+            Some(enabled) => vec![Effect::Osd(OsdMessage::PlaylistShuffle { enabled })],
+            None => Vec::new(),
+        }
     }
 
     pub fn set_playlist_focused(&mut self, focused: bool) {
@@ -462,6 +529,15 @@ impl Model {
         self.preferences_open
     }
 
+    pub fn shortcuts_open(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    /// Marque le panneau des raccourcis comme fermé (bouton Fermer ou fenêtre indisponible).
+    pub fn close_shortcuts(&mut self) {
+        self.shortcuts_open = false;
+    }
+
     /// Un contrôle de la barre du plein écran a (ou n'a plus) le focus clavier : Tab y parcourt alors ses contrôles
     /// au lieu d'y entrer (C21, C37).
     pub fn set_bar_focused(&mut self, focused: bool) {
@@ -487,6 +563,8 @@ impl Model {
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
         ContextState {
+            shortcuts_shown: self.shortcuts_open,
+            properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
             goto_shown: self.goto_open,
@@ -522,7 +600,8 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist) {
+        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist | ActionId::TogglePlaylistShuffle)
+        {
             return Vec::new();
         }
         let before_double_click = match input {
@@ -641,9 +720,14 @@ impl Model {
             }
             ActionId::NextFile => self.on_video(Effect::NextFile),
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
+            ActionId::NextChapter => self.next_chapter(),
+            ActionId::PreviousChapter => self.previous_chapter(),
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
+            ActionId::NextAudioTrack => self.on_video(Effect::NextAudioTrack),
+            ActionId::NextSubtitleTrack => self.on_video(Effect::NextSubtitleTrack),
+            ActionId::OpenSubtitles => self.on_video(Effect::OpenSubtitleDialog),
             ActionId::ToggleMinimal => {
                 // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
                 if self.minimal {
@@ -719,7 +803,29 @@ impl Model {
                     vec![Effect::FocusWindow]
                 }
             }
+            ActionId::TogglePlaylistShuffle => {
+                if !self.video_interactive() {
+                    Vec::new()
+                } else if let Some(enabled) = self.playlist.toggle_shuffle() {
+                    vec![Effect::Osd(OsdMessage::PlaylistShuffle { enabled })]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::OpenContextMenu => vec![Effect::OpenContextMenu],
+            ActionId::Shortcuts => {
+                // La vidéo continue derrière, sans pause.
+                self.shortcuts_open = !self.shortcuts_open;
+                vec![Effect::SetShortcutsOpen(self.shortcuts_open)]
+            }
+            ActionId::CloseShortcuts => {
+                if self.shortcuts_open {
+                    self.shortcuts_open = false;
+                    vec![Effect::SetShortcutsOpen(false)]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::ClosePlaylist => {
                 if self.playlist.close_panel() {
                     vec![Effect::FocusWindow]
@@ -747,6 +853,8 @@ impl Model {
                 let index = self.playlist.focused_index();
                 self.pick_playlist_index(index)
             }
+            ActionId::Properties => vec![Effect::OpenProperties],
+            ActionId::CloseProperties => Vec::new(),
         }
     }
 
@@ -873,6 +981,7 @@ impl Model {
         self.marker_a_us = None;
         self.marker_b_us = None;
         self.marker_error = None;
+        self.chapters.clear();
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -1037,6 +1146,54 @@ impl Model {
             && let Some(message) = OsdMessage::skip(delta_us)
         {
             effects.push(Effect::Osd(message));
+        }
+        effects
+    }
+
+    /// Chapitre suivant (PageDown / Alt+Right, #76) : sans chapitre ou déjà au dernier, rien ne se passe.
+    fn next_chapter(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() || self.chapters.is_empty() {
+            return Vec::new();
+        }
+        let next = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        if next >= self.chapters.len() {
+            return Vec::new();
+        }
+        self.jump_to_chapter(next)
+    }
+
+    /// Chapitre précédent (PageUp / Alt+Left, #76) : au-delà de `CHAPTER_PREV_THRESHOLD_US` (3 s) dans le chapitre
+    /// courant, revient au début de ce chapitre ; sinon va au chapitre précédent (ou début du premier).
+    /// Avant le premier chapitre (`position_us < chapters[0].start_us`), ne fait rien (n'avance jamais).
+    fn previous_chapter(&mut self) -> Vec<Effect> {
+        if !self.video_interactive() || self.chapters.is_empty() {
+            return Vec::new();
+        }
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        if after == 0 {
+            return Vec::new();
+        }
+        let cur = after - 1;
+        let cur_start = self.chapters[cur].start_us;
+        let target = if self.position_us >= cur_start.saturating_add(CHAPTER_PREV_THRESHOLD_US) {
+            cur
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.jump_to_chapter(target)
+    }
+
+    fn jump_to_chapter(&mut self, index: usize) -> Vec<Effect> {
+        let Some(chapter) = self.chapters.get(index) else {
+            return Vec::new();
+        };
+        let target_us = chapter.start_us;
+        let title = chapter.title.clone();
+        let total = u16::try_from(self.chapters.len()).unwrap_or(u16::MAX);
+        let display_index = u16::try_from(index + 1).unwrap_or(u16::MAX);
+        let mut effects = self.seek_to(target_us);
+        if !effects.is_empty() {
+            effects.push(Effect::Osd(OsdMessage::Chapter { index: display_index, total, title }));
         }
         effects
     }
@@ -1484,6 +1641,13 @@ mod tests {
         assert_eq!(*m.screen(), Screen::Opening);
     }
 
+    /// 4.6 : sans fichier ou sur une erreur affichée, l'action ne fait rien ; sur une vidéo, elle va au moteur.
+    #[test]
+    fn given_the_next_audio_track_action_when_performed_then_only_a_playing_video_forwards_it() {
+        assert!(model().perform(ActionId::NextAudioTrack).is_empty());
+        assert_eq!(playing_model().perform(ActionId::NextAudioTrack), [Effect::NextAudioTrack]);
+    }
+
     #[test]
     fn given_every_action_when_performed_on_an_empty_player_then_nothing_but_open_and_preferences_does_anything() {
         let mut m = model();
@@ -1495,6 +1659,9 @@ mod tests {
                 ActionId::Preferences => assert_eq!(effects, [Effect::OpenPreferences]),
                 ActionId::ToggleAlwaysOnTop => assert_eq!(effects, [Effect::ToggleAlwaysOnTop]),
                 ActionId::OpenContextMenu => assert_eq!(effects, [Effect::OpenContextMenu]),
+                ActionId::Shortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(true)]),
+                ActionId::CloseShortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(false)]),
+                ActionId::Properties => assert_eq!(effects, [Effect::OpenProperties]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
@@ -1859,7 +2026,7 @@ mod tests {
     // --- 2.8 : retours à l'écran (C63) ---
 
     fn osds(effects: &[Effect]) -> Vec<OsdMessage> {
-        effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(*message) } else { None }).collect()
+        effects.iter().filter_map(|e| if let Effect::Osd(message) = e { Some(message.clone()) } else { None }).collect()
     }
 
     #[test]

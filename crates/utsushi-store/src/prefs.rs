@@ -12,7 +12,7 @@
 use std::fmt;
 
 /// Version du fichier de préférences écrite par ce programme.
-pub const CURRENT_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 /// Plus ancienne version que ce programme sait migrer (la version 1 du lot 1).
 pub const OLDEST_VERSION: u32 = 1;
 /// Taille maximale du fichier, en octets : au-delà, refus avant toute lecture du contenu.
@@ -74,6 +74,222 @@ impl WindowPlacement {
     }
 }
 
+/// Taille minimale, par défaut et maximale du texte des sous-titres, en dixièmes de pour cent de la hauteur de l'image
+/// (3 % à 10 %, lot ST.12).
+pub const MIN_SUBTITLE_SIZE: u8 = 30;
+pub const DEFAULT_SUBTITLE_SIZE: u8 = 50;
+pub const MAX_SUBTITLE_SIZE: u8 = 100;
+/// Marge du sous-titre au bord de l'image, en pour cent de la hauteur (0 % à 30 %).
+pub const DEFAULT_SUBTITLE_MARGIN: u8 = 6;
+pub const MAX_SUBTITLE_MARGIN: u8 = 30;
+
+/// Couleur du texte des sous-titres : quatre choix, jamais une valeur libre (moins de valeurs à valider dans un fichier
+/// que l'utilisateur peut éditer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleTextColor {
+    #[default]
+    White,
+    Yellow,
+    Cyan,
+    Green,
+}
+
+impl SubtitleTextColor {
+    pub const ALL: [SubtitleTextColor; 4] = [Self::White, Self::Yellow, Self::Cyan, Self::Green];
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::White => [0xFF, 0xFF, 0xFF],
+            Self::Yellow => [0xFF, 0xE1, 0x4D],
+            Self::Cyan => [0x7F, 0xE3, 0xFF],
+            Self::Green => [0x9D, 0xFF, 0x9D],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::White => "white",
+            Self::Yellow => "yellow",
+            Self::Cyan => "cyan",
+            Self::Green => "green",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+
+/// Couleur du fond des sous-titres : quatre choix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleBackColor {
+    #[default]
+    Black,
+    Navy,
+    Maroon,
+    White,
+}
+
+impl SubtitleBackColor {
+    pub const ALL: [SubtitleBackColor; 4] = [Self::Black, Self::Navy, Self::Maroon, Self::White];
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Black => [0x00, 0x00, 0x00],
+            Self::Navy => [0x1A, 0x2A, 0x44],
+            Self::Maroon => [0x3A, 0x10, 0x10],
+            Self::White => [0xFF, 0xFF, 0xFF],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::Navy => "navy",
+            Self::Maroon => "maroon",
+            Self::White => "white",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+
+/// Fond des sous-titres : aucun, semi-transparent (défaut) ou opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleFill {
+    None,
+    #[default]
+    Translucent,
+    Opaque,
+}
+
+impl SubtitleFill {
+    /// Opacité du fond, de 0 à 1.
+    pub fn alpha(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Translucent => 0.6,
+            Self::Opaque => 1.0,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Translucent => "translucent",
+            Self::Opaque => "opaque",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::None, Self::Translucent, Self::Opaque].into_iter().find(|f| f.name() == name)
+    }
+}
+
+/// Bord de l'image où se place le sous-titre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitlePosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+/// Style des sous-titres texte (lot ST.12) : réglage global, aucune valeur libre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitleStyle {
+    /// En dixièmes de pour cent de la hauteur de l'image : de [`MIN_SUBTITLE_SIZE`] à [`MAX_SUBTITLE_SIZE`].
+    pub size: u8,
+    pub color: SubtitleTextColor,
+    pub fill: SubtitleFill,
+    pub back: SubtitleBackColor,
+    pub position: SubtitlePosition,
+    /// En pour cent de la hauteur de l'image : de 0 à [`MAX_SUBTITLE_MARGIN`].
+    pub margin: u8,
+    /// Reprendre couleurs, gras, italique et alignement du fichier (ASS) au lieu du style de l'utilisateur.
+    pub respect_file_style: bool,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            size: DEFAULT_SUBTITLE_SIZE,
+            color: SubtitleTextColor::White,
+            fill: SubtitleFill::Translucent,
+            back: SubtitleBackColor::Black,
+            position: SubtitlePosition::Bottom,
+            margin: DEFAULT_SUBTITLE_MARGIN,
+            respect_file_style: false,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    /// Contraste du texte contre le **pire fond possible** : l'image derrière est supposée toute blanche, puis toute
+    /// noire, la couleur du fond étant composée avec son opacité. Rend (sur blanc, sur noir) ; chacun doit atteindre 4,5
+    /// pour 1 (CT7).
+    pub fn worst_case_contrast(&self) -> (f64, f64) {
+        let text = relative_luminance(self.color.rgb());
+        let back = self.back.rgb();
+        let alpha = f64::from(self.fill.alpha());
+        let over = |backdrop: f64| {
+            let channel = |c: u8| f64::from(c) * alpha + backdrop * 255.0 * (1.0 - alpha);
+            let mixed = back.map(|c| channel(c).round().clamp(0.0, 255.0) as u8);
+            let bg = relative_luminance(mixed);
+            (text.max(bg) + 0.05) / (text.min(bg) + 0.05)
+        };
+        (over(1.0), over(0.0))
+    }
+
+    /// Le texte reste lisible contre le pire fond possible (au moins 4,5 pour 1 des deux côtés).
+    pub fn is_readable(&self) -> bool {
+        let (on_white, on_black) = self.worst_case_contrast();
+        on_white >= 4.5 && on_black >= 4.5
+    }
+}
+
+fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    let linear = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+}
+
+/// Langue préférée des sous-titres : six choix, par leur code de trois lettres ISO 639-2 ; jamais un texte libre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleLanguage {
+    French,
+    English,
+    Japanese,
+    German,
+    Spanish,
+    Italian,
+}
+
+impl SubtitleLanguage {
+    pub const ALL: [SubtitleLanguage; 6] =
+        [Self::French, Self::English, Self::Japanese, Self::German, Self::Spanish, Self::Italian];
+
+    /// Le code de trois lettres minuscules.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::French => "fra",
+            Self::English => "eng",
+            Self::Japanese => "jpn",
+            Self::German => "deu",
+            Self::Spanish => "spa",
+            Self::Italian => "ita",
+        }
+    }
+
+    /// `None` pour tout code qui n'est pas exactement l'un des six.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.code() == code)
+    }
+}
+
 /// Réglages de l'utilisateur. Aucun chemin ni nom de fichier (C31).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
@@ -93,9 +309,15 @@ pub struct Preferences {
     pub always_on_top: bool,
     /// Le lecteur s'ouvre en plein écran ; `--fullscreen` y mène aussi (C89).
     pub start_fullscreen: bool,
+    /// Aimantation aux bords des écrans et des autres fenêtres lors du déplacement.
+    pub magnetic_edges: bool,
     /// Position et taille retenues à la fermeture, sans case à cocher (D18) ; `None` : le système place la fenêtre.
     /// Le zoom n'est jamais retenu (C105).
     pub window: Option<WindowPlacement>,
+    /// Style des sous-titres texte (v3, lot ST.12).
+    pub subtitle: SubtitleStyle,
+    /// Langue de sous-titres préférée (v3) : une proposition en tête du menu, jamais une activation. `None` : aucune.
+    pub subtitle_language: Option<SubtitleLanguage>,
 }
 
 impl Default for Preferences {
@@ -110,7 +332,10 @@ impl Default for Preferences {
             private_mode: false,
             always_on_top: false,
             start_fullscreen: false,
+            magnetic_edges: true,
             window: None,
+            subtitle: SubtitleStyle::default(),
+            subtitle_language: None,
         }
     }
 }
@@ -234,9 +459,13 @@ pub struct Schema<'a> {
 /// par défaut ; rien d'un fichier v1 n'est renommé ni perdu.
 fn migrate_v1_to_v2(_raw: &mut RawPrefs) {}
 
-/// Schéma du programme : version 2, une migration (de la version 1).
+/// Du lot 2 au lot ST.12 : le style des sous-titres et la langue préférée sont nouveaux et facultatifs (une clé absente
+/// prend sa valeur par défaut) ; rien d'un fichier v2 n'est renommé ni perdu, et le fichier n'est pas réécrit.
+fn migrate_v2_to_v3(_raw: &mut RawPrefs) {}
+
+/// Schéma du programme : version 3, deux migrations (de la version 1, puis de la version 2).
 pub const SCHEMA: Schema<'static> =
-    Schema { current: CURRENT_VERSION, oldest: OLDEST_VERSION, migrations: &[migrate_v1_to_v2] };
+    Schema { current: CURRENT_VERSION, oldest: OLDEST_VERSION, migrations: &[migrate_v1_to_v2, migrate_v2_to_v3] };
 
 /// Lit et valide un fichier de préférences avec le schéma du programme.
 pub fn parse(bytes: &[u8]) -> Result<Preferences, PrefsFault> {
@@ -304,8 +533,8 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
         }
         let parsed = match read_value(value.trim()) {
             Ok(value) => value,
-            // Un volume corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
-            Err(_) if key == "volume" => Value::Text(String::new()),
+            // Un volume ou un réglage de sous-titres corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
+            Err(_) if key == "volume" || key.starts_with("subtitle_") => Value::Text(String::new()),
             Err(fault) => return Err(fault),
         };
         raw.pairs.push((key.to_owned(), parsed));
@@ -417,11 +646,24 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("private_mode", Value::Flag(b)) => prefs.private_mode = *b,
             ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
             ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
+            ("magnetic_edges", Value::Flag(b)) => prefs.magnetic_edges = *b,
+            // Style et langue des sous-titres : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
+            (
+                "subtitle_size"
+                | "subtitle_color"
+                | "subtitle_background"
+                | "subtitle_background_color"
+                | "subtitle_position"
+                | "subtitle_margin"
+                | "subtitle_respect_file_style"
+                | "subtitle_language",
+                value,
+            ) => apply_subtitle_key(&mut prefs, key, value),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
                 "version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode"
-                | "always_on_top" | "start_fullscreen",
+                | "always_on_top" | "start_fullscreen" | "magnetic_edges",
                 _,
             ) => {
                 return Err(PrefsFault::OutOfRange);
@@ -431,6 +673,82 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
     }
     prefs.window = window_of(raw)?;
     Ok(prefs)
+}
+
+/// Une clé de sous-titres : sa valeur si elle est dans les choix fermés ou les bornes, sinon la valeur par défaut.
+fn apply_subtitle_key(prefs: &mut Preferences, key: &str, value: &Value) {
+    let text = match value {
+        Value::Text(t) => Some(t.as_str()),
+        _ => None,
+    };
+    let number = match value {
+        Value::Integer(n) => Some(*n),
+        _ => None,
+    };
+    let style = &mut prefs.subtitle;
+    let defaults = SubtitleStyle::default();
+    match key {
+        "subtitle_size" => {
+            style.size = number
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (MIN_SUBTITLE_SIZE..=MAX_SUBTITLE_SIZE).contains(n))
+                .unwrap_or(defaults.size);
+        }
+        "subtitle_margin" => {
+            style.margin = number
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n <= MAX_SUBTITLE_MARGIN)
+                .unwrap_or(defaults.margin);
+        }
+        "subtitle_color" => style.color = text.and_then(SubtitleTextColor::from_name).unwrap_or(defaults.color),
+        "subtitle_background" => style.fill = text.and_then(SubtitleFill::from_name).unwrap_or(defaults.fill),
+        "subtitle_background_color" => {
+            style.back = text.and_then(SubtitleBackColor::from_name).unwrap_or(defaults.back);
+        }
+        "subtitle_position" => {
+            style.position = match text {
+                Some("top") => SubtitlePosition::Top,
+                _ => defaults.position,
+            };
+        }
+        "subtitle_respect_file_style" => {
+            style.respect_file_style = matches!(value, Value::Flag(true));
+        }
+        "subtitle_language" => prefs.subtitle_language = text.and_then(SubtitleLanguage::from_code),
+        _ => {}
+    }
+}
+
+/// Les lignes des réglages de sous-titres qui diffèrent de leur valeur par défaut : un fichier qui n'y a pas touché ne
+/// reçoit aucune clé de plus.
+fn subtitle_lines(prefs: &Preferences) -> String {
+    let (style, defaults) = (prefs.subtitle, SubtitleStyle::default());
+    let mut out = String::new();
+    if style.size != defaults.size {
+        out.push_str(&format!("subtitle_size = {}\n", style.size));
+    }
+    if style.color != defaults.color {
+        out.push_str(&format!("subtitle_color = \"{}\"\n", style.color.name()));
+    }
+    if style.fill != defaults.fill {
+        out.push_str(&format!("subtitle_background = \"{}\"\n", style.fill.name()));
+    }
+    if style.back != defaults.back {
+        out.push_str(&format!("subtitle_background_color = \"{}\"\n", style.back.name()));
+    }
+    if style.position != defaults.position {
+        out.push_str("subtitle_position = \"top\"\n");
+    }
+    if style.margin != defaults.margin {
+        out.push_str(&format!("subtitle_margin = {}\n", style.margin));
+    }
+    if style.respect_file_style {
+        out.push_str("subtitle_respect_file_style = true\n");
+    }
+    if let Some(language) = prefs.subtitle_language {
+        out.push_str(&format!("subtitle_language = \"{}\"\n", language.code()));
+    }
+    out
 }
 
 /// Texte du fichier pour ces réglages (relisible par [`parse`]).
@@ -455,6 +773,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
         ColorChoice::Bt601 => "bt601",
         ColorChoice::Bt709 => "bt709",
     };
+    let subtitles = subtitle_lines(prefs);
     let window = prefs.window.filter(|w| w.in_bounds()).map_or_else(String::new, |w| {
         format!("window_x = {}\nwindow_y = {}\nwindow_w = {}\nwindow_h = {}\n", w.x, w.y, w.width, w.height)
     });
@@ -470,7 +789,14 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          private_mode = {}\n\
          always_on_top = {}\n\
          start_fullscreen = {}\n\
-         {window}",
-        prefs.resume, prefs.recents, prefs.volume, prefs.private_mode, prefs.always_on_top, prefs.start_fullscreen
+         magnetic_edges = {}\n\
+         {window}{subtitles}",
+        prefs.resume,
+        prefs.recents,
+        prefs.volume,
+        prefs.private_mode,
+        prefs.always_on_top,
+        prefs.start_fullscreen,
+        prefs.magnetic_edges
     )
 }

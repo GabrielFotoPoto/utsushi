@@ -8,6 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
+use utsushi_store::prefs::{
+    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, SubtitleBackColor, SubtitleFill, SubtitleLanguage,
+    SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+};
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
     Theme, WindowPlacement, default_dir, resume::MAX_POSITION_SECS,
@@ -66,6 +70,20 @@ pub enum Change {
     AlwaysOnTop(bool),
     /// Plein écran au démarrage (sous-lot 2.6, C89).
     StartFullscreen(bool),
+    /// Aimantation aux bords des écrans et des fenêtres.
+    MagneticEdges(bool),
+    /// Style des sous-titres texte (lot ST.12) : taille en dixièmes de pour cent, couleurs, fond, position, marge.
+    SubtitleSize(u8),
+    SubtitleColor(SubtitleTextColor),
+    SubtitleFill(SubtitleFill),
+    SubtitleBack(SubtitleBackColor),
+    SubtitlePosition(SubtitlePosition),
+    SubtitleMargin(u8),
+    SubtitleRespect(bool),
+    /// Langue préférée : `None` pour « aucune préférence ».
+    SubtitleLanguage(Option<SubtitleLanguage>),
+    /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
+    SubtitleReset,
 }
 
 impl Change {
@@ -100,6 +118,41 @@ impl Change {
             "private" => flag().map(Change::Private),
             "always-on-top" => flag().map(Change::AlwaysOnTop),
             "start-fullscreen" => flag().map(Change::StartFullscreen),
+            "magnetic-edges" => flag().map(Change::MagneticEdges),
+            "sub-size" => u8::try_from(value)
+                .ok()
+                .filter(|v| (MIN_SUBTITLE_SIZE..=MAX_SUBTITLE_SIZE).contains(v))
+                .map(Change::SubtitleSize),
+            "sub-color" => usize::try_from(value)
+                .ok()
+                .and_then(|i| SubtitleTextColor::ALL.get(i).copied())
+                .map(Change::SubtitleColor),
+            "sub-fill" => match value {
+                0 => Some(Change::SubtitleFill(SubtitleFill::None)),
+                1 => Some(Change::SubtitleFill(SubtitleFill::Translucent)),
+                2 => Some(Change::SubtitleFill(SubtitleFill::Opaque)),
+                _ => None,
+            },
+            "sub-back" => usize::try_from(value)
+                .ok()
+                .and_then(|i| SubtitleBackColor::ALL.get(i).copied())
+                .map(Change::SubtitleBack),
+            "sub-position" => match value {
+                0 => Some(Change::SubtitlePosition(SubtitlePosition::Top)),
+                1 => Some(Change::SubtitlePosition(SubtitlePosition::Bottom)),
+                _ => None,
+            },
+            "sub-margin" => u8::try_from(value).ok().filter(|v| *v <= MAX_SUBTITLE_MARGIN).map(Change::SubtitleMargin),
+            "sub-respect" => flag().map(Change::SubtitleRespect),
+            "sub-language" => match value {
+                0 => Some(Change::SubtitleLanguage(None)),
+                1..=6 => usize::try_from(value - 1)
+                    .ok()
+                    .and_then(|i| SubtitleLanguage::ALL.get(i).copied())
+                    .map(|language| Change::SubtitleLanguage(Some(language))),
+                _ => None,
+            },
+            "sub-reset" => Some(Change::SubtitleReset),
             _ => None,
         }
     }
@@ -114,6 +167,16 @@ impl Change {
             Change::Private(on) => prefs.private_mode = on,
             Change::AlwaysOnTop(on) => prefs.always_on_top = on,
             Change::StartFullscreen(on) => prefs.start_fullscreen = on,
+            Change::MagneticEdges(on) => prefs.magnetic_edges = on,
+            Change::SubtitleSize(size) => prefs.subtitle.size = size,
+            Change::SubtitleColor(color) => prefs.subtitle.color = color,
+            Change::SubtitleFill(fill) => prefs.subtitle.fill = fill,
+            Change::SubtitleBack(back) => prefs.subtitle.back = back,
+            Change::SubtitlePosition(position) => prefs.subtitle.position = position,
+            Change::SubtitleMargin(margin) => prefs.subtitle.margin = margin,
+            Change::SubtitleRespect(on) => prefs.subtitle.respect_file_style = on,
+            Change::SubtitleLanguage(language) => prefs.subtitle_language = language,
+            Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
     }
 }
@@ -751,6 +814,9 @@ mod tests {
         assert_eq!(Change::from_panel("always-on-top", 1), Some(Change::AlwaysOnTop(true)));
         assert_eq!(Change::from_panel("always-on-top", 0), Some(Change::AlwaysOnTop(false)));
         assert_eq!(Change::from_panel("start-fullscreen", 1), Some(Change::StartFullscreen(true)));
+        assert_eq!(Change::from_panel("magnetic-edges", 0), Some(Change::MagneticEdges(false)));
+        assert_eq!(Change::from_panel("magnetic-edges", 1), Some(Change::MagneticEdges(true)));
+        assert_eq!(Change::from_panel("magnetic-edges", 2), None);
         for (name, value) in [("always-on-top", 2), ("start-fullscreen", -1), ("window-zoom", 1), ("zoom", 1)] {
             assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
         }
@@ -834,6 +900,81 @@ mod tests {
         for (name, value) in [("language", 3), ("theme", -1), ("matrix", 9), ("resume", 2), ("volume", 0), ("", 0)] {
             assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
         }
+    }
+
+    #[test]
+    fn given_the_subtitle_panel_values_when_translated_then_each_choice_is_found_and_the_rest_is_refused() {
+        use utsushi_store::prefs::{
+            SubtitleBackColor, SubtitleFill, SubtitleLanguage, SubtitlePosition, SubtitleTextColor,
+        };
+        assert_eq!(Change::from_panel("sub-size", 35), Some(Change::SubtitleSize(35)));
+        assert_eq!(Change::from_panel("sub-size", 100), Some(Change::SubtitleSize(100)));
+        assert_eq!(Change::from_panel("sub-color", 1), Some(Change::SubtitleColor(SubtitleTextColor::Yellow)));
+        assert_eq!(Change::from_panel("sub-fill", 0), Some(Change::SubtitleFill(SubtitleFill::None)));
+        assert_eq!(Change::from_panel("sub-back", 3), Some(Change::SubtitleBack(SubtitleBackColor::White)));
+        assert_eq!(Change::from_panel("sub-position", 0), Some(Change::SubtitlePosition(SubtitlePosition::Top)));
+        assert_eq!(Change::from_panel("sub-margin", 30), Some(Change::SubtitleMargin(30)));
+        assert_eq!(Change::from_panel("sub-respect", 1), Some(Change::SubtitleRespect(true)));
+        assert_eq!(Change::from_panel("sub-language", 0), Some(Change::SubtitleLanguage(None)));
+        assert_eq!(
+            Change::from_panel("sub-language", 3),
+            Some(Change::SubtitleLanguage(Some(SubtitleLanguage::Japanese)))
+        );
+        assert_eq!(Change::from_panel("sub-reset", 0), Some(Change::SubtitleReset));
+        // Hors choix ou hors bornes : refusé, rien ne change.
+        for (name, value) in [
+            ("sub-size", 29),
+            ("sub-size", 101),
+            ("sub-size", -1),
+            ("sub-size", i32::MAX),
+            ("sub-color", 4),
+            ("sub-fill", 3),
+            ("sub-back", -1),
+            ("sub-position", 2),
+            ("sub-margin", 31),
+            ("sub-margin", -1),
+            ("sub-respect", 2),
+            ("sub-language", 7),
+            ("sub-language", -1),
+            ("sub-inconnu", 0),
+        ] {
+            assert_eq!(Change::from_panel(name, value), None, "{name} {value}");
+        }
+    }
+
+    #[test]
+    fn given_a_subtitle_style_when_changed_then_it_is_written_and_found_again_and_reset_restores_the_defaults() {
+        use utsushi_store::prefs::{SubtitleLanguage, SubtitleStyle, SubtitleTextColor};
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        assert_eq!(data.apply(Change::SubtitleSize(70)), Saved::Written);
+        assert_eq!(data.apply(Change::SubtitleColor(SubtitleTextColor::Cyan)), Saved::Written);
+        assert_eq!(data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::French))), Saved::Written);
+        let again = dir.data(NOW + DAY).preferences();
+        assert_eq!((again.subtitle.size, again.subtitle.color), (70, SubtitleTextColor::Cyan));
+        assert_eq!(again.subtitle_language, Some(SubtitleLanguage::French));
+        // « Réinitialiser le style » : le style revient au défaut, la langue préférée et les autres réglages restent.
+        assert_eq!(data.apply(Change::SubtitleReset), Saved::Written);
+        let reset = dir.data(NOW + DAY).preferences();
+        assert_eq!(reset.subtitle, SubtitleStyle::default());
+        assert_eq!(reset.subtitle_language, Some(SubtitleLanguage::French));
+    }
+
+    #[test]
+    fn given_the_private_mode_when_the_subtitle_style_changes_then_it_applies_but_nothing_is_written() {
+        use utsushi_store::prefs::SubtitleLanguage;
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 3\nprivate_mode = true\n");
+        let before = dir.read("preferences.toml");
+        let mut data = dir.data(NOW);
+        assert_eq!(data.apply(Change::SubtitleSize(90)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(
+            data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::English))),
+            Saved::NotSaved(NotSaved::PrivateMode)
+        );
+        assert_eq!(data.preferences().subtitle.size, 90, "appliqué à la session");
+        assert_eq!(dir.read("preferences.toml"), before, "mode privé : rien n'est écrit");
     }
 
     #[test]
@@ -1066,7 +1207,7 @@ mod tests {
         let mut data = dir.data(NOW);
         assert_eq!(data.replace_faulty_file(NOW), Saved::Written);
         assert_eq!(fault_code(data.fault()), 0);
-        assert!(contains(&dir.read("preferences.toml"), "version = 2"));
+        assert!(contains(&dir.read("preferences.toml"), "version = 3"));
         let _ = data.on_started(&film(), DURATION, NOW);
         assert!(dir.names().contains(&"recent.dat".to_owned()));
     }

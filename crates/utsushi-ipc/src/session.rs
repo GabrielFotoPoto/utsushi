@@ -10,8 +10,14 @@
 //! analyseur : `Hello`, `Hello`, `Open`, `Probe`.
 
 use crate::error::IpcError;
-use crate::limits::{MAX_AUDIO_PENDING_BLOCKS, MAX_POOL_SLOTS, MAX_STALE_MESSAGES};
-use crate::message::{Kind, Message, Role};
+use std::collections::VecDeque;
+
+use crate::limits::{
+    MAX_AUDIO_PENDING_BLOCKS, MAX_IMAGE_CHUNK, MAX_LIVE_IMAGES, MAX_OUTSTANDING_WINDOWS, MAX_POOL_SLOTS,
+    MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS,
+    MAX_WINDOW_IMAGE_BYTES, MAX_WINDOW_IMAGES,
+};
+use crate::message::{Kind, Message, Role, SubtitleCue, SubtitleImageHeader, is_image_subtitle_codec};
 
 /// Le fils que la session surveille.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,12 +25,14 @@ pub enum Peer {
     Analyze,
     Decode,
     Audio,
+    /// Analyse d'un fichier de sous-titres (lot T.2a) : `Open`, puis des lots de cues jusqu'à `last`.
+    Subtitles,
 }
 
 impl Peer {
     fn role(self) -> Role {
         match self {
-            Peer::Analyze => Role::Analyze,
+            Peer::Analyze | Peer::Subtitles => Role::Analyze,
             Peer::Decode => Role::Decode,
             Peer::Audio => Role::Audio,
         }
@@ -40,7 +48,12 @@ pub enum State {
     Idle,
     /// Analyse : `Open` envoyé, la sonde est attendue.
     AwaitProbe,
-    /// Analyse : sonde reçue, session terminée.
+    /// Analyse de sous-titres : `Open` envoyé, des lots de cues sont attendus jusqu'à `last`.
+    AwaitCues,
+    /// Sous-titres en images (v8) : `OpenSubtitles` avec un indice image envoyé ; le principal demande des fenêtres de temps
+    /// et le fils répond des images à palette par morceaux, jusqu'à la fermeture de la session.
+    SubtitleImages,
+    /// Analyse : sonde reçue (ou dernier lot de cues), session terminée.
     Done,
     /// Décodage : `Open` envoyé, le pool est attendu.
     AwaitPoolInit,
@@ -74,9 +87,27 @@ pub struct Session {
     stale: u32,
     audio_ring_bytes: u32,
     audio_channels: u8,
+    /// Sélection de piste envoyée et pas encore répondue : (époque, identifiant). Un saut ne l'efface pas : le fils
+    /// honnête répond sous l'époque de la sélection avant de passer à la suivante.
+    audio_select_pending: Option<(u32, u32)>,
     /// Blocs PCM annoncés `(offset_bytes, frames)` en attente de `AudioBlockRelease` (borné à `MAX_AUDIO_PENDING_BLOCKS`).
     /// Blocs audio en attente de libération : (décalage, trames, canaux du format en vigueur à leur arrivée).
     audio_pending: Vec<(u32, u32, u8)>,
+    /// Cues de sous-titres reçues dans la session (borné à `MAX_SUBTITLE_CUES`).
+    cue_total: usize,
+    batch_total: usize,
+    byte_total: usize,
+    span_total: usize,
+    /// Fenêtres d'images demandées et pas encore terminées : (époque, début, fin), dans l'ordre d'envoi.
+    windows: VecDeque<(u32, i64, i64)>,
+    /// Image en cours de réception : en-tête, octets déjà reçus, prochain numéro de morceau.
+    image_in_progress: Option<(SubtitleImageHeader, u32, u16)>,
+    /// Images et octets de la fenêtre en cours, et fins des images encore affichées (plafond d'images vivantes).
+    window_images: usize,
+    window_bytes: usize,
+    live_ends: Vec<i64>,
+    /// Début de la dernière image de la fenêtre : les débuts ne reculent pas (sinon le plafond des images vivantes se contourne).
+    last_image_start: i64,
 }
 
 impl Session {
@@ -91,7 +122,18 @@ impl Session {
             stale: 0,
             audio_ring_bytes: 0,
             audio_channels: 0,
+            audio_select_pending: None,
             audio_pending: Vec::new(),
+            cue_total: 0,
+            batch_total: 0,
+            byte_total: 0,
+            span_total: 0,
+            windows: VecDeque::new(),
+            image_in_progress: None,
+            window_images: 0,
+            window_bytes: 0,
+            live_ends: Vec::new(),
+            last_image_start: i64::MIN,
         }
     }
 
@@ -143,11 +185,28 @@ impl Session {
             Message::Open { epoch, .. } => self.send_open(*epoch),
             Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
             Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
+            Message::OpenSubtitles { epoch, format_hint, .. } if self.peer == Peer::Subtitles => {
+                self.send_open_subtitles(*epoch, is_image_subtitle_codec(*format_hint))
+            }
+            Message::OpenSubtitles { .. } => Err(self.out_of_sequence(msg)),
+            Message::SubtitleWindow { epoch, from_ms, to_ms }
+                if self.peer == Peer::Subtitles && self.state == State::SubtitleImages =>
+            {
+                self.send_window(*epoch, *from_ms, *to_ms)
+            }
+            Message::SubtitleWindow { .. } => Err(self.out_of_sequence(msg)),
             Message::Seek { epoch, .. } => self.send_seek(*epoch),
             Message::Step { epoch } if self.peer == Peer::Decode => self.send_in_epoch(msg, *epoch),
             Message::Step { .. } => Err(self.out_of_sequence(msg)),
             Message::Stats { epoch } | Message::Rate { epoch, .. } => self.send_in_epoch(msg, *epoch),
-            Message::SelectAudioTrack { epoch, .. } if self.peer == Peer::Audio => self.send_in_epoch(msg, *epoch),
+            Message::SelectAudioTrack { epoch, track_id } if self.peer == Peer::Audio => {
+                self.send_in_epoch(msg, *epoch)?;
+                if self.audio_select_pending.is_some() {
+                    return Err(self.out_of_sequence(msg));
+                }
+                self.audio_select_pending = Some((*epoch, *track_id));
+                Ok(())
+            }
             Message::SelectAudioTrack { .. } => Err(self.out_of_sequence(msg)),
             Message::AudioBlockRelease { epoch, offset_bytes, frames } if self.peer == Peer::Audio => {
                 self.send_audio_release(*epoch, *offset_bytes, *frames)
@@ -167,7 +226,11 @@ impl Session {
             | Message::StatsReply { .. }
             | Message::AudioRingInit(_)
             | Message::AudioTrackReply { .. }
-            | Message::AudioBlockReady { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::AudioBlockReady { .. }
+            | Message::SubtitleCues { .. }
+            | Message::SubtitleImage(_)
+            | Message::SubtitleImageData { .. }
+            | Message::SubtitleWindowDone { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -200,6 +263,26 @@ impl Session {
                 self.state = State::Done;
                 Ok(Verdict::Deliver)
             }
+            Message::SubtitleCues { last, cues } if self.peer == Peer::Subtitles && self.state == State::AwaitCues => {
+                self.accept_cues(cues)?;
+                if *last {
+                    self.state = State::Done;
+                }
+                Ok(Verdict::Deliver)
+            }
+            Message::SubtitleImage(header) if self.peer == Peer::Subtitles && self.state == State::SubtitleImages => {
+                self.receive_image_header(header)
+            }
+            Message::SubtitleImageData { epoch, index, bytes }
+                if self.peer == Peer::Subtitles && self.state == State::SubtitleImages =>
+            {
+                self.receive_image_chunk(*epoch, *index, bytes.len())
+            }
+            Message::SubtitleWindowDone { epoch, from_ms }
+                if self.peer == Peer::Subtitles && self.state == State::SubtitleImages =>
+            {
+                self.receive_window_done(*epoch, *from_ms)
+            }
             Message::PoolInit(pool) if self.peer == Peer::Decode && self.state == State::AwaitPoolInit => {
                 let current = self.epoch.unwrap_or_default();
                 if pool.epoch != current {
@@ -228,17 +311,29 @@ impl Session {
             Message::AudioBlockReady { epoch, offset_bytes, frames, .. }
                 if self.peer == Peer::Audio && self.is_streaming() =>
             {
+                // Un fils honnête répond à la sélection avant de passer à une époque plus récente.
+                if self.audio_select_pending.is_some_and(|(pending_epoch, _)| *epoch > pending_epoch) {
+                    return Err(self.out_of_sequence(msg));
+                }
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
                 self.accept_audio_block(*offset_bytes, *frames)
             }
-            Message::AudioTrackReply { epoch, code, channels, .. }
+            Message::AudioTrackReply { epoch, track_id, code, channels, .. }
                 if self.peer == Peer::Audio && self.is_streaming() =>
             {
-                if self.is_stale(*epoch)? {
-                    return self.count_stale();
+                // Seule la réponse exacte à la sélection envoyée est livrée, une seule fois ; elle peut venir d'avant un
+                // saut (le fils répond sous l'époque où il a reçu la sélection, et le format du tampon a changé quand
+                // même). Toute autre réponse (non sollicitée, doublon, autre piste ou époque) ferme la session.
+                let current = self.epoch.unwrap_or_default();
+                if *epoch > current {
+                    return Err(IpcError::EpochFromFuture { current, got: *epoch });
                 }
+                if self.audio_select_pending != Some((*epoch, *track_id)) {
+                    return Err(self.out_of_sequence(msg));
+                }
+                self.audio_select_pending = None;
                 // Une bascule réussie change le format des blocs suivants : les bornes se calculent avec les
                 // nouveaux canaux ; les blocs déjà en vol gardent les leurs (voir `audio_pending`).
                 if code.is_none() {
@@ -247,6 +342,9 @@ impl Session {
                 Ok(Verdict::Deliver)
             }
             Message::Eos { epoch } if self.is_streaming() => {
+                if self.audio_select_pending.is_some_and(|(pending_epoch, _)| *epoch > pending_epoch) {
+                    return Err(self.out_of_sequence(msg));
+                }
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
                 }
@@ -264,6 +362,8 @@ impl Session {
             }
             Message::Open { .. }
             | Message::OpenAudio { .. }
+            | Message::OpenSubtitles { .. }
+            | Message::SubtitleWindow { .. }
             | Message::FrameRelease { .. }
             | Message::Seek { .. }
             | Message::Step { .. }
@@ -273,6 +373,153 @@ impl Session {
             | Message::AudioBlockRelease { .. } => Err(IpcError::WrongDirection(msg.kind())),
             _ => Err(self.out_of_sequence(msg)),
         }
+    }
+
+    /// Ouverture d'une session de sous-titres (v8) : un indice image ouvre un flux de fenêtres, le reste attend des cues.
+    fn send_open_subtitles(&mut self, epoch: u32, images: bool) -> Result<(), IpcError> {
+        match self.state {
+            State::Idle => {
+                self.epoch = Some(epoch);
+                self.state = if images { State::SubtitleImages } else { State::AwaitCues };
+                Ok(())
+            }
+            state => Err(IpcError::OutOfSequence { message: Kind::OpenSubtitles, state }),
+        }
+    }
+
+    /// Une fenêtre d'images : de l'époque courante (au plus deux en attente) ou d'une époque supérieure (saut : les
+    /// fenêtres en cours sont abandonnées, leurs images encore en route seront jetées comme périmées).
+    fn send_window(&mut self, epoch: u32, from_ms: i64, to_ms: i64) -> Result<(), IpcError> {
+        let current = self.epoch.unwrap_or_default();
+        if epoch < current {
+            return Err(IpcError::EpochNotIncreasing { current, got: epoch });
+        }
+        if epoch > current {
+            self.epoch = Some(epoch);
+            self.windows.clear();
+            self.image_in_progress = None;
+            self.window_images = 0;
+            self.window_bytes = 0;
+            self.live_ends.clear();
+            self.last_image_start = i64::MIN;
+            // Un saut repart à zéro : le compte des messages périmés ne cumule pas les sauts d'un fils honnête.
+            self.stale = 0;
+        } else if self.windows.len() >= MAX_OUTSTANDING_WINDOWS {
+            return Err(IpcError::OutOfSequence { message: Kind::SubtitleWindow, state: self.state });
+        }
+        self.windows.push_back((epoch, from_ms, to_ms));
+        Ok(())
+    }
+
+    /// Époque d'un message d'image : périmée (jetée, comptée), future (refusée) ou courante.
+    fn image_epoch(&mut self, epoch: u32) -> Result<Option<Verdict>, IpcError> {
+        if self.is_stale(epoch)? {
+            return self.count_stale().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn receive_image_header(&mut self, header: &SubtitleImageHeader) -> Result<Verdict, IpcError> {
+        if let Some(verdict) = self.image_epoch(header.epoch)? {
+            return Ok(verdict);
+        }
+        let kind = Kind::SubtitleImage;
+        let Some(&(_, from_ms, to_ms)) = self.windows.front() else {
+            return Err(IpcError::OutOfSequence { message: kind, state: self.state });
+        };
+        if self.image_in_progress.is_some() {
+            return Err(IpcError::OutOfSequence { message: kind, state: self.state });
+        }
+        // L'image doit s'afficher dans la fenêtre demandée.
+        if header.end_ms <= from_ms || header.start_ms >= to_ms {
+            return Err(IpcError::InvalidField("image_window"));
+        }
+        self.window_images += 1;
+        self.window_bytes += header.data_len as usize;
+        if self.window_images > MAX_WINDOW_IMAGES || self.window_bytes > MAX_WINDOW_IMAGE_BYTES {
+            return Err(IpcError::InvalidField("window_images"));
+        }
+        if header.start_ms < self.last_image_start {
+            return Err(IpcError::InvalidField("image_order"));
+        }
+        self.last_image_start = header.start_ms;
+        self.live_ends.retain(|end| *end > header.start_ms);
+        if self.live_ends.len() >= MAX_LIVE_IMAGES {
+            return Err(IpcError::InvalidField("live_images"));
+        }
+        self.image_in_progress = Some((header.clone(), 0, 0));
+        Ok(Verdict::Deliver)
+    }
+
+    fn receive_image_chunk(&mut self, epoch: u32, index: u16, len: usize) -> Result<Verdict, IpcError> {
+        if let Some(verdict) = self.image_epoch(epoch)? {
+            return Ok(verdict);
+        }
+        let Some((header, received, next_index)) = self.image_in_progress.as_mut() else {
+            return Err(IpcError::OutOfSequence { message: Kind::SubtitleImageData, state: self.state });
+        };
+        if index != *next_index {
+            return Err(IpcError::InvalidField("image_chunk_index"));
+        }
+        let total = received.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+        if total > header.data_len {
+            return Err(IpcError::InvalidField("image_chunk_overflow"));
+        }
+        // Tout morceau non final est plein : le nombre de morceaux est borné par la longueur annoncée (jamais 65 535).
+        if total < header.data_len && len != MAX_IMAGE_CHUNK {
+            return Err(IpcError::InvalidField("image_chunk_size"));
+        }
+        *received = total;
+        *next_index += 1;
+        if total == header.data_len {
+            self.live_ends.push(header.end_ms);
+            self.image_in_progress = None;
+        }
+        Ok(Verdict::Deliver)
+    }
+
+    fn receive_window_done(&mut self, epoch: u32, from_ms: i64) -> Result<Verdict, IpcError> {
+        if let Some(verdict) = self.image_epoch(epoch)? {
+            return Ok(verdict);
+        }
+        let kind = Kind::SubtitleWindowDone;
+        if self.image_in_progress.is_some() {
+            return Err(IpcError::InvalidField("image_incomplete"));
+        }
+        match self.windows.front() {
+            Some(&(_, from, _)) if from == from_ms => {
+                self.windows.pop_front();
+                self.window_images = 0;
+                self.window_bytes = 0;
+                self.live_ends.clear();
+                self.last_image_start = i64::MIN;
+                Ok(Verdict::Deliver)
+            }
+            Some(_) => Err(IpcError::InvalidField("window_done")),
+            None => Err(IpcError::OutOfSequence { message: kind, state: self.state }),
+        }
+    }
+
+    /// Plafonds globaux de la session de sous-titres : cues, lots, octets de texte et fragments cumulés.
+    fn accept_cues(&mut self, cues: &[SubtitleCue]) -> Result<(), IpcError> {
+        let spans: usize = cues.iter().flat_map(|cue| &cue.lines).map(|line| line.spans.len()).sum();
+        let bytes: usize =
+            cues.iter().flat_map(|cue| &cue.lines).flat_map(|line| &line.spans).map(|span| span.text.len()).sum();
+        self.batch_total += 1;
+        self.cue_total += cues.len();
+        self.byte_total += bytes;
+        self.span_total += spans;
+        for (over, field) in [
+            (self.batch_total > MAX_SUBTITLE_BATCHES, "batches"),
+            (self.cue_total > MAX_SUBTITLE_CUES, "cues"),
+            (self.byte_total > MAX_SUBTITLE_BYTES, "bytes"),
+            (self.span_total > MAX_SUBTITLE_SPANS, "spans"),
+        ] {
+            if over {
+                return Err(IpcError::InvalidField(field));
+            }
+        }
+        Ok(())
     }
 
     fn is_streaming(&self) -> bool {
@@ -326,6 +573,7 @@ impl Session {
                     Peer::Analyze => State::AwaitProbe,
                     Peer::Decode => State::AwaitPoolInit,
                     Peer::Audio => State::AwaitAudioRingInit,
+                    Peer::Subtitles => State::AwaitCues,
                 };
                 Ok(())
             }

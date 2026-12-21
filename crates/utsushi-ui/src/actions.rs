@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::menu::MenuPress;
+use crate::shortcuts::ShortcutsPress;
 
 /// Les actions du lecteur. Un identifiant de plus ne se crée qu'ici (liste fermée de C39, plus `FocusBar`,
 /// nécessaire à C37 : la barre du plein écran doit être atteignable au clavier).
@@ -37,6 +38,10 @@ pub enum ActionId {
     NextFile,
     /// Fichier précédent du dossier (2.4, C81).
     PreviousFile,
+    /// Chapitre suivant (Page suivante ou Alt+Droite, #76).
+    NextChapter,
+    /// Chapitre précédent ou début du chapitre courant (Page précédente ou Alt+Gauche, #76).
+    PreviousChapter,
     /// Ouvrir le dossier du fichier dans l'Explorateur, fichier sélectionné (2.4, C83).
     OpenLocation,
     /// Fermer le fichier sans quitter le lecteur (2.4, C84).
@@ -90,6 +95,8 @@ pub enum ActionId {
     OpenFolder,
     /// Ouvre ou replie le panneau de la liste de lecture (S.7 vidéo, Ctrl+Maj+P).
     TogglePlaylist,
+    /// Active ou désactive le mode aléatoire de la liste de lecture (Ctrl+Maj+S).
+    TogglePlaylistShuffle,
     /// Ferme le panneau de la liste de lecture et rend le focus à la fenêtre (Échap).
     ClosePlaylist,
     /// Navigation clavier dans la liste de lecture : ligne précédente, suivante, première, dernière, lire.
@@ -100,10 +107,25 @@ pub enum ActionId {
     PlaylistPlay,
     /// Ouvre le menu contextuel : clic droit, touche Menu, Maj+F10 (lot M.0).
     OpenContextMenu,
+    /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
+    NextAudioTrack,
+    /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
+    /// Touche : Ctrl+Maj+N.
+    NextSubtitleTrack,
+    /// Ouvre le sélecteur de fichier de sous-titres (lot T.2b) ; sans vidéo, ne fait rien. Aucune touche par défaut.
+    OpenSubtitles,
+    /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
+    Shortcuts,
+    /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
+    CloseShortcuts,
+    /// Ouvre la fenêtre Propriétés du fichier (lot T2, Ctrl+P).
+    Properties,
+    /// Ferme la fenêtre Propriétés (Échap, lot T2).
+    CloseProperties,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 53] = [
+    pub const ALL: [ActionId; 63] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -121,6 +143,8 @@ impl ActionId {
         ActionId::ExitMinimal,
         ActionId::NextFile,
         ActionId::PreviousFile,
+        ActionId::NextChapter,
+        ActionId::PreviousChapter,
         ActionId::OpenLocation,
         ActionId::CloseFile,
         ActionId::Faster,
@@ -150,6 +174,7 @@ impl ActionId {
         ActionId::ToggleMute,
         ActionId::OpenFolder,
         ActionId::TogglePlaylist,
+        ActionId::TogglePlaylistShuffle,
         ActionId::ClosePlaylist,
         ActionId::PlaylistUp,
         ActionId::PlaylistDown,
@@ -157,6 +182,13 @@ impl ActionId {
         ActionId::PlaylistLast,
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
+        ActionId::NextAudioTrack,
+        ActionId::NextSubtitleTrack,
+        ActionId::OpenSubtitles,
+        ActionId::Shortcuts,
+        ActionId::CloseShortcuts,
+        ActionId::Properties,
+        ActionId::CloseProperties,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -179,6 +211,8 @@ impl ActionId {
             ActionId::ExitMinimal => "exit-minimal",
             ActionId::NextFile => "next-file",
             ActionId::PreviousFile => "previous-file",
+            ActionId::NextChapter => "next-chapter",
+            ActionId::PreviousChapter => "previous-chapter",
             ActionId::OpenLocation => "open-location",
             ActionId::CloseFile => "close-file",
             ActionId::Faster => "faster",
@@ -208,6 +242,7 @@ impl ActionId {
             ActionId::ToggleMute => "toggle-mute",
             ActionId::OpenFolder => "open-folder",
             ActionId::TogglePlaylist => "toggle-playlist",
+            ActionId::TogglePlaylistShuffle => "toggle-playlist-shuffle",
             ActionId::ClosePlaylist => "close-playlist",
             ActionId::PlaylistUp => "playlist-up",
             ActionId::PlaylistDown => "playlist-down",
@@ -215,6 +250,13 @@ impl ActionId {
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
+            ActionId::NextAudioTrack => "next-audio-track",
+            ActionId::NextSubtitleTrack => "next-subtitle-track",
+            ActionId::OpenSubtitles => "open-subtitles",
+            ActionId::Shortcuts => "shortcuts",
+            ActionId::CloseShortcuts => "close-shortcuts",
+            ActionId::Properties => "properties",
+            ActionId::CloseProperties => "close-properties",
         }
     }
 
@@ -251,6 +293,8 @@ pub enum KeyCode {
 /// Code Windows de la touche Maj, pour lire son état pendant un glissement (un modificateur, pas un raccourci) :
 /// la table reste le seul endroit qui nomme des touches.
 pub const SHIFT_CODE: i32 = 0x10;
+/// Code Windows de la touche Alt, pour suspendre temporairement l'aimantation pendant un déplacement.
+pub const ALT_CODE: i32 = 0x12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
@@ -404,6 +448,10 @@ fn key_name(code: KeyCode) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Context {
     Always,
+    /// Le panneau « Raccourcis clavier » est ouvert : Échap et F1 le ferment en priorité.
+    ShortcutsShown,
+    /// La fenêtre Propriétés est ouverte (lot T2) : Échap la ferme.
+    PropertiesShown,
     PreferencesShown,
     ErrorShown,
     /// La boîte « Aller à un temps » est ouverte (2.3) : Échap la ferme.
@@ -426,6 +474,8 @@ pub enum Context {
 /// L'état qui sélectionne les liaisons actives. Priorité : panneau des préférences, erreur, plein écran, puis toujours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
+    pub shortcuts_shown: bool,
+    pub properties_shown: bool,
     pub preferences_shown: bool,
     pub error_shown: bool,
     pub goto_shown: bool,
@@ -447,6 +497,8 @@ pub struct ContextState {
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
+            self.shortcuts_shown.then_some(Context::ShortcutsShown),
+            self.properties_shown.then_some(Context::PropertiesShown),
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
             self.goto_shown.then_some(Context::GotoShown),
@@ -507,10 +559,12 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
     ("RightClick", Context::Always, "context-menu"),
     ("Menu", Context::Always, "context-menu"),
     ("Shift+F10", Context::Always, "context-menu"),
@@ -540,6 +594,10 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
     ("Ctrl+Comma", Context::Always, "preferences"),
     ("Ctrl+PageDown", Context::Always, "next-file"),
     ("Ctrl+PageUp", Context::Always, "previous-file"),
+    ("PageDown", Context::Always, "next-chapter"),
+    ("PageUp", Context::Always, "previous-chapter"),
+    ("Alt+Right", Context::Always, "next-chapter"),
+    ("Alt+Left", Context::Always, "previous-chapter"),
     ("Ctrl+E", Context::Always, "open-location"),
     ("Ctrl+W", Context::Always, "close-file"),
     ("Ctrl+Shift+Up", Context::Always, "faster"),
@@ -555,6 +613,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
     ("Ctrl+T", Context::Always, "goto-time"),
     ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
     ("Ctrl+Right", Context::Always, "step-frame"),
+    ("Escape", Context::PropertiesShown, "close-properties"),
     ("Escape", Context::GotoShown, "close-goto"),
     ("Escape", Context::PreferencesShown, "close-preferences"),
     ("Escape", Context::ErrorShown, "dismiss-error"),
@@ -574,6 +633,12 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 65] = [
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
+    ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
+    ("Ctrl+Shift+N", Context::Always, "next-subtitle-track"),
+    ("F1", Context::Always, "shortcuts"),
+    ("Shift+?", Context::Always, "shortcuts"),
+    ("Escape", Context::ShortcutsShown, "close-shortcuts"),
+    ("F1", Context::ShortcutsShown, "close-shortcuts"),
 ];
 
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
@@ -637,12 +702,24 @@ impl MenuPress {
         match input {
             Input::Key(KeyCode::Up, Modifiers::NONE) => MenuPress::Up,
             Input::Key(KeyCode::Down, Modifiers::NONE) => MenuPress::Down,
+            Input::Key(KeyCode::Left, Modifiers::NONE) => MenuPress::Left,
+            Input::Key(KeyCode::Right, Modifiers::NONE) => MenuPress::Right,
             Input::Key(KeyCode::Home, Modifiers::NONE) => MenuPress::First,
             Input::Key(KeyCode::End, Modifiers::NONE) => MenuPress::Last,
             Input::Key(KeyCode::Enter | KeyCode::Space, Modifiers::NONE) => MenuPress::Activate,
             Input::Key(KeyCode::Escape | KeyCode::Menu, Modifiers::NONE) => MenuPress::Close,
             Input::Key(KeyCode::F(10), Modifiers { ctrl: false, alt: false, shift: true }) => MenuPress::Close,
             _ => MenuPress::Other,
+        }
+    }
+}
+
+impl ShortcutsPress {
+    /// Réduit une touche de la fenêtre des raccourcis : Échap ou F1 ferment le panneau.
+    pub fn from_input(input: Input) -> ShortcutsPress {
+        match input {
+            Input::Key(KeyCode::Escape | KeyCode::F(1), Modifiers::NONE) => ShortcutsPress::Close,
+            _ => ShortcutsPress::Other,
         }
     }
 }
@@ -715,10 +792,17 @@ mod tests {
         }
     }
 
+    /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
+    /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
+    const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
+
     #[test]
     fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {
         let table = table();
         for action in ActionId::ALL {
+            if MENU_ONLY.contains(&action) {
+                continue;
+            }
             assert!(!table.inputs_of(action).is_empty(), "{} n'a aucune entrée", action.name());
         }
     }
@@ -741,6 +825,13 @@ mod tests {
         assert_eq!(table.resolve(key(KeyCode::Enter, Modifiers::ALT), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(Input::gesture(Gesture::DoubleClick), none), Some(ActionId::ToggleFullscreen));
         assert_eq!(table.resolve(key(KeyCode::Char(','), Modifiers::CTRL), none), Some(ActionId::Preferences));
+        assert_eq!(table.resolve(key(KeyCode::Char('p'), Modifiers::CTRL), none), Some(ActionId::Properties));
+        assert_eq!(
+            table.resolve(key(KeyCode::Char('p'), Modifiers { ctrl: true, alt: false, shift: true }), none),
+            Some(ActionId::TogglePlaylist)
+        );
+        let props_open = ContextState { properties_shown: true, ..ContextState::default() };
+        assert_eq!(table.resolve(key(KeyCode::Escape, Modifiers::NONE), props_open), Some(ActionId::CloseProperties));
     }
 
     #[test]
@@ -859,6 +950,9 @@ mod tests {
         // C21 : toutes les fonctions du lot sont atteignables sans souris.
         let table = ActionTable::standard().unwrap();
         for action in ActionId::ALL {
+            if MENU_ONLY.contains(&action) {
+                continue;
+            }
             let inputs = table.inputs_of(action);
             assert!(inputs.iter().any(|input| matches!(input, Input::Key(..))), "{action:?} n'a aucune touche");
         }
@@ -1270,12 +1364,17 @@ mod tests {
     }
 
     #[test]
-    fn given_the_file_keys_when_pressed_without_ctrl_then_nothing_is_bound() {
+    fn given_the_file_keys_when_pressed_without_ctrl_then_chapter_or_unbound() {
         let table = table();
-        for text in ["PageDown", "PageUp", "E", "W", "Shift+PageDown"] {
+        for text in ["E", "W", "Shift+PageDown"] {
             let input = Input::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(table.resolve(input, state(false, false)), None, "{text}");
         }
+        assert_eq!(table.resolve(Input::parse("PageDown").unwrap(), state(false, false)), Some(ActionId::NextChapter));
+        assert_eq!(
+            table.resolve(Input::parse("PageUp").unwrap(), state(false, false)),
+            Some(ActionId::PreviousChapter)
+        );
     }
 
     #[test]
@@ -1291,7 +1390,36 @@ mod tests {
         }
     }
 
+    /// ST.11 : « piste de sous-titres suivante » est liée à Ctrl+Maj+N, unique ; « Aléatoire » garde Ctrl+Maj+S et le temps
+    /// restant Ctrl+Maj+T.
+    #[test]
+    fn given_the_next_subtitle_track_action_when_the_table_is_read_then_ctrl_shift_n_is_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let resolve = |c| table.resolve(Input::Key(KeyCode::Char(c), ctrl_shift), none);
+        assert_eq!(resolve('n'), Some(ActionId::NextSubtitleTrack));
+        assert_eq!(resolve('s'), Some(ActionId::TogglePlaylistShuffle), "Aléatoire garde sa touche");
+        assert_eq!(resolve('t'), Some(ActionId::ToggleRemaining), "le temps restant garde sa touche");
+        assert_eq!(table.inputs_of(ActionId::NextSubtitleTrack).len(), 1);
+    }
+
     // --- Sous-lot 2.9 : image par image vers l'avant (C76) -------------------------------------------------------------
+
+    /// 4.7 : le raccourci a des modificateurs (D15), il est unique et atteignable au clavier.
+    #[test]
+    fn given_the_next_audio_track_action_when_the_table_is_read_then_ctrl_shift_u_is_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('u'), ctrl_shift), none), Some(ActionId::NextAudioTrack));
+        assert_eq!(
+            table.resolve(Input::Key(KeyCode::Char('u'), Modifiers { ctrl: false, alt: false, shift: false }), none),
+            None
+        );
+        assert_eq!(ActionId::NextAudioTrack.name(), "next-audio-track");
+        assert_eq!(table.inputs_of(ActionId::NextAudioTrack).len(), 1);
+    }
 
     #[test]
     fn given_the_step_frame_action_when_the_table_is_read_then_ctrl_right_is_bound_with_a_stable_name() {

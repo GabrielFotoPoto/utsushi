@@ -34,22 +34,7 @@ pub fn serve<R: Read + Seek>(
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
 ) -> Result<(), ServeError> {
-    match receive(input) {
-        Ok(Message::Hello { role: Role::Main }) => {}
-        Ok(other) => return Err(ServeError::Unexpected(other.kind())),
-        Err(error @ ServeError::Ipc(IpcError::UnsupportedVersion(_))) => {
-            // Annonce notre propre Hello pour qu'un principal d'une version future diagnostique l'incompatibilité.
-            let _ = send(output, &Message::Hello { role: Role::Analyze });
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    }
-    send(output, &Message::Hello { role: Role::Analyze })?;
-
-    let file_handle = match receive(input)? {
-        Message::Open { file_handle, .. } => file_handle,
-        other => return Err(ServeError::Unexpected(other.kind())),
-    };
+    let file_handle = hello_and_open(input, output)?;
     let mut reader = match open(file_handle) {
         Ok(reader) => reader,
         Err(error) => return send(output, &reply(Err(ProbeError::Io(error.kind())))),
@@ -74,10 +59,30 @@ pub fn serve<R: Read + Seek>(
     send(output, &Message::Probe(info))
 }
 
-fn receive(input: &mut impl Read) -> Result<Message, ServeError> {
+/// Poignée de main puis `Open` : rend la valeur de poignée de fichier reçue. Commune à l'analyse de média et à celle des
+/// sous-titres (`serve_subtitles`).
+pub(crate) fn hello_and_open(input: &mut impl Read, output: &mut impl Write) -> Result<u64, ServeError> {
+    match receive(input) {
+        Ok(Message::Hello { role: Role::Main }) => {}
+        Ok(other) => return Err(ServeError::Unexpected(other.kind())),
+        Err(error @ ServeError::Ipc(IpcError::UnsupportedVersion(_))) => {
+            // Annonce notre propre Hello pour qu'un principal d'une version future diagnostique l'incompatibilité.
+            let _ = send(output, &Message::Hello { role: Role::Analyze });
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
+    send(output, &Message::Hello { role: Role::Analyze })?;
+    match receive(input)? {
+        Message::Open { file_handle, .. } => Ok(file_handle),
+        other => Err(ServeError::Unexpected(other.kind())),
+    }
+}
+
+pub(crate) fn receive(input: &mut impl Read) -> Result<Message, ServeError> {
     read_message(input).map_err(ServeError::Ipc)?.ok_or(ServeError::Disconnected)
 }
 
-fn send(output: &mut impl Write, message: &Message) -> Result<(), ServeError> {
+pub(crate) fn send(output: &mut impl Write, message: &Message) -> Result<(), ServeError> {
     write_message(output, message).map(drop).map_err(ServeError::Ipc)
 }

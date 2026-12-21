@@ -8,7 +8,7 @@ SEED_ROOT="${FUZZ_SEED_DIR:-/work/fuzz/seeds}"
 usage() {
     echo "Usage : run.sh SECONDES [CIBLE...]" >&2
     echo "  SECONDES : entier entre 1 et $MAX_SECONDS par cible (obligatoire)" >&2
-    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, demux_mkv, decode_mp3, decode_ac3, ipc, preferences, recent, hvcc, srt (defaut : toutes)" >&2
+    echo "  CIBLE    : un ou plusieurs arguments parmi probe, demux_mov, demux_mkv, demux_avi, decode_mp3, decode_ac3, ipc, preferences, recent, hvcc, srt, pgs, vobsub (defaut : toutes)" >&2
 }
 
 if [ "$#" -lt 1 ]; then
@@ -35,13 +35,13 @@ if [ "${#SECONDS_PER_TARGET}" -gt 5 ] || [ "$SECONDS_PER_TARGET" -gt "$MAX_SECON
 fi
 
 if [ "$#" -eq 0 ]; then
-    set -- probe demux_mov demux_mkv decode_mp3 decode_ac3 ipc preferences recent hvcc srt
+    set -- probe demux_mov demux_mkv demux_avi decode_mp3 decode_ac3 ipc preferences recent hvcc srt pgs vobsub
 else
     for target in "$@"; do
         case "$target" in
-            probe|demux_mov|demux_mkv|decode_mp3|decode_ac3|ipc|preferences|recent|hvcc|srt) ;;
+            probe|demux_mov|demux_mkv|demux_avi|decode_mp3|decode_ac3|ipc|preferences|recent|hvcc|srt|pgs|vobsub) ;;
             *)
-                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, demux_mkv, decode_mp3, decode_ac3, ipc, preferences, recent, hvcc, srt)." >&2
+                echo "Erreur : cible inconnue '$target' (attendu : probe, demux_mov, demux_mkv, demux_avi, decode_mp3, decode_ac3, ipc, preferences, recent, hvcc, srt, pgs, vobsub)." >&2
                 usage
                 exit 2
                 ;;

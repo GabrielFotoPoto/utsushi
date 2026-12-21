@@ -97,6 +97,12 @@ msgstr "Volume {} %"
 msgid "Muet"
 msgstr "Muet"
 
+msgid "Chap. {}/{}"
+msgstr "Chap. {}/{}"
+
+msgid "Chap. {}/{} : {}"
+msgstr "Chap. {}/{} : {}"
+
 msgid "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 msgstr "Les retours à l'écran (+5 s, vitesse, débit) sont indisponibles sur cet ordinateur. La lecture continue normalement."
 
@@ -255,6 +261,9 @@ msgstr "Toujours au-dessus des autres fenêtres"
 
 msgid "Ouvrir en plein écran au démarrage"
 msgstr "Ouvrir en plein écran au démarrage"
+
+msgid "Bords magnétiques"
+msgstr "Bords magnétiques"
 
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
@@ -614,6 +623,12 @@ msgstr "Le son s'est arrêté"
 msgid "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 msgstr "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."
 
+msgid "Une autre piste audio est lue"
+msgstr "Une autre piste audio est lue"
+
+msgid "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."
+msgstr "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."
+
 msgid "Ouvrir un dossier"
 msgstr "Ouvrir un dossier"
 
@@ -709,3 +724,456 @@ msgstr "Afficher la liste de lecture"
 
 msgid "aucune liste : ouvrez un dossier"
 msgstr "aucune liste : ouvrez un dossier"
+
+msgid "Raccourcis clavier"
+msgstr "Raccourcis clavier"
+
+msgid "Fermer (Échap)"
+msgstr "Fermer (Échap)"
+
+msgid "LECTURE"
+msgstr "LECTURE"
+
+msgid "NAVIGATION"
+msgstr "NAVIGATION"
+
+msgid "SON"
+msgstr "SON"
+
+msgid "AFFICHAGE"
+msgstr "AFFICHAGE"
+
+msgid "FICHIERS"
+msgstr "FICHIERS"
+
+msgid "Lecture / Pause"
+msgstr "Lecture / Pause"
+
+msgid "Reculer de 5 s"
+msgstr "Reculer de 5 s"
+
+msgid "Avancer de 5 s"
+msgstr "Avancer de 5 s"
+
+msgid "Reculer de 30 s"
+msgstr "Reculer de 30 s"
+
+msgid "Avancer de 30 s"
+msgstr "Avancer de 30 s"
+
+msgid "Reculer de 5 min"
+msgstr "Reculer de 5 min"
+
+msgid "Avancer de 5 min"
+msgstr "Avancer de 5 min"
+
+msgid "Aller au début"
+msgstr "Aller au début"
+
+msgid "Aller à la fin"
+msgstr "Aller à la fin"
+
+msgid "Aller à un temps"
+msgstr "Aller à un temps"
+
+msgid "Fermer « Aller à un temps »"
+msgstr "Fermer « Aller à un temps »"
+
+msgid "Basculer durée / temps restant"
+msgstr "Basculer durée / temps restant"
+
+msgid "Image suivante"
+msgstr "Image suivante"
+
+msgid "Accélérer la lecture"
+msgstr "Accélérer la lecture"
+
+msgid "Ralentir la lecture"
+msgstr "Ralentir la lecture"
+
+msgid "Vitesse normale (1x)"
+msgstr "Vitesse normale (1x)"
+
+msgid "Effacer les repères A-B"
+msgstr "Effacer les repères A-B"
+
+msgid "Changer l'action de fin"
+msgstr "Changer l'action de fin"
+
+msgid "Choisir l'action de fin"
+msgstr "Choisir l'action de fin"
+
+msgid "Action de fin précédente"
+msgstr "Action de fin précédente"
+
+msgid "Action de fin suivante"
+msgstr "Action de fin suivante"
+
+msgid "Valider l'action de fin"
+msgstr "Valider l'action de fin"
+
+msgid "Fermer le choix de fin"
+msgstr "Fermer le choix de fin"
+
+msgid "Augmenter le volume"
+msgstr "Augmenter le volume"
+
+msgid "Diminuer le volume"
+msgstr "Diminuer le volume"
+
+msgid "Couper / rétablir le son"
+msgstr "Couper / rétablir le son"
+
+msgid "Toujours au-dessus"
+msgstr "Toujours au-dessus"
+
+msgid "Vue minimale"
+msgstr "Vue minimale"
+
+msgid "Afficher le débit vidéo"
+msgstr "Afficher le débit vidéo"
+
+msgid "Accéder à la barre en plein écran"
+msgstr "Accéder à la barre en plein écran"
+
+msgid "Fermer le message d'erreur"
+msgstr "Fermer le message d'erreur"
+
+msgid "Afficher les raccourcis clavier"
+msgstr "Afficher les raccourcis clavier"
+
+msgid "Fermer les raccourcis clavier"
+msgstr "Fermer les raccourcis clavier"
+
+msgid "Fichier précédent"
+msgstr "Fichier précédent"
+
+msgid "Ouvrir l'emplacement du fichier"
+msgstr "Ouvrir l'emplacement du fichier"
+
+msgid "Entrée précédente de la liste"
+msgstr "Entrée précédente de la liste"
+
+msgid "Entrée suivante de la liste"
+msgstr "Entrée suivante de la liste"
+
+msgid "Première entrée de la liste"
+msgstr "Première entrée de la liste"
+
+msgid "Dernière entrée de la liste"
+msgstr "Dernière entrée de la liste"
+
+msgid "Lire l'entrée sélectionnée"
+msgstr "Lire l'entrée sélectionnée"
+
+msgid "Poser le repère A"
+msgstr "Poser le repère A"
+
+msgid "Poser le repère B"
+msgstr "Poser le repère B"
+
+msgid "Chapitre suivant"
+msgstr "Chapitre suivant"
+
+msgid "Chapitre précédent"
+msgstr "Chapitre précédent"
+
+msgid "Propriétés..."
+msgstr "Propriétés..."
+
+msgid "Propriétés"
+msgstr "Propriétés"
+
+msgid "Fichier"
+msgstr "Fichier"
+
+msgid "Taille"
+msgstr "Taille"
+
+msgid "Conteneur"
+msgstr "Conteneur"
+
+msgid "Durée"
+msgstr "Durée"
+
+msgid "Vidéo"
+msgstr "Vidéo"
+
+msgid "Pistes"
+msgstr "Pistes"
+
+msgid "Sous-titres"
+msgstr "Sous-titres"
+
+msgid "Autre"
+msgstr "Autre"
+
+msgid "Canaux"
+msgstr "Canaux"
+
+msgid "Fréquence"
+msgstr "Fréquence"
+
+msgid "par défaut"
+msgstr "par défaut"
+
+msgid "Chapitres"
+msgstr "Chapitres"
+
+msgid "Copier"
+msgstr "Copier"
+
+msgid "Copié"
+msgstr "Copié"
+
+msgid "Copie impossible"
+msgstr "Copie impossible"
+
+msgid "Propriétés du fichier"
+msgstr "Propriétés du fichier"
+
+msgid "Fermer les propriétés"
+msgstr "Fermer les propriétés"
+
+msgid "Une seule piste audio lisible"
+msgstr "Une seule piste audio lisible"
+
+msgid "Audio : {} ({}/{})"
+msgstr "Audio : {} ({}/{})"
+
+msgid "Audio"
+msgstr "Audio"
+
+msgid "format non pris en charge"
+msgstr "format non pris en charge"
+
+msgid "format non pris en charge ({})"
+msgstr "format non pris en charge ({})"
+
+msgid "disposition des canaux non prise en charge"
+msgstr "disposition des canaux non prise en charge"
+
+msgid "fréquence non prise en charge"
+msgstr "fréquence non prise en charge"
+
+msgid "refusée par le décodeur"
+msgstr "refusée par le décodeur"
+
+msgid "piste non désignable"
+msgstr "piste non désignable"
+
+msgid "Piste audio suivante"
+msgstr "Piste audio suivante"
+
+msgid "Aléatoire"
+msgstr "Aléatoire"
+
+msgid "Lecture aléatoire de la liste"
+msgstr "Lecture aléatoire de la liste"
+
+msgid "Aléatoire : {} / {}"
+msgstr "Aléatoire : {} / {}"
+
+msgid "Ordre : Aléatoire"
+msgstr "Ordre : Aléatoire"
+
+msgid "Ordre : Séquentiel"
+msgstr "Ordre : Séquentiel"
+
+msgid "Sous-titres illisibles"
+msgstr "Sous-titres illisibles"
+
+msgid "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+msgstr "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+
+msgid "Sous-titres sur le réseau refusés"
+msgstr "Sous-titres sur le réseau refusés"
+
+msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+msgstr "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+
+msgid "Fichier de sous-titres trop grand"
+msgstr "Fichier de sous-titres trop grand"
+
+msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+msgstr "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+
+msgid "Fichier de sous-titres invalide"
+msgstr "Fichier de sous-titres invalide"
+
+msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+msgstr "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+
+msgid "Sous-titres indisponibles"
+msgstr "Sous-titres indisponibles"
+
+msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+msgstr "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+
+msgid "Ouvrir un fichier de sous-titres..."
+msgstr "Ouvrir un fichier de sous-titres..."
+
+msgid "ouvrez d'abord une vidéo"
+msgstr "ouvrez d'abord une vidéo"
+
+msgid "externe"
+msgstr "externe"
+
+msgid "Sous-titres SRT (*.srt)"
+msgstr "Sous-titres SRT (*.srt)"
+
+msgid "Ouvrir un fichier de sous-titres"
+msgstr "Ouvrir un fichier de sous-titres"
+
+
+msgid "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+msgstr "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+
+msgid "Marge"
+msgstr "Marge"
+
+msgid "Couleur du texte"
+msgstr "Couleur du texte"
+
+msgid "Fond"
+msgstr "Fond"
+
+msgid "Couleur du fond"
+msgstr "Couleur du fond"
+
+msgid "Position"
+msgstr "Position"
+
+msgid "Respecter le style du fichier"
+msgstr "Respecter le style du fichier"
+
+msgid "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+msgstr "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+
+msgid "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+msgstr "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+
+msgid "Ne s'applique pas aux sous-titres en image."
+msgstr "Ne s'applique pas aux sous-titres en image."
+
+msgid "Réinitialiser le style"
+msgstr "Réinitialiser le style"
+
+msgid "Blanc"
+msgstr "Blanc"
+
+msgid "Jaune"
+msgstr "Jaune"
+
+msgid "Cyan"
+msgstr "Cyan"
+
+msgid "Vert clair"
+msgstr "Vert clair"
+
+msgid "Aucun"
+msgstr "Aucun"
+
+msgid "Semi-transparent"
+msgstr "Semi-transparent"
+
+msgid "Opaque"
+msgstr "Opaque"
+
+msgid "Noir"
+msgstr "Noir"
+
+msgid "Bleu nuit"
+msgstr "Bleu nuit"
+
+msgid "Rouge sombre"
+msgstr "Rouge sombre"
+
+msgid "Haut"
+msgstr "Haut"
+
+msgid "Bas"
+msgstr "Bas"
+
+msgid "Langue préférée des sous-titres"
+msgstr "Langue préférée des sous-titres"
+
+msgid "Aucune préférence"
+msgstr "Aucune préférence"
+
+msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+msgstr "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+
+msgid "{} %"
+msgstr "{} %"
+
+msgid "{},{} %"
+msgstr "{},{} %"
+
+msgid "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+msgstr "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+
+msgid "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+msgstr "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+
+msgid "Bonjour, ceci est un aperçu de vos sous-titres."
+msgstr "Bonjour, ceci est un aperçu de vos sous-titres."
+
+msgid "Réduire la taille"
+msgstr "Réduire la taille"
+
+msgid "Agrandir la taille"
+msgstr "Agrandir la taille"
+
+msgid "Réduire la marge"
+msgstr "Réduire la marge"
+
+msgid "Augmenter la marge"
+msgstr "Augmenter la marge"
+msgid "Piste de sous-titres non prise en charge"
+msgstr "Piste de sous-titres non prise en charge"
+
+msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+msgstr "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+
+msgid "Sous-titres : désactivés"
+msgstr "Sous-titres : désactivés"
+
+msgid "Aucun sous-titre dans ce fichier"
+msgstr "Aucun sous-titre dans ce fichier"
+
+msgid "Sous-titres : {}"
+msgstr "Sous-titres : {}"
+
+msgid "Piste de sous-titres suivante"
+msgstr "Piste de sous-titres suivante"
+
+msgid "Désactivés"
+msgstr "Désactivés"
+
+msgid "Défaut"
+msgstr "Défaut"
+
+msgid "Forcés"
+msgstr "Forcés"
+
+msgid "SDH"
+msgstr "SDH"
+
+msgid "Langue préférée"
+msgstr "Langue préférée"
+
+msgid "sous-titre en images : pas encore pris en charge"
+msgstr "sous-titre en images : pas encore pris en charge"
+
+msgid "refusée à l'ouverture"
+msgstr "refusée à l'ouverture"
+
+msgid "Utiliser {} par défaut"
+msgstr "Utiliser {} par défaut"
+
+msgid "La piste active est {}."
+msgstr "La piste active est {}."
+
+msgid "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
+msgstr "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."

@@ -34,6 +34,10 @@ mod cli {
         println!("graine {} ; {:?} par cible", config.seed, config.time_per_target);
         let mut failed = false;
         for target in targets::ALL.iter().filter(|t| only.as_deref().is_none_or(|name| name == t.name)) {
+            if target.skeleton {
+                println!("{:<12} squelette, ignore", target.name);
+                continue;
+            }
             let report = fuzz(target, &config);
             match report.failure {
                 None => println!("{:<12} {:>9} entrées, aucun défaut", report.target, report.iterations),
@@ -73,5 +77,19 @@ mod cli {
             }
         }
         Some((config, only))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{run, targets};
+
+        #[test]
+        fn given_toutes_les_cibles_actives_when_vobsub_lancee_en_cli_then_retourne_0_et_inconnue_retourne_2() {
+            assert!(targets::ALL.iter().all(|t| !t.skeleton), "aucune cible squelette ne doit subsister");
+            let code = run(["--only", "vobsub", "--seconds", "0"].into_iter().map(str::to_owned));
+            assert_eq!(code, 0, "la cible vobsub doit passer en CLI");
+            let unknown = run(["--only", "cible-inconnue", "--seconds", "0"].into_iter().map(str::to_owned));
+            assert_eq!(unknown, 2, "une cible inconnue doit retourner 2");
+        }
     }
 }

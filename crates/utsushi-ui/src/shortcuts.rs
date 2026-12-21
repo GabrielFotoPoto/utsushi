@@ -1,0 +1,150 @@
+//! Écran des raccourcis clavier : génération de la liste depuis la table d'actions (`ActionTable`).
+//!
+//! Aucune touche ni aucun libellé n'est recopié à la main ici : les groupes couvrent exhaustivement `ActionId`,
+//! les touches sont lues dans `ActionTable::inputs_of`, et les libellés viennent de `Texts` (`ui/texts.slint`,
+//! traduits en français et en anglais).
+
+use crate::actions::{ActionId, ActionTable};
+
+/// Catégorie d'affichage dans le panneau « Raccourcis clavier ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutGroup {
+    Playback,
+    Navigation,
+    Audio,
+    Display,
+    Files,
+}
+
+impl ShortcutGroup {
+    /// Ordre d'affichage des groupes (identique à la maquette validée).
+    pub const ALL: [ShortcutGroup; 5] = [
+        ShortcutGroup::Playback,
+        ShortcutGroup::Navigation,
+        ShortcutGroup::Audio,
+        ShortcutGroup::Display,
+        ShortcutGroup::Files,
+    ];
+
+    /// Identifiant stable passé à `Texts.shortcut-group(...)`.
+    pub fn id(self) -> &'static str {
+        match self {
+            ShortcutGroup::Playback => "playback",
+            ShortcutGroup::Navigation => "navigation",
+            ShortcutGroup::Audio => "audio",
+            ShortcutGroup::Display => "display",
+            ShortcutGroup::Files => "files",
+        }
+    }
+}
+
+/// Une ligne générée depuis la table d'actions : groupe, action et touches liées formatées.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub group: ShortcutGroup,
+    pub action: ActionId,
+    /// Touches liées dans la table, séparées par ` / `.
+    pub keys: String,
+}
+
+/// Une touche pressée dans la fenêtre des raccourcis, réduite à ce qu'elle comprend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutsPress {
+    /// Fermer le panneau (Échap ou F1).
+    Close,
+    /// Toute autre touche (laissée à Slint pour la navigation au clavier).
+    Other,
+}
+
+/// Groupe d'affichage d'une action. Le `match` est exhaustif : tout nouvel `ActionId` doit choisir son groupe.
+pub fn group_of(action: ActionId) -> ShortcutGroup {
+    match action {
+        ActionId::PlayPause
+        | ActionId::StepFrame
+        | ActionId::Faster
+        | ActionId::Slower
+        | ActionId::NormalRate
+        | ActionId::SetMarkerA
+        | ActionId::SetMarkerB
+        | ActionId::ClearMarkers
+        | ActionId::ToggleFileLoop
+        | ActionId::CycleEndAction
+        | ActionId::OpenEndChoice
+        | ActionId::EndChoiceLeft
+        | ActionId::EndChoiceRight
+        | ActionId::EndChoiceConfirm
+        | ActionId::CloseEndChoice => ShortcutGroup::Playback,
+
+        ActionId::Back
+        | ActionId::Forward
+        | ActionId::BackMedium
+        | ActionId::ForwardMedium
+        | ActionId::BackLong
+        | ActionId::ForwardLong
+        | ActionId::NextChapter
+        | ActionId::PreviousChapter
+        | ActionId::Start
+        | ActionId::End
+        | ActionId::GotoTime
+        | ActionId::CloseGoto
+        | ActionId::ToggleRemaining => ShortcutGroup::Navigation,
+
+        ActionId::VolumeUp
+        | ActionId::VolumeDown
+        | ActionId::ToggleMute
+        | ActionId::NextAudioTrack
+        | ActionId::NextSubtitleTrack => ShortcutGroup::Audio,
+
+        ActionId::ToggleFullscreen
+        | ActionId::ExitFullscreen
+        | ActionId::ToggleAlwaysOnTop
+        | ActionId::ToggleMinimal
+        | ActionId::ExitMinimal
+        | ActionId::ToggleBitrate
+        | ActionId::FocusBar
+        | ActionId::Preferences
+        | ActionId::ClosePreferences
+        | ActionId::DismissError
+        | ActionId::OpenContextMenu
+        | ActionId::Shortcuts
+        | ActionId::CloseShortcuts => ShortcutGroup::Display,
+
+        ActionId::Open
+        | ActionId::OpenFolder
+        | ActionId::OpenSubtitles
+        | ActionId::NextFile
+        | ActionId::PreviousFile
+        | ActionId::OpenLocation
+        | ActionId::CloseFile
+        | ActionId::Properties
+        | ActionId::CloseProperties
+        | ActionId::TogglePlaylist
+        | ActionId::TogglePlaylistShuffle
+        | ActionId::ClosePlaylist
+        | ActionId::PlaylistUp
+        | ActionId::PlaylistDown
+        | ActionId::PlaylistFirst
+        | ActionId::PlaylistLast
+        | ActionId::PlaylistPlay => ShortcutGroup::Files,
+    }
+}
+
+/// Génère la liste ordonnée des raccourcis depuis `table` : chaque action liée apparaît exactement une fois,
+/// regroupée par catégorie.
+pub fn entries_from_table(table: &ActionTable) -> Vec<ShortcutEntry> {
+    let mut entries = Vec::new();
+    for group in ShortcutGroup::ALL {
+        for action in ActionId::ALL {
+            if group_of(action) != group {
+                continue;
+            }
+            let inputs = table.inputs_of(action);
+            if inputs.is_empty() {
+                continue;
+            }
+            let keys = inputs.iter().map(ToString::to_string).collect::<Vec<_>>().join(" / ");
+            entries.push(ShortcutEntry { group, action, keys });
+        }
+    }
+    entries
+}

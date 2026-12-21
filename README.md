@@ -27,7 +27,7 @@
 
 **Utsushi** (映し, « projeter ») est un lecteur vidéo libre écrit en Rust, conçu pour rester simple, léger, pilotable au clavier et strict sur la sécurité comme sur la vie privée. L'analyse des fichiers, le décodage vidéo et le décodage audio tournent dans des **processus confinés Windows AppContainer**, **sans aucun socket réseau** ni télémétrie.
 
-> **Statut** : version Windows **64 bits non signée** (voir les [versions GitHub](https://github.com/GabrielFotoPoto/utsushi/releases/latest) et la [notice Windows](docs/PREVERSION-WINDOWS.md) pour SmartScreen, les empreintes `SHA256SUMS` et les limites connues). Windows 11 est testé ; Windows 10 n'est pas testé ; macOS (construction et tests portables en CI) et Linux sont en préparation. L'ergonomie privilégie les bases utiles à tous (tout au clavier, contrastes lisibles, français et anglais) sans démarche de conformité RGAA ni test avec lecteur d'écran.
+> **Statut** : en développement (pré-version Windows `v0.3.0-rc.1`, **64 bits non signée** ; voir les [versions GitHub](https://github.com/GabrielFotoPoto/utsushi/releases/latest) et la [notice Windows](docs/PREVERSION-WINDOWS.md) pour SmartScreen, les empreintes `SHA256SUMS` et les limites connues). Windows 11 est testé ; Windows 10 n'est pas testé ; macOS (construction et tests portables en CI) et Linux sont en préparation. L'ergonomie privilégie les bases utiles à tous (tout au clavier, contrastes lisibles, français et anglais) sans démarche de conformité RGAA ni test avec lecteur d'écran.
 
 ## Fonctionnalités
 
@@ -152,6 +152,10 @@ Ce tableau rassemble les raccourcis principaux ; la référence complète (y com
 |---|---|
 | ![Panneau des préférences en français](docs/captures/lecteur-preferences.png) | ![Preferences panel in English](docs/captures/lecteur-preferences-en.png) |
 
+**Sous-titres** : une section en bas du panneau règle le style des sous-titres texte, avec un aperçu en direct sur une image claire et une image sombre : taille (3 à 10 % de la hauteur de l'image, donc proportionnelle à la fenêtre et au plein écran), couleur du texte, fond (aucun, semi-transparent, opaque) et sa couleur, position (haut ou bas), marge (0 à 30 %) et « Respecter le style du fichier » (sous-titres ASS). Le contraste est mesuré contre le pire fond possible et signalé s'il manque (moins de 4,5 pour 1). Pour des sous-titres en image, taille, couleurs et fond ne s'appliquent pas (le panneau le dit). La **langue préférée** (aucune, français, anglais, japonais, allemand, espagnol, italien) ne fait que proposer une piste : un sous-titre n'est jamais affiché d'office. Tout se règle au clavier (Tab, Espace, Entrée) ; en mode privé, rien n'est enregistré.
+
+![Section Sous-titres du panneau des préférences : aperçu, taille, couleurs, fond, position, marge, langue préférée](docs/captures/lecteur-preferences-sous-titres.png)
+
 - **Langue** : langue du système (français, sinon anglais), Français ou English. Le changement est immédiat, sans relancer ; le nom de chaque langue s'écrit dans cette langue.
 - **Thème** : sombre ou clair (« Sumi Prune » : papier, encre et indigo), ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
 - **Matrice de couleur** : automatique (d'après la taille de l'image, quand le fichier n'indique rien), BT.601 ou BT.709. Elle s'applique à l'image affichée et aux suivantes.
@@ -172,7 +176,7 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Message de première utilisation](docs/captures/lecteur-premiere-utilisation.png)
 
-À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
+À la première utilisation, un message le dit et propose « Préférences » ou « Compris ». Ce qui est gardé : les réglages (langue, thème, matrice, options, volume 0 à 100 %, le muet n'est pas gardé, style des sous-titres et langue préférée) et la position et la taille de la fenêtre ; la **reprise de lecture** (la position, sous une empreinte HMAC du chemin : ni chemin ni nom en clair, 365 jours) ; les **10 derniers fichiers** (chemin complet : c'est la seule trace en clair) ; un journal de fautes borné, sans chemin.
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 
@@ -215,7 +219,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 
 - **Lancer depuis les sources** : `cargo build --workspace`, puis `cargo run -p utsushi-app -- [--fullscreen] [--new-window] [--] [fichier.mp4]` (les trois processus fils sont cherchés à côté de `utsushi.exe`).
 - **Instance unique** ([docs/INSTANCE-UNIQUE.md](docs/INSTANCE-UNIQUE.md)) : lancer `utsushi.exe fichier.mp4` alors qu'un lecteur est ouvert l'ouvre dans ce lecteur, puis se ferme ; `--new-window` démarre une instance indépendante.
-- **Contrôles locaux et CI** : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, contrôle des sockets et consommation, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) rejoue les contrôles sous Windows, `cargo deny` sous Linux, ainsi que les essais de l'installeur, du script de nettoyage et de la chaîne de release (`scripts/tests/release.essai.ps1`, opt-in local avec `UTSUSHI_ESSAI_INSTALLEUR=1`). Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
+- **Contrôles locaux et CI** : `scripts/verify.ps1` (format, clippy `-D warnings`, tests, tests GPU et de bout en bout sur le vrai exécutable, contrôle des sockets et consommation, `cargo deny` si installé) ; la CI (`.github/workflows/ci.yml`) rejoue les contrôles sous Windows, `cargo deny` sous Linux, ainsi que les essais de l'installeur, du script de nettoyage et de la chaîne de release (`scripts/tests/release.essai.ps1`, opt-in local avec `UTSUSHI_ESSAI_INSTALLEUR=1`). Sur un clone neuf ou un worktree Windows, les tests de bout en bout sur `utsushi.exe` exigent l'ACE AppContainer `*S-1-15-2-1:(OI)(CI)RX` sur `target\debug` et `target\release` (`icacls target\debug /grant *S-1-15-2-1:(OI)(CI)RX` et `icacls target\release /grant *S-1-15-2-1:(OI)(CI)RX`, sans jamais toucher à `target\tmp`). Politique des dépendances : `deny.toml`. Les tests qui exigent un GPU restent locaux.
 - **Portage macOS** : `scripts/verify.sh` et le job `macos` de la CI construisent l'espace de travail et passent les tests portables sur Apple Silicon (sans dépendance Windows) ; le lecteur complet reste Windows seulement pour l'instant ([docs/LOT-MACOS.md](docs/LOT-MACOS.md)).
 
 ## Identité visuelle
@@ -242,6 +246,7 @@ L'auteur pilote pour cela plusieurs modèles, comme une équipe outillée où ch
 | **Gemini** (Google) | avis de conception et propositions (cadrage, traductions, fonctionnalités audio, partage GPU), relectures croisées et second avis sur le cadrage et le modèle de menace, pré-version Windows (PR n° 182), présentation GitHub |
 | **ChatGPT / Codex** | relectures de code, revues de sécurité et second avis (ChatGPT/Sol) ; relectures du portage macOS (Codex, sous-lot M.0 fusionné, PR n° 172) |
 | **Qwen** (Alibaba) | relecture (revue de la PR n° 119, Qween-4-Max) |
+| **IA-Locale** (bot local, Qwen 4 35B-A3B Code) | semences de fuzzing du protocole IPC v7 (`SubtitleCues`, drapeaux `TrackInfo`) |
 | **DeepSeek** (4.1 Flash) | documentation (badges de la section Contributions IA, PR n° 187), diagnostic et correctif du saut audio MKV |
 
 Tout est relu, et les fusions se font sous le contrôle de l'auteur. Chaque commit porte une ligne `Co-authored-by:` par IA qui y a contribué, avec le nom exact du modèle ; les adresses sont en liste fermée (Claude `noreply@anthropic.com`, Codex `noreply@openai.com`, Qwen Code `qwen-coder@alibabacloud.com`) ; toute autre IA utilise `<modele>@ia.invalid`, jamais une adresse `users.noreply.github.com`, inventée sur un vrai domaine ou privée. L'auteur du commit reste l'auteur humain. Les commits antérieurs à cette règle peuvent ne pas porter toutes ces mentions.

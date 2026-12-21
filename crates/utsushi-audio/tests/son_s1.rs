@@ -347,6 +347,8 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
                 child.send(Message::AudioBlockRelease { epoch: 2, offset_bytes, frames }).expect("release");
             }
             Some(Event::Message(Message::Eos { epoch: 2 })) => break,
+            // Le fils répond à la sélection (refus typé s'il a déjà fini l'époque 1) : la réponse peut s'intercaler.
+            Some(Event::Message(Message::AudioTrackReply { epoch: 1, track_id: 1, .. })) => {}
             other => panic!("bloc époque 2 ou Eos attendu, reçu {other:?}"),
         }
     }

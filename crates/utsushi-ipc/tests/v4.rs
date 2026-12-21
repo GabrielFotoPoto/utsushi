@@ -19,7 +19,7 @@ fn aller_retour(msg: &Message) -> Message {
 #[test]
 fn version_v4_sans_negociation() {
     // Une trame Hello annonçant la version 3 (ancienne) ou 5 (future) est refusée (CS2).
-    for bad_ver in [0u16, 1, 2, 3, 4, 5, 7, u16::MAX] {
+    for bad_ver in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(1); // Kind::Hello
         frame.extend_from_slice(b"UTSU");
@@ -58,6 +58,8 @@ fn aller_retour_messages_audio_v4() {
                 sample_rate: 48_000,
                 default: true,
                 track_id: 0,
+                forced: false,
+                hearing_impaired: false,
             }],
             chapters: vec![],
         }),
@@ -107,6 +109,8 @@ fn cs2_bornes_audio_rejetees() {
             sample_rate: 48_000,
             default: false,
             track_id: 0,
+            forced: false,
+            hearing_impaired: false,
         }],
         chapters: vec![],
     };
@@ -125,6 +129,8 @@ fn cs2_bornes_audio_rejetees() {
             sample_rate: 4_000,
             default: false,
             track_id: 0,
+            forced: false,
+            hearing_impaired: false,
         }],
         chapters: vec![],
     };
@@ -170,6 +176,15 @@ fn session_peer_audio_cycle_complet() {
         s.receive(&Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 20_000 }),
         Ok(Verdict::Stale)
     );
+    // Le fils répond à la sélection (époque 1) avant de passer à l'époque 2.
+    let reply = Message::AudioTrackReply {
+        epoch: 1,
+        track_id: 1,
+        code: Some(ErrorCode::NotSupported),
+        sample_rate: 0,
+        channels: 0,
+    };
+    assert_eq!(s.receive(&reply), Ok(Verdict::Deliver));
     assert_eq!(s.receive(&Message::Eos { epoch: 2 }), Ok(Verdict::Deliver));
     assert_eq!(s.state(), State::EndOfStream);
 

@@ -13,36 +13,73 @@ use std::path::Path;
 
 use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_avi_file, reference_file, samples};
-use utsushi_analyze::corpus_mkv::{mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc};
+use utsushi_analyze::corpus_avi::{AviIndex, SynthAviSpec, build_synth_avi};
+use utsushi_analyze::corpus_mkv::{
+    mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc, reference_mkv_with_chapters,
+};
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
+use utsushi_analyze::demux::avi::AviDemuxer;
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
-use utsushi_analyze::subtitles::srt::{
-    MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS, parse_srt,
-};
 use utsushi_audio::ac3::Ac3Decoder;
 use utsushi_audio::{AudioDecoderSession, PcmFormat, ValidatedPcmBlock};
-use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, PixelFormat, PoolInit, Role, Rotation, SeekMode};
+use utsushi_ipc::{
+    Codec, ColorMatrix, Container, ErrorCode, Message, PixelFormat, PoolInit, ProbeInfo, Role, Rotation, SeekMode,
+    SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
+};
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
 
+pub mod ass;
+pub mod pgs;
+pub mod srt;
+pub mod tx3g;
+pub mod vobsub;
+pub mod webvtt;
+
+pub use ass::ass_check;
+pub use pgs::pgs_check;
+pub use srt::srt_check;
+pub use tx3g::tx3g_check;
+pub use vobsub::vobsub_check;
+pub use webvtt::webvtt_check;
+
 use crate::harness::Target;
 
-pub const ALL: &[Target] =
-    &[PROBE, DEMUX_MOV, DEMUX_MKV, DECODE_MP3, DECODE_AC3, IPC, PREFERENCES, RECENT, SPS, HVCC, SRT];
+pub const ALL: &[Target] = &[
+    PROBE,
+    DEMUX_MOV,
+    DEMUX_MKV,
+    DEMUX_AVI,
+    DECODE_MP3,
+    DECODE_AC3,
+    IPC,
+    PREFERENCES,
+    RECENT,
+    SPS,
+    HVCC,
+    srt::SRT,
+    webvtt::WEBVTT,
+    ass::ASS,
+    tx3g::TX3G,
+    pgs::PGS,
+    vobsub::VOBSUB,
+];
 
-const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check };
-const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check };
-const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check };
-const DECODE_MP3: Target = Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check };
-const DECODE_AC3: Target = Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check };
-const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check };
-const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check };
-const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check };
-const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check };
-const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check };
-const SRT: Target = Target { name: "srt", seeds: srt_seeds, check: srt_check };
+const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check, skeleton: false };
+const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check, skeleton: false };
+const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check, skeleton: false };
+const DEMUX_AVI: Target = Target { name: "demux_avi", seeds: demux_avi_seeds, check: demux_avi_check, skeleton: false };
+const DECODE_MP3: Target =
+    Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check, skeleton: false };
+const DECODE_AC3: Target =
+    Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check, skeleton: false };
+const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
+const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
+const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
+const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
+const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -176,7 +213,13 @@ fn demux_mov_seeds() -> Vec<Vec<u8>> {
 }
 
 pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
-    match MovDemuxer::open(Cursor::new(bytes)) {
+    // Un MP4 est lu avec d'autres bornes et accepte plus de listes d'édition.
+    mov_check(MovDemuxer::open_mp4(Cursor::new(bytes)))?;
+    mov_check(MovDemuxer::open(Cursor::new(bytes)))
+}
+
+fn mov_check(opened: Result<MovDemuxer<Cursor<&[u8]>>, utsushi_analyze::DemuxError>) -> Result<(), String> {
+    match opened {
         Ok(mut demux) => {
             let track = demux.track();
             if track.width == 0 || track.height == 0 || track.codec_private.is_empty() {
@@ -198,11 +241,57 @@ pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+// --- Démultiplexeur AVI (M.5, processus d'analyse) -------------------------------------------------
+
+fn demux_avi_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = vec![reference_avi_file()];
+    for index in [AviIndex::FromMovi, AviIndex::FromFile, AviIndex::Wrong, AviIndex::OpenDml, AviIndex::Missing] {
+        for (records, segment) in [(false, None), (true, Some(5))] {
+            let sound_first = records;
+            seeds.push(build_synth_avi(&SynthAviSpec { index, records, sound_first, segment, ..Default::default() }));
+        }
+    }
+    seeds
+}
+
+pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
+    let mut demux = match AviDemuxer::open(Cursor::new(bytes)) {
+        Ok(demux) => demux,
+        Err(error) => {
+            let _ = (error.code(), error.to_string());
+            return Ok(());
+        }
+    };
+    let config = demux.video_config();
+    if config.codec != Codec::H264 || config.width == 0 || config.height == 0 {
+        return Err("piste AVI acceptée avec métadonnées invalides".to_owned());
+    }
+    if config.codec_private.is_empty() || config.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
+        return Err("paramètres AVI hors bornes".to_owned());
+    }
+    for target_us in [None, Some(5_000_000), Some(0)] {
+        if let Some(target_us) = target_us {
+            let _ = demux.seek(target_us);
+        }
+        for _ in 0..8 {
+            match demux.next_packet() {
+                Ok(Some(packet)) if packet.data.is_empty() || packet.data.len() > MAX_VIDEO_PACKET_BYTES => {
+                    return Err(format!("paquet AVI de {} octets", packet.data.len()));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 // --- Démultiplexeur MKV (F.2c, processus d'analyse) ------------------------------------------------
 
 fn demux_mkv_seeds() -> Vec<Vec<u8>> {
     const MAX_SEED_LEN: usize = 64 * 1024;
-    let mut seeds = vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip()];
+    let mut seeds =
+        vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip(), reference_mkv_with_chapters()];
     seeds.extend(mkv_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
     seeds
 }
@@ -224,6 +313,16 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
     }
     if cfg.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
         return Err("CodecPrivate dépasse 64 Kio".to_owned());
+    }
+    let chapters = demux.chapters();
+    if chapters.len() > utsushi_ipc::limits::MAX_CHAPTERS {
+        return Err("chapitres MKV dépassent MAX_CHAPTERS".to_owned());
+    }
+    if !chapters.windows(2).all(|w| w[0].start_ms <= w[1].start_ms) {
+        return Err("chapitres MKV non triés par temps".to_owned());
+    }
+    if chapters.iter().any(|c| c.start_ms > utsushi_ipc::limits::MAX_DURATION_MS) {
+        return Err("chapitre MKV au-delà de MAX_DURATION_MS".to_owned());
     }
     for _ in 0..64 {
         match demux.next_packet() {
@@ -430,10 +529,66 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
             sample_rate: 0,
             channels: 0,
         },
+        Message::OpenSubtitles {
+            epoch: 1,
+            file_handle: 0x1C8,
+            aux_handle: 0x1D0,
+            track_id: 3,
+            format_hint: Codec::VobSub,
+        },
+        Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 30_000 },
+        Message::SubtitleImage(SubtitleImageHeader {
+            epoch: 1,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            x: 100,
+            y: 900,
+            width: 8,
+            height: 4,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            palette_len: 2,
+            data_len: 40,
+        }),
+        Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 40] },
+        Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));
     }
+    // Cues de sous-titres (protocole v7, lot T.2a) : un lot courant et un lot final vide.
+    let cue = |start_ms: i64, end_ms: i64, texte: &str| SubtitleCue {
+        start_ms,
+        end_ms,
+        alignment: 0,
+        truncated: false,
+        lines: vec![SubtitleLine { spans: vec![SubtitleSpan::plain(texte)] }],
+    };
+    messages.push(Message::SubtitleCues {
+        last: false,
+        cues: vec![cue(0, 2_000, "Bonjour"), cue(2_000, 4_000, "Au revoir")],
+    });
+    messages.push(Message::SubtitleCues { last: true, cues: vec![] });
+    // Sonde avec drapeaux forced/SDH (protocole v7) : une piste de sous-titres forcés et une piste audio SDH.
+    let piste = |kind: TrackKind, track_id: u32, forced: bool, hearing_impaired: bool| TrackInfo {
+        kind,
+        language: Some(*b"fre"),
+        title: Title::sanitized("Piste"),
+        codec: Codec::Unknown,
+        channels: 0,
+        sample_rate: 0,
+        default: false,
+        track_id,
+        forced,
+        hearing_impaired,
+    };
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Mkv,
+        duration_ms: 120_000,
+        video: None,
+        tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
+        chapters: vec![],
+    }));
     messages
         .iter()
         .filter_map(|message| {
@@ -467,7 +622,56 @@ fn prefs_seeds() -> Vec<Vec<u8>> {
         window: Some(WindowPlacement { x: -20, y: 40, width: 1280, height: 720 }),
         ..Preferences::default()
     };
-    [Preferences::default(), custom].iter().map(|p| prefs::render(p).into_bytes()).collect()
+    // Style des sous-titres et langue préférée (v3, ST.12) : tous les champs réglés.
+    let styled = Preferences {
+        subtitle: prefs::SubtitleStyle {
+            size: 75,
+            color: prefs::SubtitleTextColor::Yellow,
+            fill: prefs::SubtitleFill::Opaque,
+            back: prefs::SubtitleBackColor::Navy,
+            position: prefs::SubtitlePosition::Top,
+            margin: 12,
+            respect_file_style: true,
+        },
+        subtitle_language: Some(prefs::SubtitleLanguage::Japanese),
+        ..Preferences::default()
+    };
+    let mut seeds: Vec<Vec<u8>> =
+        [Preferences::default(), custom, styled].iter().map(|p| prefs::render(p).into_bytes()).collect();
+    // Fichiers v2 et hostiles : migration, valeurs hors bornes, couleur invalide, langue mal formée ou démesurée.
+    seeds.push(
+        b"version = 2
+theme = \"light\"
+volume = 40
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_size = 9999
+subtitle_color = #GGGGGG
+subtitle_margin = -3
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_language = \"FR\"
+subtitle_position = \"middle\"
+subtitle_respect_file_style = 7
+"
+        .to_vec(),
+    );
+    let mut long_language = b"version = 3
+subtitle_language = \""
+        .to_vec();
+    long_language.extend(std::iter::repeat_n(b'a', 4_000));
+    long_language.extend_from_slice(
+        b"\"
+",
+    );
+    seeds.push(long_language);
+    seeds
 }
 
 pub fn prefs_check(bytes: &[u8]) -> Result<(), String> {
@@ -497,67 +701,6 @@ pub fn recent_check(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-// --- Sous-titres SRT ------------------------------------------------------------------------------
-
-fn srt_seeds() -> Vec<Vec<u8>> {
-    vec![
-        include_bytes!("../../../fuzz/seeds/srt/01-valid.srt").to_vec(),
-        include_bytes!("../../../fuzz/seeds/srt/02-bom-utf8.srt").to_vec(),
-        include_bytes!("../../../fuzz/seeds/srt/03-utf16le.srt").to_vec(),
-        include_bytes!("../../../fuzz/seeds/srt/04-cp1252.srt").to_vec(),
-        include_bytes!("../../../fuzz/seeds/srt/05-hostile.srt").to_vec(),
-        include_bytes!("../../../fuzz/seeds/srt/06-utf16-invalide.srt").to_vec(),
-    ]
-}
-
-/// Une entree SRT acceptee reste dans les bornes, sans controle, surcharge BiDi ni balise executable.
-pub fn srt_check(bytes: &[u8]) -> Result<(), String> {
-    let Ok(cues) = parse_srt(bytes) else { return Ok(()) };
-    if cues.is_empty() || cues.len() > MAX_CUES {
-        return Err("nombre de cues SRT accepte hors bornes".to_owned());
-    }
-    for cue in &cues {
-        if cue.start_ms >= cue.end_ms || cue.end_ms > MAX_TIME_MS || cue.end_ms - cue.start_ms > MAX_CUE_DURATION_MS {
-            return Err("minutage SRT accepte hors bornes".to_owned());
-        }
-        if cue.lines.is_empty() || cue.lines.len() > MAX_CUE_LINES {
-            return Err("lignes d'une cue SRT acceptee hors bornes".to_owned());
-        }
-        let mut text_bytes = 0usize;
-        for line in &cue.lines {
-            if line.spans.is_empty() {
-                return Err("ligne SRT acceptee sans texte".to_owned());
-            }
-            let text = line.plain_text();
-            if text.is_empty() {
-                return Err("ligne SRT acceptee vide".to_owned());
-            }
-            text_bytes += text.len();
-            if text.chars().any(|c| {
-                (c as u32) <= 0x1F
-                    || (0x7F..=0x9F).contains(&(c as u32))
-                    || (0x200B..=0x200D).contains(&(c as u32))
-                    || (0x2028..=0x2029).contains(&(c as u32))
-                    || (0x202A..=0x202E).contains(&(c as u32))
-                    || (0x2061..=0x2064).contains(&(c as u32))
-                    || (0x2066..=0x2069).contains(&(c as u32))
-                    || c == '\u{2060}'
-                    || (0xE0000..=0xE007F).contains(&(c as u32))
-                    || c == '\u{180E}'
-                    || c == '\u{3164}'
-                    || c == '\u{FFA0}'
-                    || c == '\u{FEFF}'
-            }) {
-                return Err("texte SRT accepte avec controle ou surcharge BiDi".to_owned());
-            }
-        }
-        if text_bytes > MAX_CUE_TEXT_BYTES {
-            return Err("texte d'une cue SRT acceptee hors bornes".to_owned());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +722,7 @@ mod tests {
             assert_eq!(probe_check(input), Ok(()));
             assert_eq!(demux_mov_check(input), Ok(()));
             assert_eq!(demux_mkv_check(input), Ok(()));
+            assert_eq!(demux_avi_check(input), Ok(()));
             assert_eq!(decode_mp3_check(input), Ok(()));
             assert_eq!(decode_ac3_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
@@ -586,7 +730,47 @@ mod tests {
             assert_eq!(recent_check(input), Ok(()));
             assert_eq!(hvcc_check(input), Ok(()));
             assert_eq!(srt_check(input), Ok(()));
+            assert_eq!(webvtt_check(input), Ok(()));
+            assert_eq!(ass_check(input), Ok(()));
+            assert_eq!(tx3g_check(input), Ok(()));
+            assert_eq!(pgs_check(input), Ok(()));
+            assert_eq!(vobsub_check(input), Ok(()));
         }
+    }
+
+    #[test]
+    fn given_cibles_sous_titres_decoupees_when_listees_then_les_six_formats_sont_decouverts() {
+        let names: Vec<&str> = ALL.iter().map(|t| t.name).collect();
+        for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
+            assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
+        }
+        for active in ["srt", "webvtt", "pgs", "vobsub"] {
+            let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
+            assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+            let seeds = (target.seeds)();
+            assert!(seeds.len() >= 6, "{active} doit exposer au moins 6 graines");
+            for (idx, seed) in seeds.iter().enumerate() {
+                assert!(!seed.is_empty(), "{active} : graine #{idx} vide");
+                assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
+            }
+        }
+        let ass = ALL.iter().find(|t| t.name == "ass").expect("cible ass presente");
+        assert!(!ass.skeleton);
+        let ass_seeds = (ass.seeds)();
+        assert_eq!(ass_seeds.len(), 3);
+        for seed in &ass_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((ass.check)(seed), Ok(()));
+        }
+        let tx3g = ALL.iter().find(|t| t.name == "tx3g").expect("cible tx3g presente");
+        assert!(!tx3g.skeleton);
+        let tx3g_seeds = (tx3g.seeds)();
+        assert!(tx3g_seeds.len() >= 6, "tx3g doit avoir au moins 6 graines");
+        assert!(tx3g_seeds.iter().all(|seed| !seed.is_empty()), "tx3g ne doit pas avoir de graine vide");
+        for seed in &tx3g_seeds {
+            assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
+        }
+        assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, TrackKind};
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
     Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
@@ -29,6 +29,7 @@ use utsushi_ui::{ErrorKind, UserError};
 
 use crate::audio::{AudioControl, AudioThread};
 use crate::map;
+use crate::piste_audio::{AudioRetry, AudioStart, AudioTracks, NextTrack, SKIPPED_NOTICE, plan_audio};
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
 const POLL: Duration = Duration::from_millis(5);
@@ -100,6 +101,13 @@ pub enum Command {
     Close,
     /// Demande le débit vidéo courant (2.16, C74) : répond par [`Event::Bitrate`]. Sans effet hors lecture.
     Stats,
+    /// Passe à la piste audio lisible suivante, en cycle (lot M.1). Sans effet sans piste audio.
+    NextAudioTrack,
+    /// Passe à la piste audio d'identifiant de conteneur `track_id` (menu, lot M.2). Sans effet si elle n'existe pas, joue
+    /// déjà ou n'est pas lisible.
+    SelectAudioTrack {
+        track_id: u32,
+    },
     Shutdown,
 }
 
@@ -122,14 +130,20 @@ impl std::fmt::Debug for Command {
             Self::Volume(percent) => f.debug_tuple("Volume").field(percent).finish(),
             Self::Close => f.write_str("Close"),
             Self::Stats => f.write_str("Stats"),
+            Self::NextAudioTrack => f.write_str("NextAudioTrack"),
+            Self::SelectAudioTrack { track_id } => {
+                f.debug_struct("SelectAudioTrack").field("track_id", track_id).finish()
+            }
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
 }
 
 /// Ce que le moteur annonce à l'interface.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Event {
+    /// Résultat de la sonde déjà effectuée pour le fichier ouvert (lot T2, sans re-sonder).
+    Probed { serial: u32, info: Box<ProbeInfo>, file_size: Option<u64> },
     /// La première image est prête (la lecture démarre).
     Started(Started),
     /// Le décodeur ne tient pas la vitesse demandée (C72) : le moteur lit désormais à `percent`. `requested` est la
@@ -146,9 +160,61 @@ pub enum Event {
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
     Bitrate(Option<u32>),
+    /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
+    /// et tronqué (lot M.1).
+    AudioTrack { index: u8, total: u8, label: utsushi_ui::osd::HiddenText, serial: u32 },
+    /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
+    AudioTrackSingle { serial: u32 },
+    /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
+    /// piste refusée à l'exécution).
+    AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Debug sans langue ni titre de piste/chapitre (C29).
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Probed { serial, info, file_size } => f
+                .debug_struct("Probed")
+                .field("serial", serial)
+                .field("container", &info.container)
+                .field("duration_ms", &info.duration_ms)
+                .field("tracks_count", &info.tracks.len())
+                .field("chapters_count", &info.chapters.len())
+                .field("file_size", file_size)
+                .finish(),
+            Self::Started(started) => f.debug_tuple("Started").field(started).finish(),
+            Self::Limited { percent, requested } => {
+                f.debug_struct("Limited").field("percent", percent).field("requested", requested).finish()
+            }
+            Self::Position { us, serial } => {
+                f.debug_struct("Position").field("us", us).field("serial", serial).finish()
+            }
+            Self::Ended => f.write_str("Ended"),
+            Self::Failed { error, serial } => {
+                f.debug_struct("Failed").field("error", error).field("serial", serial).finish()
+            }
+            Self::AudioNotice { error, serial } => {
+                f.debug_struct("AudioNotice").field("error", error).field("serial", serial).finish()
+            }
+            Self::Bitrate(bitrate) => f.debug_tuple("Bitrate").field(bitrate).finish(),
+            // Sans l'intitulé de la piste (texte venu du fichier, C29).
+            Self::AudioTrack { index, total, label, serial } => f
+                .debug_struct("AudioTrack")
+                .field("index", index)
+                .field("total", total)
+                .field("label", label)
+                .field("serial", serial)
+                .finish(),
+            Self::AudioTrackSingle { serial } => f.debug_struct("AudioTrackSingle").field("serial", serial).finish(),
+            Self::AudioTracks { entries, serial } => {
+                f.debug_struct("AudioTracks").field("entries", entries).field("serial", serial).finish()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Started {
     pub serial: u32,
     pub duration_us: i64,
@@ -159,6 +225,8 @@ pub struct Started {
     pub matrix: Matrix,
     /// La matrice est une supposition (aucune dans le flux) : l'interface le signale (C5).
     pub matrix_guessed: bool,
+    /// Chapitres validés par la sonde (MP4 ou MKV, #76).
+    pub chapters: Vec<utsushi_ipc::ChapterInfo>,
 }
 
 pub struct Engine {
@@ -440,6 +508,14 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
     packet_channel: Option<PacketPair<D>>,
     audio: Option<S>,
+    /// Bascule automatique vers la piste audio suivante tant que rien n'a joué (R4).
+    audio_retry: Option<AudioRetry<S>>,
+    /// Pistes audio du fichier et celle qui joue (M.1).
+    audio_tracks: AudioTracks,
+    /// Piste (index dans `audio_tracks`) dont la bascule est demandée et pas encore répondue.
+    pending_switch: Option<usize>,
+    /// Dernier volume demandé, pour relancer le son sur une autre piste.
+    audio_volume: i32,
     pending_audio_notice: Option<ErrorKind>,
     /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
     demux_finished: bool,
@@ -482,6 +558,7 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     /// Ratio d'affichage calculé une seule fois à l'import du pool.
     aspect: (u32, u32),
     /// État de l'horloge audio maître et de son repli sans saut.
+    chapters: Vec<utsushi_ipc::ChapterInfo>,
     audio_sync: AudioSyncState,
 }
 
@@ -591,6 +668,16 @@ impl Worker {
                     play.set_volume(volume);
                 }
             }
+            Command::NextAudioTrack => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.request_next_audio_track(&self.sink, self.serial);
+                }
+            }
+            Command::SelectAudioTrack { track_id } => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.request_audio_track(track_id, &self.sink, self.serial);
+                }
+            }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
                 if let Err(kind) = self.request_seek(target_us) {
@@ -695,33 +782,56 @@ impl Worker {
             (child, None)
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
-        let has_audio_track = info.tracks.iter().any(|t| t.kind == TrackKind::Audio);
-        let mut audio = if has_audio_track {
-            match AudioThread::spawn_with_volume(
-                std::sync::Arc::clone(&self.supervisor),
-                self.config.audio_exe.clone(),
-                self.config.timeouts,
-                &analysis.file,
-                0,
-                false,
-                self.volume,
-            ) {
-                Ok(driver) => Some(driver),
-                Err(kind) => {
-                    (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial });
-                    None
+        let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
+        (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
+        // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
+        // les suivantes sont essayées (quatre essais au plus), un seul avis.
+        let mut plan = plan_audio(&info.tracks);
+        let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
+        let mut audio_retry = None;
+        let mut audio = None;
+        if plan.none_readable {
+            (self.sink)(Event::AudioNotice { error: UserError::new(ErrorKind::UnsupportedAudio), serial: self.serial });
+        } else if let Some(first) = plan.candidates.pop_front() {
+            let supervisor = std::sync::Arc::clone(&self.supervisor);
+            let (audio_exe, timeouts) = (self.config.audio_exe.clone(), self.config.timeouts);
+            let file = analysis.file.try_clone().map_err(|_| ErrorKind::AudioStopped);
+            let spawn = move |start: AudioStart| -> Result<AudioThread, ErrorKind> {
+                let file = file.as_ref().map_err(|kind| *kind)?;
+                AudioThread::spawn_with_track(
+                    std::sync::Arc::clone(&supervisor),
+                    audio_exe.clone(),
+                    timeouts,
+                    file,
+                    start.start_us,
+                    start.paused,
+                    start.volume,
+                    start.track_id,
+                )
+            };
+            match spawn(AudioStart { track_id: first.track_id, start_us: 0, paused: false, volume: self.volume }) {
+                Ok(driver) => {
+                    audio_tracks.set_active_rank(first.rank);
+                    audio = Some(driver);
                 }
+                Err(kind) => (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial }),
             }
-        } else {
-            None
-        };
+            if audio.is_some() {
+                audio_retry = Some(AudioRetry::new(plan.candidates, plan.default_skipped, Box::new(spawn)));
+            }
+        }
         if let Some(driver) = audio.as_mut() {
             driver.set_volume(self.volume);
         }
+        let initial_tracks = audio_tracks.menu_entries();
         self.phase = Phase::Playing(Box::new(Play {
             child,
             packet_channel,
             audio,
+            audio_retry,
+            audio_tracks,
+            pending_switch: None,
+            audio_volume: self.volume,
             pending_audio_notice: None,
             demux_finished: false,
             _file: analysis.file,
@@ -749,8 +859,12 @@ impl Worker {
             matrix: None,
             sar: info.video.as_ref().and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den))),
             aspect: (0, 0),
+            chapters: info.chapters.clone(),
             audio_sync: AudioSyncState::default(),
         }));
+        if !initial_tracks.is_empty() {
+            (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
+        }
         Ok(())
     }
 
@@ -1023,11 +1137,66 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(kind) = self.pending_audio_notice.take() {
             sink(Event::AudioNotice { error: UserError::new(kind), serial });
         }
-        if let Some(audio) = self.audio.as_mut()
-            && let Err(kind) = audio.poll(&self._file)
-        {
-            self.audio = None;
-            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+        let Some(audio) = self.audio.as_mut() else { return };
+        match audio.poll(&self._file) {
+            Ok(()) => {
+                // Issue d'une bascule demandée par l'utilisateur (M.1).
+                if let Some(result) = audio.take_track_result()
+                    && let Some(index) = self.pending_switch.take()
+                {
+                    match result {
+                        Ok(_) => {
+                            self.audio_tracks.set_active(index);
+                            if let Some(entry) = self.audio_tracks.entries().get(index) {
+                                let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
+                                let total = u8::try_from(self.audio_tracks.len()).unwrap_or(u8::MAX);
+                                sink(Event::AudioTrack {
+                                    index: position,
+                                    total,
+                                    label: utsushi_ui::osd::HiddenText(entry.label.clone()),
+                                    serial,
+                                });
+                            }
+                            sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                        }
+                        Err(kind) => {
+                            // Refus typé du décodeur : la piste précédente continue, celle-ci n'est plus proposée (4.4).
+                            // Un échec de transport (`AudioStopped`) ne dit rien de la piste : elle reste proposée.
+                            if kind == ErrorKind::UnsupportedAudio {
+                                self.audio_tracks.mark_unreadable(index);
+                            }
+                            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                            sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                        }
+                    }
+                }
+                // Le son joue sur une autre piste que celle par défaut : un seul avis, dès le premier bloc.
+                if audio.blocks_received() > 0
+                    && let Some(retry) = self.audio_retry.as_mut()
+                    && retry.notice_due()
+                {
+                    retry.notice_given();
+                    sink(Event::AudioNotice { error: UserError::new(SKIPPED_NOTICE), serial });
+                }
+            }
+            Err(kind) => {
+                let played = audio.blocks_received() > 0;
+                self.audio = None;
+                self.pending_switch = None;
+                // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
+                if !played
+                    && let Some(retry) = self.audio_retry.as_mut()
+                    && let Some(next) = retry.next(self.resume_target_us, self.paused, self.audio_volume)
+                {
+                    self.audio = Some(next);
+                    if let Some(rank) = retry.last_rank() {
+                        self.audio_tracks.set_active_rank(rank);
+                        sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                    }
+                    return;
+                }
+                sink(Event::AudioNotice { error: UserError::new(kind), serial });
+            }
         }
     }
 
@@ -1214,6 +1383,43 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         Ok(())
     }
 
+    /// « Piste audio suivante » (M.1) : la piste lisible suivante en cycle ; une seule lisible : rien ne change.
+    fn request_next_audio_track(&mut self, sink: &Sink, serial: u32) {
+        if self.audio_tracks.is_empty() || self.pending_switch.is_some() {
+            return;
+        }
+        match self.audio_tracks.next() {
+            NextTrack::Single => sink(Event::AudioTrackSingle { serial }),
+            NextTrack::To(index) => self.begin_switch(index),
+        }
+    }
+
+    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible, déjà jouée ou
+    /// si une bascule est en cours.
+    fn request_audio_track(&mut self, track_id: u32, _sink: &Sink, _serial: u32) {
+        if self.pending_switch.is_some() {
+            return;
+        }
+        let Some(index) = self.audio_tracks.entries().iter().position(|e| e.track_id == Some(track_id)) else {
+            return;
+        };
+        if self.audio_tracks.active() == Some(index) || !self.audio_tracks.entries()[index].selectable() {
+            return;
+        }
+        self.begin_switch(index);
+    }
+
+    fn begin_switch(&mut self, index: usize) {
+        let track_id = self.audio_tracks.entries()[index].track_id;
+        // Avant le premier bloc, le tampon n'est pas prêt : la demande serait refusée et bannirait une bonne piste.
+        if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id)
+            && audio.blocks_received() > 0
+        {
+            audio.select_track(track_id);
+            self.pending_switch = Some(index);
+        }
+    }
+
     /// Met la lecture en pause et suspend immédiatement la sortie audio.
     fn request_pause(&mut self) {
         self.paused = true;
@@ -1224,6 +1430,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
 
     /// Applique le volume au pipeline audio s'il existe : sans piste audio, rien n'est lancé ni créé (2.13).
     fn set_volume(&mut self, percent: i32) {
+        self.audio_volume = percent;
         if let Some(audio) = self.audio.as_mut() {
             audio.set_volume(percent);
         }
@@ -1286,6 +1493,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             && let Err(kind) = audio.seek(target_us)
         {
             self.audio = None;
+            self.pending_switch = None;
             self.pending_audio_notice = Some(kind);
         }
         self.queue.clear();
@@ -1461,6 +1669,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 aspect: self.aspect,
                 matrix,
                 matrix_guessed,
+                chapters: self.chapters.clone(),
             }));
         }
     }
@@ -1671,8 +1880,8 @@ mod repli_de_vitesse_tests {
         // L'interface rend la vitesse appliquée et l'OSD dit « limited » avec la vitesse réelle et la demande.
         let effects = model.limited(*percent, *asked);
         assert_eq!(i64::from(model.rate), i64::from(run.pacer.rate_percent()), "affichée = appliquée");
-        let [Effect::Osd(message)] = effects[..] else { panic!("effets : {effects:?}") };
-        assert_eq!(message, OsdMessage::Limited { percent: *percent, requested: 400 });
+        let [Effect::Osd(ref message)] = effects[..] else { panic!("effets : {effects:?}") };
+        assert_eq!(*message, OsdMessage::Limited { percent: *percent, requested: 400 });
         assert_eq!((message.kind(), message.amount()), ("limited", *percent));
 
         // Après le repli, la lecture avance à la vitesse appliquée, à 5 % près, sans autre repli.
@@ -1896,6 +2105,10 @@ mod recyclage_fils_tests {
             child,
             packet_channel: None,
             audio: None,
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -1923,6 +2136,7 @@ mod recyclage_fils_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -2079,6 +2293,7 @@ mod recyclage_fils_tests {
             aspect: (16, 9),
             matrix: Matrix::Bt709,
             matrix_guessed: false,
+            chapters: Vec::new(),
         });
         assert_eq!(
             *events.lock().expect("events"),
@@ -2254,6 +2469,10 @@ mod recyclage_fils_tests {
             child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -2281,6 +2500,7 @@ mod recyclage_fils_tests {
             matrix: None,
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -2844,6 +3064,10 @@ mod son_s3_tests {
         finished: bool,
         fail_poll: bool,
         seek_target: Option<i64>,
+        blocks: u64,
+        track_id: Option<u32>,
+        selected: Vec<u32>,
+        results: VecDeque<Result<u32, ErrorKind>>,
     }
 
     impl AudioControl for ScriptedAudio {
@@ -2868,6 +3092,18 @@ mod son_s3_tests {
         fn clock_finished(&self) -> bool {
             self.finished
         }
+
+        fn blocks_received(&self) -> u64 {
+            self.blocks
+        }
+
+        fn select_track(&mut self, track_id: u32) {
+            self.selected.push(track_id);
+        }
+
+        fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
+            self.results.pop_front()
+        }
     }
 
     fn make_play_with_scripted_audio(audio: ScriptedAudio) -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
@@ -2878,6 +3114,10 @@ mod son_s3_tests {
             child: ScriptedChild::default(),
             packet_channel: None,
             audio: Some(audio),
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -2905,6 +3145,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -3041,6 +3282,289 @@ mod son_s3_tests {
         assert_eq!(renderer.shown, vec![0, 1], "le repli ne doit pas avoir avancé pendant la pause");
     }
 
+    use crate::piste_audio::AudioCandidate;
+    use utsushi_ipc::{Codec, TrackInfo, TrackKind};
+
+    fn audio_info(codec: Codec, default: bool, track_id: u32, title: &str) -> TrackInfo {
+        TrackInfo {
+            kind: TrackKind::Audio,
+            language: Some(*b"eng"),
+            title: utsushi_ipc::Title::sanitized(title),
+            codec,
+            channels: 2,
+            sample_rate: 48_000,
+            default,
+            track_id,
+            forced: false,
+            hearing_impaired: false,
+        }
+    }
+
+    /// Un `Play` avec trois pistes (FLAC par défaut, Opus illisible, MP3), la première jouant.
+    fn play_with_three_tracks() -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
+        // Le son joue déjà (au moins un bloc reçu) : le tampon est prêt à une bascule.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 1, ..Default::default() });
+        play.audio_tracks = AudioTracks::from_probe(&[
+            audio_info(Codec::Flac, true, 2, "Original"),
+            audio_info(Codec::Opus, false, 3, "Opus"),
+            audio_info(Codec::Mp3, false, 4, "Commentary"),
+        ]);
+        play.audio_tracks.set_active(0);
+        play
+    }
+
+    fn track_events(events: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
+        events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|e| matches!(e, Event::AudioTrack { .. } | Event::AudioTrackSingle { .. }))
+            .cloned()
+            .collect()
+    }
+
+    /// 4.1/4.2 GIVEN trois pistes dont la 2 est illisible WHEN piste suivante THEN la piste 3 est demandée (la 2 sautée),
+    /// et à la réponse positive l'événement dit « 3 sur 3 » avec l'intitulé ; un second appui revient à la piste 1.
+    #[test]
+    fn given_three_tracks_when_next_is_asked_then_the_readable_one_is_selected_and_announced() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4]);
+        assert_eq!(play.pending_switch, Some(2));
+        // Une seconde demande pendant la bascule est ignorée.
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4]);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        assert_eq!(
+            track_events(&events),
+            [Event::AudioTrack {
+                index: 3,
+                total: 3,
+                label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                serial: 1
+            }]
+        );
+        assert_eq!(play.audio_tracks.active(), Some(2));
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4, 2]);
+    }
+
+    /// Revue #236 GIVEN « piste suivante » avant le premier bloc (tampon pas prêt) THEN rien n'est demandé et rien n'est
+    /// banni ; GIVEN un son tombé en panne pendant une bascule THEN la bascule en attente est oubliée ; GIVEN un échec de
+    /// transport (`AudioStopped`) THEN la piste reste proposée.
+    #[test]
+    fn given_a_switch_before_the_first_block_or_a_transport_failure_when_requested_then_no_track_is_banned() {
+        let mut play = play_with_three_tracks();
+        play.audio.as_mut().expect("audio").blocks = 0;
+        let (sink, _events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, None, "avant le premier bloc : ignoré");
+        assert!(play.audio.as_ref().expect("audio").selected.is_empty());
+        play.audio.as_mut().expect("audio").blocks = 1;
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::AudioStopped));
+        play.poll_audio(&sink, 1);
+        assert!(play.audio_tracks.entries()[2].readable, "un échec de transport ne bannit pas la piste");
+        assert_eq!(play.pending_switch, None);
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, Some(2));
+        play.audio.as_mut().expect("audio").fail_poll = true;
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none());
+        assert_eq!(play.pending_switch, None, "panne du son : la bascule en attente est oubliée");
+    }
+
+    /// M.2 GIVEN le menu WHEN une piste est choisie par son identifiant THEN elle est demandée au son ; une piste
+    /// inconnue, illisible, déjà jouée, ou une bascule en cours : sans effet.
+    #[test]
+    fn given_a_track_chosen_by_id_when_requested_then_only_a_readable_other_track_is_selected() {
+        let mut play = play_with_three_tracks();
+        let (sink, _events) = test_sink();
+        for ignored in [2u32, 3, 99, 0] {
+            play.request_audio_track(ignored, &sink, 1);
+            assert!(play.audio.as_ref().expect("audio").selected.is_empty(), "{ignored}");
+            assert_eq!(play.pending_switch, None);
+        }
+        play.request_audio_track(4, &sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4]);
+        assert_eq!(play.pending_switch, Some(2));
+        play.request_audio_track(4, &sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4], "une bascule à la fois");
+    }
+
+    /// M.2 GIVEN une bascule réussie WHEN le résultat arrive THEN les pistes du menu sont republiées, la nouvelle cochée.
+    #[test]
+    fn given_a_track_switch_when_it_succeeds_then_the_menu_entries_are_republished() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_audio_track(4, &sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        let published = events.lock().expect("events").iter().rev().find_map(|e| match e {
+            Event::AudioTracks { entries, .. } => Some(entries.clone()),
+            _ => None,
+        });
+        let entries = published.expect("pistes republiées");
+        assert_eq!(entries.iter().map(|e| e.active).collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    /// 4.3 GIVEN une seule piste lisible WHEN piste suivante THEN « une seule piste », aucune sélection.
+    #[test]
+    fn given_a_single_readable_track_when_next_is_asked_then_a_single_track_event_and_no_selection() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        play.audio_tracks = AudioTracks::from_probe(&[audio_info(Codec::Flac, true, 2, "Original")]);
+        play.audio_tracks.set_active(0);
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 5);
+        assert_eq!(track_events(&events), [Event::AudioTrackSingle { serial: 5 }]);
+        assert!(play.audio.as_ref().expect("audio").selected.is_empty());
+    }
+
+    /// 4.6 GIVEN un fichier sans piste audio WHEN piste suivante THEN rien (ni événement ni erreur).
+    #[test]
+    fn given_no_audio_tracks_when_next_is_asked_then_nothing_happens() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert!(events.lock().expect("events").is_empty());
+        assert_eq!(play.pending_switch, None);
+    }
+
+    /// 4.4 GIVEN une piste refusée à l'exécution WHEN la réponse arrive THEN avis traduit, la piste précédente reste
+    /// active, la piste refusée n'est plus proposée.
+    #[test]
+    fn given_a_track_refused_at_runtime_when_the_result_arrives_then_a_notice_and_the_previous_track_stays() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::UnsupportedAudio));
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_notices(&events), [ErrorKind::UnsupportedAudio]);
+        assert!(track_events(&events).is_empty());
+        assert_eq!(play.audio_tracks.active(), Some(0));
+        assert!(!play.audio_tracks.entries()[2].readable);
+        // Le menu est republié : la piste refusée y porte la raison « refusée », la piste jouée reste cochée.
+        let published = events.lock().expect("events").iter().rev().find_map(|e| match e {
+            Event::AudioTracks { entries, .. } => Some(entries.clone()),
+            _ => None,
+        });
+        let entries = published.expect("pistes republiées au refus");
+        assert_eq!(entries[2].reason, Some(utsushi_ui::menu::AudioReason::Refused));
+        assert!(entries[0].active && !entries[2].active);
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(track_events(&events), [Event::AudioTrackSingle { serial: 1 }], "plus aucune autre piste");
+    }
+
+    /// GIVEN le son tombé en panne (plus de fils audio) WHEN piste suivante THEN aucune sélection ni blocage.
+    #[test]
+    fn given_no_audio_thread_when_next_is_asked_then_no_selection_and_no_pending_switch() {
+        let mut play = play_with_three_tracks();
+        play.audio = None;
+        let (sink, _events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, None);
+    }
+
+    /// Un `Play` dont le son est refusé à l'ouverture (`fail_poll`, aucun bloc) et dont les pistes suivantes sont
+    /// `next_ids` ; le lanceur factice enregistre les démarrages demandés.
+    fn play_with_retry(
+        next_ids: &[u32],
+        notice_due: bool,
+        starts: Arc<Mutex<Vec<crate::piste_audio::AudioStart>>>,
+    ) -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { fail_poll: true, ..Default::default() });
+        let remaining =
+            next_ids.iter().enumerate().map(|(i, &id)| AudioCandidate { rank: i + 1, track_id: Some(id) }).collect();
+        play.audio_retry = Some(AudioRetry::new(
+            remaining,
+            notice_due,
+            Box::new(move |start| {
+                starts.lock().expect("starts").push(start);
+                Ok(ScriptedAudio { track_id: start.track_id, ..Default::default() })
+            }),
+        ));
+        play
+    }
+
+    fn audio_notices(events: &Arc<Mutex<Vec<Event>>>) -> Vec<ErrorKind> {
+        events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|e| if let Event::AudioNotice { error, .. } = e { Some(error.kind) } else { None })
+            .collect()
+    }
+
+    /// 3.4 GIVEN une piste refusée à l'ouverture WHEN le son est interrogé THEN la piste suivante démarre à la
+    /// position, en pause et au volume courants, sans avis tant que rien ne joue ; puis un seul avis au premier bloc.
+    #[test]
+    fn given_an_audio_track_refused_at_open_when_polled_then_the_next_track_starts_and_one_notice_follows() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7, 8], false, Arc::clone(&starts));
+        play.resume_target_us = 2_000_000;
+        play.paused = true;
+        play.audio_volume = 40;
+        let (sink, events) = test_sink();
+        play.poll_audio(&sink, 1);
+        assert_eq!(play.audio.as_ref().expect("audio").track_id, Some(7));
+        assert_eq!(
+            *starts.lock().expect("starts"),
+            [crate::piste_audio::AudioStart { track_id: Some(7), start_us: 2_000_000, paused: true, volume: 40 }]
+        );
+        assert!(audio_notices(&events).is_empty(), "pas d'avis tant que rien ne joue");
+        play.poll_audio(&sink, 1);
+        assert!(audio_notices(&events).is_empty());
+        play.audio.as_mut().expect("audio").blocks = 3;
+        play.poll_audio(&sink, 1);
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioTrackSkipped], "un seul avis");
+    }
+
+    /// 3.1 GIVEN la piste par défaut illisible d'après la sonde (avis dû) WHEN la piste choisie joue THEN l'avis est
+    /// donné une fois, sans changer de piste.
+    #[test]
+    fn given_a_skipped_default_track_when_the_chosen_one_plays_then_one_notice() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[], true, starts);
+        play.audio = Some(ScriptedAudio { blocks: 1, ..Default::default() });
+        let (sink, events) = test_sink();
+        play.poll_audio(&sink, 1);
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioTrackSkipped]);
+    }
+
+    /// 3.5 GIVEN toutes les pistes restantes refusées WHEN le son est interrogé THEN le dernier refus est annoncé une
+    /// seule fois, sans boucle ni avis de bascule, et la vidéo continue sans son.
+    #[test]
+    fn given_every_track_refused_when_polled_then_one_failure_notice_and_no_audio() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7, 8], false, starts);
+        let (sink, events) = test_sink();
+        // Chaque piste lancée est refusée à son tour.
+        for _ in 0..6 {
+            if let Some(audio) = play.audio.as_mut() {
+                audio.fail_poll = true;
+            }
+            play.poll_audio(&sink, 1);
+        }
+        assert!(play.audio.is_none());
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioStopped], "un seul avis, celui du dernier refus");
+    }
+
+    /// GIVEN un son qui a déjà joué WHEN il tombe en panne THEN aucun repli : l'avis de panne, comme avant.
+    #[test]
+    fn given_audio_that_played_when_it_fails_then_no_fallback() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7], false, Arc::clone(&starts));
+        play.audio.as_mut().expect("audio").blocks = 5;
+        let (sink, events) = test_sink();
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none() && starts.lock().expect("starts").is_empty());
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioStopped]);
+    }
+
     #[test]
     fn given_no_audio_track_when_presenting_then_wall_clock_keeps_existing_behavior() {
         let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
@@ -3143,6 +3667,10 @@ mod son_s3_tests {
             child: SimpleVideoChild { events: video_events.into_iter().collect() },
             packet_channel: None,
             audio: Some(audio),
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -3170,6 +3698,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         }
     }
@@ -3338,6 +3867,10 @@ mod son_s3_tests {
             },
             packet_channel: None,
             audio: None,
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -3365,6 +3898,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
@@ -3409,6 +3943,10 @@ mod son_s3_tests {
             },
             packet_channel: None,
             audio: None,
+            audio_retry: None,
+            audio_tracks: AudioTracks::default(),
+            pending_switch: None,
+            audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -3436,6 +3974,7 @@ mod son_s3_tests {
             matrix: Some((640, 360, Matrix::Bt709, false)),
             sar: None,
             aspect: (16, 9),
+            chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };

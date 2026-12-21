@@ -356,7 +356,9 @@ pub fn reference_file() -> Vec<u8> {
 
 /// La sonde du film de référence : le nom des pistes est celui du handler de la fabrication (`ZZ`).
 pub fn reference_info() -> ProbeInfo {
-    let track = |kind| TrackInfo::basic(kind, None, Title::sanitized("ZZ"));
+    let mut video_track = TrackInfo::basic(TrackKind::Video, None, Title::sanitized("ZZ"));
+    video_track.codec = Codec::H264;
+    let audio_track = TrackInfo::basic(TrackKind::Audio, None, Title::sanitized("ZZ"));
     ProbeInfo {
         container: Container::Mp4,
         duration_ms: 12_000,
@@ -368,7 +370,7 @@ pub fn reference_info() -> ProbeInfo {
             sar: None,
             rotation: Rotation::Deg0,
         }),
-        tracks: vec![track(TrackKind::Video), track(TrackKind::Audio)],
+        tracks: vec![video_track, audio_track],
         chapters: Vec::new(),
     }
 }
@@ -979,7 +981,7 @@ pub fn samples() -> Vec<Sample> {
 }
 
 /// Construit un chunk RIFF minimal pour les echantillons AVI du corpus et les graines de fuzzing.
-fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len() + 1);
     out.extend_from_slice(id);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -990,7 +992,7 @@ fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn riff_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(crate) fn riff_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(4 + body.len());
     payload.extend_from_slice(list_type);
     payload.extend_from_slice(body);

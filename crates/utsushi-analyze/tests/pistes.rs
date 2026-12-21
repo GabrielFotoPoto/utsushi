@@ -9,7 +9,7 @@ use commun::{VirtualFile, assert_contract};
 use utsushi_analyze::corpus::*;
 use utsushi_analyze::{limits, probe};
 use utsushi_ipc::limits::{MAX_CHAPTERS, MAX_DURATION_MS, MAX_TITLE_LEN};
-use utsushi_ipc::{ProbeInfo, Rotation, Sar, TrackKind};
+use utsushi_ipc::{Codec, ProbeInfo, Rotation, Sar, TrackKind};
 
 fn sonde(bytes: &[u8]) -> ProbeInfo {
     let info = probe(Cursor::new(bytes.to_vec())).expect("film valide");
@@ -317,4 +317,19 @@ fn given_un_chpl_de_version_0_ou_court_ou_inconnu_when_on_sonde_then_pas_d_erreu
         avec_chapitres(&boxed(b"chpl", &[9, 0, 0, 0, 1, 0])).chapters.is_empty(),
         "version inconnue : lue comme la 0"
     );
+}
+
+#[test]
+fn given_un_mp4_avec_piste_video_when_on_sonde_then_le_codec_de_la_piste_video_est_renseigne() {
+    for (fourcc, attendu) in [(b"avc1", Codec::H264), (b"hvc1", Codec::Hevc)] {
+        let stsd = stsd_video_with(fourcc, 1280, 720, &[]);
+        let video = video_decrite(None, &stsd);
+        let sous_titres = trak_described(None, &mdhd_language(Some(b"fra")), &hdlr(b"sbtl"), None);
+        let info = sonde(&film_avec(&[&video, &sous_titres], &[]));
+        assert_eq!(info.tracks.len(), 2);
+        assert_eq!(info.tracks[0].kind, TrackKind::Video);
+        assert_eq!(info.tracks[0].codec, attendu);
+        assert_eq!(info.tracks[1].kind, TrackKind::Subtitle);
+        assert_eq!(info.tracks[1].codec, Codec::Unknown);
+    }
 }

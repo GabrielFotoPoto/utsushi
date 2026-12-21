@@ -22,7 +22,7 @@ fn play(harness: &mut Harness, spec: utsushi_media::synth::Spec) -> utsushi_app:
     harness.open(&video(spec));
     let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
     match events.last() {
-        Some(Event::Started(started)) => *started,
+        Some(Event::Started(started)) => started.clone(),
         other => panic!("lecture non démarrée : {other:?}"),
     }
 }

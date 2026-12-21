@@ -22,6 +22,8 @@ fn audio_track(track_id: u32) -> TrackInfo {
         sample_rate: 48_000,
         default: true,
         track_id,
+        forced: false,
+        hearing_impaired: false,
     }
 }
 
@@ -48,8 +50,9 @@ fn streaming_audio_session_with(channels: u8) -> Session {
 
 #[test]
 fn given_v6_when_hello_of_another_version_then_refused() {
-    assert_eq!(PROTOCOL_VERSION, 6);
-    for bad in [0u16, 1, 4, 5, 7, u16::MAX] {
+    // Le contrat v6 (P.2b) vit toujours ; la version courante est la 7 (T.2a), qui refuse donc un Hello v6.
+    const { assert!(PROTOCOL_VERSION >= 6) };
+    for bad in [0u16, 1, 4, 5, 6, PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = vec![1];
         frame.extend_from_slice(b"UTSU");
         frame.extend_from_slice(&bad.to_le_bytes());
@@ -162,11 +165,13 @@ fn given_audio_peer_when_open_audio_then_ring_init_then_select_and_reply_flow_in
     assert_eq!(s.receive(&reply), Ok(Verdict::Deliver));
     // Réponse d'une époque périmée : ignorée sans fermer la session ; époque future : refus.
     let mut s = streaming_audio_session();
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
     s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
-    let stale = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
-    assert_eq!(s.receive(&stale), Ok(Verdict::Stale));
+    let older = Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
+    assert_eq!(s.receive(&older), Ok(Verdict::Deliver), "la réponse d'avant le saut est livrée : le format a changé");
     // Réponse d'une époque future : refus et fermeture de la session.
     let mut s = streaming_audio_session();
+    s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 3 }).unwrap();
     let future = Message::AudioTrackReply { epoch: 3, track_id: 3, code: None, sample_rate: 44_100, channels: 2 };
     assert!(matches!(s.receive(&future), Err(IpcError::EpochFromFuture { current: 1, got: 3 })));
 }
@@ -255,6 +260,7 @@ fn peer_role(peer: Peer) -> Role {
         Peer::Analyze => Role::Analyze,
         Peer::Decode => Role::Decode,
         Peer::Audio => Role::Audio,
+        Peer::Subtitles => Role::Analyze,
     }
 }
 
@@ -293,4 +299,73 @@ fn given_duplicate_track_ids_when_validated_then_refused_and_forgettable() {
     let ids: Vec<u32> = p.tracks.iter().map(|t| t.track_id).collect();
     assert_eq!(ids, [0, 3, 0]);
     assert!(Message::Probe(p).validate().is_ok());
+}
+
+// --- Revue #236 : une réponse de sélection n'est livrée que si elle répond à la sélection envoyée -----------------
+
+fn select(s: &mut Session, epoch: u32, track_id: u32) {
+    s.send(&Message::SelectAudioTrack { epoch, track_id }).expect("sélection");
+}
+
+fn ok_reply(epoch: u32, track_id: u32, channels: u8) -> Message {
+    Message::AudioTrackReply { epoch, track_id, code: None, sample_rate: 48_000, channels }
+}
+
+/// Hostile : une réponse non sollicitée ferme la session et ne change pas le format des blocs.
+#[test]
+fn given_an_unsolicited_track_reply_when_received_then_the_session_closes_without_changing_the_format() {
+    let mut s = streaming_audio_session_with(2);
+    assert!(matches!(s.receive(&ok_reply(1, 3, 6)), Err(IpcError::OutOfSequence { .. })));
+    assert_eq!(s.receive(&ok_reply(1, 3, 6)), Err(IpcError::SessionClosed), "session fermée");
+}
+
+/// Hostile : une seconde réponse (doublon) à une seule sélection est refusée.
+#[test]
+fn given_a_duplicated_track_reply_when_received_then_the_second_one_is_refused() {
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    assert_eq!(s.receive(&ok_reply(1, 3, 1)), Ok(Verdict::Deliver));
+    assert!(matches!(s.receive(&ok_reply(1, 3, 6)), Err(IpcError::OutOfSequence { .. })));
+}
+
+/// Hostile : une réponse d'une autre piste ou d'une autre époque que celles de la sélection est refusée.
+#[test]
+fn given_a_reply_for_another_track_or_epoch_when_received_then_it_is_refused() {
+    for (epoch, track_id) in [(1u32, 9u32), (0, 3)] {
+        let mut s = streaming_audio_session_with(2);
+        select(&mut s, 1, 3);
+        assert!(s.receive(&ok_reply(epoch, track_id, 1)).is_err(), "({epoch}, {track_id})");
+    }
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    assert!(matches!(s.receive(&ok_reply(5, 3, 1)), Err(IpcError::EpochFromFuture { current: 1, got: 5 })));
+}
+
+/// Une seconde sélection avant la réponse à la première est refusée par l'émetteur.
+#[test]
+fn given_a_select_in_flight_when_another_is_sent_then_it_is_refused() {
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    assert!(s.send(&Message::SelectAudioTrack { epoch: 1, track_id: 4 }).is_err());
+}
+
+/// Un fils honnête répond avant de passer à la nouvelle époque : un bloc ou un `Eos` d'époque 2 avant la réponse
+/// d'époque 1 est refusé ; après la réponse, tout reprend.
+#[test]
+fn given_a_select_in_flight_across_a_seek_when_a_newer_epoch_block_arrives_first_then_it_is_refused() {
+    let block = |epoch| Message::AudioBlockReady { epoch, offset_bytes: 0, frames: 480, pts_us: 0 };
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
+    assert_eq!(s.receive(&block(1)), Ok(Verdict::Stale), "un bloc de l'ancienne époque est jeté");
+    assert!(matches!(s.receive(&block(2)), Err(IpcError::OutOfSequence { .. })));
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
+    assert!(matches!(s.receive(&Message::Eos { epoch: 2 }), Err(IpcError::OutOfSequence { .. })));
+    let mut s = streaming_audio_session_with(2);
+    select(&mut s, 1, 3);
+    s.send(&Message::Seek { epoch: 2, mode: utsushi_ipc::SeekMode::Precise, target_us: 0 }).unwrap();
+    assert_eq!(s.receive(&ok_reply(1, 3, 1)), Ok(Verdict::Deliver));
+    assert_eq!(s.receive(&block(2)), Ok(Verdict::Deliver));
 }

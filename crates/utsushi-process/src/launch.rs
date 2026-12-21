@@ -105,6 +105,8 @@ pub enum LaunchStage {
     Attributes,
     /// Appel à `CreateProcessW` lui-même.
     CreateProcess,
+    /// Création des fils d'exécution de lecture/écriture des tubes.
+    Threads,
 }
 
 /// Erreur typée de lancement d'un fils (CD8, CD11, CD6).

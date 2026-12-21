@@ -12,7 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-utsushi-fuzz = { path = "../crates/utsushi-fuzz", version = "0.2.0" }
+utsushi-fuzz = { path = "../crates/utsushi-fuzz", version = "0.3.0-rc.1" }
 
 [[bin]]
 name = "probe"
@@ -31,6 +31,13 @@ bench = false
 [[bin]]
 name = "demux_mkv"
 path = "fuzz_targets/demux_mkv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_avi"
+path = "fuzz_targets/demux_avi.rs"
 test = false
 doc = false
 bench = false
@@ -87,6 +94,41 @@ bench = false
 [[bin]]
 name = "srt"
 path = "fuzz_targets/srt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webvtt"
+path = "fuzz_targets/webvtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ass"
+path = "fuzz_targets/ass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tx3g"
+path = "fuzz_targets/tx3g.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pgs"
+path = "fuzz_targets/pgs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vobsub"
+path = "fuzz_targets/vobsub.rs"
 test = false
 doc = false
 bench = false

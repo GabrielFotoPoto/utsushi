@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 6)
+# Protocole IPC d'Utsushi (version 8)
 
 Contrat entre le processus principal et ses trois fils (analyse, décodage, audio). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md) ; version 4 : sous-lot S.1 de [LOT-SON.md](LOT-SON.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -8,7 +8,7 @@ Contrat entre le processus principal et ses trois fils (analyse, décodage, audi
 [longueur u32][étiquette u8][charge]      entiers petit-boutiens
 ```
 
-La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (16 Kio), la trame est refusée sans lire plus. Seule la **sonde** peut dépasser `MAX_CONTROL_FRAME_LEN` (256 octets) : pour tout autre message, une trame plus longue est refusée dès que son étiquette est lue, avant la charge. Une trame de 256 octets au plus est lue dans un tampon fixe ; la seule allocation qui dépend du message est celle d'une sonde longue, après vérification de l'étiquette et de la borne de 16 Kio. Chaque type a une charge de forme fixe (sauf `PoolInit` et `Probe`, dont les nombres et les longueurs sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
+La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est contrôlée **avant** de lire la charge : nulle ou supérieure à `MAX_FRAME_LEN` (16 Kio), la trame est refusée sans lire plus. Seuls la **sonde**, les lots de cues `SubtitleCues` et les morceaux d'image `SubtitleImageData` peuvent dépasser `MAX_CONTROL_FRAME_LEN` (256 octets) : pour tout autre message, une trame plus longue est refusée dès que son étiquette est lue, avant la charge. Une trame de 256 octets au plus est lue dans un tampon fixe ; la seule allocation qui dépend du message est celle d'une sonde longue, après vérification de l'étiquette et de la borne de 16 Kio. Chaque type a une charge de forme fixe (sauf `PoolInit` et `Probe`, dont les nombres et les longueurs sont bornés avant d'être lus) ; des octets en trop ou manquants sont une erreur.
 
 ## Messages
 
@@ -16,7 +16,7 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 |---|---|---|---|---|
 | 1 | `Hello { role }` | les deux | marqueur `UTSU` (4), version u16, rôle u8 (1 principal, 2 analyse, 3 décodage, 4 audio) | 12 |
 | 2 | `Open { epoch, file_handle, start_us }` | principal vers fils, **une seule fois** | u32, u64, i64 | 25 |
-| 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 17 à 13 792 |
+| 3 | `Probe(ProbeInfo)` | analyse vers principal | voir « Sonde » | 17 à 13 920 |
 | 4 | `PoolInit(PoolInit)` | décodage vers principal | époque u32, LUID u64, largeur u32, hauteur u32, matrice u8, plage u8 (0 ou 1), **format de pixel u8, SAR (u16, u16), rotation u8**, nombre n u8, n poignées u64, fence u64, longueur du nom u8, nom | 52 à 235 |
 | 5 | `FrameReady { epoch, slot, fence_val, pts_us }` | décodage vers principal | u32, u32, u64, i64 | 29 |
 | 6 | `FrameRelease { epoch, slot, fence_val }` | principal vers décodage | u32, u32, u64 | 21 |
@@ -33,10 +33,16 @@ La longueur compte l'étiquette et la charge, pas son propre préfixe. Elle est 
 | 17 | `AudioBlockRelease { epoch, offset_bytes, frames }` (S.1) | principal vers audio | u32, u32, u32 | 17 |
 | 18 | `OpenAudio { epoch, file_handle, start_us, track_id }` (P.2b) | principal vers audio, à la place de `Open` | u32, u64, i64, u32 (piste du conteneur, jamais 0) | 29 |
 | 19 | `AudioTrackReply { epoch, track_id, code, sample_rate, channels }` (P.2b) | audio vers principal | u32, u32, u8 (0 = bascule faite, sinon code d'erreur), u32, u8 (format de la nouvelle piste, 0 si refus) | 19 |
+| 20 | `SubtitleCues { last, cues }` (T.2a, v7) | analyse de sous-titres vers principal | voir « Cues de sous-titres » | 8 à 16 384 |
+| 21 | `OpenSubtitles { epoch, file_handle, aux_handle, track_id, format_hint }` (ST.0, v8) | principal vers sous-titres, à la place de `Open` | u32, u64, u64 (poignée auxiliaire en lecture seule, 0 = aucune), u32 (piste du conteneur, 0 = fichier externe), codec u8 (indice : `Unknown` ou un codec de sous-titres) | 30 |
+| 22 | `SubtitleWindow { epoch, from_ms, to_ms }` (ST.0, v8) | principal vers sous-titres | u32, i64, i64 | 25 |
+| 23 | `SubtitleImage(SubtitleImageHeader)` (ST.0, v8) | sous-titres vers principal | voir « Sous-titres en images » | 43 |
+| 24 | `SubtitleImageData { epoch, index, bytes }` (ST.0, v8) | sous-titres vers principal | u32, u16 (numéro du morceau), octets (le reste de la trame, 1 à 15 360) | 12 à 15 371 |
+| 25 | `SubtitleWindowDone { epoch, from_ms }` (ST.0, v8) | sous-titres vers principal | u32, i64 | 17 |
 
 Écarts avec le protocole de S2 (`spikes/s2-gpu/src/ipc.rs`) : `epoch` ajouté à `FrameReady` (29 octets au lieu de 25), `FrameRelease` et `Eos` (menace 13) ; `Eos` ne porte plus les compteurs de mesure de S2 (poignées, VRAM) ; étiquettes renumérotées (le format change de toute façon, il est maintenant versionné).
 
-**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`, `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`, `UnsupportedAudioAc3`, `UnsupportedAudio`, `UnsupportedBitDepth`, `UnsupportedChroma`) : le texte lisible est choisi par le principal.
+**Aucun chemin** (C14) : `Open` porte la valeur numérique d'une poignée déjà dupliquée dans le fils (1.2a : `DuplicateHandle` après le lancement). Les seuls textes du contrat sont le nom du décodeur, de 1 à 64 octets parmi lettres ASCII, chiffres, espace et `. _ - ( ) +` (ni `\`, ni `/`, ni `:`), et les **titres de pistes et de chapitres** de la sonde (voir plus bas). `Error` ne porte qu'un code (`OpenFailed`, `UnsupportedFormat`, `CorruptMedia`, `GpuMismatch`, `GpuSharingUnsupported`, `LimitExceeded`, `Internal`, `NotSupported`, `SystemExtensionMissing`, `UnsupportedProfile`, `DecoderFailed`, `UnsupportedAudioAc3`, `UnsupportedAudio`, `UnsupportedBitDepth`, `UnsupportedChroma`, `UnsupportedSubtitle`, `SubtitleTooLarge`) : le texte lisible est choisi par le principal.
 
 ### Sonde (`Probe`)
 
@@ -45,7 +51,8 @@ conteneur u8 (0 inconnu, 1 MP4, 2 MOV, 3 MKV, 4 WebM, 5 OGG, 6 WAV, 7 FLAC, 8 MP
 durée ms u64
 vidéo u8 : 0 = aucune piste vidéo (audio seul), 1 = suivi de
     largeur u32, hauteur u32, codec u8, format de pixel u8, SAR (u16 u16), rotation u8
-nombre de pistes u8, puis par piste : nature u8, langue (3 octets), longueur u8, titre
+nombre de pistes u8, puis par piste : nature u8, langue (3 octets), longueur u8, titre, codec u8, canaux u8,
+    fréquence u32, défaut u8, **forcée u8, SDH u8** (v7 : 0 ou 1, toute autre valeur est refusée)
 nombre de chapitres u8, puis par chapitre : début ms u64, longueur u8, titre
 ```
 
@@ -54,14 +61,51 @@ nombre de chapitres u8, puis par chapitre : début ms u64, longueur u8, titre
 - **SAR** : deux entiers 16 bits non nuls, rapport entre 1/16 et 16 ; 0:0 sur le fil veut dire « inconnu » (`None`). Un seul des deux nul, ou un rapport hors bornes, est une trame invalide. Un producteur qui lit un SAR douteux dans un fichier l'ignore (`Sar::from_ratio`) au lieu de le transmettre.
 - **Rotation** : `Deg0` (0), `Deg90` (1), `Deg180` (2), `Deg270` (3), dans le sens horaire. Portée par le contrat, **pas appliquée à l'affichage** (lot 3, #74).
 - **Pistes** : nature (`Video` 1, `Audio` 2, `Subtitle` 3, `Other` 4), langue ISO 639-2 en trois lettres minuscules ou trois zéros (inconnue), titre.
+- **Drapeaux de piste** (v7) : `forced` (sous-titres forcés) et `hearing_impaired` (SDH) sont de l'information, jamais une activation : rien n'est affiché d'office. La sonde MKV les lit dans `FlagForced` (0x55AA) et `FlagHearingImpaired` (0x55AB) ; un élément vide, de valeur autre que 0 et 1 ou répété vaut faux sans refuser le fichier. MP4 : non lus (pas de drapeau équivalent vérifié).
 - **Chapitres** : début en millisecondes (de 0 à 7 jours), dans l'ordre croissant, titre.
 - **Titres** (`Title`) : UTF-8, 64 octets au plus, **sans caractère de contrôle** (C0, C1), **sans séparateur de ligne ou de paragraphe** (U+2028, U+2029), **sans caractère invisible ni de direction** (U+061C, U+200B à U+200F, U+202A à U+202E, U+2060 à U+2064, U+2066 à U+2069, U+FEFF ; interdire le liant U+200D coupe les emojis composés en leurs éléments, c'est voulu). Règle du principal : **refus** (`InvalidField("title")`, le fils est arrêté), aucune correction. Règle du producteur (le processus d'analyse) : **assainissement** (`Title::sanitized`) : retrait des caractères interdits puis coupe à 64 octets sur une frontière de caractère. Un `Title` ne peut pas être construit hors règle, et son `Debug` n'écrit que la longueur : le texte d'un fichier n'entre jamais dans un journal. Le texte ne doit être affiché qu'en texte brut, jamais interprété (chemin, format, balise).
+
+### Cues de sous-titres (`SubtitleCues`, v7)
+
+Le processus d'analyse envoie des cues **déjà assainies** par l'analyseur (`utsushi-analyze`, `subtitles::transport::cue_messages`) ; le principal ne leur fait jamais confiance (`subtitle::revalidate_cues`). Un lot tient dans une trame de `MAX_FRAME_LEN` (16 Kio) au plus : pas de canal en bloc, des lots successifs jusqu'à `last`.
+
+```
+dernier lot u8 (0 ou 1), nombre de cues u16 (au plus 512), puis par cue :
+    début ms i64, fin ms i64, drapeaux u8 (v8 : bits 0 à 3 alignement 0 à 9, 0 = défaut, pavé numérique ; bit 4 cue tronquée ;
+    bits 5 à 7 refusés), nombre de lignes u8 (au plus 10), puis par ligne :
+        nombre de fragments u8, puis par fragment : style u8 (bit 0 gras, 1 italique, 2 souligné, 3 couleur (v8) ; autres bits refusés),
+        couleur RGB sur 3 octets (v8, seulement si le bit 3 est posé, au plus 0xFFFFFF),
+        longueur u16 (1 à 2 048), texte UTF-8
+```
+
+- **Bornes de forme avant lecture** (`InvalidField` sinon) : au plus 10 lignes, 64 fragments et 2 048 octets de texte par cue, texte UTF-8 non vide par fragment ; une trame de plus de 16 Kio est refusée dès son étiquette (`FrameTooLarge`). Un lot trop gros est refusé à l'encodage, sans rien écrire.
+- **Session** (`Peer::Subtitles`) : `Hello`, `Hello`, `Open` ou `OpenSubtitles` avec un indice texte (le fichier de sous-titres, par poignée en lecture seule), puis des lots jusqu'à `last` (`Done`). Plafonds **globaux** de la session, la fermant au-delà (`InvalidField`) : 50 000 cues (`cues`), 2 048 lots (`batches`), 8 Mio de texte (`bytes`), 200 000 fragments (`spans`) ; un lot vide n'est permis que s'il est le dernier (`cues`).  Une cue hors session de sous-titres, ou le principal qui en envoie, est refusé (`OutOfSequence`, `WrongDirection`). Le chien de garde pose **une échéance globale** (le délai de la sonde) à l'`Open`, jamais réarmée par un lot, levée au lot `last`.
+- **Revalidation du principal** (`revalider_texte_cue`, `revalidate_cues`) : écarte une cue au minutage négatif, hors bornes (7 jours), de fin non postérieure au début ou de plus d'une heure ; retire les contrôles C0 et C1 (sauf le saut de ligne), U+2028, U+2029, U+200B à U+200D, U+202A à U+202E, U+2060 à U+2064, U+2066 à U+2069 et U+FEFF ; **garde U+200E, U+200F et U+061C** (arabe, hébreu) ; borne à 10 lignes, 64 fragments et 2 048 octets ; écarte une cue sans texte visible ; **trie** par (début, fin) ; **au plus 16 cues actives en même temps** (une de plus à l'instant de son début est écartée) ; reprend les plafonds globaux (50 000 cues, 8 Mio, 200 000 fragments). Un saut de ligne dans un fragment devient une espace avant toute borne. Le texte n'est jamais journalisé (`Debug` n'en écrit que la taille, C29).
+
+### Sous-titres en images (v8, lot ST.0)
+
+`OpenSubtitles` remplace `Open` pour une session de sous-titres : `file_handle` est le fichier (le conteneur ou le `.sub`), `aux_handle` une seconde poignée en lecture seule (le `.idx` d'un VobSub externe, 0 sinon), `track_id` la piste du conteneur (0 pour un fichier externe), `format_hint` l'indice de codec (`Srt`, `Ass`, `WebVtt`, `Tx3g`, `Pgs`, `VobSub`, ou `Unknown`). Les deux poignées sont distinctes et dans les bornes d'une poignée (le fils ne reçoit jamais de chemin). `Open` reste valable pour un fichier externe en texte.
+
+- **Texte** (indice texte ou `Unknown`) : comme `Open` : des lots `SubtitleCues` jusqu'à `last`, avec l'échéance globale de la sonde.
+- **Images** (indice `Pgs` ou `VobSub`) : état `SubtitleImages`, un flux de **fenêtres** sans fin jusqu'à la fermeture. Le principal envoie `SubtitleWindow { epoch, from_ms, to_ms }` (de 1 ms à 120 s de large, dans les 7 jours) ; le fils répond par zéro ou plusieurs images puis `SubtitleWindowDone { epoch, from_ms }` (écho du début de la fenêtre, la plus ancienne en attente). **Deux fenêtres au plus en attente** par époque. Une fenêtre d'**époque supérieure** est un saut : les fenêtres et l'image en cours de l'ancienne époque sont abandonnées ; une époque inférieure est refusée (`EpochNotIncreasing`) ; ce qui arrive encore de l'ancienne époque est jeté (`Verdict::Stale`, 64 au plus, `StaleFlood` au-delà) ; une époque jamais demandée est refusée (`EpochFromFuture`).
+- **Image** : `SubtitleImage` (époque, début et fin d'affichage en ms, position x y et taille largeur hauteur sur le canevas de référence, taille du canevas, longueur de palette, longueur des données) puis des `SubtitleImageData` numérotés 0, 1, 2... sans trou. Les données sont la **palette RGBA** (`palette_len * 4` octets) puis un indice de palette d'**un octet** par pixel, ligne par ligne (`width * height`) ; `data_len = palette_len * 4 + width * height` exactement. Le principal ne décode rien, il revalide la forme et copie.
+- **Plafonds** (`limits`, tout dépassement ferme la session) : image de 4 Mpx au plus et 4 096 pixels de côté, palette de 1 à 256 entrées, canevas de 8 192 pixels de côté au plus et contenant l'image, morceau de 15 Kio au plus, **2 048 images et 32 Mio par fenêtre**, **16 images vivantes** (affichées en même temps ; les débuts d'image ne reculent pas dans une fenêtre, `image_order`, et la fin de la fenêtre vide le compte), image qui doit rencontrer sa fenêtre ; **tout morceau non final est plein** (15 Kio, `image_chunk_size`), donc le nombre de morceaux est borné par la longueur annoncée ; un saut remet à zéro le compte des messages périmés ; `aux_handle` est distinct de `file_handle`. Un morceau hors ordre, en trop, un `SubtitleWindowDone` avec une image incomplète, ou sans fenêtre en attente : `InvalidField` ou `OutOfSequence`, session fermée.
+- **Chien de garde** : une échéance **par fenêtre** (2 s, `Timeouts::subtitle_window`, `Failure::SubtitleWindowTimeout`), posée quand la fenêtre devient la première en attente, réarmée à chaque `SubtitleWindowDone`, levée par un saut ou une erreur. Une session image n'attend pas de sonde.
+- **Erreurs** : `UnsupportedSubtitle` (16, codec ou variante non lisible) et `SubtitleTooLarge` (17, plafond dépassé côté fils) ; le fils s'arrête après l'une ou l'autre, comme pour toute erreur.
+
+### Service du fils de sous-titres (lot ST.9)
+
+Le fils livré (`utsushi-analyze-child --subtitles`, confiné, `forbid(unsafe_code)`) sert les deux ouvertures : `Open` (T.2b, SRT) et `OpenSubtitles`. **Le contenu décide du format, jamais l'extension** : signature `PG` d'un `.sup`, `WEBVTT`, première section d'un script ASS/SSA, ou ligne de minutage SRT dans les 4 Kio du début ; un contenu inconnu, ou d'une autre nature que la session (un `.sup` dans une session texte, du texte dans une session image), reçoit `Error(UnsupportedSubtitle)`. Un dépassement de borne reçoit `Error(SubtitleTooLarge)`. Avec l'ancien `Open`, ces deux cas gardent les codes que connaît le principal d'aujourd'hui : `CorruptMedia` et `LimitExceeded`. L'indice `format_hint` ne choisit que la nature de la session (image si `Pgs` ou `VobSub`) ; `VobSub` reçoit `UnsupportedSubtitle` tant que ST.6 n'est pas branché. L'alignement (1 à 9) et la couleur (0xRRGGBB) du fichier sont transmis dans les cues.
+
+- **Texte** : lecture bornée à 8 Mio (au-delà : `SubtitleTooLarge`), analyse, cues par lots jusqu'à `last`, fin du fils. Les plafonds **globaux** du fil (50 000 cues, 2 048 lots, 200 000 fragments, 8 Mio de texte) sont contrôlés avant l'envoi : un dépassement est une erreur typée, jamais une session fermée par le principal.
+- **Piste d'un conteneur** (`track_id` non nul) : un lecteur de blocs est branché par la fonction de service (`serve_subtitles_session`) ; ses blocs (minutage du conteneur) passent par les mêmes analyseurs (SRT, WebVTT, ASS avec `CodecPrivate`, tx3g, PGS). Les plafonds valent pour **toute la piste** : octets de texte, nombre de blocs (50 000 cues, 20 000 événements ASS), balises (100 000), et pour le PGS le budget de 32 Mio d'octets vivants du décodeur (pas de vidage en cours de route). Tant que le lecteur MKV (ST.7) et MP4 (ST.8) n'est pas fusionné, le fils livré répond `UnsupportedSubtitle`.
+- **Image** (`Pgs`) : le décodage se fait à la **première** fenêtre, donc sous l'échéance de 2 s du chien de garde. Chaque fenêtre `[from_ms, to_ms[` reçoit les images dont l'affichage la rencontre, par début croissant, avec les plafonds que l'automate du principal fait respecter (16 images vivantes, 2 048 images et 32 Mio par fenêtre : le fils écarte ce qui ferait fermer la session), chacune en un en-tête et des morceaux de 15 Kio (tous pleins sauf le dernier), puis `SubtitleWindowDone` (écho de `from_ms`). Un fil de lecture voit arriver une fenêtre d'une époque supérieure entre deux images : le travail en cours est abandonné, **avant chaque message** (y compris entre les morceaux d'une image : un 1080p en a jusqu'à 274, plus que les 64 messages périmés tolérés) et avant `SubtitleWindowDone`, qui n'est alors pas envoyé ; la nouvelle fenêtre est servie. Une fenêtre d'une époque inférieure, ou tout autre message, est une faute du principal : le fils s'arrête.
 
 ## Bornes (`utsushi_ipc::limits`)
 
 | Champ | Borne |
 |---|---|
-| Trame | 1 à 16 384 octets pour la sonde, 1 à 256 pour tout autre message |
+| Trame | 1 à 16 384 octets pour la sonde, les lots de cues et les morceaux d'image, 1 à 256 pour tout autre message |
 | Poignée (`file_handle`, textures, fence) | 1 à 4 294 967 294 : une poignée Windows tient sur 32 bits, étendue **par zéro** (pas par signe) par le fils ; 4 294 967 295 est refusé car c'est INVALID_HANDLE_VALUE (-1) tronqué ; poignées d'un pool toutes distinctes |
 | Pool | 1 à 16 poignées, dimensions de 1 à 16 384 |
 | `slot` | inférieur à 16, puis inférieur à la taille du pool annoncé (automate) |
@@ -77,7 +121,7 @@ Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'ém
 
 ## Version
 
-La version (u16, aujourd'hui **6**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **8**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -98,7 +142,12 @@ stateDiagram-v2
     Idle --> AwaitProbe: envoi Open (analyse)
     Idle --> AwaitPoolInit: envoi Open (décodage)
     Idle --> AwaitAudioRingInit: envoi Open (audio)
+    Idle --> AwaitCues: envoi Open ou OpenSubtitles (sous-titres, indice texte)
+    Idle --> SubtitleImages: envoi OpenSubtitles (indice Pgs ou VobSub)
+    SubtitleImages --> SubtitleImages: envoi SubtitleWindow, reçu SubtitleImage/SubtitleImageData/SubtitleWindowDone
     AwaitProbe --> Done: reçu Probe
+    AwaitCues --> AwaitCues: reçu SubtitleCues (pas le dernier, 50 000 cues au plus)
+    AwaitCues --> Done: reçu SubtitleCues (last)
     AwaitPoolInit --> Streaming: reçu PoolInit (époque de l'Open)
     AwaitAudioRingInit --> Streaming: reçu AudioRingInit (époque de l'Open)
     Streaming --> Streaming: reçu FrameReady/AudioBlockReady, envoi FrameRelease/AudioBlockRelease, envoi Seek/Step/SelectAudioTrack/Stats
@@ -109,6 +158,8 @@ stateDiagram-v2
     AwaitPeerHello --> Closed: erreur du fils ou violation
     Idle --> Closed: erreur du fils ou violation
     AwaitProbe --> Closed: erreur du fils ou violation
+    AwaitCues --> Closed: erreur du fils ou violation
+    SubtitleImages --> Closed: erreur du fils ou violation
     Done --> Closed: erreur du fils ou violation
     AwaitPoolInit --> Closed: erreur du fils ou violation
     AwaitAudioRingInit --> Closed: erreur du fils ou violation
@@ -121,7 +172,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `OpenAudio`, `OpenSubtitles`, `SubtitleWindow`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply`, `SubtitleCues`, `SubtitleImage`, `SubtitleImageData` ni `SubtitleWindowDone` (`WrongDirection`).
 - **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
@@ -133,7 +184,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 - **`Stats` / `StatsReply`** (2.16) : `Stats` est accepté par l'automate en lecture, sous l'époque courante, en train de lire ou juste après `Eos` (`EpochMismatch` sinon). Le décodeur répond un `StatsReply` de la même époque avec le débit vidéo courant (bits par seconde), `0` si le flux ne le déclare pas (C75). `StatsReply` d'une époque périmée (déjà en route au moment d'un `Seek`) est jeté comme les autres messages du fils (`Verdict::Stale`).
 - **Moment du `PoolInit`** : le décodeur l'envoie après avoir lu la première image du lecteur (sa taille d'affichage et sa matrice n'étant définitives qu'alors), pas juste après l'`Open`. Le délai d'image du principal (`NoFrame`, armé à l'`Open`) couvre ce décodage complet (voir `PROCESSUS.md`).
 - **Pool** : `slot` inférieur à la taille annoncée (`SlotOutOfPool`), emplacement pas déjà tenu (`SlotBusy`), `fence_val` strictement supérieure à la précédente, toutes époques confondues (`FenceRegression`). `FrameRelease` rend un emplacement tenu avec la fence de son image (`SlotNotHeld`, `FenceMismatch`).
-- **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence.
+- **Analyse** : une seule sonde, puis `Done` ; tout autre message est hors séquence. **Analyse de sous-titres** : des lots de cues jusqu'à `last`, puis `Done`.
 
 ## Ce que le contrat ne fait pas
 
@@ -146,7 +197,9 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ## Historique des versions
 
-- **6** (lot P.2b) : `TrackInfo` porte `track_id` (`tkhd` en MP4, `TrackNumber` en MKV, `0` = inconnu) ; `SelectAudioTrack` désigne la piste par cet identifiant (et non par son rang) ; `OpenAudio` ouvre directement la piste voulue (le fils audio n'ouvre plus la piste par défaut avant de pouvoir en choisir une autre) ; `AudioTrackReply` répond à une sélection (format de la nouvelle piste, ou refus typé sans arrêter le fils). Pour le fils audio, `OpenAudio` remplace `Open` dans la séquence, `Open` ouvrant la piste par défaut. La sonde grossit de 4 octets par piste (14 492 octets au plus). Un pair v5 est refusé dès le `Hello`.
+- **8** (lot ST.0) : codecs `Srt`, `Ass`, `WebVtt`, `Tx3g`, `Pgs`, `VobSub` (16 à 21) ; `OpenSubtitles` (21), `SubtitleWindow` (22), `SubtitleImage` (23), `SubtitleImageData` (24), `SubtitleWindowDone` (25) ; cue stylée (drapeaux d'alignement et de troncature, couleur par fragment) ; codes d'erreur `UnsupportedSubtitle` (16) et `SubtitleTooLarge` (17). Un seul saut pour tous les lots de sous-titres complets. Un pair v7 est refusé dès le `Hello`.
+- **7** (lot T.2a) : drapeaux `forced` et `hearing_impaired` dans chaque piste de la sonde (deux octets de plus par piste, après `track_id`) et message `SubtitleCues` (étiquette 20) pour transporter les cues de sous-titres, avec la session `Peer::Subtitles`. Les deux changements partagent **une seule** incrémentation. Un pair v6 est refusé dès le `Hello`.
+- **6** (lot P.2b) : `TrackInfo` porte `track_id` (`tkhd` en MP4, `TrackNumber` en MKV, `0` = inconnu) ; `SelectAudioTrack` désigne la piste par cet identifiant (et non par son rang) ; `OpenAudio` ouvre directement la piste voulue (le fils audio n'ouvre plus la piste par défaut avant de pouvoir en choisir une autre) ; `AudioTrackReply` répond à une sélection (format de la nouvelle piste, ou refus typé sans arrêter le fils). Pour le fils audio, `OpenAudio` remplace `Open` dans la séquence, `Open` ouvrant la piste par défaut. La sonde grossit de 4 octets par piste (14 492 octets au plus). Un pair v6 est refusé dès le `Hello`.
 
 - **5** : nouveaux codes d'erreur `UnsupportedBitDepth` (14) et `UnsupportedChroma` (15) (H.264 10 bits ou hors 4:2:0). La version monte : un pair v4 les rejette (`InvalidField("code")`) et afficherait une fausse panne ; avec la v5 il est refusé dès le `Hello` (« Composant incompatible »). La v4 est celle du lot son S.1.
 - **3** : `Stats` n'est plus réservé, réponse `StatsReply { epoch, video_bitrate_bps }` du décodage (débit vidéo en bits par seconde, `0` = inconnu, sous-lot 2.16) ; champ `container` (`Container`) dans `ProbeInfo`, extension de `Codec` (VP8, MPEG-2 et codecs audio de base : AAC, FLAC, Vorbis, Opus, MP3, PCM, ALAC, AC-3, E-AC-3), nouveaux codes d'erreur distincts `SystemExtensionMissing`, `UnsupportedProfile` et `DecoderFailed` (sous-lot F.1).

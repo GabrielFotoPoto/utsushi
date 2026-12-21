@@ -279,7 +279,7 @@ fn c43_version_courante_lue_normalement() {
 fn c43_le_fichier_ecrit_porte_la_version_courante() {
     let text = prefs::render(&Preferences::default());
     assert!(text.lines().any(|l| l == format!("version = {}", prefs::CURRENT_VERSION)), "{text}");
-    assert_eq!(prefs::CURRENT_VERSION, 2);
+    assert_eq!(prefs::CURRENT_VERSION, 3);
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn c43_version_absente_non_entiere_ou_inconnue_refus_propre() {
         ("trop de chiffres", b"version = 99999999999\n", PrefsFault::VersionInvalid),
         ("booléenne", b"version = true\n", PrefsFault::VersionInvalid),
         ("zéro (inférieure à la plus ancienne connue)", b"version = 0\n", PrefsFault::VersionOther),
-        ("supérieure", b"version = 3\n", PrefsFault::VersionOther),
+        ("supérieure", b"version = 4\n", PrefsFault::VersionOther),
         ("très supérieure", b"version = 4000000000\n", PrefsFault::VersionOther),
         ("hors des 32 bits", b"version = 5000000000\n", PrefsFault::VersionOther),
     ];
@@ -312,7 +312,7 @@ fn c43_version_absente_non_entiere_ou_inconnue_refus_propre() {
 fn c43_une_version_superieure_n_est_pas_lue_plus_loin() {
     // Un fichier d'une version future peut avoir une syntaxe que ce programme ne connaît pas : le refus
     // est « autre version », pas « mal formé » ni « clé inconnue » (rien d'autre n'est lu).
-    let future = b"version = 3\n[ui]\ntheme = { name = 'x', accent = [1, 2] }\ncle_future = \"\xE2\x82\xAC\"\n";
+    let future = b"version = 4\n[ui]\ntheme = { name = 'x', accent = [1, 2] }\ncle_future = \"\xE2\x82\xAC\"\n";
     assert_eq!(prefs::parse(future), Err(PrefsFault::VersionOther));
     let message = PrefsFault::VersionOther.to_string();
     assert!(message.contains("autre version"), "{message}");
