@@ -506,7 +506,12 @@ pub fn write_packet_message(w: &mut impl Write, msg: &PacketMessage) -> Result<(
 }
 
 /// Extrait la longueur des préfixes NALU (1, 2 ou 4 octets) depuis un bloc `avcC` ou `hvcC`.
+/// Pour `Codec::Mpeg4Part2`, renvoie `Some(0)` (flux élémentaire brut sans préfixe de longueur NALU)
+/// dès lors que `codec_private` est non vide, afin de distinguer un flux initialisé d'un canal avant `StreamInit`.
 pub fn nal_length_size_from_codec_private(codec: Codec, codec_private: &[u8]) -> Option<usize> {
+    if codec == Codec::Mpeg4Part2 {
+        return (!codec_private.is_empty()).then_some(0);
+    }
     let raw = match codec {
         Codec::H264 => *codec_private.get(4)? & 0x03,
         Codec::Hevc => *codec_private.get(21)? & 0x03,
@@ -748,6 +753,13 @@ fn read_video_packet_direct(
     }
 
     let data = match nal_length_size {
+        Some(0) => {
+            // Flux élémentaire brut (MPEG-4 Part 2) : `data_len` a déjà été vérifié contre
+            // `MAX_VIDEO_PACKET_LEN` et `remaining_bytes` avant allocation.
+            let mut buf = vec![0u8; data_len];
+            read_exact(r, &mut buf)?;
+            buf
+        }
         Some(n) => read_validated_nalu_payload(r, scratch, data_len, n)?,
         None if scratch.is_some() => {
             // Sur le canal de paquets avec tampon réutilisable, un `VideoPacket` ne peut jamais
