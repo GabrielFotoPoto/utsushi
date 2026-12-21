@@ -91,6 +91,7 @@ fn une_image_n_est_rendue_qu_une_fois_remplacee() {
         renderer.resize(300, 200).expect("redimensionnement");
         assert_eq!(renderer.take_releasable().expect("libérations"), []);
     }
+    assert_shows(&renderer.capture().unwrap(), 1);
     renderer.show(1, 2, &image(&pool, Matrix::Bt709, 2)).expect("affichage");
     assert_eq!(renderer.take_releasable().expect("libérations"), [Release { slot: 0, fence_val: 1 }]);
     assert_eq!(renderer.take_releasable().expect("libérations"), []);
@@ -143,15 +144,25 @@ fn la_derniere_image_survit_au_remplacement_du_fils() {
 fn une_annonce_fausse_est_refusee_et_le_rendu_reste_utilisable() {
     let expected = pool(640, 360, PixelFormat::Nv12);
     let other = pool(320, 180, PixelFormat::Nv12);
+    let deep = pool(640, 360, PixelFormat::P010);
+    let full = PoolInit { full_range: true, ..expected.clone() };
     let mut renderer = renderer(&expected);
     let refusals = [
         renderer.show(expected.handles.len() as u32, 1, &image(&expected, Matrix::Bt709, 1)).unwrap_err(),
         renderer.show(0, 1, &image(&other, Matrix::Bt709, 1)).unwrap_err(),
+        renderer.show(0, 1, &image(&deep, Matrix::Bt709, 1)).unwrap_err(),
+        renderer.show(0, 1, &image(&full, Matrix::Bt709, 1)).unwrap_err(),
         renderer.import_pool(&expected).unwrap_err(),
     ];
     assert!(matches!(
         refusals,
-        [RenderError::SlotOutOfPool { .. }, RenderError::TextureMismatch { .. }, RenderError::PoolAlreadyImported]
+        [
+            RenderError::SlotOutOfPool { .. },
+            RenderError::TextureMismatch { field: "dimensions", .. },
+            RenderError::TextureMismatch { field: "format", .. },
+            RenderError::TextureMismatch { field: "format", .. },
+            RenderError::PoolAlreadyImported
+        ]
     ));
     assert!(refusals.iter().all(RenderError::blames_child));
     renderer.release_pool().expect("fin");

@@ -62,7 +62,8 @@ impl VideoView {
     pub fn place(&self, rect: PhysicalRect) {
         // SAFETY : la vue parente, si elle existe encore, est vivante pendant l'appel.
         let Some(parent) = (unsafe { self.view.superview() }) else { return };
-        let scale = self.view.window().map_or(1.0, |window| window.backingScaleFactor());
+        let scale = self.view.window().map(|window| window.backingScaleFactor());
+        let scale = scale.filter(|scale| scale.is_finite() && *scale > 0.0).unwrap_or(1.0);
         let points = |pixels: f64| pixels / scale;
         let size = NSSize::new(points(rect.width.into()), points(rect.height.into()));
         let (x, top) = (points(rect.x.into()), points(rect.y.into()));

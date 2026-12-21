@@ -57,8 +57,14 @@ impl Parameters {
     fn with(&self, found: &[&[u8]]) -> Result<Parameters, ErrorCode> {
         let mut sets = self.sets.clone();
         // Les plus récents d'abord, dans leur ordre.
+        let mut seen = Vec::new();
         for nal in found.iter().rev().filter(|nal| self.is_parameter_set(nal)) {
             let id = self.set_id(nal).ok_or(ErrorCode::CorruptMedia)?;
+            // Répété dans `found`, seul le dernier compte.
+            if seen.contains(&(self.nal_type(nal), id)) {
+                continue;
+            }
+            seen.push((self.nal_type(nal), id));
             sets.retain(|old| (self.nal_type(old), self.set_id(old)) != (self.nal_type(nal), Some(id)));
             sets.insert(0, nal.to_vec());
             if sets.len() > MAX_SETS || sets.iter().map(Vec::len).sum::<usize>() > MAX_CODEC_PRIVATE_LEN {
@@ -301,6 +307,9 @@ mod tests {
         let updated = parameters.updated_by(&packet(&[&next])).unwrap().unwrap();
         assert_eq!(updated.sets[..2], [next.to_vec(), SPS.to_vec()]);
         assert_eq!(updated.with_latest_sps_only().sets, [next.to_vec(), PPS.to_vec(), second.to_vec()]);
+        // Répété dans un même paquet, le dernier l'emporte.
+        let updated = parameters.updated_by(&packet(&[&SPS, &sps])).unwrap().unwrap();
+        assert_eq!(updated.sets[0], sps.to_vec());
     }
 
     #[test]

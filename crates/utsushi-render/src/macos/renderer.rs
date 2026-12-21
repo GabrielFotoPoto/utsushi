@@ -7,7 +7,7 @@ use std::sync::mpsc;
 
 use objc2::rc::autoreleasepool;
 use utsushi_ipc::{ColorMatrix, Message, PixelFormat, PoolInit};
-use utsushi_process::Image;
+use utsushi_process::{Image, surface_format};
 
 use super::gpu::Gpu;
 use super::view::WindowTarget;
@@ -160,6 +160,9 @@ impl Renderer {
             return Err(RenderError::PoolAlreadyImported);
         }
         Message::PoolInit(pool.clone()).validate().map_err(|e| RenderError::InvalidAnnouncement(e.to_string()))?;
+        if pool.pixel_format == PixelFormat::P010 && !self.gpu.supports_p010 {
+            return Err(RenderError::GpuSharingUnsupported("vidéo 10 bits".into()));
+        }
         let pool = self.pool.insert(Pool {
             width: pool.width,
             height: pool.height,
@@ -213,6 +216,15 @@ impl Renderer {
                 field: "dimensions",
                 announced: format!("{}x{}", pool.width, pool.height),
                 actual: format!("{}x{}", surface.width(), surface.height()),
+            });
+        }
+        let announced = surface_format(pool.format, pool.full_range).map(|(code, _)| code);
+        if announced != Some(surface.pixel_format()) {
+            return Err(RenderError::TextureMismatch {
+                slot: slot as usize,
+                field: "format",
+                announced: format!("{announced:x?}"),
+                actual: format!("{:x}", surface.pixel_format()),
             });
         }
         let planes = autoreleasepool(|_| self.gpu.import(image, pool.format))?;

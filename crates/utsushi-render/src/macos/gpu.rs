@@ -44,7 +44,7 @@ pub(super) struct Gpu {
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
     faults: Faults,
-    supports_p010: bool,
+    pub(super) supports_p010: bool,
 }
 
 impl Gpu {
@@ -56,8 +56,13 @@ impl Gpu {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| RenderError::GpuSharingUnsupported(format!("aucun GPU Metal : {e}")))?;
         let required_features = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-        let descriptor =
-            wgpu::DeviceDescriptor { label: Some("utsushi-render"), required_features, ..Default::default() };
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("utsushi-render"),
+            required_features,
+            // Par défaut, wgpu refuse les images de plus de 8192 pixels de côté.
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
         let (device, queue) = block_on(adapter.request_device(&descriptor))
             .map_err(|e| RenderError::Gpu(format!("périphérique : {e}")))?;
 
