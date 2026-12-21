@@ -6,6 +6,8 @@
 //! un 4:2:2 ou un 4:4:4 avant de créer le décodeur. Aucune entrée n'est de confiance : toutes les lectures sont
 //! bornées et renvoient une erreur, jamais une panique.
 
+use crate::h264::{BitReader, MAX_REORDER, MalformedSps, unescape};
+
 /// Format de pixels déclaré par l'en-tête `hvcC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HvccFormat {
@@ -91,6 +93,62 @@ fn hvcc_header_format(hvcc: &[u8]) -> Result<HvccFormat, MalformedHvcc> {
     Ok(HvccFormat { chroma_format_idc, bit_depth_luma, bit_depth_chroma })
 }
 
+/// Nombre d'images décodées à retenir pour les rendre dans l'ordre d'affichage, d'après un SPS (unité NAL complète) :
+/// `sps_max_num_reorder_pics` de la plus haute couche temporelle (H.265 7.3.2.2).
+pub fn reorder_depth(sps: &[u8]) -> Result<usize, MalformedSps> {
+    if sps.len() > MAX_HVCC_LEN || sps.first().is_none_or(|header| (header >> 1) & 0x3F != 33) {
+        return Err(MalformedSps);
+    }
+    let rbsp = unescape(sps.get(2..).ok_or(MalformedSps)?);
+    let mut bits = BitReader::new(&rbsp);
+    bits.u(4)?;
+    let layers = bits.u(3)?; // sps_max_sub_layers_minus1
+    if layers > 6 {
+        return Err(MalformedSps);
+    }
+    bits.u(1)?;
+    let profile = |bits: &mut BitReader<'_>| [32, 32, 24].iter().try_for_each(|count| bits.u(*count).map(drop));
+    profile(&mut bits)?;
+    bits.u(8)?; // niveau
+    let mut present = Vec::new();
+    for _ in 0..layers {
+        present.push((bits.u(1)? == 1, bits.u(1)? == 1));
+    }
+    if layers > 0 {
+        bits.u(2 * (8 - layers))?;
+    }
+    for (has_profile, has_level) in present {
+        if has_profile {
+            profile(&mut bits)?;
+        }
+        if has_level {
+            bits.u(8)?;
+        }
+    }
+    bits.ue()?; // sps_seq_parameter_set_id
+    if bits.ue()? == 3 {
+        bits.u(1)?;
+    }
+    bits.ue()?; // largeur
+    bits.ue()?; // hauteur
+    if bits.u(1)? == 1 {
+        for _ in 0..4 {
+            bits.ue()?; // recadrage
+        }
+    }
+    bits.ue()?; // profondeurs de bits
+    bits.ue()?;
+    bits.ue()?; // log2_max_pic_order_cnt_lsb_minus4
+    let described = if bits.u(1)? == 1 { layers + 1 } else { 1 };
+    let mut reorder = 0;
+    for _ in 0..described {
+        bits.ue()?;
+        reorder = bits.ue()?;
+        bits.ue()?;
+    }
+    Ok(usize::try_from(reorder).map_or(MAX_REORDER, |reorder| reorder.min(MAX_REORDER)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +226,20 @@ mod tests {
         }
         assert_eq!(hvcc_prefix_format(&full[..22], full.len()), Err(MalformedHvcc));
         assert_eq!(hvcc_prefix_format(&full[..HVCC_HEADER_LEN], 22), Err(MalformedHvcc));
+    }
+
+    #[test]
+    fn the_reorder_depth_is_read_from_the_last_temporal_layer() {
+        // SPS Main 1280 x 720 à une couche, `sps_max_num_reorder_pics` à 2.
+        let sps = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5D,
+            0xA0, 0x02, 0x80, 0x80, 0x2D, 0x16, 0x59, 0x59, 0xA4, 0x93, 0x2B, 0xC0, 0x40, 0x40, 0x00,
+        ];
+        assert_eq!(reorder_depth(&sps), Ok(2));
+        for cut in 0..sps.len() {
+            let _ = reorder_depth(&sps[..cut]);
+        }
+        assert_eq!(reorder_depth(&sps[..12]), Err(MalformedSps));
+        assert_eq!(reorder_depth(&[0x44, 0x01, 0xC1]), Err(MalformedSps), "un PPS");
     }
 }

@@ -93,10 +93,15 @@ fn les_parametres_viennent_de_l_en_tete_ou_du_flux() {
 /// Ordre de décodage I P B B P B B : les images B s'affichent avant la référence qui les précède dans le fichier.
 #[test]
 fn les_images_b_retrouvent_leur_heure_d_affichage() {
+    // Le compteur avance de 2 par image chez la plupart des encodeurs, de 1 chez celui de macOS.
+    [2, 1].into_iter().for_each(les_images_b_sont_a_l_heure);
+}
+
+fn les_images_b_sont_a_l_heure(step: u32) {
     let orders = [0, 3, 1, 2, 6, 4, 5];
     let group = |n: usize| -> Vec<(Vec<u8>, bool)> {
         let image = |(i, order): (usize, &u32)| {
-            let slice = synth_slice(i == 0, i == 0 || i % 3 == 1, 2 * order);
+            let slice = synth_slice(i == 0, i == 0 || i % 3 == 1, step * order);
             let frame = if i == 0 { annexb(&[&synth_sps(), &PPS, &slice]) } else { annexb(&[&slice]) };
             (frame, i == 0)
         };

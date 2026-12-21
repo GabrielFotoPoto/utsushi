@@ -35,6 +35,8 @@ const FILLER_BYTES: usize = 8;
 const MAX_UNREADABLE: u32 = 1000;
 /// Images qui peuvent suivre une image clé et s'afficher avant elle (H.264 A.3.1 : 16 images de référence).
 const MAX_LEADING: usize = 16;
+/// Images observées à l'ouverture : assez pour voir une image B si le flux en a.
+const OBSERVED: usize = 32;
 
 /// Démultiplexeur AVI de la première piste vidéo, si elle est en H.264.
 pub struct AviDemuxer<R> {
@@ -89,7 +91,19 @@ impl<R: Read + Seek> AviDemuxer<R> {
         demuxer.config.duration_us = u64::try_from(duration).unwrap_or(0);
         // Rien ne se décode avant la première image clé.
         demuxer.cursor = demuxer.first_keyframe();
+        demuxer.observe_order();
         Ok(demuxer)
+    }
+
+    /// Lit l'en-tête des premières images pour savoir comment leur ordre est compté.
+    fn observe_order(&mut self) {
+        let first: Vec<Sample> = self.samples.iter().skip(self.cursor).take(OBSERVED).copied().collect();
+        for sample in first.into_iter().filter(|sample| sample.size > 0) {
+            // Une image illisible sera refusée ou sautée à sa lecture.
+            let Ok(head) = self.source.head(sample) else { break };
+            self.order.observe(&self.format.nals(&head));
+        }
+        self.order.restart();
     }
 
     pub fn video_config(&self) -> &VideoTrackConfig {

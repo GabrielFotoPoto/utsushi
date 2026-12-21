@@ -98,7 +98,7 @@ pub fn sps_format(nal: &[u8]) -> Result<SpsFormat, MalformedSps> {
         return Err(MalformedSps);
     }
     let rbsp = unescape(nal.get(1..).ok_or(MalformedSps)?);
-    let mut bits = BitReader { data: &rbsp, pos: 0 };
+    let mut bits = BitReader::new(&rbsp);
     let profile_idc = bits.u(8)?;
     let (chroma_format_idc, bit_depth_luma, bit_depth_chroma) = if has_chroma_info(profile_idc) {
         bits.u(16)?; // contraintes et niveau
@@ -135,6 +135,11 @@ pub struct PictureOrder {
 }
 
 impl PictureOrder {
+    /// Le flux n'a-t-il que des images complètes, sans trames entrelacées ?
+    pub fn is_frames_only(&self) -> bool {
+        self.frames_only
+    }
+
     /// Le compteur repart de 0 après cette valeur.
     pub fn lsb_range(&self) -> i64 {
         1 << self.lsb_bits.unwrap_or(0)
@@ -145,9 +150,32 @@ impl PictureOrder {
 pub fn picture_order(nal: &[u8]) -> Result<PictureOrder, MalformedSps> {
     sps_format(nal)?;
     let rbsp = unescape(nal.get(1..).ok_or(MalformedSps)?);
-    let mut bits = BitReader { data: &rbsp, pos: 0 };
+    let mut bits = BitReader::new(&rbsp);
+    let SequenceStart { separate_planes, frame_num_bits, .. } = sequence_start(&mut bits)?;
+    if bits.ue()? != 0 {
+        return Ok(PictureOrder { frame_num_bits, lsb_bits: None, separate_planes, frames_only: true });
+    }
+    let lsb_bits = Some(field_bits(bits.ue()?)?);
+    bits.ue()?; // max_num_ref_frames
+    bits.u(1)?; // gaps_in_frame_num_value_allowed_flag
+    bits.ue()?; // largeur
+    bits.ue()?; // hauteur
+    let frames_only = bits.u(1)? == 1;
+    Ok(PictureOrder { frame_num_bits, lsb_bits, separate_planes, frames_only })
+}
+
+/// Champs d'un SPS jusqu'à `log2_max_frame_num_minus4` compris.
+struct SequenceStart {
+    profile_idc: u32,
+    /// Un octet de contraintes, puis `level_idc`.
+    level: u32,
+    separate_planes: bool,
+    frame_num_bits: u32,
+}
+
+fn sequence_start(bits: &mut BitReader<'_>) -> Result<SequenceStart, MalformedSps> {
     let profile_idc = bits.u(8)?;
-    bits.u(16)?;
+    let level = bits.u(16)?;
     bits.ue()?;
     let mut separate_planes = false;
     if has_chroma_info(profile_idc) {
@@ -159,23 +187,138 @@ pub fn picture_order(nal: &[u8]) -> Result<PictureOrder, MalformedSps> {
         if bits.u(1)? == 1 {
             for list in 0..if chroma == 3 { 12 } else { 8 } {
                 if bits.u(1)? == 1 {
-                    skip_scaling_list(&mut bits, if list < 6 { 16 } else { 64 })?;
+                    skip_scaling_list(bits, if list < 6 { 16 } else { 64 })?;
                 }
             }
         }
     }
-    let field_bits = |minus4: u32| if minus4 <= 12 { Ok(minus4 + 4) } else { Err(MalformedSps) };
-    let frame_num_bits = field_bits(bits.ue()?)?;
-    if bits.ue()? != 0 {
-        return Ok(PictureOrder { frame_num_bits, lsb_bits: None, separate_planes, frames_only: true });
+    Ok(SequenceStart { profile_idc, level, separate_planes, frame_num_bits: field_bits(bits.ue()?)? })
+}
+
+fn field_bits(minus4: u32) -> Result<u32, MalformedSps> {
+    if minus4 <= 12 { Ok(minus4 + 4) } else { Err(MalformedSps) }
+}
+
+/// Images de référence au plus, donc images à retenir au plus (H.264 A.3.1).
+pub const MAX_REORDER: usize = 16;
+
+/// Nombre d'images décodées à retenir pour les rendre dans l'ordre d'affichage, d'après un SPS (unité NAL complète) :
+/// ce que le flux déclare, sinon la plus grande valeur que son niveau permet.
+pub fn reorder_depth(nal: &[u8]) -> Result<usize, MalformedSps> {
+    sps_format(nal)?;
+    let rbsp = unescape(nal.get(1..).ok_or(MalformedSps)?);
+    let mut bits = BitReader::new(&rbsp);
+    let start = sequence_start(&mut bits)?;
+    match bits.ue()? {
+        0 => drop(bits.ue()?),
+        1 => {
+            bits.u(1)?;
+            bits.ue()?; // Exp-Golomb signés : même longueur que non signés.
+            bits.ue()?;
+            for _ in 0..bits.ue()?.min(255) {
+                bits.ue()?;
+            }
+        }
+        // Type 2 : l'ordre d'affichage est celui du décodage.
+        2 => return Ok(0),
+        _ => return Err(MalformedSps),
     }
-    let lsb_bits = Some(field_bits(bits.ue()?)?);
     bits.ue()?; // max_num_ref_frames
     bits.u(1)?; // gaps_in_frame_num_value_allowed_flag
-    bits.ue()?; // largeur
-    bits.ue()?; // hauteur
-    let frames_only = bits.u(1)? == 1;
-    Ok(PictureOrder { frame_num_bits, lsb_bits, separate_planes, frames_only })
+    let width = u64::from(bits.ue()?) + 1;
+    let height = u64::from(bits.ue()?) + 1;
+    let frames_only = bits.u(1)?;
+    if frames_only == 0 {
+        bits.u(1)?; // mb_adaptive_frame_field_flag
+    }
+    bits.u(1)?; // direct_8x8_inference_flag
+    if bits.u(1)? == 1 {
+        for _ in 0..4 {
+            bits.ue()?; // recadrage
+        }
+    }
+    // Des informations d'affichage illisibles n'empêchent pas de décoder.
+    if bits.u(1)? == 1
+        && let Ok(Some(declared)) = declared_reorder_depth(&mut bits)
+    {
+        return Ok(usize::try_from(declared).map_or(MAX_REORDER, |declared| declared.min(MAX_REORDER)));
+    }
+    if start.profile_idc == 66 {
+        return Ok(0); // Baseline : aucune image B.
+    }
+    let macroblocks = width.saturating_mul(height).saturating_mul(u64::from(2 - frames_only));
+    let depth = max_dpb_macroblocks(start.level & 0xFF) / macroblocks.max(1);
+    Ok(usize::try_from(depth).map_or(MAX_REORDER, |depth| depth.min(MAX_REORDER)))
+}
+
+/// `max_num_reorder_frames` des informations d'affichage (VUI, H.264 E.1.1), s'il est écrit.
+fn declared_reorder_depth(bits: &mut BitReader<'_>) -> Result<Option<u32>, MalformedSps> {
+    if bits.u(1)? == 1 && bits.u(8)? == 255 {
+        bits.u(32)?; // proportions des pixels
+    }
+    if bits.u(1)? == 1 {
+        bits.u(1)?; // surbalayage
+    }
+    if bits.u(1)? == 1 {
+        bits.u(4)?; // format et plage
+        if bits.u(1)? == 1 {
+            bits.u(24)?; // couleurs
+        }
+    }
+    if bits.u(1)? == 1 {
+        bits.ue()?; // position de la chrominance
+        bits.ue()?;
+    }
+    if bits.u(1)? == 1 {
+        bits.u(32)?; // cadence
+        bits.u(32)?;
+        bits.u(1)?;
+    }
+    let mut has_hrd = false;
+    for _ in 0..2 {
+        if bits.u(1)? == 1 {
+            has_hrd = true;
+            let buffers = bits.ue()?.min(31) + 1;
+            bits.u(8)?;
+            for _ in 0..buffers {
+                bits.ue()?;
+                bits.ue()?;
+                bits.u(1)?;
+            }
+            bits.u(20)?;
+        }
+    }
+    if has_hrd {
+        bits.u(1)?;
+    }
+    bits.u(1)?; // pic_struct_present_flag
+    if bits.u(1)? == 0 {
+        return Ok(None);
+    }
+    bits.u(1)?;
+    for _ in 0..4 {
+        bits.ue()?;
+    }
+    bits.ue().map(Some)
+}
+
+/// `MaxDpbMbs` (H.264 tableau A-1) ; niveau inconnu : sans limite.
+fn max_dpb_macroblocks(level_idc: u32) -> u64 {
+    match level_idc {
+        9 | 10 => 396,
+        11 => 900,
+        12 | 13 | 20 => 2_376,
+        21 => 4_752,
+        22 | 30 => 8_100,
+        31 => 18_000,
+        32 => 20_480,
+        40 | 41 => 32_768,
+        42 => 34_816,
+        50 => 110_400,
+        51 | 52 => 184_320,
+        60..=62 => 696_320,
+        _ => u64::MAX,
+    }
 }
 
 fn skip_scaling_list(bits: &mut BitReader<'_>, size: u32) -> Result<(), MalformedSps> {
@@ -199,7 +342,7 @@ pub fn slice_order_lsb(nal: &[u8], order: &PictureOrder) -> Result<Option<u32>, 
     let header = *nal.first().ok_or(MalformedSps)?;
     // L'en-tête lu ici tient dans ses premiers octets, échappements compris.
     let rbsp = unescape(nal.get(1..nal.len().min(64)).ok_or(MalformedSps)?);
-    let mut bits = BitReader { data: &rbsp, pos: 0 };
+    let mut bits = BitReader::new(&rbsp);
     bits.ue()?; // first_mb_in_slice
     bits.ue()?; // slice_type
     bits.ue()?; // pic_parameter_set_id
@@ -221,7 +364,7 @@ fn has_chroma_info(profile_idc: u32) -> bool {
 }
 
 /// Retire les octets d'échappement `00 00 03`.
-fn unescape(data: &[u8]) -> Vec<u8> {
+pub(crate) fn unescape(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0usize;
     for &byte in data {
@@ -235,12 +378,16 @@ fn unescape(data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
-impl BitReader<'_> {
+impl<'a> BitReader<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> BitReader<'a> {
+        BitReader { data, pos: 0 }
+    }
+
     fn bit(&mut self) -> Result<u32, MalformedSps> {
         let byte = self.data.get(self.pos / 8).ok_or(MalformedSps)?;
         let bit = (byte >> (7 - self.pos % 8)) & 1;
@@ -249,7 +396,7 @@ impl BitReader<'_> {
     }
 
     /// `count` bits (32 au plus), poids fort d'abord.
-    fn u(&mut self, count: u32) -> Result<u32, MalformedSps> {
+    pub(crate) fn u(&mut self, count: u32) -> Result<u32, MalformedSps> {
         let mut value = 0u32;
         for _ in 0..count {
             value = (value << 1) | self.bit()?;
@@ -258,7 +405,7 @@ impl BitReader<'_> {
     }
 
     /// Exp-Golomb non signé, borné à 31 zéros de tête.
-    fn ue(&mut self) -> Result<u32, MalformedSps> {
+    pub(crate) fn ue(&mut self) -> Result<u32, MalformedSps> {
         let mut zeros = 0u32;
         while self.bit()? == 0 {
             zeros += 1;
@@ -470,5 +617,51 @@ mod tests {
         let unwritten = picture_order(&order_sps(66, false, 2, 1)).unwrap();
         assert_eq!(slice_order_lsb(&[0x41], &unwritten), Ok(None));
         assert!(slice_order_lsb(&[], &frames).is_err() && slice_order_lsb(&[0x41], &frames).is_err());
+    }
+
+    /// SPS Main 1920 x 1088 au niveau donné ; `reorder` : valeur déclarée dans les informations d'affichage.
+    fn full_sps(profile: u32, level: u32, order_type: u32, reorder: Option<u32>) -> Vec<u8> {
+        let mut bits = Bits::default().u(profile, 8).u(0, 8).u(level, 8).ue(0).ue(0).ue(order_type);
+        if order_type == 0 {
+            bits = bits.ue(2);
+        }
+        bits = bits.ue(4).u(0, 1).ue(119).ue(67).u(1, 1).u(1, 1).u(0, 1).u(1, 1);
+        // Proportions étendues, plage et couleurs, cadence, un tampon HRD.
+        bits = bits.u(1, 1).u(255, 8).u(0x0001_0001, 32).u(0, 1).u(1, 1).u(5, 4).u(1, 1).u(0x010101, 24).u(0, 1);
+        bits = bits.u(1, 1).u(1, 32).u(50, 32).u(1, 1).u(1, 1).ue(0).u(0, 8).ue(9).ue(9).u(0, 1).u(0, 20).u(0, 1);
+        bits = bits.u(0, 1).u(1, 1).u(u32::from(reorder.is_some()), 1);
+        if let Some(reorder) = reorder {
+            bits = bits.u(1, 1).ue(0).ue(0).ue(9).ue(9).ue(reorder).ue(4);
+        }
+        // Échappement `00 00 03`, comme un vrai encodeur.
+        let mut nal = vec![0x67];
+        for byte in bits.bytes() {
+            if nal.ends_with(&[0, 0]) && byte <= 3 {
+                nal.push(3);
+            }
+            nal.push(byte);
+        }
+        nal
+    }
+
+    #[test]
+    fn the_reorder_depth_is_the_declared_one_or_the_most_the_level_allows() {
+        assert_eq!(reorder_depth(&full_sps(77, 40, 0, Some(2))), Ok(2));
+        assert_eq!(reorder_depth(&full_sps(77, 40, 0, Some(0))), Ok(0));
+        assert_eq!(reorder_depth(&full_sps(77, 40, 0, Some(900))), Ok(MAX_REORDER));
+        // 1920 x 1088 : 8 160 macroblocs, 32 768 au niveau 4.
+        assert_eq!(reorder_depth(&full_sps(77, 40, 0, None)), Ok(4));
+        assert_eq!(reorder_depth(&full_sps(77, 51, 0, None)), Ok(MAX_REORDER));
+        assert_eq!(reorder_depth(&full_sps(66, 40, 0, None)), Ok(0));
+        assert_eq!(reorder_depth(&full_sps(77, 40, 2, None)), Ok(0));
+    }
+
+    #[test]
+    fn a_truncated_sps_gives_a_depth_or_an_error_but_no_panic() {
+        let sps = full_sps(77, 40, 0, Some(2));
+        assert_eq!(reorder_depth(&sps[..4]), Err(MalformedSps));
+        for cut in 0..sps.len() {
+            assert!(reorder_depth(&sps[..cut]).is_ok_and(|depth| depth <= MAX_REORDER) || cut < 12, "{cut}");
+        }
     }
 }
