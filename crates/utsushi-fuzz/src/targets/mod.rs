@@ -61,6 +61,7 @@ pub const ALL: &[Target] = &[
     RECENT,
     SPS,
     HVCC,
+    MPEG4_VOL,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
@@ -83,6 +84,7 @@ const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, ch
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
+const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -115,6 +117,70 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
         && !in_range(format)
     {
         return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
+
+// --- VOL MPEG-4 Part 2 (lot F.6b, partagé par utsushi-analyze et utsushi-media) ---------------------
+
+fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
+    vec![
+        // VOL valide minimal 512x272 progressif 4:2:0 8 bits sans QPel ni GMC.
+        vec![0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63],
+        // VOS + VO + UserData + VOL + VOP-I.
+        vec![
+            0x00, 0x00, 0x01, 0xB0, 0xF5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0xB2, b'X', b'v', b'i', b'D', 0x00,
+            0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01, 0xB6,
+            0x00,
+        ],
+        // VOP seul (P-frame).
+        vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
+        // Trame vide et tronquee.
+        vec![0x00, 0x00, 0x01, 0x20],
+        // Codes de debut qui se chevauchent : VO (00) partage le 00 initial du VOL (20).
+        vec![
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63,
+        ],
+        // Suite de codes de debut chevauchants sans panique.
+        vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
+    ]
+}
+
+/// Aucune panique sur VOL ni VOP ; invariants :
+/// - un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b (dimensions, 4:2:0, 8 bits, ni QPel ni GMC ni entrelace) ;
+/// - un paquet contenant uniquement ce VOL valide ne peut pas echouer a `validate_packet_vols` ;
+/// - une image cle (`VopHeader::is_keyframe()`) implique toujours type `I` ET `coded == true`.
+pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
+    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes) {
+        if let Some(vop) = utsushi_ipc::mpeg4::parse_vop_header(&vol, bytes)
+            && vop.is_keyframe()
+            && !(vop.coding_type == utsushi_ipc::mpeg4::VopType::I && vop.coded)
+        {
+            return Err("is_keyframe sans type I code".to_owned());
+        }
+        if vol.validate_supported().is_ok() {
+            if vol.shape != 0
+                || vol.width == 0
+                || vol.height == 0
+                || vol.width > utsushi_ipc::limits::MAX_DIMENSION
+                || vol.height > utsushi_ipc::limits::MAX_DIMENSION
+                || !vol.width.is_multiple_of(2)
+                || !vol.height.is_multiple_of(2)
+                || vol.chroma_format_idc != 1
+                || vol.bits_per_pixel != 8
+                || vol.interlaced
+                || vol.quarter_sample
+                || vol.gmc
+                || vol.sprite_enable != 0
+            {
+                return Err("VOL accepte hors bornes F.6b".to_owned());
+            }
+            let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
+            if utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix).is_err() {
+                return Err("validate_packet_vols a echoue sur son propre VOL valide".to_owned());
+            }
+            let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
+        }
     }
     Ok(())
 }

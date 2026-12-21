@@ -140,6 +140,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "mpeg4_vol"
+path = "fuzz_targets/mpeg4_vol.rs"
+test = false
+doc = false
+bench = false
+
 # oxideav-ac3 dépend de oxideav-core "0.1" (crates.io) : même révision du fork que l'espace de travail principal.
 [patch.crates-io]
 oxideav-core = { git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }
