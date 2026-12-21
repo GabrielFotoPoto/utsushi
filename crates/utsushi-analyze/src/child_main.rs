@@ -69,13 +69,12 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let served = match mode {
-        // Les pistes de conteneur (`track_id` non nul) n'ont pas encore de lecteur de blocs (ST.7 pour MKV, ST.8 pour MP4) :
-        // le principal reçoit `UnsupportedSubtitle`.
+        // Pistes de conteneur (`track_id` non nul) : lecture MKV (ST.7) ou MP4 tx3g (ST.8) vers `TrackData` (ST.7b).
         Some(Mode::Subtitles) => utsushi_analyze::serve_subtitles_session(
             io::stdin(),
             &mut io::stdout().lock(),
             child_side::take_handed_file,
-            |_, _| Err(utsushi_ipc::ErrorCode::UnsupportedSubtitle),
+            utsushi_analyze::read_container_subtitle_track,
         ),
         Some(Mode::Demux(Some(pipe_handle))) => match child_side::take_handed_pipe_duplex(pipe_handle) {
             Ok((pkt_in, pkt_out)) => utsushi_analyze::serve_demux_stream(
@@ -127,10 +126,13 @@ fn main() -> std::process::ExitCode {
     };
     let open = |file_handle| channel.take_announced_file(file_handle);
     let served = if role == ChildRole::Subtitles {
-        // Pas encore de lecteur de pistes de conteneur, comme sous Windows.
-        utsushi_analyze::serve_subtitles_session(io::stdin(), &mut io::stdout().lock(), open, |_, _| {
-            Err(utsushi_ipc::ErrorCode::UnsupportedSubtitle)
-        })
+        // Pistes de conteneur (`track_id` non nul) : lecture MKV (ST.7) ou MP4 tx3g (ST.8) vers `TrackData` (ST.7b).
+        utsushi_analyze::serve_subtitles_session(
+            io::stdin(),
+            &mut io::stdout().lock(),
+            open,
+            utsushi_analyze::read_container_subtitle_track,
+        )
     } else if let Some((from_decoder, to_decoder)) = packets {
         let config = utsushi_analyze::DemuxStreamConfig::default();
         utsushi_analyze::serve_demux_stream(io::stdin(), io::stdout(), from_decoder, to_decoder, config, open)

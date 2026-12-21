@@ -1,23 +1,30 @@
-//! Lecture bornee de l'en-tete VOL (Video Object Layer) et du type de VOP MPEG-4 Part 2
-//! (ISO/IEC 14496-2 sections 6.2.3 et 6.2.5, lot F.6b).
+//! Lecture bornee de l'en-tete VOL (Video Object Layer) et de l'en-tete VOP MPEG-4 Part 2
+//! (ISO/IEC 14496-2 sections 6.2.2, 6.2.3 et 6.2.5, lot F.6b).
 //!
 //! Partage entre `utsushi-analyze` (F.6b.2 : pre-validation sonde/demux et verification d'image cle
 //! `idx1`) et `utsushi-media` (F.6b.3 : revalidation avant envoi a `Mpeg4s Decoder MFT` et controle
 //! des VOL repetes en cours de flux), sans dependance GPU ni Media Foundation.
-//! Zero `unsafe`, zero panique : toutes les lectures bit a bit et recherches de start codes sont bornees.
+//! Zero `unsafe`, zero panique : toutes les lectures bit a bit et recherches de start codes sont bornees,
+//! et chaque unite est bornee au prochain code de debut `00 00 01`.
 
 use crate::limits::MAX_DIMENSION;
 
 /// Borne maximale de recherche d'un start code VOL ou VOP dans un tampon (64 Kio, egal a `MAX_CODEC_PRIVATE_LEN`).
 pub const MAX_VOL_SCAN_BYTES: usize = 64 * 1024;
 
+/// Start code d'un Visual Object (`00 00 01 B5`, porte `visual_object_verid`).
+const VISUAL_OBJECT_START_CODE: u8 = 0xB5;
+
 /// Start code d'un VOP (`00 00 01 B6`).
 const VOP_START_CODE: u8 = 0xB6;
+
+/// Plafond de bits `1` dans `modulo_time_base` d'un VOP (ISO/IEC 14496-2 6.2.5).
+const MAX_MODULO_TIME_BASE_ONES: usize = 64;
 
 /// Type d'image VOP MPEG-4 Part 2 (ISO/IEC 14496-2 tableau 6-20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VopType {
-    /// Image intra (`00`, image cle).
+    /// Image intra (`00`, image cle si `coded == true`).
     I,
     /// Image predite (`01`).
     P,
@@ -27,8 +34,23 @@ pub enum VopType {
     S,
 }
 
-/// Caracteristiques extraites d'un en-tete VOL MPEG-4 Part 2.
+/// En-tete VOP extrait (`vop_coding_type` et `vop_coded`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VopHeader {
+    pub coding_type: VopType,
+    /// `true` si `vop_coded == 1`, `false` pour un N-VOP (non code).
+    pub coded: bool,
+}
+
+impl VopHeader {
+    /// Une vraie image cle exige un VOP de type I ET code (`vop_coded == 1`, jamais un N-VOP).
+    pub fn is_keyframe(self) -> bool {
+        self.coding_type == VopType::I && self.coded
+    }
+}
+
+/// Caracteristiques extraites d'un en-tete VOL MPEG-4 Part 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolInfo {
     pub width: u32,
     pub height: u32,
@@ -47,6 +69,10 @@ pub struct VolInfo {
     pub sprite_enable: u8,
     pub verid: u8,
     pub vop_time_increment_resolution: u16,
+    /// Octets bruts du corps du VOL jusqu'au dernier octet lu (masque aux bits consommes) :
+    /// garantit que toute difference influant sur le decodage (cadence fixe, matrices, PAR, VBV,
+    /// QPel, GMC, dimensions) est detectee par [`Self::same_stream_params`].
+    vol_bytes: Vec<u8>,
 }
 
 /// Motif de refus d'un VOL syntaxiquement valide mais hors perimetre pris en charge.
@@ -75,13 +101,14 @@ pub enum VolReject {
 pub enum VolError {
     /// Aucun start code VOL (`00 00 01 20..=2F`) dans la borne `MAX_VOL_SCAN_BYTES`.
     NotFound,
-    /// Fin de tampon atteinte avant la fin des champs obligatoires du VOL.
+    /// Fin d'unite atteinte avant la fin des champs obligatoires du VOL.
     Truncated,
-    /// Champ contradictoire ou interdit (ex. marker bit nul, `vop_time_increment_resolution == 0`).
+    /// Champ contradictoire ou interdit (ex. marker bit nul, `vop_time_increment_resolution == 0`,
+    /// `fixed_vop_time_increment` hors plage).
     Malformed,
-    /// Un VOL repete en cours de flux differe du VOL de `StreamInit`.
+    /// Deux VOL dans le meme bloc ou un VOL repete en cours de flux different.
     Changed,
-    /// VOL syntaxiquement valide mais caracteristique refusee.
+    /// VOL refuse des sa lecture (ex. forme non rectangulaire).
     Rejected(VolReject),
 }
 
@@ -115,10 +142,19 @@ impl VolInfo {
         Ok(())
     }
 
-    /// Indique si deux VOL declarent exactement les memes parametres de flux.
+    /// Compare les octets exacts consommes des deux VOL (y compris cadence fixe, matrices, VBV, PAR, verid).
     pub fn same_stream_params(&self, other: &VolInfo) -> bool {
-        self == other
+        self.verid == other.verid && self.vol_bytes == other.vol_bytes
     }
+
+    /// Nombre de bits de `vop_time_increment` deduit de `vop_time_increment_resolution` (ISO/IEC 14496-2 6.2.3).
+    pub fn vop_time_increment_bits(&self) -> usize {
+        time_increment_bits(self.vop_time_increment_resolution)
+    }
+}
+
+fn time_increment_bits(res: u16) -> usize {
+    if res <= 1 { 1 } else { (16 - (res - 1).leading_zeros()) as usize }
 }
 
 /// Lecteur bit a bit borne, sans panique ni `unsafe`.
@@ -169,6 +205,18 @@ impl<'a> BitReader<'a> {
         self.bit_pos = end;
         Ok(())
     }
+
+    /// Extrait une copie exacte des bits consommes (dernier octet masque aux bits lus).
+    fn consumed_bytes(&self) -> Vec<u8> {
+        let full_bytes = self.bit_pos / 8;
+        let rem_bits = self.bit_pos % 8;
+        let mut out = self.data[..full_bytes].to_vec();
+        if rem_bits > 0 {
+            let mask = !((1u8 << (8 - rem_bits)) - 1);
+            out.push(self.data[full_bytes] & mask);
+        }
+        out
+    }
 }
 
 fn is_vol_start_code(code: u8) -> bool {
@@ -192,47 +240,128 @@ fn find_start_code_from(data: &[u8], start: usize, pred: impl Fn(u8) -> bool) ->
     None
 }
 
-/// Recherche le premier en-tete VOL (`00 00 01 20..=2F`) dans la borne `MAX_VOL_SCAN_BYTES`
-/// (meme precede de VOS `B0`, VO `00..=1F` ou UserData `B2`) et l'analyse.
-pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
-    let body_start = find_start_code_from(data, 0, is_vol_start_code).ok_or(VolError::NotFound)?;
+/// Retourne la tranche d'une unite a partir de `body_start` jusqu'au prochain start code `00 00 01`
+/// (ou `limit`), afin qu'aucune lecture ne deborde dans l'unite suivante.
+fn unit_slice_bounded(data: &[u8], body_start: usize) -> &[u8] {
     let limit = data.len().min(MAX_VOL_SCAN_BYTES);
-    parse_vol_body(&data[body_start..limit])
+    let end = find_start_code_from(data, body_start, |_| true).map(|next_body| next_body - 4).unwrap_or(limit);
+    &data[body_start..end]
+}
+
+/// Lit `visual_object_verid` depuis le corps d'un Visual Object (`00 00 01 B5`).
+/// Selon ISO/IEC 14496-2 6.2.2, un `B5` sans `is_visual_object_identifier` (`0`) remet la version heritee a `1`.
+fn parse_visual_object_verid(body: &[u8]) -> u8 {
+    let mut br = BitReader::new(body);
+    if let Ok(true) = br.read_bool()
+        && let Ok(v) = br.read_bits(4)
+        && v != 0
+    {
+        return v as u8;
+    }
+    1
+}
+
+/// Parcourt en une seule passe lineaire O(N) tous les start codes `00 00 01 <code>` dans `data[..limit]`,
+/// en maintenant `current_verid` au fil des `B5` et en bornant chaque unite au start code suivant.
+fn scan_units_linear(data: &[u8], mut on_vol: impl FnMut(&[u8], u8) -> Result<(), VolError>) -> Result<(), VolError> {
+    let limit = data.len().min(MAX_VOL_SCAN_BYTES);
+    let mut current_verid = 1u8;
+    let mut sc_pos = find_start_code_from(data, 0, |_| true);
+    while let Some(body_start) = sc_pos {
+        let code = data[body_start - 1];
+        let next_sc = find_start_code_from(data, body_start, |_| true);
+        let unit_end = next_sc.map(|p| p - 4).unwrap_or(limit);
+        let body = &data[body_start..unit_end];
+        if code == VISUAL_OBJECT_START_CODE {
+            current_verid = parse_visual_object_verid(body);
+        } else if is_vol_start_code(code) {
+            on_vol(body, current_verid)?;
+        }
+        sc_pos = next_sc;
+    }
+    Ok(())
+}
+
+/// Recherche le premier en-tete VOL (`00 00 01 20..=2F`) dans la borne `MAX_VOL_SCAN_BYTES`
+/// (meme precede de VOS `B0`, Visual Object `B5`, VO `00..=1F` ou UserData `B2`) et l'analyse.
+/// Si le bloc contient plusieurs VOL, tous doivent etre identiques (sinon `Err(VolError::Changed)`).
+pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
+    let mut first: Option<VolInfo> = None;
+    scan_units_linear(data, |body, verid| {
+        let vol = parse_vol_body(body, verid)?;
+        if let Some(ref expected) = first {
+            if !expected.same_stream_params(&vol) {
+                return Err(VolError::Changed);
+            }
+        } else {
+            first = Some(vol);
+        }
+        Ok(())
+    })?;
+    first.ok_or(VolError::NotFound)
 }
 
 /// Verifie tous les en-tetes VOL eventuellement repetes dans un paquet `00dc` :
 /// - aucun VOL dans le paquet -> `Ok(())` ;
 /// - un ou plusieurs VOL -> chacun doit etre syntaxiquement valide, supporte, et identique a `expected`
-///   (sinon `Err(VolError::Changed)` ou erreur de syntaxe).
+///   (sinon `Err(VolError::Changed)` ou erreur de syntaxe/rejet).
 pub fn validate_packet_vols(expected: &VolInfo, packet: &[u8]) -> Result<(), VolError> {
-    let limit = packet.len().min(MAX_VOL_SCAN_BYTES);
-    let mut cursor = 0usize;
-    while let Some(body_start) = find_start_code_from(packet, cursor, is_vol_start_code) {
-        let vol = parse_vol_body(&packet[body_start..limit])?;
+    scan_units_linear(packet, |body, verid| {
+        let vol = parse_vol_body(body, verid)?;
         if !expected.same_stream_params(&vol) {
             return Err(VolError::Changed);
         }
         vol.validate_supported().map_err(VolError::Rejected)?;
-        cursor = body_start;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Lit le type de codage (`I`, `P`, `B`, `S`) du premier VOP (`00 00 01 B6`) dans `data` (borne `MAX_VOL_SCAN_BYTES`).
-pub fn parse_vop_coding_type(data: &[u8]) -> Option<VopType> {
+/// Lit l'en-tete du premier VOP (`00 00 01 B6`) dans `data` : type (`I`/`P`/`B`/`S`) et `vop_coded`.
+/// Requiert le `VolInfo` de reference pour connaitre la largeur en bits de `vop_time_increment`.
+/// Un N-VOP (`vop_coded == 0`) renvoie `VopHeader { coding_type, coded: false }` (`is_keyframe() == false`).
+pub fn parse_vop_header(vol: &VolInfo, data: &[u8]) -> Option<VopHeader> {
     let body_start = find_start_code_from(data, 0, |c| c == VOP_START_CODE)?;
-    let first_byte = *data.get(body_start)?;
-    match first_byte >> 6 {
-        0 => Some(VopType::I),
-        1 => Some(VopType::P),
-        2 => Some(VopType::B),
-        3 => Some(VopType::S),
-        _ => None,
+    let body = unit_slice_bounded(data, body_start);
+    let mut br = BitReader::new(body);
+
+    let coding_type = match br.read_bits(2).ok()? {
+        0 => VopType::I,
+        1 => VopType::P,
+        2 => VopType::B,
+        3 => VopType::S,
+        _ => return None,
+    };
+
+    // modulo_time_base : suite bornee de bits `1` suivie d'un `0`.
+    let mut ones = 0usize;
+    while br.read_bool().ok()? {
+        ones += 1;
+        if ones > MAX_MODULO_TIME_BASE_ONES {
+            return None;
+        }
     }
+    // marker_bit
+    if !br.read_bool().ok()? {
+        return None;
+    }
+    // vop_time_increment
+    let inc_bits = vol.vop_time_increment_bits();
+    let time_inc = br.read_bits(inc_bits).ok()?;
+    if time_inc >= u32::from(vol.vop_time_increment_resolution) {
+        return None;
+    }
+    // marker_bit
+    if !br.read_bool().ok()? {
+        return None;
+    }
+    // vop_coded (0 = N-VOP, 1 = image codee).
+    let coded = br.read_bool().ok()?;
+    Some(VopHeader { coding_type, coded })
 }
 
-/// Analyse le corps d'un VOL immediatement apres les 4 octets `00 00 01 2x` (ISO/IEC 14496-2 6.2.3).
-fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
+/// Analyse le corps d'un VOL immediatement apres `00 00 01 2x` (ISO/IEC 14496-2 6.2.3),
+/// borne au prochain start code, jusqu'a la fin complete de la structure VOL.
+fn parse_vol_body(body: &[u8], inherited_verid: u8) -> Result<VolInfo, VolError> {
     let mut br = BitReader::new(body);
 
     let _random_accessible_vol = br.read_bool()?;
@@ -241,14 +370,16 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
     let verid = if br.read_bool()? {
         let v = br.read_bits(4)? as u8;
         let _priority = br.read_bits(3)?;
+        if v == 0 {
+            return Err(VolError::Malformed);
+        }
         v
     } else {
-        1
+        inherited_verid
     };
 
     let aspect_ratio_info = br.read_bits(4)?;
     if aspect_ratio_info == 0x0F {
-        // Extended PAR : par_width (8) + par_height (8).
         let par_w = br.read_bits(8)?;
         let par_h = br.read_bits(8)?;
         if par_w == 0 || par_h == 0 {
@@ -261,7 +392,7 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
         chroma_format_idc = br.read_bits(2)? as u8;
         let _low_delay = br.read_bool()?;
         if br.read_bool()? {
-            // vbv_parameters : 79 bits (avec 5 marker bits).
+            // vbv_parameters : 79 bits (5 marker bits).
             let _first_half_bit_rate = br.read_bits(15)?;
             br.expect_marker()?;
             let _latter_half_bit_rate = br.read_bits(15)?;
@@ -277,9 +408,9 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
     }
 
     let shape = br.read_bits(2)? as u8;
-    if shape == 3 && verid != 1 {
-        // Grayscale shape extension (4 bits).
-        br.skip_bits(4)?;
+    // Refus immediat de toute forme non rectangulaire (evite d'appliquer la branche texture a binary_only).
+    if shape != 0 {
+        return Err(VolError::Rejected(VolReject::UnsupportedShape));
     }
 
     br.expect_marker()?;
@@ -289,26 +420,22 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
     }
     br.expect_marker()?;
 
-    let time_inc_bits = if vop_time_increment_resolution <= 1 {
-        1usize
-    } else {
-        (16 - (vop_time_increment_resolution - 1).leading_zeros()) as usize
-    };
+    let time_inc_bits = time_increment_bits(vop_time_increment_resolution);
     if br.read_bool()? {
-        br.skip_bits(time_inc_bits)?;
+        // fixed_vop_time_increment : 1..vop_time_increment_resolution (ISO/IEC 14496-2 6.2.3),
+        // plus le seul cas 1/1 emis par Xvid pour une video a 1 image/s.
+        let fixed_inc = br.read_bits(time_inc_bits)?;
+        let is_xvid_1fps = vop_time_increment_resolution == 1 && fixed_inc == 1;
+        if !is_xvid_1fps && (fixed_inc == 0 || fixed_inc >= u32::from(vop_time_increment_resolution)) {
+            return Err(VolError::Malformed);
+        }
     }
 
-    let (width, height) = if shape == 0 {
-        br.expect_marker()?;
-        let w = br.read_bits(13)?;
-        br.expect_marker()?;
-        let h = br.read_bits(13)?;
-        br.expect_marker()?;
-        (w, h)
-    } else {
-        // Forme non rectangulaire : sera refusee par `validate_supported()`.
-        (0, 0)
-    };
+    br.expect_marker()?;
+    let width = br.read_bits(13)?;
+    br.expect_marker()?;
+    let height = br.read_bits(13)?;
+    br.expect_marker()?;
 
     let interlaced = br.read_bool()?;
     let _obmc_disable = br.read_bool()?;
@@ -317,27 +444,18 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
     let gmc = sprite_enable == 2;
     if sprite_enable == 1 || sprite_enable == 2 {
         if sprite_enable == 1 {
-            // Static sprite : width(13)+m+height(13)+m+left(13)+m+top(13)+m = 56 bits.
-            br.skip_bits(13)?;
-            br.expect_marker()?;
-            br.skip_bits(13)?;
-            br.expect_marker()?;
-            br.skip_bits(13)?;
-            br.expect_marker()?;
-            br.skip_bits(13)?;
-            br.expect_marker()?;
+            // Static sprite : width(13)+m+height(13)+m+left(13)+m+top(13)+m.
+            for _ in 0..4 {
+                br.skip_bits(13)?;
+                br.expect_marker()?;
+            }
         }
-        // no_of_sprite_warping_points (6) + sprite_warping_accuracy (2) + sprite_brightness_change (1)
+        // no_of_sprite_warping_points (6) + sprite_warping_accuracy (2) + sprite_brightness_change (1).
         br.skip_bits(9)?;
         if sprite_enable == 1 {
-            // low_latency_sprite_enable (1)
+            // low_latency_sprite_enable (1).
             br.skip_bits(1)?;
         }
-    }
-
-    if verid != 1 && shape != 0 {
-        // sadct_disable (1)
-        br.skip_bits(1)?;
     }
 
     let mut bits_per_pixel = 8u8;
@@ -347,18 +465,11 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
         bits_per_pixel = br.read_bits(4)? as u8;
     }
 
-    if shape == 3 {
-        // Grayscale : no_gray_quant_update(1) + composition_method(1) + linear_composition(1)
-        br.skip_bits(3)?;
-    }
-
-    // quant_type (1) : si 1, matrices de quantification intra/inter optionnelles (jusqu'a 64 octets chacune).
+    // quant_type (1) : matrices de quantification intra / non-intra optionnelles.
     if br.read_bool()? {
-        // load_intra_quant_mat
         if br.read_bool()? {
             skip_quant_matrix(&mut br)?;
         }
-        // load_nonintra_quant_mat
         if br.read_bool()? {
             skip_quant_matrix(&mut br)?;
         }
@@ -366,6 +477,31 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
 
     let quarter_sample = if verid != 1 { br.read_bool()? } else { false };
 
+    // Fin obligatoire du VOL (ISO/IEC 14496-2 6.2.3) : ne pas accepter un VOL tronque apres quarter_sample.
+    let complexity_estimation_disable = br.read_bool()?;
+    if !complexity_estimation_disable {
+        skip_complexity_estimation_header(&mut br)?;
+    }
+    let _resync_marker_disable = br.read_bool()?;
+    let data_partitioned = br.read_bool()?;
+    if data_partitioned {
+        let _reversible_vlc = br.read_bool()?;
+    }
+    if verid != 1 {
+        let newpred_enable = br.read_bool()?;
+        if newpred_enable {
+            br.skip_bits(3)?; // requested_upstream_message_type (2) + newpred_segment_type (1)
+        }
+        let _reduced_resolution_vop_enable = br.read_bool()?;
+    }
+    let scalability = br.read_bool()?;
+    if scalability {
+        // hierarchy_type(1) + ref_layer_id(4) + ref_layer_sampling_direc(1)
+        // + hor_n(5) + hor_m(5) + vert_n(5) + vert_m(5) + enhancement_type(1) = 27 bits.
+        br.skip_bits(27)?;
+    }
+
+    let vol_bytes = br.consumed_bytes();
     Ok(VolInfo {
         width,
         height,
@@ -378,6 +514,7 @@ fn parse_vol_body(body: &[u8]) -> Result<VolInfo, VolError> {
         sprite_enable,
         verid,
         vop_time_increment_resolution,
+        vol_bytes,
     })
 }
 
@@ -386,6 +523,38 @@ fn skip_quant_matrix(br: &mut BitReader<'_>) -> Result<(), VolError> {
         let v = br.read_bits(8)?;
         if v == 0 {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Lit/saute `define_vop_complexity_estimation_header` (ISO/IEC 14496-2 6.2.3.1).
+/// En methode 1, `version2_complexity_estimation_disable` depend uniquement de `estimation_method == 1`,
+/// pas de `verid`.
+fn skip_complexity_estimation_header(br: &mut BitReader<'_>) -> Result<(), VolError> {
+    let estimation_method = br.read_bits(2)?;
+    if estimation_method == 0 || estimation_method == 1 {
+        // shape_complexity_estimation_disable
+        if !br.read_bool()? {
+            br.skip_bits(6)?;
+        }
+        // texture_complexity_estimation_set_1_disable
+        if !br.read_bool()? {
+            br.skip_bits(4)?;
+        }
+        br.expect_marker()?;
+        // texture_complexity_estimation_set_2_disable
+        if !br.read_bool()? {
+            br.skip_bits(4)?;
+        }
+        // motion_compensation_complexity_disable
+        if !br.read_bool()? {
+            br.skip_bits(6)?;
+        }
+        br.expect_marker()?;
+        if estimation_method == 1 && !br.read_bool()? {
+            // version2_complexity_estimation_disable == 0 : sadct (1) + quarterpel (1).
+            br.skip_bits(2)?;
         }
     }
     Ok(())
