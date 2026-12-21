@@ -651,6 +651,35 @@ impl Child {
         self.open_inner(file, epoch, start_us, false, Some(track_id))
     }
 
+    /// Comme [`Child::open`] pour le fils de sous-titres (v8, ST.9) : duplique `file` en lecture seule puis envoie
+    /// `OpenSubtitles` (piste `track_id` du conteneur, 0 pour un fichier externe ; `format_hint` donne la nature de la
+    /// session : image pour `Pgs` ou `VobSub`, texte sinon). Les fenêtres d'images partent ensuite par [`Child::send`].
+    pub fn open_subtitles(
+        &mut self,
+        file: &File,
+        epoch: u32,
+        track_id: u32,
+        format_hint: utsushi_ipc::Codec,
+    ) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.remote_file.is_some() {
+            return Err(SendError::Refused(IpcError::DifferentFile));
+        }
+        let state = self.session.state();
+        if state != State::Idle || self.session.peer() != Peer::Subtitles {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::OpenSubtitles, state }));
+        }
+        let build =
+            |file_handle: u64| Message::OpenSubtitles { epoch, file_handle, aux_handle: 0, track_id, format_hint };
+        build(1).validate().map_err(SendError::Refused)?;
+        let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        let sent = self.send(build(handle));
+        if sent.is_ok() {
+            self.remote_file = Some(handle);
+        }
+        sent
+    }
+
     /// Variante sans attente de [`Child::open`] (utilisable sous barriere courte) : ne fait que dupliquer
     /// `file` vers le fils sans `ReOpenFile` synchrone (l'appelant doit avoir prepare un `FILE_OBJECT`
     /// independant avant la barriere via [`crate::reopen_read_only`]), et en cas d'echec d'envoi tue le fils

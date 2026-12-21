@@ -4,8 +4,9 @@
 //! - sans argument : reçoit la poignée du fichier dans `Open`, sonde par cette poignée seulement,
 //!   répond `Probe` ou `Error` puis s'arrête ;
 //! - `--subtitles` : exige le même confinement (AppContainer `utsushi.analyze`, `Policies::STRICT`), reçoit la poignée
-//!   d'un fichier SRT dans `Open`, lit au plus 8 Mio, l'analyse et répond des lots de cues (`SubtitleCues`) ou un `Error`
-//!   typé, puis s'arrête (lot T.2b) ;
+//!   d'un fichier de sous-titres dans `Open` (SRT, T.2b) ou `OpenSubtitles` (v8, ST.9), reconnaît le format par son
+//!   contenu (SRT, WebVTT, ASS/SSA, PGS), répond des lots de cues (`SubtitleCues`) ou, pour du PGS, des images par
+//!   fenêtres de temps (`SubtitleWindow`), ou un `Error` typé ;
 //! - `--demux-stream` : exige le confinement AppContainer `utsushi.analyze` et `Policies::STRICT`
 //!   (vérifiés sur le jeton noyau Windows), sonde puis sert le démultiplexage continu v1 (`StreamInit`,
 //!   `VideoPacket`, `Eos`, `Cancel`, `Credit`, `Seek`) jusqu'à fermeture du tube.
@@ -64,10 +65,13 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let served = match mode {
-        Some(Mode::Subtitles) => utsushi_analyze::serve_subtitles(
-            &mut io::stdin().lock(),
+        // Les pistes de conteneur (`track_id` non nul) n'ont pas encore de lecteur de blocs (ST.7 pour MKV, ST.8 pour MP4) :
+        // le principal reçoit `UnsupportedSubtitle`.
+        Some(Mode::Subtitles) => utsushi_analyze::serve_subtitles_session(
+            io::stdin(),
             &mut io::stdout().lock(),
             child_side::take_handed_file,
+            |_, _| Err(utsushi_ipc::ErrorCode::UnsupportedSubtitle),
         ),
         Some(Mode::Demux(Some(pipe_handle))) => match child_side::take_handed_pipe_duplex(pipe_handle) {
             Ok((pkt_in, pkt_out)) => utsushi_analyze::serve_demux_stream(
