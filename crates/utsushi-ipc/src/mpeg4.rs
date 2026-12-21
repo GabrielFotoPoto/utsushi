@@ -225,13 +225,13 @@ fn is_vol_start_code(code: u8) -> bool {
 
 /// Recherche le premier start code `00 00 01 <code>` correspondant au predicat dans `data[start..limit]`.
 /// Retourne l'indice de l'octet immediatement apres les 4 octets du start code.
-fn find_start_code_from(data: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> Option<usize> {
-    let limit = data.len().min(MAX_VOL_SCAN_BYTES);
-    if limit < 4 || start + 4 > limit {
+fn find_start_code_in(data: &[u8], start: usize, limit: usize, pred: impl Fn(u8) -> bool) -> Option<usize> {
+    let end = data.len().min(limit);
+    if end < 4 || start + 4 > end {
         return None;
     }
     let mut i = start;
-    while i + 4 <= limit {
+    while i + 4 <= end {
         if data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01 && pred(data[i + 3]) {
             return Some(i + 4);
         }
@@ -240,11 +240,17 @@ fn find_start_code_from(data: &[u8], start: usize, pred: impl Fn(u8) -> bool) ->
     None
 }
 
+fn find_start_code_from(data: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> Option<usize> {
+    find_start_code_in(data, start, MAX_VOL_SCAN_BYTES, pred)
+}
+
 /// Retourne la tranche d'une unite a partir de `body_start` jusqu'au prochain start code `00 00 01`
 /// (ou `limit`), afin qu'aucune lecture ne deborde dans l'unite suivante.
 fn unit_slice_bounded(data: &[u8], body_start: usize) -> &[u8] {
     let limit = data.len().min(MAX_VOL_SCAN_BYTES);
-    let end = find_start_code_from(data, body_start, |_| true).map(|next_body| next_body - 4).unwrap_or(limit);
+    let end = find_start_code_in(data, body_start.saturating_sub(1), limit, |_| true)
+        .map(|next_body| (next_body - 4).max(body_start))
+        .unwrap_or(limit);
     &data[body_start..end]
 }
 
@@ -263,14 +269,20 @@ fn parse_visual_object_verid(body: &[u8]) -> u8 {
 
 /// Parcourt en une seule passe lineaire O(N) tous les start codes `00 00 01 <code>` dans `data[..limit]`,
 /// en maintenant `current_verid` au fil des `B5` et en bornant chaque unite au start code suivant.
-fn scan_units_linear(data: &[u8], mut on_vol: impl FnMut(&[u8], u8) -> Result<(), VolError>) -> Result<(), VolError> {
-    let limit = data.len().min(MAX_VOL_SCAN_BYTES);
+/// La recherche suivante repart a `body_start - 1` pour detecter les codes qui se chevauchent
+/// (ex. `00 00 01 00 00 01 20`), avec `unit_end = (next_sc - 4).max(body_start)` pour eviter toute panique.
+fn scan_units_linear(
+    data: &[u8],
+    limit: usize,
+    mut on_vol: impl FnMut(&[u8], u8) -> Result<(), VolError>,
+) -> Result<(), VolError> {
+    let bound = data.len().min(limit);
     let mut current_verid = 1u8;
-    let mut sc_pos = find_start_code_from(data, 0, |_| true);
+    let mut sc_pos = find_start_code_in(data, 0, bound, |_| true);
     while let Some(body_start) = sc_pos {
         let code = data[body_start - 1];
-        let next_sc = find_start_code_from(data, body_start, |_| true);
-        let unit_end = next_sc.map(|p| p - 4).unwrap_or(limit);
+        let next_sc = find_start_code_in(data, body_start - 1, bound, |_| true);
+        let unit_end = next_sc.map(|p| (p - 4).max(body_start)).unwrap_or(bound);
         let body = &data[body_start..unit_end];
         if code == VISUAL_OBJECT_START_CODE {
             current_verid = parse_visual_object_verid(body);
@@ -287,7 +299,7 @@ fn scan_units_linear(data: &[u8], mut on_vol: impl FnMut(&[u8], u8) -> Result<()
 /// Si le bloc contient plusieurs VOL, tous doivent etre identiques (sinon `Err(VolError::Changed)`).
 pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
     let mut first: Option<VolInfo> = None;
-    scan_units_linear(data, |body, verid| {
+    scan_units_linear(data, MAX_VOL_SCAN_BYTES, |body, verid| {
         let vol = parse_vol_body(body, verid)?;
         if let Some(ref expected) = first {
             if !expected.same_stream_params(&vol) {
@@ -301,12 +313,13 @@ pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
     first.ok_or(VolError::NotFound)
 }
 
-/// Verifie tous les en-tetes VOL eventuellement repetes dans un paquet `00dc` :
+/// Verifie tous les en-tetes VOL eventuellement repetes dans **tout** le paquet `00dc` (parcours
+/// lineaire O(N) sur l'integralite du paquet, deja borne par `MAX_VIDEO_PACKET_LEN` = 16 Mio) :
 /// - aucun VOL dans le paquet -> `Ok(())` ;
 /// - un ou plusieurs VOL -> chacun doit etre syntaxiquement valide, supporte, et identique a `expected`
 ///   (sinon `Err(VolError::Changed)` ou erreur de syntaxe/rejet).
 pub fn validate_packet_vols(expected: &VolInfo, packet: &[u8]) -> Result<(), VolError> {
-    scan_units_linear(packet, |body, verid| {
+    scan_units_linear(packet, packet.len(), |body, verid| {
         let vol = parse_vol_body(body, verid)?;
         if !expected.same_stream_params(&vol) {
             return Err(VolError::Changed);
