@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use utsushi_analyze::subtitles::webvtt::{MAX_CUES, MAX_VTT_BYTES, WebVttError, WebVttPosition, parse_webvtt};
+use utsushi_analyze::subtitles::webvtt::{Alignment, MAX_CUES, MAX_VTT_BYTES, WebVttError, parse_webvtt};
 
 /// 2.1 : en-tête WEBVTT, deux formes d'horodatage (mm:ss.mmm et hh:mm:ss.mmm), <b> <i> <u> et <v Voix>.
 #[test]
@@ -20,7 +20,7 @@ cue-2\r\n\
 
     assert_eq!(cues[0].start_ms, 1_250);
     assert_eq!(cues[0].end_ms, 4_500);
-    assert_eq!(cues[0].position, WebVttPosition::Bottom);
+    assert_eq!(cues[0].alignment, None);
     assert_eq!(cues[0].plain_text(), "Bonjour le monde ici");
     let spans = &cues[0].lines[0].spans;
     assert!(spans.iter().any(|s| s.text == "le" && s.bold && !s.italic && !s.underline));
@@ -160,12 +160,13 @@ Auto -> bas\n";
 
     let cues = parse_webvtt(input).expect("reglages line:");
     assert_eq!(cues.len(), 6);
-    assert_eq!(cues[0].position, WebVttPosition::Top);
-    assert_eq!(cues[1].position, WebVttPosition::Top);
-    assert_eq!(cues[2].position, WebVttPosition::Bottom);
-    assert_eq!(cues[3].position, WebVttPosition::Bottom);
-    assert_eq!(cues[4].position, WebVttPosition::Bottom);
-    assert_eq!(cues[5].position, WebVttPosition::Bottom);
+    assert_eq!(cues[0].alignment, Some(Alignment::TopCenter));
+    assert!(cues[0].alignment.unwrap().is_top());
+    assert_eq!(cues[1].alignment, Some(Alignment::TopCenter));
+    assert_eq!(cues[2].alignment, None);
+    assert_eq!(cues[3].alignment, None);
+    assert_eq!(cues[4].alignment, None);
+    assert_eq!(cues[5].alignment, None);
 }
 
 #[test]

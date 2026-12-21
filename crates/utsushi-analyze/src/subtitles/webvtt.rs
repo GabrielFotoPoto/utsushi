@@ -1,26 +1,16 @@
 //! Analyseur WebVTT pur (lot ST.2, sans dépendance) : en-tête `WEBVTT`, horodatages `mm:ss.mmm` et
 //! `hh:mm:ss.mmm`, balises `<b>`/`<i>`/`<u>`, retrait des balises de voix/classe/karaoké, blocs `NOTE`/`STYLE`/`REGION`
 //! ignorés, position verticale `line:0`/`line:5%`, texte assaini et bornes mémoire strictes.
-//!
-//! En attente de ST.1 (`subtitles/cue.rs` et `subtitles/text.rs`), ce module réutilise `CueLine`/`CueSpan` de `srt`
-//! et définit un type local minimal [`WebVttCue`] / [`WebVttPosition`].
 
 use std::fmt;
 
-use super::srt::{CueLine, CueSpan};
+pub use super::cue::{
+    Alignment, Cue, CueLine, CueSpan, MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS,
+};
+use super::text::{MAX_TEXT_BYTES, normalize_newlines, sanitize_segment};
 
 /// Taille maximale du fichier WebVTT externe (8 Mio).
-pub const MAX_VTT_BYTES: usize = 8 * 1024 * 1024;
-/// Nombre maximal de cues d'un fichier.
-pub const MAX_CUES: usize = 50_000;
-/// Nombre maximal de lignes de texte par cue.
-pub const MAX_CUE_LINES: usize = 10;
-/// Taille maximale en octets UTF-8 du texte d'une cue.
-pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
-/// Durée maximale d'une cue (une heure).
-pub const MAX_CUE_DURATION_MS: u64 = 60 * 60 * 1_000;
-/// Position maximale d'un horodatage (sept jours).
-pub const MAX_TIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const MAX_VTT_BYTES: usize = MAX_TEXT_BYTES;
 /// Profondeur maximale d'imbrication des balises.
 pub const MAX_TAG_DEPTH: usize = 16;
 /// Nombre maximal de balises analysées dans un fichier.
@@ -31,37 +21,6 @@ const MAX_SKIPPED_BLOCK_LINES: usize = 4_096;
 const MAX_RAW_LINE_BYTES: usize = 128 * 1024;
 /// Nombre maximal total de lignes dans un fichier WebVTT.
 const MAX_TOTAL_LINES: usize = 300_000;
-
-/// Position verticale retenue pour une cue WebVTT (ST.2 critère 2.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WebVttPosition {
-    #[default]
-    Bottom,
-    Top,
-}
-
-/// Cue WebVTT assainie (type local minimal avant alignement sur ST.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebVttCue {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub position: WebVttPosition,
-    pub lines: Vec<CueLine>,
-}
-
-impl WebVttCue {
-    /// Texte brut de la cue, lignes jointes par un saut de ligne.
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for (index, line) in self.lines.iter().enumerate() {
-            if index > 0 {
-                out.push('\n');
-            }
-            out.push_str(&line.plain_text());
-        }
-        out
-    }
-}
 
 /// Erreur typée de l'analyseur WebVTT. Aucun message ne contient d'extrait venu du fichier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +77,7 @@ impl fmt::Display for WebVttError {
 impl std::error::Error for WebVttError {}
 
 /// Analyse un fichier WebVTT en mémoire. Toute entrée hostile produit une erreur typée ou un texte assaini.
-pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<WebVttCue>, WebVttError> {
+pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<Cue>, WebVttError> {
     if bytes.is_empty() {
         return Err(WebVttError::Empty);
     }
@@ -130,7 +89,7 @@ pub fn parse_webvtt(bytes: &[u8]) -> Result<Vec<WebVttCue>, WebVttError> {
         return Err(WebVttError::Empty);
     }
     let decoded = String::from_utf8_lossy(body);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_newlines(&decoded);
 
     let mut lines = normalized.split('\n');
     let first_line = lines.next().ok_or(WebVttError::Empty)?;
@@ -249,7 +208,7 @@ fn is_ignored_block_header(line: &str) -> bool {
     false
 }
 
-fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Option<WebVttCue>, WebVttError> {
+fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Option<Cue>, WebVttError> {
     let (timing_line, text_start) = if lines[0].contains("-->") {
         (lines[0], 1)
     } else if let Some(&second) = lines.get(1)
@@ -260,7 +219,7 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Option<WebVttCue
         return Err(WebVttError::InvalidCue);
     };
 
-    let (start_ms, end_ms, position) = parse_timing_line(timing_line)?;
+    let (start_ms, end_ms, alignment) = parse_timing_line(timing_line)?;
     if end_ms <= start_ms {
         return Err(WebVttError::InvalidTimingOrder);
     }
@@ -289,10 +248,10 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Option<WebVttCue
     if cue_lines.is_empty() {
         return Ok(None);
     }
-    Ok(Some(WebVttCue { start_ms, end_ms, position, lines: cue_lines }))
+    Ok(Some(Cue { start_ms, end_ms, lines: cue_lines, alignment }))
 }
 
-fn parse_timing_line(line: &str) -> Result<(u64, u64, WebVttPosition), WebVttError> {
+fn parse_timing_line(line: &str) -> Result<(u64, u64, Option<Alignment>), WebVttError> {
     let (left, right) = line.split_once("-->").ok_or(WebVttError::InvalidTimestamp)?;
     let mut left_tokens = left.split_whitespace();
     let start_token = left_tokens.next().ok_or(WebVttError::InvalidTimestamp)?;
@@ -303,25 +262,22 @@ fn parse_timing_line(line: &str) -> Result<(u64, u64, WebVttPosition), WebVttErr
     let end_token = right_tokens.next().ok_or(WebVttError::InvalidTimestamp)?;
     let start_ms = parse_timestamp(start_token)?;
     let end_ms = parse_timestamp(end_token)?;
-    let position = parse_cue_settings(right_tokens);
-    Ok((start_ms, end_ms, position))
+    let alignment = parse_cue_settings(right_tokens);
+    Ok((start_ms, end_ms, alignment))
 }
 
-/// Seul `line:0` ou `line:5%` (pourcentage de 0 % à 10 %) place la cue en haut ; toute autre valeur la laisse en bas.
-fn parse_cue_settings<'a>(tokens: impl Iterator<Item = &'a str>) -> WebVttPosition {
-    let mut position = WebVttPosition::Bottom;
+/// Seul `line:0` ou `line:5%` (pourcentage de 0 % à 10 %) place la cue en haut (`Some(Alignment::TopCenter)`) ;
+/// toute autre valeur la laisse par défaut (`None`, en bas).
+fn parse_cue_settings<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Alignment> {
+    let mut alignment = None;
     for token in tokens {
         if let Some(raw_value) = token.strip_prefix("line:") {
             // Un réglage WebVTT peut porter un suffixe d'alignement (`line:0,start`, `line:5%,end`).
             let value = raw_value.split(',').next().unwrap_or("");
-            if is_top_line_setting(value) {
-                position = WebVttPosition::Top;
-            } else {
-                position = WebVttPosition::Bottom;
-            }
+            alignment = if is_top_line_setting(value) { Some(Alignment::TopCenter) } else { None };
         }
     }
-    position
+    alignment
 }
 
 fn is_top_line_setting(value: &str) -> bool {
@@ -502,11 +458,10 @@ fn push_span(spans: &mut Vec<CueSpan>, text: &str, style_stack: &[StyleTag]) {
         last.text.push_str(text);
         return;
     }
-    spans.push(CueSpan { text: text.to_owned(), bold, italic, underline });
+    spans.push(CueSpan { text: text.to_owned(), bold, italic, underline, color: None });
 }
 
-/// Décode les entités WebVTT standard (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`, `&lrm;`, `&rlm;`) puis retire les
-/// caractères de contrôle, BiDi et invisibles.
+/// Décode les entités WebVTT standard (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`, `&lrm;`, `&rlm;`) puis assainit via `text.rs`.
 fn sanitize_and_unescape(segment: &str) -> String {
     let mut unescaped = String::with_capacity(segment.len());
     let mut rest = segment;
@@ -534,30 +489,5 @@ fn sanitize_and_unescape(segment: &str) -> String {
         }
     }
     unescaped.push_str(rest);
-
-    let mut out = String::with_capacity(unescaped.len());
-    for c in unescaped.chars() {
-        if c == '\t' {
-            out.push(' ');
-            continue;
-        }
-        let code = c as u32;
-        let remove = code <= 0x1F
-            || (0x7F..=0x9F).contains(&code)
-            || (0x2028..=0x2029).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2061..=0x2064).contains(&code)
-            || (0x2066..=0x2069).contains(&code)
-            || (0x200B..=0x200D).contains(&code)
-            || code == 0x2060
-            || (0xE0000..=0xE007F).contains(&code)
-            || code == 0x180E
-            || code == 0x3164
-            || code == 0xFFA0
-            || code == 0xFEFF;
-        if !remove {
-            out.push(c);
-        }
-    }
-    out
+    sanitize_segment(&unescaped)
 }

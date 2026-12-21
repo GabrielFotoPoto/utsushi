@@ -149,6 +149,12 @@ pub fn format_resolution(width: u32, height: u32) -> String {
     if width == 0 || height == 0 { UNKNOWN_VALUE.to_owned() } else { format!("{width} x {height}") }
 }
 
+/// Assainit et borne un nom de codec pour l'affichage ou la copie (vide ou invalide -> `"-"`).
+pub fn format_codec_label(raw: &str) -> String {
+    let clean = sanitize_plain_text(raw, MAX_LABEL_CHARS);
+    if clean.trim().is_empty() { UNKNOWN_VALUE.to_owned() } else { clean }
+}
+
 /// Identifiant stable du type de piste (le texte localise vient de `Texts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackCategory {
@@ -498,5 +504,19 @@ mod tests {
         assert!(!text_en.contains("DemoUser"));
         assert!(!text_en.contains("PrivateDir"));
         assert!(!text_en.contains(r"C:\"));
+    }
+
+    #[test]
+    fn given_overlong_or_invalid_codec_label_when_formatted_then_it_is_bounded_and_sanitized() {
+        assert_eq!(format_codec_label("HEVC"), "HEVC");
+        assert_eq!(format_codec_label("H.264"), "H.264");
+        assert_eq!(format_codec_label(""), "-");
+        assert_eq!(format_codec_label("   "), "-");
+        assert_eq!(format_codec_label("\0\u{202E}\n\r"), "-");
+        assert_eq!(format_codec_label("H\0E\u{202E}V\u{2066}C"), "HEVC");
+        let overlong = "C".repeat(MAX_LABEL_CHARS + 20);
+        let bounded = format_codec_label(&overlong);
+        assert_eq!(bounded.chars().count(), MAX_LABEL_CHARS);
+        assert!(bounded.ends_with("..."));
     }
 }
