@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::ass::{AssAlignment, AssColor};
+use super::cue::{Alignment, Color};
 
 /// Taille maximale du script ASS (8 Mio, cadrage 4.3).
 pub const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
@@ -120,7 +120,7 @@ impl Rgba {
     pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
     pub const BLACK: Self = Self { r: 0, g: 0, b: 0, a: 255 };
 
-    fn from_ass_color(c: AssColor, alpha: u8) -> Self {
+    fn from_ass_color(c: Color, alpha: u8) -> Self {
         Self { r: c.r, g: c.g, b: c.b, a: alpha }
     }
 
@@ -149,7 +149,7 @@ pub struct SceneStyle {
     pub outline: f32,
     pub shadow: f32,
     pub blur: f32,
-    pub alignment: AssAlignment,
+    pub alignment: Alignment,
     pub margin_l: f32,
     pub margin_r: f32,
     pub margin_v: f32,
@@ -171,7 +171,7 @@ impl Default for SceneStyle {
             outline: 2.0,
             shadow: 0.0,
             blur: 0.0,
-            alignment: AssAlignment::new(2).unwrap(),
+            alignment: Alignment::BottomCenter,
             margin_l: 10.0,
             margin_r: 10.0,
             margin_v: 10.0,
@@ -228,7 +228,7 @@ impl SceneLine {
 pub struct SceneItem {
     pub layer: i32,
     pub event_index: usize,
-    pub alignment: AssAlignment,
+    pub alignment: Alignment,
     /// Position résolue en coordonnées vidéo `(x, y)` (ancrée selon `alignment`).
     pub x: f32,
     pub y: f32,
@@ -319,7 +319,7 @@ struct ParsedEvent {
     layer: i32,
     start_ms: u64,
     end_ms: u64,
-    alignment: AssAlignment,
+    alignment: Alignment,
     margin_l: f32,
     margin_r: f32,
     margin_v: f32,
@@ -558,21 +558,21 @@ impl AssSceneScript {
     }
 }
 
-fn vertical_bounds(y: f32, height: f32, alignment: AssAlignment) -> (f32, f32) {
-    match alignment.value() {
+fn vertical_bounds(y: f32, height: f32, alignment: Alignment) -> (f32, f32) {
+    match alignment as u8 {
         7..=9 => (y, y + height),
         4..=6 => (y - height * 0.5, y + height * 0.5),
         _ => (y - height, y),
     }
 }
 
-fn auto_anchor(alignment: AssAlignment, ml: f32, mr: f32, mv: f32, vw: f32, vh: f32) -> (f32, f32) {
-    let x = match alignment.value() {
+fn auto_anchor(alignment: Alignment, ml: f32, mr: f32, mv: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let x = match alignment as u8 {
         1 | 4 | 7 => ml,
         3 | 6 | 9 => (vw - mr).max(0.0),
         _ => (ml + (vw - mr)) * 0.5,
     };
-    let y = match alignment.value() {
+    let y = match alignment as u8 {
         7..=9 => mv,
         4..=6 => vh * 0.5,
         _ => (vh - mv).max(0.0),
@@ -594,7 +594,7 @@ fn resolve_collisions(items: &mut [SceneItem], mode: CollisionsMode, vh: f32) {
             continue;
         }
         let height = (item.box_bottom - item.box_top).max(1.0);
-        let push_down = item.alignment.is_top() || (4..=6).contains(&item.alignment.value());
+        let push_down = item.alignment.is_top() || (4..=6).contains(&(item.alignment as u8));
         // Décale jusqu'à ne plus recouvrir aucun élément déjà placé sur la même couche (borné à 64 essais).
         for _ in 0..MAX_SCENE_ITEMS {
             let mut collided = false;
@@ -853,7 +853,7 @@ fn parse_style(rest: &str, cols: &StyleCols, legacy_v4: bool) -> Option<(String,
         st.shadow = v.clamp(0.0, MAX_BORDER);
     }
     if let Some(n) = cols.alignment.and_then(|i| f.get(i)).and_then(|s| s.trim().parse::<u8>().ok())
-        && let Some(a) = if legacy_v4 { map_legacy_alignment(n) } else { AssAlignment::new(n) }
+        && let Some(a) = if legacy_v4 { map_legacy_alignment(n) } else { Alignment::from_ass_an(n) }
     {
         st.alignment = a;
     }
@@ -875,7 +875,7 @@ fn parse_style(rest: &str, cols: &StyleCols, legacy_v4: bool) -> Option<(String,
     Some((name.to_owned(), st))
 }
 
-fn map_legacy_alignment(v4: u8) -> Option<AssAlignment> {
+fn map_legacy_alignment(v4: u8) -> Option<Alignment> {
     let m = match v4 {
         1 => 1,
         2 => 2,
@@ -888,7 +888,7 @@ fn map_legacy_alignment(v4: u8) -> Option<AssAlignment> {
         11 => 6,
         _ => return None,
     };
-    AssAlignment::new(m)
+    Alignment::from_ass_an(m)
 }
 
 struct EventCols {
@@ -1166,7 +1166,7 @@ fn parse_override_block(
     base_style: &SceneStyle,
     styles: &HashMap<String, SceneStyle>,
     state: &mut SceneStyle,
-    alignment: &mut AssAlignment,
+    alignment: &mut Alignment,
     align_set: &mut bool,
     position: &mut PositionSpec,
     fade: &mut Option<FadeSpec>,
@@ -1253,7 +1253,7 @@ fn parse_override_block(
         if let Some(rest) = tag.strip_prefix("an") {
             if !*align_set
                 && let Ok(n) = rest.trim().parse::<u8>()
-                && let Some(a) = AssAlignment::new(n)
+                && let Some(a) = Alignment::from_ass_an(n)
             {
                 *alignment = a;
                 *align_set = true;
@@ -1565,7 +1565,7 @@ fn parse_rgba(raw: &str) -> Option<Rgba> {
     let b = ((val >> 16) & 0xFF) as u8;
     let g = ((val >> 8) & 0xFF) as u8;
     let r = (val & 0xFF) as u8;
-    Some(Rgba::from_ass_color(AssColor { r, g, b }, 255u8.saturating_sub(ass_alpha)))
+    Some(Rgba::from_ass_color(Color { r, g, b }, 255u8.saturating_sub(ass_alpha)))
 }
 
 fn parse_ass_alpha(raw: &str) -> Option<u8> {

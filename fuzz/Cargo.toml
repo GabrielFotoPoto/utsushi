@@ -91,6 +91,41 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "webvtt"
+path = "fuzz_targets/webvtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ass"
+path = "fuzz_targets/ass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tx3g"
+path = "fuzz_targets/tx3g.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pgs"
+path = "fuzz_targets/pgs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vobsub"
+path = "fuzz_targets/vobsub.rs"
+test = false
+doc = false
+bench = false
+
 # oxideav-ac3 dépend de oxideav-core "0.1" (crates.io) : même révision du fork que l'espace de travail principal.
 [patch.crates-io]
 oxideav-core = { git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }

@@ -6,27 +6,24 @@
 //! Les positions libres (`\pos`, `\move`, `\org`), polices (`\fn`, `[Fonts]`), effets (`\t`, `\fad`, `\k`, `\clip`,
 //! `Effect`) et dessins (`\p1`..`\p9`, `[Graphics]`) sont jetés ici (repris par ST.16/ST.18).
 //!
-//! En attente de ST.1 (`subtitles/cue.rs` et `subtitles/text.rs`), ce module utilise des types locaux minimaux.
+//! Aligné sur le socle ST.1 (`subtitles/cue.rs` et `subtitles/text.rs`).
 
 use std::collections::HashMap;
 use std::fmt;
 
+pub use super::cue::{
+    Alignment, Color, Cue, CueLine, CueSpan, MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_TIME_MS,
+};
+use super::text::{MAX_TEXT_BYTES, decode_text, normalize_newlines, sanitize_segment};
+
 /// Taille maximale du fichier ASS/SSA externe (8 Mio).
-pub const MAX_ASS_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ASS_BYTES: usize = MAX_TEXT_BYTES;
 /// Nombre maximal d'événements `Dialogue` analysés (cadrage 4.3).
 pub const MAX_EVENTS: usize = 20_000;
 /// Nombre maximal de styles nommés (cadrage 4.3).
 pub const MAX_STYLES: usize = 1_024;
 /// Profondeur maximale d'accolades `{...}` (cadrage 4.3).
 pub const MAX_BRACE_DEPTH: usize = 64;
-/// Nombre maximal de lignes de texte par cue.
-pub const MAX_CUE_LINES: usize = 10;
-/// Taille maximale en octets UTF-8 du texte d'une cue.
-pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
-/// Durée maximale d'une cue (une heure).
-pub const MAX_CUE_DURATION_MS: u64 = 60 * 60 * 1_000;
-/// Position maximale d'un horodatage (sept jours).
-pub const MAX_TIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Nombre maximal de balises analysées dans un fichier.
 pub const MAX_TAGS_PER_FILE: usize = 100_000;
 /// Taille maximale d'une ligne brute (128 Kio).
@@ -34,88 +31,10 @@ const MAX_RAW_LINE_BYTES: usize = 128 * 1024;
 /// Nombre maximal total de lignes dans un fichier ASS.
 const MAX_TOTAL_LINES: usize = 300_000;
 
-/// Couleur RGB extraite d'une valeur ASS (`&HAABBGGRR` ou `&HBBGGRR`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AssColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-/// Alignement pavé numérique ASS (1 à 9 : 1..=3 bas, 4..=6 milieu, 7..=9 haut).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AssAlignment(u8);
-
-impl AssAlignment {
-    /// Construit un alignement valide dans `1..=9`.
-    pub fn new(value: u8) -> Option<Self> {
-        (1..=9).contains(&value).then_some(Self(value))
-    }
-
-    pub fn value(self) -> u8 {
-        self.0
-    }
-
-    /// Vrai pour les alignements du haut (`7`, `8`, `9`, dont `\an8`).
-    pub fn is_top(self) -> bool {
-        (7..=9).contains(&self.0)
-    }
-}
-
-/// Fragment de texte ASS avec attributs de texte simple (type local minimal avant ST.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssSpan {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub color: Option<AssColor>,
-}
-
-/// Ligne de texte d'une cue ASS.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AssLine {
-    pub spans: Vec<AssSpan>,
-}
-
-impl AssLine {
-    /// Texte brut de la ligne, sans balisage.
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for span in &self.spans {
-            out.push_str(&span.text);
-        }
-        out
-    }
-}
-
-/// Cue ASS texte simple assainie (type local minimal avant alignement sur ST.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssCue {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub alignment: Option<AssAlignment>,
-    pub lines: Vec<AssLine>,
-}
-
-impl AssCue {
-    /// Texte brut de la cue, lignes jointes par `\n`.
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for (index, line) in self.lines.iter().enumerate() {
-            if index > 0 {
-                out.push('\n');
-            }
-            out.push_str(&line.plain_text());
-        }
-        out
-    }
-
-    /// Alignement retenu selon le réglage « respecter le style du fichier » (critère 3.5 / CT8) :
-    /// si faux, renvoie `None` afin que le style de l'utilisateur s'applique.
-    pub fn resolved_alignment(&self, respect_file_style: bool) -> Option<AssAlignment> {
-        if respect_file_style { self.alignment } else { None }
-    }
+/// Alignement retenu selon le réglage « respecter le style du fichier » (critère 3.5 / CT8) :
+/// si faux, renvoie `None` afin que le style de l'utilisateur s'applique.
+pub fn resolved_alignment(cue: &Cue, respect_file_style: bool) -> Option<Alignment> {
+    if respect_file_style { cue.alignment } else { None }
 }
 
 /// Style nommé lu dans `[V4+ Styles]` ou `[V4 Styles]`.
@@ -124,8 +43,8 @@ pub struct AssStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
-    pub primary_color: Option<AssColor>,
-    pub alignment: Option<AssAlignment>,
+    pub primary_color: Option<Color>,
+    pub alignment: Option<Alignment>,
 }
 
 /// En-tête ASS (`[Script Info]` + `[V4+ Styles]` / `[V4 Styles]`), réutilisable pour `CodecPrivate` MKV.
@@ -235,8 +154,8 @@ pub fn parse_ass_header(bytes: &[u8]) -> Result<AssHeader, AssError> {
     if bytes.len() > MAX_ASS_BYTES {
         return Err(AssError::TooLarge);
     }
-    let decoded = decode_bytes(bytes);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let decoded = decode_text(bytes, MAX_ASS_BYTES).map_err(|_| AssError::TooLarge)?;
+    let normalized = normalize_newlines(&decoded);
     let mut header = AssHeader::default();
     let mut section = Section::None;
     let mut style_cols: Option<StyleColumns> = None;
@@ -277,15 +196,15 @@ pub fn parse_ass_header(bytes: &[u8]) -> Result<AssHeader, AssError> {
 }
 
 /// Analyse un fichier ASS/SSA complet en mémoire (critères 3.1, 3.3, 3.4, 3.5).
-pub fn parse_ass(bytes: &[u8]) -> Result<Vec<AssCue>, AssError> {
+pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
     if bytes.is_empty() {
         return Err(AssError::Empty);
     }
     if bytes.len() > MAX_ASS_BYTES {
         return Err(AssError::TooLarge);
     }
-    let decoded = decode_bytes(bytes);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let decoded = decode_text(bytes, MAX_ASS_BYTES).map_err(|_| AssError::TooLarge)?;
+    let normalized = normalize_newlines(&decoded);
     if normalized.chars().all(char::is_whitespace) {
         return Err(AssError::Empty);
     }
@@ -363,7 +282,7 @@ pub fn parse_mkv_ass_block(
     start_ms: u64,
     end_ms: u64,
     header: &AssHeader,
-) -> Result<Option<AssCue>, AssError> {
+) -> Result<Option<Cue>, AssError> {
     if block.len() > MAX_RAW_LINE_BYTES {
         return Err(AssError::CueTooLarge);
     }
@@ -376,7 +295,7 @@ pub fn parse_mkv_ass_block(
     if end_ms - start_ms > MAX_CUE_DURATION_MS {
         return Err(AssError::CueTooLong);
     }
-    let decoded = decode_bytes(block);
+    let decoded = decode_text(block, MAX_RAW_LINE_BYTES).map_err(|_| AssError::CueTooLarge)?;
     let trimmed = decoded.trim_end_matches(['\r', '\n', '\0']);
     // Format MKV S_TEXT/ASS : 9 champs séparés par virgule (Text est le 9e, peut contenir des virgules).
     let fields: Vec<&str> = trimmed.splitn(9, ',').collect();
@@ -451,7 +370,7 @@ fn parse_style_line(rest: &str, cols: &StyleColumns, legacy_v4: bool) -> Option<
         .alignment
         .and_then(|i| fields.get(i))
         .and_then(|v| v.trim().parse::<u8>().ok())
-        .and_then(|n| if legacy_v4 { map_legacy_ssa_alignment(n) } else { AssAlignment::new(n) });
+        .and_then(|n| if legacy_v4 { map_legacy_ssa_alignment(n) } else { Alignment::from_ass_an(n) });
 
     Some((
         name.to_owned(),
@@ -465,7 +384,7 @@ fn parse_style_line(rest: &str, cols: &StyleColumns, legacy_v4: bool) -> Option<
     ))
 }
 
-fn map_legacy_ssa_alignment(v4: u8) -> Option<AssAlignment> {
+fn map_legacy_ssa_alignment(v4: u8) -> Option<Alignment> {
     let mapped = match v4 {
         1 => 1,
         2 => 2,
@@ -478,7 +397,7 @@ fn map_legacy_ssa_alignment(v4: u8) -> Option<AssAlignment> {
         11 => 6,
         _ => return None,
     };
-    AssAlignment::new(mapped)
+    Alignment::from_ass_an(mapped)
 }
 
 fn parse_event_format(rest: &str) -> EventColumns {
@@ -504,7 +423,7 @@ fn parse_dialogue_line(
     cols: &EventColumns,
     header: &AssHeader,
     tag_count: &mut usize,
-) -> Result<Option<AssCue>, AssError> {
+) -> Result<Option<Cue>, AssError> {
     if cols.count == 0 {
         return Ok(None);
     }
@@ -582,7 +501,7 @@ fn parse_ass_timestamp(token: &str) -> Result<u64, AssError> {
 
 /// Analyse une couleur ASS `&HAABBGGRR&`, `&HBBGGRR&`, `&HAABBGGRR` ou `&HBBGGRR` (ordre BGR).
 /// Toute couleur invalide (ex. `&HZZZZZZ&`) renvoie `None` et est ignorée (critère 3.4).
-fn parse_ass_color(raw: &str) -> Option<AssColor> {
+fn parse_ass_color(raw: &str) -> Option<Color> {
     let trimmed = raw.trim().trim_end_matches('&');
     let hex = trimmed.strip_prefix("&H").or_else(|| trimmed.strip_prefix("&h"))?;
     if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -592,7 +511,7 @@ fn parse_ass_color(raw: &str) -> Option<AssColor> {
     let b = ((val >> 16) & 0xFF) as u8;
     let g = ((val >> 8) & 0xFF) as u8;
     let r = (val & 0xFF) as u8;
-    Some(AssColor { r, g, b })
+    Some(Color { r, g, b })
 }
 
 fn parse_cue_text(
@@ -602,13 +521,13 @@ fn parse_cue_text(
     base_style: AssStyle,
     header: &AssHeader,
     tag_count: &mut usize,
-) -> Result<Option<AssCue>, AssError> {
+) -> Result<Option<Cue>, AssError> {
     let mut state = base_style;
     let mut cue_alignment = base_style.alignment;
     let mut override_alignment_set = false;
     let mut in_drawing = false;
 
-    let mut lines: Vec<AssLine> = vec![AssLine::default()];
+    let mut lines: Vec<CueLine> = vec![CueLine::default()];
     let mut total_text_bytes = 0usize;
     let mut brace_depth = 0usize;
 
@@ -678,7 +597,7 @@ fn parse_cue_text(
                         if lines.len() >= MAX_CUE_LINES {
                             return Err(AssError::CueTooLarge);
                         }
-                        lines.push(AssLine::default());
+                        lines.push(CueLine::default());
                         s_idx += 2;
                         continue;
                     }
@@ -701,7 +620,7 @@ fn parse_cue_text(
     if lines.is_empty() {
         return Ok(None);
     }
-    Ok(Some(AssCue { start_ms, end_ms, alignment: cue_alignment, lines }))
+    Ok(Some(Cue { start_ms, end_ms, alignment: cue_alignment, lines }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,7 +629,7 @@ fn apply_override_block(
     base_style: AssStyle,
     header: &AssHeader,
     state: &mut AssStyle,
-    cue_alignment: &mut Option<AssAlignment>,
+    cue_alignment: &mut Option<Alignment>,
     override_alignment_set: &mut bool,
     in_drawing: &mut bool,
     tag_count: &mut usize,
@@ -747,7 +666,7 @@ fn apply_single_tag(
     base_style: AssStyle,
     header: &AssHeader,
     state: &mut AssStyle,
-    cue_alignment: &mut Option<AssAlignment>,
+    cue_alignment: &mut Option<Alignment>,
     override_alignment_set: &mut bool,
     in_drawing: &mut bool,
 ) {
@@ -761,7 +680,7 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("an") {
         if !*override_alignment_set
             && let Ok(n) = rest.trim().parse::<u8>()
-            && let Some(align) = AssAlignment::new(n)
+            && let Some(align) = Alignment::from_ass_an(n)
         {
             *cue_alignment = Some(align);
             *override_alignment_set = true;
@@ -817,7 +736,7 @@ fn apply_single_tag(
     }
 }
 
-fn flush_text(lines: &mut [AssLine], total_text_bytes: &mut usize, raw: &str, state: AssStyle) -> Result<(), AssError> {
+fn flush_text(lines: &mut [CueLine], total_text_bytes: &mut usize, raw: &str, state: AssStyle) -> Result<(), AssError> {
     let cleaned = sanitize_segment(raw);
     if cleaned.is_empty() {
         return Ok(());
@@ -835,7 +754,7 @@ fn flush_text(lines: &mut [AssLine], total_text_bytes: &mut usize, raw: &str, st
         {
             last.text.push_str(&cleaned);
         } else {
-            line.spans.push(AssSpan {
+            line.spans.push(CueSpan {
                 text: cleaned,
                 bold: state.bold,
                 italic: state.italic,
@@ -845,108 +764,4 @@ fn flush_text(lines: &mut [AssLine], total_text_bytes: &mut usize, raw: &str, st
         }
     }
     Ok(())
-}
-
-fn sanitize_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for c in segment.chars() {
-        if c == '\t' {
-            out.push(' ');
-            continue;
-        }
-        let code = c as u32;
-        let remove = code <= 0x1F
-            || (0x7F..=0x9F).contains(&code)
-            || (0x2028..=0x2029).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2061..=0x2064).contains(&code)
-            || (0x2066..=0x2069).contains(&code)
-            || (0x200B..=0x200D).contains(&code)
-            || code == 0x2060
-            || (0xE0000..=0xE007F).contains(&code)
-            || code == 0x180E
-            || code == 0x3164
-            || code == 0xFFA0
-            || code == 0xFEFF;
-        if !remove {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn decode_bytes(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, true);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, false);
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => decode_windows_1252(bytes),
-    }
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    let mut out: String = char::decode_utf16(chunks.iter().map(|chunk| {
-        if little_endian { u16::from_le_bytes([chunk[0], chunk[1]]) } else { u16::from_be_bytes([chunk[0], chunk[1]]) }
-    }))
-    .map(|r| r.unwrap_or('\u{FFFD}'))
-    .collect();
-    if !remainder.is_empty() {
-        out.push('\u{FFFD}');
-    }
-    out
-}
-
-const CP1252_80_9F: [Option<char>; 32] = [
-    Some('\u{20AC}'),
-    None,
-    Some('\u{201A}'),
-    Some('\u{0192}'),
-    Some('\u{201E}'),
-    Some('\u{2026}'),
-    Some('\u{2020}'),
-    Some('\u{2021}'),
-    Some('\u{02C6}'),
-    Some('\u{2030}'),
-    Some('\u{0160}'),
-    Some('\u{2039}'),
-    Some('\u{0152}'),
-    None,
-    Some('\u{017D}'),
-    None,
-    None,
-    Some('\u{2018}'),
-    Some('\u{2019}'),
-    Some('\u{201C}'),
-    Some('\u{201D}'),
-    Some('\u{2022}'),
-    Some('\u{2013}'),
-    Some('\u{2014}'),
-    Some('\u{02DC}'),
-    Some('\u{2122}'),
-    Some('\u{0161}'),
-    Some('\u{203A}'),
-    Some('\u{0153}'),
-    None,
-    Some('\u{017E}'),
-    Some('\u{0178}'),
-];
-
-fn decode_windows_1252(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        let c = match byte {
-            0x80..=0x9F => CP1252_80_9F[usize::from(byte - 0x80)].unwrap_or('\u{FFFD}'),
-            _ => char::from(byte),
-        };
-        out.push(c);
-    }
-    out
 }

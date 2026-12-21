@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use utsushi_analyze::subtitles::ass::AssAlignment;
+use utsushi_analyze::subtitles::ass::Alignment;
 use utsushi_analyze::subtitles::ass_scene::{
     AssSceneScript, MAX_BLUR, MAX_EVENTS, MAX_SCALE_PERCENT, Rgba, SceneError,
 };
@@ -27,7 +27,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\fad(200,
     let s1 = script.scene_at(1_100, 1_920, 1_080);
     assert_eq!(s1.items.len(), 1);
     let item1 = &s1.items[0];
-    assert_eq!(item1.alignment, AssAlignment::new(5).unwrap());
+    assert_eq!(item1.alignment, Alignment::MiddleCenter);
     assert!(item1.explicit_position);
     assert!((item1.x - 960.0).abs() < 0.01, "x={}", item1.x);
     assert!((item1.y - 540.0).abs() < 0.01, "y={}", item1.y);
