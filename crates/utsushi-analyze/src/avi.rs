@@ -318,7 +318,7 @@ fn parse_strl<R: Read + Seek>(
     Ok(())
 }
 
-fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
+pub(crate) fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
     let upper = [
         fourcc.first().copied().unwrap_or(0).to_ascii_uppercase(),
         fourcc.get(1).copied().unwrap_or(0).to_ascii_uppercase(),

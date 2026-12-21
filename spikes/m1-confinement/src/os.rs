@@ -106,13 +106,22 @@ pub fn wait(pid: libc::pid_t) -> Result<c_int, String> {
 
 /// Fils termine sans attendre : `Some(statut)` s'il a fini (et est alors attendu), `None` sinon.
 /// Le fils `pid` est-il termine ? Sans l'attendre : il reste a l'etat zombie, son PID reserve et ses compteurs lisibles.
-pub fn exited(pid: libc::pid_t) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY : structure de sortie possedee ; WNOWAIT laisse le fils a l'etat zombie.
-    let rc = unsafe {
-        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
-    };
-    rc == 0 && info.si_pid == pid
+/// `Err` : erreur definitive de `waitid` (fils inconnu, par exemple), a ne pas confondre avec « encore vivant ».
+pub fn exited(pid: libc::pid_t) -> Result<bool, String> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY : structure de sortie possedee ; WNOWAIT laisse le fils a l'etat zombie.
+        let rc = unsafe {
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+        };
+        if rc == 0 {
+            return Ok(info.si_pid == pid);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(format!("waitid : {err}"));
+        }
+    }
 }
 
 /// Maximum de l'empreinte physique atteint par `pid` sur toute sa vie, tenu par le noyau (`ri_lifetime_max_phys_footprint`).
@@ -186,11 +195,42 @@ pub fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> Result<(), Stri
             (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as libc::socklen_t;
             std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast::<RawFd>(), fds.len());
         }
-        if libc::sendmsg(sock, &msg, 0) < 0 {
+        let sent = libc::sendmsg(sock, &msg, 0);
+        if sent < 0 {
             return Err(format!("sendmsg : {}", std::io::Error::last_os_error()));
+        }
+        // Envoi partiel : refuse (les descripteurs sont partis avec le debut, le message serait incomplet).
+        if sent as usize != data.len() {
+            return Err(format!("sendmsg : envoi partiel ({sent} sur {} octets)", data.len()));
         }
     }
     Ok(())
+}
+
+/// Recoit un message complet termine par `end` : descripteurs avec le premier fragment seulement, au plus
+/// `max_len` octets, chaque fragment attendu au plus `timeout`.
+pub fn recv_framed(
+    sock: RawFd,
+    max_fds: usize,
+    end: &[u8],
+    max_len: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<OwnedFd>), String> {
+    let (mut data, fds) = recv_with_fds(sock, max_fds)?;
+    while !data.ends_with(end) {
+        if data.len() >= max_len || !readable(sock, timeout) {
+            return Err("message incomplet".into());
+        }
+        let (more, extra) = recv_with_fds(sock, 0)?;
+        if more.is_empty() || !extra.is_empty() {
+            return Err("message incomplet".into());
+        }
+        data.extend_from_slice(&more);
+    }
+    if data.len() > max_len {
+        return Err("message trop long".into());
+    }
+    Ok((data, fds))
 }
 
 /// Recoit un message et au plus `max_fds` descripteurs. Un message tronque ou portant plus de descripteurs que
@@ -257,7 +297,11 @@ pub fn alive_child_of(pid: libc::pid_t, parent: libc::pid_t) -> bool {
         && info.pbi_pid as libc::pid_t == pid
         && info.pbi_ppid as libc::pid_t == parent
         && info.pbi_status != libc::SZOMB
+        && info.pbi_flags & PROC_FLAG_INEXIT == 0
 }
+
+/// Processus en cours de sortie (`sys/proc_info.h`) : refuse comme preuve.
+const PROC_FLAG_INEXIT: u32 = 4;
 
 /// Attend qu'un descripteur soit lisible, au plus `timeout`.
 pub fn readable(fd: RawFd, timeout: Duration) -> bool {
@@ -286,6 +330,25 @@ mod tests {
         let (data, fds) = recv_with_fds(b.as_raw_fd(), 1).unwrap();
         assert_eq!((data.as_slice(), fds.len()), (b"GO".as_slice(), 1));
         assert_ne!(fds[0].as_raw_fd(), r.as_raw_fd(), "nouveau descripteur cote reception");
+    }
+
+    #[test]
+    fn a_framed_message_is_rebuilt_from_its_fragments() {
+        let (a, b) = socketpair().unwrap();
+        let (r, _w) = pipe().unwrap();
+        send_with_fds(a.as_raw_fd(), b"GO\nx", &[r.as_raw_fd()]).unwrap();
+        send_with_fds(a.as_raw_fd(), b"y\nFIN", &[]).unwrap();
+        let (data, fds) = recv_framed(b.as_raw_fd(), 1, b"\nFIN", 64, Duration::from_millis(200)).unwrap();
+        assert_eq!((data.as_slice(), fds.len()), (b"GO\nxy\nFIN".as_slice(), 1));
+    }
+
+    #[test]
+    fn an_unterminated_or_oversized_message_is_refused() {
+        let (a, b) = socketpair().unwrap();
+        send_with_fds(a.as_raw_fd(), b"GO\nsans fin", &[]).unwrap();
+        assert!(recv_framed(b.as_raw_fd(), 0, b"\nFIN", 64, Duration::from_millis(100)).is_err(), "sans FIN");
+        send_with_fds(a.as_raw_fd(), &[b'x'; 80], &[]).unwrap();
+        assert!(recv_framed(b.as_raw_fd(), 0, b"\nFIN", 64, Duration::from_millis(100)).is_err(), "trop long");
     }
 
     #[test]

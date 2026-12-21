@@ -13,10 +13,12 @@ use std::path::Path;
 
 use utsushi_analyze::MovDemuxer;
 use utsushi_analyze::corpus::{reference_avi_file, reference_file, samples};
+use utsushi_analyze::corpus_avi::{AviIndex, SynthAviSpec, build_synth_avi};
 use utsushi_analyze::corpus_mkv::{
     mkv_samples, reference_mkv_h264, reference_mkv_header_strip, reference_mkv_hevc, reference_mkv_with_chapters,
 };
 use utsushi_analyze::corpus_mov::{mov_samples, reference_mov_h264, reference_mov_hevc};
+use utsushi_analyze::demux::avi::AviDemuxer;
 use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::limits::{MAX_CODEC_PRIVATE_BYTES, MAX_VIDEO_PACKET_BYTES};
 use utsushi_audio::ac3::Ac3Decoder;
@@ -49,6 +51,7 @@ pub const ALL: &[Target] = &[
     PROBE,
     DEMUX_MOV,
     DEMUX_MKV,
+    DEMUX_AVI,
     DECODE_MP3,
     DECODE_AC3,
     IPC,
@@ -67,6 +70,7 @@ pub const ALL: &[Target] = &[
 const PROBE: Target = Target { name: "probe", seeds: probe_seeds, check: probe_check, skeleton: false };
 const DEMUX_MOV: Target = Target { name: "demux_mov", seeds: demux_mov_seeds, check: demux_mov_check, skeleton: false };
 const DEMUX_MKV: Target = Target { name: "demux_mkv", seeds: demux_mkv_seeds, check: demux_mkv_check, skeleton: false };
+const DEMUX_AVI: Target = Target { name: "demux_avi", seeds: demux_avi_seeds, check: demux_avi_check, skeleton: false };
 const DECODE_MP3: Target =
     Target { name: "decode_mp3", seeds: decode_mp3_seeds, check: decode_mp3_check, skeleton: false };
 const DECODE_AC3: Target =
@@ -209,7 +213,13 @@ fn demux_mov_seeds() -> Vec<Vec<u8>> {
 }
 
 pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
-    match MovDemuxer::open(Cursor::new(bytes)) {
+    // Un MP4 est lu avec d'autres bornes et accepte plus de listes d'édition.
+    mov_check(MovDemuxer::open_mp4(Cursor::new(bytes)))?;
+    mov_check(MovDemuxer::open(Cursor::new(bytes)))
+}
+
+fn mov_check(opened: Result<MovDemuxer<Cursor<&[u8]>>, utsushi_analyze::DemuxError>) -> Result<(), String> {
+    match opened {
         Ok(mut demux) => {
             let track = demux.track();
             if track.width == 0 || track.height == 0 || track.codec_private.is_empty() {
@@ -229,6 +239,51 @@ pub fn demux_mov_check(bytes: &[u8]) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+// --- Démultiplexeur AVI (M.5, processus d'analyse) -------------------------------------------------
+
+fn demux_avi_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = vec![reference_avi_file()];
+    for index in [AviIndex::FromMovi, AviIndex::FromFile, AviIndex::Wrong, AviIndex::OpenDml, AviIndex::Missing] {
+        for (records, segment) in [(false, None), (true, Some(5))] {
+            let sound_first = records;
+            seeds.push(build_synth_avi(&SynthAviSpec { index, records, sound_first, segment, ..Default::default() }));
+        }
+    }
+    seeds
+}
+
+pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
+    let mut demux = match AviDemuxer::open(Cursor::new(bytes)) {
+        Ok(demux) => demux,
+        Err(error) => {
+            let _ = (error.code(), error.to_string());
+            return Ok(());
+        }
+    };
+    let config = demux.video_config();
+    if config.codec != Codec::H264 || config.width == 0 || config.height == 0 {
+        return Err("piste AVI acceptée avec métadonnées invalides".to_owned());
+    }
+    if config.codec_private.is_empty() || config.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
+        return Err("paramètres AVI hors bornes".to_owned());
+    }
+    for target_us in [None, Some(5_000_000), Some(0)] {
+        if let Some(target_us) = target_us {
+            let _ = demux.seek(target_us);
+        }
+        for _ in 0..8 {
+            match demux.next_packet() {
+                Ok(Some(packet)) if packet.data.is_empty() || packet.data.len() > MAX_VIDEO_PACKET_BYTES => {
+                    return Err(format!("paquet AVI de {} octets", packet.data.len()));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- Démultiplexeur MKV (F.2c, processus d'analyse) ------------------------------------------------
@@ -567,7 +622,56 @@ fn prefs_seeds() -> Vec<Vec<u8>> {
         window: Some(WindowPlacement { x: -20, y: 40, width: 1280, height: 720 }),
         ..Preferences::default()
     };
-    [Preferences::default(), custom].iter().map(|p| prefs::render(p).into_bytes()).collect()
+    // Style des sous-titres et langue préférée (v3, ST.12) : tous les champs réglés.
+    let styled = Preferences {
+        subtitle: prefs::SubtitleStyle {
+            size: 75,
+            color: prefs::SubtitleTextColor::Yellow,
+            fill: prefs::SubtitleFill::Opaque,
+            back: prefs::SubtitleBackColor::Navy,
+            position: prefs::SubtitlePosition::Top,
+            margin: 12,
+            respect_file_style: true,
+        },
+        subtitle_language: Some(prefs::SubtitleLanguage::Japanese),
+        ..Preferences::default()
+    };
+    let mut seeds: Vec<Vec<u8>> =
+        [Preferences::default(), custom, styled].iter().map(|p| prefs::render(p).into_bytes()).collect();
+    // Fichiers v2 et hostiles : migration, valeurs hors bornes, couleur invalide, langue mal formée ou démesurée.
+    seeds.push(
+        b"version = 2
+theme = \"light\"
+volume = 40
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_size = 9999
+subtitle_color = #GGGGGG
+subtitle_margin = -3
+"
+        .to_vec(),
+    );
+    seeds.push(
+        b"version = 3
+subtitle_language = \"FR\"
+subtitle_position = \"middle\"
+subtitle_respect_file_style = 7
+"
+        .to_vec(),
+    );
+    let mut long_language = b"version = 3
+subtitle_language = \""
+        .to_vec();
+    long_language.extend(std::iter::repeat_n(b'a', 4_000));
+    long_language.extend_from_slice(
+        b"\"
+",
+    );
+    seeds.push(long_language);
+    seeds
 }
 
 pub fn prefs_check(bytes: &[u8]) -> Result<(), String> {
@@ -618,6 +722,7 @@ mod tests {
             assert_eq!(probe_check(input), Ok(()));
             assert_eq!(demux_mov_check(input), Ok(()));
             assert_eq!(demux_mkv_check(input), Ok(()));
+            assert_eq!(demux_avi_check(input), Ok(()));
             assert_eq!(decode_mp3_check(input), Ok(()));
             assert_eq!(decode_ac3_check(input), Ok(()));
             assert_eq!(ipc_check(input), Ok(()));
@@ -639,15 +744,15 @@ mod tests {
         for expected in ["srt", "webvtt", "ass", "tx3g", "pgs", "vobsub"] {
             assert!(names.contains(&expected), "cible sous-titre manquante : {expected}");
         }
-        let srt = ALL.iter().find(|t| t.name == "srt").expect("cible srt presente");
-        assert!(!srt.skeleton);
-        let webvtt = ALL.iter().find(|t| t.name == "webvtt").expect("cible webvtt presente");
-        assert!(!webvtt.skeleton);
-        let webvtt_seeds = (webvtt.seeds)();
-        assert_eq!(webvtt_seeds.len(), 6);
-        for seed in &webvtt_seeds {
-            assert!(!seed.is_empty());
-            assert_eq!((webvtt.check)(seed), Ok(()));
+        for active in ["srt", "webvtt", "pgs", "vobsub"] {
+            let target = ALL.iter().find(|t| t.name == active).expect("cible active presente");
+            assert!(!target.skeleton, "{active} ne doit pas etre marquee squelette");
+            let seeds = (target.seeds)();
+            assert!(seeds.len() >= 6, "{active} doit exposer au moins 6 graines");
+            for (idx, seed) in seeds.iter().enumerate() {
+                assert!(!seed.is_empty(), "{active} : graine #{idx} vide");
+                assert_eq!((target.check)(seed), Ok(()), "{active} : graine #{idx} en echec");
+            }
         }
         let ass = ALL.iter().find(|t| t.name == "ass").expect("cible ass presente");
         assert!(!ass.skeleton);
@@ -657,12 +762,15 @@ mod tests {
             assert!(!seed.is_empty());
             assert_eq!((ass.check)(seed), Ok(()));
         }
-        for skeleton in ["tx3g", "pgs", "vobsub"] {
-            let target = ALL.iter().find(|t| t.name == skeleton).expect("cible presente");
-            assert!(target.skeleton, "{skeleton} doit etre marquee squelette");
-            assert_eq!((target.seeds)(), vec![Vec::<u8>::new()]);
-            assert_eq!((target.check)(&[]), Ok(()));
+        let tx3g = ALL.iter().find(|t| t.name == "tx3g").expect("cible tx3g presente");
+        assert!(!tx3g.skeleton);
+        let tx3g_seeds = (tx3g.seeds)();
+        assert!(tx3g_seeds.len() >= 6, "tx3g doit avoir au moins 6 graines");
+        assert!(tx3g_seeds.iter().all(|seed| !seed.is_empty()), "tx3g ne doit pas avoir de graine vide");
+        for seed in &tx3g_seeds {
+            assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
+        assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
 
     #[test]

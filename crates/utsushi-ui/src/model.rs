@@ -142,6 +142,14 @@ pub enum Effect {
     OpenContextMenu,
     /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
     NextAudioTrack,
+    /// Passer à la piste de sous-titres suivante, en cycle (lot ST.11) : le programme connaît les pistes et répond par un
+    /// retour à l'écran.
+    NextSubtitleTrack,
+    /// Ouvrir le sélecteur de fichier de sous-titres (lot T.2b).
+    OpenSubtitleDialog,
+    /// Afficher la piste de sous-titres intégrée d'identifiant `track_id` (lot ST.10) : produit par le menu et le raccourci
+    /// de piste (ST.11) ; refusé avec un avis si la piste est illisible, la précédente reste alors active.
+    SelectSubtitleTrack(u32),
     /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
     SetShortcutsOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
@@ -718,6 +726,8 @@ impl Model {
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
             ActionId::NextAudioTrack => self.on_video(Effect::NextAudioTrack),
+            ActionId::NextSubtitleTrack => self.on_video(Effect::NextSubtitleTrack),
+            ActionId::OpenSubtitles => self.on_video(Effect::OpenSubtitleDialog),
             ActionId::ToggleMinimal => {
                 // On y entre sur une vidéo, hors panneau ; on en sort toujours (l'erreur n'est jamais cachée).
                 if self.minimal {

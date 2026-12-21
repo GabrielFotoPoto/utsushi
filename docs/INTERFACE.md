@@ -30,11 +30,12 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `next-file`, `previous-file`, `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `step-frame` (2.9), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), plus `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `next-file`, `previous-file`, `next-chapter`, `previous-chapter` (chapitres, #76), `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `step-frame` (2.9), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), `open-folder`, `toggle-playlist`, `toggle-playlist-shuffle`, `close-playlist`, `playlist-up`, `playlist-down`, `playlist-first`, `playlist-last`, `playlist-play` (liste de lecture, S.7 vidéo), `context-menu` (lot M.0), `next-audio-track` (lot M.1), `open-subtitles` (lot T.2b), `shortcuts`, `close-shortcuts` (raccourcis clavier, lot T1), `properties`, `close-properties` (Propriétés, lot T2). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
 
 | Entrée | Action | Contexte |
 |---|---|---|
 | Ctrl+O | ouvrir | toujours |
+| Ctrl+P | ouvre la fenêtre Propriétés du fichier (`properties`, lot T2) | toujours |
 | Ctrl+Maj+O | ouvrir un dossier comme liste de lecture (S.7 vidéo) ; active d'office « Fin : Fichier suivant » | toujours |
 | Ctrl+Maj+P | ouvrir ou replier le panneau de liste de lecture (focus sur l'épisode en cours) | toujours |
 | Ctrl+Maj+S | activer ou désactiver le mode aléatoire de la liste de lecture (`toggle-playlist-shuffle`, permutation sans remise, sans couper la lecture, OSD 1,5 s) | toujours |
@@ -51,6 +52,8 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Début, Fin | début, fin | toujours |
 | F11, Alt+Entrée, double clic | plein écran | toujours |
 | Ctrl+PageSuivante, Ctrl+PagePrécédente | fichier suivant, précédent du dossier (ordre naturel, sans boucle ; au bout de la liste rien ne se passe) | toujours |
+| PageSuivante, Alt+Droite | chapitre suivant : saute au début du chapitre suivant (rien au dernier chapitre ou sans chapitre) | toujours |
+| PagePrécédente, Alt+Gauche | chapitre précédent, ou début du chapitre courant s'il est commencé depuis plus de 3 s (rien avant le premier chapitre) | toujours |
 | Ctrl+E | ouvrir l'emplacement : l'Explorateur montre le fichier sélectionné | toujours |
 | Ctrl+W | fermer le fichier sans quitter le lecteur | toujours |
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
@@ -76,8 +79,12 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
 | Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
+| Ctrl+Maj+N | piste de sous-titres suivante, en cycle (lot ST.11) : Désactivés, pistes activables, piste externe ; retour à l'écran « Sous-titres : ... » ; « Aucun sous-titre dans ce fichier » s'il n'y en a pas ; sans effet sans vidéo | toujours |
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
-| Échap | quitte la vue minimale | vue minimale (après le panneau, l'erreur et le plein écran) |
+| F1, Maj+? | affiche ou referme l'écran « Raccourcis clavier » (`shortcuts`, la lecture continue) | toujours |
+| Échap, F1 | ferme l'écran « Raccourcis clavier » | écran des raccourcis ouvert |
+| Échap | ferme la fenêtre Propriétés | fenêtre Propriétés ouverte |
+| Échap | quitte la vue minimale | vue minimale (quand aucun autre écran prioritaire n'est ouvert) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
 
 Ces quatre actions agissent sur le fichier affiché (champ `file` d'`App`, qui survit à la fin du flux) et ne font rien sans vidéo ou sous un panneau. Une erreur de dossier illisible ou d'emplacement impossible s'affiche **par-dessus** la vidéo ouverte (`Model::report`) : lecture en pause, Échap revient à la vidéo. Vérification manuelle de l'Explorateur (elle ouvre une fenêtre) : `cargo test -p utsushi-app --lib -- --ignored explorer_shows`, puis lire `FocusedItem` de la fenêtre par `Shell.Application`.
@@ -125,6 +132,42 @@ Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième li
 - **Fenêtre** : `crates/utsushi-ui/ui/menu.slint` et `crates/utsushi-app/src/menu_window.rs`. Le menu est une fenêtre possédée par le lecteur (voie A, `docs/SUPERPOSITION.md`) : la vidéo est une fenêtre fille au-dessus de la scène Slint, un menu dessiné dans la fenêtre du lecteur passerait derrière. Elle est créée sans activation par la fabrique commune, posée et montrée par Win32, puis prend le premier plan pour recevoir le clavier. Elle se pose au pointeur (bascule de l'autre côté si elle déborde) ou au centre de la zone vidéo ou de l'accueil (touche), toujours dans la zone de travail de l'écran. Cibles de `control-height` (44 px, 56 px en contraste élevé), couleurs du thème.
 - **Fermeture** : Échap, un choix, un clic ailleurs ou la perte du premier plan, un déplacement ou un redimensionnement du lecteur. Le clic gauche qui ferme le menu (au plus 400 ms après la perte du premier plan) ne déclenche ni pause ni plein écran.
 - Le clic droit est lu sur la fenêtre système (`WindowEvent::MouseInput`) et résolu par la table (`RightClick`) : il agit sur tout écran, sans la règle C40 des autres gestes.
+
+## Sous-titres externes (lot T.2b)
+
+« Ouvrir un fichier de sous-titres... » (action `open-subtitles`, sans touche propre : elle se choisit dans le menu contextuel, Menu ou Maj+F10, flèches, Entrée) ouvre un sélecteur de fichier (`dialog::pick_subtitle_file`). Chaîne : `subtitles::open_subtitle_file` (local, ordinaire, 8 Mio au plus, UNC refusé) puis `subtitles::analyse_file` sur un fil de travail (jamais celui de l'interface) : le fils `utsushi-analyze-child --subtitles` (confiné, `utsushi_analyze::serve_subtitles`) reçoit la poignée en lecture seule dans `Open`, lit au plus 8 Mio, analyse et renvoie `SubtitleCues` ; le principal revalide (`utsushi_ipc::subtitle::revalidate_cues`), joint les lignes (`subtitles::timed_text`) et `utsushi_ui::subtitles::SubtitleTrack::text_at(position)` rend le texte de la cue courante (début inclus, fin exclue ; toutes les cues actives, 16 au plus). Le texte s'affiche dans `OsdWindow` (propriété `subtitle`), la même fenêtre de superposition que les retours à l'écran, cachée seulement quand ni sous-titre ni retour n'est à montrer.
+
+- **Erreurs** : `SubtitleError` (illisible, réseau, trop grand, invalide, interrompu) devient un avis traduit (`ErrorKind::Subtitles*`), sans chemin ni texte du fichier ; la lecture continue. Le fils tué ou bloqué est tranché par le chien de garde (délai de la sonde, 10 s, pour toute l'analyse).
+- **Rien n'est gardé** : un seul fichier externe à la fois, oublié à l'ouverture ou à la fermeture d'un fichier vidéo ; aucun chemin, texte ou choix n'est écrit sur le disque.
+- **Hors lot** : style réglable (T.3), pistes intégrées (T.4), autres formats, touche de piste suivante.
+
+## Section Sous-titres du menu (lot ST.11)
+
+Sur une vidéo, une dernière ligne « Sous-titres > » (après « Audio ») ouvre un sous-menu ; Droite ou Entrée l'ouvre, Gauche ou Échap revient d'un niveau. Lignes, dans l'ordre :
+
+1. **Désactivés** : cochée quand rien ne s'affiche (c'est l'état à l'ouverture d'un fichier). Entrée dessus ne montre plus aucun sous-titre.
+2. **Une ligne par piste du fichier** (`SubtitleTracks::menu_entries`) : « langue - titre » en texte brut assaini et tronqué à 40 caractères (`display_label`), cochée si elle s'affiche, pastilles « Défaut », « Forcés », « SDH » (informations du conteneur, elles n'activent rien) et « Langue préférée ». Entrée sur une piste lisible ferme le menu et la choisit (`MenuStep::SelectSubtitleTrack`, même chemin que `Effect::SelectSubtitleTrack`).
+3. **La piste externe** choisie (« nom du fichier (externe) »), cochée quand elle s'affiche ; Entrée la montre ou la cache. Un seul fichier externe à la fois ; il remplace la piste du fichier vidéo et disparaît avec la vidéo.
+4. **Ouvrir un fichier de sous-titres...** : ferme le menu et ouvre le sélecteur (action `open-subtitles`, sans touche). Il n'y a plus de ligne d'ouverture au premier niveau ni de section sans vidéo (maquette 8.1b).
+
+Une piste **illisible** (format inconnu, sans identifiant), **refusée par le fils** ou **en images** (PGS, VobSub : dessin au lot ST.14) est barrée, atteignable au clavier, Entrée ne fait rien ; sa raison est écrite sous la ligne (« format non pris en charge », « piste non désignable », « refusée à l'ouverture », « sous-titre en images : pas encore pris en charge »).
+
+**Langue préférée** (réglage ST.12) : elle **propose seulement**. Les pistes de cette langue passent en tête (ordre du fichier gardé dans chaque groupe) avec la pastille « Langue préférée » ; aucune n'est cochée ni activée. Garde de source : `subtitle_menu` et `open_context_menu` n'appellent ni `select_subtitle_track` ni `set_subtitles_enabled`.
+
+**Piste suivante** (`next-subtitle-track`, « Piste de sous-titres suivante ») : cycle Désactivés, pistes activables dans l'ordre du fichier, piste externe, Désactivés ; les pistes barrées sont sautées (`SubtitleTracks::next_choice`). Retour à l'écran « Sous-titres : fra - ... » une fois la piste chargée, « Sous-titres : désactivés », ou « Aucun sous-titre dans ce fichier » quand il n'y a rien à proposer. Touche **Ctrl+Maj+N** (Ctrl+Maj+S reste l'ordre aléatoire de la liste de lecture, Ctrl+Maj+T le temps restant). Le décalage (Alt+Haut, Alt+Bas) est le lot ST.13.
+
+**Panneau des préférences, section Sous-titres** : quand la piste active a une langue de la liste fermée (fra, eng, jpn, deu, spa, ita), le bouton « Utiliser X par défaut » l'enregistre comme langue préférée (inactif si c'est déjà elle), avec « La piste active est X. » et le rappel que choisir une piste dans le menu n'enregistre rien. Une langue inconnue ou hors liste : pas de bouton.
+
+## Sous-titres intégrés (lot ST.10)
+
+La sonde donne la liste des pistes de sous-titres (`piste_soustitres::SubtitleTracks::from_probe`) : intitulé assaini et tronqué, codec, marques « défaut », « forcés » et « SDH ». **Aucune n'est activée à l'ouverture**, même forcée et par défaut (décision du 19/12) ; c'est l'utilisateur qui choisit, par `Effect::SelectSubtitleTrack(track_id)` (produit par le menu, voir « Section Sous-titres » ci-dessous).
+
+- **Règle « lisible »** : un codec de sous-titres connu (SRT, ASS, WebVTT, tx3g, PGS, VobSub) et un identifiant de conteneur. Sinon la piste porte sa raison (`SubtitleReason`) et `check` la refuse : avis « Piste de sous-titres non prise en charge », la piste précédente reste affichée.
+- **Ouverture** : fichier vidéo ouvert en lecture seule par le principal, poignée transmise au fils confiné par `OpenSubtitles` (jamais un chemin) ; travail sur un fil de travail, annulable (`subtitle_cancel`).
+- **Refus du fils** : `UnsupportedSubtitle` (conteneur pas encore lu, ST.7 et ST.8) ou piste abîmée : la piste est marquée refusée pour ce fichier (`mark_refused`), un avis, la précédente reste.
+- **Vie des pistes** : liste et piste active remises à zéro à l'ouverture d'un autre fichier, à sa fermeture et à une erreur fatale ; le fils en cours est alors arrêté (10.4).
+- **Plafond mémoire** : le fils de sous-titres tourne sous un Job Object à 256 Mio (`utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES`, mesuré : 81 Mio de pic pour 49 000 cues, 34 Mio pour un `.sup` proche du budget PGS).
+- **Horloge** : le texte de la cue courante ne dépend que de la position (`SubtitleTrack::text_at`) ; l'affichage des pistes **images** (fenêtres de 30 s) viendra avec leur dessin (ST.14).
 
 ## Souris (C40)
 

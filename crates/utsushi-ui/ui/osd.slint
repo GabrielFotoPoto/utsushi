@@ -7,6 +7,7 @@
 // du retour (`Texts.osd`) : le programme ne donne jamais de texte, donc rien n'est interprete (menace du lot).
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
+import { SubtitleColors, SubtitleStyleView } from "subtitle_style.slint";
 
 export component OsdWindow inherits Window {
     no-frame: true;
@@ -20,6 +21,10 @@ export component OsdWindow inherits Window {
     in property <int> requested;
     in property <int> amount: 0;
     in property <string> detail;
+    // Texte brut du sous-titre courant (lot T.2b) ; vide : aucun sous-titre. Jamais interprete : ni balisage ni style du fichier.
+    in property <string> subtitle;
+    // Style du sous-titre texte (lot ST.12) : taille, couleurs, fond, position et marge choisis par l'utilisateur.
+    in property <SubtitleStyleView> subtitle-style: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6 };
 
     // Valeurs de la maquette : 12 px des bords de l'image, au plus 62 % de sa largeur, police 26 px pour un theme de
     // 16 px (donc plus grande avec le theme a contraste eleve).
@@ -30,8 +35,37 @@ export component OsdWindow inherits Window {
     property <float> max-width-ratio: 0.62;
     property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested)
         : root.kind == "audio-track" ? Texts.audio-track(root.detail, root.amount, root.requested)
+        : root.kind == "subtitle-track" ? Texts.subtitle-track(root.detail)
         : root.kind == "chapter" ? Texts.chapter(root.amount, root.requested, root.detail)
         : Texts.osd(root.kind, root.amount);
+
+    // Sous-titre : taille proportionnelle a la hauteur de l'image (elle suit le redimensionnement et le plein ecran),
+    // couleurs, fond, position et marge du style de l'utilisateur (lot ST.12). Le contraste est controle contre le pire
+    // fond possible a la saisie du style, pas ici.
+    if root.subtitle != "" : Rectangle {
+        width: min(subtitle-label.preferred-width + 2 * root.pad-x, root.width * 0.8);
+        height: subtitle-label.preferred-height + 2 * root.pad-y;
+        x: (root.width - self.width) / 2;
+        y: root.subtitle-style.position == 0
+            ? root.height * root.subtitle-style.margin / 100
+            : root.height - self.height - root.height * root.subtitle-style.margin / 100;
+        background: SubtitleColors.back(root.subtitle-style.back).with-alpha(SubtitleColors.alpha(root.subtitle-style.fill));
+        border-radius: Theme.radius;
+        accessible-role: none;
+
+        subtitle-label := Text {
+            x: root.pad-x;
+            y: root.pad-y;
+            width: parent.width - 2 * root.pad-x;
+            text: root.subtitle;
+            color: SubtitleColors.text(root.subtitle-style.color);
+            font-size: root.height * root.subtitle-style.size / 1000;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
 
     if root.text != "" : Rectangle {
         x: root.margin;

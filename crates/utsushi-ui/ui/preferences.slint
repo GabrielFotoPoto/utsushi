@@ -6,6 +6,7 @@
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Button, FocusRing } from "controles.slint";
+import { SubtitleColors, SubtitleStyleView } from "subtitle_style.slint";
 
 // Un dossier exclu : son chemin (montre a l'utilisateur lui-meme) et un bouton pour le retirer de la liste.
 component ExcludedFolder inherits Rectangle {
@@ -58,13 +59,18 @@ export component Scroller inherits Flickable {
 component Choice inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    // Inactif (grise, hors de l'ordre de tabulation) et pastille de couleur facultative (sous-titres, lot ST.12).
+    in property <bool> enabled: true;
+    in property <color> swatch: transparent;
     callback chosen();
     callback focused(length, length);
     out property <bool> has-focus: fs.has-focus;
     public function take-focus() { fs.focus(); }
     height: Theme.control-height;
 
+    opacity: root.enabled ? 1.0 : 0.45;
     fs := FocusScope {
+        enabled: root.enabled;
         accessible-role: radio-button;
         accessible-label: root.text;
         accessible-checked: root.selected;
@@ -95,6 +101,15 @@ component Choice inherits Rectangle {
                 background: Theme.accent;
             }
         }
+        if root.swatch.alpha != 0 : Rectangle {
+            width: 20px;
+            height: 20px;
+            y: (root.height - 20px) / 2;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: root.swatch;
+        }
         Text {
             text: root.text;
             color: Theme.text;
@@ -103,8 +118,95 @@ component Choice inherits Rectangle {
             accessible-role: none;
         }
     }
-    TouchArea { clicked => { root.chosen(); } }
+    TouchArea { enabled: root.enabled; clicked => { root.chosen(); } }
     FocusRing { shown: fs.has-focus; }
+}
+
+// Reglage numerique (lot ST.12) : deux boutons, atteignables par Tab et actives par Espace ou Entree comme tout bouton
+// (les fleches restent a la table d'actions : elles cherchent dans la video).
+component Stepper inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <string> less-label;
+    in property <string> more-label;
+    in property <bool> enabled: true;
+    callback step(int);
+    callback focused(length, length);
+    height: Theme.control-height;
+    HorizontalLayout {
+        spacing: Theme.spacing;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Button {
+            text: Texts.stepper-minus;
+            label: root.less-label;
+            enabled: root.enabled;
+            clicked => { root.step(-1); }
+            // Au Tab, le defilement du panneau suit le bouton (comme les autres controles).
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
+        }
+        Text {
+            text: root.value-text;
+            color: Theme.text;
+            font-size: Theme.font-size;
+            min-width: 64px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+        }
+        Button {
+            text: Texts.stepper-plus;
+            label: root.more-label;
+            enabled: root.enabled;
+            clicked => { root.step(1); }
+            // Au Tab, le defilement du panneau suit le bouton (comme les autres controles).
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
+        }
+    }
+}
+
+// Apercu du style des sous-titres (lot ST.12) : une image claire a gauche et sombre a droite, le texte a cheval sur les
+// deux (le pire cas), avec la meme geometrie que le sous-titre reel : taille proportionnelle a la hauteur, marge, position.
+component StylePreview inherits Rectangle {
+    in property <SubtitleStyleView> style;
+    in property <string> sample;
+    height: 200px;
+    clip: true;
+    border-width: 2px;
+    border-color: Theme.border;
+    accessible-role: none;
+    HorizontalLayout {
+        Rectangle { background: #f4f4f4; }
+        Rectangle { background: #05070a; }
+    }
+    Rectangle {
+        width: min(preview-label.preferred-width + 16px, root.width * 0.9);
+        height: preview-label.preferred-height + 6px;
+        x: (root.width - self.width) / 2;
+        y: root.style.position == 0
+            ? root.height * root.style.margin / 100
+            : root.height - self.height - root.height * root.style.margin / 100;
+        background: SubtitleColors.back(root.style.back).with-alpha(SubtitleColors.alpha(root.style.fill));
+        border-radius: 3px;
+        preview-label := Text {
+            x: 8px;
+            y: 3px;
+            width: parent.width - 16px;
+            text: root.sample;
+            color: SubtitleColors.text(root.style.color);
+            font-size: root.height * root.style.size / 1000;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
 }
 
 // Case a cocher : Espace ou Entree la bascule.
@@ -201,6 +303,22 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> always-on-top;
     in property <bool> start-fullscreen;
     in property <bool> magnetic-edges;
+    // Style des sous-titres texte et langue preferee (lot ST.12) ; `subtitle-image-track` : la piste active est une image
+    // (taille, couleurs et fond ne s'appliquent pas ; position et marge, si).
+    in property <SubtitleStyleView> subtitle;
+    in property <bool> subtitle-image-track: false;
+    // Langue de la piste de sous-titres active, en rang de la liste fermee (0 : aucune piste, langue inconnue ou hors liste ;
+    // 1 francais, 2 anglais, 3 japonais, 4 allemand, 5 espagnol, 6 italien) : sert au bouton « Utiliser X par defaut ».
+    in property <int> subtitle-active-language: 0;
+    // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
+    pure function language-name(index: int) -> string {
+        index == 1 ? Texts.language-french
+        : index == 2 ? Texts.language-english
+        : index == 3 ? Texts.sub-language-japanese
+        : index == 4 ? Texts.sub-language-german
+        : index == 5 ? Texts.sub-language-spanish
+        : Texts.sub-language-italian
+    }
     // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
@@ -212,7 +330,8 @@ export component PreferencesPanel inherits Rectangle {
     in-out property <bool> asking-erase: false;
 
     // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private", "always-on-top",
-    // "start-fullscreen", "magnetic-edges") et valeur (0 ou 1 pour les cases).
+    // "start-fullscreen", "magnetic-edges", puis pour les sous-titres "sub-size", "sub-color", "sub-fill", "sub-back",
+    // "sub-position", "sub-margin", "sub-respect", "sub-language", "sub-reset") et valeur (0 ou 1 pour les cases).
     callback set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -244,6 +363,7 @@ export component PreferencesPanel inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: Theme.spacing;
+                    alignment: start;
                     Group {
                         title: Texts.pref-language;
                         HorizontalLayout {
@@ -520,6 +640,268 @@ export component PreferencesPanel inherits Rectangle {
                     }
                 }
             }
+                Group {
+                    title: Texts.pref-subtitles;
+                    HorizontalLayout {
+                        spacing: Theme.spacing * 1.5;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.spacing / 2;
+                            alignment: start;
+                        StylePreview {
+                            style: root.subtitle;
+                            sample: Texts.sub-preview-sample;
+                        }
+                        Hint { text: Texts.sub-preview-hint; }
+                        Text {
+                            text: root.subtitle.readable ? Texts.sub-contrast(root.subtitle.contrast-white, root.subtitle.contrast-black) : Texts.sub-contrast-low;
+                            color: root.subtitle.readable ? Theme.text-muted : Theme.error;
+                            font-size: Theme.font-size;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        if root.subtitle-image-track : Rectangle {
+                            border-width: 2px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius;
+                            background: Theme.surface;
+                            // Hauteur donnee par le texte (retour a la ligne compris) : rien n'est coupe en fenetre etroite.
+                            VerticalLayout {
+                                padding: Theme.spacing;
+                                Text {
+                                    text: Texts.sub-image-note;
+                                    color: Theme.text;
+                                    font-size: Theme.font-size;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                            }
+                        }
+                        Stepper {
+                            label: Texts.sub-size;
+                            less-label: Texts.sub-size-less;
+                            more-label: Texts.sub-size-more;
+                            value-text: Texts.sub-percent(root.subtitle.size);
+                            enabled: !root.subtitle-image-track;
+                            step(direction) => { root.set("sub-size", Math.min(100, Math.max(30, root.subtitle.size + 5 * direction))); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: Texts.sub-size-hint; }
+                        Text { text: Texts.sub-position; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-position-top;
+                                selected: root.subtitle.position == 0;
+                                chosen => { root.set("sub-position", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-position-bottom;
+                                selected: root.subtitle.position == 1;
+                                chosen => { root.set("sub-position", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Stepper {
+                            label: Texts.sub-margin;
+                            less-label: Texts.sub-margin-less;
+                            more-label: Texts.sub-margin-more;
+                            value-text: Texts.sub-whole-percent(root.subtitle.margin);
+                            step(direction) => { root.set("sub-margin", Math.min(30, Math.max(0, root.subtitle.margin + direction))); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Toggle {
+                            text: Texts.sub-respect;
+                            checked: root.subtitle.respect;
+                            toggled => { root.set("sub-respect", root.subtitle.respect ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: Texts.sub-respect-hint; }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: Texts.sub-reset;
+                                clicked => { root.set("sub-reset", 0); }
+                            }
+                        }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.spacing / 2;
+                            alignment: start;
+                        Text { text: Texts.sub-text-color; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-color-white;
+                                swatch: SubtitleColors.text(0);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.color == 0;
+                                chosen => { root.set("sub-color", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-color-yellow;
+                                swatch: SubtitleColors.text(1);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.color == 1;
+                                chosen => { root.set("sub-color", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-color-cyan;
+                                swatch: SubtitleColors.text(2);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.color == 2;
+                                chosen => { root.set("sub-color", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-color-green;
+                                swatch: SubtitleColors.text(3);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.color == 3;
+                                chosen => { root.set("sub-color", 3); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Text { text: Texts.sub-fill; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-fill-none;
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.fill == 0;
+                                chosen => { root.set("sub-fill", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-fill-translucent;
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.fill == 1;
+                                chosen => { root.set("sub-fill", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-fill-opaque;
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.fill == 2;
+                                chosen => { root.set("sub-fill", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Text { text: Texts.sub-back-color; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-back-black;
+                                swatch: SubtitleColors.back(0);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.back == 0;
+                                chosen => { root.set("sub-back", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-back-navy;
+                                swatch: SubtitleColors.back(1);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.back == 1;
+                                chosen => { root.set("sub-back", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-back-maroon;
+                                swatch: SubtitleColors.back(2);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.back == 2;
+                                chosen => { root.set("sub-back", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-back-white;
+                                swatch: SubtitleColors.back(3);
+                                enabled: !root.subtitle-image-track;
+                                selected: root.subtitle.back == 3;
+                                chosen => { root.set("sub-back", 3); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Text { text: Texts.sub-language; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-language-none;
+                                selected: root.subtitle.language == 0;
+                                chosen => { root.set("sub-language", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.language-french;
+                                selected: root.subtitle.language == 1;
+                                chosen => { root.set("sub-language", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.language-english;
+                                selected: root.subtitle.language == 2;
+                                chosen => { root.set("sub-language", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.sub-language-japanese;
+                                selected: root.subtitle.language == 3;
+                                chosen => { root.set("sub-language", 3); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-language-german;
+                                selected: root.subtitle.language == 4;
+                                chosen => { root.set("sub-language", 4); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-language-spanish;
+                                selected: root.subtitle.language == 5;
+                                chosen => { root.set("sub-language", 5); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.sub-language-italian;
+                                selected: root.subtitle.language == 6;
+                                chosen => { root.set("sub-language", 6); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Hint { text: Texts.sub-language-hint; }
+                        // La piste active a une langue de la liste : un bouton explicite l'enregistre comme langue preferee.
+                        // Choisir une piste dans le menu n'ecrit jamais rien ; seul ce bouton, ou la liste, le fait.
+                        if root.subtitle-active-language > 0 : VerticalLayout {
+                            spacing: Theme.spacing;
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: Texts.sub-language-use(language-name(root.subtitle-active-language));
+                                    enabled: root.subtitle.language != root.subtitle-active-language;
+                                    clicked => { root.set("sub-language", root.subtitle-active-language); }
+                                    changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                                }
+                            }
+                            Hint { text: Texts.sub-language-active(language-name(root.subtitle-active-language)); }
+                            Hint { text: Texts.sub-language-use-hint; }
+                        }
+                        }
+                    }
+                }
             HorizontalLayout {
                 alignment: start;
                 Button {

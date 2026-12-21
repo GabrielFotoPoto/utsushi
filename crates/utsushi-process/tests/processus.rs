@@ -280,20 +280,65 @@ fn a_child_of_another_protocol_version_is_stopped_and_reported_as_incompatible()
     expect_message(&mut healthy, Kind::Hello);
 }
 
-// C44 (ancien fils) : un fils d'une version antérieure peut quitter après lecture du Hello v3 sans rien écrire
-// sur sa sortie ; le principal voit une fin de flux en attente de Hello et doit remonter une incompatibilité.
+// C44 (ancien fils) : un fils qui quitte après lecture du Hello sans rien écrire :
+// - code 1 (indice historique d'un ancien fils décodeur) -> incompatible ;
+// - code 3 (refus de confinement ou tube hérité invalide) -> Exited(3), arrêt inattendu.
 #[test]
 fn a_child_that_exits_without_replying_to_hello_is_reported_as_incompatible() {
-    for (peer, role_arg) in [(Peer::Analyze, "analyze"), (Peer::Decode, "decode")] {
-        let mut child = spawn("exit-on-hello", &["--role", role_arg], peer, Timeouts::default());
-        let pid = child.pid();
-        let (_, failure) = collect_until_failed(&mut child, long_wait());
-        assert!(failure.is_incompatible(), "{peer:?} : {failure:?} devrait être incompatible");
-        assert!(failure.user_message().contains("incompatible"), "{}", failure.user_message());
-        assert!(process_gone(pid), "le fils {peer:?} est encore vivant");
-    }
+    // Code 1 (decode) : reste classé incompatible (C44).
+    let mut decode_child = spawn("exit-on-hello", &["--role", "decode"], Peer::Decode, Timeouts::default());
+    let decode_pid = decode_child.pid();
+    let (_, decode_failure) = collect_until_failed(&mut decode_child, long_wait());
+    assert!(decode_failure.is_incompatible(), "Peer::Decode : {decode_failure:?} devrait être incompatible");
+    assert!(decode_failure.user_message().contains("incompatible"), "{}", decode_failure.user_message());
+    assert!(process_gone(decode_pid), "le fils Peer::Decode est encore vivant");
+
+    // Code 3 (analyze) : ne doit plus être classé incompatible -> Exited(3) et message d'arrêt inattendu.
+    let mut analyze_child = spawn("exit-on-hello", &["--role", "analyze"], Peer::Analyze, Timeouts::default());
+    let analyze_pid = analyze_child.pid();
+    let (_, analyze_failure) = collect_until_failed(&mut analyze_child, long_wait());
+    assert_eq!(analyze_failure, Failure::Exited(3), "Peer::Analyze code 3 doit rendre Exited(3)");
+    assert!(!analyze_failure.is_incompatible(), "Peer::Analyze code 3 ne doit pas être classé incompatible");
+    assert!(analyze_failure.user_message().contains("inattendue"), "{}", analyze_failure.user_message());
+    assert!(process_gone(analyze_pid), "le fils Peer::Analyze est encore vivant");
+
     let mut healthy = spawn("idle", &[], Peer::Decode, Timeouts::default());
     expect_message(&mut healthy, Kind::Hello);
+}
+
+// GIVEN un fils qui quitte avant Hello avec le code 4 (echec de confinement/durcissement) ou 0 (cause indeterminee)
+// WHEN le principal lit ses evenements par l'API publique (Child::next_event)
+// THEN il recoit Failure::Exited(code) (jamais IncompatibleHandshake) et le processus est effectivement arrete.
+#[test]
+fn a_child_exiting_with_ambiguous_code_before_hello_is_reported_as_exited() {
+    for (code, peer) in [(4u32, Peer::Audio), (4, Peer::Analyze), (0, Peer::Decode)] {
+        let code_arg = code.to_string();
+        let mut child = spawn("exit-before-hello", &["--exit-code", &code_arg], peer, Timeouts::default());
+        let pid = child.pid();
+        let (_, failure) = collect_until_failed(&mut child, long_wait());
+        assert_eq!(failure, Failure::Exited(code), "{peer:?} code {code} ne doit pas etre classe incompatible");
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"), "{}", failure.user_message());
+        assert!(!child.is_running());
+        assert!(child.wait_exited(Duration::from_secs(2)), "le fils {peer:?} code {code} doit etre arrete");
+        assert!(process_gone(pid), "le fils {peer:?} code {code} est encore vivant");
+    }
+}
+
+// GIVEN un fils encore vivant qui ferme sa sortie standard avant Hello sans quitter
+// WHEN le principal lit ses evenements par l'API publique (Child::next_event)
+// THEN il recoit Failure::Lost (jamais IncompatibleHandshake) et le processus fils est effectivement tue.
+#[test]
+fn a_live_child_closing_stdout_before_hello_is_reported_as_lost_and_killed() {
+    let mut child = spawn("close-stdout-before-hello", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    let (_, failure) = collect_until_failed(&mut child, long_wait());
+    assert_eq!(failure, Failure::Lost, "un fils vivant qui ferme son tube avant Hello doit rendre Lost");
+    assert!(!failure.is_incompatible());
+    assert!(failure.user_message().contains("inattendue"), "{}", failure.user_message());
+    assert!(!child.is_running());
+    assert!(child.wait_exited(Duration::from_secs(2)), "le processus fils vivant doit etre tue");
+    assert!(process_gone(pid), "le processus fils vivant n'a pas ete effectivement arrete");
 }
 
 // C46. GIVEN un `Seek` avant l'`Open`, avant l'annonce du pool ou sous une époque non croissante WHEN le principal
@@ -850,4 +895,55 @@ fn a_silent_image_window_is_killed_after_the_window_delay() {
     let (_, failure) = collect_until_failed(&mut child, long_wait());
     assert_eq!(failure, Failure::SubtitleWindowTimeout);
     assert!(process_gone(pid));
+}
+
+// ---------------------------------------------------------------------------------------------
+// T2 - Supervision des fils : cause annoncee conservee et horodatage de reception
+// ---------------------------------------------------------------------------------------------
+
+// GIVEN un fils qui annonce `Error { CorruptMedia }` puis s'arrete avant que l'appelant lise `next_event`
+// WHEN l'appelant envoie des commandes jusqu'a la deconnexion du tube d'ecriture
+// THEN `send` retourne `SendError::Dead(Failure::Reported(ErrorCode::CorruptMedia))` (cause conservee).
+#[test]
+fn given_child_reported_error_before_next_event_when_send_hits_disconnected_outbox_then_reported_cause_is_preserved() {
+    let mut child = spawn("report-error-after-pool", &[], Peer::Decode, Timeouts::default());
+    let pid = child.pid();
+    expect_message(&mut child, Kind::Hello);
+    child.open(&File::open(std::env::current_exe().unwrap()).unwrap(), 1, 0).expect("open");
+    expect_message(&mut child, Kind::PoolInit);
+    assert!(child.wait_exited(Duration::from_secs(5)), "le fils doit s'arreter apres son message d'erreur");
+
+    // Sans appeler `next_event`, on envoie sur le tube jusqu'a ce que `write_loop` coupe `outbox`.
+    let mut dead_failure = None;
+    for _ in 0..64 {
+        match child.send(Message::Stats { epoch: 1 }) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(SendError::Dead(failure)) => {
+                dead_failure = Some(failure);
+                break;
+            }
+            Err(other) => panic!("SendError::Dead attendu, recu {other:?}"),
+        }
+    }
+    assert_eq!(
+        dead_failure,
+        Some(Failure::Reported(ErrorCode::CorruptMedia)),
+        "la cause annoncee par le fils doit primer sur Exited/Lost"
+    );
+    assert!(process_gone(pid));
+}
+
+// GIVEN un fils lance avec un delai de poignee de main court (200 ms) qui repond `Hello` a l'heure
+// WHEN l'appelant dort 350 ms (au-dela de l'echeance) avant d'appeler `next_event`
+// THEN le fils reste vivant et le `Hello` deja recu est delivre.
+#[test]
+fn given_child_replies_hello_on_time_when_caller_is_late_then_child_stays_alive_and_delivers_hello() {
+    let mut child = spawn("idle", &[], Peer::Decode, short(60_000, 2_000, 200));
+    std::thread::sleep(Duration::from_millis(350));
+    match child.next_event(Duration::from_secs(1)) {
+        Some(Event::Message(Message::Hello { role: Role::Decode })) => {}
+        other => panic!("Hello attendu malgre le retard de l'appelant, recu {other:?}"),
+    }
+    assert!(child.is_running(), "le fils a repondu a l'heure et doit rester vivant");
+    child.stop();
 }

@@ -28,7 +28,9 @@ use utsushi_ipc::packet::{
 };
 use utsushi_ipc::{Container, ErrorCode, IpcError, Kind, Message, Role, decode_frame, read_message, write_message};
 
+use crate::demux::avi::AviDemuxer;
 use crate::demux::mkv::MkvDemuxer;
+use crate::demux::{self, VideoTrackConfig};
 use crate::{MovDemuxer, ProbeError, ServeError, probe, reply};
 
 /// Fenêtre de contre-pression du mode démultiplexage continu, toujours bornée par le contrat v1.
@@ -62,6 +64,7 @@ impl DemuxStreamConfig {
 enum ActiveDemuxer<R> {
     Mov(MovDemuxer<R>),
     Mkv(MkvDemuxer<R>),
+    Avi(AviDemuxer<R>),
 }
 
 impl<R: Read + Seek> ActiveDemuxer<R> {
@@ -69,6 +72,9 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
         reader.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
         match container {
             Container::Mov => MovDemuxer::open(reader).map(Self::Mov).map_err(|e| e.code()),
+            // Lus par Media Foundation sous Windows : seul le décodeur macOS demande ces deux conteneurs par paquets.
+            Container::Mp4 => MovDemuxer::open_mp4(reader).map(Self::Mov).map_err(|e| e.code()),
+            Container::Avi => AviDemuxer::open(reader).map(Self::Avi).map_err(|e| e.code()),
             Container::Mkv => MkvDemuxer::open(reader).map(Self::Mkv).map_err(|e| e.code()),
             _ => Err(ErrorCode::UnsupportedFormat),
         }
@@ -77,20 +83,8 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
     fn stream_init(&self, epoch: u32) -> Result<StreamInit, ErrorCode> {
         let init = match self {
             Self::Mov(demux) => demux.track().to_stream_init(epoch),
-            Self::Mkv(demux) => {
-                let cfg = demux.video_config();
-                StreamInit {
-                    epoch,
-                    codec: cfg.codec,
-                    width: cfg.width,
-                    height: cfg.height,
-                    matrix: cfg.matrix,
-                    full_range: cfg.full_range,
-                    sar: cfg.sar,
-                    rotation: cfg.rotation,
-                    codec_private: cfg.codec_private.clone(),
-                }
-            }
+            Self::Mkv(demux) => init_of(demux.video_config(), epoch),
+            Self::Avi(demux) => init_of(demux.video_config(), epoch),
         };
         PacketMessage::StreamInit(init.clone()).validate().map_err(|_| ErrorCode::CorruptMedia)?;
         Ok(init)
@@ -103,18 +97,8 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
                 Ok(None) => Ok(None),
                 Err(err) => Err(err.code()),
             },
-            Self::Mkv(demux) => match demux.next_packet() {
-                Ok(Some(pkt)) => Ok(Some(VideoPacket {
-                    epoch,
-                    pts_us: pkt.pts_us,
-                    dts_us: pkt.dts_us,
-                    is_keyframe: pkt.is_keyframe,
-                    discontinuity: pkt.discontinuity,
-                    data: pkt.data,
-                })),
-                Ok(None) => Ok(None),
-                Err(err) => Err(err.code()),
-            },
+            Self::Mkv(demux) => packet_of(demux.next_packet(), epoch),
+            Self::Avi(demux) => packet_of(demux.next_packet(), epoch),
         }
     }
 
@@ -122,8 +106,38 @@ impl<R: Read + Seek> ActiveDemuxer<R> {
         match self {
             Self::Mov(demux) => demux.seek(target_us).map_err(|e| e.code()),
             Self::Mkv(demux) => demux.seek(target_us).map_err(|e| e.code()),
+            Self::Avi(demux) => demux.seek(target_us).map_err(|e| e.code()),
         }
     }
+}
+
+fn init_of(config: &VideoTrackConfig, epoch: u32) -> StreamInit {
+    StreamInit {
+        epoch,
+        codec: config.codec,
+        width: config.width,
+        height: config.height,
+        matrix: config.matrix,
+        full_range: config.full_range,
+        sar: config.sar,
+        rotation: config.rotation,
+        codec_private: config.codec_private.clone(),
+    }
+}
+
+fn packet_of(
+    packet: Result<Option<demux::DemuxPacket>, demux::DemuxError>,
+    epoch: u32,
+) -> Result<Option<VideoPacket>, ErrorCode> {
+    let packet = packet.map_err(|error| error.code())?;
+    Ok(packet.map(|packet| VideoPacket {
+        epoch,
+        pts_us: packet.pts_us,
+        dts_us: packet.dts_us,
+        is_keyframe: packet.is_keyframe,
+        discontinuity: packet.discontinuity,
+        data: packet.data,
+    }))
 }
 
 /// Délai borné pour laisser le thread d'écriture purger `Cancel` ou `Error` quand le lecteur est actif,

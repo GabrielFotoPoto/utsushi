@@ -269,9 +269,8 @@ fn packet_channel_refuses_wrong_appcontainer_profile() {
     assert!(!child.matches_profile(&AppContainerProfile::DECODE).expect("does not match decode"));
 
     match child.next_event(WAIT) {
-        Some(Event::Failed(utsushi_process::Failure::IncompatibleHandshake(Some(3))))
-        | Some(Event::Failed(utsushi_process::Failure::Exited(3))) => {}
-        other => panic!("bloquant 1 : refus code 3 attendu sous profil utsushi.analyze, recu {other:?}"),
+        Some(Event::Failed(utsushi_process::Failure::Exited(3))) => {}
+        other => panic!("bloquant 1 : refus Exited(3) attendu sous profil utsushi.analyze, recu {other:?}"),
     }
     child.stop();
 }

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use utsushi_app::engine::{Command, Engine, EngineConfig, Event};
 use utsushi_media::Runtime;
 use utsushi_media::synth::{Matrix, Spec, VideoCodec, generate};
-use utsushi_process::{AppContainerProfile, Timeouts, ensure_appcontainer_profile, profile_ac_dir};
+use utsushi_process::{
+    AppContainerProfile, Timeouts, ensure_appcontainer_profile, is_exe_readable_by_appcontainer, profile_ac_dir,
+};
 use utsushi_render::ColorSetting;
 
 /// Attente maximale d'un événement dans les tests.
@@ -50,6 +52,29 @@ pub fn child_exe(name: &str) -> PathBuf {
     }
     assert!(path.exists(), "{} introuvable : lancer `cargo build --workspace` d'abord", path.display());
     path
+}
+
+/// Garde-fou en lecture seule pour les tests de bout en bout qui lancent `utsushi.exe` depuis `target\<profil>` :
+/// echoue tot et clairement si les fils ne portent pas l'ACE `*S-1-15-2-1:(RX)` (sinon les fils tombent en
+/// `SandboxFolderUnreadable` et les tests qui verifient l'absence de fichier passent en silence).
+pub fn assert_children_readable_by_appcontainer() {
+    for (name, profile) in [
+        ("utsushi-decode", AppContainerProfile::DECODE),
+        ("utsushi-analyze-child", AppContainerProfile::ANALYZE),
+        ("utsushi-audio", AppContainerProfile::AUDIO),
+    ] {
+        let exe = child_exe(name);
+        let readable = is_exe_readable_by_appcontainer(&exe, &profile)
+            .unwrap_or_else(|e| panic!("controle ACL AppContainer impossible sur {}: {e}", exe.display()));
+        assert!(
+            readable,
+            "SandboxFolderUnreadable : {} n'est pas lisible par AppContainer ({}). \
+             Poser l'ACE RX *S-1-15-2-1 sur target\\debug et target\\release (ne jamais toucher a target\\tmp) : \
+             icacls target\\debug /grant *S-1-15-2-1:(OI)(CI)RX",
+            exe.display(),
+            profile.name()
+        );
+    }
 }
 
 const SYNTH_CHILD_OUT_ENV: &str = "UTSUSHI_TEST_SYNTH_OUT";

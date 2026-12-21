@@ -27,6 +27,8 @@ mod avi;
 #[cfg(feature = "corpus")]
 pub mod corpus;
 #[cfg(feature = "corpus")]
+pub mod corpus_avi;
+#[cfg(feature = "corpus")]
 pub mod corpus_mkv;
 #[cfg(feature = "corpus")]
 pub mod corpus_mov;
@@ -34,12 +36,14 @@ pub mod corpus_mov;
 pub mod corpus_subtitles;
 pub mod demux;
 pub mod demux_mov;
+pub mod demux_mov_text;
 pub mod demux_stream;
 mod error;
 mod isobmff;
 pub mod limits;
 mod probe;
 mod serve;
+mod serve_subtitles;
 pub mod subtitles;
 
 pub use demux_mov::{DemuxError, DemuxPacket, DemuxTrackInfo, MovDemuxer};
@@ -47,4 +51,5 @@ pub use demux_stream::{DemuxStreamConfig, serve_demux_stdio, serve_demux_stream}
 pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};
+pub use serve_subtitles::{serve_subtitles, serve_subtitles_session, serve_subtitles_tracks};
 pub use subtitles::srt::{Cue, CueLine, CueSpan, SrtError, parse_srt};

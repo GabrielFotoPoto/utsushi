@@ -1,0 +1,34 @@
+// Style des sous-titres texte (lot ST.12) : la structure que le programme remplit d'apres les preferences, et les
+// couleurs des quatre choix de texte et de fond. Valeurs numeriques : couleur du texte 0 blanc, 1 jaune, 2 cyan, 3 vert
+// clair ; fond 0 aucun, 1 semi-transparent, 2 opaque ; couleur du fond 0 noir, 1 bleu nuit, 2 rouge sombre, 3 blanc ;
+// position 0 haut, 1 bas ; langue 0 aucune puis fra, eng, jpn, deu, spa, ita. Les couleurs sont celles de
+// `SubtitleTextColor::rgb` et `SubtitleBackColor::rgb` (utsushi-store) : un test compare les deux.
+export struct SubtitleStyleView {
+    // Taille en dixiemes de pour cent de la hauteur de l'image, marge en pour cent.
+    size: int,
+    color: int,
+    fill: int,
+    back: int,
+    position: int,
+    margin: int,
+    respect: bool,
+    language: int,
+    // Contraste texte / fond en dixiemes, contre le pire fond possible (image toute blanche, toute noire).
+    contrast-white: int,
+    contrast-black: int,
+    readable: bool,
+}
+
+export global SubtitleColors {
+    public pure function text(index: int) -> color {
+        return index == 1 ? #ffe14d : index == 2 ? #7fe3ff : index == 3 ? #9dff9d : #ffffff;
+    }
+
+    public pure function back(index: int) -> color {
+        return index == 1 ? #1a2a44 : index == 2 ? #3a1010 : index == 3 ? #ffffff : #000000;
+    }
+
+    public pure function alpha(fill: int) -> float {
+        return fill == 0 ? 0.0 : fill == 1 ? 0.6 : 1.0;
+    }
+}

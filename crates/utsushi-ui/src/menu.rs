@@ -3,7 +3,9 @@
 //! Les entrées d'action appellent des actions existantes de la table (`Model::perform` reste le seul chemin
 //! d'exécution) ; les touches affichées sont lues dans la table, jamais écrites ici. La section « Audio » (M.2) est un
 //! sous-menu : une ligne par piste audio du fichier, la piste jouée cochée, les pistes illisibles barrées, atteignables
-//! au clavier mais non activables, avec leur raison.
+//! au clavier mais non activables, avec leur raison. La section « Sous-titres » (ST.11) suit le même modèle : « Désactivés »,
+//! une ligne par piste intégrée (marques « Défaut », « Forcés », « SDH », « Langue préférée »), la piste externe chargée et
+//! « Ouvrir un fichier de sous-titres... ». Le menu ne fait que proposer : il n'active jamais une piste de lui-même.
 
 use crate::actions::{ActionId, ActionTable};
 use crate::playlist::PlaylistState;
@@ -95,6 +97,79 @@ impl std::fmt::Debug for AudioMenuEntry {
     }
 }
 
+/// Pourquoi une piste de sous-titres intégrée n'est pas activable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleMenuReason {
+    /// Format inconnu ou qui n'est pas un format de sous-titres.
+    Codec,
+    /// Piste sans identifiant de conteneur : on ne peut pas la désigner.
+    Unknown,
+    /// Le fils de sous-titres l'a refusée à l'ouverture.
+    Refused,
+    /// Sous-titre en images (PGS, VobSub) : le dessin viendra avec un lot ultérieur (ST.14).
+    Image,
+}
+
+impl SubtitleMenuReason {
+    /// Identifiant stable, traduit par `Texts.menu-subtitle-note` (`ui/texts.slint`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codec => "codec",
+            Self::Unknown => "unknown",
+            Self::Refused => "refused",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Une piste de sous-titres intégrée telle que le menu la reçoit. L'intitulé est un texte brut du fichier : le menu
+/// l'assainit et le tronque (`display_label`), il ne fait confiance à personne en amont.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubtitleTrackMenuEntry {
+    /// Identifiant de piste du conteneur ; `None` : non désignable.
+    pub track_id: Option<u32>,
+    pub label: String,
+    /// La piste qui s'affiche en ce moment.
+    pub active: bool,
+    /// `Some` : la piste n'est pas activable.
+    pub reason: Option<SubtitleMenuReason>,
+    /// Nom du format (SRT, ASS, PGS...), vide si inconnu.
+    pub codec: String,
+    pub default: bool,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    /// Sa langue est la langue préférée de l'utilisateur : elle est proposée en tête, jamais activée.
+    pub preferred: bool,
+}
+
+impl std::fmt::Debug for SubtitleTrackMenuEntry {
+    /// Sans l'intitulé, venu du fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitleTrackMenuEntry")
+            .field("track_id", &self.track_id)
+            .field("label_bytes", &self.label.len())
+            .field("active", &self.active)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Le contenu du sous-menu « Sous-titres » : les pistes intégrées et la piste externe chargée (fichier choisi, non mémorisé).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubtitleMenu {
+    pub tracks: Vec<SubtitleTrackMenuEntry>,
+    pub external: Option<SubtitleMenuEntry>,
+}
+
+/// Les marques d'une piste, montrées en pastilles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Badges {
+    pub default: bool,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub preferred: bool,
+}
+
 /// Ce qu'une ligne déclenche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuTarget {
@@ -103,6 +178,28 @@ pub enum MenuTarget {
     AudioSubmenu,
     /// Une piste audio, par son identifiant de conteneur.
     AudioTrack(u32),
+    /// La ligne « Sous-titres » : ouvre le sous-menu (ST.11).
+    SubtitleSubmenu,
+    /// « Désactivés » : plus aucun sous-titre à l'écran.
+    SubtitleOff,
+    /// Une piste de sous-titres intégrée, par son identifiant de conteneur.
+    SubtitleEmbedded(u32),
+    /// La piste de sous-titres externe chargée (lot T.2b) : la choisir la montre ou la cache.
+    SubtitleTrack,
+}
+
+/// La piste de sous-titres externe telle que le menu la reçoit : son nom d'affichage (sans chemin) et si elle est affichée.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubtitleMenuEntry {
+    pub label: String,
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for SubtitleMenuEntry {
+    /// Sans le nom, venu d'un fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SubtitleMenuEntry(enabled: {})", self.enabled)
+    }
 }
 
 /// Une ligne du menu.
@@ -121,6 +218,10 @@ pub struct MenuItem {
     pub reason: Option<AudioReason>,
     /// Détail de la raison (nom du codec).
     pub detail: String,
+    /// Raison d'une piste de sous-titres non activable.
+    pub subtitle_reason: Option<SubtitleMenuReason>,
+    /// Pastilles d'une piste de sous-titres.
+    pub badges: Badges,
 }
 
 impl std::fmt::Debug for MenuItem {
@@ -146,6 +247,22 @@ impl MenuItem {
             unavailable,
             reason: None,
             detail: String::new(),
+            subtitle_reason: None,
+            badges: Badges::default(),
+        }
+    }
+
+    fn row(target: MenuTarget, label: String, checked: bool, unavailable: bool) -> Self {
+        Self {
+            target,
+            label,
+            shortcut: String::new(),
+            checked,
+            unavailable,
+            reason: None,
+            detail: String::new(),
+            subtitle_reason: None,
+            badges: Badges::default(),
         }
     }
 
@@ -155,6 +272,10 @@ impl MenuItem {
             MenuTarget::Action(action) => action.name(),
             MenuTarget::AudioSubmenu => "audio-submenu",
             MenuTarget::AudioTrack(_) => "audio-track",
+            MenuTarget::SubtitleSubmenu => "subtitles-submenu",
+            MenuTarget::SubtitleOff => "subtitles-off",
+            MenuTarget::SubtitleEmbedded(_) => "subtitles-embedded",
+            MenuTarget::SubtitleTrack => "subtitles-track",
         }
     }
 }
@@ -186,6 +307,12 @@ pub enum MenuStep {
     Perform(ActionId),
     /// Fermer le menu et passer à cette piste audio (identifiant de conteneur).
     SelectAudioTrack(u32),
+    /// Fermer le menu et montrer ou cacher la piste de sous-titres externe.
+    ToggleSubtitles,
+    /// Fermer le menu et afficher cette piste de sous-titres intégrée (identifiant de conteneur).
+    SelectSubtitleTrack(u32),
+    /// Fermer le menu et ne plus afficher aucun sous-titre.
+    DisableSubtitles,
     /// Fermer le menu sans rien faire.
     Close,
 }
@@ -195,16 +322,20 @@ pub enum MenuStep {
 pub enum MenuLevel {
     Main,
     Audio,
+    Subtitles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenu {
     main: Vec<MenuItem>,
     audio: Vec<MenuItem>,
+    subtitles: Vec<MenuItem>,
     level: MenuLevel,
     selected: usize,
     /// Ligne sélectionnée du premier niveau, rendue au retour du sous-menu.
     main_selected: usize,
+    /// Touche de « Sous-titres » (piste suivante), lue dans la table à l'ouverture.
+    table_shortcut: String,
 }
 
 impl ContextMenu {
@@ -229,31 +360,76 @@ impl ContextMenu {
             })
             .collect();
         if !audio.is_empty() {
-            main.push(MenuItem {
-                target: MenuTarget::AudioSubmenu,
-                label: String::new(),
-                shortcut: shortcut_of(ActionId::NextAudioTrack),
-                checked: false,
-                unavailable: false,
-                reason: None,
-                detail: String::new(),
-            });
+            let mut row = MenuItem::row(MenuTarget::AudioSubmenu, String::new(), false, false);
+            row.shortcut = shortcut_of(ActionId::NextAudioTrack);
+            main.push(row);
         }
         let audio = audio.into_iter().map(Self::audio_item).collect();
-        ContextMenu { main, audio, level: MenuLevel::Main, selected: 0, main_selected: 0 }
+        ContextMenu {
+            main,
+            audio,
+            subtitles: Vec::new(),
+            level: MenuLevel::Main,
+            selected: 0,
+            main_selected: 0,
+            table_shortcut: shortcut_of(ActionId::NextSubtitleTrack),
+        }
+    }
+
+    /// Ajoute la section « Sous-titres » (ST.11) : `None` quand il n'y a pas de vidéo (pas de section, comme « Audio » sans
+    /// piste). Le sous-menu propose toujours « Désactivés » (cochée quand rien ne s'affiche) et « Ouvrir un fichier de
+    /// sous-titres... ». Les pistes de la langue préférée passent en tête (ordre du fichier gardé dans chaque groupe), sans
+    /// jamais être cochées d'office.
+    pub fn with_subtitles(mut self, menu: Option<SubtitleMenu>) -> ContextMenu {
+        let Some(menu) = menu else { return self };
+        let mut rows = Vec::new();
+        let mut tracks = menu.tracks;
+        tracks.sort_by_key(|track| !track.preferred);
+        let nothing_shown =
+            !tracks.iter().any(|track| track.active) && !menu.external.as_ref().is_some_and(|e| e.enabled);
+        rows.push(MenuItem::row(MenuTarget::SubtitleOff, String::new(), nothing_shown, false));
+        rows.extend(tracks.into_iter().map(Self::subtitle_item));
+        if let Some(entry) = menu.external {
+            rows.push(MenuItem::row(MenuTarget::SubtitleTrack, display_label(&entry.label), entry.enabled, false));
+        }
+        rows.push(MenuItem::action(ActionId::OpenSubtitles, String::new(), false, false));
+        let mut root = MenuItem::row(MenuTarget::SubtitleSubmenu, String::new(), false, false);
+        root.shortcut = self.table_shortcut.clone();
+        self.main.push(root);
+        self.subtitles = rows;
+        self
+    }
+
+    fn subtitle_item(entry: SubtitleTrackMenuEntry) -> MenuItem {
+        let reason = entry.reason.or(entry.track_id.is_none().then_some(SubtitleMenuReason::Unknown));
+        let mut item = MenuItem::row(
+            MenuTarget::SubtitleEmbedded(entry.track_id.unwrap_or(0)),
+            display_label(&entry.label),
+            entry.active,
+            reason.is_some(),
+        );
+        item.subtitle_reason = reason;
+        item.detail = entry.codec;
+        item.badges = Badges {
+            default: entry.default,
+            forced: entry.forced,
+            hearing_impaired: entry.hearing_impaired,
+            preferred: entry.preferred,
+        };
+        item
     }
 
     fn audio_item(entry: AudioMenuEntry) -> MenuItem {
         let reason = entry.reason.or(entry.track_id.is_none().then_some(AudioReason::Unknown));
-        MenuItem {
-            target: MenuTarget::AudioTrack(entry.track_id.unwrap_or(0)),
-            label: display_label(&entry.label),
-            shortcut: String::new(),
-            checked: entry.active,
-            unavailable: reason.is_some(),
-            reason,
-            detail: entry.codec,
-        }
+        let mut item = MenuItem::row(
+            MenuTarget::AudioTrack(entry.track_id.unwrap_or(0)),
+            display_label(&entry.label),
+            entry.active,
+            reason.is_some(),
+        );
+        item.reason = reason;
+        item.detail = entry.codec;
+        item
     }
 
     /// Les lignes du niveau affiché.
@@ -261,6 +437,7 @@ impl ContextMenu {
         match self.level {
             MenuLevel::Main => &self.main,
             MenuLevel::Audio => &self.audio,
+            MenuLevel::Subtitles => &self.subtitles,
         }
     }
 
@@ -285,10 +462,11 @@ impl ContextMenu {
         self.on_key(MenuPress::Activate)
     }
 
-    fn open_audio_level(&mut self) -> MenuStep {
+    /// Ouvre un sous-menu : la ligne cochée (piste jouée ou affichée) est sélectionnée, sinon la première.
+    fn open_level(&mut self, level: MenuLevel) -> MenuStep {
         self.main_selected = self.selected;
-        self.level = MenuLevel::Audio;
-        self.selected = self.audio.iter().position(|item| item.checked).unwrap_or(0);
+        self.level = level;
+        self.selected = self.items().iter().position(|item| item.checked).unwrap_or(0);
         MenuStep::Reshape
     }
 
@@ -300,7 +478,11 @@ impl ContextMenu {
 
     pub fn on_key(&mut self, key: MenuPress) -> MenuStep {
         let last = self.items().len() - 1;
-        let on_audio_row = matches!(self.items()[self.selected].target, MenuTarget::AudioSubmenu);
+        let submenu = match self.items()[self.selected].target {
+            MenuTarget::AudioSubmenu => Some(MenuLevel::Audio),
+            MenuTarget::SubtitleSubmenu => Some(MenuLevel::Subtitles),
+            _ => None,
+        };
         let target = match key {
             MenuPress::Up => {
                 if self.selected == 0 {
@@ -319,28 +501,39 @@ impl ContextMenu {
             MenuPress::First => 0,
             MenuPress::Last => last,
             MenuPress::Right => {
-                return if on_audio_row && self.level == MenuLevel::Main {
-                    self.open_audio_level()
-                } else {
-                    MenuStep::Stay
+                return match submenu {
+                    Some(level) if self.level == MenuLevel::Main => self.open_level(level),
+                    _ => MenuStep::Stay,
                 };
             }
             MenuPress::Left => {
-                return if self.level == MenuLevel::Audio { self.back_to_main() } else { MenuStep::Stay };
+                return if self.level == MenuLevel::Main { MenuStep::Stay } else { self.back_to_main() };
             }
             MenuPress::Activate => {
                 let item = &self.items()[self.selected];
                 return match item.target {
-                    MenuTarget::AudioSubmenu => self.open_audio_level(),
-                    MenuTarget::Action(_) | MenuTarget::AudioTrack(_) if item.unavailable => MenuStep::Stay,
+                    MenuTarget::AudioSubmenu => self.open_level(MenuLevel::Audio),
+                    MenuTarget::SubtitleSubmenu => self.open_level(MenuLevel::Subtitles),
+                    MenuTarget::Action(_) | MenuTarget::AudioTrack(_) | MenuTarget::SubtitleEmbedded(_)
+                        if item.unavailable =>
+                    {
+                        MenuStep::Stay
+                    }
+                    MenuTarget::SubtitleTrack => MenuStep::ToggleSubtitles,
                     MenuTarget::Action(action) => MenuStep::Perform(action),
-                    // La piste jouée : rien à demander.
-                    MenuTarget::AudioTrack(_) if item.checked => MenuStep::Close,
+                    // La piste jouée ou affichée : rien à demander.
+                    MenuTarget::AudioTrack(_) | MenuTarget::SubtitleEmbedded(_) | MenuTarget::SubtitleOff
+                        if item.checked =>
+                    {
+                        MenuStep::Close
+                    }
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
+                    MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
+                    MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,
                 };
             }
             MenuPress::Close => {
-                return if self.level == MenuLevel::Audio { self.back_to_main() } else { MenuStep::Close };
+                return if self.level == MenuLevel::Main { MenuStep::Close } else { self.back_to_main() };
             }
             MenuPress::Other => return MenuStep::Stay,
         };

@@ -108,15 +108,20 @@ pub fn is_confined(pid: libc::pid_t) -> Option<bool> {
     }
 }
 
-/// Le profil de `pid` refuse-t-il la recherche du service Mach `name` ? (filtre `SANDBOX_FILTER_GLOBAL_NAME`,
-/// sans journalisation du refus).
-fn denies_service(pid: libc::pid_t, name: &str) -> Option<bool> {
-    const GLOBAL_NAME: c_int = 2;
+/// Le systeme refuse-t-il l'operation `op` a `pid` ? Avec un filtre : nom global Mach (2) ou chemin (1).
+/// `None` si la reponse n'est pas un oui ou un non.
+fn denies(pid: libc::pid_t, op: &str, filter: Option<(c_int, &str)>) -> Option<bool> {
     const NO_REPORT: c_int = 0x4000_0000;
-    let op = CString::new("mach-lookup").unwrap();
-    let name = CString::new(name).unwrap();
-    // SAFETY : chaines C valides pendant l'appel ; argument variadique conforme au filtre.
-    match unsafe { sandbox_check(pid, op.as_ptr(), GLOBAL_NAME | NO_REPORT, name.as_ptr()) } {
+    let op = CString::new(op).ok()?;
+    // SAFETY : chaines C valides pendant l'appel ; argument variadique conforme au type de filtre.
+    let rc = match filter {
+        Some((kind, value)) => {
+            let value = CString::new(value).ok()?;
+            unsafe { sandbox_check(pid, op.as_ptr(), kind | NO_REPORT, value.as_ptr()) }
+        }
+        None => unsafe { sandbox_check(pid, op.as_ptr(), NO_REPORT) },
+    };
+    match rc {
         1 => Some(true),
         0 => Some(false),
         _ => None,
@@ -125,15 +130,39 @@ fn denies_service(pid: libc::pid_t, name: &str) -> Option<bool> {
 
 const VIDEO_SERVICE: &str = "com.apple.coremedia.videodecoder";
 const AUDIO_SERVICE: &str = "com.apple.audio.AudioComponentRegistrar";
+const FILTER_PATH: c_int = 1;
+/// Operation, filtre eventuel (type, valeur), refus attendu.
+type Check<'a> = (&'a str, Option<(c_int, &'a str)>, bool);
+const FILTER_GLOBAL_NAME: c_int = 2;
 
-/// Signature du profil du role : les services media qu'il permet et ceux qu'il refuse.
+/// Signature du profil du role, demandee au systeme operation par operation : chaque regle du role est permise,
+/// les regles des autres roles et des operations interdites a tous sont refusees. Les regles IOKit et
+/// `process-exec` ne sont pas interrogeables par ce moyen ; le profil complet n'est donc pas prouve, seulement
+/// ces operations.
 fn signature_matches(pid: libc::pid_t, role: Role) -> bool {
-    let (video, audio) = (denies_service(pid, VIDEO_SERVICE), denies_service(pid, AUDIO_SERVICE));
-    match role {
-        Role::Analyze => video == Some(true) && audio == Some(true),
-        Role::Decode => video == Some(false) && audio == Some(true),
-        Role::Audio => video == Some(true) && audio == Some(false),
-    }
+    let video_plugin = "/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle";
+    let component = "/System/Library/Components/AudioCodecs.component";
+    let exe = crate::os::exe();
+    let exe_dir = std::path::Path::new(&exe).parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let decode = role == Role::Decode;
+    let audio = role == Role::Audio;
+    let expected: [Check; 8] = [
+        ("mach-lookup", Some((FILTER_GLOBAL_NAME, VIDEO_SERVICE)), !decode),
+        ("mach-lookup", Some((FILTER_GLOBAL_NAME, AUDIO_SERVICE)), !audio),
+        ("file-read-data", Some((FILTER_PATH, video_plugin)), !decode),
+        ("file-read-metadata", Some((FILTER_PATH, &exe_dir)), !decode),
+        ("file-read-data", Some((FILTER_PATH, component)), !audio),
+        ("process-fork", None, true),
+        ("network-outbound", None, true),
+        ("file-write-data", Some((FILTER_PATH, "/private/tmp/utsushi-m1-signature")), true),
+    ];
+    expected.iter().all(|(op, filter, denied)| {
+        let got = denies(pid, op, *filter);
+        if std::env::var_os("M1_DEBUG_SIGNATURE").is_some() && got != Some(*denied) {
+            eprintln!("signature {role:?} : {op} {filter:?} -> {got:?}, attendu refus={denied}");
+        }
+        got == Some(*denied)
+    })
 }
 
 /// Resultat de la preuve du confinement d'un fils.

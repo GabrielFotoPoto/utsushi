@@ -979,3 +979,201 @@ msgstr "Order: Shuffle"
 
 msgid "Ordre : Séquentiel"
 msgstr "Order: Sequential"
+
+msgid "Sous-titres illisibles"
+msgstr "Subtitles unreadable"
+
+msgid "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+msgstr "The subtitle file could not be read. Check that it still exists and that you are allowed to read it."
+
+msgid "Sous-titres sur le réseau refusés"
+msgstr "Subtitles on the network refused"
+
+msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+msgstr "For security, Utsushi does not open subtitle files on the network. Copy the file to a local disk."
+
+msgid "Fichier de sous-titres trop grand"
+msgstr "Subtitle file too large"
+
+msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+msgstr "This file exceeds the supported limits (size or number of subtitles). Choose a smaller one."
+
+msgid "Fichier de sous-titres invalide"
+msgstr "Invalid subtitle file"
+
+msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+msgstr "This is not a readable SRT subtitle file. Other formats will come in a later version."
+
+msgid "Sous-titres indisponibles"
+msgstr "Subtitles unavailable"
+
+msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+msgstr "Reading the subtitle file stopped unexpectedly. The video keeps playing without subtitles."
+
+msgid "Ouvrir un fichier de sous-titres..."
+msgstr "Open a subtitle file..."
+
+msgid "ouvrez d'abord une vidéo"
+msgstr "open a video first"
+
+msgid "externe"
+msgstr "external"
+
+msgid "Sous-titres SRT (*.srt)"
+msgstr "SRT subtitles (*.srt)"
+
+msgid "Ouvrir un fichier de sous-titres"
+msgstr "Open a subtitle file"
+
+
+msgid "Aperçu sur une image claire (à gauche) et sombre (à droite)."
+msgstr "Preview on a light image (left) and a dark one (right)."
+
+msgid "Marge"
+msgstr "Margin"
+
+msgid "Couleur du texte"
+msgstr "Text color"
+
+msgid "Fond"
+msgstr "Background"
+
+msgid "Couleur du fond"
+msgstr "Background color"
+
+msgid "Position"
+msgstr "Position"
+
+msgid "Respecter le style du fichier"
+msgstr "Follow the file's own style"
+
+msgid "Désactivé par défaut. Activé, seuls les couleurs, le gras, l'italique et l'alignement du fichier (sous-titres ASS) sont repris."
+msgstr "Off by default. When on, only the colors, bold, italic and alignment of the file (ASS subtitles) are used."
+
+msgid "En pourcentage de la hauteur de l'image : le texte suit la fenêtre et le plein écran."
+msgstr "As a percentage of the picture height: the text follows the window and full screen."
+
+msgid "Ne s'applique pas aux sous-titres en image."
+msgstr "Does not apply to picture subtitles."
+
+msgid "Réinitialiser le style"
+msgstr "Reset the style"
+
+msgid "Blanc"
+msgstr "White"
+
+msgid "Jaune"
+msgstr "Yellow"
+
+msgid "Cyan"
+msgstr "Cyan"
+
+msgid "Vert clair"
+msgstr "Light green"
+
+msgid "Aucun"
+msgstr "None"
+
+msgid "Semi-transparent"
+msgstr "Semi-transparent"
+
+msgid "Opaque"
+msgstr "Opaque"
+
+msgid "Noir"
+msgstr "Black"
+
+msgid "Bleu nuit"
+msgstr "Navy"
+
+msgid "Rouge sombre"
+msgstr "Dark red"
+
+msgid "Haut"
+msgstr "Top"
+
+msgid "Bas"
+msgstr "Bottom"
+
+msgid "Langue préférée des sous-titres"
+msgstr "Preferred subtitle language"
+
+msgid "Aucune préférence"
+msgstr "No preference"
+
+msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
+msgstr "When a file has a track in this language, it is offered at the top of the Subtitles menu. It is never shown automatically."
+
+msgid "{} %"
+msgstr "{}%"
+
+msgid "{},{} %"
+msgstr "{}.{}%"
+
+msgid "Contraste sur fond blanc : {},{} pour 1 ; sur fond noir : {},{} pour 1."
+msgstr "Contrast on a white background: {}.{} to 1; on black: {}.{} to 1."
+
+msgid "Contraste insuffisant (moins de 4,5 pour 1) : choisissez un fond plus opaque ou une autre couleur."
+msgstr "Not enough contrast (less than 4.5 to 1): choose a more opaque background or another color."
+
+msgid "Bonjour, ceci est un aperçu de vos sous-titres."
+msgstr "Hello, this is a preview of your subtitles."
+
+msgid "Réduire la taille"
+msgstr "Decrease the size"
+
+msgid "Agrandir la taille"
+msgstr "Increase the size"
+
+msgid "Réduire la marge"
+msgstr "Decrease the margin"
+
+msgid "Augmenter la marge"
+msgstr "Increase the margin"
+msgid "Piste de sous-titres non prise en charge"
+msgstr "Subtitle track not supported"
+
+msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+msgstr "This version of Utsushi cannot read this subtitle track yet. The video keeps playing, with the previous subtitle track if there was one."
+
+msgid "Sous-titres : désactivés"
+msgstr "Subtitles: off"
+
+msgid "Aucun sous-titre dans ce fichier"
+msgstr "No subtitles in this file"
+
+msgid "Sous-titres : {}"
+msgstr "Subtitles: {}"
+
+msgid "Piste de sous-titres suivante"
+msgstr "Next subtitle track"
+
+msgid "Désactivés"
+msgstr "Off"
+
+msgid "Défaut"
+msgstr "Default"
+
+msgid "Forcés"
+msgstr "Forced"
+
+msgid "SDH"
+msgstr "SDH"
+
+msgid "Langue préférée"
+msgstr "Preferred language"
+
+msgid "sous-titre en images : pas encore pris en charge"
+msgstr "image subtitles: not supported yet"
+
+msgid "refusée à l'ouverture"
+msgstr "refused when opened"
+
+msgid "Utiliser {} par défaut"
+msgstr "Use {} by default"
+
+msgid "La piste active est {}."
+msgstr "The active track is {}."
+
+msgid "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
+msgstr "Choosing another track in the menu saves nothing: only this button, or the list above, writes the language."
