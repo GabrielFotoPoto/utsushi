@@ -205,4 +205,15 @@ fn given_mpeg4_raw_branch_some_zero_when_read_with_scratch_then_nominal_and_boun
         read_packet_message_with_scratch_budget(&mut Cursor::new(too_small_data_len), &mut scratch, budget, Some(0)),
         Err(PacketError::TrailingBytes(PacketKind::VideoPacket))
     );
+
+    // 5. data_len superieur au budget restant (`remaining_bytes`) -> QueueLimitExceeded avant allocation.
+    let over_budget = raw_video_frame(1 + 25 + 16, 16, &[0xAA; 16]);
+    let small_budget = || (MAX_PACKET_QUEUE_ITEMS, 8usize);
+    assert_eq!(
+        read_packet_message_with_scratch_budget(&mut Cursor::new(over_budget), &mut scratch, small_budget, Some(0)),
+        Err(PacketError::QueueLimitExceeded {
+            queued_packets: MAX_PACKET_QUEUE_ITEMS,
+            queued_bytes: MAX_PACKET_QUEUE_BYTES.saturating_add(16),
+        })
+    );
 }
