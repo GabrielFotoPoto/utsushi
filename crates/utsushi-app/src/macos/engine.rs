@@ -414,7 +414,7 @@ struct Frame {
 
 /// Une lecture : ses deux fils et sa position.
 struct Play {
-    file: File,
+    file: Arc<File>,
     analysis: DemuxChild,
     /// Bout de la liaison des paquets, en attente du fils de décodage.
     link: Option<PacketEnd>,
@@ -467,7 +467,7 @@ impl Play {
         let analysis =
             launcher.supervise_demux(&spec, for_analysis, config.timeouts).map_err(|error| kind_of_spawn(&error))?;
         Ok(Play {
-            file,
+            file: Arc::new(file),
             analysis,
             link: Some(for_decoder),
             decoder: None,
@@ -504,7 +504,7 @@ impl Play {
                 let spec = ChildSpec { exe: config.decode_exe.clone(), args: Vec::new(), role: ChildRole::Decode };
                 let decoder = launcher.supervise(&spec, config.timeouts).map_err(|error| kind_of_spawn(&error))?;
                 self.decoder = Some(decoder);
-                self.sound = Some(self.start_sound(&info, launcher, config)?);
+                self.sound = Some(self.start_sound(&info, launcher, config));
                 self.info = Some(info);
                 Ok(())
             }
@@ -514,9 +514,9 @@ impl Play {
         }
     }
 
-    fn start_sound(&self, info: &ProbeInfo, launcher: &Arc<Launcher>, config: &EngineConfig) -> Result<Sound, Stop> {
-        let copy = || self.file.try_clone().map_err(|error| kind_of_io(&error));
-        let (file, launcher, exe, timeouts) = (copy()?, launcher.clone(), config.audio_exe.clone(), config.timeouts);
+    fn start_sound(&self, info: &ProbeInfo, launcher: &Arc<Launcher>, config: &EngineConfig) -> Sound {
+        let (file, launcher, exe) = (self.file.clone(), launcher.clone(), config.audio_exe.clone());
+        let timeouts = config.timeouts;
         let spawn = move |start: AudioStart| {
             AudioThread::spawn_with_track(
                 launcher.clone(),
@@ -529,9 +529,9 @@ impl Play {
                 start.track_id,
             )
         };
-        let mut sound = Sound::start(copy()?, info, config.volume, self.paused, spawn);
+        let mut sound = Sound::start(self.file.clone(), info, config.volume, self.paused, spawn);
         sound.set_rate(self.requested_rate, 0);
-        Ok(sound)
+        sound
     }
 
     fn poll_sound(&mut self, sink: &Sink, serial: u32) {
@@ -733,7 +733,9 @@ impl Play {
         let heard_us = self.sound.as_mut().and_then(|sound| sound.clock_us(now_us));
         while let (Some(&frame), Some(decoder)) = (self.queue.front(), &mut self.decoder) {
             let decision = if let Some(heard_us) = heard_us {
-                self.pacer.decide_master(frame.pts_us, heard_us)
+                // Après une ouverture ou un saut, le son a pu partir devant : la première image se montre quand même.
+                let is_first = self.last_shown_us.is_none();
+                if is_first { Decision::Show } else { self.pacer.decide_master(frame.pts_us, heard_us) }
             } else if !self.paused {
                 if let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us) {
                     self.pacer.set_rate_percent(percent);
@@ -781,6 +783,9 @@ impl Play {
             // Un saut après la dernière image finit le film avant qu'une image ne soit montrée.
             if let Some(started) = self.announcement.take() {
                 sink(Event::Started(Started { serial, ..started }));
+            }
+            if let Some(sound) = &mut self.sound {
+                sound.finish();
             }
             sink(Event::Ended { serial });
         }

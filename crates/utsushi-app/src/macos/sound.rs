@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::sync::Arc;
 
 use utsushi_ipc::ProbeInfo;
 use utsushi_ui::ErrorKind;
@@ -23,12 +24,16 @@ pub enum SoundEvent {
 }
 
 pub struct Sound<S = AudioThread> {
-    file: File,
+    file: Arc<File>,
     player: Option<S>,
     retry: AudioRetry<S>,
     tracks: AudioTracks,
     /// Rang, dans `tracks`, de la piste demandée et pas encore obtenue.
     pending_switch: Option<usize>,
+    /// La piste demandée l'a déjà été une seconde fois.
+    is_switch_retried: bool,
+    /// La vidéo est finie : le son se tait jusqu'au prochain saut.
+    is_finished: bool,
     clock: AudioSyncState,
     is_paused: bool,
     volume: i32,
@@ -39,7 +44,7 @@ pub struct Sound<S = AudioThread> {
 impl<S: AudioControl> Sound<S> {
     /// Choisit la piste d'après la sonde et la lance avec `spawn`. Sans piste lisible, il n'y a que des avis.
     pub fn start(
-        file: File,
+        file: Arc<File>,
         info: &ProbeInfo,
         volume: i32,
         is_paused: bool,
@@ -52,6 +57,8 @@ impl<S: AudioControl> Sound<S> {
             retry: AudioRetry::new(plan.candidates, plan.default_skipped, Box::new(spawn)),
             tracks: AudioTracks::from_probe(&info.tracks),
             pending_switch: None,
+            is_switch_retried: false,
+            is_finished: false,
             clock: AudioSyncState::default(),
             is_paused,
             volume,
@@ -86,7 +93,7 @@ impl<S: AudioControl> Sound<S> {
                     let has_played = player.blocks_received() > 0;
                     let answer = player.take_track_result();
                     if let Some(answer) = answer {
-                        self.on_switch_answer(answer);
+                        self.on_switch_answer(answer, position_us);
                     }
                     if has_played && self.retry.notice_due() {
                         self.retry.notice_given();
@@ -111,8 +118,15 @@ impl<S: AudioControl> Sound<S> {
         }
     }
 
-    fn on_switch_answer(&mut self, answer: Result<u32, ErrorKind>) {
+    fn on_switch_answer(&mut self, answer: Result<u32, ErrorKind>, position_us: i64) {
         let Some(wanted) = self.pending_switch.take() else { return };
+        // Le fils a quelques secondes d'avance : près de la fin il a tout lu, et refuse. Un saut sur place le relance.
+        if answer == Err(ErrorKind::AudioStopped) && !std::mem::replace(&mut self.is_switch_retried, true) {
+            self.seek(position_us);
+            // Le fil du son applique un saut après les commandes qui le suivent, sauf une pause.
+            self.set_paused(self.is_paused);
+            return self.ask_for(wanted);
+        }
         match answer {
             Ok(_) => {
                 self.tracks.set_active(wanted);
@@ -141,10 +155,15 @@ impl<S: AudioControl> Sound<S> {
             NextTrack::Single => return self.events.push_back(SoundEvent::SingleTrack),
             NextTrack::To(wanted) => wanted,
         };
+        if self.player.as_ref().is_some_and(|player| player.blocks_received() > 0) {
+            self.is_switch_retried = false;
+            self.ask_for(wanted);
+        }
+    }
+
+    fn ask_for(&mut self, wanted: usize) {
         let track_id = self.tracks.entries().get(wanted).and_then(|entry| entry.track_id);
-        if let (Some(player), Some(track_id)) = (&mut self.player, track_id)
-            && player.blocks_received() > 0
-        {
+        if let (Some(player), Some(track_id)) = (&mut self.player, track_id) {
             player.select_track(track_id);
             self.pending_switch = Some(wanted);
         }
@@ -152,8 +171,18 @@ impl<S: AudioControl> Sound<S> {
 
     pub fn set_paused(&mut self, is_paused: bool) {
         self.is_paused = is_paused;
-        if let Some(player) = &mut self.player {
+        if let Some(player) = self.player.as_mut().filter(|_| !self.is_finished) {
             player.set_paused(is_paused);
+        }
+    }
+
+    /// La dernière image est passée. En accéléré, le son en est encore loin : il ne continue pas seul.
+    pub fn finish(&mut self) {
+        if self.rate > 100
+            && let Some(player) = &mut self.player
+        {
+            self.is_finished = true;
+            player.set_paused(true);
         }
     }
 
@@ -166,6 +195,11 @@ impl<S: AudioControl> Sound<S> {
 
     pub fn seek(&mut self, target_us: i64) {
         self.clock.reset();
+        if std::mem::take(&mut self.is_finished)
+            && let Some(player) = &mut self.player
+        {
+            player.set_paused(self.is_paused);
+        }
         if let Some(player) = &mut self.player
             && let Err(kind) = player.seek(target_us)
         {
@@ -267,7 +301,7 @@ mod tests {
         };
         let fake = Fake::default();
         let player = fake.clone();
-        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
         let sound = Sound::start(file, &info, 80, false, move |start: AudioStart| {
             player.log(format!("lance {:?} à {} volume {}", start.track_id, start.start_us, start.volume));
             Ok(player.clone())
@@ -331,6 +365,43 @@ mod tests {
         fake.0.borrow_mut().answer = Some(Ok(3));
         assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 3, total: 3, .. }]));
         assert_eq!(sound.tracks.active(), Some(2));
+    }
+
+    #[test]
+    fn pres_de_la_fin_la_piste_est_redemandee_une_fois_apres_un_saut_sur_place() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        fake.0.borrow_mut().blocks = 1;
+        events(&mut sound);
+        fake.take_log();
+        sound.next_track();
+        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
+        assert_eq!(events(&mut sound), []);
+        assert_eq!(fake.take_log(), ["piste 2", "saut 700", "pause false", "piste 2"]);
+        fake.0.borrow_mut().answer = Some(Ok(2));
+        assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 2, total: 2, .. }]));
+
+        sound.next_track();
+        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
+        assert_eq!(events(&mut sound), []);
+        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
+        assert_eq!(events(&mut sound), [SoundEvent::Notice(ErrorKind::AudioStopped)]);
+        assert_eq!(fake.take_log(), ["piste 1", "saut 700", "pause false", "piste 1"], "une seule nouvelle demande");
+        assert_eq!((sound.pending_switch, sound.tracks.active()), (None, Some(1)));
+    }
+
+    #[test]
+    fn en_accelere_le_son_ne_continue_pas_apres_la_derniere_image() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+        fake.take_log();
+        sound.finish();
+        assert!(fake.take_log().is_empty(), "à la vitesse normale, il finit avec le film");
+        sound.set_rate(200, 0);
+        sound.finish();
+        sound.set_paused(true);
+        sound.set_paused(false);
+        assert_eq!(fake.take_log(), ["pause true"]);
+        sound.seek(0);
+        assert_eq!(fake.take_log(), ["pause false", "saut 0"]);
     }
 
     #[test]

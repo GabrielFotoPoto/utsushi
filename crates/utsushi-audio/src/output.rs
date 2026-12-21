@@ -288,6 +288,11 @@ impl SpscProducer {
         }
     }
 
+    /// L'ancien consommateur a disparu.
+    fn is_alone(&self) -> bool {
+        Arc::strong_count(&self.queue) == 1
+    }
+
     pub(crate) fn mark_stopped(&self) {
         self.queue.stop_gate.stop();
     }
@@ -445,6 +450,10 @@ impl<S: OutputStream> OutputState<S> {
         let was_playing = self.playing;
         self.stream = None;
         self.producer.clear();
+        if !self.producer.is_alone() {
+            // Sur macOS, cpal peut tenir encore l'ancien flux un instant : l'appelant réessaie.
+            return Err(AudioOutputError::DeviceUnavailable);
+        }
         let new_device_lost = Arc::new(AtomicBool::new(false));
         let consumer = self.producer.reattach_consumer();
         let (stream, format) = open(consumer, Arc::clone(&new_device_lost))?;
@@ -1071,6 +1080,12 @@ mod tests {
             .expect_err("play() doit échouer");
         assert!(matches!(err_play, AudioOutputError::StreamPlay(_)));
         assert!(state.is_device_lost(), "device_lost doit rester vrai si play() échoue");
+
+        // L'ancien flux tient encore son consommateur : on réessaiera, sans rien ouvrir.
+        let still_held = Arc::clone(&state.producer.queue);
+        let err_held = state.check_and_recover_with(|_c, _lost| panic!("ne doit pas ouvrir")).expect_err("trop tôt");
+        assert!(matches!(err_held, AudioOutputError::DeviceUnavailable) && state.is_device_lost());
+        drop(still_held);
 
         // 3e tentative : périphérique revenu -> réouverture réussie, play() relancé, format mis à jour.
         let ok_plays = Arc::new(AtomicUsize::new(0));

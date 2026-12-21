@@ -361,6 +361,8 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Autre vitesse** : le son reste à 100 %, comme sous Windows (lot S.8). Sur macOS, il rejoint l'image au retour à 100 %.
 - **Interface** : menu « Son » de la maquette M.7, ↑ et ↓, M, ⇧⌘U, deux doigts vers le haut ou le bas. Le volume est gardé, pas le muet. Pas de liste des pistes dans un menu : la maquette n'en prévoit pas.
 - **Une faute du son n'arrête pas la vidéo** : un avis, et la piste suivante si la première n'a pas joué.
+- **Près de la fin**, le fils audio a déjà tout lu et refuse de changer de piste : le lecteur le relance par un saut sur place et redemande une fois.
+- **Après la dernière image, en accéléré**, le son se tait : il en serait encore loin.
 - **Essais** : `crates/utsushi-audio/tests/son_macos.rs` (vrai fils confiné : codecs, ordre des canaux, refus, sauts, pistes), `crates/utsushi-app/tests/son_macos.rs` (heure du son à volume nul), `moteur_macos.rs`, scénario de la fenêtre, recette du paquet (aucun socket réseau avec le fils audio).
 - **Non vérifié** : écoute par une personne ; débranchement réel d'un casque (CM20) ; Bluetooth et sa latence ; sortie à plus de deux canaux ; dérive entre l'image et le son sur un vrai film ; gestes du pavé tactile ; compilation Windows des fichiers communs déplacés (`ring/windows.rs`, `audio.rs`, `audio_sync.rs`, `engine.rs`), laissée à la CI de la PR.
 

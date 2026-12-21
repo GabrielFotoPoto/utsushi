@@ -295,7 +295,7 @@ impl Player {
         let mut events = Vec::new();
         loop {
             match self.next() {
-                Event::Ended => return events,
+                Event::Ended { .. } => return events,
                 Event::Failed { error, .. } => panic!("la vidéo s'arrête : {:?}", error.kind),
                 event => events.push(event),
             }
@@ -362,6 +362,22 @@ fn revenir_a_la_vitesse_normale_ne_fige_pas_l_image() {
     let begin = Instant::now();
     assert_eq!(notices(&player.until_end()), []);
     assert!(begin.elapsed() < Duration::from_millis(2_300), "{:?}", begin.elapsed());
+}
+
+/// Le son repart avant l'image : celle du saut se montre quand même, au lieu d'être jetée pour son retard.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn un_saut_tout_pres_de_la_fin_montre_une_image() {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+    let end_us = player.started().duration_us;
+    // Dix images par seconde : la dernière commence 100 ms avant la fin.
+    for before_end_us in [120_000, 100_000, 200_000, 150_000] {
+        player.seek(end_us - before_end_us);
+        let shown = player.until_end();
+        let is_new = |event: &Event| matches!(event, Event::Position { serial, .. } if *serial == player.serial);
+        assert!(shown.iter().any(is_new), "{before_end_us} : {shown:?}");
+    }
 }
 
 #[test]

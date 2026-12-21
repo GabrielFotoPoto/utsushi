@@ -118,9 +118,10 @@ pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
     // Lancé par un lien symbolique, macOS donne le chemin du lien.
     let exe = exe.canonicalize().unwrap_or(exe);
-    let data = Data::open_default(storage::now());
-    // Chaque lecteur réécrit ses fichiers en entier : un seul les tient, l'autre ne garde rien.
+    // Chaque lecteur réécrit ses fichiers en entier : un seul les tient, l'autre ne garde rien. Le verrou d'abord : un
+    // lecteur qui se ferme écrit encore les siens.
     let only = system::only_reader();
+    let data = Data::open_default(storage::now());
     system::forget_dialog_folder();
     let data = if only.is_some() { data } else { data.for_this_session() };
     launch(Launch { command, data, children: children_of(&exe), is_background: false, on_ready: None })

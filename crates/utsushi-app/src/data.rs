@@ -319,16 +319,22 @@ pub struct Data {
     store: Option<Store>,
     /// Réglages de la session quand il n'y a pas de stockage (le mode privé y reste vrai).
     memory: Preferences,
+    /// Un autre lecteur tient les fichiers (macOS) : rien ici ne peut les effacer.
+    is_held_elsewhere: bool,
 }
 
 impl Data {
     pub fn new(store: Store) -> Data {
-        Data { store: Some(store), memory: Preferences::default() }
+        Data { store: Some(store), memory: Preferences::default(), is_held_elsewhere: false }
     }
 
     /// Sans dossier de données : réglages par défaut en mémoire, mode privé pour la session, rien n'est écrit.
     fn unavailable() -> Data {
-        Data { store: None, memory: Preferences { private_mode: true, ..Preferences::default() } }
+        Data {
+            store: None,
+            memory: Preferences { private_mode: true, ..Preferences::default() },
+            is_held_elsewhere: false,
+        }
     }
 
     /// Ouvre le stockage dans `dir` (aucun dossier ni fichier créé tant que rien n'est à écrire). Un dossier
@@ -345,7 +351,7 @@ impl Data {
     /// Les mêmes réglages, pour cette session seulement : un autre lecteur ouvert tient les fichiers (macOS).
     #[cfg(target_os = "macos")]
     pub fn for_this_session(self) -> Data {
-        Data { memory: Preferences { private_mode: true, ..self.preferences() }, store: None }
+        Data { memory: Preferences { private_mode: true, ..self.preferences() }, store: None, is_held_elsewhere: true }
     }
 
     /// Le dossier des données est introuvable : la session est en mode privé, l'interface le dit.
@@ -443,7 +449,7 @@ impl Data {
             Some(store) => store.reset_preferences(now).is_ok(),
             None => {
                 self.memory = Data::unavailable().memory;
-                true
+                !self.is_held_elsewhere
             }
         }
     }
@@ -498,17 +504,17 @@ impl Data {
 
     /// « Effacer la reprise de lecture » : les positions et la clé locale (C95). `false` : un fichier n'a pas pu être supprimé.
     pub fn clear_resume(&mut self) -> bool {
-        self.store.as_mut().is_none_or(|store| store.clear_resume().is_ok())
+        self.store.as_mut().map_or(!self.is_held_elsewhere, |store| store.clear_resume().is_ok())
     }
 
     pub fn clear_recents(&mut self) -> bool {
-        self.store.as_mut().is_none_or(|store| store.clear_recents().is_ok())
+        self.store.as_mut().map_or(!self.is_held_elsewhere, |store| store.clear_recents().is_ok())
     }
 
     /// « Effacer l'historique », après confirmation : la liste des récents, les positions de reprise **et la clé
     /// locale** (C27, C28). Les réglages restent. `false` : un fichier n'a pas pu être supprimé.
     pub fn erase_history(&mut self) -> bool {
-        self.store.as_mut().is_none_or(|store| store.erase_playback_data().is_ok())
+        self.store.as_mut().map_or(!self.is_held_elsewhere, |store| store.erase_playback_data().is_ok())
     }
 
     /// Position où reprendre ce fichier (C25), sans l'inscrire aux récents tant qu'aucune image n'a été présentée.
@@ -1515,5 +1521,15 @@ mod tests {
         assert!(!dir.names().contains(&"resume.dat".to_owned()) && !dir.names().contains(&"resume.key".to_owned()));
         assert_eq!(data.exclusions().len(), 1);
         assert_eq!(data.data_dir().as_deref(), Some(dir.0.as_path()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn un_second_lecteur_n_annonce_pas_un_effacement_qu_il_ne_fait_pas() {
+        let mut second = Data::unavailable().for_this_session();
+        assert!(second.is_private() && second.storage_unavailable());
+        assert!(!second.erase_history() && !second.clear_recents() && !second.clear_resume() && !second.reset(NOW));
+        let mut without_folder = Data::unavailable();
+        assert!(without_folder.erase_history() && without_folder.reset(NOW), "rien à effacer");
     }
 }
