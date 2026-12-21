@@ -88,6 +88,14 @@ export component MenuWindow inherits Window {
         : root.label-of(row.kind)
     }
 
+    // Les pastilles d'une piste, dites aussi au lecteur d'ecran (elles font partie du nom accessible de la ligne).
+    pure function badges-of(row: MenuRow) -> string {
+        (row.badge-preferred ? ", " + Texts.menu-subtitles-preferred : "")
+        + (row.badge-default ? ", " + Texts.menu-subtitles-default : "")
+        + (row.badge-forced ? ", " + Texts.menu-subtitles-forced : "")
+        + (row.badge-sdh ? ", " + Texts.menu-subtitles-sdh : "")
+    }
+
     // Ligne de raison sous une ligne non activable.
     pure function note-of(row: MenuRow) -> string {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
@@ -126,7 +134,7 @@ export component MenuWindow inherits Window {
                     border-width: index == root.selected ? Theme.focus-width : 0px;
                     border-color: Theme.focus;
                     accessible-role: list-item;
-                    accessible-label: root.text-of(row) + (row.unavailable ? ", " + root.note-of(row) : "");
+                    accessible-label: root.text-of(row) + root.badges-of(row) + (row.unavailable ? ", " + root.note-of(row) : "");
                     accessible-checkable: root.checkable(row.kind);
                     accessible-checked: row.checked;
                     accessible-enabled: !row.unavailable;
@@ -186,8 +194,8 @@ export component MenuWindow inherits Window {
                                 }
                             }
 
-                            // Pastilles de la piste (ST.11) : du texte dans un cadre, lues aussi par le lecteur d'ecran (`accessible-label`
-                            // de la ligne ne les repete pas : elles sont des marques, pas la raison).
+                            // Pastilles de la piste (ST.11) : du texte dans un cadre, lues aussi par le lecteur d'ecran (le nom accessible
+                            // de la ligne les reprend par `badges-of`).
                             HorizontalLayout {
                                 spacing: Theme.spacing / 2;
                                 alignment: end;

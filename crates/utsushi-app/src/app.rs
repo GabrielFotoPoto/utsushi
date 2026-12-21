@@ -389,6 +389,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         subtitle_jobs: SubtitleJobs::default(),
         subtitle_loading: Cell::new(None),
         subtitle_external: Cell::new(false),
+        external_track: RefCell::new(None),
         subtitle_shown: RefCell::new(String::new()),
         subtitle_config,
         menu_last_anchor: Cell::new(None),
@@ -556,6 +557,9 @@ struct App {
     subtitle_loading: Cell<Option<usize>>,
     /// Vrai quand la piste montrée ou retenue vient d'un fichier externe choisi (et non d'une piste du fichier vidéo).
     subtitle_external: Cell<bool>,
+    /// Le fichier de sous-titres externe choisi, gardé à côté de la piste intégrée jusqu'à la fermeture de la vidéo : choisir une
+    /// piste intégrée ne le perd pas (il reste au menu et dans le cycle).
+    external_track: RefCell<Option<SubtitleTrack>>,
     /// Le texte actuellement posé dans la superposition (pour ne la toucher que si elle change).
     subtitle_shown: RefCell<String>,
     /// Numéro du dernier chargement demandé : un résultat d'un chargement périmé est jeté.
@@ -2187,12 +2191,10 @@ impl App {
     fn subtitle_menu(&self) -> SubtitleMenu {
         let preferred = self.data.borrow().preferences().subtitle_language.map(|language| language.code());
         let enabled = self.subtitle_enabled.get();
-        let external = self
-            .subtitle_track
-            .borrow()
-            .as_ref()
-            .filter(|_| self.subtitle_external.get())
-            .map(|track| SubtitleMenuEntry { label: track.label().to_owned(), enabled });
+        let external = self.external_track.borrow().as_ref().map(|track| SubtitleMenuEntry {
+            label: track.label().to_owned(),
+            enabled: enabled && self.subtitle_external.get(),
+        });
         SubtitleMenu { tracks: self.subtitle_tracks.borrow().menu_entries(enabled, preferred), external }
     }
 
@@ -2496,7 +2498,11 @@ impl App {
             }
             MenuStep::ToggleSubtitles => {
                 self.close_menu(true);
-                self.set_subtitles_enabled(!self.subtitle_enabled.get());
+                if self.shown_subtitles() == Shown::External {
+                    self.set_subtitles_enabled(false);
+                } else {
+                    self.show_external_subtitles();
+                }
             }
             MenuStep::SelectSubtitleTrack(track_id) => {
                 self.close_menu(true);
@@ -2726,7 +2732,11 @@ impl App {
         match result {
             Ok(cues) => {
                 let timed = timed_text(&cues);
-                *self.subtitle_track.borrow_mut() = Some(SubtitleTrack::new(label, timed));
+                let track = SubtitleTrack::new(label, timed);
+                if self.subtitle_loading.get().is_none() {
+                    *self.external_track.borrow_mut() = Some(track.clone());
+                }
+                *self.subtitle_track.borrow_mut() = Some(track);
                 // Une piste externe remplace l'intégrée ; une piste intégrée confirmée devient la piste active.
                 let embedded = self.subtitle_loading.take();
                 match embedded {
@@ -2812,7 +2822,7 @@ impl App {
     /// « Piste de sous-titres suivante » (ST.11) : Désactivés, puis chaque piste lisible, puis la piste externe, puis
     /// Désactivés. La piste choisie est montrée à l'écran une fois chargée ; sans piste à proposer, un retour le dit.
     fn next_subtitle_track(&self) {
-        let has_external = self.subtitle_external.get() && self.subtitle_track.borrow().is_some();
+        let has_external = self.external_track.borrow().is_some();
         let choice = self.subtitle_tracks.borrow().next_choice(self.shown_subtitles(), has_external);
         match choice {
             None => self.show_osd(OsdMessage::NoSubtitleTrack),
@@ -2820,15 +2830,23 @@ impl App {
                 self.set_subtitles_enabled(false);
                 self.show_osd(OsdMessage::SubtitlesOff);
             }
-            Some(NextChoice::External) => {
-                self.set_subtitles_enabled(true);
-                let label = self.subtitle_track.borrow().as_ref().map(|track| display_label(track.label()));
-                if let Some(label) = label {
-                    self.show_osd(OsdMessage::SubtitleTrack { label });
-                }
-            }
+            Some(NextChoice::External) => self.show_external_subtitles(),
             Some(NextChoice::Track(track_id)) => self.select_subtitle_track(track_id),
         }
+    }
+
+    /// Montre le fichier externe gardé (menu, cycle) : il reprend la place des cues affichées, un chargement intégré en vol est
+    /// annulé, la piste intégrée n'est plus retenue.
+    fn show_external_subtitles(&self) {
+        let Some(track) = self.external_track.borrow().clone() else { return };
+        self.next_subtitle_job();
+        self.subtitle_loading.set(None);
+        let label = display_label(track.label());
+        *self.subtitle_track.borrow_mut() = Some(track);
+        self.subtitle_tracks.borrow_mut().clear_active();
+        self.subtitle_external.set(true);
+        self.set_subtitles_enabled(true);
+        self.show_osd(OsdMessage::SubtitleTrack { label });
     }
 
     /// Un seul avis traduit, sans chemin ni texte du fichier ; la lecture continue.
@@ -2862,6 +2880,7 @@ impl App {
         *self.subtitle_tracks.borrow_mut() = SubtitleTracks::default();
         self.sync_subtitle_info();
         *self.subtitle_track.borrow_mut() = None;
+        *self.external_track.borrow_mut() = None;
         self.subtitle_external.set(false);
         self.subtitle_enabled.set(false);
         self.main.set_subtitle_notice_id("".into());
@@ -3230,7 +3249,11 @@ mod tests {
         let source = include_str!("app.rs");
         let body_of = |needle: &str, len: usize| {
             let from = source.find(needle).expect(needle);
-            &source[from..from + len]
+            let mut end = (from + len).min(source.len());
+            while !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            &source[from..end]
         };
         for needle in ["fn clear_subtitles", "fn load_subtitles", "fn select_subtitle_track"] {
             assert!(
@@ -3247,6 +3270,16 @@ mod tests {
         let probed = body_of("Event::Probed { serial, info, file_size } => {", 900);
         let probed = &probed[..probed.find("Event::AudioTrack").unwrap_or(probed.len())];
         assert!(!probed.contains("select_subtitle_track"), "aucune piste n'est activée d'office à la sonde");
+        // ST.11 : le fichier externe survit au choix d'une piste intégrée (menu et cycle le lisent dans `external_track`, jamais
+        // dans les cues affichées) et ne s'oublie qu'à la fermeture de la vidéo.
+        for needle in ["fn subtitle_menu", "fn next_subtitle_track"] {
+            assert!(body_of(needle, 1400).contains("external_track"), "{needle} lit le fichier externe gardé");
+        }
+        assert!(body_of("fn clear_subtitles", 900).contains("external_track"), "oublié à la fermeture de la vidéo");
+        assert!(
+            body_of("fn show_external_subtitles", 900).contains("clear_active()"),
+            "la piste intégrée n'est plus retenue quand l'externe s'affiche"
+        );
         // ST.11 : le menu et la langue préférée ne font que proposer ; seul un choix de l'utilisateur (ligne du menu, raccourci)
         // active une piste.
         for needle in ["fn subtitle_menu", "fn open_context_menu"] {

@@ -196,7 +196,7 @@ fn given_every_reason_when_listed_then_the_row_carries_it_and_the_window_has_a_t
     assert!(menu_slint.contains("note-of(row)"));
     assert!(
         menu_slint
-            .contains("accessible-label: root.text-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
+            .contains("accessible-label: root.text-of(row) + root.badges-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
     );
 }
 

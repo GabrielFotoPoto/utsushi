@@ -224,7 +224,7 @@ fn given_the_root_menu_when_the_subtitles_row_is_activated_then_the_submenu_open
 }
 
 /// 11.3 GIVEN l'action « piste suivante » WHEN elle est exécutée THEN elle ne produit un effet que sur une vidéo ; elle a un
-/// nom stable et, tant que sa touche n'est pas tranchée, aucune touche par défaut (atteignable par le menu).
+/// nom stable ; sa touche (Ctrl+Maj+N) est vérifiée dans `actions.rs`.
 #[test]
 fn given_the_next_subtitle_action_when_performed_then_it_needs_a_video_and_has_a_stable_name() {
     let mut model = Model::new(ActionTable::standard().expect("table"));
