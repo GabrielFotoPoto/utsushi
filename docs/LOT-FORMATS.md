@@ -509,3 +509,4 @@ Les 7 points ci-dessous ont été tranchés par l'utilisateur le 2026-12-13 (« 
 - **Cause de l'écart de 22 dB d'`oxideav-ac3`** sur du bruit rose et de la voix (`spikes/s1-audio/RAPPORT.md:22,75`) et sa robustesse face au fuzzing (`RAPPORT.md:67`).
 - **Maturité, performances et comptage exact de l'ASM de `rav1d`** et portée exacte de #33 « avant tout AV1 » (`docs/CADRAGE.md:87,240,245`).
 - **Comportement sur macOS (VideoToolbox) et Linux (VA-API)** : hors périmètre immédiat (Windows d'abord, #14).
+- **AVI OpenDML multi-segments (`RIFF....AVIX`) dans la sonde AVI (`utsushi-analyze/src/avi.rs`) et le lecteur audio AVI MP3 (`utsushi-audio/src/avi.rs`, lot F.6b.1)** : non pris en charge dans F.6b.1 ; un second segment `RIFF....AVIX` est détecté et refusé avec `UnsupportedFormat` (sans ignorer silencieusement la suite du fichier). La lecture OpenDML fera l'objet d'un lot séparé.
