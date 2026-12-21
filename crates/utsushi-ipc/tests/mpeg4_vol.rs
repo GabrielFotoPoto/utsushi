@@ -435,3 +435,126 @@ fn given_real_libxvid_and_ffmpeg_mpeg4_headers_when_parsed_then_all_fields_match
     assert!(v.interlaced && !v.quarter_sample && !v.gmc);
     assert_eq!(v.validate_supported(), Err(VolReject::UnsupportedInterlaced));
 }
+
+#[test]
+fn given_complexity_estimation_method_1_with_verid_1_when_parsed_then_version2_flag_aligned() {
+    // Point 1 : ISO/IEC 14496-2 6.2.3.1 -> en methode 1, version2_complexity_estimation_disable
+    // est present meme quand verid == 1. Si saute a tort, resync_marker_disable=1 est lu comme
+    // scalability=1 et provoque Truncated.
+    let mut out = vec![0x00, 0x00, 0x01, 0x20];
+    let mut bw = BitWriter::new();
+    bw.write_bits(0, 1); // random_accessible_vol
+    bw.write_bits(0x01, 8); // video_object_type_indication
+    bw.write_bits(0, 1); // is_object_layer_identifier = 0 (verid = 1)
+    bw.write_bits(1, 4); // aspect_ratio_info
+    bw.write_bits(0, 1); // vol_control_parameters
+    bw.write_bits(0, 2); // rectangular
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(30_000, 16); // vop_time_increment_resolution
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 1); // fixed_vop_rate
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(512, 13); // width
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(272, 13); // height
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 1); // interlaced
+    bw.write_bits(1, 1); // obmc_disable
+    bw.write_bits(0, 1); // sprite_enable (1 bit car verid == 1)
+    bw.write_bits(0, 1); // not_8_bit
+    bw.write_bits(0, 1); // quant_type
+    // complexity_estimation_disable = 0, method = 1 :
+    bw.write_bits(0, 1);
+    bw.write_bits(1, 2); // estimation_method = 1
+    bw.write_bits(1, 1); // shape_complexity_estimation_disable = 1
+    bw.write_bits(1, 1); // texture_set_1_disable = 1
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(1, 1); // texture_set_2_disable = 1
+    bw.write_bits(1, 1); // motion_comp_disable = 1
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 1); // version2_complexity_estimation_disable = 0 (present meme pour verid == 1)
+    bw.write_bits(0b01, 2); // sadct=0, quarterpel=1
+    // Fin du VOL : si les 3 bits precedents sont sautes, `quarterpel=1` tombe dans scalability=1 -> Truncated.
+    bw.write_bits(0, 1); // resync_marker_disable = 0
+    bw.write_bits(0, 1); // data_partitioned = 0
+    bw.write_bits(0, 1); // scalability = 0
+    out.extend_from_slice(&bw.finish());
+
+    let vol = find_and_parse_vol(&out).expect("method 1 avec verid 1 doit rester aligne");
+    assert_eq!((vol.width, vol.height, vol.verid), (512, 272, 1));
+    assert_eq!(vol.validate_supported(), Ok(()));
+}
+
+#[test]
+fn given_b5_with_verid_5_then_b5_without_identifier_then_vol_inherits_verid_1() {
+    // Point 2 : un B5 sans is_visual_object_identifier (= 0) remet la version heritee a 1.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0xA9, 0x13]); // B5 verid = 5
+    stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0x09]); // B5 sans identifiant -> verid = 1
+    stream.extend_from_slice(&build_vol(&VolSpec { verid: None, ..Default::default() }));
+
+    let vol = find_and_parse_vol(&stream).expect("VOL heritant de verid = 1");
+    assert_eq!(vol.verid, 1);
+    assert_eq!((vol.width, vol.height), (512, 272));
+}
+
+#[test]
+fn given_64kib_packet_of_identical_vols_when_parsed_and_validated_then_succeeds() {
+    // Point 3 : un paquet de 64 Kio rempli de VOL identiques est parcouru en un seul passage lineaire.
+    let single = build_vol(&VolSpec::default());
+    let base = find_and_parse_vol(&single).unwrap();
+    let mut big = Vec::with_capacity(MAX_VOL_SCAN_BYTES);
+    while big.len() + single.len() <= MAX_VOL_SCAN_BYTES {
+        big.extend_from_slice(&single);
+    }
+    assert!(big.len() > 60_000);
+    let parsed = find_and_parse_vol(&big).expect("64 Kio de VOL identiques");
+    assert!(parsed.same_stream_params(&base));
+    assert_eq!(validate_packet_vols(&base, &big), Ok(()));
+}
+
+#[test]
+fn given_xvid_1fps_fixed_vop_time_increment_1_over_1_when_parsed_then_accepted() {
+    // Point 4 : Xvid peut ecrire resolution=1, fixed_vop_time_increment=1 (1 image/s).
+    let vol_bytes = build_vol(&VolSpec { time_inc_res: 1, fixed_vop_inc: Some(1), ..Default::default() });
+    let vol = find_and_parse_vol(&vol_bytes).expect("1/1 fps Xvid accepte");
+    assert_eq!(vol.vop_time_increment_resolution, 1);
+    assert_eq!(vol.validate_supported(), Ok(()));
+}
+
+#[test]
+fn given_truncated_quant_matrix_when_parsed_then_exact_truncated_error() {
+    // Point 5 : matrice de quantification intra tronquee avant le marqueur 0 (ou les 64 octets).
+    let mut out = vec![0x00, 0x00, 0x01, 0x20];
+    let mut bw = BitWriter::new();
+    bw.write_bits(0, 1);
+    bw.write_bits(0x11, 8);
+    bw.write_bits(1, 1);
+    bw.write_bits(2, 4);
+    bw.write_bits(1, 3);
+    bw.write_bits(1, 4);
+    bw.write_bits(0, 1);
+    bw.write_bits(0, 2);
+    bw.write_bits(1, 1);
+    bw.write_bits(30_000, 16);
+    bw.write_bits(1, 1);
+    bw.write_bits(0, 1);
+    bw.write_bits(1, 1);
+    bw.write_bits(512, 13);
+    bw.write_bits(1, 1);
+    bw.write_bits(272, 13);
+    bw.write_bits(1, 1);
+    bw.write_bits(0, 1);
+    bw.write_bits(1, 1);
+    bw.write_bits(0, 2);
+    bw.write_bits(0, 1);
+    bw.write_bits(1, 1); // quant_type = 1
+    bw.write_bits(1, 1); // load_intra_quant_mat = 1
+    bw.write_bits(8, 8);
+    bw.write_bits(16, 8);
+    bw.write_bits(19, 8);
+    // Fin brutale de l'unite sans 0 ni 64 octets.
+    out.extend_from_slice(&bw.finish());
+
+    assert_eq!(find_and_parse_vol(&out), Err(VolError::Truncated));
+}
