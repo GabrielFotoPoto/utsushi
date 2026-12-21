@@ -10,11 +10,12 @@
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use utsushi_ipc::limits::MAX_SUBTITLE_BYTES;
 use utsushi_ipc::subtitle::revalidate_cues;
-use utsushi_ipc::{ErrorCode, Message, Peer, SubtitleCue};
+use utsushi_ipc::{Codec, ErrorCode, Message, Peer, SubtitleCue, is_image_subtitle_codec};
 use utsushi_process::{AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts};
 use utsushi_ui::subtitles::TimedText;
 
@@ -34,6 +35,8 @@ pub enum SubtitleError {
     TooLarge,
     /// Le contenu n'est pas du SRT.
     Invalid,
+    /// Piste que cette version ne sait pas lire (codec, conteneur pas encore pris en charge) : un avis, la précédente reste.
+    Unsupported,
     /// Le fils n'a pas pu démarrer, a été arrêté, bloqué, ou parle un autre protocole.
     Failed,
 }
@@ -46,6 +49,7 @@ impl SubtitleError {
             SubtitleError::Network => "network",
             SubtitleError::TooLarge => "too-large",
             SubtitleError::Invalid => "invalid",
+            SubtitleError::Unsupported => "unsupported",
             SubtitleError::Failed => "failed",
         }
     }
@@ -58,6 +62,7 @@ impl std::fmt::Display for SubtitleError {
             SubtitleError::Network => "fichier de sous-titres sur le réseau refusé",
             SubtitleError::TooLarge => "fichier de sous-titres trop grand",
             SubtitleError::Invalid => "fichier de sous-titres invalide",
+            SubtitleError::Unsupported => "piste de sous-titres non prise en charge",
             SubtitleError::Failed => "analyse des sous-titres interrompue",
         })
     }
@@ -112,6 +117,27 @@ const POLL: Duration = Duration::from_millis(50);
 /// Analyse `file` dans le fils confiné et rend les cues revalidées. Bloque jusqu'à la fin, à une erreur ou à l'échéance du
 /// chien de garde : à appeler sur un fil de travail, jamais sur celui de l'interface.
 pub fn analyse_file(config: &SubtitleConfig, file: &File) -> Result<Vec<SubtitleCue>, SubtitleError> {
+    analyse_track(config, file, None, &AtomicBool::new(false))
+}
+
+/// Comme [`analyse_file`], pour un fichier externe (`track` à `None` : l'ancien `Open`) ou pour une piste intégrée du
+/// fichier vidéo `file` (`Some((track_id, format_hint))` : `OpenSubtitles`, lot ST.10). `cancel` à vrai arrête tout : le fils
+/// est tué à la sortie (changement de fichier, fermeture, autre choix), aucune cue ne survit.
+pub fn analyse_track(
+    config: &SubtitleConfig,
+    file: &File,
+    track: Option<(u32, Codec)>,
+    cancel: &AtomicBool,
+) -> Result<Vec<SubtitleCue>, SubtitleError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(SubtitleError::Failed);
+    }
+    // Une piste image (PGS, VobSub) se lit par fenêtres de temps et se dessine : le dessin est le lot ST.14. Tant qu'il
+    // n'existe pas, la choisir est refusée tout de suite (avis, la précédente reste), sans lancer un fils qui attendrait en
+    // vain les fenêtres.
+    if track.is_some_and(|(_, hint)| is_image_subtitle_codec(hint)) {
+        return Err(SubtitleError::Unsupported);
+    }
     let supervisor = Supervisor::new().map_err(|_| SubtitleError::Failed)?;
     let spec = ChildSpec {
         exe: config.analyze_exe.clone(),
@@ -123,12 +149,19 @@ pub fn analyse_file(config: &SubtitleConfig, file: &File) -> Result<Vec<Subtitle
     let mut child = supervisor.spawn(&spec, Peer::Subtitles, config.timeouts).map_err(|_| SubtitleError::Failed)?;
     let mut cues: Vec<SubtitleCue> = Vec::new();
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SubtitleError::Failed);
+        }
         match child.next_event(POLL) {
             None if !child.is_running() => return Err(SubtitleError::Failed),
             None => {}
-            // Poignée de main du fils : seulement alors le principal peut lui envoyer l'`Open`.
+            // Poignée de main du fils : seulement alors le principal peut lui envoyer l'ouverture.
             Some(Event::Message(Message::Hello { .. })) => {
-                if child.open(file, 1, 0).is_err() {
+                let opened = match track {
+                    None => child.open(file, 1, 0),
+                    Some((track_id, hint)) => child.open_subtitles(file, 1, track_id, hint),
+                };
+                if opened.is_err() {
                     return Err(SubtitleError::Failed);
                 }
             }
@@ -168,7 +201,8 @@ pub fn timed_text(cues: &[SubtitleCue]) -> Vec<TimedText> {
 fn error_of(failure: &Failure) -> SubtitleError {
     match failure {
         Failure::Reported(ErrorCode::OpenFailed) => SubtitleError::Unreadable,
-        Failure::Reported(ErrorCode::LimitExceeded) => SubtitleError::TooLarge,
+        Failure::Reported(ErrorCode::LimitExceeded | ErrorCode::SubtitleTooLarge) => SubtitleError::TooLarge,
+        Failure::Reported(ErrorCode::UnsupportedSubtitle) => SubtitleError::Unsupported,
         Failure::Reported(ErrorCode::CorruptMedia) => SubtitleError::Invalid,
         _ => SubtitleError::Failed,
     }
@@ -184,6 +218,8 @@ mod tests {
             (Failure::Reported(ErrorCode::OpenFailed), SubtitleError::Unreadable),
             (Failure::Reported(ErrorCode::LimitExceeded), SubtitleError::TooLarge),
             (Failure::Reported(ErrorCode::CorruptMedia), SubtitleError::Invalid),
+            (Failure::Reported(ErrorCode::UnsupportedSubtitle), SubtitleError::Unsupported),
+            (Failure::Reported(ErrorCode::SubtitleTooLarge), SubtitleError::TooLarge),
             (Failure::Reported(ErrorCode::Internal), SubtitleError::Failed),
             (Failure::ProbeTimeout, SubtitleError::Failed),
             (Failure::HandshakeTimeout, SubtitleError::Failed),
@@ -225,6 +261,7 @@ mod tests {
             SubtitleError::Network,
             SubtitleError::TooLarge,
             SubtitleError::Invalid,
+            SubtitleError::Unsupported,
             SubtitleError::Failed,
         ];
         let ids: Vec<&str> = all.iter().map(|e| e.id()).collect();

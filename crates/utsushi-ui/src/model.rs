@@ -144,6 +144,9 @@ pub enum Effect {
     NextAudioTrack,
     /// Ouvrir le sélecteur de fichier de sous-titres (lot T.2b).
     OpenSubtitleDialog,
+    /// Afficher la piste de sous-titres intégrée d'identifiant `track_id` (lot ST.10) : produit par le menu et le raccourci
+    /// de piste (ST.11) ; refusé avec un avis si la piste est illisible, la précédente reste alors active.
+    SelectSubtitleTrack(u32),
     /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
     SetShortcutsOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).

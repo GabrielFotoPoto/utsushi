@@ -320,3 +320,87 @@ ligne"
     );
     assert_eq!(piste.text_at(4_000), None);
 }
+
+// ---- ST.10 : plafond mémoire du fils, piste intégrée refusée proprement, annulation ------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use utsushi_app::subtitles::analyse_track;
+use utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES;
+
+/// Critère 9.4 (ouvert par ST.9, fermé ici) : le fils de sous-titres tourne sous un Job Object à plafond mémoire, et un SRT
+/// proche du maximum (6,4 Mio, 49 000 cues de deux lignes) passe en dessous : le pic mesuré par le noyau reste sous le plafond
+/// (81 Mio mesurés pour 128 Mio de plafond ; à 64 Mio le fils était tué, voir `SUBTITLE_MEMORY_LIMIT_BYTES`).
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_srt_proche_du_maximum_when_le_fils_l_analyse_then_le_pic_memoire_reste_sous_le_plafond_du_job() {
+    let dir = Scratch::new("st-memoire");
+    let heure =
+        |ms: usize| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000);
+    let mut srt = String::new();
+    let mut i = 0usize;
+    while srt.len() < 8 * 1024 * 1024 - 400 && i < 49_000 {
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n<b>ZZ-TEST</b> ligne un de la cue numero {i}\nligne deux de la cue numero {i} avec du texte\n\n",
+            i + 1,
+            heure(i * 100),
+            heure(i * 100 + 50)
+        ));
+        i += 1;
+    }
+    let path = dir.write("ZZ-TEST-gros.srt", srt.as_bytes());
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    assert!(child.peak_memory_bytes().is_ok(), "le fils de sous-titres a son Job Object à plafond mémoire");
+    child.open(&file, 1, 0).expect("Open");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleCues { last: true, .. })));
+    let cues: usize = events
+        .iter()
+        .map(|e| match e {
+            Event::Message(Message::SubtitleCues { cues, .. }) => cues.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        cues >= 10_000 && matches!(events.last(), Some(Event::Message(Message::SubtitleCues { last: true, .. }))),
+        "le gros fichier est entièrement analysé : {cues} cues, fin : {:?}, taille {} octets",
+        events.last().map(|e| match e {
+            Event::Failed(f) => format!("{f:?}"),
+            _ => "message".to_owned(),
+        }),
+        srt.len()
+    );
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond {SUBTITLE_MEMORY_LIMIT_BYTES}");
+    eprintln!("pic mémoire du fils de sous-titres : {} Mio pour {cues} cues", peak / (1024 * 1024));
+}
+
+/// 10.3 : une piste intégrée texte (`OpenSubtitles` avec `track_id` non nul) que le fils ne sait pas encore lire (conteneur :
+/// ST.7 et ST.8) reçoit `UnsupportedSubtitle` du vrai fils, que le principal traduit en `Unsupported` ; une piste image est
+/// refusée tout de suite (dessin : ST.14) sans lancer le fils : un avis, rien ne plante.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_une_piste_integree_when_le_fils_ne_sait_pas_la_lire_then_erreur_unsupported_sans_plantage() {
+    let dir = Scratch::new("st-integree");
+    let video = dir.write("ZZ-TEST-film.mkv", b"ZZ-TEST contenu de conteneur factice");
+    let file = File::open(&video).expect("fichier");
+    for codec in [Codec::Srt, Codec::Pgs] {
+        let resultat = analyse_track(&config(), &file, Some((2, codec)), &AtomicBool::new(false));
+        assert_eq!(resultat.unwrap_err(), SubtitleError::Unsupported, "{codec:?}");
+    }
+}
+
+/// 10.4 : un travail annulé (changement de fichier, fermeture, autre choix) s'arrête tout de suite, sans lancer le fils.
+#[test]
+fn given_un_travail_annule_when_l_analyse_demarre_then_elle_s_arrete_sans_lancer_le_fils() {
+    let dir = Scratch::new("st-annule");
+    let path = dir.write("ZZ-TEST-film.fr.srt", SRT.as_bytes());
+    let file = open_subtitle_file(&path).expect("ouvert");
+    let absent = SubtitleConfig {
+        analyze_exe: dir.path("utsushi-analyze-child-absent.exe"),
+        timeouts: Timeouts { probe: Duration::from_secs(2), ..Timeouts::default() },
+    };
+    let cancel = AtomicBool::new(true);
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(analyse_track(&absent, &file, None, &cancel).unwrap_err(), SubtitleError::Failed);
+}

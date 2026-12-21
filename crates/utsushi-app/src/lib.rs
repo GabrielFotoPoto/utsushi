@@ -27,6 +27,7 @@ pub mod map;
 pub mod menu_window;
 pub mod osd;
 pub mod piste_audio;
+pub mod piste_soustitres;
 pub mod placement;
 pub mod properties_window;
 pub mod ratio;
