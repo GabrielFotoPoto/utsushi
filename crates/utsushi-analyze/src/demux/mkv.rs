@@ -1392,10 +1392,6 @@ fn parse_tracks<R: Read + Seek>(
                 return Err(DemuxError::TooManyTracks);
             }
             let entry = parse_track_entry(cursor, elem_end, budget)?;
-            // Un numéro de piste désigne les blocs : un doublon (toutes natures) rend la piste ambiguë.
-            if numbers.contains(&entry.number) {
-                return Err(DemuxError::MalformedData);
-            }
             numbers.push(entry.number);
             tracks.push(entry.info);
             subtitles.extend(entry.subtitle);
@@ -1406,6 +1402,13 @@ fn parse_tracks<R: Read + Seek>(
             }
         }
         cursor.seek_to(elem_end)?;
+    }
+    // Un numéro de piste désigne ses blocs : partagé avec une piste de n'importe quelle nature, il rend la piste de
+    // sous-titres ambiguë (non lisible), sans refuser le fichier.
+    for subtitle in &mut subtitles {
+        if numbers.iter().filter(|&&n| n == subtitle.track_number).count() > 1 {
+            subtitle.ambiguous = true;
+        }
     }
     Ok((selected.ok_or(DemuxError::NoVideoTrack)?, tracks, subtitles))
 }
@@ -1530,10 +1533,6 @@ fn parse_track_entry<R: Read + Seek>(
         track_info.sample_rate = audio.sample_rate;
     }
     if track_type == Some(TRACK_TYPE_SUBTITLE) {
-        // Le numéro de piste du conteneur doit tenir dans le `track_id` du contrat.
-        if u32::try_from(num).is_err() {
-            return Err(DemuxError::MalformedData);
-        }
         let compression = match (has_encoding_error, header_strip.is_empty()) {
             (Some(_), _) => SubtitleCompression::Unsupported,
             (None, true) => SubtitleCompression::None,
@@ -1544,6 +1543,8 @@ fn parse_track_entry<R: Read + Seek>(
             codec: track_info.codec,
             codec_private,
             compression,
+            // Hors `u32`, le numéro ne peut pas être le `track_id` du contrat : la piste n'est pas désignable.
+            ambiguous: u32::try_from(num).is_err(),
             info: track_info.clone(),
         };
         return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: Some(subtitle) });

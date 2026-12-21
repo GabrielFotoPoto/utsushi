@@ -440,34 +440,38 @@ fn st7_1_given_piste_de_sous_titres_when_sondee_ou_ouverte_then_track_info_porte
 }
 
 #[test]
-fn st7_2_given_numero_de_piste_partage_avec_audio_ou_video_when_ouvert_then_refus_type() {
+fn st7_2_given_numero_de_piste_partage_avec_audio_ou_video_when_lue_then_piste_listee_mais_refusee() {
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-piste-ambigue")])];
     // Une piste audio qui porte le numéro d'une piste SRT.
     let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", Vec::new()), audio_entry(SRT)];
-    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-piste-ambigue")])];
-    assert_eq!(MkvDemuxer::open(Cursor::new(mkv(&tracks, &clusters))).err(), Some(DemuxError::MalformedData));
+    let mut demux = open(mkv(&tracks, &clusters));
+    assert!(demux.subtitle_tracks()[0].ambiguous);
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::MalformedData));
     // Une piste de sous-titres qui reprend le numéro de la vidéo (1).
     let tracks = vec![sub_entry(1, "S_TEXT/UTF8", Vec::new())];
-    assert_eq!(
-        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
-        Some(DemuxError::MalformedData)
-    );
+    let mut demux = open(mkv(&tracks, &[cluster(0, &[video_block()])]));
+    assert_eq!(demux.read_subtitle_blocks(1), Err(DemuxError::MalformedData));
     // Deux pistes de sous-titres de même numéro.
     let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", Vec::new()), sub_entry(SRT, "S_HDMV/PGS", Vec::new())];
-    assert_eq!(
-        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
-        Some(DemuxError::MalformedData)
-    );
+    let mut demux = open(mkv(&tracks, &[cluster(0, &[video_block()])]));
+    assert!(demux.subtitle_tracks().iter().all(|t| t.ambiguous));
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::MalformedData));
+    // Les pistes aux numéros uniques restent lisibles.
+    let mut demux = open(mkv(&three_tracks(), &srt_clusters()));
+    assert!(demux.subtitle_tracks().iter().all(|t| !t.ambiguous));
+    assert!(demux.read_subtitle_blocks(SRT).is_ok());
 }
 
 #[test]
-fn st7_2_given_numero_de_piste_de_sous_titres_hors_u32_when_ouvert_then_refus_type() {
-    let tracks = vec![sub_entry(u64::from(u32::MAX) + 1, "S_TEXT/UTF8", Vec::new())];
-    assert_eq!(
-        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
-        Some(DemuxError::MalformedData)
-    );
+fn st7_2_given_numero_de_piste_de_sous_titres_hors_u32_when_lue_then_piste_listee_mais_refusee() {
+    let big = u64::from(u32::MAX) + 1;
+    let tracks = vec![sub_entry(big, "S_TEXT/UTF8", Vec::new())];
+    let mut demux = open(mkv(&tracks, &[cluster(0, &[video_block(), simple_block(big, 0, b"ZZ-TEST-x")])]));
+    assert!(demux.subtitle_tracks()[0].ambiguous);
+    assert_eq!(demux.read_subtitle_blocks(big), Err(DemuxError::MalformedData));
     let tracks = vec![sub_entry(u64::from(u32::MAX), "S_TEXT/UTF8", Vec::new())];
-    assert!(MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).is_ok());
+    let demux = open(mkv(&tracks, &[cluster(0, &[video_block()])]));
+    assert!(!demux.subtitle_tracks()[0].ambiguous);
 }
 
 #[test]

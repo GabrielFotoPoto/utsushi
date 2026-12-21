@@ -73,8 +73,11 @@ impl fmt::Debug for SubtitleCompression {
 /// Une piste de sous-titres d'un MKV.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MkvSubtitleTrack {
-    /// Numéro de piste du conteneur (celui des blocs ; tient dans un `u32`, comme le `track_id` du contrat).
+    /// Numéro de piste du conteneur (celui des blocs).
     pub track_number: u64,
+    /// Le numéro est partagé avec une autre piste du fichier (toute nature) ou ne tient pas dans un `u32` (le `track_id`
+    /// du contrat) : la piste est listée mais non lisible (`read_subtitle_blocks` la refuse en `MalformedData`).
+    pub ambiguous: bool,
     /// Codec du contrat IPC (`Srt`, `Ass`, `WebVtt`, `Pgs`, `VobSub`, ou `Unknown`).
     pub codec: Codec,
     pub codec_private: Vec<u8>,
@@ -88,6 +91,7 @@ impl fmt::Debug for MkvSubtitleTrack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MkvSubtitleTrack")
             .field("track_number", &self.track_number)
+            .field("ambiguous", &self.ambiguous)
             .field("codec", &self.codec)
             .field("codec_private_len", &self.codec_private.len())
             .field("compression", &self.compression)
@@ -201,6 +205,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             .find(|t| t.track_number == track_number)
             .cloned()
             .ok_or(DemuxError::UnsupportedCodec)?;
+        if track.ambiguous {
+            return Err(DemuxError::MalformedData);
+        }
         if track.codec == Codec::Unknown {
             return Err(DemuxError::UnsupportedCodec);
         }
