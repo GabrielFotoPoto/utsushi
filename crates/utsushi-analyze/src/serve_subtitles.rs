@@ -192,8 +192,10 @@ fn read_mkv_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<T
             Some(TrackBlock { start_ms, duration_ms, data: block.data })
         })
         .collect();
-    // `TrackData` n'a pas de drapeau « partiel » (contrat ST.9 / protocole v8 inchangé) : les blocs valides déjà lus
-    // sont transmis tels quels sans casser la session.
+    // Tout dépassement de plafond a déjà retourné `DemuxError::LimitExceeded` -> `ErrorCode::SubtitleTooLarge` sans
+    // envoyer de `TrackData`. `scan.partial` ne couvre plus qu'un fichier tronqué ou un bloc isolé abîmé : on conserve
+    // les répliques valides déjà lues (la vidéo est coupée au même endroit). L'utilisateur n'est pas prévenu car le
+    // protocole IPC v8 n'a pas de drapeau « partiel » (à prévoir dans un lot futur si besoin).
     let _ = scan.partial;
     Ok(TrackData { codec: track.codec, codec_private: track.codec_private.clone(), blocks })
 }

@@ -6,9 +6,9 @@
 //! restent sautées (CF2c-3). L'interprétation d'un bloc (SRT, ASS, PGS...) revient aux analyseurs des lots suivants.
 //!
 //! Lecture bornée : plafonds d'éléments et de temps, 64 Kio (texte) ou 1 Mio (image) par bloc, 50 000 cues, 8 Mio
-//! (texte) ou 64 Mio (image) au total. Une anomalie (fichier tronqué, bloc trop gros, horodatage hors bornes, bloc
-//! lacé, piste 0) garde les blocs déjà lus et marque la lecture « partielle » ; seules les erreurs d'entrée-sortie
-//! remontent.
+//! (texte) ou 64 Mio (image) au total. Tout dépassement de plafond retourne `DemuxError::LimitExceeded` (aucun bloc
+//! n'est renvoyé). Un fichier tronqué ou un bloc isolé abîmé (horodatage hors bornes, bloc lacé, piste 0) garde les
+//! blocs déjà lus et marque la lecture « partielle » ; les erreurs d'entrée-sortie et d'annulation remontent.
 
 use std::io::{Read, Seek};
 use std::time::{Duration, Instant};
@@ -148,9 +148,10 @@ impl Default for ScanLimits {
     }
 }
 
-/// Une anomalie du fichier garde ce qui est lu ; une erreur d'entrée-sortie ou une annulation remonte.
+/// Une anomalie isolée du fichier (troncature, élément mal formé) garde ce qui est lu ; une erreur d'entrée-sortie,
+/// une annulation ou un dépassement de plafond remonte.
 fn is_file_anomaly(error: DemuxError) -> bool {
-    !matches!(error, DemuxError::Io(_) | DemuxError::Cancelled)
+    !matches!(error, DemuxError::Io(_) | DemuxError::Cancelled | DemuxError::LimitExceeded)
 }
 
 /// État d'une lecture en cours.
@@ -166,9 +167,9 @@ struct Scan {
 
 /// Pourquoi la lecture s'arrête.
 enum Stop {
-    /// Plafond ou anomalie : on garde ce qui est lu.
+    /// Fichier tronqué ou anomalie de structure : on garde les répliques valides déjà lues.
     Partial,
-    /// Erreur d'entrée-sortie ou annulation.
+    /// Erreur d'entrée-sortie, annulation ou dépassement de plafond (`LimitExceeded`) : aucun bloc renvoyé.
     Fatal(DemuxError),
 }
 
@@ -247,9 +248,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     }
 
     fn tick(&self, scan: &mut Scan) -> Flow<()> {
-        scan.elements = scan.elements.checked_add(1).ok_or(Stop::Partial)?;
+        scan.elements = scan.elements.checked_add(1).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
         if scan.elements > scan.limits.max_elements || scan.started.elapsed() >= scan.limits.max_duration {
-            return Err(Stop::Partial);
+            return Err(Stop::Fatal(DemuxError::LimitExceeded));
         }
         Ok(())
     }
@@ -344,16 +345,17 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             _ => &[],
         };
         let strip_len = strip.len();
-        let payload_len = usize::try_from(block_end.saturating_sub(self.cursor.pos)).map_err(|_| Stop::Partial)?;
+        let payload_len = usize::try_from(block_end.saturating_sub(self.cursor.pos))
+            .map_err(|_| Stop::Fatal(DemuxError::LimitExceeded))?;
         let (block_cap, total_cap) = if is_image_codec(scan.track.codec) {
             (MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES)
         } else {
             (MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES)
         };
-        let size = strip_len.checked_add(payload_len).ok_or(Stop::Partial)?;
-        let new_total = scan.total_bytes.checked_add(size).ok_or(Stop::Partial)?;
+        let size = strip_len.checked_add(payload_len).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
+        let new_total = scan.total_bytes.checked_add(size).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
         if size > block_cap || new_total > total_cap || scan.blocks.len() >= MAX_SUBTITLE_CUES {
-            return Err(Stop::Partial);
+            return Err(Stop::Fatal(DemuxError::LimitExceeded));
         }
         let rel_ts = i16::from_be_bytes([hi, lo]);
         // Le minutage se contrôle avant toute réservation ou lecture de la charge : un bloc écarté n'est jamais lu.

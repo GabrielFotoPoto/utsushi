@@ -14,7 +14,6 @@ use utsushi_analyze::corpus_mkv::{
 use utsushi_analyze::corpus_subtitles::{
     ASS_CODEC_PRIVATE, MkvSubtitleBlock, MkvSubtitleTrack, build_mkv_subtitles, reference_mkv_compressed,
     reference_mkv_subtitles, reference_mp4_clcp, reference_mp4_tx3g, reference_mp4_tx3g_sample_100mib,
-    reference_mp4_tx3g_stsz_10m,
 };
 use utsushi_analyze::{read_container_subtitle_track, serve_subtitles_tracks};
 use utsushi_ipc::{Codec, ErrorCode, Message, Role, SubtitleCue, encode_frame, read_message};
@@ -377,10 +376,166 @@ fn st7b_given_piste_inconnue_forgee_video_clcp_ou_conteneur_inconnu_then_unsuppo
     );
 }
 
+/// MP4 valide en tout point (taille fixe 2 octets, total 100 002 octets <= 8 Mio, `stts` et `stsc`
+/// coherents, duree 50 001 ms <= 7 jours) sauf le nombre d'echantillons qui depasse `MAX_TEXT_SAMPLES` (50 000).
+fn build_mp4_tx3g_too_many_samples(sample_count: u32) -> Vec<u8> {
+    let ftyp = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+    let video_sample = [0x00u8, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21];
+    let mut mdat_payload = video_sample.to_vec();
+    let base_offset = (ftyp.len() + 8) as u64;
+    let sub_offset = base_offset + video_sample.len() as u64;
+    mdat_payload.extend(std::iter::repeat_n(0u8, usize::try_from(sample_count).unwrap() * 2));
+
+    let make_video = || -> Vec<u8> {
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend_from_slice(&1u32.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 4]);
+        tkhd.extend_from_slice(&sample_count.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 60]);
+        let mut mdhd = vec![0u8; 8];
+        mdhd.extend_from_slice(&1_000u32.to_be_bytes());
+        mdhd.extend_from_slice(&sample_count.to_be_bytes());
+        mdhd.extend_from_slice(&[0x1A, 0x41, 0, 0]);
+        let mut hdlr = vec![0u8; 4];
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        hdlr.extend_from_slice(b"ZZ-TEST-video\0");
+        let mut stsd = u32s(&[1]);
+        stsd.extend_from_slice(&mp4_box(b"avc1", &[0u8; 8]));
+        let stbl = mp4_box(
+            b"stbl",
+            &[
+                full_box(b"stsd", &stsd),
+                full_box(b"stts", &u32s(&[1, 1, sample_count])),
+                full_box(b"stsc", &u32s(&[1, 1, 1, 1])),
+                full_box(b"stsz", &u32s(&[0, 1, 8])),
+                full_box(b"stco", &u32s(&[1, u32::try_from(base_offset).unwrap()])),
+            ]
+            .concat(),
+        );
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &[full_box(b"mdhd", &mdhd), full_box(b"hdlr", &hdlr), minf].concat());
+        mp4_box(b"trak", &[full_box(b"tkhd", &tkhd), mdia].concat())
+    };
+
+    let make_sub = || -> Vec<u8> {
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend_from_slice(&2u32.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 4]);
+        tkhd.extend_from_slice(&sample_count.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 60]);
+        let mut mdhd = vec![0u8; 8];
+        mdhd.extend_from_slice(&1_000u32.to_be_bytes());
+        mdhd.extend_from_slice(&sample_count.to_be_bytes());
+        mdhd.extend_from_slice(&[0x1A, 0x41, 0, 0]);
+        let mut hdlr = vec![0u8; 4];
+        hdlr.extend_from_slice(b"sbtl");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        hdlr.extend_from_slice(b"ZZ-TEST-trop-echantillons\0");
+        let mut stsd = u32s(&[1]);
+        stsd.extend_from_slice(&mp4_box(b"tx3g", &[0u8; 8]));
+        let stbl = mp4_box(
+            b"stbl",
+            &[
+                full_box(b"stsd", &stsd),
+                full_box(b"stts", &u32s(&[1, sample_count, 1])),
+                full_box(b"stsc", &u32s(&[1, 1, sample_count, 1])),
+                full_box(b"stsz", &u32s(&[2, sample_count])),
+                full_box(b"stco", &u32s(&[1, u32::try_from(sub_offset).unwrap()])),
+            ]
+            .concat(),
+        );
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &[full_box(b"mdhd", &mdhd), full_box(b"hdlr", &hdlr), minf].concat());
+        mp4_box(b"trak", &[full_box(b"tkhd", &tkhd), mdia].concat())
+    };
+
+    let moov_body = [
+        full_box(b"mvhd", &[vec![0u8; 8], u32s(&[1_000, sample_count]), vec![0u8; 80]].concat()),
+        make_video(),
+        make_sub(),
+    ]
+    .concat();
+    let mut file = ftyp;
+    file.extend_from_slice(&mp4_box(b"mdat", &mdat_payload));
+    file.extend_from_slice(&mp4_box(b"moov", &moov_body));
+    file
+}
+
 #[test]
 fn st7b_given_mp4_hostile_hors_plafonds_when_servi_then_subtitle_too_large() {
-    for file in [reference_mp4_tx3g_stsz_10m(), reference_mp4_tx3g_sample_100mib()] {
+    for file in [build_mp4_tx3g_too_many_samples(50_001), reference_mp4_tx3g_sample_100mib()] {
         let messages = serve_container(&open_track(2, Codec::Tx3g), file);
         assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
+        assert!(cues_of(&messages).is_empty(), "aucune cue ne doit etre envoyee en cas de plafond depasse");
     }
+}
+
+#[test]
+fn st7b_given_mkv_hors_plafonds_when_servi_then_subtitle_too_large_et_aucune_cue() {
+    // 1. Bloc texte > 64 Kio apres un bloc valide.
+    let mut big_block = MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST-bloc-trop-gros");
+    big_block.blocks = vec![
+        MkvSubtitleBlock { timestamp_ms: 1_000, duration_ms: Some(1_000), data: b"ZZ-TEST-avant".to_vec() },
+        MkvSubtitleBlock { timestamp_ms: 2_000, duration_ms: Some(1_000), data: vec![b'x'; 64 * 1024 + 1] },
+    ];
+    let messages = serve_container(&open_track(2, Codec::Srt), build_mkv_subtitles(&[big_block]));
+    assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
+    assert!(cues_of(&messages).is_empty());
+
+    // 2. Taille totale texte > 8 Mio (129 blocs de 64 Kio).
+    let mut big_total = MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST-total-trop-gros");
+    let chunk = vec![b'a'; 64 * 1024];
+    big_total.blocks = (0..129)
+        .map(|i| MkvSubtitleBlock { timestamp_ms: (i as i16) * 100, duration_ms: Some(50), data: chunk.clone() })
+        .collect();
+    let messages = serve_container(&open_track(2, Codec::Srt), build_mkv_subtitles(&[big_total]));
+    assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
+    assert!(cues_of(&messages).is_empty());
+
+    // 3. Plus de MAX_SUBTITLE_CUES (50 001 blocs).
+    let mut too_many = MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST-trop-de-cues");
+    too_many.blocks = (0..50_001)
+        .map(|i| MkvSubtitleBlock { timestamp_ms: (i % 1000) as i16, duration_ms: Some(1), data: b"x".to_vec() })
+        .collect();
+    let messages = serve_container(&open_track(2, Codec::Srt), build_mkv_subtitles(&[too_many]));
+    assert_eq!(error_of(&messages), Some(ErrorCode::SubtitleTooLarge));
+    assert!(cues_of(&messages).is_empty());
+}
+
+#[test]
+fn st7b_given_mkv_doublon_track_number_dans_meme_entree_when_servi_then_corrupt_media_sans_cue() {
+    let video = make_video_track_entry(&SynthVideoTrack {
+        track_num: 1,
+        codec_id: "V_MPEG4/ISO/AVC",
+        codec_private: &avcc_high_8_bit(),
+        width: 1280,
+        height: 720,
+        content_encodings: None,
+    });
+    let sub = make_subtitle_track_entry(&SynthSubtitleTrack {
+        track_num: 2,
+        codec_id: "S_TEXT/UTF8",
+        language: Some(b"fre"),
+        name: Some(b"ZZ-TEST-doublon-tn"),
+        flag_default: Some(1),
+        flag_forced: None,
+        flag_hearing_impaired: None,
+        raw_flags: ebml_uint(0xD7, 3),
+    });
+    let video_block = ebml_elem(0xA3, &make_block_payload(1, 0, 0x80, &[0x65, 0, 0, 0xAA]));
+    let sub_block = ebml_elem(0xA3, &make_block_payload(3, 1000, 0x80, b"ZZ-TEST-doublon"));
+    let mut cluster_body = ebml_uint(0xE7, 0);
+    cluster_body.extend_from_slice(&video_block);
+    cluster_body.extend_from_slice(&sub_block);
+
+    let mut seg = make_info(1_000_000, 8_000.0);
+    seg.extend_from_slice(&ebml_elem(0x1654_AE6B, &[video, sub].concat()));
+    seg.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_body));
+    let mut mkv = ebml_header("matroska");
+    mkv.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+
+    let messages = serve_container(&open_track(3, Codec::Srt), mkv);
+    assert_eq!(error_of(&messages), Some(ErrorCode::CorruptMedia));
+    assert!(cues_of(&messages).is_empty());
 }
