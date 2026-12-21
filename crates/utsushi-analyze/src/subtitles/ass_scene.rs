@@ -14,23 +14,29 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
-use super::cue::{Alignment, Color};
+use super::ass::{
+    AssError, MAX_ASS_BYTES, Section, map_legacy_ssa_alignment, parse_ass_color, parse_ass_timestamp,
+    parse_section_header, strip_prefix_ignore_ascii_case,
+};
+pub use super::ass::{MAX_BRACE_DEPTH, MAX_EVENTS, MAX_STYLES};
+use super::cue::{Alignment, Color, MAX_CUE_DURATION_MS, MAX_CUE_LINES};
+pub use super::cue::{MAX_CUE_TEXT_BYTES, MAX_TIME_MS};
+use super::text::{
+    MAX_RAW_LINE_BYTES, MAX_TAGS_PER_FILE, MAX_TOTAL_LINES, decode_text, normalize_newlines, sanitize_segment,
+};
 
 /// Taille maximale du script ASS (8 Mio, cadrage 4.3).
-pub const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
-/// Nombre maximal d'événements `Dialogue` (20 000, cadrage 4.3).
-pub const MAX_EVENTS: usize = 20_000;
-/// Nombre maximal de styles nommés (1 024, cadrage 4.3).
-pub const MAX_STYLES: usize = 1_024;
-/// Profondeur maximale d'accolades `{...}` (64, cadrage 4.3).
-pub const MAX_BRACE_DEPTH: usize = 64;
+pub const MAX_SCRIPT_BYTES: usize = MAX_ASS_BYTES;
 /// Profondeur maximale d'imbrication `\t(...)` (cadrage 16.3).
 pub const MAX_TRANSFORM_DEPTH: usize = 8;
-/// Nombre maximal de transformations `\t` par événement.
+/// Nombre maximal de transformations `\t` retenues par événement (les suivantes sont ignorées et comptées).
 pub const MAX_TRANSFORMS_PER_EVENT: usize = 32;
-/// Nombre maximal de points par dessin vectoriel `\p` (10 000, cadrage 4.3).
+/// Nombre maximal de points de dessin vectoriel `\p` cumulés sur un événement (10 000, cadrage 4.3).
 pub const MAX_DRAWING_POINTS: usize = 10_000;
+/// Nombre maximal de fragments (spans) par événement.
+pub const MAX_SPANS_PER_EVENT: usize = 64;
 /// Rayon de flou maximal en pixels (32 px, cadrage 4.3).
 pub const MAX_BLUR: f32 = 32.0;
 /// Largeur de bordure maximale en pixels (32 px, cadrage 4.3).
@@ -40,18 +46,15 @@ pub const MAX_SCALE_PERCENT: f32 = 1_000.0;
 /// Nombre maximal d'éléments simultanés dans une scène résolue.
 pub const MAX_SCENE_ITEMS: usize = 64;
 /// Nombre maximal de lignes par événement.
-pub const MAX_EVENT_LINES: usize = 10;
+pub const MAX_EVENT_LINES: usize = MAX_CUE_LINES;
 /// Durée maximale d'un événement (1 h).
-pub const MAX_EVENT_DURATION_MS: u64 = 60 * 60 * 1_000;
-/// Horodatage maximal (7 jours).
-pub const MAX_TIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const MAX_EVENT_DURATION_MS: u64 = MAX_CUE_DURATION_MS;
 
 const DEFAULT_PLAY_RES_X: u32 = 384;
 const DEFAULT_PLAY_RES_Y: u32 = 288;
 const MAX_PLAY_RES: u32 = 16_384;
-const MAX_RAW_LINE_BYTES: usize = 256 * 1024;
-const MAX_TOTAL_LINES: usize = 300_000;
-const MAX_TAGS_PER_EVENT: usize = 1_024;
+/// Borne absolue d'une coordonnée de scène ou de dessin avant et après mise à l'échelle (évite ±inf / NaN).
+const MAX_COORD: f32 = (MAX_PLAY_RES as f32) * 8.0;
 const MAX_FONT_NAME_BYTES: usize = 128;
 
 /// Erreur typée du moteur de scène ASS. Aucun extrait du fichier dans les messages (C29).
@@ -280,7 +283,7 @@ enum PositionSpec {
     Move { x1: f32, y1: f32, x2: f32, y2: f32, t1: Option<u64>, t2: Option<u64> },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct TransformTarget {
     font_size: Option<f32>,
     scale_x: Option<f32>,
@@ -291,7 +294,7 @@ struct TransformTarget {
     alpha: Option<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct TransformSpec {
     t1_ms: Option<u64>,
     t2_ms: Option<u64>,
@@ -302,8 +305,8 @@ struct TransformSpec {
 #[derive(Debug, Clone)]
 struct ParsedSpan {
     text: String,
-    style: SceneStyle,
-    transforms: Vec<TransformSpec>,
+    style: Rc<SceneStyle>,
+    transforms: Rc<Vec<TransformSpec>>,
     karaoke: Option<(u64, u64)>, // (start_rel_ms, duration_ms)
     drawing: Vec<DrawingCommand>,
 }
@@ -336,6 +339,7 @@ pub struct AssSceneScript {
     pub collisions: CollisionsMode,
     styles: HashMap<String, SceneStyle>,
     events: Vec<ParsedEvent>,
+    ignored_transforms: usize,
 }
 
 impl AssSceneScript {
@@ -347,17 +351,18 @@ impl AssSceneScript {
         self.styles.len()
     }
 
+    /// Nombre de transformations `\t` ignorées car au-delà de [`MAX_TRANSFORMS_PER_EVENT`] sur leur événement.
+    pub fn ignored_transforms(&self) -> usize {
+        self.ignored_transforms
+    }
+
     /// Analyse un script ASS complet avec tous les plafonds T2 (cadrage 4.3, critère 16.3).
     pub fn parse(bytes: &[u8]) -> Result<Self, SceneError> {
         if bytes.is_empty() {
             return Err(SceneError::Empty);
         }
-        if bytes.len() > MAX_SCRIPT_BYTES {
-            return Err(SceneError::TooLarge);
-        }
-        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let decoded = String::from_utf8_lossy(body);
-        let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+        let decoded = decode_text(bytes, MAX_SCRIPT_BYTES).map_err(|_| SceneError::TooLarge)?;
+        let normalized = normalize_newlines(&decoded);
         if normalized.chars().all(char::is_whitespace) {
             return Err(SceneError::Empty);
         }
@@ -367,6 +372,9 @@ impl AssSceneScript {
         let mut collisions = CollisionsMode::Normal;
         let mut styles: HashMap<String, SceneStyle> = HashMap::new();
         let mut events: Vec<ParsedEvent> = Vec::new();
+        let mut processed_events = 0usize;
+        let mut tag_count = 0usize;
+        let mut ignored_transforms = 0usize;
 
         let mut section = Section::None;
         let mut saw_known_section = false;
@@ -384,7 +392,7 @@ impl AssSceneScript {
             if line.is_empty() || line.starts_with(';') {
                 continue;
             }
-            if let Some(next_sec) = parse_section(line) {
+            if let Some(next_sec) = parse_section_header(line) {
                 section = next_sec;
                 if matches!(section, Section::ScriptInfo | Section::V4PlusStyles | Section::V4Styles | Section::Events)
                 {
@@ -397,28 +405,28 @@ impl AssSceneScript {
             }
             match section {
                 Section::ScriptInfo => {
-                    if let Some(val) = strip_ci(line, "PlayResX:") {
+                    if let Some(val) = strip_prefix_ignore_ascii_case(line, "PlayResX:") {
                         if let Ok(n) = val.trim().parse::<u32>()
                             && n > 0
                         {
                             play_res_x = n.min(MAX_PLAY_RES);
                         }
-                    } else if let Some(val) = strip_ci(line, "PlayResY:") {
+                    } else if let Some(val) = strip_prefix_ignore_ascii_case(line, "PlayResY:") {
                         if let Ok(n) = val.trim().parse::<u32>()
                             && n > 0
                         {
                             play_res_y = n.min(MAX_PLAY_RES);
                         }
-                    } else if let Some(val) = strip_ci(line, "Collisions:")
+                    } else if let Some(val) = strip_prefix_ignore_ascii_case(line, "Collisions:")
                         && val.trim().eq_ignore_ascii_case("Reverse")
                     {
                         collisions = CollisionsMode::Reverse;
                     }
                 }
                 Section::V4PlusStyles | Section::V4Styles => {
-                    if let Some(rest) = strip_ci(line, "Format:") {
+                    if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
                         style_cols = Some(parse_style_cols(rest));
-                    } else if let Some(rest) = strip_ci(line, "Style:") {
+                    } else if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Style:") {
                         let Some(cols) = style_cols.as_ref() else { continue };
                         if styles.len() >= MAX_STYLES {
                             return Err(SceneError::TooManyStyles);
@@ -429,15 +437,33 @@ impl AssSceneScript {
                     }
                 }
                 Section::Events => {
-                    if let Some(rest) = strip_ci(line, "Format:") {
+                    if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
                         event_cols = parse_event_cols(rest);
-                    } else if let Some(rest) = strip_ci(line, "Dialogue:") {
-                        if events.len() >= MAX_EVENTS {
+                    } else if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Dialogue:") {
+                        processed_events += 1;
+                        if processed_events > MAX_EVENTS {
                             return Err(SceneError::TooManyEvents);
                         }
                         let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                        if let Some(ev) = parse_event(rest, &event_cols, &styles, events.len())? {
-                            events.push(ev);
+                        // Un événement fautif (horodatage, durée nulle/trop longue, texte ou spans hors bornes) est
+                        // ignoré sans faire échouer le script ; les plafonds globaux restent fatals.
+                        match parse_event(
+                            rest,
+                            &event_cols,
+                            &styles,
+                            events.len(),
+                            &mut tag_count,
+                            &mut ignored_transforms,
+                        ) {
+                            Ok(Some(ev)) => events.push(ev),
+                            Ok(None) => {}
+                            Err(
+                                err @ (SceneError::BraceNestingTooDeep
+                                | SceneError::TransformNestingTooDeep
+                                | SceneError::TooManyDrawingPoints
+                                | SceneError::TooManyTags),
+                            ) => return Err(err),
+                            Err(_) => {}
                         }
                     }
                 }
@@ -449,7 +475,7 @@ impl AssSceneScript {
             return Err(SceneError::InvalidFormat);
         }
 
-        Ok(Self { play_res_x, play_res_y, collisions, styles, events })
+        Ok(Self { play_res_x, play_res_y, collisions, styles, events, ignored_transforms })
     }
 
     /// Construit la scène résolue à l'instant `time_ms` pour une vidéo `video_width x video_height`
@@ -461,10 +487,11 @@ impl AssSceneScript {
         let sy = vh / (self.play_res_y.max(1) as f32);
 
         let mut active: Vec<&ParsedEvent> =
-            self.events.iter().filter(|e| e.start_ms <= time_ms && time_ms < e.end_ms).take(MAX_SCENE_ITEMS).collect();
+            self.events.iter().filter(|e| e.start_ms <= time_ms && time_ms < e.end_ms).collect();
 
-        // Ordre des couches (Layer croissant, puis ordre d'apparition).
+        // Ordre des couches (Layer croissant, puis ordre d'apparition) AVANT troncature à MAX_SCENE_ITEMS.
         active.sort_by_key(|e| (e.layer, e.index));
+        active.truncate(MAX_SCENE_ITEMS);
 
         let mut items: Vec<SceneItem> = Vec::with_capacity(active.len());
         for ev in active {
@@ -473,7 +500,7 @@ impl AssSceneScript {
             let opacity = eval_fade(&ev.fade, rel_ms, duration_ms);
 
             let (x, y, explicit_position) = match ev.position {
-                PositionSpec::Pos(px, py) => (px * sx, py * sy, true),
+                PositionSpec::Pos(px, py) => (scale_coord(px, sx), scale_coord(py, sy), true),
                 PositionSpec::Move { x1, y1, x2, y2, t1, t2 } => {
                     let start_t = t1.unwrap_or(0);
                     let end_t = t2.unwrap_or(duration_ms).max(start_t);
@@ -482,11 +509,17 @@ impl AssSceneScript {
                     } else {
                         ((rel_ms.saturating_sub(start_t)) as f32 / (end_t - start_t) as f32).clamp(0.0, 1.0)
                     };
-                    ((x1 + (x2 - x1) * p) * sx, (y1 + (y2 - y1) * p) * sy, true)
+                    (scale_coord(x1 + (x2 - x1) * p, sx), scale_coord(y1 + (y2 - y1) * p, sy), true)
                 }
                 PositionSpec::Auto => {
-                    let (ax, ay) =
-                        auto_anchor(ev.alignment, ev.margin_l * sx, ev.margin_r * sx, ev.margin_v * sy, vw, vh);
+                    let (ax, ay) = auto_anchor(
+                        ev.alignment,
+                        scale_coord(ev.margin_l, sx),
+                        scale_coord(ev.margin_r, sx),
+                        scale_coord(ev.margin_v, sy),
+                        vw,
+                        vh,
+                    );
                     (ax, ay, false)
                 }
             };
@@ -496,8 +529,8 @@ impl AssSceneScript {
             for line in &ev.lines {
                 let mut resolved_spans = Vec::with_capacity(line.spans.len());
                 for sp in &line.spans {
-                    let mut st = sp.style.clone();
-                    for tr in &sp.transforms {
+                    let mut st = (*sp.style).clone();
+                    for tr in sp.transforms.iter() {
                         apply_transform(&mut st, tr, rel_ms, duration_ms);
                     }
                     // Mise à l'échelle PlayRes -> vidéo et plafonds de sécurité.
@@ -523,11 +556,20 @@ impl AssSceneScript {
                         .drawing
                         .iter()
                         .map(|cmd| match *cmd {
-                            DrawingCommand::MoveTo(dx, dy) => DrawingCommand::MoveTo(dx * sx, dy * sy),
-                            DrawingCommand::LineTo(dx, dy) => DrawingCommand::LineTo(dx * sx, dy * sy),
-                            DrawingCommand::CubicTo(x1, y1, x2, y2, x3, y3) => {
-                                DrawingCommand::CubicTo(x1 * sx, y1 * sy, x2 * sx, y2 * sy, x3 * sx, y3 * sy)
+                            DrawingCommand::MoveTo(dx, dy) => {
+                                DrawingCommand::MoveTo(scale_coord(dx, sx), scale_coord(dy, sy))
                             }
+                            DrawingCommand::LineTo(dx, dy) => {
+                                DrawingCommand::LineTo(scale_coord(dx, sx), scale_coord(dy, sy))
+                            }
+                            DrawingCommand::CubicTo(x1, y1, x2, y2, x3, y3) => DrawingCommand::CubicTo(
+                                scale_coord(x1, sx),
+                                scale_coord(y1, sy),
+                                scale_coord(x2, sx),
+                                scale_coord(y2, sy),
+                                scale_coord(x3, sx),
+                                scale_coord(y3, sy),
+                            ),
                         })
                         .collect();
                     resolved_spans.push(SceneSpan { text: sp.text.clone(), style: st, karaoke, drawing });
@@ -701,35 +743,19 @@ fn apply_transform(st: &mut SceneStyle, tr: &TransformSpec, rel_ms: u64, duratio
     }
 }
 
-// --- Analyse syntaxique des sections, styles, événements et balises ---
+// --- Analyse syntaxique des styles, événements et balises (réutilise ass.rs et text.rs) ---
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    None,
-    ScriptInfo,
-    V4PlusStyles,
-    V4Styles,
-    Events,
-    Ignored,
+fn clamp_coord(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-MAX_COORD, MAX_COORD) } else { 0.0 }
 }
 
-fn parse_section(line: &str) -> Option<Section> {
-    let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
-    if inner.eq_ignore_ascii_case("Script Info") {
-        Some(Section::ScriptInfo)
-    } else if inner.eq_ignore_ascii_case("V4+ Styles") {
-        Some(Section::V4PlusStyles)
-    } else if inner.eq_ignore_ascii_case("V4 Styles") {
-        Some(Section::V4Styles)
-    } else if inner.eq_ignore_ascii_case("Events") {
-        Some(Section::Events)
-    } else {
-        Some(Section::Ignored)
-    }
+fn scale_coord(v: f32, factor: f32) -> f32 {
+    let scaled = clamp_coord(v) * factor;
+    if scaled.is_finite() { scaled.clamp(-MAX_COORD, MAX_COORD) } else { 0.0 }
 }
 
-fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())?.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+fn sanitize_font_name(raw: &str) -> String {
+    sanitize_segment(raw.trim()).chars().take(MAX_FONT_NAME_BYTES).collect()
 }
 
 #[derive(Default)]
@@ -809,9 +835,9 @@ fn parse_style(rest: &str, cols: &StyleCols, legacy_v4: bool) -> Option<(String,
     }
     let mut st = SceneStyle::default();
     if let Some(v) = cols.font_name.and_then(|i| f.get(i)) {
-        let s = v.trim();
+        let s = sanitize_font_name(v);
         if !s.is_empty() {
-            st.font_name = s.chars().take(MAX_FONT_NAME_BYTES).collect();
+            st.font_name = s;
         }
     }
     if let Some(v) = cols.font_size.and_then(|i| f.get(i)).and_then(|s| s.trim().parse::<f32>().ok())
@@ -853,7 +879,7 @@ fn parse_style(rest: &str, cols: &StyleCols, legacy_v4: bool) -> Option<(String,
         st.shadow = v.clamp(0.0, MAX_BORDER);
     }
     if let Some(n) = cols.alignment.and_then(|i| f.get(i)).and_then(|s| s.trim().parse::<u8>().ok())
-        && let Some(a) = if legacy_v4 { map_legacy_alignment(n) } else { Alignment::from_ass_an(n) }
+        && let Some(a) = if legacy_v4 { map_legacy_ssa_alignment(n) } else { Alignment::from_ass_an(n) }
     {
         st.alignment = a;
     }
@@ -873,22 +899,6 @@ fn parse_style(rest: &str, cols: &StyleCols, legacy_v4: bool) -> Option<(String,
         st.margin_v = v.clamp(0.0, MAX_PLAY_RES as f32);
     }
     Some((name.to_owned(), st))
-}
-
-fn map_legacy_alignment(v4: u8) -> Option<Alignment> {
-    let m = match v4 {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        5 => 7,
-        6 => 8,
-        7 => 9,
-        9 => 4,
-        10 => 5,
-        11 => 6,
-        _ => return None,
-    };
-    Alignment::from_ass_an(m)
 }
 
 struct EventCols {
@@ -955,11 +965,21 @@ fn parse_event_cols(rest: &str) -> EventCols {
     c
 }
 
+fn map_timestamp_err(err: AssError) -> SceneError {
+    match err {
+        AssError::NegativeTimestamp => SceneError::NegativeTimestamp,
+        AssError::TimestampOutOfRange => SceneError::TimestampOutOfRange,
+        _ => SceneError::InvalidTimestamp,
+    }
+}
+
 fn parse_event(
     rest: &str,
     cols: &EventCols,
     styles: &HashMap<String, SceneStyle>,
     index: usize,
+    tag_count: &mut usize,
+    ignored_transforms: &mut usize,
 ) -> Result<Option<ParsedEvent>, SceneError> {
     if cols.count == 0 {
         return Ok(None);
@@ -968,8 +988,8 @@ fn parse_event(
     let (Some(si), Some(ei), Some(ti)) = (cols.start, cols.end, cols.text) else { return Ok(None) };
     let (Some(&s_str), Some(&e_str), Some(&text)) = (f.get(si), f.get(ei), f.get(ti)) else { return Ok(None) };
 
-    let start_ms = parse_timestamp(s_str.trim())?;
-    let end_ms = parse_timestamp(e_str.trim())?;
+    let start_ms = parse_ass_timestamp(s_str.trim()).map_err(map_timestamp_err)?;
+    let end_ms = parse_ass_timestamp(e_str.trim()).map_err(map_timestamp_err)?;
     if end_ms <= start_ms {
         return Err(SceneError::InvalidTimingOrder);
     }
@@ -990,7 +1010,20 @@ fn parse_event(
     let margin_r = override_margin(cols.margin_r, base_style.margin_r);
     let margin_v = override_margin(cols.margin_v, base_style.margin_v);
 
-    parse_event_body(index, layer, start_ms, end_ms, margin_l, margin_r, margin_v, base_style, styles, text)
+    parse_event_body(
+        index,
+        layer,
+        start_ms,
+        end_ms,
+        margin_l,
+        margin_r,
+        margin_v,
+        base_style,
+        styles,
+        text,
+        tag_count,
+        ignored_transforms,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,17 +1038,23 @@ fn parse_event_body(
     base_style: SceneStyle,
     styles: &HashMap<String, SceneStyle>,
     text: &str,
+    tag_count: &mut usize,
+    ignored_transforms: &mut usize,
 ) -> Result<Option<ParsedEvent>, SceneError> {
     let mut state = base_style.clone();
+    let mut shared_style = Rc::new(state.clone());
     let mut alignment = base_style.alignment;
     let mut align_set = false;
     let mut position = PositionSpec::Auto;
     let mut fade: Option<FadeSpec> = None;
     let mut transforms: Vec<TransformSpec> = Vec::new();
+    let mut shared_transforms = Rc::new(Vec::new());
     let mut drawing_scale: u8 = 0;
+    let mut drawing_points: usize = 0;
     let mut karaoke_cursor_ms: u64 = 0;
     let mut pending_karaoke: Option<(u64, u64)> = None;
-    let mut tag_count: usize = 0;
+    let mut total_text_bytes: usize = 0;
+    let mut span_count: usize = 0;
 
     let mut lines: Vec<ParsedLine> = vec![ParsedLine::default()];
     let mut brace_depth: usize = 0;
@@ -1030,7 +1069,9 @@ fn parse_event_body(
             }
             let start = idx + 1;
             idx += 1;
-            while idx < text.len() && brace_depth > 0 {
+            // Ferme au premier `}` (comportement libass / ST.3), en bornant les `{` imbriquées sans fermeture.
+            let mut closed = false;
+            while idx < text.len() {
                 match bytes[idx] {
                     b'{' => {
                         brace_depth += 1;
@@ -1038,13 +1079,19 @@ fn parse_event_body(
                             return Err(SceneError::BraceNestingTooDeep);
                         }
                     }
-                    b'}' => brace_depth -= 1,
+                    b'}' => {
+                        brace_depth = 0;
+                        closed = true;
+                        idx += 1;
+                        break;
+                    }
                     _ => {}
                 }
                 idx += 1;
             }
-            let end = if brace_depth == 0 { idx - 1 } else { idx };
+            let end = if closed { idx - 1 } else { idx };
             let block = &text[start..end];
+            let prev_transforms_len = transforms.len();
             parse_override_block(
                 block,
                 0,
@@ -1059,8 +1106,15 @@ fn parse_event_body(
                 &mut drawing_scale,
                 &mut karaoke_cursor_ms,
                 &mut pending_karaoke,
-                &mut tag_count,
+                tag_count,
+                ignored_transforms,
             )?;
+            if *shared_style != state {
+                shared_style = Rc::new(state.clone());
+            }
+            if transforms.len() != prev_transforms_len {
+                shared_transforms = Rc::new(transforms.clone());
+            }
             continue;
         }
         if bytes[idx] == b'}' {
@@ -1072,14 +1126,18 @@ fn parse_event_body(
         idx = next;
 
         if drawing_scale > 0 {
-            let cmds = parse_drawing_commands(segment, drawing_scale)?;
+            let cmds = parse_drawing_commands(segment, drawing_scale, &mut drawing_points)?;
             if !cmds.is_empty()
                 && let Some(line) = lines.last_mut()
             {
+                if span_count >= MAX_SPANS_PER_EVENT {
+                    return Err(SceneError::LineTooLarge);
+                }
+                span_count += 1;
                 line.spans.push(ParsedSpan {
                     text: String::new(),
-                    style: state.clone(),
-                    transforms: transforms.clone(),
+                    style: Rc::clone(&shared_style),
+                    transforms: Rc::clone(&shared_transforms),
                     karaoke: None,
                     drawing: cmds,
                 });
@@ -1094,7 +1152,15 @@ fn parse_event_body(
             if sb[s_idx] == b'\\' && s_idx + 1 < segment.len() {
                 match sb[s_idx + 1] {
                     b'N' => {
-                        push_parsed_span(&mut lines, &buf, &state, &transforms, pending_karaoke.take());
+                        push_parsed_span(
+                            &mut lines,
+                            &mut total_text_bytes,
+                            &mut span_count,
+                            &buf,
+                            &shared_style,
+                            &shared_transforms,
+                            pending_karaoke.take(),
+                        )?;
                         buf.clear();
                         if lines.len() >= MAX_EVENT_LINES {
                             return Err(SceneError::LineTooLarge);
@@ -1115,7 +1181,15 @@ fn parse_event_body(
             buf.push(ch);
             s_idx += ch.len_utf8();
         }
-        push_parsed_span(&mut lines, &buf, &state, &transforms, pending_karaoke.take());
+        push_parsed_span(
+            &mut lines,
+            &mut total_text_bytes,
+            &mut span_count,
+            &buf,
+            &shared_style,
+            &shared_transforms,
+            pending_karaoke.take(),
+        )?;
     }
 
     lines.retain(|l| !l.spans.is_empty());
@@ -1140,23 +1214,47 @@ fn parse_event_body(
 
 fn push_parsed_span(
     lines: &mut [ParsedLine],
-    text: &str,
-    style: &SceneStyle,
-    transforms: &[TransformSpec],
+    total_text_bytes: &mut usize,
+    span_count: &mut usize,
+    raw_text: &str,
+    style: &Rc<SceneStyle>,
+    transforms: &Rc<Vec<TransformSpec>>,
     karaoke: Option<(u64, u64)>,
-) {
-    if text.is_empty() {
-        return;
+) -> Result<(), SceneError> {
+    let cleaned = sanitize_segment(raw_text);
+    if cleaned.is_empty() {
+        return Ok(());
     }
+    if total_text_bytes.saturating_add(cleaned.len()) > MAX_CUE_TEXT_BYTES {
+        return Err(SceneError::LineTooLarge);
+    }
+    *total_text_bytes += cleaned.len();
     if let Some(line) = lines.last_mut() {
+        // Fusionne les fragments adjacents de même style/transformations (sans karaoké ni dessin) :
+        // évite l'explosion de spans sur `a{}a{}a{}...`.
+        if karaoke.is_none()
+            && let Some(last) = line.spans.last_mut()
+            && last.drawing.is_empty()
+            && last.karaoke.is_none()
+            && Rc::ptr_eq(&last.style, style)
+            && Rc::ptr_eq(&last.transforms, transforms)
+        {
+            last.text.push_str(&cleaned);
+            return Ok(());
+        }
+        if *span_count >= MAX_SPANS_PER_EVENT {
+            return Err(SceneError::LineTooLarge);
+        }
+        *span_count += 1;
         line.spans.push(ParsedSpan {
-            text: text.to_owned(),
-            style: style.clone(),
-            transforms: transforms.to_vec(),
+            text: cleaned,
+            style: Rc::clone(style),
+            transforms: Rc::clone(transforms),
             karaoke,
             drawing: Vec::new(),
         });
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1175,6 +1273,7 @@ fn parse_override_block(
     karaoke_cursor_ms: &mut u64,
     pending_karaoke: &mut Option<(u64, u64)>,
     tag_count: &mut usize,
+    ignored_transforms: &mut usize,
 ) -> Result<(), SceneError> {
     let bytes = block.as_bytes();
     let mut i = 0usize;
@@ -1182,7 +1281,7 @@ fn parse_override_block(
         let Some(rel) = block[i..].find('\\') else { break };
         i += rel + 1;
         *tag_count = tag_count.saturating_add(1);
-        if *tag_count > MAX_TAGS_PER_EVENT {
+        if *tag_count > MAX_TAGS_PER_FILE {
             return Err(SceneError::TooManyTags);
         }
         let start = i;
@@ -1191,7 +1290,7 @@ fn parse_override_block(
             match bytes[i] {
                 b'(' => paren_depth += 1,
                 b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'\\' if paren_depth == 0 => break,
+                b'\\' | b'{' if paren_depth == 0 => break,
                 _ => {}
             }
             i += 1;
@@ -1201,6 +1300,7 @@ fn parse_override_block(
             continue;
         }
         // Transformation \t(...) : vérifie la profondeur d'imbrication (critère 16.3).
+        // Au-delà de MAX_TRANSFORMS_PER_EVENT, les \t supplémentaires sont ignorées et comptées.
         if let Some(inner) = strip_paren_tag(tag, "t") {
             let next_depth = transform_depth + 1;
             if next_depth > MAX_TRANSFORM_DEPTH {
@@ -1209,22 +1309,31 @@ fn parse_override_block(
             let spec = parse_transform_spec(inner, next_depth, tag_count)?;
             if transforms.len() < MAX_TRANSFORMS_PER_EVENT {
                 transforms.push(spec);
+            } else {
+                *ignored_transforms = ignored_transforms.saturating_add(1);
             }
             continue;
         }
         if let Some(inner) = strip_paren_tag(tag, "pos") {
             let nums = parse_f32_list(inner);
             if nums.len() >= 2 && matches!(*position, PositionSpec::Auto) {
-                *position = PositionSpec::Pos(nums[0], nums[1]);
+                *position = PositionSpec::Pos(clamp_coord(nums[0]), clamp_coord(nums[1]));
             }
             continue;
         }
         if let Some(inner) = strip_paren_tag(tag, "move") {
             let nums = parse_f32_list(inner);
             if nums.len() >= 4 && matches!(*position, PositionSpec::Auto) {
-                let t1 = nums.get(4).map(|&v| v.max(0.0) as u64);
-                let t2 = nums.get(5).map(|&v| v.max(0.0) as u64);
-                *position = PositionSpec::Move { x1: nums[0], y1: nums[1], x2: nums[2], y2: nums[3], t1, t2 };
+                let t1 = nums.get(4).map(|&v| v.clamp(0.0, MAX_EVENT_DURATION_MS as f32) as u64);
+                let t2 = nums.get(5).map(|&v| v.clamp(0.0, MAX_EVENT_DURATION_MS as f32) as u64);
+                *position = PositionSpec::Move {
+                    x1: clamp_coord(nums[0]),
+                    y1: clamp_coord(nums[1]),
+                    x2: clamp_coord(nums[2]),
+                    y2: clamp_coord(nums[3]),
+                    t1,
+                    t2,
+                };
             }
             continue;
         }
@@ -1302,9 +1411,8 @@ fn parse_override_block(
             continue;
         }
         if let Some(rest) = tag.strip_prefix("fn") {
-            let s = rest.trim();
-            state.font_name =
-                if s.is_empty() { base_style.font_name.clone() } else { s.chars().take(MAX_FONT_NAME_BYTES).collect() };
+            let s = sanitize_font_name(rest);
+            state.font_name = if s.is_empty() { base_style.font_name.clone() } else { s };
             continue;
         }
         if let Some(rest) = tag.strip_prefix("alpha").or_else(|| tag.strip_prefix("1a")) {
@@ -1423,7 +1531,7 @@ fn parse_transform_spec(inner: &str, depth: usize, tag_count: &mut usize) -> Res
         let Some(rel) = tags_str[i..].find('\\') else { break };
         i += rel + 1;
         *tag_count = tag_count.saturating_add(1);
-        if *tag_count > MAX_TAGS_PER_EVENT {
+        if *tag_count > MAX_TAGS_PER_FILE {
             return Err(SceneError::TooManyTags);
         }
         let s = i;
@@ -1483,11 +1591,11 @@ fn parse_transform_spec(inner: &str, depth: usize, tag_count: &mut usize) -> Res
     Ok(TransformSpec { t1_ms, t2_ms, accel: if accel.is_finite() { accel } else { 1.0 }, target })
 }
 
-/// Analyse les commandes vectorielles d'un dessin `\p1`..`\p8` (`m`, `l`, `b`), bornées à [`MAX_DRAWING_POINTS`].
-fn parse_drawing_commands(raw: &str, scale_level: u8) -> Result<Vec<DrawingCommand>, SceneError> {
+/// Analyse les commandes vectorielles d'un dessin `\p1`..`\p8` (`m`, `l`, `b`), cumulées et bornées à
+/// [`MAX_DRAWING_POINTS`] sur l'ensemble de l'événement.
+fn parse_drawing_commands(raw: &str, scale_level: u8, points: &mut usize) -> Result<Vec<DrawingCommand>, SceneError> {
     let divisor = f32::from(1u16 << scale_level.saturating_sub(1).min(7));
     let mut cmds = Vec::new();
-    let mut points = 0usize;
     let mut tokens = raw.split_whitespace().peekable();
     let mut current_op = b'm';
 
@@ -1502,20 +1610,22 @@ fn parse_drawing_commands(raw: &str, scale_level: u8) -> Result<Vec<DrawingComma
         if !x1.is_finite() || !y1.is_finite() {
             continue;
         }
+        let x1 = clamp_coord(x1 / divisor);
+        let y1 = clamp_coord(y1 / divisor);
         match current_op {
             b'm' | b'n' => {
-                points += 1;
-                if points > MAX_DRAWING_POINTS {
+                *points = points.saturating_add(1);
+                if *points > MAX_DRAWING_POINTS {
                     return Err(SceneError::TooManyDrawingPoints);
                 }
-                cmds.push(DrawingCommand::MoveTo(x1 / divisor, y1 / divisor));
+                cmds.push(DrawingCommand::MoveTo(x1, y1));
             }
             b'l' => {
-                points += 1;
-                if points > MAX_DRAWING_POINTS {
+                *points = points.saturating_add(1);
+                if *points > MAX_DRAWING_POINTS {
                     return Err(SceneError::TooManyDrawingPoints);
                 }
-                cmds.push(DrawingCommand::LineTo(x1 / divisor, y1 / divisor));
+                cmds.push(DrawingCommand::LineTo(x1, y1));
             }
             b'b' => {
                 let (Some(t2), Some(t3), Some(t4), Some(t5)) =
@@ -1530,17 +1640,17 @@ fn parse_drawing_commands(raw: &str, scale_level: u8) -> Result<Vec<DrawingComma
                     && x3.is_finite()
                     && y3.is_finite()
                 {
-                    points += 3;
-                    if points > MAX_DRAWING_POINTS {
+                    *points = points.saturating_add(3);
+                    if *points > MAX_DRAWING_POINTS {
                         return Err(SceneError::TooManyDrawingPoints);
                     }
                     cmds.push(DrawingCommand::CubicTo(
-                        x1 / divisor,
-                        y1 / divisor,
-                        x2 / divisor,
-                        y2 / divisor,
-                        x3 / divisor,
-                        y3 / divisor,
+                        x1,
+                        y1,
+                        clamp_coord(x2 / divisor),
+                        clamp_coord(y2 / divisor),
+                        clamp_coord(x3 / divisor),
+                        clamp_coord(y3 / divisor),
                     ));
                 }
             }
@@ -1555,17 +1665,12 @@ fn parse_f32_list(s: &str) -> Vec<f32> {
 }
 
 fn parse_rgba(raw: &str) -> Option<Rgba> {
+    let color: Color = parse_ass_color(raw)?;
     let trimmed = raw.trim().trim_end_matches('&');
     let hex = trimmed.strip_prefix("&H").or_else(|| trimmed.strip_prefix("&h"))?;
-    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
     let val = u32::from_str_radix(hex, 16).ok()?;
     let ass_alpha = if hex.len() > 6 { ((val >> 24) & 0xFF) as u8 } else { 0 };
-    let b = ((val >> 16) & 0xFF) as u8;
-    let g = ((val >> 8) & 0xFF) as u8;
-    let r = (val & 0xFF) as u8;
-    Some(Rgba::from_ass_color(Color { r, g, b }, 255u8.saturating_sub(ass_alpha)))
+    Some(Rgba::from_ass_color(color, 255u8.saturating_sub(ass_alpha)))
 }
 
 fn parse_ass_alpha(raw: &str) -> Option<u8> {
@@ -1575,53 +1680,4 @@ fn parse_ass_alpha(raw: &str) -> Option<u8> {
         return None;
     }
     u8::from_str_radix(hex, 16).ok()
-}
-
-fn parse_timestamp(token: &str) -> Result<u64, SceneError> {
-    if token.is_empty() {
-        return Err(SceneError::InvalidTimestamp);
-    }
-    if token.starts_with('-') {
-        return Err(SceneError::NegativeTimestamp);
-    }
-    let (hms, frac) = token.split_once('.').ok_or(SceneError::InvalidTimestamp)?;
-    if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(SceneError::InvalidTimestamp);
-    }
-    let mut parts = hms.split(':');
-    let h_str = parts.next().ok_or(SceneError::InvalidTimestamp)?;
-    let m_str = parts.next().ok_or(SceneError::InvalidTimestamp)?;
-    let s_str = parts.next().ok_or(SceneError::InvalidTimestamp)?;
-    if parts.next().is_some()
-        || h_str.is_empty()
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-        || m_str.len() != 2
-        || !m_str.bytes().all(|b| b.is_ascii_digit())
-        || s_str.len() != 2
-        || !s_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(SceneError::InvalidTimestamp);
-    }
-    let hours: u64 = h_str.parse().map_err(|_| SceneError::TimestampOutOfRange)?;
-    let minutes: u64 = m_str.parse().map_err(|_| SceneError::InvalidTimestamp)?;
-    let seconds: u64 = s_str.parse().map_err(|_| SceneError::InvalidTimestamp)?;
-    if minutes >= 60 || seconds >= 60 {
-        return Err(SceneError::InvalidTimestamp);
-    }
-    let fv: u64 = frac.parse().map_err(|_| SceneError::InvalidTimestamp)?;
-    let millis = match frac.len() {
-        1 => fv * 100,
-        2 => fv * 10,
-        _ => fv,
-    };
-    let total = hours
-        .checked_mul(3_600_000)
-        .and_then(|v| v.checked_add(minutes * 60_000))
-        .and_then(|v| v.checked_add(seconds * 1_000))
-        .and_then(|v| v.checked_add(millis))
-        .ok_or(SceneError::TimestampOutOfRange)?;
-    if total > MAX_TIME_MS {
-        return Err(SceneError::TimestampOutOfRange);
-    }
-    Ok(total)
 }
