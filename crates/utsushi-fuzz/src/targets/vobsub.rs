@@ -2,7 +2,7 @@
 
 use utsushi_analyze::subtitles::image::ImageCue;
 use utsushi_analyze::subtitles::vobsub::{
-    MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, VobSubDecoder, parse_idx, parse_vobsub_pair,
+    MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, MAX_TOTAL_EMITTED_BYTES, VobSubDecoder, parse_idx, parse_vobsub_pair,
 };
 
 use crate::harness::Target;
@@ -17,7 +17,18 @@ fn vobsub_seeds() -> Vec<Vec<u8>> {
         include_bytes!("../../../../fuzz/seeds/vobsub/st6-04-ZZ-TEST-hostile-rle.spu").to_vec(),
         include_bytes!("../../../../fuzz/seeds/vobsub/st6-05-ZZ-TEST-bad-coords-offsets.spu").to_vec(),
         include_bytes!("../../../../fuzz/seeds/vobsub/st6-06-ZZ-TEST-truncated-idx.idx").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/vobsub/st6-07-ZZ-TEST-same-filepos.bin").to_vec(),
     ]
+}
+
+fn cues_indexed_bytes(cues: &[ImageCue]) -> usize {
+    let mut total = 0usize;
+    for cue in cues {
+        for img in &cue.images {
+            total = total.saturating_add(img.pixels.len()).saturating_add(img.palette.len().saturating_mul(4));
+        }
+    }
+    total
 }
 
 fn check_vobsub_cues(cues: &[ImageCue]) -> Result<(), String> {
@@ -57,13 +68,50 @@ pub fn vobsub_check(bytes: &[u8]) -> Result<(), String> {
         check_vobsub_cues(&cues)?;
     }
 
-    // 3. Analyse comme bloc SPU brut MKV `S_VOBSUB` avec un `CodecPrivate` de reference.
+    // 3. Analyse comme blocs SPU bruts MKV `S_VOBSUB` avec chemin fenetre (`drain_cues()`).
     const DEFAULT_CODEC_PRIVATE: &[u8] = b"size: 720x576\n";
-    if let Ok(mut dec) = VobSubDecoder::from_codec_private(DEFAULT_CODEC_PRIVATE)
-        && dec.push_mkv_block(1_000, bytes).is_ok()
-    {
-        let cues = dec.finish();
-        check_vobsub_cues(&cues)?;
+    if let Ok(mut dec) = VobSubDecoder::from_codec_private(DEFAULT_CODEC_PRIVATE) {
+        let mut total_emitted_cues = 0usize;
+        let mut total_emitted_bytes = 0usize;
+
+        // Soumet `bytes` puis une seconde tranche (ou le meme bloc) en exercant `drain_cues()`.
+        let slices: [&[u8]; 2] = if bytes.len() >= 8 {
+            let mid = bytes.len() / 2;
+            [bytes, &bytes[mid..]]
+        } else {
+            [bytes, bytes]
+        };
+
+        for (i, slice) in slices.iter().enumerate() {
+            let pts_ms = (i as u64 + 1) * 2_000;
+            if dec.push_mkv_block(pts_ms, slice).is_ok() {
+                if dec.live_indexed_bytes() > MAX_LIVE_INDEXED_BYTES {
+                    return Err("live_indexed_bytes VobSub depasse apres push_mkv_block".to_owned());
+                }
+                if dec.total_emitted_bytes() > MAX_TOTAL_EMITTED_BYTES {
+                    return Err("total_emitted_bytes VobSub depasse apres push_mkv_block".to_owned());
+                }
+                let drained = dec.drain_cues();
+                check_vobsub_cues(&drained)?;
+                total_emitted_cues = total_emitted_cues.saturating_add(drained.len());
+                total_emitted_bytes = total_emitted_bytes.saturating_add(cues_indexed_bytes(&drained));
+                if dec.live_indexed_bytes() > MAX_LIVE_INDEXED_BYTES {
+                    return Err("live_indexed_bytes VobSub depasse apres drain_cues".to_owned());
+                }
+            }
+        }
+
+        let rest = dec.finish();
+        check_vobsub_cues(&rest)?;
+        total_emitted_cues = total_emitted_cues.saturating_add(rest.len());
+        total_emitted_bytes = total_emitted_bytes.saturating_add(cues_indexed_bytes(&rest));
+
+        if total_emitted_cues > MAX_IMAGE_CUES {
+            return Err("nombre cumule de cues VobSub depasse MAX_IMAGE_CUES".to_owned());
+        }
+        if total_emitted_bytes > MAX_TOTAL_EMITTED_BYTES {
+            return Err("volume cumule de cues VobSub depasse MAX_TOTAL_EMITTED_BYTES".to_owned());
+        }
     }
     Ok(())
 }

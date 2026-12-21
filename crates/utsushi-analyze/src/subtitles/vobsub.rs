@@ -27,6 +27,9 @@ pub const MAX_SUB_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SPU_BYTES: usize = 1024 * 1024;
 /// Budget cumule maximal d'octets de pixels indexes et palettes vivants (32 Mio, section 4.3).
 pub const MAX_LIVE_INDEXED_BYTES: usize = 32 * 1024 * 1024;
+/// Plafond cumule maximal d'octets de pixels indexes et palettes emis sur toute la duree de vie
+/// d'un [`VobSubDecoder`] (64 Mio), jamais remis a zero par [`VobSubDecoder::drain_cues`].
+pub const MAX_TOTAL_EMITTED_BYTES: usize = 64 * 1024 * 1024;
 const PALETTE_ENTRY_BYTES: usize = 4;
 const SPU_PALETTE_BYTES: usize = 4 * PALETTE_ENTRY_BYTES;
 /// Dimension maximale (largeur ou hauteur) d'une image ou d'un canevas (section 4.3).
@@ -172,6 +175,12 @@ pub fn rgb_nibble_alpha_to_premultiplied(rgb: [u8; 3], alpha_nibble: u8) -> Rgba
 }
 
 /// Analyse un en-tete `.idx` ou `CodecPrivate` MKV `S_VOBSUB`.
+///
+/// Choix de tolerance :
+/// - une directive `size:` invalide ou hors bornes refuse tout le `.idx` (`Err(VobSubError::InvalidIdx)`),
+///   car les dimensions du canevas conditionnent la validation de chaque rectangle SPU ;
+/// - une directive `palette:` invalide est ignoree avec repli sur la palette par defaut (`has_palette == false`),
+///   afin de ne pas bloquer le decodage sur un en-tete partiellement malforme.
 pub fn parse_idx(bytes: &[u8]) -> Result<VobSubIdx, VobSubError> {
     if bytes.len() > MAX_IDX_BYTES {
         return Err(VobSubError::IdxTooLarge);
@@ -849,12 +858,15 @@ fn finalize_open_spu(spu: DecodedSpu, next_start_ms: Option<u64>) -> Option<Imag
 
 /// Decode une paire de fichiers VobSub (`.idx` + `.sub`) en une liste d'images de sous-titres.
 ///
-/// Un paquet SPU invalide, tronque, hors budget ou dont `filepos` depasse la fin de `.sub` est
-/// ecarte sans panique et les entrees suivantes continuent d'etre lues.
+/// Un paquet SPU invalide, tronque, hors budget, dont `filepos` n'est pas strictement croissant ou
+/// depasse la fin de `.sub` est ecarte sans panique et les entrees suivantes continuent d'etre lues.
+/// Le volume cumule d'octets SPU extraits du `.sub` est plafonne a [`MAX_SUB_BYTES`] (64 Mio).
 ///
 /// Le budget memoire vivant de 32 Mio ([`MAX_LIVE_INDEXED_BYTES`]) s'applique a l'ensemble des cues
 /// gardees en memoire d'un coup par cette fonction. Pour les flux longs, utiliser [`VobSubDecoder`]
-/// et vider regulierement les cues terminees avec [`VobSubDecoder::drain_cues`].
+/// et appeler [`VobSubDecoder::drain_cues`] **uniquement si l'appelant libere aussitot** les cues
+/// livrees (par exemple apres envoi IPC), dans la limite du plafond cumule global
+/// [`MAX_TOTAL_EMITTED_BYTES`] (64 Mio).
 pub fn parse_vobsub_pair(idx_bytes: &[u8], sub_bytes: &[u8]) -> Result<Vec<ImageCue>, VobSubError> {
     if sub_bytes.len() > MAX_SUB_BYTES {
         return Err(VobSubError::SubTooLarge);
@@ -862,12 +874,36 @@ pub fn parse_vobsub_pair(idx_bytes: &[u8], sub_bytes: &[u8]) -> Result<Vec<Image
     let idx = parse_idx(idx_bytes)?;
     let entries = idx.entries.clone();
     let mut decoder = VobSubDecoder::from_idx(idx);
+    let mut last_filepos: Option<u64> = None;
+    let mut total_extracted_bytes = 0usize;
 
     for (i, entry) in entries.iter().enumerate() {
-        let next_filepos = entries.get(i + 1).map(|e| e.filepos);
-        let Some(spu_bytes) = extract_spu_from_sub(sub_bytes, entry.filepos, next_filepos) else {
+        let Ok(start) = usize::try_from(entry.filepos) else {
+            decoder.discarded_packets = decoder.discarded_packets.saturating_add(1);
             continue;
         };
+        if start >= sub_bytes.len() {
+            decoder.discarded_packets = decoder.discarded_packets.saturating_add(1);
+            continue;
+        }
+        if let Some(prev) = last_filepos
+            && entry.filepos <= prev
+        {
+            decoder.discarded_packets = decoder.discarded_packets.saturating_add(1);
+            continue;
+        }
+        last_filepos = Some(entry.filepos);
+
+        let next_filepos = entries.get(i + 1).map(|e| e.filepos);
+        let Some(spu_bytes) = extract_spu_from_sub(sub_bytes, entry.filepos, next_filepos) else {
+            decoder.discarded_packets = decoder.discarded_packets.saturating_add(1);
+            continue;
+        };
+        let next_total = total_extracted_bytes.saturating_add(spu_bytes.len());
+        if next_total > MAX_SUB_BYTES {
+            return Err(VobSubError::SubTooLarge);
+        }
+        total_extracted_bytes = next_total;
         decoder.push_spu_packet(entry.timestamp_ms, &spu_bytes);
     }
 
@@ -882,6 +918,7 @@ pub struct VobSubDecoder {
     pending_open_bytes: usize,
     cues: Vec<ImageCue>,
     cues_indexed_bytes: usize,
+    total_emitted_bytes: usize,
     emitted_cues: usize,
     discarded_packets: u64,
     budget_discarded_packets: u64,
@@ -896,6 +933,7 @@ impl fmt::Debug for VobSubDecoder {
             .field("emitted_cues", &self.emitted_cues)
             .field("has_pending_open", &self.pending_open.is_some())
             .field("live_indexed_bytes", &self.live_indexed_bytes())
+            .field("total_emitted_bytes", &self.total_emitted_bytes)
             .field("total_bytes", &self.total_bytes)
             .field("discarded_packets", &self.discarded_packets)
             .field("budget_discarded_packets", &self.budget_discarded_packets)
@@ -913,6 +951,7 @@ impl VobSubDecoder {
             pending_open_bytes: 0,
             cues: Vec::new(),
             cues_indexed_bytes: 0,
+            total_emitted_bytes: 0,
             emitted_cues: 0,
             discarded_packets: 0,
             budget_discarded_packets: 0,
@@ -938,7 +977,8 @@ impl VobSubDecoder {
         self.discarded_packets
     }
 
-    /// Nombre de paquets SPU ecartes pour depassement du budget memoire ([`MAX_LIVE_INDEXED_BYTES`]).
+    /// Nombre de paquets SPU ecartes pour depassement du budget memoire vivant
+    /// ([`MAX_LIVE_INDEXED_BYTES`]) ou du plafond cumule global ([`MAX_TOTAL_EMITTED_BYTES`]).
     #[must_use]
     pub fn budget_discarded_packets(&self) -> u64 {
         self.budget_discarded_packets
@@ -956,10 +996,21 @@ impl VobSubDecoder {
         self.cues_indexed_bytes.saturating_add(self.pending_open_bytes)
     }
 
+    /// Nombre cumule d'octets de pixels indexes et palettes emis sur toute la duree de vie du
+    /// decodeur (jamais remis a zero par [`Self::drain_cues`]).
+    #[must_use]
+    pub fn total_emitted_bytes(&self) -> usize {
+        self.total_emitted_bytes
+    }
+
     /// Vide et renvoie les cues terminees deja accumulees, liberant leurs octets du budget vivant.
     ///
+    /// **Contrat d'appel** : cette methode ne doit etre appelee **que si l'appelant libere aussitot**
+    /// les cues livrees (par exemple apres envoi IPC ou rendu), sans les re-accumuler en memoire.
+    ///
     /// Une eventuelle cue encore ouverte (sans `STP_DSP`) reste dans le decodeur.
-    /// Le plafond cumule [`MAX_IMAGE_CUES`] reste applique sur l'ensemble du flux.
+    /// Les plafonds cumules [`MAX_IMAGE_CUES`] et [`MAX_TOTAL_EMITTED_BYTES`] (64 Mio) restent
+    /// appliques sur toute la duree de vie du decodeur et ne sont jamais remis a zero.
     #[must_use]
     pub fn drain_cues(&mut self) -> Vec<ImageCue> {
         self.cues_indexed_bytes = 0;
@@ -968,7 +1019,11 @@ impl VobSubDecoder {
 
     /// Soumet un bloc MKV `S_VOBSUB` (paquet SPU brut sans en-tete PES) a l'horodatage `pts_ms`.
     ///
-    /// Un bloc SPU corrompu, hors bornes internes ou hors budget vivant est ecarte sans panique
+    /// Erreurs retournees :
+    /// - `Err(VobSubError::SpuTooLarge)` si `block.len()` depasse 1 Mio ([`MAX_SPU_BYTES`]) ;
+    /// - `Err(VobSubError::SubTooLarge)` si le volume cumule des blocs depasse [`MAX_SUB_BYTES`].
+    ///
+    /// Un bloc SPU corrompu, hors bornes internes ou hors budget memoire est ecarte sans panique
     /// (retourne `Ok(())`) afin que les blocs suivants restent lus.
     pub fn push_mkv_block(&mut self, pts_ms: u64, block: &[u8]) -> Result<(), VobSubError> {
         if block.len() > MAX_SPU_BYTES {
@@ -986,7 +1041,10 @@ impl VobSubDecoder {
 
     fn push_spu_packet(&mut self, pts_ms: u64, spu: &[u8]) {
         let allocate_pixels = self.emitted_cues < MAX_IMAGE_CUES || self.pending_open.is_some();
-        let remaining_budget = MAX_LIVE_INDEXED_BYTES.saturating_sub(self.live_indexed_bytes());
+        let remaining_live = MAX_LIVE_INDEXED_BYTES.saturating_sub(self.live_indexed_bytes());
+        let committed_total = self.total_emitted_bytes.saturating_add(self.pending_open_bytes);
+        let remaining_total = MAX_TOTAL_EMITTED_BYTES.saturating_sub(committed_total);
+        let remaining_budget = remaining_live.min(remaining_total);
 
         let decoded = match decode_spu_packet(spu, &self.idx, pts_ms, remaining_budget, allocate_pixels) {
             DecodeSpuOutcome::Decoded(d) => d,
@@ -1033,6 +1091,7 @@ impl VobSubDecoder {
         self.cues.push(cue);
         self.emitted_cues = self.emitted_cues.saturating_add(1);
         self.cues_indexed_bytes = self.cues_indexed_bytes.saturating_add(bytes);
+        self.total_emitted_bytes = self.total_emitted_bytes.saturating_add(bytes);
     }
 
     /// Termine le flux, ferme une eventuelle cue encore ouverte et retourne les cues restantes

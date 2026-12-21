@@ -2,11 +2,13 @@
 //!
 //! 100 % donnees synthetiques (`ZZ-TEST-*`), aucun acces reseau ni disque.
 
+use std::time::{Duration, Instant};
+
 use utsushi_analyze::subtitles::image::{ImageCue, ImageError, PalettedImage, Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::vobsub::{
     MAX_CUE_DURATION_MS, MAX_IDX_BYTES, MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGES_PER_CUE, MAX_LIVE_INDEXED_BYTES,
-    MAX_PALETTE_ENTRIES, MAX_SPU_BYTES, MAX_SUB_BYTES, MAX_TIME_MS, VobSubDecoder, VobSubError, parse_idx,
-    parse_vobsub_pair, rgb_nibble_alpha_to_premultiplied,
+    MAX_PALETTE_ENTRIES, MAX_SPU_BYTES, MAX_SUB_BYTES, MAX_TIME_MS, MAX_TOTAL_EMITTED_BYTES, VobSubDecoder,
+    VobSubError, parse_idx, parse_vobsub_pair, rgb_nibble_alpha_to_premultiplied,
 };
 
 /// Construit un paquet SPU synthetique valide avec les parametres donnes.
@@ -414,11 +416,12 @@ fn given_grosses_cues_depassant_32_mio_when_non_videes_then_budget_plafonne_et_d
     }
 
     assert_eq!(dec.budget_discarded_packets(), 10);
-    let drained = dec.drain_cues();
-    assert_eq!(drained.len(), expected_max);
+    let drained_len = dec.drain_cues().len();
+    assert_eq!(drained_len, expected_max);
     assert_eq!(dec.live_indexed_bytes(), 0);
 
-    // Apres drain_cues(), le budget est libere et une nouvelle grosse cue est acceptee.
+    // Apres drain_cues() (et liberation immediate par l'appelant), le budget vivant est libere
+    // et une nouvelle grosse cue est acceptee tant que le plafond cumule 64 Mio n'est pas atteint.
     dec.push_mkv_block(1_000_000, &big_spu).expect("nouvelle cue acceptee apres drain");
     let rest = dec.finish();
     assert_eq!(rest.len(), 1);
@@ -426,25 +429,78 @@ fn given_grosses_cues_depassant_32_mio_when_non_videes_then_budget_plafonne_et_d
 }
 
 #[test]
-fn given_flux_plus_de_400_grosses_cues_when_vide_regulierement_par_drain_cues_then_aucune_perte() {
+fn given_flux_45_mio_puis_depassement_64_mio_when_vide_par_drain_cues_then_45_mio_passe_et_64_mio_plafonne() {
     let mut dec = VobSubDecoder::from_codec_private(sample_idx_header().as_bytes()).expect("idx valide");
     let big_spu = build_large_compact_spu(720, 120, Some(90));
-    let total_cues = 450usize; // ~38,9 Mio cumules > 32 Mio
-    let mut collected = 0usize;
+    let cue_bytes = 720 * 120 + 16; // 86 416 octets par cue
+    let phase1_cues = 545usize; // ~45 Mio (> 32 Mio, <= 64 Mio)
+    let max_total_cues = MAX_TOTAL_EMITTED_BYTES / cue_bytes;
+    assert!(phase1_cues < max_total_cues);
 
-    for i in 0..total_cues {
+    let mut collected = 0usize;
+    for i in 0..phase1_cues {
         let pts = (i as u64) * 2_000;
         dec.push_mkv_block(pts, &big_spu).expect("bloc valide");
         assert!(dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES);
+        assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
         if (i + 1) % 50 == 0 {
-            let batch = dec.drain_cues();
-            collected += batch.len();
+            // Les cues retournees sont comptees puis liberees aussitot (aucune accumulation en Vec).
+            collected += dec.drain_cues().len();
             assert_eq!(dec.live_indexed_bytes(), 0);
         }
     }
-    collected += dec.finish().len();
+    collected += dec.drain_cues().len();
+    assert_eq!(collected, phase1_cues);
+    assert_eq!(dec.budget_discarded_packets(), 0);
+    assert!(dec.total_emitted_bytes() > MAX_LIVE_INDEXED_BYTES);
+    assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
 
-    assert_eq!(collected, total_cues);
+    // Poursuite du flux au-dela du plafond cumule global de 64 Mio : les cues excedentaires
+    // sont ecartees proprement avant allocation.
+    let extra = 10usize;
+    for i in phase1_cues..(max_total_cues + extra) {
+        let pts = (i as u64) * 2_000;
+        dec.push_mkv_block(pts, &big_spu).expect("depassement 64 Mio sans erreur fatale");
+        assert!(dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES);
+        assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
+        if (i + 1) % 50 == 0 {
+            collected += dec.drain_cues().len();
+        }
+    }
+    assert_eq!(dec.budget_discarded_packets(), extra as u64);
+    assert!(dec.budget_discarded_packets() > 0);
+    collected += dec.finish().len();
+    assert_eq!(collected, max_total_cues);
+}
+
+#[test]
+fn given_50_000_entrees_idx_meme_filepos_when_parse_vobsub_pair_then_termine_vite_et_ecarte_doublons() {
+    // SPU valide ~62 Kio (< 65 535 octets encodables en u16) : 220x576 en RLE 2 bits (110 octets/ligne).
+    let field_rle = vec![0x55u8; 110 * 288];
+    let spu =
+        build_spu(0, 0, 219, 575, [0, 1, 2, 3], [0, 15, 15, 15], &field_rle, &field_rle, 0, Some(90), false, false);
+    assert!(spu.len() > 60_000 && spu.len() <= 65_535);
+    let sub = wrap_spu_in_mpeg2_ps(&spu, 2_000);
+
+    let mut idx = String::with_capacity(50_000 * 48 + 256);
+    idx.push_str(&sample_idx_header());
+    for i in 0..50_000u64 {
+        let sec = i % 60;
+        let min = (i / 60) % 60;
+        let hour = i / 3_600;
+        idx.push_str(&format!("timestamp: {hour:02}:{min:02}:{sec:02}:000, filepos: 000000000\n"));
+    }
+
+    let started = Instant::now();
+    let cues = parse_vobsub_pair(idx.as_bytes(), &sub).expect("paire VobSub avec filepos repetes");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "parse_vobsub_pair trop lent sur 50 000 doublons de filepos : {elapsed:?}"
+    );
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].validate(), Ok(()));
 }
 
 #[test]
