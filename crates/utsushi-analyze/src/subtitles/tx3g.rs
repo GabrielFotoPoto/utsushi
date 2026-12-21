@@ -32,13 +32,10 @@ impl std::fmt::Debug for Tx3gSample<'_> {
 
 /// Analyse un echantillon tx3g et rend sa cue, ou `None` s'il est vide, invalide ou hors bornes.
 pub fn parse_sample(sample: &[u8], start_ms: u64, end_ms: u64) -> Option<Cue> {
-    if sample.is_empty() || sample.len() > MAX_TX3G_SAMPLE_BYTES {
+    if sample.len() < 2 || sample.len() > MAX_TX3G_SAMPLE_BYTES {
         return None;
     }
     if end_ms <= start_ms || end_ms > MAX_TIME_MS || end_ms - start_ms > MAX_CUE_DURATION_MS {
-        return None;
-    }
-    if sample.len() < 2 {
         return None;
     }
     let text_len = usize::from(u16::from_be_bytes([sample[0], sample[1]]));
@@ -103,7 +100,7 @@ fn build_lines(text: &str) -> Option<Vec<CueLine>> {
     let mut text_bytes = 0usize;
     for raw in normalized.split('\n') {
         let clean = super::text::sanitize_segment(raw);
-        if clean.is_empty() {
+        if clean.trim().is_empty() {
             continue;
         }
         if lines.len() >= MAX_CUE_LINES || text_bytes.saturating_add(clean.len()) > MAX_CUE_TEXT_BYTES {

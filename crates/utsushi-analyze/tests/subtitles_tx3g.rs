@@ -1,5 +1,6 @@
 //! Tests ST.4 : analyseur tx3g (echantillons texte MP4), donnees fictives ZZ-TEST-*.
 
+use utsushi_analyze::subtitles::cue::MAX_CUES;
 use utsushi_analyze::subtitles::tx3g::{MAX_TX3G_SAMPLE_BYTES, Tx3gSample, parse_sample, parse_samples};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -141,6 +142,32 @@ fn given_des_caracteres_de_controle_et_bidi_when_le_texte_est_analyse_then_il_es
     assert_eq!(parse_sample(&valid_sample(&exact), 0, 1_000).expect("2048 octets").plain_text().len(), 2_048);
     let too_many_bytes = "C".repeat(2_049);
     assert!(parse_sample(&valid_sample(&too_many_bytes), 0, 1_000).is_none());
+}
+
+#[test]
+fn given_des_lignes_d_espaces_ou_de_tabulations_when_le_texte_est_analyse_then_elles_sont_ecartees() {
+    let cue = parse_sample(&valid_sample("ZZ-TEST-un\n   \t  \nZZ-TEST-deux"), 0, 1_000).expect("lignes utiles");
+    assert_eq!(cue.plain_text(), "ZZ-TEST-un\nZZ-TEST-deux");
+    assert_eq!(cue.lines.len(), 2);
+    assert!(parse_sample(&valid_sample(" \t  "), 0, 1_000).is_none());
+}
+
+#[test]
+fn given_la_graine_windows1252_when_elle_est_analysee_then_l_echantillon_est_rejete() {
+    let seed = include_bytes!("../../../fuzz/seeds/tx3g/04-windows1252.bin");
+    assert_eq!(seed, &[0x00, 0x09, b'Z', b'Z', b'-', b'T', b'E', b'S', b'T', b'-', 0xE9]);
+    assert!(parse_sample(seed, 0, 1_000).is_none());
+    assert!(parse_samples(&[Tx3gSample { start_ms: 0, end_ms: 1_000, data: seed }]).is_empty());
+}
+
+#[test]
+fn given_plus_de_max_cues_when_parse_samples_tourne_then_le_plafond_est_respecte() {
+    let data = valid_sample("ZZ-TEST-plafond");
+    let sample = Tx3gSample { start_ms: 0, end_ms: 1_000, data: &data };
+    let samples = vec![sample; MAX_CUES + 1];
+    let cues = parse_samples(&samples);
+    assert_eq!(cues.len(), MAX_CUES);
+    assert!(cues.iter().all(|cue| cue.plain_text() == "ZZ-TEST-plafond"));
 }
 
 #[test]
