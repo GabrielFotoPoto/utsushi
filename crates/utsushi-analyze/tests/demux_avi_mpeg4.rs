@@ -1107,7 +1107,7 @@ fn f6b2_defenses_keyframe_scan_bound_and_codec_private_limit() {
     let before = reads.load(Ordering::Relaxed);
     d.seek(1005 * 40_000).expect("seek borne OK");
     let delta = reads.load(Ordering::Relaxed) - before;
-    assert!(delta <= 1005, "seek doit rester borne par MAX_KEYFRAME_SCAN (delta={delta})");
+    assert!(delta <= 1000, "seek doit rester borne par MAX_KEYFRAME_SCAN (delta={delta})");
     let first = d.next_packet().expect("paquet 0").expect("present");
     assert_eq!(first.data, k0);
 }
