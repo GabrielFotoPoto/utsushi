@@ -1158,8 +1158,9 @@ impl App {
         let is_excluded = self.file.borrow().as_ref().is_some_and(|file| file.is_excluded);
         let title = self.main.global::<Texts>().get_smtc_title();
         let (has_video, is_playing, is_ended) = (model.has_video(), model.is_playing(), model.is_ended());
-        let is_private = self.storage.is_private();
-        let snapshot = compute_snapshot(is_private, is_excluded, has_video, is_playing, is_ended, &title);
+        // Sans vidéo, les touches multimédia restent à un autre lecteur.
+        let is_silent = self.storage.is_private() || !has_video;
+        let snapshot = compute_snapshot(is_silent, is_excluded, has_video, is_playing, is_ended, &title);
         self.now_playing.borrow_mut().apply(&snapshot);
     }
 

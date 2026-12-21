@@ -82,8 +82,10 @@ impl Storage {
         self.data.borrow().is_private()
     }
 
+    /// Une liste d'exclusion illisible exclut tout : elle ne dit plus quels dossiers taire (C102).
     pub fn is_excluded(&self, path: &Path) -> bool {
-        self.data.borrow().is_excluded(path)
+        let data = self.data.borrow();
+        data.exclusions_unreadable() || data.is_excluded(path)
     }
 
     /// De 0 à 100.
@@ -223,5 +225,23 @@ impl Storage {
         main.set_recents_enabled(data.recents_enabled());
         main.set_recents(ModelRc::new(VecModel::from(recents.iter().map(row).collect::<Vec<_>>())));
         *self.recents.borrow_mut() = recents.into_iter().map(|item| item.path).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn une_liste_d_exclusion_illisible_exclut_tous_les_fichiers() {
+        let folder = std::env::temp_dir().join(format!("DEMO-utsushi-exclusions-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let is_excluded =
+            || Storage::new(Data::from_dir(Ok(folder.clone()), now())).is_excluded(Path::new("/DEMO/film.mov"));
+        let before = is_excluded();
+        std::fs::write(folder.join("exclusions.dat"), "corrompu").unwrap();
+        let after = is_excluded();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((before, after), (false, true));
     }
 }

@@ -36,7 +36,7 @@ mod scenario {
         NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSString};
-    use objc2_media_player::MPNowPlayingInfoCenter;
+    use objc2_media_player::{MPNowPlayingInfoCenter, MPRemoteCommandCenter};
     use slint::{ComponentHandle, Model as _, Timer};
     use utsushi_app::data::{Data, RecentItem};
     use utsushi_app::macos::app::{App, Launch, launch};
@@ -88,6 +88,12 @@ mod scenario {
 
     /// Le système affiche quelque chose dans « À l'écoute ».
     #[allow(unsafe_code)]
+    /// Les touches multimédia arrivent-elles ici plutôt qu'à un autre lecteur ?
+    fn takes_media_keys() -> bool {
+        // SAFETY : simples lectures.
+        unsafe { MPRemoteCommandCenter::sharedCommandCenter().togglePlayPauseCommand().isEnabled() }
+    }
+
     fn is_published() -> bool {
         // SAFETY : simple lecture.
         unsafe { MPNowPlayingInfoCenter::defaultCenter().nowPlayingInfo() }.is_some()
@@ -418,7 +424,9 @@ mod scenario {
             let resume = std::fs::read_to_string(data_folder().join("resume.dat")).expect("reprise");
             assert!(!resume.contains("DEMO") && resume.lines().count() == 2, "{resume}");
 
+            assert!(takes_media_keys());
             self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            assert!(!takes_media_keys(), "sans vidéo, les touches restent à un autre lecteur");
             assert!(self.main().get_recents().row_data(1).is_some_and(|row| row.name == "DEMO-long.mov"));
             self.main().invoke_open_recent(1);
             self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;

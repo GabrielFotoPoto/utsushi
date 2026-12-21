@@ -28,7 +28,7 @@ pub struct NowPlaying {
 
 impl NowPlaying {
     /// `on_request` peut être appelé depuis un autre fil d'exécution.
-    pub fn new(on_request: impl Fn(SystemRequest) + Clone + Send + 'static) -> NowPlaying {
+    pub fn new(on_request: impl Fn(SystemRequest) + Clone + Send + Sync + 'static) -> NowPlaying {
         // SAFETY : objets partagés de MediaPlayer, toujours présents.
         let (center, remote) =
             unsafe { (MPNowPlayingInfoCenter::defaultCenter(), MPRemoteCommandCenter::sharedCommandCenter()) };
@@ -48,7 +48,7 @@ impl NowPlaying {
                 on_request(request);
                 MPRemoteCommandHandlerStatus::Success
             });
-            // SAFETY : le bloc a la signature attendue ; il est `Send` et MediaPlayer le garde jusqu'à `removeTarget:`.
+            // SAFETY : le bloc a la signature attendue ; il est `Send` et `Sync`, et MediaPlayer le garde jusqu'à `removeTarget:`.
             let target = unsafe { command.addTargetWithHandler(&handler) };
             (command, target)
         };
