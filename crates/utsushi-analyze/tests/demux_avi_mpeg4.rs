@@ -4,9 +4,9 @@
 
 use std::io::Cursor;
 
-use utsushi_analyze::demux::avi::AviDemuxer;
 use utsushi_analyze::demux::DemuxPacket;
-use utsushi_ipc::mpeg4::{find_and_parse_vol, VopType};
+use utsushi_analyze::demux::avi::AviDemuxer;
+use utsushi_ipc::mpeg4::{VopType, find_and_parse_vol};
 use utsushi_ipc::{Codec, ErrorCode};
 
 /// Ecrivain bit a bit pour construire des en-tetes VOL MPEG-4 Part 2 synthetiques.
@@ -80,25 +80,48 @@ fn build_vol(width: u16, height: u16, qpel: bool, gmc: bool, interlaced: bool) -
     bw.write_bits(u32::from(qpel), 1); // quarter_sample
     bw.write_bits(1, 1); // complexity_estimation_disable
     bw.write_bits(1, 1); // resync_marker_disable
+    bw.write_bits(0, 1); // data_partitioned = 0
+    bw.write_bits(0, 1); // newpred_enable = 0 (verid = 2)
+    bw.write_bits(0, 1); // reduced_resolution_vop_enable = 0 (verid = 2)
+    bw.write_bits(0, 1); // scalability = 0
     out.extend_from_slice(&bw.finish());
     out
 }
 
+/// Construit un en-tete VOP MPEG-4 Part 2 conforme ISO/IEC 14496-2 6.2.5 pour `vop_time_increment_resolution = 30_000`
+/// (15 bits de `vop_time_increment`).
 fn make_vop(vop_type: VopType, payload: &[u8]) -> Vec<u8> {
     let type_bits = match vop_type {
-        VopType::I => 0b00_000000u8,
-        VopType::P => 0b01_000000u8,
-        VopType::B => 0b10_000000u8,
-        VopType::S => 0b11_000000u8,
+        VopType::I => 0u32,
+        VopType::P => 1,
+        VopType::B => 2,
+        VopType::S => 3,
     };
-    let mut out = vec![0x00, 0x00, 0x01, 0xB6, type_bits | 0x10];
+    let mut bw = BitWriter::new();
+    bw.write_bits(type_bits, 2); // vop_coding_type
+    bw.write_bits(0, 1); // modulo_time_base = 0
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(0, 15); // vop_time_increment (15 bits pour res = 30_000)
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(1, 1); // vop_coded = 1
+    let mut out = vec![0x00, 0x00, 0x01, 0xB6];
+    out.extend_from_slice(&bw.finish());
     out.extend_from_slice(payload);
     out
 }
 
-/// N-VOP minimal de 7 octets (packed bitstream Xvid, `vop_coded = 0`).
+/// N-VOP minimal de 7 octets (packed bitstream Xvid, `vop_coded = 0`, conforme ISO/IEC 14496-2 6.2.5).
 fn make_nvop() -> Vec<u8> {
-    vec![0x00, 0x00, 0x01, 0xB6, 0x50, 0x00, 0x00]
+    let mut bw = BitWriter::new();
+    bw.write_bits(1, 2); // vop_coding_type = P
+    bw.write_bits(0, 1); // modulo_time_base = 0
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(0, 15); // vop_time_increment
+    bw.write_bits(1, 1); // marker_bit
+    bw.write_bits(0, 1); // vop_coded = 0 (N-VOP)
+    let mut out = vec![0x00, 0x00, 0x01, 0xB6];
+    out.extend_from_slice(&bw.finish());
+    out
 }
 
 fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
@@ -355,7 +378,7 @@ fn f6b2_given_qpel_gmc_oversized_or_div3_when_opened_then_typed_rejection() {
     let ok_vol = build_vol(320, 240, false, false, false);
     let avi_huge = build_mpeg4_avi(&Mpeg4AviSpec {
         fourcc: *b"XVID",
-        width: 10_000,
+        width: utsushi_ipc::limits::MAX_DIMENSION + 2,
         height: 240,
         scale: 1,
         rate: 25,
@@ -409,4 +432,211 @@ fn f6b2_given_qpel_gmc_oversized_or_div3_when_opened_then_typed_rejection() {
     });
     let truncated = avi_valid[..48].to_vec();
     assert_eq!(AviDemuxer::open(Cursor::new(truncated)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+}
+
+/// F.6b.2 (Astra #1) : `idx1` avec entree fausse (FourCC/taille), en double ou en desordre -> repli borne `movi` ;
+/// si `movi` echoue aussi -> erreur typee.
+#[test]
+fn f6b2_idx1_false_duplicate_or_out_of_order_falls_back_to_movi_or_errors() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let p1 = make_vop(VopType::P, b"ZZ-TEST-p1");
+    let p2 = make_vop(VopType::P, b"ZZ-TEST-p2");
+    let frames = vec![(k0.clone(), true), (p1.clone(), false), (p2.clone(), false)];
+    let base_avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames,
+        with_idx1: true,
+    });
+    let idx1_pos = base_avi.windows(4).rposition(|w| w == b"idx1").unwrap() + 8;
+    let e0 = idx1_pos;
+    let e1 = idx1_pos + 16;
+
+    // 1. Taille fausse dans idx1 -> repli movi OK.
+    let mut wrong_size = base_avi.clone();
+    wrong_size[e1 + 12..e1 + 16].copy_from_slice(&3u32.to_le_bytes());
+    let mut d = AviDemuxer::open(Cursor::new(wrong_size)).expect("repli movi taille fausse");
+    assert_eq!(drain_packets(&mut d).len(), 3);
+
+    // 2. Doublon dans idx1 -> repli movi OK (exactement 3 paquets, pas 4 ni doublon).
+    let mut dup = base_avi.clone();
+    let copy_e0 = dup[e0..e0 + 16].to_vec();
+    dup[e1..e1 + 16].copy_from_slice(&copy_e0);
+    let mut d = AviDemuxer::open(Cursor::new(dup)).expect("repli movi doublon");
+    let pkts = drain_packets(&mut d);
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[1].data, p1);
+
+    // 3. Desordre dans idx1 (e0 et e1 permutees) -> repli movi OK dans le bon ordre.
+    let mut swapped = base_avi.clone();
+    let a = swapped[e0..e0 + 16].to_vec();
+    let b = swapped[e1..e1 + 16].to_vec();
+    swapped[e0..e0 + 16].copy_from_slice(&b);
+    swapped[e1..e1 + 16].copy_from_slice(&a);
+    let mut d = AviDemuxer::open(Cursor::new(swapped)).expect("repli movi desordre");
+    let pkts = drain_packets(&mut d);
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[0].data, k0);
+    assert_eq!(pkts[1].data, p1);
+
+    // 4. idx1 faux + movi egalement corrompu -> erreur typee CorruptMedia.
+    let mut both_broken = base_avi.clone();
+    both_broken[e1 + 12..e1 + 16].copy_from_slice(&3u32.to_le_bytes());
+    let dc_pos = both_broken.windows(4).position(|w| w == b"00dc").unwrap();
+    both_broken[dc_pos + 4..dc_pos + 8].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(AviDemuxer::open(Cursor::new(both_broken)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+
+    // 5. idx1 incomplet (chunk video manquant au milieu ou a la fin) -> repli movi OK (tous les 3 paquets).
+    let drop_entry = |src: &[u8], idx: usize| -> Vec<u8> {
+        let tag = src.windows(4).rposition(|w| w == b"idx1").unwrap();
+        let len = u32::from_le_bytes(src[tag + 4..tag + 8].try_into().unwrap()) as usize;
+        let start = tag + 8;
+        let end = start + len;
+        let rm = start + idx * 16;
+        let mut out = Vec::with_capacity(src.len() - 16);
+        out.extend_from_slice(&src[..rm]);
+        out.extend_from_slice(&src[rm + 16..end]);
+        out.extend_from_slice(&src[end..]);
+        out[tag + 4..tag + 8].copy_from_slice(&((len - 16) as u32).to_le_bytes());
+        let new_riff_len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&new_riff_len.to_le_bytes());
+        out
+    };
+    let mut d_mid = AviDemuxer::open(Cursor::new(drop_entry(&base_avi, 1))).expect("idx1 sans chunk milieu");
+    let pkts_mid = drain_packets(&mut d_mid);
+    assert_eq!(pkts_mid.len(), 3);
+    assert_eq!(pkts_mid[1].data, p1);
+    assert_eq!(pkts_mid[2].data, p2);
+
+    let mut d_last = AviDemuxer::open(Cursor::new(drop_entry(&base_avi, 2))).expect("idx1 sans dernier chunk");
+    let pkts_last = drain_packets(&mut d_last);
+    assert_eq!(pkts_last.len(), 3);
+    assert_eq!(pkts_last[2].data, p2);
+}
+
+/// F.6b.2 (Astra #2) : OpenDML `RIFF....AVIX` sur MPEG-4 Part 2 est refuse avec UnsupportedFormat.
+#[test]
+fn f6b2_given_opendml_avix_mpeg4_when_opened_then_unsupported_format() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let mut avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(k0, true)],
+        with_idx1: true,
+    });
+    let avix_body = make_list(b"movi", &[]);
+    let mut avix_payload = b"AVIX".to_vec();
+    avix_payload.extend_from_slice(&avix_body);
+    avi.extend_from_slice(b"RIFF");
+    avi.extend_from_slice(&u32::try_from(avix_payload.len()).unwrap().to_le_bytes());
+    avi.extend_from_slice(&avix_payload);
+
+    assert_eq!(AviDemuxer::open(Cursor::new(avi)).err().map(|e| e.code()), Some(ErrorCode::UnsupportedFormat));
+}
+
+/// F.6b.2 (Astra #7) : numerotation unifiee des `strl` (`00dc`, `02dc` et `strl` sans `strh`).
+#[test]
+fn f6b2_track_numbering_00dc_02dc_and_strl_without_strh() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let make_avi = |prefix_slots: &[Option<&[u8; 4]>]| -> Vec<u8> {
+        let vid_slot = prefix_slots.len();
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&u32::try_from(vid_slot + 1).unwrap().to_le_bytes());
+        avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        for slot in prefix_slots {
+            match slot {
+                None => {
+                    let mut empty = Vec::new();
+                    push_chunk(&mut empty, b"JUNK", &[0u8; 8]);
+                    hdrl_body.extend_from_slice(&make_list(b"strl", &empty));
+                }
+                Some(fcc) => {
+                    let mut sh = [0u8; 56];
+                    sh[0..4].copy_from_slice(*fcc);
+                    let mut body = Vec::new();
+                    push_chunk(&mut body, b"strh", &sh);
+                    hdrl_body.extend_from_slice(&make_list(b"strl", &body));
+                }
+            }
+        }
+        let mut vid_strh = [0u8; 56];
+        vid_strh[0..4].copy_from_slice(b"vids");
+        vid_strh[4..8].copy_from_slice(b"XVID");
+        vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        vid_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        vid_strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+        let mut vid_strf = vec![0u8; 40 + vol.len()];
+        vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        vid_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+        vid_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+        vid_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        vid_strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+        vid_strf[16..20].copy_from_slice(b"XVID");
+        vid_strf[40..].copy_from_slice(&vol);
+        let mut vid_strl = Vec::new();
+        push_chunk(&mut vid_strl, b"strh", &vid_strh);
+        push_chunk(&mut vid_strl, b"strf", &vid_strf);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &vid_strl));
+
+        let chunk_id = [b'0' + (vid_slot / 10) as u8, b'0' + (vid_slot % 10) as u8, b'd', b'c'];
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, &chunk_id, &k0);
+
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+        avi.extend_from_slice(&riff_payload);
+        avi
+    };
+
+    // Piste 0 (`00dc`), piste 2 (`02dc`), et piste 1 apres `strl` sans `strh` (`01dc`).
+    for slots in [&[][..], &[Some(b"auds"), Some(b"txts")][..], &[None][..]] {
+        let mut d = AviDemuxer::open(Cursor::new(make_avi(slots))).expect("ouverture slot video");
+        let pkts = drain_packets(&mut d);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].data, k0);
+    }
+}
+
+/// F.6b.2 : un VOL repete en cours de flux avec des parametres differents est refuse.
+#[test]
+fn f6b2_given_changed_vol_mid_stream_when_demuxed_then_error() {
+    let vol1 = build_vol(320, 240, false, false, false);
+    let vol2 = build_vol(640, 480, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let mut k1_changed = vol2;
+    k1_changed.extend_from_slice(&make_vop(VopType::I, b"ZZ-TEST-k1"));
+    let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol1,
+        frames: &[(k0, true), (k1_changed, true)],
+        with_idx1: true,
+    });
+    let mut d = AviDemuxer::open(Cursor::new(avi)).expect("ouverture avant changement VOL");
+    assert!(d.next_packet().expect("paquet 0 OK").is_some());
+    let err = d.next_packet().expect_err("changement de VOL doit echouer");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
 }
