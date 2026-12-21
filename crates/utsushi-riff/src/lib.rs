@@ -722,12 +722,21 @@ mod tests {
         let (buf_oob, ms, me, is, il) = build_movi_and_idx1(&movi, &oob_idx);
         assert_eq!(parse_idx1(&mut Cursor::new(&buf_oob), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
 
-        // 3. Chevauchement (chunk_pos < cursor) -> Ok(None)
-        let mut ov_idx = Vec::new();
-        push_idx1_entry(&mut ov_idx, b"00dc", 0x10, 4, 4);
-        push_idx1_entry(&mut ov_idx, b"00dc", 0, 4, 4);
-        let (buf_ov, ms, me, is, il) = build_movi_and_idx1(&movi, &ov_idx);
+        // 3. Chevauchement pur (`chunk_pos < cursor`) avec fin exactement egale a `movi_end`
+        // (ainsi seule la defense `chunk_pos < cursor` rejette, pas `cursor < movi_end`).
+        let mut single_movi = Vec::new();
+        push_chunk(&mut single_movi, b"00dc", b"ZZ-TEST-0123"); // 8 + 12 = 20 octets
+        let mut ov_dup = Vec::new();
+        push_idx1_entry(&mut ov_dup, b"00dc", 0x10, 4, 12);
+        push_idx1_entry(&mut ov_dup, b"00dc", 0, 4, 12);
+        let (buf_ov, ms, me, is, il) = build_movi_and_idx1(&single_movi, &ov_dup);
         assert_eq!(parse_idx1(&mut Cursor::new(&buf_ov), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
+
+        let mut ov_partial = Vec::new();
+        push_idx1_entry(&mut ov_partial, b"00dc", 0x10, 4, 12);
+        push_idx1_entry(&mut ov_partial, b"00dc", 0, 12, 4); // chunk_pos=12 < cursor=24, data_end=24 == movi_end
+        let (buf_ov2, ms2, me2, is2, il2) = build_movi_and_idx1(&single_movi, &ov_partial);
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf_ov2), is2, il2, ms2, me2, 100, 100, 10, |_| true), Ok(None));
         let _ = (buf, m_end);
     }
 

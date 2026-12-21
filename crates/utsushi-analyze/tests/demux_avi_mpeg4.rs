@@ -836,21 +836,23 @@ fn f6b2_idx1_without_keyframe_flags_opens_and_seeks_bounded() {
         frames: &[(k0.clone(), false), (p1.clone(), false), (k2.clone(), false), (p3.clone(), false)],
         with_idx1: true,
     });
-    let mut d = AviDemuxer::open(Cursor::new(avi_none)).expect("idx1 sans AVIIF_KEYFRAME doit s'ouvrir");
-    let pkts = drain_packets(&mut d);
-    assert_eq!(pkts.len(), 4, "toutes les images a partir de la 1re I doivent etre emises");
-    assert_eq!(pkts[0].data, k0);
-    assert!(pkts[0].is_keyframe);
-    assert_eq!(pkts[2].data, k2);
-    assert!(pkts[2].is_keyframe);
-
-    // Seek a 120 ms (indice 3) -> doit trouver la vraie cle k2 (indice 2) meme sans drapeau idx1.
-    d.seek(120_000).expect("seek sans drapeau idx1");
+    let mut d = AviDemuxer::open(Cursor::new(avi_none.clone())).expect("idx1 sans AVIIF_KEYFRAME doit s'ouvrir");
+    // Seek AVANT toute lecture (k2 encore non verifie) -> doit trouver la vraie cle k2 (indice 2).
+    d.seek(120_000).expect("seek sans drapeau idx1 avant lecture");
     let after = drain_packets(&mut d);
     assert_eq!(after.len(), 2);
     assert_eq!(after[0].data, k2);
     assert!(after[0].is_keyframe);
     assert!(after[0].discontinuity);
+
+    // Lecture complete depuis le debut sur une instance neuve : toutes les 4 images sont emises.
+    let mut d_full = AviDemuxer::open(Cursor::new(avi_none)).expect("ouverture complete sans AVIIF_KEYFRAME");
+    let pkts = drain_packets(&mut d_full);
+    assert_eq!(pkts.len(), 4, "toutes les images a partir de la 1re I doivent etre emises");
+    assert_eq!(pkts[0].data, k0);
+    assert!(pkts[0].is_keyframe);
+    assert_eq!(pkts[2].data, k2);
+    assert!(pkts[2].is_keyframe);
 
     // Cas B : 1re image I non marquee, 2e image I marquee -> ne doit pas perdre le debut.
     let avi_first_unflagged = build_mpeg4_avi(&Mpeg4AviSpec {
@@ -1110,4 +1112,221 @@ fn f6b2_defenses_keyframe_scan_bound_and_codec_private_limit() {
     assert!(delta <= 1000, "seek doit rester borne par MAX_KEYFRAME_SCAN (delta={delta})");
     let first = d.next_packet().expect("paquet 0").expect("present");
     assert_eq!(first.data, k0);
+}
+
+/// Point 3 (`container.rs:606`) : source synthetique virtuelle (sans allouer le fichier en RAM) avec
+/// `MAX_LONG_INDEX_ENTRIES + 50_000` entrees video `00dc` dans `idx1`. Prouve que `parse_idx1`
+/// rejette des `MAX_LONG_INDEX_ENTRIES` entrees gardees sans lire le reste de `idx1`.
+#[test]
+fn f6b2_idx1_enforces_max_long_index_entries_inside_parse_idx1() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const TOTAL_ENTRIES: u64 = utsushi_analyze::limits::MAX_LONG_INDEX_ENTRIES as u64 + 50_000;
+    const CHUNK_DISK_BYTES: u64 = 8; // chunk `00dc` de taille 0 (8 octets)
+
+    let vol = build_vol(320, 240, false, false, false);
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    let mut strf = vec![0u8; 40 + vol.len()];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    strf[40..].copy_from_slice(&vol);
+    let mut strl_body = Vec::new();
+    push_chunk(&mut strl_body, b"strh", &strh);
+    push_chunk(&mut strl_body, b"strf", &strf);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl_body));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let movi_body_len = TOTAL_ENTRIES * CHUNK_DISK_BYTES;
+    let idx1_body_len = TOTAL_ENTRIES * 16;
+    let riff_payload_len = 4 + hdrl.len() as u64 + 12 + movi_body_len + 8 + idx1_body_len;
+
+    let mut prefix = Vec::new();
+    prefix.extend_from_slice(b"RIFF");
+    prefix.extend_from_slice(&u32::try_from(riff_payload_len).unwrap().to_le_bytes());
+    prefix.extend_from_slice(b"AVI ");
+    prefix.extend_from_slice(&hdrl);
+    prefix.extend_from_slice(b"LIST");
+    prefix.extend_from_slice(&u32::try_from(4 + movi_body_len).unwrap().to_le_bytes());
+    prefix.extend_from_slice(b"movi");
+
+    let movi_start = prefix.len() as u64;
+    let idx1_hdr_start = movi_start + movi_body_len;
+    let idx1_body_start = idx1_hdr_start + 8;
+    let total_len = idx1_body_start + idx1_body_len;
+
+    struct VirtualAvi {
+        prefix: Vec<u8>,
+        movi_start: u64,
+        idx1_hdr_start: u64,
+        idx1_body_start: u64,
+        idx1_body_len: u32,
+        total_len: u64,
+        pos: u64,
+        max_idx1_offset_read: u64,
+    }
+
+    impl Read for VirtualAvi {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.total_len {
+                return Ok(0);
+            }
+            let avail = usize::try_from(self.total_len - self.pos).unwrap_or(usize::MAX).min(out.len());
+            let mut written = 0usize;
+            while written < avail {
+                let p = self.pos + written as u64;
+                if p < self.movi_start {
+                    let n = (self.movi_start - p) as usize;
+                    let take = n.min(avail - written);
+                    out[written..written + take].copy_from_slice(&self.prefix[p as usize..p as usize + take]);
+                    written += take;
+                } else if p < self.idx1_hdr_start {
+                    let rel = (p - self.movi_start) % 8;
+                    let chunk = [b'0', b'0', b'd', b'c', 0, 0, 0, 0];
+                    let take = (8 - rel as usize).min(avail - written);
+                    out[written..written + take].copy_from_slice(&chunk[rel as usize..rel as usize + take]);
+                    written += take;
+                } else if p < self.idx1_body_start {
+                    let mut hdr = [0u8; 8];
+                    hdr[0..4].copy_from_slice(b"idx1");
+                    hdr[4..8].copy_from_slice(&self.idx1_body_len.to_le_bytes());
+                    let rel = (p - self.idx1_hdr_start) as usize;
+                    let take = (8 - rel).min(avail - written);
+                    out[written..written + take].copy_from_slice(&hdr[rel..rel + take]);
+                    written += take;
+                } else {
+                    let idx_rel = p - self.idx1_body_start;
+                    let entry_idx = idx_rel / 16;
+                    let off_in_entry = (idx_rel % 16) as usize;
+                    let chunk_off = 4u32 + (entry_idx * CHUNK_DISK_BYTES) as u32;
+                    let mut entry = [0u8; 16];
+                    entry[0..4].copy_from_slice(b"00dc");
+                    entry[8..12].copy_from_slice(&chunk_off.to_le_bytes());
+                    let take = (16 - off_in_entry).min(avail - written);
+                    out[written..written + take].copy_from_slice(&entry[off_in_entry..off_in_entry + take]);
+                    written += take;
+                    self.max_idx1_offset_read = self.max_idx1_offset_read.max(idx_rel + take as u64);
+                }
+            }
+            self.pos += written as u64;
+            Ok(written)
+        }
+    }
+
+    impl Seek for VirtualAvi {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            let next = match from {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::End(d) => self.total_len as i64 + d,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+            };
+            self.pos = u64::try_from(next).unwrap_or(0);
+            Ok(self.pos)
+        }
+    }
+
+    let mut reader = VirtualAvi {
+        prefix,
+        movi_start,
+        idx1_hdr_start,
+        idx1_body_start,
+        idx1_body_len: u32::try_from(idx1_body_len).unwrap(),
+        total_len,
+        pos: 0,
+        max_idx1_offset_read: 0,
+    };
+    let err = AviDemuxer::open(&mut reader).err().expect("doit refuser > MAX_LONG_INDEX_ENTRIES");
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    // parse_idx1 doit s'arreter des MAX_LONG_INDEX_ENTRIES (1 bloc de 64 Kio pres), sans lire les 50 000 suivantes.
+    let expected_stop = (utsushi_analyze::limits::MAX_LONG_INDEX_ENTRIES as u64 + 4096) * 16;
+    assert!(
+        reader.max_idx1_offset_read <= expected_stop,
+        "parse_idx1 a lu trop loin ({} > {expected_stop})",
+        reader.max_idx1_offset_read
+    );
+}
+
+/// Point 4 : GIVEN un `idx1` partiellement marque (seule la 1re cle est marquee, mais une vraie I non marquee
+/// existe plus pres de la cible) WHEN on fait un `Seek` THEN on atterrit sur cette vraie I plus proche ;
+/// et GIVEN un fichier bien marque THEN le cout I/O au `Seek` reste faible et borne.
+#[test]
+fn f6b2_seek_partially_flagged_idx1_finds_closer_unflagged_keyframe_and_well_flagged_stays_cheap() {
+    use std::sync::atomic::Ordering;
+
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let k20 = make_vop(VopType::I, b"ZZ-TEST-k20-unflagged");
+    let p = make_vop(VopType::P, b"ZZ-TEST-p");
+
+    // (a) Seule la cle 0 est marquee, mais une vraie I non marquee est en 20 ; cible = 25 -> atterrit sur 20.
+    let mut partial_frames: Vec<(Vec<u8>, bool)> = (0..30)
+        .map(|i| match i {
+            0 => (k0.clone(), true),
+            20 => (k20.clone(), false),
+            _ => (p.clone(), false),
+        })
+        .collect();
+    let avi_partial = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &partial_frames,
+        with_idx1: true,
+    });
+    partial_frames.clear();
+    let mut d_partial = AviDemuxer::open(Cursor::new(avi_partial)).expect("ouverture idx1 partiellement marque");
+    d_partial.seek(25 * 40_000).expect("seek sur cible 25");
+    let pkt = d_partial.next_packet().expect("paquet 20").expect("present");
+    assert_eq!(pkt.data, k20, "doit atterrir sur la vraie I non marquee en 20, pas en 0");
+    assert_eq!(pkt.pts_us, 20 * 40_000);
+    assert!(pkt.is_keyframe);
+    assert!(pkt.discontinuity);
+
+    // (b) Fichier bien marque (cle marquee toutes les 20 images sur 200 images) ; cible = 185 -> cout faible.
+    let well_frames: Vec<(Vec<u8>, bool)> = (0..200)
+        .map(|i| {
+            if i % 20 == 0 {
+                (make_vop(VopType::I, format!("ZZ-TEST-key-{i:03}").as_bytes()), true)
+            } else {
+                (p.clone(), false)
+            }
+        })
+        .collect();
+    let expected_180 = well_frames[180].0.clone();
+    let avi_well = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &well_frames,
+        with_idx1: true,
+    });
+    let (reader, reads, _) = CountingReader::new(avi_well);
+    let mut d_well = AviDemuxer::open(reader).expect("ouverture fichier bien marque");
+    let before = reads.load(Ordering::Relaxed);
+    d_well.seek(185 * 40_000).expect("seek cible 185");
+    let delta = reads.load(Ordering::Relaxed) - before;
+    assert!(delta <= 10, "cout seek sur fichier bien marque doit rester faible (delta={delta})");
+    let pkt = d_well.next_packet().expect("paquet 180").expect("present");
+    assert_eq!(pkt.data, expected_180);
+    assert_eq!(pkt.pts_us, 180 * 40_000);
 }

@@ -41,7 +41,7 @@ const MAX_LEADING: usize = 16;
 
 enum CodecState {
     H264 { format: NalFormat, order: DisplayOrder },
-    Mpeg4Part2 { vol: VolInfo, has_idx1_keyframes: bool },
+    Mpeg4Part2 { vol: VolInfo },
 }
 
 /// Démultiplexeur AVI de la première piste vidéo (H.264 M.5a ou MPEG-4 Part 2 F.6b.2).
@@ -100,7 +100,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 Ok(demuxer)
             }
             Codec::Mpeg4Part2 => {
-                let (mut samples, used_movi_scan) = source.mpeg4_samples(&layout, &stream)?;
+                let (mut samples, _) = source.mpeg4_samples(&layout, &stream)?;
                 let codec_private = source.find_mpeg4_vol_bytes(&samples, &stream.extra)?;
                 if codec_private.is_empty() {
                     return Err(DemuxError::MalformedData);
@@ -112,7 +112,6 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 }
                 // Verification bornee a l'ouverture : controle chaque chunk jusqu'a la 1re vraie image cle (VOP I),
                 // y compris les chunks de taille 0 (en-tete RIFF reel verifie) et les `idx1` sans drapeau `AVIIF_KEYFRAME`.
-                let has_idx1_keyframes = !used_movi_scan && samples.iter().any(|s| s.keyframe);
                 let mut first_key: Option<usize> = None;
                 let mut scanned = 0usize;
                 for (idx, sample) in samples.iter_mut().enumerate() {
@@ -138,7 +137,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 let duration =
                     frame_pts_us(i64::try_from(samples.len()).unwrap_or(i64::MAX), stream.scale, stream.rate)?;
                 Ok(AviDemuxer {
-                    state: CodecState::Mpeg4Part2 { vol, has_idx1_keyframes },
+                    state: CodecState::Mpeg4Part2 { vol },
                     config: VideoTrackConfig {
                         codec: Codec::Mpeg4Part2,
                         width: stream.width,
@@ -278,52 +277,103 @@ impl<R: Read + Seek> AviDemuxer<R> {
         self.samples.iter().position(Sample::is_entry_point).unwrap_or(0)
     }
 
+    fn verify_mpeg4_keyframe(&mut self, idx: usize, sample: Sample) -> Result<bool> {
+        let head = self.source.head_for_vop(sample)?;
+        let is_vop_i = if let CodecState::Mpeg4Part2 { vol } = &self.state {
+            parse_vop_header(vol, &head).is_some_and(VopHeader::is_keyframe)
+        } else {
+            false
+        };
+        if let Some(slot) = self.samples.get_mut(idx) {
+            slot.keyframe = is_vop_i;
+            slot.keyframe_verified = true;
+        }
+        Ok(is_vop_i)
+    }
+
     /// Se place sur la dernière image clé affichée au plus tard à `target_us`, ou sur la première image clé.
     pub fn seek(&mut self, target_us: i64) -> Result<()> {
         let (scale, rate) = self.timing;
         let mut end = frame_index_upper_bound(self.samples.len(), target_us, scale, rate);
 
-        if let CodecState::Mpeg4Part2 { has_idx1_keyframes, .. } = self.state {
+        if let CodecState::Mpeg4Part2 { .. } = self.state {
             let first_key = self.first_keyframe();
-            let mut search_end = end.min(self.samples.len());
+            let search_end = end.min(self.samples.len());
             let mut found = first_key;
-            let mut scanned = 0usize;
-            while search_end > first_key {
-                let idx = search_end.saturating_sub(1);
-                search_end = idx;
-                let Some(sample) = self.samples.get(idx).copied() else {
-                    break;
-                };
-                if sample.size == 0 {
-                    continue;
-                }
-                if sample.keyframe_verified {
-                    if sample.keyframe {
-                        found = idx;
+            if search_end > first_key {
+                // Cle marquee la plus proche en arriere dans `first_key..search_end`.
+                let nearest_marked = self
+                    .samples
+                    .get(first_key..search_end)
+                    .and_then(|slice| slice.iter().rposition(Sample::is_entry_point))
+                    .map_or(first_key, |rel| first_key.saturating_add(rel));
+
+                // 1. Depuis la cible, cherche en arriere une vraie image I dans la limite de `MAX_KEYFRAME_SCAN`,
+                // sans depasser la cle marquee la plus proche.
+                let mut scanned = 0usize;
+                let mut hit_real = false;
+                let mut idx = search_end;
+                while idx > nearest_marked {
+                    idx = idx.saturating_sub(1);
+                    let Some(sample) = self.samples.get(idx).copied() else {
+                        break;
+                    };
+                    if sample.size == 0 {
+                        continue;
+                    }
+                    if sample.keyframe_verified {
+                        if sample.keyframe {
+                            found = idx;
+                            hit_real = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if scanned >= MAX_KEYFRAME_SCAN {
                         break;
                     }
-                    continue;
+                    scanned = scanned.saturating_add(1);
+                    if self.verify_mpeg4_keyframe(idx, sample)? {
+                        found = idx;
+                        hit_real = true;
+                        break;
+                    }
                 }
-                if has_idx1_keyframes && !sample.keyframe {
-                    continue;
-                }
-                if scanned >= MAX_KEYFRAME_SCAN {
-                    break;
-                }
-                scanned = scanned.saturating_add(1);
-                let head = self.source.head_for_vop(sample)?;
-                let is_vop_i = if let CodecState::Mpeg4Part2 { vol, .. } = &self.state {
-                    parse_vop_header(vol, &head).is_some_and(VopHeader::is_keyframe)
-                } else {
-                    false
-                };
-                if let Some(slot) = self.samples.get_mut(idx) {
-                    slot.keyframe = is_vop_i;
-                    slot.keyframe_verified = true;
-                }
-                if is_vop_i {
-                    found = idx;
-                    break;
+
+                // 2. A defaut, utiliser la cle marquee la plus proche (en verifiant qu'il s'agit bien d'un vrai VOP I ;
+                // si faux drapeau, remonter aux cles marquees precedentes de facon bornee).
+                if !hit_real {
+                    let mut m_end = nearest_marked.saturating_add(1).min(search_end);
+                    let mut marked_scanned = 0usize;
+                    while m_end > first_key {
+                        let Some(rel) = self
+                            .samples
+                            .get(first_key..m_end)
+                            .and_then(|slice| slice.iter().rposition(Sample::is_entry_point))
+                        else {
+                            break;
+                        };
+                        let m_idx = first_key.saturating_add(rel);
+                        m_end = m_idx;
+                        let Some(sample) = self.samples.get(m_idx).copied() else {
+                            break;
+                        };
+                        if sample.keyframe_verified {
+                            if sample.keyframe {
+                                found = m_idx;
+                                break;
+                            }
+                            continue;
+                        }
+                        if marked_scanned >= MAX_KEYFRAME_SCAN {
+                            break;
+                        }
+                        marked_scanned = marked_scanned.saturating_add(1);
+                        if self.verify_mpeg4_keyframe(m_idx, sample)? {
+                            found = m_idx;
+                            break;
+                        }
+                    }
                 }
             }
             self.cursor = found;
