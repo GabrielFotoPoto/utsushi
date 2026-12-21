@@ -30,6 +30,12 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+utsushi-process = { path = ".", version = "0.3.0-rc.1", features = ["test-faults"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 utsushi-process = { path = ".", version = "0.3.0-rc.1", features = ["test-faults"] }
 windows = { version = "0.62", features = [
