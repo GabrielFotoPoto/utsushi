@@ -202,6 +202,7 @@ fn un_fils_sourd_et_bavard_ne_bloque_pas_un_envoi() {
     let mut opened = opened("sourd-et-bavard", Timeouts::default());
     expect_message(&mut opened.child, Kind::PoolInit);
     expect_message(&mut opened.child, Kind::FrameReady);
+    opened.child.send(Message::Stats { epoch: 1 }).expect("signal de départ");
     let start = Instant::now();
     while opened.child.send(Message::Stats { epoch: 1 }).is_ok() {
         // Vide la file : ce n'est pas son débordement qui doit arrêter le fils.

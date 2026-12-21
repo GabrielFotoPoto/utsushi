@@ -122,6 +122,8 @@ pub fn run(role: ChildRole, mode: &str, channel: FileChannel) -> ! {
         "sourd-et-bavard" => {
             pipes.send(pool(epoch));
             pipes.send(image(1));
+            // Le bavardage ne commence qu'une fois ces deux messages lus.
+            pipes.receive();
             // SAFETY : entrée standard de ce processus, plus utilisée ensuite.
             unsafe { libc::close(0) };
             loop {
