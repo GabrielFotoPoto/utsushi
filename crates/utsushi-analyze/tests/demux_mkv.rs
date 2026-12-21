@@ -951,7 +951,8 @@ fn cf2c_3_given_cluster_taille_inconnue_suivi_cues_when_ouvert_then_ok_et_zero_l
 }
 
 #[test]
-fn given_mkv_hevc_and_subtitle_tracks_when_opened_then_video_codec_is_hevc_and_subtitles_are_unknown() {
+fn given_mkv_hevc_and_subtitle_tracks_when_opened_then_video_codec_is_hevc_and_subtitles_carry_their_codec_or_unknown()
+{
     let mut info_body = ebml_uint(0x2A_D7B1, 1_000_000);
     info_body.extend_from_slice(&ebml_elem(0x4489, &2000.0f64.to_be_bytes()));
     let info = ebml_elem(0x1549_A966, &info_body);
@@ -993,6 +994,6 @@ fn given_mkv_hevc_and_subtitle_tracks_when_opened_then_video_codec_is_hevc_and_s
     let parsed_tracks = demux.tracks();
     assert_eq!(parsed_tracks.len(), 3);
     assert_eq!(parsed_tracks[0].codec, Codec::Hevc);
-    assert_eq!(parsed_tracks[1].codec, Codec::Unknown);
+    assert_eq!(parsed_tracks[1].codec, Codec::Pgs);
     assert_eq!(parsed_tracks[2].codec, Codec::Unknown);
 }
