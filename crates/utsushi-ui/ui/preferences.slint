@@ -307,6 +307,18 @@ export component PreferencesPanel inherits Rectangle {
     // (taille, couleurs et fond ne s'appliquent pas ; position et marge, si).
     in property <SubtitleStyleView> subtitle;
     in property <bool> subtitle-image-track: false;
+    // Langue de la piste de sous-titres active, en rang de la liste fermee (0 : aucune piste, langue inconnue ou hors liste ;
+    // 1 francais, 2 anglais, 3 japonais, 4 allemand, 5 espagnol, 6 italien) : sert au bouton « Utiliser X par defaut ».
+    in property <int> subtitle-active-language: 0;
+    // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
+    pure function language-name(index: int) -> string {
+        index == 1 ? Texts.language-french
+        : index == 2 ? Texts.language-english
+        : index == 3 ? Texts.sub-language-japanese
+        : index == 4 ? Texts.sub-language-german
+        : index == 5 ? Texts.sub-language-spanish
+        : Texts.sub-language-italian
+    }
     // Retour du dernier geste (0 : rien) : 1 mode prive, 2 fichier illisible conserve, 3 ecriture impossible,
     // 4 donnees effacees, 5 reglages reinitialises. Jamais de chemin.
     in property <int> note-code;
@@ -871,6 +883,22 @@ export component PreferencesPanel inherits Rectangle {
                             }
                         }
                         Hint { text: Texts.sub-language-hint; }
+                        // La piste active a une langue de la liste : un bouton explicite l'enregistre comme langue preferee.
+                        // Choisir une piste dans le menu n'ecrit jamais rien ; seul ce bouton, ou la liste, le fait.
+                        if root.subtitle-active-language > 0 : VerticalLayout {
+                            spacing: Theme.spacing;
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: Texts.sub-language-use(language-name(root.subtitle-active-language));
+                                    enabled: root.subtitle.language != root.subtitle-active-language;
+                                    clicked => { root.set("sub-language", root.subtitle-active-language); }
+                                    changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                                }
+                            }
+                            Hint { text: Texts.sub-language-active(language-name(root.subtitle-active-language)); }
+                            Hint { text: Texts.sub-language-use-hint; }
+                        }
                         }
                     }
                 }

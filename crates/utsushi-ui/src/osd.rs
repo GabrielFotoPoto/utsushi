@@ -35,6 +35,13 @@ pub enum OsdMessage {
     AudioTrack { index: u8, total: u8, label: String },
     /// Une seule piste audio lisible : rien ne change (lot M.1).
     SingleAudioTrack,
+    /// Piste de sous-titres choisie (lot ST.11) ; `label` est l'intitulé brut, déjà assaini et tronqué (texte brut, jamais
+    /// interprété ni journalisé).
+    SubtitleTrack { label: String },
+    /// Plus aucun sous-titre à l'écran (lot ST.11).
+    SubtitlesOff,
+    /// Aucune piste de sous-titres à proposer dans ce fichier (lot ST.11).
+    NoSubtitleTrack,
     /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
     PlaylistShuffle { enabled: bool },
 }
@@ -75,6 +82,11 @@ impl std::fmt::Debug for OsdMessage {
                 .field("label_bytes", &label.len())
                 .finish(),
             Self::SingleAudioTrack => write!(f, "SingleAudioTrack"),
+            Self::SubtitleTrack { label } => {
+                f.debug_struct("SubtitleTrack").field("label_bytes", &label.len()).finish()
+            }
+            Self::SubtitlesOff => write!(f, "SubtitlesOff"),
+            Self::NoSubtitleTrack => write!(f, "NoSubtitleTrack"),
             Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
         }
     }
@@ -107,6 +119,9 @@ impl OsdMessage {
             Self::Chapter { .. } => "chapter",
             Self::AudioTrack { .. } => "audio-track",
             Self::SingleAudioTrack => "audio-single",
+            Self::SubtitleTrack { .. } => "subtitle-track",
+            Self::SubtitlesOff => "subtitle-off",
+            Self::NoSubtitleTrack => "subtitle-none",
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
         }
@@ -119,7 +134,12 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
-            Self::Muted | Self::SingleAudioTrack | Self::PlaylistShuffle { .. } => 0,
+            Self::Muted
+            | Self::SingleAudioTrack
+            | Self::SubtitleTrack { .. }
+            | Self::SubtitlesOff
+            | Self::NoSubtitleTrack
+            | Self::PlaylistShuffle { .. } => 0,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
         }
@@ -139,7 +159,7 @@ impl OsdMessage {
     pub fn detail(&self) -> &str {
         match self {
             Self::Chapter { title, .. } => title.as_str(),
-            Self::AudioTrack { label, .. } => label.as_str(),
+            Self::AudioTrack { label, .. } | Self::SubtitleTrack { label } => label.as_str(),
             _ => "",
         }
     }
@@ -241,6 +261,15 @@ mod tests {
         assert_eq!((single.kind(), single.amount()), ("audio-single", 0));
         // Le journal de débogage ne recopie jamais l'intitulé (C29).
         assert!(!format!("{message:?}").contains("Commentary"));
+    }
+
+    #[test]
+    fn given_a_subtitle_track_choice_when_described_then_the_label_is_the_detail_and_nothing_is_logged() {
+        let message = OsdMessage::SubtitleTrack { label: "fra - ZZ-TEST (SRT)".to_owned() };
+        assert_eq!((message.kind(), message.amount(), message.detail()), ("subtitle-track", 0, "fra - ZZ-TEST (SRT)"));
+        assert!(!format!("{message:?}").contains("ZZ-TEST"), "le journal ne recopie jamais l'intitulé (C29)");
+        assert_eq!(OsdMessage::SubtitlesOff.kind(), "subtitle-off");
+        assert_eq!(OsdMessage::NoSubtitleTrack.kind(), "subtitle-none");
     }
 
     #[test]

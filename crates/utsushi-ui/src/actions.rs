@@ -109,6 +109,9 @@ pub enum ActionId {
     OpenContextMenu,
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
     NextAudioTrack,
+    /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
+    /// Touche : Ctrl+Maj+N.
+    NextSubtitleTrack,
     /// Ouvre le sélecteur de fichier de sous-titres (lot T.2b) ; sans vidéo, ne fait rien. Aucune touche par défaut.
     OpenSubtitles,
     /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
@@ -122,7 +125,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 62] = [
+    pub const ALL: [ActionId; 63] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -180,6 +183,7 @@ impl ActionId {
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
         ActionId::NextAudioTrack,
+        ActionId::NextSubtitleTrack,
         ActionId::OpenSubtitles,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
@@ -247,6 +251,7 @@ impl ActionId {
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
             ActionId::NextAudioTrack => "next-audio-track",
+            ActionId::NextSubtitleTrack => "next-subtitle-track",
             ActionId::OpenSubtitles => "open-subtitles",
             ActionId::Shortcuts => "shortcuts",
             ActionId::CloseShortcuts => "close-shortcuts",
@@ -554,7 +559,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 77] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -629,6 +634,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 77] = [
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
     ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
+    ("Ctrl+Shift+N", Context::Always, "next-subtitle-track"),
     ("F1", Context::Always, "shortcuts"),
     ("Shift+?", Context::Always, "shortcuts"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
@@ -1382,6 +1388,20 @@ mod tests {
                 && name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
             assert!(well_formed, "{name:?}");
         }
+    }
+
+    /// ST.11 : « piste de sous-titres suivante » est liée à Ctrl+Maj+N, unique ; « Aléatoire » garde Ctrl+Maj+S et le temps
+    /// restant Ctrl+Maj+T.
+    #[test]
+    fn given_the_next_subtitle_track_action_when_the_table_is_read_then_ctrl_shift_n_is_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        let resolve = |c| table.resolve(Input::Key(KeyCode::Char(c), ctrl_shift), none);
+        assert_eq!(resolve('n'), Some(ActionId::NextSubtitleTrack));
+        assert_eq!(resolve('s'), Some(ActionId::TogglePlaylistShuffle), "Aléatoire garde sa touche");
+        assert_eq!(resolve('t'), Some(ActionId::ToggleRemaining), "le temps restant garde sa touche");
+        assert_eq!(table.inputs_of(ActionId::NextSubtitleTrack).len(), 1);
     }
 
     // --- Sous-lot 2.9 : image par image vers l'avant (C76) -------------------------------------------------------------
