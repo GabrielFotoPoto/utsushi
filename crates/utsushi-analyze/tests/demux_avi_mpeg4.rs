@@ -755,3 +755,359 @@ fn f6b2_mid_stream_header_mismatch_returns_corrupt_media_without_fallback() {
     let err = d.next_packet().expect_err("ecart taille reelle au milieu -> CorruptMedia");
     assert_eq!(err.code(), ErrorCode::CorruptMedia);
 }
+
+/// Construit un AVI MPEG-4 Part 2 avec `strh.fccHandler` et `strf.biCompression` distincts.
+fn build_mpeg4_avi_with_handler(handler: [u8; 4], spec: &Mpeg4AviSpec<'_>) -> Vec<u8> {
+    let mut avi = build_mpeg4_avi(spec);
+    let strh_pos = avi.windows(4).position(|w| w == b"strh").unwrap();
+    avi[strh_pos + 12..strh_pos + 16].copy_from_slice(&handler);
+    avi
+}
+
+/// Point 1 : GIVEN une entree `idx1` de taille 0 qui masque un chunk reel de 124 octets (taille reelle != 0)
+/// WHEN on ouvre l'AVI (avant la 1re cle) ou qu'on lit le paquet (apres la 1re cle)
+/// THEN `CorruptMedia` exact est renvoye (le chunk ne disparait pas silencieusement).
+#[test]
+fn f6b2_empty_idx1_entry_hiding_real_chunk_returns_corrupt_media() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let p2 = make_vop(VopType::P, b"ZZ-TEST-p2");
+
+    // Cas A : entree vide a l'indice 0 (avant la 1re cle a l'indice 1) avec taille reelle mutee a 124.
+    // Note : pour que resolve_idx1_base reussisse sur la 1re entree, on place un chunk `01wb` en 0
+    // ou on mute l'entree 1 (vide) avant la 1re cle en 2.
+    let avi_before_key = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(p2.clone(), false), (Vec::new(), false), (k0.clone(), true)],
+        with_idx1: true,
+    });
+    let first_dc = avi_before_key.windows(4).position(|w| w == b"00dc").unwrap();
+    let second_dc = first_dc + 4 + avi_before_key[first_dc + 4..].windows(4).position(|w| w == b"00dc").unwrap();
+    let mut mutated_before = avi_before_key;
+    mutated_before[second_dc + 4..second_dc + 8].copy_from_slice(&124u32.to_le_bytes());
+    let err = AviDemuxer::open(Cursor::new(mutated_before)).err().expect("taille reelle 124 != 0 a open()");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+
+    // Cas B : entree vide a l'indice 1 (apres la 1re cle en 0) avec taille reelle mutee a 124.
+    let avi_after_key = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(k0.clone(), true), (Vec::new(), false), (p2, false)],
+        with_idx1: true,
+    });
+    let first_dc = avi_after_key.windows(4).position(|w| w == b"00dc").unwrap();
+    let second_dc = first_dc + 4 + avi_after_key[first_dc + 4..].windows(4).position(|w| w == b"00dc").unwrap();
+    let mut mutated_after = avi_after_key;
+    mutated_after[second_dc + 4..second_dc + 8].copy_from_slice(&124u32.to_le_bytes());
+    let mut d = AviDemuxer::open(Cursor::new(mutated_after)).expect("ouverture avant chunk vide mute");
+    assert_eq!(d.next_packet().expect("paquet 0 OK").unwrap().data, k0);
+    let err = d.next_packet().expect_err("taille reelle 124 != 0 a next_packet()");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}
+
+/// Point 4 : GIVEN un `idx1` sans aucun drapeau `AVIIF_KEYFRAME` (ou dont la 1re image I n'est pas marquee)
+/// WHEN on ouvre l'AVI et qu'on fait un `Seek`
+/// THEN l'ouverture trouve la 1re vraie image I sans perdre le debut et le `Seek` trouve la vraie cle precedente.
+#[test]
+fn f6b2_idx1_without_keyframe_flags_opens_and_seeks_bounded() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0-unflagged");
+    let p1 = make_vop(VopType::P, b"ZZ-TEST-p1");
+    let k2 = make_vop(VopType::I, b"ZZ-TEST-k2-unflagged");
+    let p3 = make_vop(VopType::P, b"ZZ-TEST-p3");
+
+    // Cas A : aucun drapeau AVIIF_KEYFRAME dans tout idx1.
+    let avi_none = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(k0.clone(), false), (p1.clone(), false), (k2.clone(), false), (p3.clone(), false)],
+        with_idx1: true,
+    });
+    let mut d = AviDemuxer::open(Cursor::new(avi_none)).expect("idx1 sans AVIIF_KEYFRAME doit s'ouvrir");
+    let pkts = drain_packets(&mut d);
+    assert_eq!(pkts.len(), 4, "toutes les images a partir de la 1re I doivent etre emises");
+    assert_eq!(pkts[0].data, k0);
+    assert!(pkts[0].is_keyframe);
+    assert_eq!(pkts[2].data, k2);
+    assert!(pkts[2].is_keyframe);
+
+    // Seek a 120 ms (indice 3) -> doit trouver la vraie cle k2 (indice 2) meme sans drapeau idx1.
+    d.seek(120_000).expect("seek sans drapeau idx1");
+    let after = drain_packets(&mut d);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].data, k2);
+    assert!(after[0].is_keyframe);
+    assert!(after[0].discontinuity);
+
+    // Cas B : 1re image I non marquee, 2e image I marquee -> ne doit pas perdre le debut.
+    let avi_first_unflagged = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &[(k0.clone(), false), (p1, false), (k2, true), (p3, false)],
+        with_idx1: true,
+    });
+    let mut d2 = AviDemuxer::open(Cursor::new(avi_first_unflagged)).expect("ouverture 1re I non marquee");
+    let pkts2 = drain_packets(&mut d2);
+    assert_eq!(pkts2.len(), 4, "le debut avant la cle marquee ne doit pas etre perdu");
+    assert_eq!(pkts2[0].data, k0);
+}
+
+/// Point 5 : GIVEN un `strf` `DIV3`, `MP43` ou `MPG4` avec `strh` handler `XVID`
+/// WHEN on ouvre `AviDemuxer` THEN refus `UnsupportedFormat` ;
+/// et GIVEN un `strf` nul `[0; 4]` avec handler `XVID` THEN ouverture OK.
+#[test]
+fn f6b2_strf_div3_mp43_mpg4_with_xvid_handler_is_rejected_and_zero_strf_uses_handler() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+
+    for bad_strf in [*b"DIV3", *b"MP43", *b"MPG4"] {
+        let avi = build_mpeg4_avi_with_handler(
+            *b"XVID",
+            &Mpeg4AviSpec {
+                fourcc: bad_strf,
+                width: 320,
+                height: 240,
+                scale: 1,
+                rate: 25,
+                strf_extra: &vol,
+                frames: &[(k0.clone(), true)],
+                with_idx1: true,
+            },
+        );
+        assert_eq!(
+            AviDemuxer::open(Cursor::new(avi)).err().map(|e| e.code()),
+            Some(ErrorCode::UnsupportedFormat),
+            "strf={bad_strf:?} + handler=XVID doit etre refuse"
+        );
+    }
+
+    // strf == [0; 4] avec handler == XVID -> accepte via handler.
+    let avi_zero_strf = build_mpeg4_avi_with_handler(
+        *b"XVID",
+        &Mpeg4AviSpec {
+            fourcc: [0; 4],
+            width: 320,
+            height: 240,
+            scale: 1,
+            rate: 25,
+            strf_extra: &vol,
+            frames: &[(k0, true)],
+            with_idx1: true,
+        },
+    );
+    let d = AviDemuxer::open(Cursor::new(avi_zero_strf)).expect("strf nul + handler XVID doit s'ouvrir");
+    assert_eq!(d.video_config().codec, Codec::Mpeg4Part2);
+}
+
+/// Point 6 : GIVEN un AVI a 23,976, 25 et 29,97 i/s
+/// WHEN on fait un `Seek` au PTS exact d'une image cle THEN on atterrit sur cette image cle (jamais la precedente).
+#[test]
+fn f6b2_seek_exact_keyframe_pts_lands_on_that_keyframe_at_23976_25_and_2997_fps() {
+    let vol = build_vol(320, 240, false, false, false);
+    let frames: Vec<(Vec<u8>, bool)> =
+        (0..20).map(|i| (make_vop(VopType::I, format!("ZZ-TEST-frame-{i:02}").as_bytes()), true)).collect();
+
+    for (scale, rate) in [(1001u32, 24_000u32), (1, 25), (1001, 30_000)] {
+        let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+            fourcc: *b"XVID",
+            width: 320,
+            height: 240,
+            scale,
+            rate,
+            strf_extra: &vol,
+            frames: &frames,
+            with_idx1: true,
+        });
+        let mut demux = AviDemuxer::open(Cursor::new(avi)).expect("ouverture AVI");
+        let all = drain_packets(&mut demux);
+        assert_eq!(all.len(), frames.len());
+
+        for (i, pkt) in all.iter().enumerate() {
+            demux.seek(pkt.pts_us).expect("seek PTS exact");
+            let got = demux.next_packet().expect("paquet apres seek").expect("present");
+            assert_eq!(got.pts_us, pkt.pts_us, "seek exact sur idx={i} ({scale}/{rate}) doit atterrir sur idx={i}");
+            assert_eq!(got.data, frames[i].0);
+            if i > 0 {
+                demux.seek(pkt.pts_us - 1).expect("seek PTS - 1 us");
+                let prev = demux.next_packet().expect("paquet apres seek-1").expect("present");
+                assert_eq!(
+                    prev.pts_us,
+                    all[i - 1].pts_us,
+                    "seek a pts-1 sur idx={i} ({scale}/{rate}) doit atterrir sur idx={}",
+                    i - 1
+                );
+            }
+        }
+    }
+}
+
+/// Point 2 : defenses complementaires dans `AviDemuxer` MPEG-4 Part 2 :
+/// entrelace, dimensions impaires, desaccord dimensions VOL/strf, borne PTS / overflow,
+/// et ecart d'en-tete au `Seek`.
+#[test]
+fn f6b2_defenses_interlaced_odd_dims_vol_mismatch_pts_overflow_and_seek_header_mismatch() {
+    let valid_vop = make_vop(VopType::I, b"ZZ-TEST-I");
+
+    // 1. VOL entrelace -> UnsupportedProfile
+    let interlaced_vol = build_vol(320, 240, false, false, true);
+    let avi_interlaced = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &interlaced_vol,
+        frames: &[(valid_vop.clone(), true)],
+        with_idx1: true,
+    });
+    assert_eq!(
+        AviDemuxer::open(Cursor::new(avi_interlaced)).err().map(|e| e.code()),
+        Some(ErrorCode::UnsupportedProfile)
+    );
+
+    // 2. Dimensions impaires -> CorruptMedia (InvalidDimensions)
+    let odd_vol = build_vol(321, 240, false, false, false);
+    let avi_odd = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 321,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &odd_vol,
+        frames: &[(valid_vop.clone(), true)],
+        with_idx1: true,
+    });
+    assert_eq!(AviDemuxer::open(Cursor::new(avi_odd)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+
+    // 3. Desaccord dimensions VOL (640x480) vs strf (320x240) -> CorruptMedia
+    let vol_640 = build_vol(640, 480, false, false, false);
+    let avi_mismatch = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol_640,
+        frames: &[(valid_vop.clone(), true)],
+        with_idx1: true,
+    });
+    assert_eq!(AviDemuxer::open(Cursor::new(avi_mismatch)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+
+    // 4. Borne PTS / depassement MAX_POSITION_US -> CorruptMedia (InvalidTimestamp)
+    let ok_vol = build_vol(320, 240, false, false, false);
+    let avi_pts_overflow = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: u32::MAX,
+        rate: 1,
+        strf_extra: &ok_vol,
+        frames: &[(valid_vop.clone(), true), (valid_vop.clone(), true)],
+        with_idx1: true,
+    });
+    assert_eq!(AviDemuxer::open(Cursor::new(avi_pts_overflow)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+
+    // 5. Ecart d'en-tete RIFF au Seek sur un chunk marque AVIIF_KEYFRAME -> CorruptMedia
+    let k1 = make_vop(VopType::I, b"ZZ-TEST-k1");
+    let avi_seek = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &ok_vol,
+        frames: &[(valid_vop, true), (k1, true)],
+        with_idx1: true,
+    });
+    let first_dc = avi_seek.windows(4).position(|w| w == b"00dc").unwrap();
+    let second_dc = first_dc + 4 + avi_seek[first_dc + 4..].windows(4).position(|w| w == b"00dc").unwrap();
+    let mut bad_seek = avi_seek;
+    bad_seek[second_dc..second_dc + 4].copy_from_slice(b"99xx");
+    let mut d = AviDemuxer::open(Cursor::new(bad_seek)).expect("ouverture OK avant seek");
+    let err = d.seek(40_000).expect_err("seek sur en-tete mute doit echouer");
+    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+}
+
+/// Point 2 & 4 : bornes `MAX_KEYFRAME_SCAN` (ouverture et seek) et `MAX_CODEC_PRIVATE_BYTES` (`strf` extradata).
+#[test]
+fn f6b2_defenses_keyframe_scan_bound_and_codec_private_limit() {
+    use std::sync::atomic::Ordering;
+
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0");
+    let p = make_vop(VopType::P, b"ZZ-TEST-p");
+
+    // 1. strf extradata > MAX_CODEC_PRIVATE_BYTES -> LimitExceeded
+    let mut huge_extra = vol.clone();
+    huge_extra.resize(utsushi_analyze::limits::MAX_CODEC_PRIVATE_BYTES + 1, 0);
+    let avi_huge_extra = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &huge_extra,
+        frames: &[(k0.clone(), true)],
+        with_idx1: true,
+    });
+    assert_eq!(AviDemuxer::open(Cursor::new(avi_huge_extra)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+
+    // 2. Recherche bornee a l'ouverture (1005 P-frames puis 1 I-frame au-dela de MAX_KEYFRAME_SCAN=1000) -> CorruptMedia
+    let mut frames_open: Vec<(Vec<u8>, bool)> = (0..1005).map(|_| (p.clone(), false)).collect();
+    frames_open.push((k0.clone(), true));
+    let avi_far_key = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames_open,
+        with_idx1: true,
+    });
+    let (reader, reads, _) = CountingReader::new(avi_far_key);
+    assert_eq!(AviDemuxer::open(reader).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+    assert!(reads.load(Ordering::Relaxed) <= 1050, "ouverture doit rester bornee par MAX_KEYFRAME_SCAN");
+
+    // 3. Recherche bornee au seek (I en 0, puis 1005 P sans AVIIF_KEYFRAME) -> retombe sur 0 sans scanner plus de 1000 chunks
+    let mut frames_seek: Vec<(Vec<u8>, bool)> = Vec::with_capacity(1006);
+    frames_seek.push((k0.clone(), false));
+    for _ in 0..1005 {
+        frames_seek.push((p.clone(), false));
+    }
+    let avi_seek_bound = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames_seek,
+        with_idx1: true,
+    });
+    let (reader, reads, _) = CountingReader::new(avi_seek_bound);
+    let mut d = AviDemuxer::open(reader).expect("ouverture OK sur I en 0");
+    let before = reads.load(Ordering::Relaxed);
+    d.seek(1005 * 40_000).expect("seek borne OK");
+    let delta = reads.load(Ordering::Relaxed) - before;
+    assert!(delta <= 1005, "seek doit rester borne par MAX_KEYFRAME_SCAN (delta={delta})");
+    let first = d.next_packet().expect("paquet 0").expect("present");
+    assert_eq!(first.data, k0);
+}

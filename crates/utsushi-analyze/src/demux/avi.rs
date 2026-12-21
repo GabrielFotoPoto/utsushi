@@ -34,12 +34,14 @@ type Result<T> = std::result::Result<T, DemuxError>;
 const FILLER_BYTES: usize = 8;
 /// Blocs illisibles sautés à la suite : au-delà, c'est le fichier qui l'est.
 const MAX_UNREADABLE: u32 = 1000;
+/// Nombre maximal de chunks inspectes a la suite pour trouver une vraie image cle VOP I (ouverture / seek).
+const MAX_KEYFRAME_SCAN: usize = 1000;
 /// Images qui peuvent suivre une image clé et s'afficher avant elle (H.264 A.3.1 : 16 images de référence).
 const MAX_LEADING: usize = 16;
 
 enum CodecState {
     H264 { format: NalFormat, order: DisplayOrder },
-    Mpeg4Part2 { vol: VolInfo, used_movi_scan: bool },
+    Mpeg4Part2 { vol: VolInfo, has_idx1_keyframes: bool },
 }
 
 /// Démultiplexeur AVI de la première piste vidéo (H.264 M.5a ou MPEG-4 Part 2 F.6b.2).
@@ -108,31 +110,35 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 if vol.width != stream.width || vol.height != stream.height {
                     return Err(DemuxError::MalformedData);
                 }
-                // Verification paresseuse a l'ouverture : confirme la premiere vraie image cle (VOP I)
-                // sans sonder les centaines d'autres keyframes dans le fichier (O(1) lectures a l'ouverture).
+                // Verification bornee a l'ouverture : controle chaque chunk jusqu'a la 1re vraie image cle (VOP I),
+                // y compris les chunks de taille 0 (en-tete RIFF reel verifie) et les `idx1` sans drapeau `AVIIF_KEYFRAME`.
+                let has_idx1_keyframes = !used_movi_scan && samples.iter().any(|s| s.keyframe);
                 let mut first_key: Option<usize> = None;
+                let mut scanned = 0usize;
                 for (idx, sample) in samples.iter_mut().enumerate() {
+                    if scanned >= MAX_KEYFRAME_SCAN {
+                        break;
+                    }
+                    scanned = scanned.saturating_add(1);
+                    let head = source.head_for_vop(*sample)?;
                     if sample.size == 0 {
                         sample.keyframe = false;
                         sample.keyframe_verified = true;
                         continue;
                     }
-                    if sample.keyframe || used_movi_scan {
-                        let head = source.head_for_vop(*sample)?;
-                        let is_vop_i = parse_vop_header(&vol, &head).is_some_and(VopHeader::is_keyframe);
-                        sample.keyframe = is_vop_i;
-                        sample.keyframe_verified = true;
-                        if is_vop_i {
-                            first_key = Some(idx);
-                            break;
-                        }
+                    let is_vop_i = parse_vop_header(&vol, &head).is_some_and(VopHeader::is_keyframe);
+                    sample.keyframe = is_vop_i;
+                    sample.keyframe_verified = true;
+                    if is_vop_i {
+                        first_key = Some(idx);
+                        break;
                     }
                 }
                 let first_key = first_key.ok_or(DemuxError::MalformedData)?;
                 let duration =
                     frame_pts_us(i64::try_from(samples.len()).unwrap_or(i64::MAX), stream.scale, stream.rate)?;
                 Ok(AviDemuxer {
-                    state: CodecState::Mpeg4Part2 { vol, used_movi_scan },
+                    state: CodecState::Mpeg4Part2 { vol, has_idx1_keyframes },
                     config: VideoTrackConfig {
                         codec: Codec::Mpeg4Part2,
                         width: stream.width,
@@ -173,8 +179,10 @@ impl<R: Read + Seek> AviDemuxer<R> {
             let Some(sample) = self.samples.get(idx).copied() else { return Ok(None) };
             let frame = i64::try_from(idx).unwrap_or(i64::MAX);
             self.cursor = self.cursor.saturating_add(1);
-            // Un chunk `00dc` vide avance l'indice temporel sans emettre de paquet.
+            // Un chunk `00dc` vide avance l'indice temporel sans emettre de paquet,
+            // mais son en-tete RIFF reel (8 o) reste verifie (`CorruptMedia` en cas d'ecart).
             if sample.size == 0 {
+                let _ = self.source.head_for_vop(sample)?;
                 continue;
             }
             // Lit l'en-tete RIFF reel (8 o) + donnees ensemble ; ecart -> CorruptMedia exact, sans repli.
@@ -273,17 +281,13 @@ impl<R: Read + Seek> AviDemuxer<R> {
     /// Se place sur la dernière image clé affichée au plus tard à `target_us`, ou sur la première image clé.
     pub fn seek(&mut self, target_us: i64) -> Result<()> {
         let (scale, rate) = self.timing;
-        let target = i128::from(target_us.max(0))
-            .checked_mul(i128::from(rate))
-            .and_then(|ticks| ticks.checked_div(i128::from(scale).checked_mul(1_000_000)?))
-            .and_then(|frame| usize::try_from(frame).ok())
-            .unwrap_or(usize::MAX);
-        let mut end = target.saturating_add(1);
+        let mut end = frame_index_upper_bound(self.samples.len(), target_us, scale, rate);
 
-        if let CodecState::Mpeg4Part2 { used_movi_scan, .. } = self.state {
+        if let CodecState::Mpeg4Part2 { has_idx1_keyframes, .. } = self.state {
             let first_key = self.first_keyframe();
             let mut search_end = end.min(self.samples.len());
             let mut found = first_key;
+            let mut scanned = 0usize;
             while search_end > first_key {
                 let idx = search_end.saturating_sub(1);
                 search_end = idx;
@@ -300,9 +304,13 @@ impl<R: Read + Seek> AviDemuxer<R> {
                     }
                     continue;
                 }
-                if !used_movi_scan && !sample.keyframe {
+                if has_idx1_keyframes && !sample.keyframe {
                     continue;
                 }
+                if scanned >= MAX_KEYFRAME_SCAN {
+                    break;
+                }
+                scanned = scanned.saturating_add(1);
                 let head = self.source.head_for_vop(sample)?;
                 let is_vop_i = if let CodecState::Mpeg4Part2 { vol, .. } = &self.state {
                     parse_vop_header(vol, &head).is_some_and(VopHeader::is_keyframe)
@@ -322,6 +330,15 @@ impl<R: Read + Seek> AviDemuxer<R> {
             self.discontinuity = true;
             return Ok(());
         }
+
+        let target = if end == self.samples.len()
+            && frame_pts_us(i64::try_from(self.samples.len()).unwrap_or(i64::MAX), scale, rate)
+                .is_ok_and(|pts| pts <= target_us)
+        {
+            usize::MAX
+        } else {
+            end.saturating_sub(1)
+        };
 
         self.cursor = loop {
             let before = self.samples.iter().take(end).rposition(Sample::is_entry_point);
@@ -347,6 +364,29 @@ impl<R: Read + Seek> AviDemuxer<R> {
         }
         Ok(())
     }
+}
+
+/// Renvoie le nombre d'indices dans `0..len` dont `frame_pts_us(idx, scale, rate) <= target_us`
+/// (borne superieure exclusive par recherche binaire, evitant les erreurs d'arrondi a 23,976 / 29,97 i/s).
+fn frame_index_upper_bound(len: usize, target_us: i64, scale: u32, rate: u32) -> usize {
+    if target_us < 0 || len == 0 {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let le = i64::try_from(mid)
+            .ok()
+            .and_then(|idx| frame_pts_us(idx, scale, rate).ok())
+            .is_some_and(|pts| pts <= target_us);
+        if le {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Calcule `pts_us = floor(index * dwScale * 1_000_000 / dwRate)` en arithmetique verifiee.
