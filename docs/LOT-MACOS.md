@@ -253,7 +253,7 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** ; `docs/maquettes/macos/macos-fr.html`, **validée le 2026-12-21**, six choix selon les recommandations | - | aucune |
 | **M.8** Intégration de l'application (**fait** : M.8a, M.8b et M.8c, voir plus bas) | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
 | **M.9** Données locales (**fait** : M.9a stockage, voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md), et M.9b, voir plus bas) | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
-| **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
+| **M.10** Son (**fait** : M.10a fils audio, M.10b lecteur, voir plus bas ; CM20 non éprouvé avec un vrai débranchement) | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `cpal`, `rubato`, `objc2-audio-toolbox`, `objc2-core-audio-types` (toutes déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
 | **M.12** Recette, signature et livraison | recette macOS (zéro socket réseau, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
 
@@ -346,6 +346,23 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Fermeture par le système** (« Quitter » du Dock, extinction) : la position est gardée aussi ; macOS arrête alors l'application sans rendre la main à sa boucle d'événements.
 - **Essais** : le scénario de la fenêtre couvre CM21 (rien n'est écrit au premier lancement, récents, reprise, mode privé, effacement) ; la recette du paquet couvre la fermeture par le système, avec un dossier personnel temporaire. CM22 est couvert dans `utsushi-store`.
 - **Non vérifié** : le panneau et les dialogues à la souris, l'ajout d'un dossier exclu par le dialogue, l'effet du dialogue d'ouverture sur les « Éléments récents » du système, plusieurs écrans réels.
+
+### M.10 : le son (2026-12-21)
+
+**M.10a, le fils audio** (`crates/utsushi-audio/`) : même service et mêmes décodeurs que sous Windows, confiné par le profil Seatbelt de son rôle et plafonné à 32 Mio par le noyau.
+
+- **Tampon PCM** (`ring/macos.rs`) : mémoire partagée au nom aléatoire retiré aussitôt, remise au fils par son canal, avant le fichier. Le principal ne l'ouvre qu'en lecture et recopie chaque bloc avant de le vérifier.
+- **AAC** (`audio_toolbox_aac.rs`) : AudioToolbox, mono, stéréo et 5.1, HE-AAC stéréo. Les mêmes refus que sous Windows (7.1, HE-AAC multicanal, PCE).
+- **Sortie** (`output.rs`) : `cpal` suit le périphérique par défaut. Un retard passager signalé par CoreAudio n'est pas une perte.
+
+**M.10b, le lecteur** : `audio.rs` et `piste_audio.rs` servent aux deux systèmes ; `audio_sync.rs`, l'horloge du son, est sorti du moteur Windows sans changer ses règles ; `macos/sound.rs` relie le tout au moteur macOS.
+
+- **L'image suit le son** à 100 % ; sans son, ou s'il se fige, l'horloge du système prend le relais.
+- **Autre vitesse** : le son reste à 100 %, comme sous Windows (lot S.8). Sur macOS, il rejoint l'image au retour à 100 %.
+- **Interface** : menu « Son » de la maquette M.7, ↑ et ↓, M, ⇧⌘U, deux doigts vers le haut ou le bas. Le volume est gardé, pas le muet. Pas de liste des pistes dans un menu : la maquette n'en prévoit pas.
+- **Une faute du son n'arrête pas la vidéo** : un avis, et la piste suivante si la première n'a pas joué.
+- **Essais** : `crates/utsushi-audio/tests/son_macos.rs` (vrai fils confiné : codecs, ordre des canaux, refus, sauts, pistes), `crates/utsushi-app/tests/son_macos.rs` (heure du son à volume nul), `moteur_macos.rs`, scénario de la fenêtre, recette du paquet (aucun socket réseau avec le fils audio).
+- **Non vérifié** : écoute par une personne ; débranchement réel d'un casque (CM20) ; Bluetooth et sa latence ; sortie à plus de deux canaux ; dérive entre l'image et le son sur un vrai film ; gestes du pavé tactile ; compilation Windows des fichiers communs déplacés (`ring/windows.rs`, `audio.rs`, `audio_sync.rs`, `engine.rs`), laissée à la CI de la PR.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 

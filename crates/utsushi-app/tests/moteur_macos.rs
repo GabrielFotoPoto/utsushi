@@ -18,7 +18,7 @@ use utsushi_process::Timeouts;
 use utsushi_render::ColorSetting;
 use utsushi_ui::ErrorKind;
 
-use macos_commun::{FRAME_US, Scratch, executable, film};
+use macos_commun::{FRAME_US, Scratch, executable, film, fixture};
 
 const LIMIT: Duration = Duration::from_secs(20);
 /// 10 s à 25 images par seconde.
@@ -29,8 +29,11 @@ fn config() -> EngineConfig {
         reaper_exe: executable("utsushi-reaper"),
         analyze_exe: executable("utsushi-analyze-child"),
         decode_exe: executable("utsushi-decode"),
+        audio_exe: executable("utsushi-audio"),
         timeouts: Timeouts::default(),
         color: ColorSetting::default(),
+        // Rien ne s'entend, tout se joue.
+        volume: 0,
     }
 }
 
@@ -282,4 +285,134 @@ fn un_fils_absent_ou_un_fichier_refuse_est_une_erreur_lisible() {
 
     let absent = EngineConfig { reaper_exe: "/DEMO-absent/faucheur".into(), ..config() };
     assert!(Engine::start(absent, None, |_| {}).is_err());
+}
+
+// --- Le son (M.10b) -------------------------------------------------------------------------------------------------
+
+impl Player {
+    /// Tout ce qui arrive jusqu'à la fin de la vidéo.
+    fn until_end(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            match self.next() {
+                Event::Ended => return events,
+                Event::Failed { error, .. } => panic!("la vidéo s'arrête : {:?}", error.kind),
+                event => events.push(event),
+            }
+        }
+    }
+
+    /// Le prochain événement du son.
+    fn sound(&self) -> Event {
+        loop {
+            match self.next() {
+                event @ (Event::AudioNotice { .. } | Event::AudioTrack { .. } | Event::AudioTrackSingle { .. }) => {
+                    return event;
+                }
+                Event::Ended => panic!("la vidéo finit sans que le son ne dise rien"),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn notices(events: &[Event]) -> Vec<ErrorKind> {
+    let kind = |event: &Event| match event {
+        Event::AudioNotice { kind, .. } => Some(*kind),
+        _ => None,
+    };
+    events.iter().filter_map(kind).collect()
+}
+
+/// CM19 : la vidéo garde sa vitesse quand elle suit le son, sans avis, y compris après une pause et un saut.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn une_video_avec_du_son_se_lit_a_sa_vitesse() {
+    for name in ["ZZ-TEST-s3-h264-aac.mp4", "ZZ-TEST-s3-h264-aac51.mkv", "ZZ-TEST-s3-h264-ac3.mkv"] {
+        let mut player = Player::new(config());
+        player.open(&fixture(name));
+        player.started();
+        let begin = Instant::now();
+        assert_eq!(notices(&player.until_end()), [], "{name}");
+        let elapsed = begin.elapsed();
+        assert!((2_600..3_500).contains(&elapsed.as_millis()), "{name} : 3 s lues en {elapsed:?}");
+
+        player.seek(500_000);
+        player.position();
+        player.engine.send(Command::Pause);
+        player.during(Duration::from_millis(200));
+        assert_eq!(player.during(Duration::from_millis(700)), [], "{name} : en pause, l'image bouge");
+        player.engine.send(Command::Resume);
+        let begin = Instant::now();
+        assert_eq!(notices(&player.until_end()), [], "{name}");
+        let elapsed = begin.elapsed();
+        assert!((1_500..3_000).contains(&elapsed.as_millis()), "{name} : moins de 2,5 s lues en {elapsed:?}");
+    }
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn revenir_a_la_vitesse_normale_ne_fige_pas_l_image() {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+    player.started();
+    player.engine.send(Command::Rate(400));
+    while player.position() < 1_500_000 {}
+    player.engine.send(Command::Rate(100));
+    let begin = Instant::now();
+    assert_eq!(notices(&player.until_end()), []);
+    assert!(begin.elapsed() < Duration::from_millis(2_300), "{:?}", begin.elapsed());
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn la_piste_audio_suivante_joue_et_une_piste_illisible_est_sautee() {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-m1-trois-pistes.mkv"));
+    player.started();
+    for expected in [3, 1] {
+        // Avant le premier son, la demande est sans effet.
+        player.position();
+        player.position();
+        player.engine.send(Command::NextAudioTrack);
+        match player.sound() {
+            Event::AudioTrack { index, total: 3, serial: 1, .. } => assert_eq!(index, expected),
+            other => panic!("piste {expected} attendue : {other:?}"),
+        }
+    }
+    // Après la fin et un retour au début, aussi.
+    player.until_end();
+    player.seek(0);
+    while player.position() < 500_000 {}
+    player.engine.send(Command::NextAudioTrack);
+    assert!(matches!(player.sound(), Event::AudioTrack { index: 3, .. }));
+
+    player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+    player.started();
+    player.engine.send(Command::NextAudioTrack);
+    assert_eq!(player.sound(), Event::AudioTrackSingle { serial: 3 });
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn sans_piste_lisible_ou_sans_fils_du_son_la_video_continue_avec_un_seul_avis() {
+    let missing = EngineConfig { audio_exe: "/DEMO/absent".into(), ..config() };
+    for (name, config, expected) in [
+        ("ZZ-TEST-r4-opus-puis-flac.mkv", config(), ErrorKind::AudioTrackSkipped),
+        ("ZZ-TEST-r4-opus-seul.mkv", config(), ErrorKind::UnsupportedAudio),
+        ("ZZ-TEST-s3-h264-aac.mp4", missing, ErrorKind::AudioStopped),
+    ] {
+        let mut player = Player::new(config);
+        player.open(&fixture(name));
+        // Un refus connu dès la sonde est dit avant la première image.
+        let mut events = Vec::new();
+        loop {
+            match player.next() {
+                Event::Started(_) => break,
+                event => events.push(event),
+            }
+        }
+        events.extend(player.until_end());
+        assert_eq!(notices(&events), [expected], "{name}");
+    }
 }

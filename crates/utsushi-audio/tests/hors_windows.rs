@@ -1,6 +1,5 @@
-//! Hors Windows, le fils audio n'a pas encore de confinement (portage macOS, sous-lot M.0) : `utsushi-audio` doit
-//! refuser de démarrer, sans attendre son entrée ni rien écrire, avec le code 4 (confinement absent). Aucun décodage
-//! hors confinement.
+//! Hors Windows, `utsushi-audio` lancé à la main refuse de démarrer, sans attendre son entrée ni rien écrire, avec le code 4
+//! (confinement absent) : sur macOS, seul le faucheur peut le lancer. Aucun décodage hors confinement.
 #![cfg(not(windows))]
 
 use std::process::{Command, Stdio};

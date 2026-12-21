@@ -44,7 +44,7 @@ mod scenario {
     use utsushi_ui::cmdline::Command;
     use utsushi_ui::{ErrorKind, MainWindow, Model, Screen};
 
-    use super::macos_commun::{executable, film, film_of};
+    use super::macos_commun::{executable, film, film_of, fixture};
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -202,6 +202,7 @@ mod scenario {
             self.check_fullscreen().await;
             self.check_truncated_file().await;
             self.check_storage().await;
+            self.check_sound().await;
             self.check_slow_opening().await;
         }
 
@@ -225,9 +226,9 @@ mod scenario {
         /// CM15 : « À propos », « Préférences » et « Quitter » sont là, et chaque menu a un nom.
         fn check_menus(&self) {
             let bar = NSApplication::sharedApplication(self.mtm).mainMenu().expect("barre des menus");
-            assert_eq!(bar.numberOfItems(), 6);
+            assert_eq!(bar.numberOfItems(), 7);
             let menus: Vec<Retained<NSMenu>> = bar.itemArray().iter().filter_map(|item| item.submenu()).collect();
-            assert_eq!(menus.len(), 6);
+            assert_eq!(menus.len(), 7);
             assert!(menus.iter().all(|menu| !menu.title().to_string().is_empty()));
             let lines: Vec<String> = menus[0].itemArray().iter().map(|item| item.title().to_string()).collect();
             for wanted in [["À propos", "About"], ["Préférences", "Preferences"], ["Quitter", "Quit"]] {
@@ -447,6 +448,36 @@ mod scenario {
             assert_eq!(stored().preferences().theme, utsushi_store::Theme::Light);
             self.main().invoke_erase_history();
             assert!(stored().recents().is_empty() && !data_folder().join("resume.key").exists());
+        }
+
+        /// CM19 : volume, muet et pistes, au clavier et dans le menu « Son ». Les fichiers d'essai sont à -40 dB.
+        async fn check_sound(&self) {
+            self.app.open_path(fixture("ZZ-TEST-m1-trois-pistes.mkv"));
+            self.until_model("lecture avec du son", |model| model.position_us() > 400_000).await;
+            self.expect_osd("↓", "95").await;
+            self.expect_osd("M", "Muet").await;
+            assert!(self.app.model().is_muted() && self.main().get_muted());
+            self.expect_osd("↑", "100").await;
+            assert!(!self.app.model().is_muted());
+            for _ in 0..4 {
+                self.press("↓");
+            }
+            self.until("volume écrit", |_| stored().preferences().volume == 80).await;
+            self.press("↖");
+            self.until_model("début", |model| model.position_us() < 500_000).await;
+            self.until_model("lecture", |model| model.position_us() > 400_000).await;
+            self.expect_osd("⇧⌘U", "3/3").await;
+            assert_eq!((self.main().get_audio_track_index(), self.main().get_audio_track_total()), (3, 3));
+            assert_eq!(self.main().get_audio_notice_id(), "");
+
+            self.app.open_path(fixture("ZZ-TEST-r4-opus-seul.mkv"));
+            self.until("avis", |app| app.main_window().get_audio_notice_id() == "unsupported-audio").await;
+            assert_eq!(self.main().get_audio_track_index(), 0, "la piste choisie valait pour l'autre fichier");
+            self.until_model("vidéo sans son", |model| model.position_us() > 400_000).await;
+            self.main().invoke_dismiss_audio_notice();
+            assert_eq!(self.main().get_audio_notice_id(), "");
+            self.app.open_path(folder().join("DEMO-1.mov"));
+            self.until_model("retour au film", |model| model.is_playing() && model.duration_us() > 5_000_000).await;
         }
 
         /// CM16 : un message lisible, sans chemin, et la fenêtre répond.

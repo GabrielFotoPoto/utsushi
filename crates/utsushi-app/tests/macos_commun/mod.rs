@@ -18,10 +18,17 @@ pub fn executable(name: &str) -> PathBuf {
     BUILD.call_once(|| {
         let mut build = std::process::Command::new(env!("CARGO"));
         build.args(["build", "--quiet", "--locked", "-p", "utsushi-media", "-p", "utsushi-analyze"]);
-        build.args(["-p", "utsushi-process"]).args(profile.ends_with("release").then_some("--release"));
+        build
+            .args(["-p", "utsushi-process", "-p", "utsushi-audio"])
+            .args(profile.ends_with("release").then_some("--release"));
         assert!(build.status().expect("cargo").success(), "construction des fils");
     });
     profile.join(name)
+}
+
+/// Une vidéo H.264 d'essai avec du son, à -40 dB.
+pub fn fixture(name: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// Un film de 10 secondes.

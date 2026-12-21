@@ -4,13 +4,14 @@
 //! `Open` : le principal ouvre le fichier et le remet, en lecture seule, au fils d'analyse, qui le sonde (sonde
 //! revalidée, C19) puis envoie ses paquets directement au fils de décodage. Celui-ci annonce son pool, puis ses images,
 //! présentées selon leur heure. Toute faute devient **une** erreur lisible, et le moteur reste prêt pour un autre fichier
-//! (C8). Pas de son avant M.10 : l'horloge est celle du système.
+//! (C8). Le son a son propre fils et son propre fil d'exécution ; tant qu'il joue, l'image suit son horloge.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,11 +24,15 @@ use utsushi_process::{
 use utsushi_render::{
     ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, WindowTarget, display_aspect,
 };
+use utsushi_ui::osd::HiddenText;
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
 use super::errors::{kind_of_io, kind_of_spawn};
+use super::sound::{Sound, SoundEvent};
+use crate::audio::AudioThread;
 use crate::map;
+use crate::piste_audio::AudioStart;
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
 const POLL: Duration = Duration::from_millis(5);
@@ -41,9 +46,12 @@ pub struct EngineConfig {
     pub reaper_exe: PathBuf,
     pub analyze_exe: PathBuf,
     pub decode_exe: PathBuf,
+    pub audio_exe: PathBuf,
     pub timeouts: Timeouts,
     /// Matrice de couleur de départ (préférences, C31) ; [`Command::SetColor`] la change ensuite.
     pub color: ColorSetting,
+    /// Volume de départ (0 à 100) ; [`Command::Volume`] le change ensuite.
+    pub volume: i32,
 }
 
 pub enum Command {
@@ -68,6 +76,9 @@ pub enum Command {
     SetColor(ColorSetting),
     /// Vitesse en pour cent, ramenée à 25 - 400, puis à ce que le décodeur tient ([`Event::Limited`]).
     Rate(i32),
+    /// Volume, de 0 à 100. Vaut aussi pour les fichiers suivants.
+    Volume(i32),
+    NextAudioTrack,
     /// Demande le débit vidéo courant (C74) : répond par [`Event::Bitrate`], sauf hors lecture ou pendant un saut.
     Stats,
     /// Fermer le fichier, sans erreur.
@@ -87,6 +98,8 @@ impl fmt::Debug for Command {
             Command::Resize { .. } => "Resize",
             Command::SetColor(_) => "SetColor",
             Command::Rate(_) => "Rate",
+            Command::Volume(_) => "Volume",
+            Command::NextAudioTrack => "NextAudioTrack",
             Command::Stats => "Stats",
             Command::Close => "Close",
             Command::Shutdown => "Shutdown",
@@ -109,6 +122,12 @@ pub enum Event {
     Position { us: i64, serial: u32 },
     /// La dernière image a été montrée.
     Ended { serial: u32 },
+    /// Le son manque, s'arrête ou change de piste ; la vidéo continue.
+    AudioNotice { kind: ErrorKind, serial: u32 },
+    /// La piste audio demandée joue.
+    AudioTrack { index: u8, total: u8, label: HiddenText, serial: u32 },
+    /// Le fichier n'a pas d'autre piste audio lisible.
+    AudioTrackSingle { serial: u32 },
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
 }
@@ -156,17 +175,20 @@ impl Engine {
     ) -> io::Result<Engine> {
         let launcher = Launcher::start(&config.reaper_exe).map_err(io::Error::other)?;
         let (commands, inbox) = mpsc::channel();
-        let worker = Worker {
-            config,
-            window,
-            sink: Box::new(sink),
-            launcher,
-            renderer: None,
-            play: None,
-            serial: 0,
-            origin: Instant::now(),
+        let run = move || {
+            let worker = Worker {
+                config,
+                window,
+                sink: Box::new(sink),
+                launcher: Arc::new(launcher),
+                renderer: None,
+                play: None,
+                serial: 0,
+                origin: Instant::now(),
+            };
+            worker.run(&inbox);
         };
-        let thread = thread::Builder::new().name("utsushi-engine".into()).spawn(move || worker.run(&inbox))?;
+        let thread = thread::Builder::new().name("utsushi-engine".into()).spawn(run)?;
         Ok(Engine { commands, thread: Some(thread) })
     }
 
@@ -217,7 +239,7 @@ struct Worker {
     config: EngineConfig,
     window: Option<WindowTarget>,
     sink: Sink,
-    launcher: Launcher,
+    launcher: Arc<Launcher>,
     renderer: Option<Renderer>,
     play: Option<Play>,
     serial: u32,
@@ -272,11 +294,12 @@ impl Worker {
                 }
             }
             Command::Seek { serial, .. } => self.serial = serial,
+            Command::Volume(percent) => self.config.volume = percent.clamp(0, 100),
             _ => {}
         }
         let Some(play) = &mut self.play else { return Ok(()) };
         match command {
-            Command::Pause => play.paused = true,
+            Command::Pause => play.set_paused(true),
             Command::Resume => play.resume(self.renderer.as_mut())?,
             Command::StepFrame => play.step_frame()?,
             Command::Stats => play.ask_bitrate()?,
@@ -284,6 +307,17 @@ impl Worker {
             Command::Rate(percent) => {
                 play.requested_rate = percent.clamp(25, 400);
                 play.pacer.set_rate_percent(play.requested_rate as u32);
+                play.follow_rate();
+            }
+            Command::Volume(_) => {
+                if let Some(sound) = &mut play.sound {
+                    sound.set_volume(self.config.volume);
+                }
+            }
+            Command::NextAudioTrack => {
+                if let Some(sound) = &mut play.sound {
+                    sound.next_track();
+                }
             }
             _ => {}
         }
@@ -298,6 +332,7 @@ impl Worker {
             let file_size = play.file.metadata().ok().map(|metadata| metadata.len());
             (self.sink)(Event::Probed { info: Box::new(info.clone()), file_size, serial: self.serial });
         }
+        play.poll_sound(&self.sink, self.serial);
         let Some(message) = play.poll_decoder()? else {
             return match &mut self.renderer {
                 Some(renderer) => {
@@ -385,6 +420,8 @@ struct Play {
     link: Option<PacketEnd>,
     /// `None` jusqu'à une sonde acceptée.
     decoder: Option<Child>,
+    /// `None` jusqu'à une sonde acceptée.
+    sound: Option<Sound>,
     info: Option<ProbeInfo>,
     epoch: u32,
     queue: VecDeque<Frame>,
@@ -407,6 +444,8 @@ struct Play {
     end: End,
     last_shown_us: Option<i64>,
     last_announced_us: Option<i64>,
+    /// Cible du dernier saut.
+    sought_us: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +471,7 @@ impl Play {
             analysis,
             link: Some(for_decoder),
             decoder: None,
+            sound: None,
             info: None,
             epoch: 1,
             queue: VecDeque::new(),
@@ -449,26 +489,82 @@ impl Play {
             end: End::NotYet,
             last_shown_us: None,
             last_announced_us: None,
+            sought_us: 0,
         })
     }
 
     /// Fait avancer le fils d'analyse. Sa fin normale (code 0) n'est pas une faute.
-    fn poll_analysis(&mut self, launcher: &Launcher, config: &EngineConfig) -> Result<(), Stop> {
+    fn poll_analysis(&mut self, launcher: &Arc<Launcher>, config: &EngineConfig) -> Result<(), Stop> {
         let wait = if self.decoder.is_none() { POLL } else { Duration::ZERO };
         match self.analysis.next_event(wait) {
             None => Ok(()),
             Some(ChildEvent::Message(Message::Hello { .. })) => Ok(self.analysis.open(&self.file, 1, 0)?),
             Some(ChildEvent::Message(Message::Probe(info))) => {
                 map::check_probe(&info)?;
-                self.info = Some(info);
                 let spec = ChildSpec { exe: config.decode_exe.clone(), args: Vec::new(), role: ChildRole::Decode };
                 let decoder = launcher.supervise(&spec, config.timeouts).map_err(|error| kind_of_spawn(&error))?;
                 self.decoder = Some(decoder);
+                self.sound = Some(self.start_sound(&info, launcher, config)?);
+                self.info = Some(info);
                 Ok(())
             }
             Some(ChildEvent::Failed(Failure::Exited(0))) if self.decoder.is_some() => Ok(()),
             Some(ChildEvent::Failed(failure)) => Err(map::kind_of_failure(&failure).into()),
             Some(ChildEvent::Message(_)) => Err(ErrorKind::DecoderFault.into()),
+        }
+    }
+
+    fn start_sound(&self, info: &ProbeInfo, launcher: &Arc<Launcher>, config: &EngineConfig) -> Result<Sound, Stop> {
+        let copy = || self.file.try_clone().map_err(|error| kind_of_io(&error));
+        let (file, launcher, exe, timeouts) = (copy()?, launcher.clone(), config.audio_exe.clone(), config.timeouts);
+        let spawn = move |start: AudioStart| {
+            AudioThread::spawn_with_track(
+                launcher.clone(),
+                exe.clone(),
+                timeouts,
+                &file,
+                start.start_us,
+                start.paused,
+                start.volume,
+                start.track_id,
+            )
+        };
+        let mut sound = Sound::start(copy()?, info, config.volume, self.paused, spawn);
+        sound.set_rate(self.requested_rate, 0);
+        Ok(sound)
+    }
+
+    fn poll_sound(&mut self, sink: &Sink, serial: u32) {
+        let position_us = self.position_us();
+        let Some(sound) = &mut self.sound else { return };
+        while let Some(event) = sound.poll(position_us) {
+            sink(match event {
+                SoundEvent::Notice(kind) => Event::AudioNotice { kind, serial },
+                SoundEvent::Switched { index, total, label } => {
+                    Event::AudioTrack { index, total, label: HiddenText(label), serial }
+                }
+                SoundEvent::SingleTrack => Event::AudioTrackSingle { serial },
+            });
+        }
+    }
+
+    /// L'image montrée, ou celle que le dernier saut demande.
+    fn position_us(&self) -> i64 {
+        self.last_shown_us.unwrap_or(self.sought_us)
+    }
+
+    fn set_paused(&mut self, is_paused: bool) {
+        self.paused = is_paused;
+        if let Some(sound) = &mut self.sound {
+            sound.set_paused(is_paused);
+        }
+    }
+
+    /// Le son ne sait jouer qu'à 100 %.
+    fn follow_rate(&mut self) {
+        let position_us = self.position_us();
+        if let Some(sound) = &mut self.sound {
+            sound.set_rate(self.requested_rate, position_us);
         }
     }
 
@@ -580,6 +676,10 @@ impl Play {
         self.epoch = self.epoch.wrapping_add(1);
         decoder.seek(self.epoch, SeekMode::Precise, target_us)?;
         self.analysis.seek(self.epoch, SeekMode::Precise, target_us)?;
+        if let Some(sound) = &mut self.sound {
+            sound.seek(target_us);
+        }
+        self.sought_us = target_us;
         self.queue.clear();
         self.pacer.reset();
         self.seeking = true;
@@ -594,7 +694,7 @@ impl Play {
 
     /// Reprend la lecture. Après des `Step`, le décodeur attend : un saut juste après l'image affichée le relance.
     fn resume(&mut self, renderer: Option<&mut Renderer>) -> Result<(), Stop> {
-        self.paused = false;
+        self.set_paused(false);
         self.pending_steps = 0;
         self.show_one = false;
         self.pacer.reset();
@@ -606,7 +706,7 @@ impl Play {
 
     /// Met en pause et montre une image de plus (C66) ; sans effet pendant un saut (C69) ni à la fin du film (C67).
     fn step_frame(&mut self) -> Result<(), Stop> {
-        self.paused = true;
+        self.set_paused(true);
         let is_over = self.end != End::NotYet && self.queue.is_empty();
         let (true, false, false, Some(decoder)) = (self.is_ready, self.seeking, is_over, &mut self.decoder) else {
             return Ok(());
@@ -630,8 +730,11 @@ impl Play {
 
     fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
         let now_us = origin.elapsed().as_micros() as u64;
+        let heard_us = self.sound.as_mut().and_then(|sound| sound.clock_us(now_us));
         while let (Some(&frame), Some(decoder)) = (self.queue.front(), &mut self.decoder) {
-            let decision = if !self.paused {
+            let decision = if let Some(heard_us) = heard_us {
+                self.pacer.decide_master(frame.pts_us, heard_us)
+            } else if !self.paused {
                 if let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us) {
                     self.pacer.set_rate_percent(percent);
                     let percent = self.pacer.rate_percent() as i32;

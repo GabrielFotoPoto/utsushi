@@ -15,8 +15,10 @@ compile_error!(
 
 #[cfg(windows)]
 pub mod app;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod audio;
+#[cfg(any(windows, target_os = "macos"))]
+mod audio_sync;
 #[cfg(windows)]
 pub mod clock;
 #[cfg(windows)]
@@ -45,7 +47,7 @@ pub mod menu_window;
 pub mod osd;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod panels;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod piste_audio;
 #[cfg(windows)]
 pub mod piste_soustitres;

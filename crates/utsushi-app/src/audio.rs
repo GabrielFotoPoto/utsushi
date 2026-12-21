@@ -21,10 +21,17 @@ use utsushi_audio::{
     AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
     ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
-use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Peer, SeekMode};
+#[cfg(windows)]
+use utsushi_ipc::Peer;
+use utsushi_ipc::{AudioRingInit, ErrorCode, Message, SeekMode};
+#[cfg(windows)]
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, Event as ChildEvent, Failure, Policies, SendError, SpawnError,
     Supervisor, Timeouts,
+};
+#[cfg(target_os = "macos")]
+use utsushi_process::{
+    Child, ChildRole, ChildSpec, Event as ChildEvent, Failure, Launcher as Supervisor, SendError, SpawnError, Timeouts,
 };
 use utsushi_ui::ErrorKind;
 use utsushi_ui::seek::SeekGate;
@@ -140,6 +147,7 @@ fn audio_track_refusal_kind(code: ErrorCode) -> ErrorKind {
 
 /// Descripteur de lancement du fils audio : profil AppContainer dédié `utsushi.audio`, `Policies::STRICT`,
 /// sans capacité ni élargissement de droits (D10, CS3).
+#[cfg(windows)]
 pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
     ChildSpec {
         exe,
@@ -148,6 +156,12 @@ pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
         policies: Policies::STRICT,
         confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
     }
+}
+
+/// Descripteur de lancement du fils audio : le profil Seatbelt de son rôle, sous 32 Mio.
+#[cfg(target_os = "macos")]
+pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
+    ChildSpec { exe, args: Vec::new(), role: ChildRole::Audio }
 }
 
 /// Attribue une défaillance du fils audio au son (jamais une erreur vidéo générique).
@@ -170,6 +184,7 @@ pub fn audio_send_error_kind(error: &SendError) -> ErrorKind {
 
 pub fn audio_spawn_error_kind(error: &SpawnError) -> ErrorKind {
     match error {
+        #[cfg(windows)]
         SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
         _ => ErrorKind::AudioStopped,
     }
@@ -258,6 +273,7 @@ pub trait AudioPeer {
     fn stop(&mut self);
 }
 
+#[cfg(windows)]
 impl AudioPeer for Child {
     fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
         Child::next_event(self, wait)
@@ -277,6 +293,34 @@ impl AudioPeer for Child {
 
     fn send(&mut self, message: Message) -> Result<(), SendError> {
         Child::send_nowait(self, message)
+    }
+
+    fn stop(&mut self) {
+        Child::stop(self);
+    }
+}
+
+/// Les envois vont dans un tube local vidé par le fils ; seul le fil pilote du son peut y attendre, jamais la vidéo.
+#[cfg(target_os = "macos")]
+impl AudioPeer for Child {
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+        Child::next_event(self, wait)
+    }
+
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        Child::open(self, file, epoch, start_us)
+    }
+
+    fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
+        Child::open_audio(self, file, epoch, start_us, track_id)
+    }
+
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        Child::seek(self, epoch, mode, target_us)
+    }
+
+    fn send(&mut self, message: Message) -> Result<(), SendError> {
+        Child::send(self, message)
     }
 
     fn stop(&mut self) {
@@ -510,6 +554,27 @@ fn sanitize_output_latency_us(latency_us: u64) -> u64 {
     if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
 }
 
+/// Lance le fils audio confiné et lui remet le tampon PCM ; rend aussi la valeur que le fils doit annoncer.
+#[cfg(windows)]
+fn spawn_audio_child(
+    supervisor: &Supervisor,
+    spec: &ChildSpec,
+    ring: &PcmRingReader,
+    timeouts: Timeouts,
+) -> Result<(Child, u64), SpawnError> {
+    supervisor.spawn_with_section(spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_audio_child(
+    launcher: &Supervisor,
+    spec: &ChildSpec,
+    ring: &PcmRingReader,
+    timeouts: Timeouts,
+) -> Result<(Child, u64), SpawnError> {
+    launcher.supervise_audio(spec, ring.section_handle(), timeouts)
+}
+
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
     /// Crée la section PCM anonyme et lance `utsushi-audio.exe` confiné en AppContainer `utsushi.audio`.
     pub fn spawn(
@@ -521,9 +586,8 @@ impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
     ) -> Result<Self, ErrorKind> {
         let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
         let spec = audio_child_spec(audio_exe);
-        let (child, expected_handle) = supervisor
-            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-            .map_err(|e| audio_spawn_error_kind(&e))?;
+        let (child, expected_handle) =
+            spawn_audio_child(supervisor, &spec, &ring, timeouts).map_err(|e| audio_spawn_error_kind(&e))?;
         Ok(Self::from_parts(child, ring, expected_handle, WasapiOutput::open_default, start_us, paused))
     }
 }
@@ -1384,9 +1448,8 @@ impl AudioThread {
     ) -> Result<(Child, PcmRingReader, u64), ErrorKind> {
         let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
         let spec = audio_child_spec(audio_exe);
-        let (child, expected_handle) = supervisor
-            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-            .map_err(|e| audio_spawn_error_kind(&e))?;
+        let (child, expected_handle) =
+            spawn_audio_child(supervisor, &spec, &ring, timeouts).map_err(|e| audio_spawn_error_kind(&e))?;
         Ok((child, ring, expected_handle))
     }
 
