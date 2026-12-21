@@ -13,7 +13,10 @@
 use std::io::{Read, Seek};
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::TrackInfo;
+use std::fmt;
+
+use utsushi_ipc::limits::MAX_POSITION_US;
+use utsushi_ipc::{Codec, TrackInfo};
 
 use super::{
     DemuxError, ID_ATTACHMENTS, ID_BLOCK, ID_BLOCK_DURATION, ID_BLOCK_GROUP, ID_CHAPTERS, ID_CLUSTER,
@@ -27,37 +30,26 @@ use crate::limits::{
 /// Durée d'une cue au plus : une heure, en microsecondes.
 const MAX_BLOCK_DURATION_US: i64 = 3_600_000_000;
 
-/// Nature d'une piste de sous-titres d'après son `CodecID` (information, jamais une promesse de lecture).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubtitleCodec {
-    Srt,
-    Ass,
-    WebVtt,
-    Pgs,
-    VobSub,
-    Unknown,
+/// Codec du contrat IPC d'une piste de sous-titres d'après son `CodecID` (information, jamais une promesse de
+/// lecture) ; tout `CodecID` inconnu vaut `Codec::Unknown`.
+pub(super) fn subtitle_codec_of(codec_id: &[u8]) -> Codec {
+    match codec_id {
+        b"S_TEXT/UTF8" => Codec::Srt,
+        b"S_TEXT/ASS" | b"S_TEXT/SSA" | b"S_ASS" | b"S_SSA" => Codec::Ass,
+        b"S_TEXT/WEBVTT" => Codec::WebVtt,
+        b"S_HDMV/PGS" => Codec::Pgs,
+        b"S_VOBSUB" => Codec::VobSub,
+        _ => Codec::Unknown,
+    }
 }
 
-impl SubtitleCodec {
-    pub(super) fn of(codec_id: &[u8]) -> Self {
-        match codec_id {
-            b"S_TEXT/UTF8" => Self::Srt,
-            b"S_TEXT/ASS" | b"S_TEXT/SSA" | b"S_ASS" | b"S_SSA" => Self::Ass,
-            b"S_TEXT/WEBVTT" => Self::WebVtt,
-            b"S_HDMV/PGS" => Self::Pgs,
-            b"S_VOBSUB" => Self::VobSub,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Les images (PGS, VobSub) ont des blocs plus gros que le texte.
-    pub fn is_image(self) -> bool {
-        matches!(self, Self::Pgs | Self::VobSub)
-    }
+/// Les images (PGS, VobSub) ont des blocs plus gros que le texte.
+fn is_image_codec(codec: Codec) -> bool {
+    matches!(codec, Codec::Pgs | Codec::VobSub)
 }
 
 /// `ContentEncodings` d'une piste de sous-titres.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SubtitleCompression {
     /// Aucune.
     None,
@@ -67,31 +59,73 @@ pub enum SubtitleCompression {
     Unsupported,
 }
 
+impl fmt::Debug for SubtitleCompression {
+    /// Sans les octets d'en-tête, venus du fichier (C29).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::HeaderStrip(prefix) => f.debug_struct("HeaderStrip").field("len", &prefix.len()).finish(),
+            Self::Unsupported => f.write_str("Unsupported"),
+        }
+    }
+}
+
 /// Une piste de sous-titres d'un MKV.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MkvSubtitleTrack {
-    /// Numéro de piste du conteneur (celui des blocs).
+    /// Numéro de piste du conteneur (celui des blocs ; tient dans un `u32`, comme le `track_id` du contrat).
     pub track_number: u64,
-    pub codec: SubtitleCodec,
+    /// Codec du contrat IPC (`Srt`, `Ass`, `WebVtt`, `Pgs`, `VobSub`, ou `Unknown`).
+    pub codec: Codec,
     pub codec_private: Vec<u8>,
     pub compression: SubtitleCompression,
-    /// Langue, titre assaini, `default`, `forced`, `hearing_impaired` (le codec du contrat IPC viendra avec ST.0).
+    /// Langue, titre assaini, `default`, `forced`, `hearing_impaired` et codec, comme la sonde les annonce.
     pub info: TrackInfo,
 }
 
+impl fmt::Debug for MkvSubtitleTrack {
+    /// Sans `CodecPrivate` ni titre, venus du fichier (C29).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MkvSubtitleTrack")
+            .field("track_number", &self.track_number)
+            .field("codec", &self.codec)
+            .field("codec_private_len", &self.codec_private.len())
+            .field("compression", &self.compression)
+            .field("language", &self.info.language)
+            .finish()
+    }
+}
+
 /// Un bloc lu : début, durée (`None` pour un `SimpleBlock`, sans `BlockDuration`) et octets bruts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MkvSubtitleBlock {
     pub start_us: i64,
     pub duration_us: Option<i64>,
     pub data: Vec<u8>,
 }
 
+impl fmt::Debug for MkvSubtitleBlock {
+    /// Sans le contenu du bloc, venu du fichier (C29).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MkvSubtitleBlock")
+            .field("start_us", &self.start_us)
+            .field("duration_us", &self.duration_us)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
 /// Résultat d'une lecture : blocs triés par début, et `partial` si la lecture est incomplète.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SubtitleScan {
     pub blocks: Vec<MkvSubtitleBlock>,
     pub partial: bool,
+}
+
+impl fmt::Debug for SubtitleScan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubtitleScan").field("blocks", &self.blocks.len()).field("partial", &self.partial).finish()
+    }
 }
 
 /// Plafonds de la lecture (réglables pour les tests).
@@ -167,7 +201,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             .find(|t| t.track_number == track_number)
             .cloned()
             .ok_or(DemuxError::UnsupportedCodec)?;
-        if track.codec == SubtitleCodec::Unknown {
+        if track.codec == Codec::Unknown {
             return Err(DemuxError::UnsupportedCodec);
         }
         if track.compression == SubtitleCompression::Unsupported {
@@ -304,7 +338,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         };
         let strip_len = strip.len();
         let payload_len = usize::try_from(block_end.saturating_sub(self.cursor.pos)).map_err(|_| Stop::Partial)?;
-        let (block_cap, total_cap) = if scan.track.codec.is_image() {
+        let (block_cap, total_cap) = if is_image_codec(scan.track.codec) {
             (MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES)
         } else {
             (MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES)
@@ -315,19 +349,18 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             return Err(Stop::Partial);
         }
         let rel_ts = i16::from_be_bytes([hi, lo]);
-        let timing = self.block_timing(rel_ts, duration);
+        // Le minutage se contrôle avant toute réservation ou lecture de la charge : un bloc écarté n'est jamais lu.
+        let Some((start_us, duration_us)) = self.block_timing(rel_ts, duration) else {
+            scan.partial = true;
+            return Ok(());
+        };
         let mut data = Vec::with_capacity(size);
         data.extend_from_slice(strip);
         data.resize(size, 0);
         let payload = data.get_mut(strip_len..).ok_or(Stop::Partial)?;
         self.cursor.read_exact_bounded(payload, block_end).map_err(Stop::from_error)?;
-        match timing {
-            Some((start_us, duration_us)) => {
-                scan.total_bytes = new_total;
-                scan.blocks.push(MkvSubtitleBlock { start_us, duration_us, data });
-            }
-            None => scan.partial = true,
-        }
+        scan.total_bytes = new_total;
+        scan.blocks.push(MkvSubtitleBlock { start_us, duration_us, data });
         Ok(())
     }
 
@@ -341,7 +374,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let duration_us = match duration.flatten() {
             Some(ticks) => {
                 let us = ticks_to_us(i128::from(ticks), self.timestamp_scale_ns).ok()?;
-                if us > MAX_BLOCK_DURATION_US {
+                if us > MAX_BLOCK_DURATION_US || start_us.checked_add(us)? > MAX_POSITION_US {
                     return None;
                 }
                 Some(us)

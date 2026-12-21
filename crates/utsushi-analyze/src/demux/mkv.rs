@@ -15,7 +15,7 @@ use utsushi_ipc::{ChapterInfo, Codec, ColorMatrix, Rotation, Title, TrackInfo, T
 
 #[path = "mkv_subtitles.rs"]
 mod subtitles;
-pub use subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, ScanLimits, SubtitleCodec, SubtitleCompression, SubtitleScan};
+pub use subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, ScanLimits, SubtitleCompression, SubtitleScan};
 
 use super::{DemuxError, DemuxPacket, VideoTrackConfig};
 use crate::limits::{
@@ -133,6 +133,15 @@ struct SegmentIndex {
     scanned_end: u64,
     /// Indique qu'un `Cluster` de taille inconnue a interrompu la cartographie avant `segment_end`.
     has_unknown_cluster: bool,
+}
+
+/// Une `TrackEntry` lue : son numéro (unique dans `Tracks`), son `TrackInfo` et, selon la nature, la piste vidéo
+/// sélectionnable ou la piste de sous-titres.
+struct ParsedEntry {
+    number: u64,
+    info: TrackInfo,
+    video: Option<ParsedVideoTrack>,
+    subtitle: Option<MkvSubtitleTrack>,
 }
 
 struct ParsedVideoTrack {
@@ -1372,6 +1381,7 @@ fn parse_tracks<R: Read + Seek>(
     let mut selected: Option<ParsedVideoTrack> = None;
     let mut tracks: Vec<TrackInfo> = Vec::new();
     let mut subtitles: Vec<MkvSubtitleTrack> = Vec::new();
+    let mut numbers: Vec<u64> = Vec::new();
     while cursor.pos < end {
         tick_budget(budget)?;
         let (id, size) = cursor.read_header(end)?;
@@ -1381,11 +1391,16 @@ fn parse_tracks<R: Read + Seek>(
             if track_count > u32::from(MAX_TRACKS) {
                 return Err(DemuxError::TooManyTracks);
             }
-            let (info, parsed, subtitle) = parse_track_entry(cursor, elem_end, budget)?;
-            tracks.push(info);
-            subtitles.extend(subtitle);
+            let entry = parse_track_entry(cursor, elem_end, budget)?;
+            // Un numéro de piste désigne les blocs : un doublon (toutes natures) rend la piste ambiguë.
+            if numbers.contains(&entry.number) {
+                return Err(DemuxError::MalformedData);
+            }
+            numbers.push(entry.number);
+            tracks.push(entry.info);
+            subtitles.extend(entry.subtitle);
             if selected.is_none()
-                && let Some(video) = parsed
+                && let Some(video) = entry.video
             {
                 selected = Some(video);
             }
@@ -1399,7 +1414,7 @@ fn parse_track_entry<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
     budget: &mut u32,
-) -> Result<(TrackInfo, Option<ParsedVideoTrack>, Option<MkvSubtitleTrack>), DemuxError> {
+) -> Result<ParsedEntry, DemuxError> {
     let mut track_number: Option<u64> = None;
     let mut track_type: Option<u64> = None;
     let mut codec_id: Option<Vec<u8>> = None;
@@ -1408,6 +1423,7 @@ fn parse_track_entry<R: Read + Seek>(
     let mut height: u32 = 0;
     let mut header_strip: Vec<u8> = Vec::new();
     let mut has_encoding_error: Option<DemuxError> = None;
+    let mut seen_encodings = false;
     let mut language: Option<[u8; 3]> = None;
     let mut name = Title::default();
     let mut flag_default: u64 = 1;
@@ -1473,10 +1489,18 @@ fn parse_track_entry<R: Read + Seek>(
                 width = w;
                 height = h;
             }
-            ID_CONTENT_ENCODINGS => match parse_content_encodings(cursor, elem_end, budget) {
-                Ok(strip) => header_strip = strip,
-                Err(e) => has_encoding_error = Some(e),
-            },
+            ID_CONTENT_ENCODINGS => {
+                // Deux `ContentEncodings` dans une même piste : ambigu, donc non pris en charge.
+                if std::mem::replace(&mut seen_encodings, true) {
+                    has_encoding_error = Some(DemuxError::UnsupportedEncoding);
+                } else {
+                    match parse_content_encodings(cursor, elem_end, budget) {
+                        Ok(strip) => header_strip = strip,
+                        Err(error @ (DemuxError::Io(_) | DemuxError::LimitExceeded)) => return Err(error),
+                        Err(error) => has_encoding_error = Some(error),
+                    }
+                }
+            }
             _ => {}
         }
         cursor.seek_to(elem_end)?;
@@ -1497,12 +1521,19 @@ fn parse_track_entry<R: Read + Seek>(
     track_info.track_id = track_number.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     track_info.forced = forced.get();
     track_info.hearing_impaired = hearing_impaired.get();
+    if kind == TrackKind::Subtitle {
+        track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, subtitles::subtitle_codec_of);
+    }
     if kind == TrackKind::Audio {
         track_info.codec = codec_id.as_deref().map_or(Codec::Unknown, audio_codec_of);
         track_info.channels = audio.channels;
         track_info.sample_rate = audio.sample_rate;
     }
     if track_type == Some(TRACK_TYPE_SUBTITLE) {
+        // Le numéro de piste du conteneur doit tenir dans le `track_id` du contrat.
+        if u32::try_from(num).is_err() {
+            return Err(DemuxError::MalformedData);
+        }
         let compression = match (has_encoding_error, header_strip.is_empty()) {
             (Some(_), _) => SubtitleCompression::Unsupported,
             (None, true) => SubtitleCompression::None,
@@ -1510,15 +1541,15 @@ fn parse_track_entry<R: Read + Seek>(
         };
         let subtitle = MkvSubtitleTrack {
             track_number: num,
-            codec: codec_id.as_deref().map_or(SubtitleCodec::Unknown, SubtitleCodec::of),
+            codec: track_info.codec,
             codec_private,
             compression,
             info: track_info.clone(),
         };
-        return Ok((track_info, None, Some(subtitle)));
+        return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: Some(subtitle) });
     }
     if track_type != Some(TRACK_TYPE_VIDEO) {
-        return Ok((track_info, None, None));
+        return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: None });
     }
     if let Some(err) = has_encoding_error {
         return Err(err);
@@ -1532,9 +1563,10 @@ fn parse_track_entry<R: Read + Seek>(
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(DemuxError::InvalidDimensions);
     }
-    Ok((
-        track_info,
-        Some(ParsedVideoTrack {
+    Ok(ParsedEntry {
+        number: num,
+        info: track_info,
+        video: Some(ParsedVideoTrack {
             track_number: num,
             config: VideoTrackConfig {
                 codec,
@@ -1549,8 +1581,8 @@ fn parse_track_entry<R: Read + Seek>(
             },
             header_strip,
         }),
-        None,
-    ))
+        subtitle: None,
+    })
 }
 
 /// Drapeau booléen lu sans indulgence (`FlagForced`, `FlagHearingImpaired`) : seule la valeur 1, écrite une seule fois,

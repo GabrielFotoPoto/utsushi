@@ -10,16 +10,17 @@ use std::ops::Range;
 use std::time::Duration;
 
 use utsushi_analyze::corpus_mkv::{
-    SynthSubtitleTrack, SynthVideoTrack, avcc_high_8_bit, ebml_elem, ebml_elem_declared_size, ebml_header, ebml_uint,
-    make_block_payload, make_header_strip_encoding, make_info, make_subtitle_track_entry, make_video_track_entry,
-    reference_mkv_with_attachments_and_ass,
+    SynthAudioTrack, SynthSubtitleTrack, SynthVideoTrack, avcc_high_8_bit, ebml_elem, ebml_elem_declared_size,
+    ebml_header, ebml_uint, make_block_payload, make_header_strip_encoding, make_info, make_subtitle_track_entry,
+    make_video_track_entry, reference_mkv_with_attachments_and_ass,
 };
 use utsushi_analyze::corpus_subtitles::{
     ASS_CODEC_PRIVATE, ASS_SAMPLE, SRT_SAMPLE, SRT_SAMPLE_2, VOBSUB_IDX, mkv_hostile_cases, pgs_display_set,
     reference_mkv_all_subtitles, reference_mkv_compressed, reference_mkv_subtitles,
 };
 use utsushi_analyze::demux::DemuxError;
-use utsushi_analyze::demux::mkv::{MkvDemuxer, ScanLimits, SubtitleCodec, SubtitleCompression};
+use utsushi_analyze::demux::mkv::{MkvDemuxer, ScanLimits, SubtitleCompression};
+use utsushi_ipc::Codec;
 
 const SRT: u64 = 2;
 const ASS: u64 = 3;
@@ -127,7 +128,7 @@ fn st7_1_given_codec_id_connus_when_mappes_then_webvtt_vobsub_et_ssa() {
     ];
     let demux = open(mkv(&tracks, &[cluster(0, &[video_block()])]));
     let codecs: Vec<_> = demux.subtitle_tracks().iter().map(|t| t.codec).collect();
-    assert_eq!(codecs, vec![SubtitleCodec::WebVtt, SubtitleCodec::VobSub, SubtitleCodec::Ass, SubtitleCodec::Ass]);
+    assert_eq!(codecs, vec![Codec::WebVtt, Codec::VobSub, Codec::Ass, Codec::Ass]);
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn st7_6_given_pieces_jointes_when_les_blocs_sont_lus_then_elles_restent_sautees
     let mut demux = MkvDemuxer::open(GuardedReader { inner: Cursor::new(bytes), forbidden, touched: false }).unwrap();
     let skipped = demux.attachments_skipped();
     let ass: Vec<u64> =
-        demux.subtitle_tracks().iter().filter(|t| t.codec == SubtitleCodec::Ass).map(|t| t.track_number).collect();
+        demux.subtitle_tracks().iter().filter(|t| t.codec == Codec::Ass).map(|t| t.track_number).collect();
     for track in ass {
         let _ = demux.read_subtitle_blocks(track);
     }
@@ -325,7 +326,7 @@ fn st7_1_given_fichier_de_reference_when_pistes_listees_then_codec_langue_titre_
     let demux = open(reference_mkv_subtitles());
     let tracks = demux.subtitle_tracks();
     let codecs: Vec<_> = tracks.iter().map(|t| (t.track_number, t.codec)).collect();
-    assert_eq!(codecs, vec![(2, SubtitleCodec::Srt), (3, SubtitleCodec::Ass), (4, SubtitleCodec::Pgs)]);
+    assert_eq!(codecs, vec![(2, Codec::Srt), (3, Codec::Ass), (4, Codec::Pgs)]);
     assert_eq!(tracks[0].info.language, Some(*b"fra"));
     assert_eq!(tracks[0].info.title.as_str(), "ZZ-TEST SRT");
     assert!(tracks[0].info.default && tracks[0].info.forced && !tracks[0].info.hearing_impaired);
@@ -339,17 +340,7 @@ fn st7_1_given_tous_les_formats_when_pistes_listees_then_webvtt_vobsub_et_inconn
     let demux = open(reference_mkv_all_subtitles());
     let tracks = demux.subtitle_tracks();
     let codecs: Vec<_> = tracks.iter().map(|t| t.codec).collect();
-    assert_eq!(
-        codecs,
-        vec![
-            SubtitleCodec::Srt,
-            SubtitleCodec::Ass,
-            SubtitleCodec::Pgs,
-            SubtitleCodec::VobSub,
-            SubtitleCodec::WebVtt,
-            SubtitleCodec::Unknown
-        ]
-    );
+    assert_eq!(codecs, vec![Codec::Srt, Codec::Ass, Codec::Pgs, Codec::VobSub, Codec::WebVtt, Codec::Unknown]);
     assert_eq!(tracks[3].codec_private, VOBSUB_IDX);
 }
 
@@ -421,4 +412,157 @@ fn st7_4_given_cas_hostiles_de_st21_when_lus_then_refus_ou_lecture_partielle_san
             },
         }
     }
+}
+
+fn audio_entry(num: u64) -> Vec<u8> {
+    utsushi_analyze::corpus_mkv::make_audio_track_entry(&SynthAudioTrack {
+        track_num: num,
+        codec_id: "A_AAC",
+        language: Some(b"fre"),
+        name: None,
+        flag_default: None,
+        channels: Some(2),
+        sampling_frequency: Some(48_000.0),
+    })
+}
+
+#[test]
+fn st7_1_given_piste_de_sous_titres_when_sondee_ou_ouverte_then_track_info_porte_le_codec_du_contrat() {
+    let bytes = reference_mkv_all_subtitles();
+    let demux = open(bytes.clone());
+    let codecs: Vec<Codec> =
+        demux.tracks().iter().filter(|t| t.kind == utsushi_ipc::TrackKind::Subtitle).map(|t| t.codec).collect();
+    assert_eq!(codecs, vec![Codec::Srt, Codec::Ass, Codec::Pgs, Codec::VobSub, Codec::WebVtt, Codec::Unknown]);
+    let probed = utsushi_analyze::probe(Cursor::new(bytes)).unwrap();
+    let probed: Vec<Codec> =
+        probed.tracks.iter().filter(|t| t.kind == utsushi_ipc::TrackKind::Subtitle).map(|t| t.codec).collect();
+    assert_eq!(probed, codecs, "la sonde renvoie le même codec");
+}
+
+#[test]
+fn st7_2_given_numero_de_piste_partage_avec_audio_ou_video_when_ouvert_then_refus_type() {
+    // Une piste audio qui porte le numéro d'une piste SRT.
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", Vec::new()), audio_entry(SRT)];
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-piste-ambigue")])];
+    assert_eq!(MkvDemuxer::open(Cursor::new(mkv(&tracks, &clusters))).err(), Some(DemuxError::MalformedData));
+    // Une piste de sous-titres qui reprend le numéro de la vidéo (1).
+    let tracks = vec![sub_entry(1, "S_TEXT/UTF8", Vec::new())];
+    assert_eq!(
+        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
+        Some(DemuxError::MalformedData)
+    );
+    // Deux pistes de sous-titres de même numéro.
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", Vec::new()), sub_entry(SRT, "S_HDMV/PGS", Vec::new())];
+    assert_eq!(
+        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
+        Some(DemuxError::MalformedData)
+    );
+}
+
+#[test]
+fn st7_2_given_numero_de_piste_de_sous_titres_hors_u32_when_ouvert_then_refus_type() {
+    let tracks = vec![sub_entry(u64::from(u32::MAX) + 1, "S_TEXT/UTF8", Vec::new())];
+    assert_eq!(
+        MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).err(),
+        Some(DemuxError::MalformedData)
+    );
+    let tracks = vec![sub_entry(u64::from(u32::MAX), "S_TEXT/UTF8", Vec::new())];
+    assert!(MkvDemuxer::open(Cursor::new(mkv(&tracks, &[cluster(0, &[video_block()])]))).is_ok());
+}
+
+#[test]
+fn st7_c29_given_pistes_et_blocs_when_formates_en_debug_then_aucun_octet_du_fichier() {
+    let secret = b"ZZ-TEST-SECRET-A-NE-JAMAIS-IMPRIMER";
+    let raw = [ebml_elem(0x63A2, secret), make_header_strip_encoding(secret)].concat();
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", raw)];
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, secret)])];
+    let mut demux = open(mkv(&tracks, &clusters));
+    let scan = demux.read_subtitle_blocks(SRT).unwrap();
+    let shown = format!(
+        "{:?} {:?} {:?} {:?}",
+        demux.subtitle_tracks(),
+        scan,
+        scan.blocks,
+        demux.subtitle_tracks()[0].compression
+    );
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert!(!shown.contains("ZZ-TEST-piste"), "le titre de la piste non plus : {shown}");
+    assert!(shown.contains("data_len"), "{shown}");
+}
+
+#[test]
+fn st7_4_given_deux_content_encodings_dans_une_piste_when_ouverte_then_piste_non_prise_en_charge() {
+    let raw = [make_header_strip_encoding(b"AA"), make_header_strip_encoding(b"BB")].concat();
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", raw)];
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-x")])];
+    let mut demux = open(mkv(&tracks, &clusters));
+    assert_eq!(demux.subtitle_tracks()[0].compression, SubtitleCompression::Unsupported);
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::UnsupportedEncoding));
+}
+
+/// Lecteur qui échoue (erreur d'entrée-sortie) dès qu'une lecture touche la plage donnée.
+struct FailingReader {
+    inner: Cursor<Vec<u8>>,
+    poisoned: Range<u64>,
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let start = self.inner.position();
+        let end = start + buf.len() as u64;
+        if start < self.poisoned.end && end > self.poisoned.start {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "ZZ-TEST"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for FailingReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> u64 {
+    haystack.windows(needle.len()).position(|w| w == needle).unwrap() as u64
+}
+
+#[test]
+fn st7_4_given_erreur_d_entree_sortie_dans_content_encodings_when_ouvert_then_l_erreur_remonte() {
+    let raw = make_header_strip_encoding(b"ZZ-TEST-ES");
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", raw)];
+    let bytes = mkv(&tracks, &[cluster(0, &[video_block()])]);
+    let at = find(&bytes, b"ZZ-TEST-ES");
+    let reader = FailingReader { inner: Cursor::new(bytes), poisoned: at..at + 10 };
+    assert!(matches!(MkvDemuxer::open(reader).err(), Some(DemuxError::Io(_))));
+}
+
+#[test]
+fn st7_4_given_bloc_sans_minutage_valide_when_lu_then_sa_charge_n_est_jamais_lue() {
+    let marker = b"ZZ-TEST-NE-PAS-LIRE";
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, -5, marker)])];
+    let bytes = mkv(&three_tracks(), &clusters);
+    let at = find(&bytes, marker);
+    let mut demux = MkvDemuxer::open(GuardedReader {
+        inner: Cursor::new(bytes),
+        forbidden: at..at + marker.len() as u64,
+        touched: false,
+    })
+    .unwrap();
+    let scan = demux.read_subtitle_blocks(SRT).unwrap();
+    assert!(scan.partial && scan.blocks.is_empty());
+    assert!(!demux.into_inner().touched, "la charge d'un bloc écarté a été lue");
+}
+
+#[test]
+fn st7_4_given_debut_et_duree_valides_mais_somme_hors_bornes_when_lue_then_bloc_ecarte() {
+    // 604 799 000 ms (7 jours moins une seconde) + 5 s de durée dépasse la borne du contrat.
+    let clusters = vec![
+        cluster(604_799_000, &[video_block(), block_group(SRT, 0, 5000, b"ZZ-TEST-trop-loin")]),
+        cluster(1000, &[video_block(), block_group(SRT, 0, 500, b"ZZ-TEST-bon")]),
+    ];
+    let scan = open(mkv(&three_tracks(), &clusters)).read_subtitle_blocks(SRT).unwrap();
+    assert!(scan.partial);
+    assert_eq!(scan.blocks.len(), 1);
+    assert_eq!(scan.blocks[0].data, b"ZZ-TEST-bon");
 }
