@@ -209,7 +209,7 @@ impl<S: AudioControl> Sound<S> {
 
     /// Le son reste à sa vitesse (lot S.8) : hors de 100 % l'image ne le suit plus. Au retour, il la rejoint.
     pub fn set_rate(&mut self, percent: i32, position_us: i64) {
-        if percent == 100 && self.rate != 100 {
+        if percent == 100 && self.rate != 100 && !self.is_finished {
             self.seek(position_us);
         }
         self.rate = percent;
@@ -400,6 +400,12 @@ mod tests {
         sound.set_paused(true);
         sound.set_paused(false);
         assert_eq!(fake.take_log(), ["pause true"]);
+        sound.seek(0);
+        assert_eq!(fake.take_log(), ["pause false", "saut 0"]);
+        sound.finish();
+        fake.take_log();
+        sound.set_rate(100, 0);
+        assert!(fake.take_log().is_empty(), "le film fini, le son ne repart pas avec la vitesse normale");
         sound.seek(0);
         assert_eq!(fake.take_log(), ["pause false", "saut 0"]);
     }
