@@ -109,6 +109,9 @@ pub enum ActionId {
     OpenContextMenu,
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
     NextAudioTrack,
+    /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
+    /// Aucune touche par défaut tant que le choix n'est pas tranché (Ctrl+Maj+S est pris par l'ordre aléatoire de la liste).
+    NextSubtitleTrack,
     /// Ouvre le sélecteur de fichier de sous-titres (lot T.2b) ; sans vidéo, ne fait rien. Aucune touche par défaut.
     OpenSubtitles,
     /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
@@ -122,7 +125,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 62] = [
+    pub const ALL: [ActionId; 63] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -180,6 +183,7 @@ impl ActionId {
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
         ActionId::NextAudioTrack,
+        ActionId::NextSubtitleTrack,
         ActionId::OpenSubtitles,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
@@ -247,6 +251,7 @@ impl ActionId {
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
             ActionId::NextAudioTrack => "next-audio-track",
+            ActionId::NextSubtitleTrack => "next-subtitle-track",
             ActionId::OpenSubtitles => "open-subtitles",
             ActionId::Shortcuts => "shortcuts",
             ActionId::CloseShortcuts => "close-shortcuts",
@@ -788,7 +793,7 @@ mod tests {
 
     /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
     /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
-    const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
+    const MENU_ONLY: [ActionId; 2] = [ActionId::OpenSubtitles, ActionId::NextSubtitleTrack];
 
     #[test]
     fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {

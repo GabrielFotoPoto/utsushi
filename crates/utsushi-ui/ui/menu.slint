@@ -17,6 +17,30 @@ export struct MenuRow {
     label: string,
     reason: string,
     detail: string,
+    // Pastilles d'une piste de sous-titres (lot ST.11) : defaut, forces, malentendants, langue preferee.
+    badge-default: bool,
+    badge-forced: bool,
+    badge-sdh: bool,
+    badge-preferred: bool,
+}
+
+// Une pastille : un mot court dans un cadre, jamais la couleur seule.
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <color> ink;
+    border-width: 1px;
+    border-color: root.ink;
+    border-radius: Theme.radius;
+    accessible-role: none;
+    preferred-width: pill-label.preferred-width + Theme.spacing;
+    pill-label := Text {
+        text: root.text;
+        color: root.ink;
+        font-size: Theme.font-size * 0.8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
 }
 
 export component MenuWindow inherits Window {
@@ -28,6 +52,8 @@ export component MenuWindow inherits Window {
 
     in property <[MenuRow]> rows;
     in property <int> selected: 0;
+    // Le sous-menu des sous-titres montre des pastilles apres l'intitule : la fenetre est plus large.
+    in property <bool> with-badges: false;
 
     // Taille voulue de la fenetre (pixels logiques) : le programme la pose et la cale dans l'ecran.
     out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size);
@@ -35,7 +61,7 @@ export component MenuWindow inherits Window {
 
     property <length> border-size: 2px;
     property <length> check-size: Theme.font-size * 1.25;
-    property <length> label-width: 15 * Theme.font-size;
+    property <length> label-width: root.with-badges ? 26 * Theme.font-size : 15 * Theme.font-size;
     property <length> shortcut-width: 7 * Theme.font-size;
 
     // Un survol de la souris, un clic sur une ligne, une touche (texte, ctrl, alt, maj) : vrai si le menu l'a traitee.
@@ -48,6 +74,8 @@ export component MenuWindow inherits Window {
         : kind == "open-folder" ? Texts.menu-open-folder
         : kind == "open-subtitles" ? Texts.menu-open-subtitles
         : kind == "audio-submenu" ? Texts.menu-audio
+        : kind == "subtitles-submenu" ? Texts.menu-subtitles
+        : kind == "subtitles-off" ? Texts.menu-subtitles-off
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "properties" ? Texts.menu-properties
         : Texts.menu-shortcuts
@@ -55,7 +83,7 @@ export component MenuWindow inherits Window {
 
     // Texte de la ligne : l'intitule brut d'une piste (jamais interprete), sinon le texte de l'action.
     pure function text-of(row: MenuRow) -> string {
-        row.kind == "audio-track" ? row.label
+        row.kind == "audio-track" || row.kind == "subtitles-embedded" ? row.label
         : row.kind == "subtitles-track" ? row.label + " (" + Texts.menu-subtitles-external + ")"
         : root.label-of(row.kind)
     }
@@ -63,8 +91,14 @@ export component MenuWindow inherits Window {
     // Ligne de raison sous une ligne non activable.
     pure function note-of(row: MenuRow) -> string {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
+        : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
         : Texts.menu-no-playlist
+    }
+
+    // Les lignes a case (cochee quand la piste ou le reglage est actif).
+    pure function checkable(kind: string) -> bool {
+        kind == "toggle-playlist" || kind == "audio-track" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
     }
 
     public function take-focus() { scope.focus(); }
@@ -93,7 +127,7 @@ export component MenuWindow inherits Window {
                     border-color: Theme.focus;
                     accessible-role: list-item;
                     accessible-label: root.text-of(row) + (row.unavailable ? ", " + root.note-of(row) : "");
-                    accessible-checkable: row.kind == "toggle-playlist" || row.kind == "audio-track" || row.kind == "subtitles-track";
+                    accessible-checkable: root.checkable(row.kind);
                     accessible-checked: row.checked;
                     accessible-enabled: !row.unavailable;
                     accessible-action-default => { root.activated(index); }
@@ -112,7 +146,7 @@ export component MenuWindow inherits Window {
                             // La case : cochee, vide, ou absente (les deux entrees d'ouverture n'en ont pas).
                             Rectangle {
                                 width: root.check-size;
-                                if row.kind == "toggle-playlist" || row.kind == "audio-track" || row.kind == "subtitles-track" : Rectangle {
+                                if root.checkable(row.kind) : Rectangle {
                                     width: root.check-size;
                                     height: root.check-size;
                                     border-width: 2px;
@@ -152,8 +186,19 @@ export component MenuWindow inherits Window {
                                 }
                             }
 
+                            // Pastilles de la piste (ST.11) : du texte dans un cadre, lues aussi par le lecteur d'ecran (`accessible-label`
+                            // de la ligne ne les repete pas : elles sont des marques, pas la raison).
+                            HorizontalLayout {
+                                spacing: Theme.spacing / 2;
+                                alignment: end;
+                                if row.badge-preferred : Pill { text: Texts.menu-subtitles-preferred; ink: ink; }
+                                if row.badge-default : Pill { text: Texts.menu-subtitles-default; ink: ink; }
+                                if row.badge-forced : Pill { text: Texts.menu-subtitles-forced; ink: ink; }
+                                if row.badge-sdh : Pill { text: Texts.menu-subtitles-sdh; ink: ink; }
+                            }
+
                             Text {
-                                text: row.kind == "audio-submenu" ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;

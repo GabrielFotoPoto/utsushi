@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use slint::ComponentHandle;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-use utsushi_ui::menu::ContextMenu;
+use utsushi_ui::menu::{ContextMenu, MenuLevel};
 use utsushi_ui::theme::Theme;
 use utsushi_ui::{MenuRow, MenuWindow, apply_theme_to_menu};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -154,10 +154,20 @@ impl MenuPopup {
                 checked: item.checked,
                 unavailable: item.unavailable,
                 label: item.label.as_str().into(),
-                reason: item.reason.map_or("", |reason| reason.id()).into(),
+                reason: item
+                    .reason
+                    .map(|reason| reason.id())
+                    .or(item.subtitle_reason.map(|reason| reason.id()))
+                    .unwrap_or("")
+                    .into(),
                 detail: item.detail.as_str().into(),
+                badge_default: item.badges.default,
+                badge_forced: item.badges.forced,
+                badge_sdh: item.badges.hearing_impaired,
+                badge_preferred: item.badges.preferred,
             })
             .collect();
+        self.window.set_with_badges(menu.level() == MenuLevel::Subtitles);
         self.window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
         self.set_selected(menu.selected());
     }
