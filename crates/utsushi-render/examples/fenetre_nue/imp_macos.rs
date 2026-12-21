@@ -1,7 +1,7 @@
 //! Fenêtre nue sur macOS : le rendu tourne sur son propre fil d'exécution, comme dans le lecteur, pendant que le fil
 //! principal redimensionne la fenêtre.
 //!
-//! `cargo run -p utsushi-render --release --example fenetre_nue -- [secondes]` (5 par défaut). La ligne `RESULT` finale
+//! `cargo run -p utsushi-render --example fenetre_nue -- [secondes]` (5 par défaut). La ligne `RESULT` finale
 //! se lit par script ; code de sortie 1 si une image est fausse, si rien n'a été montré ou si le rendu a échoué.
 //! Aucune touche n'est lue : la fenêtre se ferme seule.
 #![allow(unsafe_code)]

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
+use objc2::rc::autoreleasepool;
 use utsushi_ipc::{ColorMatrix, Message, PixelFormat, PoolInit};
 use utsushi_process::Image;
 
@@ -72,6 +73,8 @@ struct Pool {
     format: PixelFormat,
     matrix: ColorMatrix,
     full_range: bool,
+    /// Le décodeur a été remplacé : il ne reste que son image à l'écran, et ses couleurs.
+    is_retired: bool,
 }
 
 /// L'image à l'écran : elle porte sa propre surface, donc survit au fils qui l'a décodée.
@@ -90,6 +93,8 @@ struct Shown {
 struct Surface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// Libérée après la surface.
+    _window: WindowTarget,
 }
 
 pub struct Renderer {
@@ -115,7 +120,7 @@ impl Renderer {
     /// Ouvre le GPU et, si `window` est donnée, y présente une première image noire. Sans fenêtre : pour les tests.
     pub fn new(config: RendererConfig, window: Option<WindowTarget>) -> Result<Renderer, RenderError> {
         let gpu = Gpu::open()?;
-        let surface = window.map(|window| configured_surface(&gpu, &window)).transpose()?;
+        let surface = window.map(|window| configured_surface(&gpu, window)).transpose()?;
         let device = &gpu.device;
         let pipeline = create_pipeline(device);
         let mut renderer = Renderer {
@@ -151,7 +156,7 @@ impl Renderer {
     /// Prend les caractéristiques des images à venir. Les surfaces viendront une à une, avec [`Renderer::show`].
     pub fn import_pool(&mut self, pool: &PoolInit) -> Result<PoolReport, RenderError> {
         self.gpu.check()?;
-        if self.pool.is_some() {
+        if self.pool.as_ref().is_some_and(|pool| !pool.is_retired) {
             return Err(RenderError::PoolAlreadyImported);
         }
         Message::PoolInit(pool.clone()).validate().map_err(|e| RenderError::InvalidAnnouncement(e.to_string()))?;
@@ -162,6 +167,7 @@ impl Renderer {
             format: pool.pixel_format,
             matrix: pool.matrix,
             full_range: pool.full_range,
+            is_retired: false,
         });
         let (width, height, slots, full_range) = (pool.width, pool.height, pool.slots, pool.full_range);
         let matrix = self.apply_color().ok_or(RenderError::NothingToShow)?;
@@ -195,7 +201,8 @@ impl Renderer {
     /// garde l'image et la remontre plus tard.
     pub fn show(&mut self, slot: u32, fence_val: u64, image: &Image) -> Result<Presented, RenderError> {
         self.gpu.check()?;
-        let pool = self.pool.as_ref().ok_or(RenderError::SlotOutOfPool { slot, pool_len: 0 })?;
+        let pool = self.pool.as_ref().filter(|pool| !pool.is_retired);
+        let pool = pool.ok_or(RenderError::SlotOutOfPool { slot, pool_len: 0 })?;
         if slot as usize >= pool.slots {
             return Err(RenderError::SlotOutOfPool { slot, pool_len: pool.slots });
         }
@@ -208,7 +215,7 @@ impl Renderer {
                 actual: format!("{}x{}", surface.width(), surface.height()),
             });
         }
-        let planes = self.gpu.import(image, pool.format)?;
+        let planes = autoreleasepool(|_| self.gpu.import(image, pool.format))?;
         let mut shown = Shown {
             bind_group: self.bind(&planes),
             width: pool.width,
@@ -257,7 +264,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if let Some(Surface { surface, config }) = self.surface.as_mut()
+        if let Some(Surface { surface, config, .. }) = self.surface.as_mut()
             && (config.width, config.height) != (width, height)
         {
             (config.width, config.height) = (width, height);
@@ -285,7 +292,9 @@ impl Renderer {
         self.gpu.check()?;
         self.gpu.wait()?;
         self.retired.clear();
-        self.pool = None;
+        if let Some(pool) = &mut self.pool {
+            pool.is_retired = true;
+        }
         if let Some(shown) = &mut self.shown
             && shown.release.take().is_some()
         {
@@ -310,7 +319,12 @@ impl Renderer {
 
     /// Dessine `shown`, ou du noir, dans la fenêtre. Sans fenêtre, il n'y a rien à lire.
     fn draw(&self, shown: Option<&mut Shown>) -> Result<Presented, RenderError> {
-        let Some(Surface { surface, config }) = self.surface.as_ref() else {
+        // Le fil de rendu n'a pas de boucle d'événements d'AppKit pour vider ce que le système y laisse à chaque image.
+        autoreleasepool(|_| self.draw_in_window(shown))
+    }
+
+    fn draw_in_window(&self, shown: Option<&mut Shown>) -> Result<Presented, RenderError> {
+        let Some(Surface { surface, config, .. }) = self.surface.as_ref() else {
             if let Some(shown) = shown {
                 shown.is_read = Arc::new(true.into());
             }
@@ -437,8 +451,8 @@ impl Renderer {
     }
 }
 
-fn configured_surface(gpu: &Gpu, window: &WindowTarget) -> Result<Surface, RenderError> {
-    let surface = gpu.create_surface(window)?;
+fn configured_surface(gpu: &Gpu, window: WindowTarget) -> Result<Surface, RenderError> {
+    let surface = gpu.create_surface(&window)?;
     let mut config = surface
         .get_default_config(&gpu.adapter, window.width.max(1), window.height.max(1))
         .ok_or_else(|| RenderError::Gpu("la fenêtre n'est pas compatible avec ce GPU".into()))?;
@@ -446,7 +460,7 @@ fn configured_surface(gpu: &Gpu, window: &WindowTarget) -> Result<Surface, Rende
     config.view_formats.clear();
     config.present_mode = wgpu::PresentMode::Fifo;
     surface.configure(&gpu.device, &config);
-    Ok(Surface { surface, config })
+    Ok(Surface { surface, config, _window: window })
 }
 
 fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {

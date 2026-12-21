@@ -121,6 +121,11 @@ fn la_derniere_image_survit_au_remplacement_du_fils() {
     renderer.show(3, 7, &image(&pool, Matrix::Bt709, 7)).expect("affichage");
     renderer.prepare_recycle().expect("remplacement");
     assert!(matches!(renderer.show(0, 1, &image(&pool, Matrix::Bt709, 1)), Err(RenderError::SlotOutOfPool { .. })));
+    // Elle suit encore la préférence de couleur.
+    let applied = renderer.set_color_setting(ColorSetting::Bt601).expect("réglage").expect("matrice");
+    assert_eq!((applied.matrix, applied.source), (Matrix::Bt601, MatrixSource::Preference));
+    assert!(!mids_ok(640, 360, pixels(&renderer.capture().unwrap())), "la mauvaise matrice doit se voir");
+    renderer.set_color_setting(ColorSetting::Auto).expect("réglage");
     renderer.import_pool(&pool).expect("pool du nouveau fils");
     renderer.quiesce_for_seek().expect("saut");
     assert_shows(&renderer.capture().unwrap(), 7);

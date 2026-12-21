@@ -381,6 +381,64 @@ fn displayed_number(capture: &Capture, matrix: Matrix) -> Option<u32> {
     })
 }
 
+/// Un film plus petit collé derrière un autre, avec un SPS d'un autre identifiant : la cause annoncée est le changement
+/// de dimensions, pas un fichier abîmé.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn un_autre_sps_avec_d_autres_dimensions_est_refuse() {
+    let small = Recipe { width: 320, height: 180, count: 300, reordered: false, ..FILM };
+    let (mut first, mut second) = (Recipe { count: 20, reordered: false, ..FILM }.encode(), small.encode());
+    // SPS 1, et son PPS 0 : les images du second film n'y changent rien.
+    let private = &second.codec_private;
+    let sps = &private[8..8 + usize::from(private[7])];
+    let pps = &private[8 + sps.len() + 3..][..usize::from(private[8 + sps.len() + 2])];
+    let units = [with_one_more_bit_pair(sps, 4 * 8), with_one_more_bit_pair(pps, 8 + 1)];
+    let units: Vec<u8> = units.iter().flat_map(|nal| [&(nal.len() as u32).to_be_bytes()[..], nal].concat()).collect();
+    for (frame, number) in second.frames.iter_mut().zip(20..) {
+        frame.number = number;
+        if frame.is_key {
+            frame.data.splice(0..0, units.iter().copied());
+        }
+    }
+    first.frames.append(&mut second.frames);
+    let mut film = Film::open(mov(&FILM, &first), 0);
+    film.pool();
+    let mut images = Vec::new();
+    let failure = loop {
+        match film.next() {
+            Ok(Some((_, number))) => images.push(number),
+            Ok(None) => panic!("fin sans erreur après {images:?}"),
+            Err(failure) => break failure,
+        }
+    };
+    assert_eq!(images, (0..20).collect::<Vec<_>>());
+    assert_eq!(failure, Failure::Reported(ErrorCode::UnsupportedFormat));
+}
+
+/// L'unité NAL dont l'entier Exp-Golomb à la position `at` passe de 0 (`1`) à 1 (`010`).
+fn with_one_more_bit_pair(nal: &[u8], at: usize) -> Vec<u8> {
+    let mut plain: Vec<u8> = Vec::new();
+    for &byte in nal {
+        if !(byte == 3 && plain.ends_with(&[0, 0])) {
+            plain.push(byte);
+        }
+    }
+    let mut bits: Vec<u8> = plain.iter().flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1)).collect();
+    assert_eq!(bits[at], 1);
+    bits.splice(at..=at, [0, 1, 0]);
+    // Rien que des zéros après le bit d'arrêt.
+    bits.truncate(bits.iter().rposition(|bit| *bit == 1).unwrap() + 1);
+    bits.resize(bits.len().next_multiple_of(8), 0);
+    let mut escaped: Vec<u8> = Vec::new();
+    for byte in bits.chunks(8).map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | bit)) {
+        if byte <= 3 && escaped.ends_with(&[0, 0]) {
+            escaped.push(3);
+        }
+        escaped.push(byte);
+    }
+    escaped
+}
+
 /// CM12 et CM14 : du fichier à l'écran, avec le vrai décodeur confiné. Le rendu ne libère que ce qu'il ne montre plus, et
 /// le décodeur continue avec ses cinq surfaces.
 #[test]
@@ -397,11 +455,15 @@ fn un_film_decode_sous_confinement_s_affiche_avec_ses_couleurs() {
                 film.seek(epoch, SeekMode::Precise, i64::from(first) * FRAME_US);
             }
             let mut shown = Vec::new();
-            while let Event::Message(Message::FrameReady { slot, fence_val, .. }) =
-                film.child.next_event(LIMIT).expect("aucun événement")
-            {
+            loop {
+                let (slot, fence_val) = match film.child.next_event(LIMIT).expect("aucun événement") {
+                    Event::Message(Message::FrameReady { slot, fence_val, .. }) => (slot, fence_val),
+                    Event::Message(Message::Eos { .. }) => break,
+                    other => panic!("{:?}, après {} images : {other:?}", recipe.codec, shown.len()),
+                };
                 renderer.show(slot, fence_val, film.child.image(slot).expect("image")).expect("affichage");
                 shown.push(displayed_number(&renderer.capture().expect("relecture"), matrix));
+                film.child.fence_signaled(fence_val);
                 for release in renderer.take_releasable().expect("libérations") {
                     let (slot, fence_val) = (release.slot, release.fence_val);
                     film.child.send(Message::FrameRelease { epoch, slot, fence_val }).expect("libération");

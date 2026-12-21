@@ -70,9 +70,9 @@ Sous-lot M.6 du [portage](LOT-MACOS.md). Code : `crates/utsushi-render/src/macos
 | Fin d'écriture | fence attendue par `show` | le décodeur n'annonce que des images finies : rien à attendre |
 | Lecture par le GPU | texture partagée NV12 ou P010 | deux textures Metal sur la même mémoire, en lecture seule ; aucun pixel copié (CM12) |
 | Vue | fenêtre fille `STATIC` | `VideoView`, `NSView` portée par un `CAMetalLayer` ; les clics la traversent |
-| Remplacement du décodeur | l'ancien pool est gardé | l'image à l'écran porte sa surface, elle suffit |
+| Remplacement du décodeur | l'ancien pool est gardé | l'image à l'écran porte sa surface ; seules ses couleurs sont gardées, pour suivre la préférence |
 
-- **Fils d'exécution** : `VideoView` se crée, se place et se détruit sur le fil principal. Le fil de rendu ne reçoit que `WindowTarget`, qui garde la couche Metal vivante : l'ordre de destruction n'importe pas.
+- **Fils d'exécution** : `VideoView` se crée, se place et se détruit sur le fil principal. Le fil de rendu ne reçoit que `WindowTarget`, qui garde la couche Metal vivante. Arrêter le rendu avant de libérer la vue : dans l'autre ordre, la vue n'est jamais rendue au système (AppKit interdit qu'elle le soit hors du fil principal).
 - **Libération (CM14)** : une image n'est rendue au décodeur que remplacée à l'écran et lue en entier par le GPU. Après `quiesce_for_seek`, plus rien n'est lu ni rendu.
 - **Couleurs** : la sortie est annoncée en sRGB au système, qui l'adapte à l'écran.
 - **Fenêtre masquée** : `show` rend `Skipped` sans rien retenir ; l'appelant remontre l'image plus tard.
