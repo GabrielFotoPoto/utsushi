@@ -58,6 +58,23 @@ fn given_des_balises_reparties_sur_plusieurs_evenements_ignores_when_analyse_the
 }
 
 #[test]
+fn given_un_evenement_valide_puis_un_evenement_ignore_when_analyse_then_le_cumul_des_balises_reste_fatal() {
+    // Chaque evenement reste sous le plafond ; c'est le cumul du valide et de l'ignore qui le depasse.
+    // Un evenement ignore ne doit donc pas faire repartir le compteur de balises de zero.
+    let surcharge = format!("{{{}}}", "\\".repeat(60_000));
+    assert!(surcharge.len() < 128 * 1024, "la ligne doit rester sous 128 Kio");
+    let tags_par_evenement = surcharge.bytes().filter(|octet| *octet == b'\\').count();
+    assert!(tags_par_evenement < MAX_TAGS_PER_FILE, "chaque evenement doit rester sous le plafond");
+    assert!(2 * tags_par_evenement > MAX_TAGS_PER_FILE, "le cumul doit depasser le plafond");
+
+    let mut ass = String::from(EN_TETE);
+    ass.push_str(&evenement("0:00:01.00", "0:00:02.00", &format!("ZZ-TEST-valide{surcharge}")));
+    ass.push_str(&evenement("0:AA:03.00", "0:00:04.00", &format!("ZZ-TEST-ignore{surcharge}")));
+    assert!(ass.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    assert_eq!(parse_ass_report(ass.as_bytes()).unwrap_err(), AssError::TooManyTags);
+}
+
+#[test]
 fn given_une_cue_trop_grande_when_analyse_then_cue_too_large_fatale() {
     let trop_de_texte =
         format!("{EN_TETE}{}", evenement("0:00:01.00", "0:00:02.00", &"a".repeat(MAX_CUE_TEXT_BYTES + 1)));

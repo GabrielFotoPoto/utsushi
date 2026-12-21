@@ -57,6 +57,28 @@ fn given_des_balises_reparties_sur_plusieurs_cues_ignorees_when_analyse_then_pla
 }
 
 #[test]
+fn given_une_cue_valide_puis_une_cue_ignoree_when_analyse_then_le_cumul_des_balises_reste_fatal() {
+    // Chaque cue reste sous le plafond ; c'est le cumul de la cue valide et de la cue ignoree qui le depasse.
+    // Une cue ignoree ne doit donc pas faire repartir le compteur de balises de zero.
+    let ligne = "<>".repeat(15_000);
+    assert!(ligne.len() < 128 * 1024, "la ligne doit rester sous 128 Kio");
+    let tags_par_cue = 4 * ligne.bytes().filter(|octet| *octet == b'<').count();
+    assert!(tags_par_cue < MAX_TAGS_PER_FILE, "chaque cue doit rester sous le plafond");
+    assert!(2 * tags_par_cue > MAX_TAGS_PER_FILE, "le cumul doit depasser le plafond");
+
+    let mut vtt = String::from("WEBVTT\n\n");
+    vtt.push_str(&cue_valide("01", &format!("ZZ-TEST-valide\n{ligne}\n{ligne}\n{ligne}\n{ligne}")));
+    vtt.push_str("00:AA.000 --> 00:03.000\n");
+    for _ in 0..4 {
+        vtt.push_str(&ligne);
+        vtt.push('\n');
+    }
+    vtt.push('\n');
+    assert!(vtt.len() < 8 * 1024 * 1024, "le fichier doit rester sous 8 Mio");
+    assert_eq!(parse_webvtt_report(vtt.as_bytes()).unwrap_err(), WebVttError::TooManyTags);
+}
+
+#[test]
 fn given_une_cue_trop_grande_when_analyse_then_cue_too_large_fatale() {
     // Trop de lignes dans le bloc.
     let mut trop_de_lignes = String::from("WEBVTT\n\n00:01.000 --> 00:02.000\n");
