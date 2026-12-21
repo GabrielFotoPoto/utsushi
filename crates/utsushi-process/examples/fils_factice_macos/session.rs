@@ -177,6 +177,7 @@ pub fn run(role: ChildRole, mode: &str, mut channel: FileChannel) -> ! {
         }
         "sourd-et-bavard" => {
             pipes.send(pool(epoch));
+            attach(1);
             pipes.send(image(1));
             // Le bavardage ne commence qu'une fois ces deux messages lus.
             pipes.receive();
