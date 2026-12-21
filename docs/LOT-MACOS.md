@@ -248,7 +248,7 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, bornée et revalidée par le principal ; droits effectifs de l'import démontrés (lecture seule) et libération avant réutilisation établie, redessins compris (CM14) ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
 | **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs`, dans la CI `macos`. **M.3a** (fait, `crates/utsushi-process/src/macos/`, voir `docs/PROCESSUS.md`) : lancement, un profil par fils (analyse, décodage, audio, sous-titres), preuve du confinement, envoi du fichier, limite mémoire, mort du principal (CM3 à CM9, CM26). **M.3b** (fait, même dossier) : session IPC et délais, arrêt d'un fils muet, sourd, suspendu ou qui inonde, perte du faucheur seul (réserves 2 et 3 de l'issue #198) | CM3 à CM9, CM26 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
 | **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout). **Fait** (`crates/utsushi-analyze/src/child_main.rs`, voir `docs/PROCESSUS.md`) : sonde et sous-titres ; `--demux-stream` vient avec le tube de paquets (M.5) | CM3, CM4, CM6 | aucune |
-| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
+| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5). Découpé en M.5a (démultiplexage, **fait**, détail sous le tableau), M.5b (transport des paquets et des images) et M.5c (décodeur) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core` |
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** | - | aucune |
 | **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
@@ -256,6 +256,31 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
 | **M.12** Recette, signature et livraison | recette macOS (zéro socket réseau, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
+
+### M.5a : MP4 et AVI par paquets
+
+Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces deux conteneurs passent par la même voie que MOV et MKV : le fils d'analyse lit le fichier et n'envoie au décodeur que des paquets validés.
+
+| Conteneur | Lecture | Bornes |
+|---|---|---|
+| MP4 | `MovDemuxer::open_mp4` : même code que MOV | 1 000 000 d'images, index de 64 Mio (MOV : 100 000 et 8 Mio, inchangées) |
+| AVI H.264 | `demux/avi.rs` | 1 000 000 d'images, 4 000 000 de blocs |
+
+- **Index AVI** : OpenDML ou `idx1` s'il désigne bien toutes les images, sinon parcours des blocs ; segments `AVIX` et listes `rec ` compris.
+- **Images B dans un AVI** : le fichier ne donne pas leur heure d'affichage. Elle est déduite du compteur d'ordre écrit dans le flux H.264 (`utsushi_ipc::h264::picture_order`).
+- **Départ retardé** (MP4) : des entrées vides avant l'unique entrée de la liste d'édition sont admises.
+
+**Limites connues** :
+
+- un MP4 **fragmenté** (`moof`) et une liste d'édition à plusieurs segments sont refusés avec une erreur typée ;
+- un gros AVI **sans index**, sur un disque lent ou un partage réseau, peut dépasser le délai de sonde (10 s) : son parcours lit l'en-tête de chaque bloc ;
+- un AVI **tronqué** (taille annoncée plus grande que le fichier) est refusé, par la sonde déjà ;
+- un encodeur dont le compteur d'ordre avance de 1 par image, et non de 2, donnerait des heures d'affichage fausses dans un AVI (cas permis par la norme, non rencontré) ;
+- un MOV est refusé si la liste d'édition d'une **autre** piste, placée avant la vidéo, a plusieurs segments (comportement d'origine ; corrigé pour MP4 seulement) ;
+- un **MOV** de plus de 100 000 images (environ 70 min à 24 images par seconde) reste refusé, sous Windows aussi ;
+- HEVC 10 bits (`P010`) est lu par la référence Windows mais absent de CM13, qui ne cite que NV12 : à traiter en M.5c.
+
+Tests : `crates/utsushi-analyze/tests/demux_avi.rs` ; cible de fuzzing `demux_avi`.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
@@ -331,7 +356,7 @@ Coût total estimé : 0 USD sans compte (signature ad hoc, choix retenu pour l'i
 - calendrier de fin des correctifs de sécurité d'Apple (macOS 15 comme plus ancienne version corrigée, section 12.6) ;
 - moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui transmettre le fichier (CM26, section 12.2) ;
 - mécanisme d'arrêt des fils indépendant de leur coopération quand le principal meurt (CM7) ; limite mémoire appliquée par le noyau ;
-- démultiplexage MP4 par `demux_mov.rs` ; démultiplexeur AVI ;
+- démultiplexage de MP4 et d'AVI réels (M.5a n'est essayé que sur des fichiers de synthèse) ;
 - refus UDP par le profil de confinement (seul le TCP local a été essayé) ; preuve du confinement par le système ou par launchd (CM26) ;
 - ouverture d'un `Utsushi.app` signé ad hoc et téléchargé (« Ouvrir quand même ») sur les versions de macOS visées ; Hardened Runtime et validation des bibliothèques avec une signature ad hoc.
 
