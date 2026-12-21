@@ -72,6 +72,7 @@ pub fn codec_label(codec: Codec) -> &'static str {
         Codec::Tx3g => "tx3g",
         Codec::Pgs => "PGS",
         Codec::VobSub => "VobSub",
+        Codec::Mpeg4Part2 => "MPEG-4 Part 2",
     }
 }
 

@@ -65,10 +65,10 @@ fn given_valid_v1_messages_when_roundtripped_then_identical() {
     assert_eq!(read_packet_message(&mut reader).expect("fin propre"), None);
 }
 
-/// CF2a-2 : version differente de v1 -> rejet avant utilisation (`UnsupportedVersion` / `Incompatible`).
+/// CF2a-2 : version differente de la version courante -> rejet avant utilisation (`UnsupportedVersion` / `Incompatible`).
 #[test]
 fn given_non_v1_hello_when_decoded_then_rejected_as_incompatible() {
-    for bad_version in [0u16, 2u16, 3u16, u16::MAX] {
+    for bad_version in [0u16, 1u16, PACKET_PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = Vec::new();
         frame.push(PacketKind::Hello as u8);
         frame.extend_from_slice(&PACKET_MAGIC);
