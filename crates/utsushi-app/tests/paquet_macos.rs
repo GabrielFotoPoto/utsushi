@@ -150,7 +150,8 @@ fn quitter_par_le_systeme_garde_la_position() {
     let home = ScratchFolder::new("maison-quitter");
     let mut player = Running::open(&film.0, &home.0);
     player.wait_for_playback();
-    std::thread::sleep(Duration::from_secs(7));
+    // Le film dure 20 s ; sa position se garde de 5 à 15 s, même si la lecture tarde à partir sur une machine chargée.
+    std::thread::sleep(Duration::from_secs(10));
     let pid = i32::try_from(player.0.id()).expect("pid");
     let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).expect("application");
     assert!(application.terminate(), "demande refusée");
