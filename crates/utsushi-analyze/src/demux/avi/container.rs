@@ -274,9 +274,12 @@ impl<R: Read + Seek> Source<R> {
                 }
                 let [w0, w1, w2, w3, h0, h1, h2, h3] = self.read_at::<8>(chunk.start.saturating_add(4))?;
                 let format = self.read_at::<4>(chunk.start.saturating_add(16))?;
-                let codec = demux_video_codec_from_fourcc(format)
-                    .or_else(|| demux_video_codec_from_fourcc(handler))
-                    .ok_or(DemuxError::UnsupportedCodec)?;
+                let codec = if format == [0; 4] {
+                    demux_video_codec_from_fourcc(handler)
+                } else {
+                    demux_video_codec_from_fourcc(format)
+                }
+                .ok_or(DemuxError::UnsupportedCodec)?;
                 let or_main = |value: i32, main: u32| if value == 0 { main } else { value.unsigned_abs() };
                 let width = or_main(i32::from_le_bytes([w0, w1, w2, w3]), main.0);
                 let height = or_main(i32::from_le_bytes([h0, h1, h2, h3]), main.1);
@@ -599,7 +602,8 @@ impl<R: Read + Seek> Source<R> {
                 u64::from(index.size),
                 part.0,
                 part.1,
-                MAX_AVI_CHUNKS as usize,
+                MAX_AVI_CHUNKS,
+                MAX_LONG_INDEX_ENTRIES as usize,
                 MAX_AVI_CHUNKS,
                 |id| is_video_chunk(id, stream.number),
             )

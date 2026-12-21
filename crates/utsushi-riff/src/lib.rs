@@ -82,6 +82,7 @@ pub fn parse_idx1<R, F>(
     idx_len: u64,
     movi_body_start: u64,
     movi_end: u64,
+    max_chunks: u32,
     max_entries: usize,
     max_gap_chunks: u32,
     keep: F,
@@ -126,7 +127,7 @@ where
     }
     let total_entries = usize::try_from(idx_len.checked_div(16).ok_or(RiffError::MalformedData)?)
         .map_err(|_| RiffError::IndexTooLarge)?;
-    if total_entries > max_entries {
+    if total_entries > usize::try_from(max_chunks).unwrap_or(usize::MAX) {
         return Err(RiffError::IndexTooLarge);
     }
     if total_entries == 0 {
@@ -500,4 +501,300 @@ fn four_bytes_at(buf: &[u8], offset: usize) -> Result<[u8; 4], RiffError> {
 
 fn u32_le_at(buf: &[u8], offset: usize) -> Result<u32, RiffError> {
     Ok(u32::from_le_bytes(four_bytes_at(buf, offset)?))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) -> u64 {
+        let pos = dst.len() as u64;
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+        pos
+    }
+
+    fn make_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(list_type);
+        payload.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &payload);
+        out
+    }
+
+    fn push_idx1_entry(dst: &mut Vec<u8>, id: &[u8; 4], flags: u32, offset: u32, size: u32) {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&flags.to_le_bytes());
+        dst.extend_from_slice(&offset.to_le_bytes());
+        dst.extend_from_slice(&size.to_le_bytes());
+    }
+
+    /// Construit un tampon minimal `[LIST movi ...][idx1 ...]` et renvoie `(buf, movi_body_start, movi_end, idx_start, idx_len)`.
+    fn build_movi_and_idx1(movi_body: &[u8], idx1_body: &[u8]) -> (Vec<u8>, u64, u64, u64, u64) {
+        let mut buf = b"RIFF".to_vec();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"AVI ");
+        let movi_list = make_list(b"movi", movi_body);
+        let movi_list_pos = buf.len() as u64;
+        buf.extend_from_slice(&movi_list);
+        let movi_body_start = movi_list_pos + 12;
+        let movi_end = movi_body_start + movi_body.len() as u64;
+        let idx_chunk_pos = push_chunk(&mut buf, b"idx1", idx1_body);
+        let idx_start = idx_chunk_pos + 8;
+        let idx_len = idx1_body.len() as u64;
+        (buf, movi_body_start, movi_end, idx_start, idx_len)
+    }
+
+    #[test]
+    fn riff_parse_idx1_rejects_non_multiple_of_16_len_and_empty() {
+        let mut movi = Vec::new();
+        push_chunk(&mut movi, b"00dc", b"ZZ-TEST-a");
+        let (buf, m_start, m_end, i_start, _) = build_movi_and_idx1(&movi, &[0u8; 15]);
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf), i_start, 15, m_start, m_end, 100, 100, 100, |_| true), Ok(None));
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf), i_start, 0, m_start, m_end, 100, 100, 100, |_| true), Ok(None));
+    }
+
+    #[test]
+    fn riff_parse_idx1_rejects_total_entries_above_max_chunks() {
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        for i in 0..3u8 {
+            let off = 4 + movi.len() as u32;
+            let data = [b'Z', b'Z', i];
+            push_chunk(&mut movi, b"01wb", &data);
+            push_idx1_entry(&mut idx1, b"01wb", 0, off, data.len() as u32);
+        }
+        let (buf, m_start, m_end, i_start, i_len) = build_movi_and_idx1(&movi, &idx1);
+        let res = parse_idx1(&mut Cursor::new(&buf), i_start, i_len, m_start, m_end, 2, 10, 10, |_| false);
+        assert_eq!(res, Err(RiffError::IndexTooLarge));
+    }
+
+    #[test]
+    fn riff_parse_idx1_rejects_kept_entries_above_max_entries_independently_of_max_chunks() {
+        // Point 7 : 5 entrees totales (<= max_chunks=10), dont 3 gardees (> max_entries=2) -> IndexTooLarge immediat.
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        for i in 0..5u8 {
+            let off = 4 + movi.len() as u32;
+            let id = if i % 2 == 0 { b"00dc" } else { b"01wb" };
+            let data = [b'Z', b'Z', i, 0];
+            push_chunk(&mut movi, id, &data);
+            push_idx1_entry(&mut idx1, id, 0x10, off, data.len() as u32);
+        }
+        let (buf, m_start, m_end, i_start, i_len) = build_movi_and_idx1(&movi, &idx1);
+        let res = parse_idx1(&mut Cursor::new(&buf), i_start, i_len, m_start, m_end, 10, 2, 10, |id| id == *b"00dc");
+        assert_eq!(res, Err(RiffError::IndexTooLarge));
+    }
+
+    #[test]
+    fn riff_parse_idx1_accepts_junk_and_list_rec_gaps_and_trailing_junk() {
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+
+        // Chunk 0
+        let off0 = 4 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", b"ZZ-TEST-0");
+        push_idx1_entry(&mut idx1, b"00dc", 0x10, off0, 9);
+
+        // Trou JUNK de taille impaire (teste aussi le bourrage pair dans verify_movi_gap)
+        push_chunk(&mut movi, b"JUNK", b"abc");
+
+        // Trou LIST rec contenant chunk 1 (avec entree AVIIF_LIST rec dans idx1)
+        let mut rec_body = Vec::new();
+        push_chunk(&mut rec_body, b"00dc", b"ZZ-TEST-1");
+        let rec_off = 4 + movi.len() as u32;
+        let rec_list = make_list(b"rec ", &rec_body);
+        movi.extend_from_slice(&rec_list);
+        push_idx1_entry(&mut idx1, b"rec ", AVIIF_LIST, rec_off, (rec_list.len() - 8) as u32);
+        push_idx1_entry(&mut idx1, b"00dc", 0, rec_off + 12, 9);
+
+        // Trou final JUNK apres la derniere entree
+        push_chunk(&mut movi, b"JUNK", b"end!");
+
+        let (buf, m_start, m_end, i_start, i_len) = build_movi_and_idx1(&movi, &idx1);
+        let kept =
+            parse_idx1(&mut Cursor::new(&buf), i_start, i_len, m_start, m_end, 100, 100, 10, |id| id == *b"00dc")
+                .expect("gaps JUNK + LIST rec valides")
+                .expect("2 entrees");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].size, 9);
+        assert_eq!(kept[1].size, 9);
+    }
+
+    #[test]
+    fn riff_parse_idx1_rejects_invalid_gap_chunk_non_rec_list_and_trailing_unindexed() {
+        // 1. Trou avec chunk non-JUNK (`01wb` oublie de idx1) -> Ok(None)
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        let off0 = 4 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", b"ZZ-0");
+        push_idx1_entry(&mut idx1, b"00dc", 0x10, off0, 4);
+        push_chunk(&mut movi, b"01wb", b"HIDE");
+        let off1 = 4 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", b"ZZ-1");
+        push_idx1_entry(&mut idx1, b"00dc", 0, off1, 4);
+        let (buf, m_start, m_end, i_start, i_len) = build_movi_and_idx1(&movi, &idx1);
+        assert_eq!(
+            parse_idx1(&mut Cursor::new(&buf), i_start, i_len, m_start, m_end, 100, 100, 10, |_| true),
+            Ok(None)
+        );
+
+        // 2. Trou avec LIST non-`rec ` (`LIST INFO`) -> Ok(None)
+        let mut movi2 = Vec::new();
+        let mut idx2 = Vec::new();
+        let off0 = 4 + movi2.len() as u32;
+        push_chunk(&mut movi2, b"00dc", b"ZZ-0");
+        push_idx1_entry(&mut idx2, b"00dc", 0x10, off0, 4);
+        let info_list = make_list(b"INFO", &[]);
+        movi2.extend_from_slice(&info_list);
+        let off1 = 4 + movi2.len() as u32;
+        push_chunk(&mut movi2, b"00dc", b"ZZ-1");
+        push_idx1_entry(&mut idx2, b"00dc", 0, off1, 4);
+        let (buf2, m_start2, m_end2, i_start2, i_len2) = build_movi_and_idx1(&movi2, &idx2);
+        assert_eq!(
+            parse_idx1(&mut Cursor::new(&buf2), i_start2, i_len2, m_start2, m_end2, 100, 100, 10, |_| true),
+            Ok(None)
+        );
+
+        // 3. Donnees non indexees en fin de movi -> Ok(None)
+        let mut movi3 = Vec::new();
+        let mut idx3 = Vec::new();
+        let off0 = 4 + movi3.len() as u32;
+        push_chunk(&mut movi3, b"00dc", b"ZZ-0");
+        push_idx1_entry(&mut idx3, b"00dc", 0x10, off0, 4);
+        push_chunk(&mut movi3, b"00dc", b"TAIL");
+        let (buf3, m_start3, m_end3, i_start3, i_len3) = build_movi_and_idx1(&movi3, &idx3);
+        assert_eq!(
+            parse_idx1(&mut Cursor::new(&buf3), i_start3, i_len3, m_start3, m_end3, 100, 100, 10, |_| true),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn riff_parse_idx1_rejects_gap_exceeding_max_gap_chunks() {
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        let off0 = 4 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", b"ZZ-0");
+        push_idx1_entry(&mut idx1, b"00dc", 0x10, off0, 4);
+        push_chunk(&mut movi, b"JUNK", b"aa");
+        push_chunk(&mut movi, b"JUNK", b"bb");
+        push_chunk(&mut movi, b"JUNK", b"cc");
+        let off1 = 4 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", b"ZZ-1");
+        push_idx1_entry(&mut idx1, b"00dc", 0, off1, 4);
+        let (buf, m_start, m_end, i_start, i_len) = build_movi_and_idx1(&movi, &idx1);
+        let res = parse_idx1(&mut Cursor::new(&buf), i_start, i_len, m_start, m_end, 100, 100, 2, |_| true);
+        assert_eq!(res, Err(RiffError::LimitExceeded));
+    }
+
+    #[test]
+    fn riff_parse_idx1_resolves_absolute_offsets_and_rejects_oob_or_overlap() {
+        let mut movi = Vec::new();
+        push_chunk(&mut movi, b"00dc", b"ZZ-0");
+        push_chunk(&mut movi, b"00dc", b"ZZ-1");
+        let (buf, m_start, m_end, _, _) = build_movi_and_idx1(&movi, &[]);
+
+        // 1. Offsets absolus (base = 0) acceptes
+        let mut abs_idx = Vec::new();
+        push_idx1_entry(&mut abs_idx, b"00dc", 0x10, m_start as u32, 4);
+        push_idx1_entry(&mut abs_idx, b"00dc", 0, (m_start + 12) as u32, 4);
+        let (buf_abs, ms, me, is, il) = build_movi_and_idx1(&movi, &abs_idx);
+        let kept = parse_idx1(&mut Cursor::new(&buf_abs), is, il, ms, me, 100, 100, 10, |_| true)
+            .expect("abs OK")
+            .expect("2 entrees");
+        assert_eq!(kept.len(), 2);
+
+        // 2. Hors bornes (data_end > movi_end) -> Ok(None)
+        let mut oob_idx = Vec::new();
+        push_idx1_entry(&mut oob_idx, b"00dc", 0x10, 4, 4);
+        push_idx1_entry(&mut oob_idx, b"00dc", 0, 16, 999);
+        let (buf_oob, ms, me, is, il) = build_movi_and_idx1(&movi, &oob_idx);
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf_oob), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
+
+        // 3. Chevauchement (chunk_pos < cursor) -> Ok(None)
+        let mut ov_idx = Vec::new();
+        push_idx1_entry(&mut ov_idx, b"00dc", 0x10, 4, 4);
+        push_idx1_entry(&mut ov_idx, b"00dc", 0, 4, 4);
+        let (buf_ov, ms, me, is, il) = build_movi_and_idx1(&movi, &ov_idx);
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf_ov), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
+        let _ = (buf, m_end);
+    }
+
+    #[test]
+    fn riff_scan_movi_enforces_depth_chunks_entries_truncation_and_short_list() {
+        // 1. Profondeur LIST rec > max_depth -> NestingTooDeep
+        let mut nested = Vec::new();
+        push_chunk(&mut nested, b"00dc", b"ZZ");
+        for _ in 0..4 {
+            nested = make_list(b"rec ", &nested);
+        }
+        let res_depth = scan_movi(&mut Cursor::new(&nested), 0, nested.len() as u64, 100, 100, 3, |_| true);
+        assert_eq!(res_depth, Err(RiffError::NestingTooDeep));
+
+        // 2. Chunks > max_chunks -> LimitExceeded
+        let mut many = Vec::new();
+        for _ in 0..4 {
+            push_chunk(&mut many, b"01wb", b"ZZ");
+        }
+        let res_chunks = scan_movi(&mut Cursor::new(&many), 0, many.len() as u64, 3, 100, 8, |_| false);
+        assert_eq!(res_chunks, Err(RiffError::LimitExceeded));
+
+        // 3. Entrees conservees > max_entries -> IndexTooLarge
+        let res_entries = scan_movi(&mut Cursor::new(&many), 0, many.len() as u64, 100, 2, 8, |_| true);
+        assert_eq!(res_entries, Err(RiffError::IndexTooLarge));
+
+        // 4. Chunk tronque (payload depasse movi_end) -> Truncated
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(b"00dc");
+        trunc.extend_from_slice(&100u32.to_le_bytes());
+        trunc.extend_from_slice(b"short");
+        let res_trunc = scan_movi(&mut Cursor::new(&trunc), 0, trunc.len() as u64, 100, 100, 8, |_| true);
+        assert_eq!(res_trunc, Err(RiffError::Truncated));
+
+        // 5. LIST de taille < 4 -> MalformedData
+        let mut short_list = Vec::new();
+        short_list.extend_from_slice(b"LIST");
+        short_list.extend_from_slice(&2u32.to_le_bytes());
+        short_list.extend_from_slice(b"ab");
+        let res_list = scan_movi(&mut Cursor::new(&short_list), 0, short_list.len() as u64, 100, 100, 8, |_| true);
+        assert_eq!(res_list, Err(RiffError::MalformedData));
+    }
+
+    #[test]
+    fn riff_read_verified_chunk_and_head_enforce_max_bytes_and_header_mismatch() {
+        let mut buf = Vec::new();
+        let pos = push_chunk(&mut buf, b"00dc", b"ZZ-TEST-payload");
+
+        // Lecture valide
+        let full = read_verified_chunk(&mut Cursor::new(&buf), pos, *b"00dc", 15, 64).expect("lecture valide");
+        assert_eq!(full, b"ZZ-TEST-payload");
+        let head = read_verified_chunk_head(&mut Cursor::new(&buf), pos, *b"00dc", 15, 7).expect("tete valide");
+        assert_eq!(head, b"ZZ-TEST");
+
+        // Plafond max_bytes depasse -> LimitExceeded
+        assert_eq!(read_verified_chunk(&mut Cursor::new(&buf), pos, *b"00dc", 15, 10), Err(RiffError::LimitExceeded));
+
+        // Ecart de FourCC -> HeaderMismatch
+        assert_eq!(read_verified_chunk(&mut Cursor::new(&buf), pos, *b"01wb", 15, 64), Err(RiffError::HeaderMismatch));
+        assert_eq!(
+            read_verified_chunk_head(&mut Cursor::new(&buf), pos, *b"01wb", 15, 8),
+            Err(RiffError::HeaderMismatch)
+        );
+
+        // Ecart de taille (y compris expected_size == 0 sur un chunk reel de 15 octets) -> HeaderMismatch
+        assert_eq!(read_verified_chunk(&mut Cursor::new(&buf), pos, *b"00dc", 0, 64), Err(RiffError::HeaderMismatch));
+        assert_eq!(
+            read_verified_chunk_head(&mut Cursor::new(&buf), pos, *b"00dc", 0, 8),
+            Err(RiffError::HeaderMismatch)
+        );
+    }
 }
