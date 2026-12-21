@@ -267,6 +267,9 @@ fn parse_strl<R: Read + Seek>(
     let mut height = 0u32;
     let mut stream_duration_ms = 0u64;
     let mut strh_sample_size = 0u32;
+    let mut strh_dw_start = 0u32;
+    let mut strh_scale = 0u32;
+    let mut strh_rate = 0u32;
     let mut audio_codec = Codec::Unknown;
     let mut audio_channels = 0u8;
     let mut audio_sample_rate = 0u32;
@@ -283,6 +286,9 @@ fn parse_strl<R: Read + Seek>(
             handler_fourcc = four_bytes_at(&buf, 4)?;
             let scale = u32_le_at(&buf, 20)?;
             let rate = u32_le_at(&buf, 24)?;
+            strh_dw_start = u32_le_at(&buf, 28)?;
+            strh_scale = scale;
+            strh_rate = rate;
             let length = u32_le_at(&buf, 32)?;
             strh_sample_size = u32_le_at(&buf, 44)?;
             kind = Some(match &fcc_type {
@@ -333,11 +339,16 @@ fn parse_strl<R: Read + Seek>(
         return Ok(());
     };
     if track_kind == TrackKind::Audio
-        && audio_is_mp3_0055
-        && strh_sample_size != 0
-        && strh_sample_size != u32::from(audio_block_align)
+        && (strh_dw_start != 0
+            || (audio_is_mp3_0055
+                && (strh_scale == 0
+                    || strh_rate == 0
+                    || (strh_sample_size != 0 && strh_sample_size != u32::from(audio_block_align)))))
     {
-        return Err(ProbeError::InvalidCodecConfig);
+        // Defaut limite a cette piste son : marquee non lisible sans rejeter le fichier entier.
+        audio_codec = Codec::Unknown;
+        audio_channels = 0;
+        audio_sample_rate = 0;
     }
     let mut track_info = TrackInfo::basic(track_kind, None, Title::default());
     track_info.track_id = u32::try_from(stream_index.saturating_add(1)).unwrap_or(0);
@@ -384,11 +395,13 @@ fn parse_waveformatex<R: Read + Seek>(
     payload_start: u64,
     payload_len: u64,
 ) -> Result<(Codec, u8, u32, u16, bool)> {
+    const UNREADABLE: (Codec, u8, u32, u16, bool) = (Codec::Unknown, 0, 0, 0, false);
+
     if payload_len > MAX_AUDIO_STRF_BYTES {
         return Err(ProbeError::ElementTooLarge);
     }
     if payload_len < 16 {
-        return Err(ProbeError::BoxTooShort);
+        return Ok(UNREADABLE);
     }
     let buf = avi.read_at::<16>(payload_start)?;
     let format_tag = u16_le_at(&buf, 0)?;
@@ -403,33 +416,26 @@ fn parse_waveformatex<R: Read + Seek>(
         cb_size = u16::from_le_bytes(cb_bytes);
         let declared = 18u64.checked_add(u64::from(cb_size)).ok_or(ProbeError::BoxOverflow)?;
         if declared > payload_len {
-            return Err(ProbeError::BoxTooShort);
+            return Ok(UNREADABLE);
         }
     }
 
     if format_tag == 0x0055 {
-        if payload_len < 18 {
-            return Err(ProbeError::BoxTooShort);
+        if payload_len < 18
+            || !(1..=2).contains(&n_channels)
+            || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
+            || n_block_align == 0
+            || (cb_size != 0 && cb_size < 12)
+        {
+            return Ok(UNREADABLE);
         }
-        if !(1..=2).contains(&n_channels) {
-            return Err(ProbeError::InvalidCodecConfig);
-        }
-        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
-            return Err(ProbeError::InvalidCodecConfig);
-        }
-        if n_block_align == 0 {
-            return Err(ProbeError::InvalidCodecConfig);
-        }
-        if cb_size != 0 && cb_size != 12 {
-            return Err(ProbeError::InvalidCodecConfig);
-        }
-        if cb_size == 12 {
+        if cb_size >= 12 {
             let ext_off = payload_start.checked_add(18).ok_or(ProbeError::BoxOverflow)?;
             let ext = avi.read_at::<12>(ext_off)?;
             let w_id = u16_le_at(&ext, 0)?;
             let fdw_flags = u32_le_at(&ext, 2)?;
             if w_id > 2 || fdw_flags > 2 {
-                return Err(ProbeError::InvalidCodecConfig);
+                return Ok(UNREADABLE);
             }
         }
         return Ok((Codec::Mp3, n_channels as u8, sample_rate, n_block_align, true));
