@@ -77,12 +77,8 @@ impl Children {
                     Err(e) => Reply::Failed(e.raw_os_error()),
                 }
             }
-            Request::Kill(pid) if self.alive.contains(&pid) => {
-                os::kill(pid);
-                Reply::Killed
-            }
             Request::Poll(pid) if self.alive.contains(&pid) => self.poll(pid),
-            Request::Kill(_) | Request::Poll(_) => Reply::UnknownChild,
+            Request::Poll(_) => Reply::UnknownChild,
         }
     }
 

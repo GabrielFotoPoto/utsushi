@@ -3,70 +3,30 @@
 
 #![cfg(target_os = "macos")]
 
+mod commun_macos;
+
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use commun_macos::{Scratch, fake_child, is_running, launcher, role_name};
 use utsushi_process::{
-    AUDIO_MEMORY_LIMIT_BYTES, ChildEnd, ChildRole, ChildSpec, ConfinedChild, LaunchFault, LaunchStage, Launcher, Proof,
+    AUDIO_MEMORY_LIMIT_BYTES, ChildEnd, ChildRole, ChildSpec, ConfinedChild, LaunchFault, LaunchStage, Proof,
     SUBTITLE_MEMORY_LIMIT_BYTES, SpawnError,
 };
 
 const ROLES: [ChildRole; 4] = [ChildRole::Analyze, ChildRole::Decode, ChildRole::Audio, ChildRole::Subtitles];
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// Dossier temporaire propre à un test, supprimé à la fin.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        // Nom court : un chemin de socket locale tient dans 104 octets.
-        let dir = std::env::temp_dir().join(format!("utsu-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dossier temporaire");
-        Scratch(dir)
-    }
-
-    fn write(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, b"ZZ-TEST contenu fictif\n").expect("fichier temporaire");
-        path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn launcher() -> Launcher {
-    Launcher::start(Path::new(env!("CARGO_BIN_EXE_utsushi-reaper"))).expect("faucheur")
-}
-
-fn fake_child() -> PathBuf {
-    let tests_exe = std::env::current_exe().expect("exécutable de test");
-    tests_exe
-        .ancestors()
-        .map(|dir| dir.join("examples/fils_factice_macos"))
-        .find(|path| path.exists())
-        .expect("exemple absent (lancer `cargo test`, qui construit les exemples)")
-}
-
 fn spec(role: ChildRole, fault: &str, action: &str, extra: &[String]) -> ChildSpec {
-    let role_name = match role {
-        ChildRole::Analyze => "analyze",
-        ChildRole::Decode => "decode",
-        ChildRole::Audio => "audio",
-        ChildRole::Subtitles => "subtitles",
-    };
-    let mut args: Vec<String> = [role_name, fault, action].map(String::from).into();
+    let mut args: Vec<String> = [role_name(role), fault, action].map(String::from).into();
     args.extend_from_slice(extra);
     ChildSpec { exe: fake_child(), args, role }
 }
@@ -89,11 +49,6 @@ fn line<'a>(text: &'a str, name: &str) -> &'a str {
     text.lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
         .unwrap_or_else(|| panic!("{name} absent :\n{text}"))
-}
-
-fn is_running(pid: i32) -> bool {
-    // SAFETY : signal 0, simple test d'existence.
-    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[test]

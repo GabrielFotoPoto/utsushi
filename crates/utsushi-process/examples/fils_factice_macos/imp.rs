@@ -25,6 +25,11 @@ pub fn main() {
     {
         principal(reaper, media);
     }
+    if let [mode, reaper] = args.as_slice()
+        && mode == "principal-sans-sigchld"
+    {
+        principal_without_sigchld(reaper);
+    }
     let [role, fault, action, rest @ ..] = args.as_slice() else { exit(2) };
     let role = match role.as_str() {
         "analyze" => ChildRole::Analyze,
@@ -34,6 +39,9 @@ pub fn main() {
         _ => exit(2),
     };
     let Ok(channel) = confine(role, fault) else { exit(EXIT_NOT_CONFINED.into()) };
+    if let Some(mode) = action.strip_prefix("session-") {
+        crate::session::run(role, mode, channel);
+    }
     if action == "meurt" {
         exit(0);
     }
@@ -49,6 +57,23 @@ pub fn main() {
         "relance" => run_again(),
         _ => exit(2),
     }
+}
+
+/// Principal lancé par un programme qui ignore SIGCHLD : écrit le code de sortie de son fils.
+fn principal_without_sigchld(reaper: &str) -> ! {
+    // SAFETY : même état que celui hérité d'un tel programme.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    let launcher = Launcher::start(Path::new(reaper)).expect("faucheur");
+    let args = ["decode", "aucune", "session-part-au-hello"].map(String::from).into();
+    let spec = ChildSpec { exe: std::env::current_exe().unwrap(), args, role: ChildRole::Decode };
+    let mut child = launcher.spawn(&spec).expect("fils");
+    // Fermer son entrée suffit à le faire partir.
+    drop(child.take_io());
+    let end = child.wait(std::time::Duration::from_secs(5)).expect("faucheur").expect("fin du fils");
+    // SAFETY : la valeur rendue est le réglage en place, que le lanceur doit avoir rétabli.
+    let restored = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_DFL;
+    println!("{:?} {restored}", end.status.code());
+    exit(0)
 }
 
 /// Joue le principal de CM7 : lance un fils obstiné, laisse fuir tous ses descripteurs dans un programme sans rapport

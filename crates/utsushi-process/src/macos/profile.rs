@@ -3,6 +3,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 
+use utsushi_ipc::Peer;
+
 use super::os;
 
 unsafe extern "C" {
@@ -34,6 +36,16 @@ pub enum ChildRole {
 impl ChildRole {
     pub(super) const ALL: [ChildRole; 4] =
         [ChildRole::Analyze, ChildRole::Decode, ChildRole::Audio, ChildRole::Subtitles];
+
+    /// L'interlocuteur correspondant de la session IPC.
+    pub(super) fn peer(self) -> Peer {
+        match self {
+            ChildRole::Analyze => Peer::Analyze,
+            ChildRole::Decode => Peer::Decode,
+            ChildRole::Audio => Peer::Audio,
+            ChildRole::Subtitles => Peer::Subtitles,
+        }
+    }
 
     /// Plafond de l'empreinte physique, appliqué par le noyau, ou `None` pour les fils sans plafond sous Windows.
     pub fn memory_limit(self) -> Option<u64> {

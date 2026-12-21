@@ -1,4 +1,4 @@
-//! Lancement et confinement des fils sur macOS (sous-lot M.3a de `docs/LOT-MACOS.md`, voie prouvée par le spike M.1).
+//! Lancement, confinement et supervision des fils sur macOS (sous-lots M.3a et M.3b de `docs/LOT-MACOS.md`, voie prouvée par le spike M.1).
 //!
 //! ```text
 //! principal (Launcher)              faucheur (reaper_main)               fils (child_side::confine)
@@ -8,15 +8,18 @@
 //! ```
 //!
 //! Le faucheur est le parent de tous les fils : il les tue tous dès que le principal disparaît, sans leur
-//! coopération (CM7), et ne libère jamais un PID sans l'avoir annoncé au principal. Aucune erreur ne porte de chemin.
+//! coopération (CM7). Si c'est lui qui disparaît, le principal les tue (`registry`). Il ne libère jamais un PID sans l'avoir annoncé au principal. Aucune erreur ne porte de chemin.
 
+mod child;
 pub mod child_side;
 mod launcher;
 mod os;
 mod profile;
 mod protocol;
 mod reaper;
+mod registry;
 
+pub use child::{Child, Event, SendError};
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub use launcher::LaunchFault;
 pub use launcher::{ChildEnd, ChildSpec, ConfinedChild, LaunchStage, Launcher, SpawnError};

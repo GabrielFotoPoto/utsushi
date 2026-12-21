@@ -19,8 +19,6 @@ pub(super) const SPAWN_FDS: usize = 3;
 pub(super) enum Request {
     /// Lance un fils ; son plafond mémoire est déduit de son rôle par le faucheur, jamais transmis.
     Spawn { role: ChildRole, exe: CString, args: Vec<CString> },
-    /// Tue un fils, sans attendre sa fin.
-    Kill(libc::pid_t),
     /// Récolte un fils s'il est terminé.
     Poll(libc::pid_t),
 }
@@ -30,7 +28,6 @@ pub(super) enum Reply {
     Spawned(libc::pid_t),
     /// Échec système, avec son code s'il est connu.
     Failed(Option<i32>),
-    Killed,
     Running,
     Ended(End),
     /// Le fils n'est pas, ou plus, un enfant du faucheur.
@@ -93,7 +90,6 @@ impl Request {
                 args.iter().for_each(|arg| put_string(&mut out, arg));
                 out
             }
-            Request::Kill(pid) => [&[1][..], &pid.to_le_bytes()].concat(),
             Request::Poll(pid) => [&[2][..], &pid.to_le_bytes()].concat(),
         }
     }
@@ -111,7 +107,6 @@ impl Request {
                 }
                 Request::Spawn { role, exe, args }
             }
-            1 => Request::Kill(reader.pid()?),
             2 => Request::Poll(reader.pid()?),
             _ => return Err(malformed()),
         };
@@ -125,7 +120,6 @@ impl Reply {
             Reply::Spawned(pid) => [&[0][..], &pid.to_le_bytes()].concat(),
             Reply::Failed(None) => vec![1],
             Reply::Failed(Some(code)) => [&[2][..], &code.to_le_bytes()].concat(),
-            Reply::Killed => vec![3],
             Reply::Running => vec![4],
             Reply::Ended(End { status, peak_footprint: None }) => [&[5][..], &status.to_le_bytes()].concat(),
             Reply::Ended(End { status, peak_footprint: Some(peak) }) => {
@@ -141,7 +135,6 @@ impl Reply {
             0 => Reply::Spawned(reader.pid()?),
             1 => Reply::Failed(None),
             2 => Reply::Failed(Some(reader.int()?)),
-            3 => Reply::Killed,
             4 => Reply::Running,
             5 => Reply::Ended(End { status: reader.int()?, peak_footprint: None }),
             6 => Reply::Ended(End { status: reader.int()?, peak_footprint: Some(u64::from_le_bytes(reader.array()?)) }),
@@ -201,7 +194,7 @@ mod tests {
             args: args.iter().map(|a| CString::new(*a).unwrap()).collect(),
         };
         let mut all: Vec<Request> = ChildRole::ALL.into_iter().map(|role| spawn(role, &["--mode", ""])).collect();
-        all.extend([spawn(ChildRole::Decode, &[]), Request::Kill(42), Request::Poll(42)]);
+        all.extend([spawn(ChildRole::Decode, &[]), Request::Poll(42)]);
         all
     }
 
@@ -210,7 +203,6 @@ mod tests {
             Reply::Spawned(42),
             Reply::Failed(None),
             Reply::Failed(Some(2)),
-            Reply::Killed,
             Reply::Running,
             Reply::Ended(End { status: 9, peak_footprint: None }),
             Reply::Ended(End { status: -1, peak_footprint: Some(u64::MAX) }),
@@ -243,14 +235,13 @@ mod tests {
 
     #[test]
     fn truncated_unknown_and_group_wide_messages_are_refused() {
-        for bytes in [Request::Kill(42).encode(), Request::Poll(42).encode()] {
-            (0..bytes.len()).for_each(|len| assert!(Request::decode(&bytes[..len]).is_err()));
-        }
+        let bytes = Request::Poll(42).encode();
+        (0..bytes.len()).for_each(|len| assert!(Request::decode(&bytes[..len]).is_err()));
         assert!(Request::decode(&[0, 9, 0, 0, 0, 0]).is_err(), "rôle inconnu");
         assert!(Request::decode(&[0, 0, 255, 255, 255, 255, b'a']).is_err(), "longueur mensongère");
         assert!(Request::decode(&[0, 0, 1, 0, 0, 0, 0]).is_err(), "octet nul dans une chaîne");
         for pid in [0, -1] {
-            assert!(Request::decode(&Request::Kill(pid).encode()).is_err(), "kill({pid}) viserait plusieurs processus");
+            assert!(Request::decode(&Request::Poll(pid).encode()).is_err(), "{pid} viserait plusieurs processus");
         }
         assert!(Request::decode(&[3]).is_err() && Reply::decode(&[8]).is_err(), "type inconnu");
     }

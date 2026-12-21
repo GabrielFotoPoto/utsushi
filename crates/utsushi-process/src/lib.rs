@@ -15,8 +15,8 @@
 //!
 //! Le code `unsafe` tient dans `job`, `launch` et `child_side`, commenté.
 //!
-//! Tout ce qui précède décrit Windows. Sur macOS, la crate offre pour l'instant le lancement confiné des fils
-//! (`macos`, sous-lot M.3a de `docs/LOT-MACOS.md`) ; la session et ses délais viennent en M.3b.
+//! Tout ce qui précède décrit Windows. Sur macOS (`macos`, sous-lot M.3 de `docs/LOT-MACOS.md`), un `Launcher` lance les
+//! fils confinés par Seatbelt et les supervise avec les mêmes règles, les mêmes délais et les mêmes [`Failure`].
 
 #![cfg(any(windows, target_os = "macos"))]
 #![deny(unsafe_code)]
@@ -44,7 +44,6 @@ mod child;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod child_side;
-#[cfg(windows)]
 mod failure;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -55,7 +54,6 @@ mod launch;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod pipe;
-#[cfg(windows)]
 mod watchdog;
 
 #[cfg(windows)]
@@ -78,7 +76,6 @@ pub use child::{
     AUDIO_MEMORY_LIMIT_BYTES, Child, DemuxChild, Event, PacketChild, SUBTITLE_MEMORY_LIMIT_BYTES, SendError,
     Supervisor, memory_limit_of,
 };
-#[cfg(windows)]
 pub use failure::Failure;
 #[cfg(windows)]
 pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reopen_read_only};
@@ -87,7 +84,6 @@ pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reop
 pub use launch::{ConfinementFault, with_confinement_fault};
 #[cfg(windows)]
 pub use pipe::{DuplexPipeEnd, DuplexPipeReader, DuplexPipeWriter, create_duplex_pipe};
-#[cfg(windows)]
 pub use watchdog::Timeouts;
 
 #[cfg(windows)]
