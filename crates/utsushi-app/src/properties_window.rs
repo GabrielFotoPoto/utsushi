@@ -15,8 +15,8 @@ use utsushi_ipc::{Codec, Container, ProbeInfo, TrackKind};
 use utsushi_ui::Language;
 use utsushi_ui::properties::{
     FileProperties, MAX_TITLE_CHARS, PropertiesChapter, PropertiesTrack, TrackCategory, UNKNOWN_VALUE, file_name_only,
-    format_channels, format_duration_ms, format_file_size, format_language_code, format_resolution, format_sample_rate,
-    sanitize_plain_text,
+    format_channels, format_codec_label, format_duration_ms, format_file_size, format_language_code, format_resolution,
+    format_sample_rate, sanitize_plain_text,
 };
 use utsushi_ui::theme::Theme;
 use utsushi_ui::{PropertiesWindow, PropertyChapterRow, PropertyTrackRow, apply_theme_to_properties};
@@ -66,6 +66,12 @@ pub fn codec_label(codec: Codec) -> &'static str {
         Codec::Alac => "ALAC",
         Codec::Ac3 => "AC-3",
         Codec::Eac3 => "E-AC-3",
+        Codec::Srt => "SRT",
+        Codec::Ass => "ASS",
+        Codec::WebVtt => "WebVTT",
+        Codec::Tx3g => "tx3g",
+        Codec::Pgs => "PGS",
+        Codec::VobSub => "VobSub",
     }
 }
 
@@ -88,7 +94,7 @@ pub fn from_probe(
 ) -> FileProperties {
     let file_name = raw_path.map(file_name_only).unwrap_or_else(|| UNKNOWN_VALUE.to_owned());
     let (video_codec, video_resolution) = match &info.video {
-        Some(video) => (codec_label(video.codec).to_owned(), format_resolution(video.width, video.height)),
+        Some(video) => (format_codec_label(codec_label(video.codec)), format_resolution(video.width, video.height)),
         None => (UNKNOWN_VALUE.to_owned(), UNKNOWN_VALUE.to_owned()),
     };
     let tracks = info
@@ -96,7 +102,7 @@ pub fn from_probe(
         .iter()
         .map(|track| PropertiesTrack {
             category: track_category(track.kind),
-            codec: codec_label(track.codec).to_owned(),
+            codec: format_codec_label(codec_label(track.codec)),
             language: format_language_code(track.language),
             title: sanitize_plain_text(track.title.as_str(), MAX_TITLE_CHARS),
             channels: format_channels(track.channels),
@@ -429,5 +435,42 @@ mod tests {
         assert_eq!(props.file_size, "-");
         assert_eq!(props.video_codec, "-");
         assert_eq!(props.video_resolution, "-");
+    }
+
+    #[test]
+    fn given_hevc_video_and_unknown_subtitle_tracks_when_converted_then_codecs_are_hevc_and_dash() {
+        let mut info = sample_probe(true);
+        info.tracks.push(TrackInfo {
+            kind: TrackKind::Video,
+            language: None,
+            title: Title::default(),
+            codec: Codec::Hevc,
+            channels: 0,
+            sample_rate: 0,
+            default: true,
+            track_id: 3,
+            forced: false,
+            hearing_impaired: false,
+        });
+        info.tracks.push(TrackInfo {
+            kind: TrackKind::Subtitle,
+            language: Some(*b"fra"),
+            title: Title::default(),
+            codec: Codec::Unknown,
+            channels: 0,
+            sample_rate: 0,
+            default: false,
+            track_id: 4,
+            forced: false,
+            hearing_impaired: false,
+        });
+        let props = from_probe(Some("film.mkv"), Some(1_024), &info, Language::French);
+        assert_eq!(props.tracks[0].codec, "FLAC");
+        assert_eq!(props.tracks[1].codec, "-");
+        assert_eq!(props.tracks[2].codec, "HEVC");
+        assert_eq!(props.tracks[3].codec, "-");
+        let text = props.format_clipboard_text(Language::French);
+        assert!(text.contains("codec=HEVC"));
+        assert!(text.contains("codec=-"));
     }
 }

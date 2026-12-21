@@ -1,6 +1,6 @@
 # Lot fuzzing guide dans un conteneur Docker dedie
 
-Statut : **livre** (image Docker libFuzzer `fuzz/` et job `fuzz-guided` actifs dans `.github/workflows/fuzz.yml` ; 8 cibles dans `crates/utsushi-fuzz/src/targets.rs` et `fuzz/fuzz_targets/`). Le texte ci-dessous conserve le cadrage initial a 4 cibles (2026-12-13).
+Statut : **livre** (image Docker libFuzzer `fuzz/` et job `fuzz-guided` actifs dans `.github/workflows/fuzz.yml` ; cibles dans `crates/utsushi-fuzz/src/targets/` et `fuzz/fuzz_targets/`). Le texte ci-dessous conserve le cadrage initial a 4 cibles (2026-12-13).
 
 ## Intention
 
@@ -31,7 +31,7 @@ Les 4 cibles de `crates/utsushi-fuzz` sont reutilisees sans duplication de logiq
 
 - Installer Rust nightly et `cargo-fuzz` directement sur Windows : prise en charge incomplete des sanitisers libFuzzer sous MSVC et pollution de l'environnement de developpement.
 - Integrer `fuzz/` dans le workspace Cargo principal : tirerait `libfuzzer-sys` dans `Cargo.lock` et `cargo deny check` du binaire livre.
-- Dupliquer le code des 4 cibles dans `fuzz/` : risque de derive entre le fuzzing aveugle et le fuzzing guide ; les fonctions de controle de `crates/utsushi-fuzz/src/targets.rs` sont donc reutilisees directement.
+- Dupliquer le code des 4 cibles dans `fuzz/` : risque de derive entre le fuzzing aveugle et le fuzzing guide ; les fonctions de controle de `crates/utsushi-fuzz/src/targets/` (`targets/mod.rs` et un fichier par format de sous-titres) sont donc reutilisees directement.
 - Utiliser une balise flottante `rustlang/rust:nightly-slim` sans digest : construction non reproductible et risque de chaine d'approvisionnement.
 
 ## Securite et vie privee (RGPD)

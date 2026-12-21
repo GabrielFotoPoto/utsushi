@@ -109,6 +109,7 @@ impl Env {
     /// Lance le lecteur sur la vidéo, attend sa fenêtre, appelle `inspect` (qui peut la déplacer), puis ferme la fenêtre
     /// et attend la sortie du processus.
     fn session(&self, extra: &[&str], inspect: impl FnOnce(u32, HWND)) {
+        commun::assert_children_readable_by_appcontainer();
         let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
         command.args(extra).arg(&self.video).current_dir(&self.root).env("LOCALAPPDATA", &self.local);
         let mut child: Child = command.spawn().expect("lancement de utsushi.exe");

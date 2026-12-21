@@ -1,0 +1,10 @@
+[Script Info]
+Title: ZZ-TEST
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, Bold, PrimaryColour, Alignment
+Style: Default,ZZ-TEST,24,-1,&H00FFFFFF,8
+
+[Events]
+Format: End, Start, Style, Layer, Text, Name, MarginL, MarginR, MarginV, Effect
+Dialogue: 0:00:02.00,0:00:01.00,Default,0,ZZ-TEST-reordonne,ZZ-TEST,0,0,0,

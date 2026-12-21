@@ -356,7 +356,9 @@ pub fn reference_file() -> Vec<u8> {
 
 /// La sonde du film de référence : le nom des pistes est celui du handler de la fabrication (`ZZ`).
 pub fn reference_info() -> ProbeInfo {
-    let track = |kind| TrackInfo::basic(kind, None, Title::sanitized("ZZ"));
+    let mut video_track = TrackInfo::basic(TrackKind::Video, None, Title::sanitized("ZZ"));
+    video_track.codec = Codec::H264;
+    let audio_track = TrackInfo::basic(TrackKind::Audio, None, Title::sanitized("ZZ"));
     ProbeInfo {
         container: Container::Mp4,
         duration_ms: 12_000,
@@ -368,7 +370,7 @@ pub fn reference_info() -> ProbeInfo {
             sar: None,
             rotation: Rotation::Deg0,
         }),
-        tracks: vec![track(TrackKind::Video), track(TrackKind::Audio)],
+        tracks: vec![video_track, audio_track],
         chapters: Vec::new(),
     }
 }

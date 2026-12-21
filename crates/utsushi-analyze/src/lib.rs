@@ -30,6 +30,8 @@ pub mod corpus;
 pub mod corpus_mkv;
 #[cfg(feature = "corpus")]
 pub mod corpus_mov;
+#[cfg(feature = "corpus")]
+pub mod corpus_subtitles;
 pub mod demux;
 pub mod demux_mov;
 pub mod demux_stream;
