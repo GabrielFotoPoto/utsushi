@@ -6,6 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Ajouté
 
+- Moteur de scène ASS pur dans `utsushi-analyze` (lot ST.16, sans pixel, sans police, sans dépendance) : résolution à l'instant `T` avec mise à l'échelle `PlayRes` vers vidéo, `\pos`, `\move`, `\an`, marges, `\fad`/`\fade`, `\t` interpolé, avancement karaoké `\k`/`\K`/`\kf`/`\ko`, couches (`Layer`) et empilement automatique des collisions, dessins vectoriels `\p` bornés, plafonds T2 (8 Mio, 20 000 événements, 1 024 styles, 64 accolades, 8 niveaux `\t`, 10 000 points `\p`, flou/bordure <= 32 px, échelles <= 1 000 %), cible fuzz `ass_scene` et tests `subtitles_ass_scene.rs`.
 - Sous-titres image, lot ST.14 (T2, `crates/utsushi-analyze/src/{subtitles/{image,pgs,vobsub,dispatch}.rs,serve_subtitles.rs}`, `crates/utsushi-fuzz/src/targets/pgs.rs`) :
   - Plafond cumulé global PGS de 64 Mio (`pgs::MAX_TOTAL_EMITTED_BYTES`, aligné sur VobSub), compteur `PgsDecoder::total_emitted_bytes()` exposé dans `Debug` et jamais remis à zéro par `drain_cues()`, contrôlé en phase 1 atomique de `finalize_display_set()` avant toute allocation ou mutation d'époque (invariant vérifié aussi dans la cible de fuzz `pgs`).
   - Fonction pure partagée `image::is_track_partially_read(budget_discarded, dropped_cues)` et méthode `is_partially_read()` exposée sur `PgsDecoder` et `VobSubDecoder`.
