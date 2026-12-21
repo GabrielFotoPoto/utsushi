@@ -277,7 +277,7 @@ Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces 
 - un MP4 **fragmenté** (`moof`) et une liste d'édition à plusieurs segments sont refusés avec une erreur typée ;
 - un gros AVI **sans index**, sur un disque lent ou un partage réseau, peut dépasser le délai de sonde (10 s) : son parcours lit l'en-tête de chaque bloc ;
 - un AVI **tronqué** (taille annoncée plus grande que le fichier) est refusé, par la sonde déjà ;
-- un encodeur dont le compteur d'ordre avance de 1 par image, et non de 2, donnerait des heures d'affichage fausses dans un AVI (cas permis par la norme, non rencontré) ;
+- un AVI **entrelacé** dont le compteur d'ordre avance de 1 par image, et non de 2, aurait des heures d'affichage fausses (le pas se déduit des 32 premières images d'un flux progressif, l'encodeur de macOS avance de 1) ;
 - un MOV est refusé si la liste d'édition d'une **autre** piste, placée avant la vidéo, a plusieurs segments (comportement d'origine ; corrigé pour MP4 seulement) ;
 - un **MOV** de plus de 100 000 images (environ 70 min à 24 images par seconde) reste refusé, sous Windows aussi ;
 - HEVC 10 bits (`P010`) est lu par la référence Windows mais absent de CM13, qui ne cite que NV12 : décodé depuis M.5c (surface `x420`), contrôlé par le principal comme NV12 ; son affichage est à traiter en M.6.
