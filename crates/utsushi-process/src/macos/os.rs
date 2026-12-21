@@ -266,6 +266,10 @@ pub(super) fn send(sock: BorrowedFd<'_>, data: &[u8], fds: &[BorrowedFd<'_>]) ->
     Ok(())
 }
 
+/// Plus grand message de contrôle que macOS laisse envoyer (`MCLBYTES`, `sys/param.h`). Le recevoir en entier permet de
+/// refermer tous les descripteurs d'un message hostile : ceux d'un message tronqué resteraient ouverts, inconnus.
+const MAX_CONTROL_BYTES: usize = 2048;
+
 /// Octets de contrôle nécessaires pour `count` descripteurs, en mots de 8 octets (alignement de `cmsghdr`).
 fn control_buffer(count: usize) -> Vec<u64> {
     // SAFETY : calcul de taille pur.
@@ -325,7 +329,7 @@ pub(super) fn receive_exact(
 
 fn receive_once(sock: BorrowedFd<'_>, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut control = control_buffer(MAX_FDS);
+    let mut control = vec![0u64; MAX_CONTROL_BYTES / size_of::<u64>()];
     // SAFETY : `msghdr` ne contient que des entiers et des pointeurs, nuls par défaut.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -342,9 +346,12 @@ fn receive_once(sock: BorrowedFd<'_>, buf: &mut [u8], fds: &mut Vec<OwnedFd>) ->
         let mut header = libc::CMSG_FIRSTHDR(&msg);
         while !header.is_null() {
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let bytes = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 let base = libc::CMSG_DATA(header).cast::<RawFd>();
-                for i in 0..bytes / size_of::<RawFd>() {
+                // En cas de troncature, macOS laisse dans `cmsg_len` la longueur d'origine : ne jamais lire au-delà des
+                // octets réellement reçus.
+                let end = (header.addr() + (*header).cmsg_len as usize)
+                    .min(control.as_ptr().addr() + msg.msg_controllen as usize);
+                for i in 0..end.saturating_sub(base.addr()) / size_of::<RawFd>() {
                     fds.push(OwnedFd::from_raw_fd(base.add(i).read_unaligned()));
                 }
             }
@@ -421,16 +428,25 @@ pub(super) fn try_reap(pid: libc::pid_t) -> io::Result<Option<End>> {
         return Ok(None);
     }
     let peak_footprint = lifetime_peak(pid);
-    Ok(Some(End { status: reap(pid)?, peak_footprint }))
+    // macOS annonce aussi un enfant suspendu (SIGSTOP), même sans WSTOPPED : une récolte bloquante laisserait un fils
+    // hostile figer l'appelant en se suspendant.
+    Ok(wait_status(pid, libc::WNOHANG)?.map(|status| End { status, peak_footprint }))
 }
 
 /// Attend la fin de l'enfant `pid`, sans limite.
 pub(super) fn reap(pid: libc::pid_t) -> io::Result<c_int> {
+    wait_status(pid, 0)?.ok_or_else(|| invalid("fin sans statut"))
+}
+
+/// `waitpid`, repris après un signal ; `None` si l'enfant tourne encore (`WNOHANG`).
+fn wait_status(pid: libc::pid_t, options: c_int) -> io::Result<Option<c_int>> {
     let mut status = 0;
     loop {
         // SAFETY : entier de sortie possédé.
-        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-            return Ok(status);
+        match unsafe { libc::waitpid(pid, &mut status, options) } {
+            0 => return Ok(None),
+            done if done == pid => return Ok(Some(status)),
+            _ => {}
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -465,6 +481,7 @@ fn lifetime_peak(pid: libc::pid_t) -> Option<u64> {
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::io::Read;
     use std::os::fd::AsFd;
 
     fn soon() -> Option<Instant> {
@@ -545,6 +562,34 @@ mod tests {
         assert!(is_read_only_file(readable.as_fd()).unwrap());
         assert!(!is_read_only_file(writable.as_fd()).unwrap(), "ouvert en écriture");
         assert!(!is_read_only_file(File::open("/dev/null").unwrap().as_fd()).unwrap(), "pas un fichier ordinaire");
+    }
+
+    #[test]
+    fn a_suspended_child_is_not_reaped_and_does_not_block() {
+        let pid = spawn(c"/bin/sleep", &[c"30".into()], &[], None, SessionOf::Parent).unwrap();
+        // SAFETY : enfant de ce test, pas encore récolté.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(reap_within(pid, Duration::from_millis(300)).unwrap().is_none()));
+        let outcome = outcome.recv_timeout(Duration::from_secs(5));
+        kill(pid);
+        assert_eq!(outcome, Ok(true), "un enfant suspendu n'est pas terminé");
+        reap(pid).unwrap();
+    }
+
+    #[test]
+    fn a_message_with_too_many_descriptors_is_refused_and_leaks_none() {
+        for count in [MAX_FDS + 1, 20, 100] {
+            let (ours, theirs) = socketpair().unwrap();
+            let (mut reader, writer) = io::pipe().unwrap();
+            // Sans passer par `send`, comme le ferait un fils compromis.
+            send_once(theirs.as_fd(), b"x", &vec![writer.as_fd(); count]).unwrap();
+            drop(writer);
+            assert!(receive_exact(ours.as_fd(), &mut [0], MAX_FDS, None).is_err(), "{count} descripteurs");
+            let (done, closed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(reader.read(&mut [0]).unwrap()));
+            assert_eq!(closed.recv_timeout(Duration::from_secs(2)), Ok(0), "{count} : une copie est restée ouverte");
+        }
     }
 
     #[test]
