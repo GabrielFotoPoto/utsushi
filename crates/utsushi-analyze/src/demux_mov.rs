@@ -211,14 +211,15 @@ enum TrackCandidate {
 struct Limits {
     entries: u32,
     moov: u64,
-    /// Accepte un départ retardé : des entrées vides avant l'unique entrée de la liste d'édition.
-    late_start: bool,
+    /// Admet les écarts courants d'un MP4 : départ retardé (entrées vides avant l'unique entrée de la liste d'édition),
+    /// image de taille nulle qui prolonge la précédente, `udta` terminé par des zéros.
+    mp4: bool,
 }
 
 impl Limits {
-    const MOV: Limits = Limits { entries: MAX_INDEX_ENTRIES, moov: MAX_DEMUX_MOOV_BYTES, late_start: false };
+    const MOV: Limits = Limits { entries: MAX_INDEX_ENTRIES, moov: MAX_DEMUX_MOOV_BYTES, mp4: false };
     /// Un MP4 est souvent un film entier.
-    const MP4: Limits = Limits { entries: MAX_LONG_INDEX_ENTRIES, moov: MAX_LONG_MOOV_BYTES, late_start: true };
+    const MP4: Limits = Limits { entries: MAX_LONG_INDEX_ENTRIES, moov: MAX_LONG_MOOV_BYTES, mp4: true };
 
     fn moov_bytes(self) -> usize {
         usize::try_from(self.moov).unwrap_or(usize::MAX)
@@ -286,13 +287,14 @@ impl<R: Read + Seek> MovDemuxer<R> {
 
     /// Lit le paquet vidéo suivant dans l'ordre de décodage (DTS). Renvoie `Ok(None)` à la fin du flux (`Eos`).
     pub fn next_packet(&mut self) -> Result<Option<DemuxPacket>> {
+        // Taille nulle (MP4) : l'image précédente reste affichée.
+        while self.samples.get(self.cursor).is_some_and(|sample| sample.size == 0) {
+            self.cursor = self.cursor.saturating_add(1);
+        }
         let Some(&entry) = self.samples.get(self.cursor) else {
             return Ok(None);
         };
         let size = usize::try_from(entry.size).map_err(|_| DemuxError::PacketTooLarge)?;
-        if size == 0 {
-            return Err(DemuxError::InvalidBoxSize);
-        }
         if size > MAX_PACKET_BYTES {
             return Err(DemuxError::PacketTooLarge);
         }
@@ -443,16 +445,19 @@ impl<R: Read + Seek> Parser<R> {
 
     /// Vérifie de manière itérative qu'aucune boîte conteneur dans `moov` ne dépasse `MAX_BOX_DEPTH` (32).
     fn check_container_depth(&mut self, root: &BoxHeader) -> Result<()> {
-        let mut stack: Vec<(u64, u64, usize)> = Vec::with_capacity(MAX_BOX_DEPTH);
-        stack.push((root.payload_start, root.end, 1));
-        while let Some((mut pos, end, depth)) = stack.pop() {
-            while let Some(child) = self.next_box(&mut pos, end)? {
+        let mut stack: Vec<(u64, u64, usize, bool)> = Vec::with_capacity(MAX_BOX_DEPTH);
+        stack.push((root.payload_start, root.end, 1, false));
+        while let Some((mut pos, end, depth, zero_ended)) = stack.pop() {
+            while !(zero_ended && end.saturating_sub(pos) < 8)
+                && let Some(child) = self.next_box(&mut pos, end)?
+            {
                 if is_container_box(&child.kind) {
                     let next_depth = depth.saturating_add(1);
                     if next_depth > MAX_BOX_DEPTH {
                         return Err(DemuxError::NestingTooDeep);
                     }
-                    stack.push((child.payload_start, child.end, next_depth));
+                    let zero_ended = self.limits.mp4 && child.kind == *b"udta";
+                    stack.push((child.payload_start, child.end, next_depth, zero_ended));
                 }
             }
         }
@@ -535,9 +540,7 @@ impl<R: Read + Seek> Parser<R> {
                     only_once(&mut seen_edts)?;
                     edit = match self.parse_edts(&child) {
                         // Refusé plus loin, et seulement si la piste est la vidéo.
-                        Err(DemuxError::UnsupportedEditList) if self.limits.late_start => {
-                            Err(DemuxError::UnsupportedEditList)
-                        }
+                        Err(DemuxError::UnsupportedEditList) if self.limits.mp4 => Err(DemuxError::UnsupportedEditList),
                         edit => Ok(edit?),
                     };
                 }
@@ -556,7 +559,7 @@ impl<R: Read + Seek> Parser<R> {
     }
 
     /// Parse `edts` / `elst` : accepte uniquement l'absence d'entrée ou un décalage initial unique
-    /// (1 entrée, vitesse normale 1.0, `media_time >= 0`), précédé d'entrées vides si [`Limits::late_start`]. Tout autre
+    /// (1 entrée, vitesse normale 1.0, `media_time >= 0`), précédé d'entrées vides si [`Limits::mp4`]. Tout autre
     /// cas est refusé avec `UnsupportedEditList`.
     fn parse_edts(&mut self, edts: &BoxHeader) -> Result<Edit> {
         let mut pos = edts.payload_start;
@@ -595,7 +598,7 @@ impl<R: Read + Seek> Parser<R> {
         if count == 0 {
             return Ok(Edit::default());
         }
-        if count > 1 && !self.limits.late_start {
+        if count > 1 && !self.limits.mp4 {
             return Err(DemuxError::UnsupportedEditList);
         }
         let mut delay = 0u64;
@@ -618,7 +621,7 @@ impl<R: Read + Seek> Parser<R> {
                 return Err(DemuxError::UnsupportedEditList);
             }
             // -1 : rien à afficher pendant cette durée.
-            if media_time == -1 && self.limits.late_start {
+            if media_time == -1 && self.limits.mp4 {
                 delay = delay.checked_add(duration).ok_or(DemuxError::TimestampOutOfRange)?;
                 continue;
             }
@@ -975,7 +978,7 @@ impl<R: Read + Seek> Parser<R> {
         let mut out = Vec::with_capacity(count_usize);
         for _ in 0..count_usize {
             let sz = f.u32().ok_or(DemuxError::BoxTooShort)?;
-            if sz == 0 {
+            if sz == 0 && !self.limits.mp4 {
                 return Err(DemuxError::InvalidBoxSize);
             }
             if sz > max_pkt {
@@ -1173,7 +1176,7 @@ fn build_sample_index(
                     .ok_or(DemuxError::TimestampOutOfRange)?;
                 let dts_us = ticks_to_us(dts_ticks, ts_i128)?;
                 let pts_us = ticks_to_us(pts_ticks, ts_i128)?;
-                let keyframe = is_key.get(sample_idx).copied().unwrap_or(false);
+                let keyframe = size > 0 && is_key.get(sample_idx).copied().unwrap_or(false);
 
                 samples.push(SampleIndex { offset, size, pts_us, dts_us, keyframe });
                 offset = end;

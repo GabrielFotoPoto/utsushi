@@ -86,7 +86,24 @@ impl Bits {
 
 /// Le SPS des images de [`synth_slice`] : 640 x 360, compteurs `frame_num` sur 4 bits et d'ordre sur 6 bits.
 pub fn synth_sps() -> Vec<u8> {
-    let bits = Bits::default().u(77, 8).u(0, 8).u(30, 8).ue(0).ue(0).ue(0).ue(2).ue(3).u(0, 1).ue(39).ue(22).u(1, 1);
+    synth_sps_with(6)
+}
+
+/// Le même SPS, avec un compteur d'ordre sur `order_bits` bits (4 au moins).
+pub fn synth_sps_with(order_bits: u32) -> Vec<u8> {
+    let bits = Bits::default()
+        .u(77, 8)
+        .u(0, 8)
+        .u(30, 8)
+        .ue(0)
+        .ue(0)
+        .ue(0)
+        .ue(order_bits - 4)
+        .ue(3)
+        .u(0, 1)
+        .ue(39)
+        .ue(22)
+        .u(1, 1);
     let mut nal = vec![0x67];
     // direct_8x8, recadrage (4 lignes) absent, VUI absente.
     nal.extend(bits.u(1, 1).u(0, 1).u(0, 1).bytes());
@@ -95,12 +112,17 @@ pub fn synth_sps() -> Vec<u8> {
 
 /// Une tranche factice : son en-tête est lisible, son contenu non.
 pub fn synth_slice(idr: bool, reference: bool, order_lsb: u32) -> Vec<u8> {
+    synth_slice_with(6, idr, reference, order_lsb)
+}
+
+/// Une tranche des images de [`synth_sps_with`].
+pub fn synth_slice_with(order_bits: u32, idr: bool, reference: bool, order_lsb: u32) -> Vec<u8> {
     let mut bits = Bits::default().ue(0).ue(if idr { 7 } else { 5 }).ue(0).u(0, 4);
     if idr {
         bits = bits.ue(0);
     }
     let mut nal = vec![if idr { 0x65 } else { 0x01 | u8::from(reference) << 6 }];
-    nal.extend(bits.u(order_lsb & 63, 6).u(0x5A5A, 16).bytes());
+    nal.extend(bits.u(order_lsb & ((1 << order_bits) - 1), order_bits).u(0x5A5A, 16).bytes());
     nal
 }
 

@@ -4,11 +4,13 @@ use std::io::Cursor;
 
 use utsushi_analyze::corpus::{Rng, mutate, reference_avi_file};
 use utsushi_analyze::corpus_avi::{
-    AviIndex, PPS, SynthAviSpec, annexb, build_synth_avi, synth_frames, synth_slice, synth_sps,
+    AviIndex, PPS, SynthAviSpec, annexb, build_synth_avi, synth_frames, synth_slice, synth_slice_with, synth_sps,
+    synth_sps_with,
 };
 use utsushi_analyze::corpus_mov::{SynthMovSpec, build_elst, build_hdlr, build_mdhd, build_synth_mov, mov_box};
 use utsushi_analyze::demux::avi::AviDemuxer;
 use utsushi_analyze::demux::{DemuxError, DemuxPacket};
+use utsushi_analyze::limits::MAX_VIDEO_PACKET_BYTES;
 use utsushi_analyze::{DemuxError as MovError, DemuxStreamConfig, MovDemuxer, serve_demux_stream};
 use utsushi_ipc::h264::avcc_sps_formats;
 use utsushi_ipc::packet::{PacketMessage, read_packet_message, write_packet_message};
@@ -145,11 +147,23 @@ fn un_bloc_sans_image_dans_un_groupe_ne_decale_pas_la_suite() {
     let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
     assert_eq!(times_ms(&packets(&mut demuxer)), [0, 40, 120, 160, 200]);
 
-    let junk = std::iter::repeat_n((vec![0x7F], false), 5_000);
-    let frames = synth_frames(1, 1).into_iter().chain(junk).collect();
-    let mut endless = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
-    endless.next_packet().expect("première image");
-    assert_eq!(endless.next_packet().err(), Some(DemuxError::MalformedData));
+    // Une longue scène fixe se lit ; une longue suite de blocs abîmés, non.
+    for (junk, end) in [(vec![0x7F], Ok(None)), (vec![0x7F; 20], Err(DemuxError::MalformedData))] {
+        let frames = synth_frames(1, 1).into_iter().chain(std::iter::repeat_n((junk, false), 5_000)).collect();
+        let mut endless = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+        endless.next_packet().expect("première image");
+        assert_eq!(endless.next_packet(), end);
+    }
+}
+
+/// L'image répétée suit la référence P, avant les images B qui s'affichent avant P : elle ne prolonge que P.
+#[test]
+fn une_repetition_apres_une_reference_ne_decale_pas_ses_images_b() {
+    let image = |order: u32, reference: bool| (annexb(&[&synth_slice(false, reference, 2 * order)]), false);
+    let mut frames = synth_frames(1, 1);
+    frames.extend([image(3, true), (vec![], false), image(1, false), image(2, false), image(4, true)]);
+    let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    assert_eq!(times_ms(&packets(&mut demuxer)), [0, 120, 40, 80, 200]);
 }
 
 /// Groupe ouvert : une image clé qui n'est pas une IDR, suivie d'images B qui s'affichent avant elle.
@@ -175,6 +189,92 @@ fn un_saut_dans_un_groupe_ouvert_garde_les_memes_heures() {
     assert_eq!(whole, [0, 120, 40, 80, 240, 160, 200, 280]);
     demuxer.seek(250_000).expect("saut");
     assert_eq!(times_ms(&packets(&mut demuxer)), whole[4..]);
+    // Les images B à 160 et 200 ms dépendent du groupe précédent.
+    demuxer.seek(170_000).expect("saut");
+    assert_eq!(times_ms(&packets(&mut demuxer)), whole);
+}
+
+/// Un fichier hostile ne fait pas lire plus d'un paquet à la fois.
+#[test]
+fn une_image_demesuree_est_refusee_sans_la_lire() {
+    let frames = vec![(vec![0x5A; MAX_VIDEO_PACKET_BYTES + 1], true)];
+    for index in [AviIndex::FromMovi, AviIndex::Missing] {
+        let spec = SynthAviSpec { frames: frames.clone(), index, ..Default::default() };
+        assert_eq!(open(&spec).err(), Some(DemuxError::PacketTooLarge), "{index:?}");
+    }
+}
+
+#[test]
+fn un_index_sans_image_cle_est_ignore() {
+    let frames = synth_frames(12, 6).into_iter().map(|(frame, _)| (frame, false)).collect::<Vec<_>>();
+    for index in [AviIndex::FromMovi, AviIndex::OpenDml] {
+        let mut demuxer = open(&SynthAviSpec { frames: frames.clone(), index, ..Default::default() }).expect("AVI");
+        let keyframes = packets(&mut demuxer).iter().filter(|packet| packet.is_keyframe).count();
+        assert_eq!(keyframes, 2, "{index:?}");
+    }
+}
+
+#[test]
+fn des_octets_incoherents_apres_les_images_ne_genent_pas() {
+    let mut file = build_synth_avi(&SynthAviSpec { index: AviIndex::Missing, ..Default::default() });
+    file.extend_from_slice(b"\0idx1\xFF\xFF\xFF\x7F\0\0\0");
+    let size = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    let mut demuxer = AviDemuxer::open(Cursor::new(file)).expect("AVI");
+    assert_eq!(packets(&mut demuxer).len(), 12);
+}
+
+#[test]
+fn un_long_avi_coupe_n_est_pas_pris_pour_un_film_fini() {
+    let file = build_synth_avi(&SynthAviSpec { segment: Some(5), index: AviIndex::Missing, ..Default::default() });
+    let error = AviDemuxer::open(Cursor::new(file[..file.len() - 10].to_vec())).err();
+    assert_eq!(error, Some(DemuxError::Truncated));
+}
+
+/// Un enregistrement commencé au milieu d'un groupe : la lecture part de la première image décodable.
+#[test]
+fn les_parametres_peuvent_arriver_apres_les_premieres_images() {
+    let start = [2, 4].map(|order| (annexb(&[&synth_slice(false, true, order)]), false));
+    let frames = start.into_iter().chain(synth_frames(3, 3)).collect();
+    let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    let read = packets(&mut demuxer);
+    assert!(read[0].is_keyframe);
+    assert_eq!(times_ms(&read), [80, 120, 160]);
+}
+
+/// Le paquet envoyé au décodeur est toujours une suite d'unités entières.
+#[test]
+fn une_image_prefixee_abimee_donne_un_paquet_valide() {
+    let slice = synth_slice(false, true, 2);
+    let avcc = open(&SynthAviSpec::default()).expect("AVI").video_config().codec_private.clone();
+    let first = prefixed(&[&synth_slice(true, true, 0)]);
+    let padded = [prefixed(&[&slice]), vec![0]].concat();
+    let mut cut = prefixed(&[&slice]);
+    cut[3] += 50;
+    for damaged in [padded, cut] {
+        let frames = vec![(first.clone(), true), (damaged, false)];
+        let mut demuxer = open(&SynthAviSpec { extra: avcc.clone(), frames, ..Default::default() }).expect("AVI");
+        assert_eq!(packets(&mut demuxer)[1].data, prefixed(&[&slice]));
+    }
+}
+
+/// Deux films mis bout à bout : le second écrit son compteur d'ordre sur plus de bits.
+#[test]
+fn un_nouveau_sps_change_la_lecture_du_compteur() {
+    let orders = [0u32, 3, 1, 2];
+    let group = |bits: u32| {
+        orders.iter().enumerate().map(move |(i, order)| {
+            let slice = synth_slice_with(bits, i == 0, i < 2, 2 * order);
+            let sps = synth_sps_with(bits);
+            (if i == 0 { annexb(&[&sps, &PPS, &slice]) } else { annexb(&[&slice]) }, i == 0)
+        })
+    };
+    let frames = group(6).chain(group(9)).collect();
+    let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    let whole = [0, 120, 40, 80, 160, 280, 200, 240];
+    assert_eq!(times_ms(&packets(&mut demuxer)), whole);
+    demuxer.seek(0).expect("saut");
+    assert_eq!(times_ms(&packets(&mut demuxer)), whole);
 }
 
 #[test]
@@ -335,6 +435,32 @@ fn la_liste_d_edition_d_une_autre_piste_ne_refuse_pas_un_mp4() {
     assert_eq!(MovDemuxer::open_mp4(Cursor::new(&file)).expect("MP4").sample_count(), 4);
     // Comportement de MOV, inchangé.
     assert_eq!(MovDemuxer::open(Cursor::new(&file)).err(), Some(MovError::UnsupportedEditList));
+}
+
+/// Une image de taille nulle prolonge la précédente ; `udta` peut finir par quatre octets nuls, hérités de QuickTime.
+#[test]
+fn les_ecarts_courants_d_un_mp4_sont_admis() {
+    let file = as_mp4(build_synth_mov(&SynthMovSpec { frame_count: 4, moov_at_end: true, ..Default::default() }));
+    let times = |file: &[u8]| {
+        let mut demuxer = MovDemuxer::open_mp4(Cursor::new(file)).expect("MP4");
+        std::iter::from_fn(move || demuxer.next_packet().expect("paquet")).map(|p| p.pts_us).collect::<Vec<_>>()
+    };
+    let whole = times(&file);
+    assert_eq!(whole.len(), 4);
+
+    let sizes = file.windows(4).position(|window| window == b"stsz").expect("stsz") + 16;
+    let mut empty = file.clone();
+    empty[sizes + 8..sizes + 12].fill(0);
+    assert_eq!(times(&empty), [whole[0], whole[1], whole[3]]);
+    assert_eq!(MovDemuxer::open(Cursor::new(&empty)).err(), Some(MovError::InvalidBoxSize));
+
+    let user = mov_box(b"udta", &[mov_box(b"name", b"ZZ-TEST"), vec![0; 4]].concat());
+    let moov_at = file.windows(4).position(|window| window == b"moov").expect("moov") - 4;
+    let size = u32::from_be_bytes(file[moov_at..moov_at + 4].try_into().unwrap()) + user.len() as u32;
+    let mut annotated = [&file[..], &user].concat();
+    annotated[moov_at..moov_at + 4].copy_from_slice(&size.to_be_bytes());
+    assert_eq!(times(&annotated), whole);
+    assert_eq!(MovDemuxer::open(Cursor::new(&annotated)).err(), Some(MovError::Truncated));
 }
 
 /// MP4 et AVI passent par le même service que MOV et MKV.

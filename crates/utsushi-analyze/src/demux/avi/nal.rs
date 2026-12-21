@@ -39,15 +39,22 @@ impl NalFormat {
             NalFormat::Prefixed(size) => prefixed_nals(data, size),
         }
     }
+
+    /// Octets des longueurs dans les paquets envoyés au décodeur.
+    pub(super) fn length_size(self) -> usize {
+        match self {
+            NalFormat::AnnexB => 4,
+            NalFormat::Prefixed(size) => size,
+        }
+    }
 }
 
-/// Paramètres du décodeur et format des images, d'après l'en-tête et la première image. Un `avcC` peut accompagner des
-/// images en Annex B : la première image tranche.
-pub(super) fn parameters(mut extra: Vec<u8>, image: &[u8]) -> Result<(Vec<u8>, NalFormat)> {
-    if extra.first() != Some(&1) || avcc_sps_formats(&extra).is_err() {
-        let nals: Vec<&[u8]> = annexb_nals(&extra).into_iter().chain(annexb_nals(image)).collect();
-        return Ok((avcc_from(&nals)?, NalFormat::AnnexB));
-    }
+pub(super) fn is_avcc(extra: &[u8]) -> bool {
+    extra.first() == Some(&1) && avcc_sps_formats(extra).is_ok()
+}
+
+/// Un `avcC` peut accompagner des images en Annex B : la première image tranche.
+pub(super) fn with_avcc(mut extra: Vec<u8>, image: &[u8]) -> Result<(Vec<u8>, NalFormat)> {
     let size = nal_length_size_from_codec_private(Codec::H264, &extra).ok_or(DemuxError::MalformedData)?;
     let start_code = image.starts_with(&[0, 0, 1]) || image.starts_with(&[0, 0, 0, 1]);
     // Une longueur de 256 à 511 octets ressemble à un code de départ.
@@ -116,11 +123,17 @@ pub(super) fn lengths_add_up(mut data: &[u8], size: usize) -> bool {
     data.is_empty()
 }
 
-pub(super) fn length_prefixed(nals: &[&[u8]]) -> Result<Vec<u8>> {
+/// Un paquet, avec des longueurs de `size` octets.
+pub(super) fn length_prefixed(nals: &[&[u8]], size: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for nal in nals {
-        let len = u32::try_from(nal.len()).map_err(|_| DemuxError::PacketTooLarge)?;
-        out.extend_from_slice(&len.to_be_bytes());
+        let len = nal.len().to_be_bytes();
+        let (excess, len) = len.split_last_chunk::<4>().ok_or(DemuxError::PacketTooLarge)?;
+        let (high, len) = len.split_at_checked(4usize.saturating_sub(size)).ok_or(DemuxError::PacketTooLarge)?;
+        if excess.iter().chain(high).any(|byte| *byte != 0) {
+            return Err(DemuxError::PacketTooLarge);
+        }
+        out.extend_from_slice(len);
         out.extend_from_slice(nal);
     }
     if out.is_empty() {

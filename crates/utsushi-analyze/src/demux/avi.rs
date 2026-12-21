@@ -23,7 +23,7 @@ use utsushi_ipc::limits::MAX_POSITION_US;
 use utsushi_ipc::{Codec, ColorMatrix, Rotation};
 
 use self::container::{Sample, Source};
-use self::nal::{NalFormat, first_sps, length_prefixed, parameters};
+use self::nal::{NalFormat, annexb_nals, avcc_from, first_sps, is_avcc, length_prefixed, with_avcc};
 use self::order::DisplayOrder;
 use super::{DemuxError, DemuxPacket, VideoTrackConfig};
 
@@ -57,7 +57,13 @@ impl<R: Read + Seek> AviDemuxer<R> {
         let mut stream = layout.video.take().ok_or(DemuxError::NoVideoTrack)?;
 
         let first = source.first_image(&layout.data, stream.number)?.ok_or(DemuxError::MalformedData)?;
-        let (codec_private, format) = parameters(std::mem::take(&mut stream.extra), &first)?;
+        let extra = std::mem::take(&mut stream.extra);
+        let (codec_private, format) = if is_avcc(&extra) {
+            with_avcc(extra, &first)?
+        } else {
+            let sets = source.parameter_sets(&layout.data, stream.number, extra)?;
+            (avcc_from(&annexb_nals(&sets))?, NalFormat::AnnexB)
+        };
         let samples = source.samples(&layout, &stream, format)?;
         let mut demuxer = AviDemuxer {
             order: DisplayOrder::new(first_sps(&codec_private)),
@@ -81,6 +87,8 @@ impl<R: Read + Seek> AviDemuxer<R> {
         };
         let duration = demuxer.time_us(i64::try_from(demuxer.samples.len()).unwrap_or(i64::MAX))?;
         demuxer.config.duration_us = u64::try_from(duration).unwrap_or(0);
+        // Rien ne se décode avant la première image clé.
+        demuxer.cursor = demuxer.first_keyframe();
         Ok(demuxer)
     }
 
@@ -103,6 +111,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
             if nals.is_empty() {
                 if raw.len() <= FILLER_BYTES {
                     self.order.repeat();
+                    continue;
                 }
                 unreadable = unreadable.saturating_add(1);
                 if unreadable > MAX_UNREADABLE {
@@ -110,27 +119,31 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 }
                 continue;
             }
-            let leading = if self.order.needs_start() { self.leading_images(&nals) } else { 0 };
+            self.order.adopt(&nals);
+            let leading = if self.order.needs_start() { self.leading_images(&nals, self.cursor) } else { 0 };
             let rank = self.order.rank(frame, &nals, leading);
             let pts_us = self.time_us(rank)?;
-            let data = match self.format {
-                NalFormat::AnnexB => length_prefixed(&nals)?,
-                NalFormat::Prefixed(_) => raw,
-            };
+            // Reconstruit même s'il était déjà préfixé : une image abîmée donne ainsi un paquet valide.
+            let data = length_prefixed(&nals, self.format.length_size())?;
             let discontinuity = std::mem::take(&mut self.discontinuity);
             let is_keyframe = sample.keyframe;
             return Ok(Some(DemuxPacket { pts_us, dts_us: None, is_keyframe, discontinuity, data }));
         }
     }
 
-    /// Groupe ouvert : les images B qui suivent l'image clé `nals` dans le fichier et s'affichent avant elle.
-    fn leading_images(&mut self, nals: &[&[u8]]) -> i64 {
+    /// Groupe ouvert : nombre d'images B qui suivent l'image clé `nals` dans le fichier, à partir de `next`, et s'affichent
+    /// avant elle.
+    fn leading_images(&mut self, nals: &[&[u8]], next: usize) -> i64 {
         let Some((first, false)) = self.order.position(nals) else { return 0 };
-        let next: Vec<Sample> = self.samples.iter().skip(self.cursor).take(MAX_LEADING).copied().collect();
+        let next: Vec<Sample> = self.samples.iter().skip(next).take(MAX_LEADING).copied().collect();
         let mut leading = 0i64;
-        for sample in next.into_iter().filter(|sample| sample.size > 0) {
+        for sample in next {
             let Ok(head) = self.source.head(sample) else { break };
-            match self.order.position(&self.format.nals(&head)) {
+            let nals = self.format.nals(&head);
+            if nals.is_empty() {
+                continue;
+            }
+            match self.order.position(&nals) {
                 Some((lsb, false)) if self.order.is_before(lsb, first) => leading = leading.saturating_add(1),
                 _ => break,
             }
@@ -138,7 +151,11 @@ impl<R: Read + Seek> AviDemuxer<R> {
         leading
     }
 
-    /// Se place sur la dernière image clé au plus tard à `target_us`, ou sur la première image clé.
+    fn first_keyframe(&self) -> usize {
+        self.samples.iter().position(Sample::is_entry_point).unwrap_or(0)
+    }
+
+    /// Se place sur la dernière image clé affichée au plus tard à `target_us`, ou sur la première image clé.
     pub fn seek(&mut self, target_us: i64) -> Result<()> {
         let (scale, rate) = self.timing;
         let target = i128::from(target_us.max(0))
@@ -146,9 +163,22 @@ impl<R: Read + Seek> AviDemuxer<R> {
             .and_then(|ticks| ticks.checked_div(i128::from(scale).checked_mul(1_000_000)?))
             .and_then(|frame| usize::try_from(frame).ok())
             .unwrap_or(usize::MAX);
-        let is_key = |sample: &Sample| sample.keyframe && sample.size > 0;
-        let before = self.samples.iter().take(target.saturating_add(1)).rposition(is_key);
-        self.cursor = before.or_else(|| self.samples.iter().position(is_key)).unwrap_or(0);
+        let mut end = target.saturating_add(1);
+        self.cursor = loop {
+            let before = self.samples.iter().take(end).rposition(Sample::is_entry_point);
+            let Some((key, sample)) = before.and_then(|key| Some((key, *self.samples.get(key)?))) else {
+                break self.first_keyframe();
+            };
+            self.order.restart();
+            let head = self.source.head(sample)?;
+            let nals = self.format.nals(&head);
+            self.order.adopt(&nals);
+            let leading = usize::try_from(self.leading_images(&nals, key.saturating_add(1))).unwrap_or(0);
+            if key.saturating_add(leading) <= target {
+                break key;
+            }
+            end = key;
+        };
         self.discontinuity = true;
         self.order.restart();
         Ok(())

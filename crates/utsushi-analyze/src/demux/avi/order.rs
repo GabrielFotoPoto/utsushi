@@ -10,21 +10,38 @@
 
 use utsushi_ipc::h264::{PictureOrder, picture_order, slice_order_lsb};
 
-use super::nal::{NAL_IDR, NAL_SLICE, nal_type};
+use super::nal::{NAL_IDR, NAL_SLICE, NAL_SPS, nal_type};
 
 /// Rang d'affichage de chaque image, déduit de son compteur d'ordre (`pic_order_cnt_lsb`, H.264 8.2.1.1) : les images B
 /// sont rangées avant leur référence. Un flux qui ne le permet pas s'affiche dans l'ordre du fichier.
 pub(super) struct DisplayOrder {
+    /// Le SPS de l'en-tête, puis celui des images si elles en portent un.
+    header: Option<PictureOrder>,
     info: Option<PictureOrder>,
     /// Image de départ et son compteur : la dernière IDR, ou la première image après un saut.
     anchor: Option<(i64, i64)>,
     /// Compteur complet de la dernière image de référence.
     previous: i64,
+    /// Plus grand compteur complet depuis le départ, et images répétées depuis.
+    last: i64,
+    repeated: i64,
 }
 
 impl DisplayOrder {
     pub(super) fn new(sps: Option<&[u8]>) -> DisplayOrder {
-        DisplayOrder { info: sps.and_then(|sps| picture_order(sps).ok()), anchor: None, previous: 0 }
+        DisplayOrder::start(sps.and_then(|sps| picture_order(sps).ok()))
+    }
+
+    fn start(header: Option<PictureOrder>) -> DisplayOrder {
+        DisplayOrder { header, info: header, anchor: None, previous: 0, last: 0, repeated: 0 }
+    }
+
+    /// Suit le SPS d'une image, s'il y en a un.
+    pub(super) fn adopt(&mut self, nals: &[&[u8]]) {
+        let sps = nals.iter().find(|nal| nal_type(nal) == NAL_SPS);
+        if let Some(info) = sps.and_then(|sps| picture_order(sps).ok()) {
+            self.info = Some(info);
+        }
     }
 
     /// La prochaine image servira-t-elle de départ ?
@@ -33,8 +50,7 @@ impl DisplayOrder {
     }
 
     pub(super) fn restart(&mut self) {
-        self.anchor = None;
-        self.previous = 0;
+        *self = DisplayOrder::start(self.header);
     }
 
     /// Le compteur d'ordre d'une image, et si c'est une IDR. `None` si le flux ne l'écrit pas.
@@ -50,11 +66,9 @@ impl DisplayOrder {
         lsb.saturating_sub(first).rem_euclid(range) > range.checked_div(2).unwrap_or(range)
     }
 
-    /// Une image répétée occupe un rang, mais le compteur du flux l'ignore.
+    /// Une image répétée occupe un rang, mais le compteur du flux l'ignore : elle prolonge la dernière image affichée.
     pub(super) fn repeat(&mut self) {
-        if let Some((start, _)) = &mut self.anchor {
-            *start = start.saturating_add(1);
-        }
+        self.repeated = self.repeated.saturating_add(1);
     }
 
     /// `leading` : nombre d'images qui suivent celle-ci dans le fichier et s'affichent avant elle, si elle sert de départ.
@@ -68,9 +82,19 @@ impl DisplayOrder {
         if nals.iter().any(is_reference) {
             self.previous = count;
         }
-        let (start, base) = match self.anchor {
-            Some(anchor) if !idr => anchor,
-            _ => *self.anchor.insert((frame.saturating_add(leading), count)),
+        let (start, base) = match &mut self.anchor {
+            Some((start, base)) if !idr => {
+                // Les images B qui s'affichent avant celle qui est prolongée gardent leur rang.
+                if count > self.last {
+                    self.last = count;
+                    *start = start.saturating_add(std::mem::take(&mut self.repeated));
+                }
+                (*start, *base)
+            }
+            _ => {
+                (self.last, self.repeated) = (count, 0);
+                *self.anchor.insert((frame.saturating_add(leading), count))
+            }
         };
         // Le compteur avance de 2 par image complète (un par trame).
         count.saturating_sub(base).checked_div(2).unwrap_or(0).saturating_add(start)

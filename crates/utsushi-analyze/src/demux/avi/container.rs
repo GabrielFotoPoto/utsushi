@@ -13,7 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
 
-use super::nal::{NAL_IDR, NAL_SPS, NalFormat, nal_type};
+use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
 use crate::avi::video_codec_from_fourcc;
 use crate::limits::{MAX_AVI_CHUNKS, MAX_CODEC_PRIVATE_BYTES, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES};
@@ -21,6 +21,9 @@ use crate::limits::{MAX_AVI_CHUNKS, MAX_CODEC_PRIVATE_BYTES, MAX_LONG_INDEX_ENTR
 /// Début d'une image lu sans la lire en entier : de quoi atteindre sa première tranche derrière un SEI ordinaire.
 const HEAD_BYTES: usize = 1024;
 const INDEX_ENTRY_BYTES: usize = 16;
+/// Images où chercher les paramètres absents de l'en-tête, et octets lus dans chacune.
+const PARAMETER_SEARCH: u32 = 300;
+const PARAMETER_BYTES: usize = 64 * 1024;
 /// En-tête des index OpenDML.
 const DML_HEADER_BYTES: u32 = 24;
 const DML_ENTRY_BYTES: usize = 8;
@@ -52,6 +55,11 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    /// Une image d'où le décodage peut partir.
+    pub(super) fn is_entry_point(&self) -> bool {
+        self.keyframe && self.size > 0
+    }
+
     fn end(&self) -> u64 {
         self.offset.saturating_add(self.size.into())
     }
@@ -144,8 +152,13 @@ impl<R: Read + Seek> Source<R> {
             let riff = match self.chunk(pos, self.len) {
                 Ok(Some(riff)) => riff,
                 Ok(None) => break,
-                // Données ajoutées après l'AVI.
-                Err(DemuxError::Truncated) if layout.segments > 0 => break,
+                // Données ajoutées après l'AVI, sauf si c'est la suite du film, coupée.
+                Err(DemuxError::Truncated) if layout.segments > 0 => {
+                    if let Ok([b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', b'X']) = self.read_at::<12>(pos) {
+                        return Err(DemuxError::Truncated);
+                    }
+                    break;
+                }
                 Err(error) => return Err(error),
             };
             let expected = if layout.segments == 0 { b"AVI " } else { b"AVIX" };
@@ -168,7 +181,15 @@ impl<R: Read + Seek> Source<R> {
     fn segment(&mut self, riff: &Chunk, layout: &mut Layout) -> Result<()> {
         let end = riff.end()?;
         let mut pos = riff.start.saturating_add(4);
-        while let Some(chunk) = self.chunk(pos, end)? {
+        let known = layout.data.len();
+        loop {
+            let chunk = match self.chunk(pos, end) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => return Ok(()),
+                // Les images de ce segment sont connues : ce qui suit n'est qu'un index, que le parcours remplace.
+                Err(DemuxError::Truncated) if layout.video.is_some() && layout.data.len() > known => return Ok(()),
+                Err(error) => return Err(error),
+            };
             if chunk.id == *b"LIST" {
                 match self.list(&chunk)? {
                     (kind, start) if kind == *b"hdrl" && layout.video.is_none() => {
@@ -182,7 +203,6 @@ impl<R: Read + Seek> Source<R> {
             }
             pos = chunk.next;
         }
-        Ok(())
     }
 
     /// La première piste vidéo de `hdrl`, la même que celle de la sonde.
@@ -324,6 +344,9 @@ impl<R: Read + Seek> Source<R> {
             entry = entry.saturating_add(16);
             let Some(part) = self.chunk(at, self.len)? else { return Ok(None) };
             let Some((count, base)) = self.dml_header(&part, [2, 0, 0, 1], DML_ENTRY_BYTES)? else { return Ok(None) };
+            if count > MAX_LONG_INDEX_ENTRIES as usize {
+                return Err(DemuxError::IndexTooLarge);
+            }
             let len = count.saturating_mul(DML_ENTRY_BYTES);
             let entries = self.read_vec(part.start.saturating_add(DML_HEADER_BYTES.into()), len)?;
             for [o0, o1, o2, o3, s0, s1, s2, s3] in entries.as_chunks::<DML_ENTRY_BYTES>().0 {
@@ -351,14 +374,18 @@ impl<R: Read + Seek> Source<R> {
         Ok((count.saturating_mul(entry) <= room).then_some((count, base)))
     }
 
-    /// Un index est bon s'il ne désigne que des données, commence sur un bloc vidéo et n'oublie aucune image à la fin.
+    /// Un index est bon s'il ne désigne que des données, commence sur un bloc vidéo, marque une image clé et n'oublie
+    /// aucune image à la fin.
     fn covers(&mut self, samples: &[Sample], data: &[(u64, u64)], stream: usize) -> Result<bool> {
         let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return Ok(false) };
         let inside = |sample: &Sample| {
             let part = data.partition_point(|(start, _)| *start <= sample.offset).checked_sub(1);
             part.and_then(|part| data.get(part)).is_some_and(|(_, end)| sample.end() <= *end)
         };
-        if !samples.iter().all(inside) || !is_video_chunk(self.read_at(first.offset.saturating_sub(8))?, stream) {
+        if !samples.iter().all(inside) || !samples.iter().any(Sample::is_entry_point) {
+            return Ok(false);
+        }
+        if !is_video_chunk(self.read_at(first.offset.saturating_sub(8))?, stream) {
             return Ok(false);
         }
         let after = last.end().saturating_add(u64::from(last.size & 1));
@@ -409,6 +436,30 @@ impl<R: Read + Seek> Source<R> {
         Ok(found)
     }
 
+    /// `sets`, complété par les paramètres des premières images jusqu'à avoir un SPS et un PPS, en Annex B.
+    pub(super) fn parameter_sets(&mut self, data: &[(u64, u64)], stream: usize, mut sets: Vec<u8>) -> Result<Vec<u8>> {
+        let is_complete = |sets: &[u8]| {
+            let nals = annexb_nals(sets);
+            [NAL_SPS, NAL_PPS].iter().all(|kind| nals.iter().any(|nal| nal_type(nal) == *kind))
+        };
+        let mut left = PARAMETER_SEARCH;
+        for part in data {
+            self.walk(*part, stream, &mut |source, chunk| {
+                if left == 0 || is_complete(&sets) {
+                    return Ok(false);
+                }
+                left = left.saturating_sub(1);
+                let start = source.read_vec(chunk.start, (chunk.size as usize).min(PARAMETER_BYTES))?;
+                for nal in annexb_nals(&start).into_iter().filter(|nal| matches!(nal_type(nal), NAL_SPS | NAL_PPS)) {
+                    sets.extend_from_slice(&[0, 0, 1]);
+                    sets.extend_from_slice(nal);
+                }
+                Ok(true)
+            })?;
+        }
+        Ok(sets)
+    }
+
     /// Les images trouvées en parcourant les données.
     fn scanned(&mut self, data: &[(u64, u64)], stream: usize, format: NalFormat) -> Result<Vec<Sample>> {
         let mut samples = Vec::new();
@@ -444,7 +495,8 @@ impl<R: Read + Seek> Source<R> {
     }
 
     pub(super) fn sample(&mut self, sample: Sample) -> Result<Vec<u8>> {
-        self.read_vec(sample.offset, usize::try_from(sample.size).map_err(|_| DemuxError::PacketTooLarge)?)
+        let size = usize::try_from(sample.size).ok().filter(|size| *size <= MAX_VIDEO_PACKET_BYTES);
+        self.read_vec(sample.offset, size.ok_or(DemuxError::PacketTooLarge)?)
     }
 
     pub(super) fn head(&mut self, sample: Sample) -> Result<Vec<u8>> {

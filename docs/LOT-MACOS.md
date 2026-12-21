@@ -268,7 +268,9 @@ Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces 
 
 - **Index AVI** : OpenDML ou `idx1` s'il désigne bien toutes les images, sinon parcours des blocs ; segments `AVIX` et listes `rec ` compris.
 - **Images B dans un AVI** : le fichier ne donne pas leur heure d'affichage. Elle est déduite du compteur d'ordre écrit dans le flux H.264 (`utsushi_ipc::h264::picture_order`).
-- **Départ retardé** (MP4) : des entrées vides avant l'unique entrée de la liste d'édition sont admises.
+- **Départ de la lecture d'un AVI** : la première image clé, même si le fichier commence au milieu d'un groupe. Un saut dans un groupe ouvert recule jusqu'à l'image clé qui permet de décoder la position demandée.
+- **Image AVI abîmée** : sautée, ou réduite à ses unités entières ; au plus 1 000 blocs illisibles à la suite.
+- **MP4** : sont admis un départ retardé (entrées vides avant l'unique entrée de la liste d'édition), une image de taille nulle (la précédente reste affichée) et une boîte `udta` terminée par des zéros. MOV les refuse toujours, comme avant.
 
 **Limites connues** :
 
