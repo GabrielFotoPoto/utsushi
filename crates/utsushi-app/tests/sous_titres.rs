@@ -320,3 +320,258 @@ ligne"
     );
     assert_eq!(piste.text_at(4_000), None);
 }
+
+// ---- ST.10 : plafond mémoire du fils, piste intégrée refusée proprement, annulation ------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use utsushi_app::subtitles::analyse_track;
+use utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES;
+
+/// Critère 9.4 (ouvert par ST.9, fermé ici) : le fils de sous-titres tourne sous un Job Object à plafond mémoire, et un SRT
+/// proche du maximum (6,4 Mio, 49 000 cues de deux lignes) passe en dessous : le pic mesuré par le noyau reste sous le plafond
+/// (81 Mio mesurés pour 256 Mio de plafond ; à 64 Mio le fils était tué, voir `SUBTITLE_MEMORY_LIMIT_BYTES`).
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_srt_proche_du_maximum_when_le_fils_l_analyse_then_le_pic_memoire_reste_sous_le_plafond_du_job() {
+    let dir = Scratch::new("st-memoire");
+    let heure =
+        |ms: usize| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000);
+    let mut srt = String::new();
+    let mut i = 0usize;
+    while srt.len() < 8 * 1024 * 1024 - 400 && i < 49_000 {
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n<b>ZZ-TEST</b> ligne un de la cue numero {i}\nligne deux de la cue numero {i} avec du texte\n\n",
+            i + 1,
+            heure(i * 100),
+            heure(i * 100 + 50)
+        ));
+        i += 1;
+    }
+    let path = dir.write("ZZ-TEST-gros.srt", srt.as_bytes());
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    assert!(child.peak_memory_bytes().is_ok(), "le fils de sous-titres a son Job Object à plafond mémoire");
+    child.open(&file, 1, 0).expect("Open");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleCues { last: true, .. })));
+    let cues: usize = events
+        .iter()
+        .map(|e| match e {
+            Event::Message(Message::SubtitleCues { cues, .. }) => cues.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        cues >= 10_000 && matches!(events.last(), Some(Event::Message(Message::SubtitleCues { last: true, .. }))),
+        "le gros fichier est entièrement analysé : {cues} cues, fin : {:?}, taille {} octets",
+        events.last().map(|e| match e {
+            Event::Failed(f) => format!("{f:?}"),
+            _ => "message".to_owned(),
+        }),
+        srt.len()
+    );
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond {SUBTITLE_MEMORY_LIMIT_BYTES}");
+    eprintln!("pic mémoire du fils de sous-titres : {} Mio pour {cues} cues", peak / (1024 * 1024));
+}
+
+/// 10.3 : une piste intégrée texte (`OpenSubtitles` avec `track_id` non nul) que le fils ne sait pas encore lire (conteneur :
+/// ST.7 et ST.8) reçoit `UnsupportedSubtitle` du vrai fils, que le principal traduit en `Unsupported` ; une piste image est
+/// refusée tout de suite (dessin : ST.14) sans lancer le fils : un avis, rien ne plante.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_une_piste_integree_when_le_fils_ne_sait_pas_la_lire_then_erreur_unsupported_sans_plantage() {
+    let dir = Scratch::new("st-integree");
+    let video = dir.write("ZZ-TEST-film.mkv", b"ZZ-TEST contenu de conteneur factice");
+    let file = File::open(&video).expect("fichier");
+    for codec in [Codec::Srt, Codec::Pgs] {
+        let resultat = analyse_track(&config(), &file, Some((2, codec)), &AtomicBool::new(false));
+        assert_eq!(resultat.unwrap_err(), SubtitleError::Unsupported, "{codec:?}");
+    }
+}
+
+/// 10.4 : un travail annulé (changement de fichier, fermeture, autre choix) s'arrête tout de suite, sans lancer le fils.
+#[test]
+fn given_un_travail_annule_when_l_analyse_demarre_then_elle_s_arrete_sans_lancer_le_fils() {
+    let dir = Scratch::new("st-annule");
+    let path = dir.write("ZZ-TEST-film.fr.srt", SRT.as_bytes());
+    let file = open_subtitle_file(&path).expect("ouvert");
+    let absent = SubtitleConfig {
+        analyze_exe: dir.path("utsushi-analyze-child-absent.exe"),
+        timeouts: Timeouts { probe: Duration::from_secs(2), ..Timeouts::default() },
+    };
+    let cancel = AtomicBool::new(true);
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(analyse_track(&absent, &file, None, &cancel).unwrap_err(), SubtitleError::Failed);
+}
+
+/// Variante gourmande du texte : 4 000 cues de deux lignes aux fragments de style nombreux (22 balises par cue, soit environ
+/// 88 000 des 100 000 balises que l'analyseur accepte par fichier). Le fils doit la servir sous le plafond.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_srt_a_fragments_de_style_nombreux_when_le_fils_l_analyse_then_le_pic_memoire_reste_sous_le_plafond() {
+    let dir = Scratch::new("st-memoire-styles");
+    let heure =
+        |ms: usize| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000);
+    let mut srt = String::new();
+    let mut i = 0usize;
+    while srt.len() < 8 * 1024 * 1024 - 400 && i < 4_000 {
+        srt.push_str(&format!(
+            "{}
+{} --> {}
+<b>a</b><i>b</i><u>c</u><b>d</b><i>e</i><u>f</u><b>g</b><i>h</i>
+<i>un</i> <b>deux</b> <u>trois</u> quatre
+
+",
+            i + 1,
+            heure(i * 100),
+            heure(i * 100 + 50)
+        ));
+        i += 1;
+    }
+    let path = dir.write("ZZ-TEST-styles.srt", srt.as_bytes());
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open(&file, 1, 0).expect("Open");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleCues { last: true, .. })));
+    assert!(
+        matches!(events.last(), Some(Event::Message(Message::SubtitleCues { last: true, .. }))),
+        "analysé jusqu'au bout ({} octets, {i} cues), fin : {:?}",
+        srt.len(),
+        events.last().map(|e| match e {
+            Event::Failed(f) => format!("{f:?}"),
+            _ => "message".to_owned(),
+        })
+    );
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond {SUBTITLE_MEMORY_LIMIT_BYTES}");
+    eprintln!(
+        "pic mémoire du fils (SRT à fragments de style, {i} cues, {} Mio) : {} Mio",
+        srt.len() / (1024 * 1024),
+        peak / (1024 * 1024)
+    );
+}
+
+/// Forme hostile mais bornée en octets : 50 000 cues de dix lignes de deux caractères (le maximum de lignes par cue : 500 000
+/// fragments, au-delà des 200 000 que le contrat accepte). Le fils doit la refuser sans abîmer le principal : soit par le code
+/// `LimitExceeded`, soit tué par le plafond mémoire si l'analyse l'atteint avant. Jamais un succès, jamais un plantage du principal.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_srt_hostile_de_dix_lignes_courtes_par_cue_when_le_fils_l_analyse_then_il_est_refuse_sans_abimer_le_principal()
+ {
+    let dir = Scratch::new("st-hostile-lignes");
+    let heure =
+        |ms: usize| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000);
+    let mut srt = String::new();
+    for i in 0..50_000usize {
+        srt.push_str(&format!(
+            "{}
+{} --> {}
+{}
+",
+            i + 1,
+            heure(i * 100),
+            heure(i * 100 + 50),
+            "ab
+"
+            .repeat(10)
+        ));
+    }
+    let path = dir.write("ZZ-TEST-lignes.srt", srt.as_bytes());
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open(&file, 1, 0).expect("Open");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleCues { last: true, .. })));
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Failed(
+                Failure::Reported(ErrorCode::LimitExceeded | ErrorCode::SubtitleTooLarge) | Failure::Exited(_)
+            ))
+        ),
+        "refus attendu, fin : {:?}",
+        events.last().map(|e| match e {
+            Event::Failed(f) => format!("{f:?}"),
+            _ => "message".to_owned(),
+        })
+    );
+}
+
+/// Un flux `.sup` de `count` sous-titres plein cadre `width` x `height` (image unie), assez gros pour approcher le budget de
+/// 32 Mio d'octets indexés vivants du décodeur PGS : le n-ième de `2 000 n + 1 000` à `+ 1 500` ms.
+fn sup_stream_big(count: u64, width: u16, height: u16) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for n in 0..count {
+        let start = 2_000 * n + 1_000;
+        let mut pcs = Vec::new();
+        for v in [width, height] {
+            pcs.extend_from_slice(&v.to_be_bytes());
+        }
+        pcs.push(0x10);
+        pcs.extend_from_slice(&u16::try_from(2 * n + 1).unwrap().to_be_bytes());
+        pcs.extend_from_slice(&[0x80, 0x00, 0, 1]);
+        pcs.extend_from_slice(&0u16.to_be_bytes());
+        pcs.extend_from_slice(&[0, 0x00]);
+        pcs.extend_from_slice(&0u16.to_be_bytes());
+        pcs.extend_from_slice(&0u16.to_be_bytes());
+        let mut wds = vec![1u8, 0];
+        for v in [0u16, 0, width, height] {
+            wds.extend_from_slice(&v.to_be_bytes());
+        }
+        // Une ligne = une course de `width` pixels de couleur 1 (code 0x00, 0xC0 | haut, bas, couleur), puis fin de ligne.
+        let run = [0x00, 0xC0 | (width >> 8) as u8, (width & 0xFF) as u8, 1, 0x00, 0x00];
+        let rle: Vec<u8> = (0..height).flat_map(|_| run).collect();
+        let mut ods = vec![0u8, 0, 0, 0xC0];
+        let total = 4 + rle.len();
+        ods.extend_from_slice(&[(total >> 16) as u8, (total >> 8) as u8, total as u8]);
+        ods.extend_from_slice(&width.to_be_bytes());
+        ods.extend_from_slice(&height.to_be_bytes());
+        ods.extend_from_slice(&rle);
+        let pds = [0u8, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255];
+        let mut clear = Vec::new();
+        for v in [width, height] {
+            clear.extend_from_slice(&v.to_be_bytes());
+        }
+        clear.push(0x10);
+        clear.extend_from_slice(&u16::try_from(2 * n + 2).unwrap().to_be_bytes());
+        clear.extend_from_slice(&[0x00, 0x00, 0, 0]);
+        stream.extend_from_slice(&sup_segment(start, 0x16, &pcs));
+        stream.extend_from_slice(&sup_segment(start, 0x17, &wds));
+        stream.extend_from_slice(&sup_segment(start, 0x14, &pds));
+        stream.extend_from_slice(&sup_segment(start, 0x15, &ods));
+        stream.extend_from_slice(&sup_segment(start, 0x80, &[]));
+        stream.extend_from_slice(&sup_segment(start + 1_500, 0x16, &clear));
+        stream.extend_from_slice(&sup_segment(start + 1_500, 0x80, &[]));
+    }
+    stream
+}
+
+/// Pire cas légitime du fils pour le plafond mémoire : un `.sup` proche du budget de 32 Mio d'octets indexés vivants du
+/// décodeur PGS (douze images de 2 048 x 1 500, 3 Mpx chacune), lu par fenêtres. Il doit être servi sans que le fils soit tué, et
+/// le pic mesuré par le noyau reste sous `SUBTITLE_MEMORY_LIMIT_BYTES`.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_sup_proche_du_budget_pgs_when_le_fils_le_sert_par_fenetres_then_le_pic_memoire_reste_sous_le_plafond() {
+    let dir = Scratch::new("st-memoire-pgs");
+    let stream = sup_stream_big(12, 2_048, 1_500);
+    let path = dir.write("ZZ-TEST-gros.sup", &stream);
+    let file = File::open(&path).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open_subtitles(&file, 1, 0, Codec::Pgs).expect("OpenSubtitles");
+    child.send(Message::SubtitleWindow { epoch: 1, from_ms: 0, to_ms: 30_000 }).expect("fenêtre");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleWindowDone { .. })));
+    let images = events.iter().filter(|e| matches!(e, Event::Message(Message::SubtitleImage(_)))).count();
+    assert!(
+        matches!(events.last(), Some(Event::Message(Message::SubtitleWindowDone { epoch: 1, from_ms: 0 }))),
+        "fin : {:?}",
+        events.last().map(|e| format!("{e:?}").chars().take(120).collect::<String>())
+    );
+    assert!(images >= 6, "des images de 3 Mpx arrivent : {images}");
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond {SUBTITLE_MEMORY_LIMIT_BYTES}");
+    eprintln!(
+        "pic mémoire du fils pour {images} images de 3 Mpx ({} Mio de .sup) : {} Mio",
+        stream.len() / (1024 * 1024),
+        peak / (1024 * 1024)
+    );
+}

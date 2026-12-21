@@ -1,7 +1,6 @@
 //! Lot T.2b, côté interface : la cue courante d'une piste de sous-titres, le menu (« Ouvrir un fichier de sous-titres... » et
 //! la piste externe) et l'action, sans fenêtre. Critères CT2, CT4 et CT5. Données fictives `ZZ-TEST`.
 
-use utsushi_ui::menu::{ContextMenu, MenuPress, MenuStep, MenuTarget, SubtitleMenuEntry};
 use utsushi_ui::subtitles::{SubtitleTrack, TimedText};
 use utsushi_ui::{ActionId, ActionTable, Effect, ErrorKind, Model};
 
@@ -108,70 +107,10 @@ fn given_open_subtitles_when_son_nom_est_lu_then_il_est_stable_et_sans_touche_pa
     assert_eq!(ActionId::OpenSubtitles.name(), "open-subtitles");
     assert_eq!(ActionId::from_name("open-subtitles"), Some(ActionId::OpenSubtitles));
     let table = ActionTable::standard().unwrap();
-    assert!(table.inputs_of(ActionId::OpenSubtitles).is_empty(), "aucun nouveau raccourci dans ce lot");
+    assert!(table.inputs_of(ActionId::OpenSubtitles).is_empty(), "atteignable par le menu seulement");
 }
 
-fn menu(has_video: bool, track: Option<SubtitleMenuEntry>) -> ContextMenu {
-    let m = model();
-    ContextMenu::open(m.playlist(), m.table()).with_subtitles(has_video, track)
-}
-
-fn position_of(menu: &ContextMenu, target: MenuTarget) -> usize {
-    menu.items().iter().position(|i| i.target == target).expect("ligne présente")
-}
-
-#[test]
-fn given_une_video_when_le_menu_s_ouvre_then_l_entree_ouvrir_des_sous_titres_suit_ouvrir_un_dossier() {
-    let m = menu(true, None);
-    let open = position_of(&m, MenuTarget::Action(ActionId::Open));
-    assert_eq!(position_of(&m, MenuTarget::Action(ActionId::OpenFolder)), open + 1);
-    assert_eq!(position_of(&m, MenuTarget::Action(ActionId::OpenSubtitles)), open + 2);
-    assert!(!m.items()[open + 2].unavailable);
-}
-
-/// Sans vidéo, l'entrée est barrée mais atteignable au clavier, Entrée ne fait rien.
-#[test]
-fn given_aucune_video_when_le_menu_s_ouvre_then_l_entree_est_barree_atteignable_et_inerte() {
-    let mut m = menu(false, None);
-    let row = position_of(&m, MenuTarget::Action(ActionId::OpenSubtitles));
-    assert!(m.items()[row].unavailable);
-    m.select(row);
-    assert_eq!(m.on_key(MenuPress::Activate), MenuStep::Stay);
-}
-
-#[test]
-fn given_l_entree_sous_titres_when_activee_then_l_action_est_executee() {
-    let mut m = menu(true, None);
-    let row = position_of(&m, MenuTarget::Action(ActionId::OpenSubtitles));
-    m.select(row);
-    assert_eq!(m.on_key(MenuPress::Activate), MenuStep::Perform(ActionId::OpenSubtitles));
-}
-
-/// CT2 : la piste figure dans le menu comme « externe » (cochée quand elle s'affiche) ; CT4 : la choisir la désactive.
-#[test]
-fn given_une_piste_externe_when_le_menu_s_ouvre_then_elle_est_cochee_et_la_choisir_demande_de_la_basculer() {
-    let entree = SubtitleMenuEntry { label: "ZZ-TEST-film.fr.srt".into(), enabled: true };
-    let mut m = menu(true, Some(entree));
-    let row = position_of(&m, MenuTarget::SubtitleTrack);
-    assert!(m.items()[row].checked);
-    assert_eq!(m.items()[row].label, "ZZ-TEST-film.fr.srt");
-    assert_eq!(m.items()[row].kind(), "subtitles-track");
-    m.select(row);
-    assert_eq!(m.on_key(MenuPress::Activate), MenuStep::ToggleSubtitles);
-}
-
-#[test]
-fn given_une_piste_desactivee_when_le_menu_s_ouvre_then_elle_est_decochee() {
-    let entree = SubtitleMenuEntry { label: "ZZ-TEST.srt".into(), enabled: false };
-    let m = menu(true, Some(entree));
-    assert!(!m.items()[position_of(&m, MenuTarget::SubtitleTrack)].checked);
-}
-
-#[test]
-fn given_aucune_piste_externe_when_le_menu_s_ouvre_then_pas_de_ligne_de_piste() {
-    let m = menu(true, None);
-    assert!(m.items().iter().all(|i| i.target != MenuTarget::SubtitleTrack));
-}
+// Le sous-menu « Sous-titres » (piste externe comprise) est testé dans `menu_sous_titres.rs` (lot ST.11).
 
 /// CT11, A3 : les avis de sous-titres existent, traduits, sans chemin ni texte du fichier.
 #[test]
@@ -182,6 +121,7 @@ fn given_les_avis_de_sous_titres_when_listes_then_ils_ont_un_texte_sans_chemin()
         ErrorKind::SubtitlesTooLarge,
         ErrorKind::SubtitlesInvalid,
         ErrorKind::SubtitlesFailed,
+        ErrorKind::SubtitlesUnsupported,
     ] {
         let (title, detail) = kind.texts();
         assert!(!title.is_empty() && !detail.is_empty());

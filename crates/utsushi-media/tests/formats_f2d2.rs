@@ -260,9 +260,10 @@ fn cf2d2_2_given_packet_ipc_outside_appcontainer_or_wrong_profile_when_spawned_t
         )
         .expect("lancement dans utsushi.analyze");
     let fail = next_failure(&mut wrong);
-    assert!(
-        matches!(fail, Failure::IncompatibleHandshake(Some(3)) | Failure::Exited(3)),
-        "confinement D10.2 : --packet-ipc dans utsushi.analyze doit refuser avec code 3, eu {fail:?}"
+    assert_eq!(
+        fail,
+        Failure::Exited(3),
+        "confinement D10.2 : --packet-ipc dans utsushi.analyze doit refuser avec Exited(3), eu {fail:?}"
     );
     wrong.stop();
 }

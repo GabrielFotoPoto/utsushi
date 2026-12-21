@@ -44,7 +44,6 @@ fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_action
         [
             MenuTarget::Action(ActionId::Open),
             MenuTarget::Action(ActionId::OpenFolder),
-            MenuTarget::Action(ActionId::OpenSubtitles),
             MenuTarget::Action(ActionId::TogglePlaylist),
             MenuTarget::Action(ActionId::Properties),
             MenuTarget::Action(ActionId::Shortcuts),
@@ -57,7 +56,7 @@ fn given_audio_tracks_when_the_menu_opens_then_an_audio_entry_follows_the_action
 /// 4.6 GIVEN aucun fichier ou aucune piste audio WHEN le menu s'ouvre THEN pas d'entrée « Audio ».
 #[test]
 fn given_no_audio_tracks_when_the_menu_opens_then_there_is_no_audio_entry() {
-    assert_eq!(menu_with(Vec::new()).items().len(), 6);
+    assert_eq!(menu_with(Vec::new()).items().len(), 5);
 }
 
 /// 5.2/5.3 GIVEN le menu WHEN Droite sur « Audio » THEN le sous-menu liste les trois pistes (la piste active cochée,
@@ -72,7 +71,7 @@ fn given_the_audio_entry_when_right_then_the_submenu_opens_and_left_or_escape_go
     assert_eq!(menu.selected(), 0, "la piste active est sélectionnée");
     assert!(menu.items()[0].checked && !menu.items()[1].checked);
     assert_eq!(menu.on_key(MenuPress::Left), MenuStep::Reshape);
-    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, 6), "retour sur « Audio »");
+    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, 5), "retour sur « Audio »");
     menu.on_key(MenuPress::Right);
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Reshape, "Échap revient d'un niveau");
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Close, "Échap au premier niveau ferme");
@@ -112,7 +111,7 @@ fn given_the_submenu_when_enter_then_a_readable_track_is_selected_and_an_unreada
 #[test]
 fn given_the_main_menu_when_the_audio_row_is_clicked_then_the_submenu_opens() {
     let mut menu = menu_with(three_tracks());
-    assert_eq!(menu.activate(6), MenuStep::Reshape);
+    assert_eq!(menu.activate(5), MenuStep::Reshape);
     assert_eq!(menu.level(), MenuLevel::Audio);
 }
 
@@ -197,7 +196,7 @@ fn given_every_reason_when_listed_then_the_row_carries_it_and_the_window_has_a_t
     assert!(menu_slint.contains("note-of(row)"));
     assert!(
         menu_slint
-            .contains("accessible-label: root.text-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
+            .contains("accessible-label: root.text-of(row) + root.badges-of(row) + (row.unavailable ? \", \" + root.note-of(row) : \"\")")
     );
 }
 

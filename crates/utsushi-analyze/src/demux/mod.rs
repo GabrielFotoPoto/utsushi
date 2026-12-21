@@ -3,6 +3,7 @@
 //! Produit des paquets vidéo bornés (`DemuxPacket`) et la configuration de piste (`VideoTrackConfig`)
 //! destinés au canal de paquets F.2a (`utsushi-analyze` -> `utsushi-decode`).
 
+pub mod avi;
 pub mod mkv;
 
 use std::fmt;

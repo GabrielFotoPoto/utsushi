@@ -1,6 +1,6 @@
 # Lot macOS : cadrage du portage sur macOS (Apple Silicon)
 
-Statut : **sous-lot M.0 fusionné** (PR #172 : construction et tests portables sur Apple Silicon + job CI `macos`) ; les sous-lots M.1 à M.12 restent à l'état de proposition de cadrage (le lecteur macOS n'est pas disponible). Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request ; rien n'est codé pour M.1 à M.12 avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
+Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; M.4 est codé et vérifié sur un Mac ; les sous-lots M.5 à M.12 restent à l'état de proposition de cadrage (le lecteur macOS n'est pas disponible). Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request ; rien n'est codé pour M.5 à M.12 avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
 
 Ordre des systèmes : Windows d'abord, puis macOS, puis Linux (décision #14 du 2026-12-10, `docs/CADRAGE.md:68`). Méthode (`docs/METHODE.md`) : intention, hors périmètre, critères GIVEN / WHEN / THEN (au moins un cas d'erreur ou de droits par brique, chacun deviendra un test), alternatives écartées en une ligne, petits sous-lots vérifiés, précédés de spikes pour lever les inconnues bloquantes.
 
@@ -124,7 +124,7 @@ Toutes les lignes « macOS » sont des **pistes à vérifier**, pas des faits me
 
 ## 2. Intention
 
-Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la version Windows au moment du portage, et **au moins le même niveau de sécurité**. La référence Windows est fixée par un commit de `main` au lancement de M.3 ; sur `main` (`6e55d48`), les couples conteneur et codec lus sont MP4 H.264, MOV et MKV en H.264 et HEVC, AVI H.264 (`crates/utsushi-app/src/map.rs:114-119`). Chaque couple retenu pour macOS a son démultiplexage et ses tests (CM10) :
+Faire tourner Utsushi sur **macOS Apple Silicon** avec les fonctions de la version Windows au moment du portage, et **au moins le même niveau de sécurité**. La référence Windows est fixée au commit `e8ae008` de `main` (lancement de M.3, 2026-12-21) ; sur `main` (`6e55d48`), les couples conteneur et codec lus sont MP4 H.264, MOV et MKV en H.264 et HEVC, AVI H.264 (`crates/utsushi-app/src/map.rs:114-119`). Chaque couple retenu pour macOS a son démultiplexage et ses tests (CM10) :
 
 - un principal et trois fils (analyse, décodage vidéo, audio), chacun dans son propre confinement par le système, sans droit réseau, sans accès aux fichiers de l'utilisateur hors du descripteur reçu en lecture seule, sans processus fils, borné en temps et en mémoire, tué par le principal à la moindre faute ;
 - H.264 et HEVC décodés par VideoToolbox (matériel), aucun décodeur breveté embarqué ;
@@ -169,12 +169,12 @@ Numérotés `CM` ; chaque critère deviendra un test, local si un GPU ou VideoTo
 **Processus et confinement**
 - **CM3** GIVEN un fils lancé par le superviseur WHEN il liste ses descripteurs ouverts THEN, avant le transfert du fichier, il n'a que l'entrée standard, la sortie standard, le tube vers l'autre fils (analyse et décodage) et, si la variante retenue en M.1 l'exige, une extrémité de paire `AF_UNIX` anonyme ; après le transfert, il a l'entrée et la sortie standard, le tube éventuel et le descripteur du fichier, la paire `AF_UNIX` étant fermée ; rien d'autre, à chacun des deux moments. Variante d'héritage au lancement : la liste « après » s'applique dès le départ.
 - **CM4** *(droits)* GIVEN un fils confiné qui a reçu le descripteur du fichier WHEN il tente d'ouvrir ce même fichier par son chemin (obtenu par `fcntl(F_GETPATH)`), un fichier du dossier personnel, ou d'écrire dans le fichier par le descripteur THEN chaque tentative échoue (`EPERM` ou `EBADF`) et la lecture par le descripteur reste possible.
-- **CM5** *(droits)* GIVEN un fils confiné WHEN il crée un socket TCP, UDP ou `AF_UNIX`, lance un processus (`posix_spawn`, `fork`) ou cherche un service Mach non autorisé THEN chaque appel est refusé.
+- **CM5** *(droits)* GIVEN un fils confiné WHEN il se sert d'un socket TCP, UDP ou `AF_UNIX` (`connect`, `sendto`), lance un processus (`posix_spawn`, `fork`) ou cherche un service Mach non autorisé THEN chaque appel est refusé. Amendé le 2026-12-21 : la création d'un socket peut réussir (Seatbelt ne la refuse pas, constaté en M.1), tout usage réseau est refusé.
 - **CM6** *(erreur)* GIVEN un échec de mise en place du confinement (profil refusé, signature invalide) WHEN le principal lance un fils THEN le fils n'exécute aucune donnée du fichier, le principal reçoit une erreur typée sans chemin et n'essaie **jamais** de relancer le fils sans confinement.
 - **CM26** *(droits)* GIVEN un fils de test qui saute la mise en place de son confinement puis annonce qu'il est prêt et confiné WHEN le principal le lance THEN le principal ne se fie pas à cette annonce : la preuve vient du système (état du confinement du processus, interrogé par le principal) ou d'un lanceur de confiance ; faute de preuve, il ne transmet ni descripteur du fichier ni octet du média, arrête le fils et remonte une erreur typée. En fonctionnement normal, la preuve précède tout accès au fichier.
 - **CM7** GIVEN un principal qui s'arrête brutalement (`SIGKILL`) WHEN ses fils sont en cours, dont un fils de test qui ignore la fermeture de son tube et boucle THEN tous les fils sont terminés sous 2 s (aucun orphelin), par un mécanisme qui ne dépend pas de leur coopération.
 - **CM8** *(erreur)* Fils audio, seul fils plafonné sous Windows : 32 Mio de mémoire engagée par processus et par job (`child.rs:97`, `job.rs:45-47`). Deux recettes, selon ce que M.1 trouve :
-  - **CM8a, limite noyau** : GIVEN un fils audio qui tente d'engager plus de 32 Mio, y compris par des allocations rapides et concurrentes WHEN la limite s'applique THEN l'allocation est refusée par le système (ou le fils est arrêté par lui) avant tout dépassement, `Failure` remonte et le principal reste utilisable. L'équivalence avec la mémoire engagée de Windows est documentée, métrique comprise.
+  - **CM8a, limite noyau** : GIVEN un fils audio qui tente d'engager plus de 32 Mio, y compris par des allocations rapides et concurrentes WHEN la limite s'applique THEN l'allocation est refusée par le système (ou le fils est arrêté par lui) avant tout dépassement, `Failure` remonte et le principal reste utilisable. L'équivalence avec la mémoire engagée de Windows est documentée, métrique comprise. **Écart accepté le 2026-12-21** : la limite noyau tue toujours le fils, mais après un dépassement possible quand les allocations sont concurrentes (23,5 Mio au pire sur 1 200 essais, sans borne garantie, `spikes/m1-confinement/RAPPORT.md`). La limite est obligatoire : une valeur absente ou illisible empêche le lancement. Le fils de sous-titres, plafonné à 256 Mio sous Windows depuis ST.10 (`child.rs`, `SUBTITLE_MEMORY_LIMIT_BYTES`), suit la même règle.
   - **CM8b, repli par surveillance** : GIVEN le même fils WHEN son empreinte physique (`ri_phys_footprint`, métrique différente de la mémoire engagée de Windows) dépasse 32 Mio THEN le principal le tue, `Failure` remonte et le principal reste utilisable ; le **pic** est lu par le maximum tenu par le noyau (`ri_lifetime_max_phys_footprint` de `proc_pid_rusage`, à vérifier en M.1), relevé juste avant l'arrêt, et non par des relevés successifs qui peuvent le manquer ; le **délai** est borné par l'intervalle entre le dernier relevé sous le plafond et la fin du fils, ce qui fixe son incertitude à une période de surveillance. Seuil d'acceptation proposé, à valider : pic au plus 48 Mio et arrêt sous 100 ms ; si le maximum noyau n'est pas disponible, ces deux valeurs ne sont que des résultats observés sur un scénario d'allocation défini et écrit, et l'absence de borne est soumise à validation explicite. CM8b n'établit jamais la parité : c'est un écart documenté (métrique et délai), soumis à validation même sous le seuil.
 - **CM9** *(droits)* GIVEN deux fils confinés (analyse et décodage) WHEN l'un tente de signaler l'autre, de lire sa mémoire (`task_for_pid`) ou d'ouvrir le stockage du profil de l'autre THEN c'est refusé (isolation latérale, CD13).
 
@@ -246,16 +246,43 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.0** Construction macOS sans régression | `cargo build --workspace` et `cargo test --workspace` verts sur macOS ; job CI `macos-15` ; `deny.toml` étendu à `aarch64-apple-darwin` ; `scripts/verify.sh` | CM1, CM2 | aucune |
 | **M.1** Spike confinement | rapport : Seatbelt, App Sandbox par exécutable et services XPC comparés sur un fils factice lancé comme le fera Utsushi (pas par `sandbox-exec`) : preuve du confinement avant accès au fichier, droits effectifs, descripteur, chemin, réseau, `fork`, `task_for_pid`, arrêt indépendant du fils, limite mémoire noyau ; puis avec VideoToolbox, Metal, IOSurface, `shm` et AudioToolbox ; coût de lancement mesuré ; **GO seulement si CM4, CM5, CM7, CM9 et CM26 tiennent** | CM4, CM5, CM7, CM9, CM26 (sur le spike) | aucune dans l'espace de travail |
 | **M.2** Spike partage d'images | rapport : une IOSurface NV12 décodée par VideoToolbox dans un fils confiné, transmise par port Mach, affichée par wgpu Metal en deux plans, bornée et revalidée par le principal ; droits effectifs de l'import démontrés (lecture seule) et libération avant réutilisation établie, redessins compris (CM14) ; GO ou NO GO | CM12, CM13, CM14 (sur le spike) | aucune dans l'espace de travail |
-| **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs` | CM3 à CM9, CM26 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
-| **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout) | CM3, CM4, CM6 | aucune |
-| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
+| **M.3** `utsushi-process` macOS | lancement, héritage, confinement, environnement, supervision et plafond mémoire ; tests équivalents à `tests/appcontainer.rs`, dans la CI `macos`. **M.3a** (fait, `crates/utsushi-process/src/macos/`, voir `docs/PROCESSUS.md`) : lancement, un profil par fils (analyse, décodage, audio, sous-titres), preuve du confinement, envoi du fichier, limite mémoire, mort du principal (CM3 à CM9, CM26). **M.3b** (fait, même dossier) : session IPC et délais, arrêt d'un fils muet, sourd, suspendu ou qui inonde, perte du faucheur seul (réserves 2 et 3 de l'issue #198) | CM3 à CM9, CM26 | `libc` en direct (déjà dans `Cargo.lock`, 0.2.191) |
+| **M.4** Fils d'analyse confiné | `utsushi-analyze-child` sert une sonde réelle sous confinement (code Rust pur : premier fils de bout en bout). **Fait** (`crates/utsushi-analyze/src/child_main.rs`, voir `docs/PROCESSUS.md`) : sonde et sous-titres ; `--demux-stream` vient avec le tube de paquets (M.5) | CM3, CM4, CM6 | aucune |
+| **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5). Découpé en M.5a (démultiplexage, **fait**, détail sous le tableau), M.5b (transport des paquets et des images, **fait**, voir `docs/PROCESSUS.md`) et M.5c (décodeur) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core` |
-| **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** | - | aucune |
+| **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** ; `docs/maquettes/macos/macos-fr.html`, **validée le 2026-12-21**, six choix selon les recommandations | - | aucune |
 | **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
 | **M.9** Données locales | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
 | **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
 | **M.12** Recette, signature et livraison | recette macOS (zéro socket réseau, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
+
+### M.5a : MP4 et AVI par paquets
+
+Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces deux conteneurs passent par la même voie que MOV et MKV : le fils d'analyse lit le fichier et n'envoie au décodeur que des paquets validés.
+
+| Conteneur | Lecture | Bornes |
+|---|---|---|
+| MP4 | `MovDemuxer::open_mp4` : même code que MOV | 1 000 000 d'images, index de 64 Mio (MOV : 100 000 et 8 Mio, inchangées) |
+| AVI H.264 | `demux/avi.rs` | 1 000 000 d'images, 4 000 000 de blocs |
+
+- **Index AVI** : OpenDML ou `idx1` s'il désigne bien toutes les images, sinon parcours des blocs ; segments `AVIX` et listes `rec ` compris.
+- **Images B dans un AVI** : le fichier ne donne pas leur heure d'affichage. Elle est déduite du compteur d'ordre écrit dans le flux H.264 (`utsushi_ipc::h264::picture_order`).
+- **Départ de la lecture d'un AVI** : la première image clé, même si le fichier commence au milieu d'un groupe. Un saut dans un groupe ouvert recule jusqu'à l'image clé qui permet de décoder la position demandée.
+- **Image AVI abîmée** : sautée, ou réduite à ses unités entières ; au plus 1 000 blocs illisibles à la suite.
+- **MP4** : sont admis un départ retardé (entrées vides avant l'unique entrée de la liste d'édition), une image de taille nulle (la précédente reste affichée) et une boîte `udta` terminée par des zéros. MOV les refuse toujours, comme avant.
+
+**Limites connues** :
+
+- un MP4 **fragmenté** (`moof`) et une liste d'édition à plusieurs segments sont refusés avec une erreur typée ;
+- un gros AVI **sans index**, sur un disque lent ou un partage réseau, peut dépasser le délai de sonde (10 s) : son parcours lit l'en-tête de chaque bloc ;
+- un AVI **tronqué** (taille annoncée plus grande que le fichier) est refusé, par la sonde déjà ;
+- un encodeur dont le compteur d'ordre avance de 1 par image, et non de 2, donnerait des heures d'affichage fausses dans un AVI (cas permis par la norme, non rencontré) ;
+- un MOV est refusé si la liste d'édition d'une **autre** piste, placée avant la vidéo, a plusieurs segments (comportement d'origine ; corrigé pour MP4 seulement) ;
+- un **MOV** de plus de 100 000 images (environ 70 min à 24 images par seconde) reste refusé, sous Windows aussi ;
+- HEVC 10 bits (`P010`) est lu par la référence Windows mais absent de CM13, qui ne cite que NV12 : à traiter en M.5c.
+
+Tests : `crates/utsushi-analyze/tests/demux_avi.rs` ; cible de fuzzing `demux_avi`.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
@@ -331,15 +358,16 @@ Coût total estimé : 0 USD sans compte (signature ad hoc, choix retenu pour l'i
 - calendrier de fin des correctifs de sécurité d'Apple (macOS 15 comme plus ancienne version corrigée, section 12.6) ;
 - moyen pour le principal de vérifier qu'un fils est bien confiné avant de lui transmettre le fichier (CM26, section 12.2) ;
 - mécanisme d'arrêt des fils indépendant de leur coopération quand le principal meurt (CM7) ; limite mémoire appliquée par le noyau ;
-- démultiplexage MP4 par `demux_mov.rs` ; démultiplexeur AVI ;
+- transport de M.5b avec un vrai décodeur VideoToolbox (essayé avec des surfaces fabriquées par un faux fils) ;
+- démultiplexage de MP4 et d'AVI réels (M.5a n'est essayé que sur des fichiers de synthèse) ;
 - refus UDP par le profil de confinement (seul le TCP local a été essayé) ; preuve du confinement par le système ou par launchd (CM26) ;
 - ouverture d'un `Utsushi.app` signé ad hoc et téléchargé (« Ouvrir quand même ») sur les versions de macOS visées ; Hardened Runtime et validation des bibliothèques avec une signature ad hoc.
 
 ## 11. Questions à trancher
 
-1. **Mécanisme de confinement** : Seatbelt en refus par défaut (le plus strict, API marquée obsolète par Apple mais utilisée par Chromium et Firefox), App Sandbox par exécutable (soutenu par Apple, appliqué avant `main`, moins fin), ou services XPC comme prévu à `docs/CADRAGE.md:135`. Recommandation : trancher sur le rapport de M.1, avec une préférence pour Seatbelt sur le fils d'analyse, qui n'a besoin de presque rien.
+1. **Mécanisme de confinement** : Seatbelt en refus par défaut (le plus strict, API marquée obsolète par Apple mais utilisée par Chromium et Firefox), App Sandbox par exécutable (soutenu par Apple, appliqué avant `main`, moins fin), ou services XPC comme prévu à `docs/CADRAGE.md:135`. **Tranché le 2026-12-21** sur le rapport de M.1 : Seatbelt, appliqué par le fils lui-même avant toute donnée et prouvé par le principal.
 2. **Écart CFG** : accepter qu'il n'y ait pas d'équivalent sur `arm64` tiers, compensé par le Hardened Runtime, la validation des bibliothèques et le confinement ?
-3. **Plafond mémoire** : accepter une surveillance par le superviseur à la place d'un plafond noyau, avec un délai mesuré (CM8) ?
+3. **Plafond mémoire** : **tranché le 2026-12-21**, limite noyau (CM8a) avec un dépassement possible accepté ; la surveillance par le superviseur (CM8b) n'est pas retenue.
 4. **Compte Apple Developer** : pas de compte pour l'instant (choix de l'utilisateur, 2026-12-16), décision repoussée après M.12. Le moment venu : qui le détient, et à quel nom (affiché aux utilisateurs) ?
 5. **Version minimale de macOS** : proposition macOS 15 (voir section 12), à confirmer selon les postes visés ; Macs Intel hors périmètre ?
 6. **Raccourcis** : adopter les conventions macOS (`Cmd` à la place de `Ctrl`, `Cmd+,`, `Ctrl+Cmd+F`) dans la maquette M.7 ?

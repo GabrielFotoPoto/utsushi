@@ -4,6 +4,7 @@
 import { Theme } from "theme.slint";
 import { Button, Focus, SeekBar, SeekTime } from "controles.slint";
 import { Notice, PreferencesPanel, RecentList, RecentRow, Scroller } from "preferences.slint";
+import { SubtitleStyleView } from "subtitle_style.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
@@ -13,7 +14,7 @@ import { MenuRow, MenuWindow } from "menu.slint";
 import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
 import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -140,6 +141,9 @@ export component MainWindow inherits Window {
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
     in property <bool> pref-magnetic-edges: true;
+    // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
+    in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
+    in property <bool> pref-subtitle-image-track: false;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -161,6 +165,12 @@ export component MainWindow inherits Window {
     in property <string> audio-notice-id;
     // Avis du dernier chargement de sous-titres externes (lot T.2b) : genre d'erreur (`ErrorKind::id`), vide : aucun.
     in property <string> subtitle-notice-id;
+    // Piste de sous-titres active (lot ST.10, lue par ST.12) : vrai si elle est en image (PGS, VobSub), et sa langue ISO 639-2
+    // sur trois lettres (vide si inconnue ou aucune piste integree).
+    in property <bool> subtitle-image-track: false;
+    in property <string> subtitle-language;
+    // Rang de cette langue dans la liste fermee des langues preferees (0 : aucune ou hors liste) : lu par le panneau.
+    in property <int> subtitle-language-rank: 0;
     // Piste audio jouee (lot M.1) : rang de 1 a `audio-track-total` (0 : aucune a montrer) et intitule brut deja assaini.
     in property <int> audio-track-index: 0;
     in property <int> audio-track-total: 0;
@@ -706,6 +716,9 @@ export component MainWindow inherits Window {
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
             magnetic-edges: root.pref-magnetic-edges;
+            subtitle: root.pref-subtitle;
+            subtitle-image-track: root.pref-subtitle-image-track;
+            subtitle-active-language: root.subtitle-language-rank;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;

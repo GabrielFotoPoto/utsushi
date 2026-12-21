@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Utsushi - maquette macOS (sous-lot M.7)</title>
+<style>
+/* Page */
+:root { color-scheme: light; }
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; background: #fff; color: #14181d; font: 16px/1.5 -apple-system, system-ui, sans-serif; }
+header, main { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+header { padding-top: 28px; }
+h1 { font-size: 1.9rem; line-height: 1.1; margin: 0 0 8px; }
+h2 { font-size: 1.35rem; margin: 44px 0 8px; }
+p, li { max-width: 74ch; }
+kbd { font: 600 .92em -apple-system, system-ui, sans-serif; background: #eef1f5; border: 1px solid #9aa7b4; border-radius: 5px; padding: 1px 7px; white-space: nowrap; }
+.ctl { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 10px; align-items: center; }
+.ctl button, .ctl select { min-height: 44px; font: inherit; padding: 0 14px; border: 2px solid #5f6d7b; border-radius: 7px; background: #fff; color: inherit; cursor: pointer; }
+.ctl button[aria-pressed=true] { background: #0b4a8f; border-color: #0b4a8f; color: #fff; }
+button:focus-visible, select:focus-visible { outline: 3px solid #b35900; outline-offset: 2px; }
+.wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid #c6cfd9; }
+th { background: #eef1f5; }
+tr.diff td { background: #fff3d6; }
+ol.choix { padding: 0; list-style: none; counter-reset: c; }
+ol.choix > li { counter-increment: c; border: 1px solid #9aa7b4; border-radius: 8px; padding: 12px 16px; margin: 12px 0; max-width: none; }
+ol.choix strong:first-child::before { content: counter(c) ". "; }
+.reco { display: block; margin-top: 6px; padding: 7px 11px; background: #e3f1e6; border-radius: 5px; }
+
+/* Bureau simulé */
+.desk { position: relative; width: 1040px; height: 700px; overflow: hidden; border-radius: 10px; background: linear-gradient(160deg, #35607f, #7fa3a8 60%, #d3c3a0); font: 14px/1.4 -apple-system, system-ui, sans-serif; user-select: none; }
+.mb { position: absolute; inset: 0 0 auto; height: 28px; display: flex; background: #f3f4f6; color: #111; z-index: 6; padding: 0 8px; }
+.mb button { border: 0; background: none; font: inherit; padding: 0 11px; border-radius: 5px; color: inherit; }
+.mb button:first-child { font-weight: 700; }
+.mb button[aria-expanded=true] { background: #0a63c9; color: #fff; }
+.mb time { margin-left: auto; padding: 4px 8px; }
+.drop { position: absolute; top: 29px; min-width: 300px; background: #f8f9fa; color: #111; border: 1px solid #a9b1ba; border-radius: 8px; box-shadow: 0 10px 28px #0006; padding: 5px; z-index: 7; }
+.drop button { display: flex; width: 100%; justify-content: space-between; gap: 28px; border: 0; background: none; font: inherit; color: inherit; text-align: left; padding: 4px 10px; border-radius: 5px; }
+.drop button:hover:enabled, .drop button:focus-visible { background: #0a63c9; color: #fff; }
+.drop button:disabled { color: #7a828b; }
+.drop hr { border: 0; border-top: 1px solid #ccd2d8; margin: 5px 9px; }
+.win { position: absolute; left: 60px; top: 52px; width: 920px; height: 620px; display: flex; flex-direction: column; background: var(--bg); color: var(--text); border-radius: 11px; overflow: hidden; box-shadow: 0 18px 50px #0008; }
+.win[data-t=dark] { --bg: #101418; --surface: #1c232b; --text: #f2f5f8; --muted: #b4bfca; --accent: #5cb8ff; --on: #06121c; --border: #7d8b99; --err: #ff9e9e; --fs: 15px; }
+.win[data-t=light] { --bg: #f5f7fa; --surface: #e1e7ee; --text: #14181d; --muted: #44505c; --accent: #0b5cad; --on: #fff; --border: #5f6d7b; --err: #a8141a; --fs: 15px; }
+.win[data-t=hc] { --bg: #000; --surface: #1a1a1a; --text: #fff; --muted: #e0e0e0; --accent: #0ff; --on: #000; --border: #fff; --err: #ff9a9a; --fs: 17px; }
+.win { font-size: var(--fs); }
+.tb { height: 38px; flex: none; display: flex; align-items: center; background: var(--surface); }
+.tb i { width: 13px; height: 13px; border-radius: 50%; margin-left: 8px; background: #ff5f57; }
+.tb i:first-child { margin-left: 14px; } .tb i:nth-child(2) { background: #febc2e; } .tb i:nth-child(3) { background: #28c840; }
+.tb span { flex: 1; text-align: center; padding-right: 76px; font-weight: 600; }
+.stage { position: relative; flex: 1; background: #000; display: grid; place-items: center; }
+.vid { position: absolute; inset: 0; background: linear-gradient(#24476b, #d98e5f 62%, #2b2a35 62.5%, #14141c); }
+.vid::before { content: ""; position: absolute; left: 62%; top: 38%; width: 92px; height: 92px; border-radius: 50%; background: #ffe2a8; }
+.vid::after { content: "Image fictive"; position: absolute; right: 14px; top: 12px; color: #fff; background: #0009; padding: 2px 9px; border-radius: 4px; font-size: 13px; }
+.osd { position: absolute; left: 24px; top: 24px; z-index: 3; background: var(--surface); color: var(--text); border: 2px solid var(--border); border-radius: 6px; padding: 6px 16px; font-size: 1.4em; font-weight: 600; }
+.home { background: var(--bg); }
+.panel { text-align: center; padding: 30px 40px; border: 2px dashed var(--border); border-radius: 8px; }
+.panel.err { border: 2px solid var(--err); text-align: left; max-width: 560px; background: var(--surface); }
+.panel h3 { margin: 0 0 8px; font-size: 1.35em; } .panel.err h3 { color: var(--err); }
+.b { min-height: 40px; padding: 0 14px; font: inherit; color: var(--text); background: var(--surface); border: 2px solid var(--border); border-radius: 6px; cursor: pointer; }
+.b.p { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+.b:disabled { opacity: .5; }
+.bar { flex: none; padding: 10px 14px; background: var(--bg); }
+.pos { display: flex; gap: 12px; align-items: center; margin-bottom: 9px; font-variant-numeric: tabular-nums; }
+.pos div { flex: 1; height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--accent) var(--p), var(--border) var(--p)); }
+.row { display: flex; gap: 9px; align-items: center; } .row span { flex: 1; color: var(--muted); }
+.fs .win { left: 0; top: 0; width: 100%; height: 100%; border-radius: 0; }
+.fs .tb { display: none; } .fs .mb { display: none; } .fs.top .mb { display: flex; }
+.fs .bar { position: absolute; left: 24px; right: 24px; bottom: 24px; border: 2px solid var(--border); border-radius: 8px; background: var(--surface); z-index: 3; }
+.fs .notch { position: absolute; z-index: 5; left: 50%; top: 0; width: 170px; height: 26px; margin-left: -85px; background: #000; border-radius: 0 0 11px 11px; }
+.fs .osd { top: 50px; }
+.fs .vid { top: 26px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Utsushi sur macOS : menus, raccourcis, plein écran, retours à l'écran</h1>
+  <p>Maquette du sous-lot M.7, <strong>validée par l'utilisateur le 2026-12-21</strong>. Données fictives, aucun fichier lu. La barre de commandes, les couleurs et les textes sont ceux de Windows ; seul ce qui change sur Mac est montré ici.</p>
+</header>
+<main>
+  <div class="ctl" id="etats" role="group" aria-label="État affiché"></div>
+  <div class="ctl"><label>Thème <select id="theme"><option value="dark">Sombre</option><option value="light">Clair</option><option value="hc">Contraste élevé</option></select></label>
+  <span>Ouvrez les menus : chaque commande montre son retour à l'écran. Le navigateur garde pour lui <kbd>⌘W</kbd>, <kbd>⌘T</kbd> ou <kbd>⌘Q</kbd> : passez par les menus.</span></div>
+  <div class="wrap"><div class="desk" id="desk"></div></div>
+
+  <h2>Choix validés le 2026-12-21</h2>
+  <p>Les six choix ont été validés avec la recommandation retenue pour chacun. Ils seront codés à partir du sous-lot M.8.</p>
+  <ol class="choix">
+    <li><strong>Raccourcis : <kbd>⌘</kbd> remplace <kbd>Ctrl</kbd></strong>, avec la même lettre que sous Windows, sauf les lignes en jaune du tableau, où macOS a déjà un usage ou un clavier différent.
+      <span class="reco">Recommandé. Rien à réapprendre d'un système à l'autre, et les réflexes Mac sont respectés.</span></li>
+    <li><strong><kbd>⌘W</kbd> et fermeture de la fenêtre</strong> : <kbd>⌘W</kbd> ferme le fichier ; sans fichier ouvert, il ferme la fenêtre. Fermer la fenêtre quitte Utsushi. Autre option : rester dans le Dock sans fenêtre, comme QuickTime.
+      <span class="reco">Recommandé : quitter. Une seule fenêtre, donc rien d'utile ne reste ouvert.</span></li>
+    <li><strong>Plein écran de macOS</strong> : bouton vert, <kbd>⌃⌘F</kbd> ou double clic ; Utsushi occupe son propre bureau (Mission Control). Autre option : une fenêtre agrandie sur le bureau courant, plus rapide mais inhabituelle.
+      <span class="reco">Recommandé : le plein écran de macOS. <kbd>Échap</kbd> en sort, comme sous Windows.</span></li>
+    <li><strong>Barres du plein écran</strong> : la barre de commandes se masque après 3 s, comme sous Windows ; la barre des menus n'apparaît que si le pointeur touche le haut de l'écran.
+      <span class="reco">Recommandé.</span></li>
+    <li><strong>Retours à l'écran (OSD)</strong> : en haut à gauche, 1,5 s, comme sous Windows. En plein écran sur un portable à encoche, l'image et l'OSD restent sous l'encoche.
+      <span class="reco">Recommandé. Le retour du volume est celui d'Utsushi, pas celui du Mac : seul le son du lecteur change.</span></li>
+    <li><strong>Pavé tactile</strong> : deux doigts vers le haut ou le bas règlent le volume, vers les côtés avancent ou reculent de 5 s ; l'élan après le geste est ignoré. Autre option : ne rien associer au pavé tactile, et garder ces gestes pour une souris.
+      <span class="reco">Recommandé : garder les gestes, en ignorant l'élan. À régler sur un vrai Mac.</span></li>
+  </ol>
+
+  <h2>Tous les raccourcis</h2>
+  <p>En jaune : la touche n'est pas la simple traduction de Windows. Sur un portable, <kbd>↖</kbd> et <kbd>↘</kbd> se font avec <kbd>fn ←</kbd> et <kbd>fn →</kbd>.</p>
+  <div class="wrap"><table><thead><tr><th>Action</th><th>macOS</th><th>Windows</th><th>Pourquoi</th></tr></thead><tbody id="touches"></tbody></table></div>
+
+  <h2>Ce que cette maquette ne montre pas</h2>
+  <ul>
+    <li>Le rendu réel de Slint et de la barre des menus : dessinés ici, à vérifier en M.8.</li>
+    <li>La barre complète (repères A et B, boucle, fin de lecture, volume) : simplifiée ici, identique à Windows.</li>
+    <li>Les panneaux Préférences, Propriétés, Liste de lecture et Raccourcis : identiques à Windows.</li>
+    <li>Le son et le bloc « À l'écoute » de macOS (M.10, M.11). Le menu Son viendra avec le son : aucune commande inactive avant.</li>
+    <li>L'anglais : mêmes emplacements, textes déjà traduits pour Windows.</li>
+  </ul>
+</main>
+<script>
+"use strict";
+{
+/* Source unique des menus ET du tableau : [libellé, touche macOS, touche Windows, retour à l'écran, pourquoi (si différent)] */
+const SEP = null;
+const MENUS = {
+  "Utsushi": [
+    ["À propos d'Utsushi", "", "", ""], SEP,
+    ["Préférences...", "⌘,", "Ctrl+,", ""], SEP,
+    ["Masquer Utsushi", "⌘H", "", "", "Usage de macOS"], ["Masquer les autres", "⌥⌘H", "", "", "Usage de macOS"], ["Tout afficher", "", "", ""], SEP,
+    ["Quitter Utsushi", "⌘Q", "Alt+F4", "", "Usage de macOS"]],
+  "Fichier": [
+    ["Ouvrir un fichier...", "⌘O", "Ctrl+O", "", "", 1], ["Ouvrir un dossier...", "⇧⌘O", "Ctrl+Maj+O", "", "", 1], ["Ouvrir un fichier de sous-titres...", "", "", ""], SEP,
+    ["Fichier suivant", "⌥⌘→", "Ctrl+Page suivante", "", "Pas de touche Page sur un portable"], ["Fichier précédent", "⌥⌘←", "Ctrl+Page précédente", "", "Pas de touche Page sur un portable"], SEP,
+    ["Propriétés du fichier", "⌘I", "Ctrl+P", "", "⌘I est « Lire les informations » ; ⌘P est l'impression"],
+    ["Afficher dans le Finder", "⌘E", "Ctrl+E", ""], ["Fermer le fichier", "⌘W", "Ctrl+W", ""]],
+  "Lecture": [
+    ["Lecture ou pause", "Espace", "Espace", ""],
+    ["Reculer de 5 s", "←", "←", "-5 s"], ["Avancer de 5 s", "→", "→", "+5 s"],
+    ["Reculer de 30 s", "⇧←", "Maj+←", "-30 s"], ["Avancer de 30 s", "⇧→", "Maj+→", "+30 s"],
+    ["Reculer de 5 min", "⇧⌘←", "Ctrl+Maj+←", "-300 s"], ["Avancer de 5 min", "⇧⌘→", "Ctrl+Maj+→", "+300 s"],
+    ["Image suivante", "⌘→", "Ctrl+→", ""], ["Début", "↖", "Début", ""], ["Fin", "↘", "Fin", ""],
+    ["Chapitre suivant", "⌥→", "Alt+→", "Chap. 2/5"], ["Chapitre précédent", "⌥←", "Alt+←", "Chap. 1/5"],
+    ["Aller à un temps...", "⌘T", "Ctrl+T", ""], SEP,
+    ["Plus vite", "⇧⌘↑", "Ctrl+Maj+↑", "Vitesse 1,25x"], ["Moins vite", "⇧⌘↓", "Ctrl+Maj+↓", "Vitesse 0,75x"], ["Vitesse normale", "⇧⌘↩", "Ctrl+Maj+Entrée", "Vitesse 1x"], SEP,
+    ["Poser le repère A", "⌘B", "Ctrl+B", ""], ["Poser le repère B", "⇧⌘B", "Ctrl+Maj+B", ""],
+    ["Effacer les repères A et B", "⌥⌘B", "Ctrl+Retour arrière", "", "⌘⌫ met à la corbeille dans le Finder"],
+    ["Boucle du fichier", "⌘L", "Ctrl+L", ""], ["Action de fin suivante", "⇧⌘L", "Ctrl+Maj+L", ""], ["Choisir l'action de fin...", "⇧⌘F", "Ctrl+Maj+F", ""]],
+  "Son": [
+    ["Augmenter le volume", "↑", "↑ ou Ctrl+↑", "Volume 85 %"], ["Baisser le volume", "↓", "↓ ou Ctrl+↓", "Volume 75 %"],
+    ["Muet", "M", "M", "Muet"], SEP, ["Piste audio suivante", "⇧⌘U", "Ctrl+Maj+U", "Audio : Français (2/3)"]],
+  "Présentation": [
+    ["Plein écran", "⌃⌘F", "F11 ou Alt+Entrée", "", "F11 montre le bureau sur Mac"], ["Vue minimale", "⇧⌘V", "Ctrl+Maj+V", ""], SEP,
+    ["Liste de lecture", "⇧⌘P", "Ctrl+Maj+P", ""], ["Ordre aléatoire", "⇧⌘S", "Ctrl+Maj+S", "Ordre : Aléatoire"], SEP,
+    ["Afficher le temps restant", "⇧⌘T", "Ctrl+Maj+T", ""], ["Afficher le débit vidéo", "⇧⌘D", "Ctrl+Maj+D", "Débit : 4000 kb/s"]],
+  "Fenêtre": [
+    ["Placer dans le Dock", "⌘M", "", "", "Usage de macOS"], ["Toujours au-dessus", "⇧⌘A", "Ctrl+Maj+A", ""]],
+  "Aide": [["Raccourcis clavier", "?", "F1 ou ?", "", "F1 règle la luminosité sur Mac"]]
+};
+const HORS_MENU = [["Menu contextuel", "clic à deux doigts ou ⌃ clic", "clic droit, Menu ou Maj+F10", "", "Pas de touche Menu sur Mac ; tout est aussi dans la barre des menus"],
+  ["Quitter le plein écran, fermer un panneau", "Échap", "Échap", ""]];
+const TOUJOURS = ["Préférences...", "Ordre aléatoire", "Liste de lecture", "Toujours au-dessus"];
+const ETATS = { accueil: "Accueil", lecture: "Lecture", plein: "Plein écran", menus: "Plein écran, pointeur en haut", erreur: "Erreur" };
+const s = { etat: "lecture", theme: "dark", menu: null, osd: "+5 s", joue: true, minuteur: 0 };
+const $ = id => document.getElementById(id);
+const esc = t => t.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const video = () => ["lecture", "plein", "menus"].includes(s.etat);
+const actif = (menu, e) => video() || e[5] || menu === "Utsushi" || menu === "Aide" || e[0].startsWith("Placer") || TOUJOURS.includes(e[0]);
+
+function scene() {
+  if (s.etat === "accueil") return `<div class="stage home"><div class="panel"><h3>Aucun fichier ouvert</h3><p>Glissez un fichier vidéo ici, ou ouvrez-en un.<br>Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC).</p><button class="b p" data-a="Ouvrir un fichier...">Ouvrir un fichier</button> <button class="b" data-a="Ouvrir un dossier...">Ouvrir un dossier</button><p>Raccourci : ⌘O</p></div></div>`;
+  if (s.etat === "erreur") return `<div class="stage home"><div class="panel err"><h3>Ce fichier est abîmé</h3><p>Il est incomplet ou endommagé, Utsushi ne peut pas le lire. Essayez de le copier ou de le télécharger de nouveau.</p><button class="b p" data-a="Ouvrir un fichier...">Ouvrir un autre fichier</button> <button class="b" data-a="Fermer le fichier">Fermer</button></div></div>`;
+  return `<div class="stage"><div class="vid"></div>${s.osd ? `<div class="osd" role="status">${esc(s.osd)}</div>` : ""}</div>`;
+}
+function barre() {
+  const off = video() ? "" : "disabled", plein = s.etat === "plein" || s.etat === "menus";
+  return `<div class="bar" style="--p:${video() ? 42 : 0}%"><div class="pos">${video() ? "01:03" : "00:00"}<div></div>${video() ? "02:30" : "00:00"}</div>
+    <div class="row"><button class="b" data-a="Ouvrir un fichier...">Ouvrir</button><button class="b p" data-a="Lecture ou pause" ${off}>${s.joue && video() ? "Pause" : "Lecture"}</button>
+    <span>${video() ? (s.joue ? "Lecture en cours" : "En pause") : s.etat === "erreur" ? "Erreur" : "Aucun fichier ouvert"}</span><button class="b" data-a="Préférences...">Préférences</button><button class="b" data-a="Plein écran" ${off}>${plein ? "Quitter le plein écran" : "Plein écran"}</button></div></div>`;
+}
+function dessine() {
+  const d = $("desk"), plein = s.etat === "plein" || s.etat === "menus";
+  d.className = "desk" + (plein ? " fs" : "") + (s.etat === "menus" ? " top" : "");
+  d.innerHTML = `<div class="mb">${Object.keys(MENUS).map(m => `<button data-m="${m}" aria-expanded="${s.menu === m}">${m}</button>`).join("")}<time>21 déc. 14:30</time></div>
+    ${plein && s.etat === "plein" ? '<div class="notch"></div>' : ""}
+    <div class="win" data-t="${s.theme}"><div class="tb"><i></i><i></i><i></i><span>${video() ? "DEMO-vacances.mp4" : "Utsushi"}</span></div>${scene()}${barre()}</div>`;
+  if (s.menu) {
+    const drop = document.createElement("div"); drop.className = "drop";
+    drop.style.left = d.querySelector(`[data-m="${s.menu}"]`).offsetLeft + "px";
+    drop.innerHTML = MENUS[s.menu].map(e => e ? `<button data-a="${esc(e[0])}" ${actif(s.menu, e) ? "" : "disabled"}><span>${esc(e[0])}</span><span>${e[1]}</span></button>` : "<hr>").join("");
+    d.append(drop);
+  }
+  $("etats").innerHTML = Object.entries(ETATS).map(([k, v]) => `<button data-e="${k}" aria-pressed="${k === s.etat}">${v}</button>`).join("");
+}
+function osd(texte) {
+  clearTimeout(s.minuteur); s.osd = texte;
+  if (texte) s.minuteur = setTimeout(() => { s.osd = ""; dessine(); }, 1500);
+}
+function agit(nom) {
+  s.menu = null;
+  const plein = s.etat === "plein" || s.etat === "menus";
+  if (nom.startsWith("Ouvrir un")) { if (!video()) s.etat = "lecture"; s.joue = true; }
+  else if (nom === "Lecture ou pause") s.joue = !s.joue;
+  else if (nom === "Plein écran") s.etat = plein ? "lecture" : "plein";
+  else if (nom === "Fermer le fichier") s.etat = "accueil";
+  const e = Object.values(MENUS).flat().find(x => x && x[0] === nom);
+  osd(e && video() ? e[3] : "");
+  dessine();
+}
+document.addEventListener("click", ev => {
+  const b = ev.target.closest("button"), avant = s.menu;
+  if (b && b.dataset.e) { s.etat = b.dataset.e; s.menu = null; osd(""); }
+  else if (b && b.dataset.m) s.menu = avant === b.dataset.m ? null : b.dataset.m;
+  else if (b && b.dataset.a) return agit(b.dataset.a);
+  else if (!avant) return;
+  else s.menu = null;
+  dessine();
+});
+$("theme").addEventListener("change", ev => { s.theme = ev.target.value; dessine(); });
+document.addEventListener("keydown", ev => {
+  if (ev.target.tagName === "SELECT") return;
+  if (ev.key === "Escape") { if (s.menu) s.menu = null; else if (s.etat === "plein" || s.etat === "menus") s.etat = "lecture"; return dessine(); }
+  if (ev.key === " " && ev.target.tagName === "BUTTON") return;
+  const nom = { ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓", Home: "↖", End: "↘", Enter: "↩", " ": "Espace" }[ev.key] || ev.key.toUpperCase();
+  const touche = (ev.ctrlKey ? "⌃" : "") + (ev.altKey ? "⌥" : "") + (ev.shiftKey && nom !== "?" ? "⇧" : "") + (ev.metaKey ? "⌘" : "") + nom;
+  for (const [m, liste] of Object.entries(MENUS)) for (const e of liste) if (e && e[1] === touche && actif(m, e)) { ev.preventDefault(); return agit(e[0]); }
+});
+const toutes = [...Object.values(MENUS).flat(), ...HORS_MENU].filter(e => e && e[1]);
+$("touches").innerHTML = toutes.map(e => `<tr class="${e[4] ? "diff" : ""}"><td>${esc(e[0])}</td><td><kbd>${e[1]}</kbd></td><td>${e[2] ? `<kbd>${e[2]}</kbd>` : "-"}</td><td>${e[4] || ""}</td></tr>`).join("");
+const vues = toutes.map(e => e[1]);
+if (new Set(vues).size !== vues.length) document.body.prepend("ERREUR : raccourci en double");
+dessine();
+}
+</script>
+</body>
+</html>

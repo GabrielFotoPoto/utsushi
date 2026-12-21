@@ -30,3 +30,5 @@
 !fuzz/seeds/**/*.sup
 !fuzz/seeds/**/*.vtt
 !fuzz/seeds/**/*.ass
+!fuzz/seeds/**/*.spu
+!fuzz/seeds/**/*.idx
