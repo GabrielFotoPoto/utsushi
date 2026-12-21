@@ -9,12 +9,12 @@ pub const PGS: Target = Target { name: "pgs", seeds: pgs_seeds, check: pgs_check
 
 fn pgs_seeds() -> Vec<Vec<u8>> {
     vec![
-        include_bytes!("../../../../fuzz/seeds/pgs/01-two-epochs.sup").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/pgs/02-multi-object-crop.sup").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/pgs/03-hostile-dimensions.sup").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/pgs/04-hostile-rle.sup").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/pgs/05-invalid-palette.sup").to_vec(),
-        include_bytes!("../../../../fuzz/seeds/pgs/06-truncated.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-01-ZZ-TEST-two-epochs.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-02-ZZ-TEST-multi-object-crop.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-03-ZZ-TEST-hostile-dimensions.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-04-ZZ-TEST-hostile-rle.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-05-ZZ-TEST-invalid-palette.sup").to_vec(),
+        include_bytes!("../../../../fuzz/seeds/pgs/st5-06-ZZ-TEST-truncated.sup").to_vec(),
     ]
 }
 
