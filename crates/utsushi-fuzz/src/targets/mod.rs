@@ -137,6 +137,12 @@ fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
         vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
         // Trame vide et tronquee.
         vec![0x00, 0x00, 0x01, 0x20],
+        // Codes de debut qui se chevauchent : VO (00) partage le 00 initial du VOL (20).
+        vec![
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63,
+        ],
+        // Suite de codes de debut chevauchants sans panique.
+        vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
     ]
 }
 
@@ -169,9 +175,11 @@ pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
             {
                 return Err("VOL accepte hors bornes F.6b".to_owned());
             }
-            if utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes).is_err() {
+            let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
+            if utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix).is_err() {
                 return Err("validate_packet_vols a echoue sur son propre VOL valide".to_owned());
             }
+            let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
         }
     }
     Ok(())

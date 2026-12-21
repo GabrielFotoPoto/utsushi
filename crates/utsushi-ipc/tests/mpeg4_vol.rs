@@ -558,3 +558,34 @@ fn given_truncated_quant_matrix_when_parsed_then_exact_truncated_error() {
 
     assert_eq!(find_and_parse_vol(&out), Err(VolError::Truncated));
 }
+
+#[test]
+fn given_overlapping_start_codes_000001_00_000120_when_parsed_or_validated_then_changed_and_no_panic() {
+    // Point 1 : 00 00 01 00 (VO) chevauche 00 00 01 20 (VOL) sur le dernier 00.
+    let base_bytes = build_vol(&VolSpec::default());
+    let base = find_and_parse_vol(&base_bytes).unwrap();
+    let diff_bytes = build_vol(&VolSpec { qpel: true, ..Default::default() });
+    // Construire base + 00 00 01 00 00 01 20 <corps diff> (le 00 de VO est le 1er 00 du start code VOL).
+    let mut overlapping = base_bytes.clone();
+    overlapping.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20]);
+    overlapping.extend_from_slice(&diff_bytes[4..]);
+
+    assert_eq!(find_and_parse_vol(&overlapping), Err(VolError::Changed));
+    assert_eq!(validate_packet_vols(&base, &overlapping), Err(VolError::Changed));
+
+    // Aucune panique sur des suites de start codes chevauchants.
+    let chain = [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01];
+    assert_eq!(find_and_parse_vol(&chain), Err(VolError::NotFound));
+    assert_eq!(validate_packet_vols(&base, &chain), Ok(()));
+}
+
+#[test]
+fn given_different_vol_beyond_64kib_when_validated_then_changed_detected() {
+    // Point 2 : validate_packet_vols parcourt tout le paquet (au-dela de MAX_VOL_SCAN_BYTES = 64 Kio).
+    let base = find_and_parse_vol(&build_vol(&VolSpec::default())).unwrap();
+    let qpel_vol = build_vol(&VolSpec { qpel: true, ..Default::default() });
+
+    let mut pkt = vec![0xAA; MAX_VOL_SCAN_BYTES + 128];
+    pkt.extend_from_slice(&qpel_vol);
+    assert_eq!(validate_packet_vols(&base, &pkt), Err(VolError::Changed));
+}
