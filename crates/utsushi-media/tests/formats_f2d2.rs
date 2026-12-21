@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use commun::{WAIT, default_luid, video};
 use utsushi_ipc::packet::{
-    MAX_PACKET_QUEUE_ITEMS, PACKET_MAGIC, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message,
-    write_packet_message,
+    MAX_PACKET_QUEUE_ITEMS, PACKET_MAGIC, PACKET_PROTOCOL_VERSION, PacketKind, PacketMessage, StreamInit, VideoPacket,
+    read_packet_message, write_packet_message,
 };
 use utsushi_ipc::{
     Codec, ColorMatrix, ErrorCode, Message, PixelFormat, Role, Rotation, SeekMode, read_message, write_message,
@@ -1178,7 +1178,7 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
     }
     let handles_before = current_handle_count();
 
-    // Cas 1 : version de canal v1 != 1 (v2) -> erreur typée et arrêt propre.
+    // Cas 1 : version de canal != courante -> erreur typée et arrêt propre.
     {
         let (mut child, mut pipe_writer) = open_confined_packet_pipe(&staged, luid, None);
 
@@ -1186,7 +1186,7 @@ fn cf2d2_2_given_hostile_v1_frames_in_confined_bridge_then_rejected_with_zero_ha
         bad_ver.extend_from_slice(&8u32.to_le_bytes());
         bad_ver.push(PacketKind::Hello as u8);
         bad_ver.extend_from_slice(&PACKET_MAGIC);
-        bad_ver.extend_from_slice(&2u16.to_le_bytes());
+        bad_ver.extend_from_slice(&(PACKET_PROTOCOL_VERSION + 1).to_le_bytes());
         bad_ver.push(Role::Analyze as u8);
         pipe_writer.write_all(&bad_ver).unwrap();
         pipe_writer.flush().unwrap();
