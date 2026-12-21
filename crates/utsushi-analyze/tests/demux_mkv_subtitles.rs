@@ -154,17 +154,14 @@ fn st7_4_given_bloc_dont_la_taille_declaree_deborde_when_lue_then_blocs_valides_
 }
 
 #[test]
-fn st7_4_given_bloc_de_1_mio_sur_piste_texte_when_lue_then_arret_partiel_et_blocs_precedents_gardes() {
+fn st7_4_given_bloc_de_1_mio_sur_piste_texte_when_lue_then_limit_exceeded() {
     let huge = vec![b'x'; 1024 * 1024];
     let clusters = vec![
         cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-avant")]),
         cluster(1000, &[video_block(), simple_block(SRT, 0, &huge), simple_block(SRT, 10, b"ZZ-TEST-apres")]),
     ];
     let mut demux = open(mkv(&three_tracks(), &clusters));
-    let scan = demux.read_subtitle_blocks(SRT).unwrap();
-    assert!(scan.partial);
-    assert_eq!(scan.blocks.len(), 1);
-    assert_eq!(scan.blocks[0].data, b"ZZ-TEST-avant");
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::LimitExceeded));
 }
 
 #[test]
@@ -176,9 +173,17 @@ fn st7_4_given_bloc_de_1_mio_sur_piste_image_when_lue_then_accepte_mais_un_octet
     assert!(!scan.partial);
     assert_eq!(scan.blocks[0].data.len(), 1024 * 1024);
     let bad = vec![cluster(0, &[video_block(), simple_block(PGS, 0, &over)])];
-    let scan = open(mkv(&three_tracks(), &bad)).read_subtitle_blocks(PGS).unwrap();
-    assert!(scan.partial);
-    assert!(scan.blocks.is_empty());
+    assert_eq!(open(mkv(&three_tracks(), &bad)).read_subtitle_blocks(PGS), Err(DemuxError::LimitExceeded));
+}
+
+#[test]
+fn st7_4_given_taille_totale_texte_au_dela_de_8_mio_when_lue_then_limit_exceeded() {
+    // 129 blocs de 64 Kio chacun depassent le plafond total de 8 Mio (128 * 64 Kio).
+    let chunk = vec![b'a'; 64 * 1024];
+    let blocks: Vec<Vec<u8>> =
+        std::iter::once(video_block()).chain((0..129).map(|i| simple_block(SRT, i as i16, &chunk))).collect();
+    let mut demux = open(mkv(&three_tracks(), &[cluster(0, &blocks)]));
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::LimitExceeded));
 }
 
 #[test]
@@ -226,36 +231,37 @@ fn st7_4_given_bloc_lace_when_lue_then_bloc_ecarte_et_partiel() {
 }
 
 #[test]
-fn st7_4_given_plus_de_50_000_cues_when_lue_then_plafond_et_partiel() {
+fn st7_4_given_plus_de_50_000_cues_when_lue_then_limit_exceeded() {
     let blocks: Vec<Vec<u8>> =
         std::iter::once(video_block()).chain((0..50_001).map(|i| simple_block(SRT, (i % 1000) as i16, b"x"))).collect();
     let mut demux = open(mkv(&three_tracks(), &[cluster(0, &blocks)]));
-    let scan = demux
-        .read_subtitle_blocks_with(SRT, ScanLimits { max_elements: 10_000_000, max_duration: Duration::from_secs(60) })
-        .unwrap();
-    assert!(scan.partial);
-    assert_eq!(scan.blocks.len(), 50_000);
+    assert_eq!(
+        demux.read_subtitle_blocks_with(
+            SRT,
+            ScanLimits { max_elements: 10_000_000, max_duration: Duration::from_secs(60) },
+        ),
+        Err(DemuxError::LimitExceeded)
+    );
 }
 
 #[test]
-fn st7_4_given_plafond_d_elements_when_atteint_then_arret_partiel_sans_erreur() {
+fn st7_4_given_plafond_d_elements_when_atteint_then_limit_exceeded() {
     let blocks: Vec<Vec<u8>> =
         std::iter::once(video_block()).chain((0..100).map(|i| simple_block(SRT, i, b"x"))).collect();
     let mut demux = open(mkv(&three_tracks(), &[cluster(0, &blocks)]));
-    let scan = demux
-        .read_subtitle_blocks_with(SRT, ScanLimits { max_elements: 20, max_duration: Duration::from_secs(60) })
-        .unwrap();
-    assert!(scan.partial);
-    assert!(!scan.blocks.is_empty() && scan.blocks.len() < 100);
+    assert_eq!(
+        demux.read_subtitle_blocks_with(SRT, ScanLimits { max_elements: 20, max_duration: Duration::from_secs(60) }),
+        Err(DemuxError::LimitExceeded)
+    );
 }
 
 #[test]
-fn st7_4_given_plafond_de_temps_nul_when_lue_then_arret_partiel_sans_panique() {
+fn st7_4_given_plafond_de_temps_nul_when_lue_then_limit_exceeded() {
     let mut demux = open(mkv(&three_tracks(), &srt_clusters()));
-    let scan = demux
-        .read_subtitle_blocks_with(SRT, ScanLimits { max_elements: 1_000_000, max_duration: Duration::ZERO })
-        .unwrap();
-    assert!(scan.partial);
+    assert_eq!(
+        demux.read_subtitle_blocks_with(SRT, ScanLimits { max_elements: 1_000_000, max_duration: Duration::ZERO }),
+        Err(DemuxError::LimitExceeded)
+    );
 }
 
 /// Lecteur qui note tout accès à une plage interdite (les pièces jointes, CF2c-3).
@@ -404,7 +410,10 @@ fn st7_4_given_cas_hostiles_de_st21_when_lus_then_refus_ou_lecture_partielle_san
                 "ZZ-TEST-compresse.mkv" => {
                     assert_eq!(demux.read_subtitle_blocks(2), Err(DemuxError::UnsupportedEncoding))
                 }
-                "ZZ-TEST-bloc-1mio.mkv" | "ZZ-TEST-duree-horodatage-hostiles.mkv" => {
+                "ZZ-TEST-bloc-1mio.mkv" => {
+                    assert_eq!(demux.read_subtitle_blocks(2), Err(DemuxError::LimitExceeded), "{name}");
+                }
+                "ZZ-TEST-duree-horodatage-hostiles.mkv" => {
                     let scan = demux.read_subtitle_blocks(2).unwrap();
                     assert!(scan.partial && scan.blocks.is_empty(), "{name}");
                 }
@@ -559,6 +568,22 @@ fn st7_4_given_bloc_sans_minutage_valide_when_lu_then_sa_charge_n_est_jamais_lue
 }
 
 #[test]
+fn st7_2_given_doublon_track_number_dans_une_meme_entree_sous_titres_when_lue_then_ambigue_et_refusee() {
+    // Deux TrackNumber (2 puis 3, ou 2 puis 2) dans la meme TrackEntry de sous-titres.
+    for second in [3u64, 2u64] {
+        let entry = sub_entry(2, "S_TEXT/UTF8", ebml_uint(0xD7, second));
+        let clusters = vec![cluster(0, &[video_block(), simple_block(second, 0, b"ZZ-TEST-doublon")])];
+        let mut demux = open(mkv(&[entry], &clusters));
+        assert_eq!(demux.subtitle_tracks().len(), 1);
+        assert!(demux.subtitle_tracks()[0].ambiguous, "second={second}");
+        assert_eq!(demux.read_subtitle_blocks(second), Err(DemuxError::MalformedData), "second={second}");
+        // La lecture video du fichier reste intacte.
+        let packet = demux.next_packet().unwrap().unwrap();
+        assert_eq!(packet.data, vec![0x65, 0, 0, 0xAA]);
+    }
+}
+
+#[test]
 fn st7_4_given_debut_et_duree_valides_mais_somme_hors_bornes_when_lue_then_bloc_ecarte() {
     // 604 799 000 ms (7 jours moins une seconde) + 5 s de durée dépasse la borne du contrat.
     let clusters = vec![
@@ -569,4 +594,16 @@ fn st7_4_given_debut_et_duree_valides_mais_somme_hors_bornes_when_lue_then_bloc_
     assert!(scan.partial);
     assert_eq!(scan.blocks.len(), 1);
     assert_eq!(scan.blocks[0].data, b"ZZ-TEST-bon");
+}
+
+#[test]
+fn st7_4_given_header_strip_trop_grand_sur_sous_titres_when_lue_then_header_strip_too_large() {
+    let raw = make_header_strip_encoding(&[b'Z'; 65]);
+    let tracks = vec![sub_entry(SRT, "S_TEXT/UTF8", raw)];
+    let clusters = vec![cluster(0, &[video_block(), simple_block(SRT, 0, b"ZZ-TEST-strip")])];
+    let mut demux = open(mkv(&tracks, &clusters));
+    assert_eq!(demux.read_subtitle_blocks(SRT), Err(DemuxError::HeaderStripTooLarge));
+    // La lecture video du fichier reste intacte.
+    let packet = demux.next_packet().unwrap().unwrap();
+    assert_eq!(packet.data, vec![0x65, 0, 0, 0xAA]);
 }

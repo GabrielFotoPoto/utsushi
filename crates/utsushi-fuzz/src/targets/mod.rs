@@ -137,33 +137,50 @@ fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
         vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
         // Trame vide et tronquee.
         vec![0x00, 0x00, 0x01, 0x20],
+        // Codes de debut qui se chevauchent : VO (00) partage le 00 initial du VOL (20).
+        vec![
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63,
+        ],
+        // Suite de codes de debut chevauchants sans panique.
+        vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
     ]
 }
 
-/// Aucune panique sur VOL ni VOP ; un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b.
+/// Aucune panique sur VOL ni VOP ; invariants :
+/// - un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b (dimensions, 4:2:0, 8 bits, ni QPel ni GMC ni entrelace) ;
+/// - un paquet contenant uniquement ce VOL valide ne peut pas echouer a `validate_packet_vols` ;
+/// - une image cle (`VopHeader::is_keyframe()`) implique toujours type `I` ET `coded == true`.
 pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
-    let _ = utsushi_ipc::mpeg4::parse_vop_coding_type(bytes);
-    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes)
-        && vol.validate_supported().is_ok()
-    {
-        if vol.shape != 0
-            || vol.width == 0
-            || vol.height == 0
-            || vol.width > utsushi_ipc::limits::MAX_DIMENSION
-            || vol.height > utsushi_ipc::limits::MAX_DIMENSION
-            || !vol.width.is_multiple_of(2)
-            || !vol.height.is_multiple_of(2)
-            || vol.chroma_format_idc != 1
-            || vol.bits_per_pixel != 8
-            || vol.interlaced
-            || vol.quarter_sample
-            || vol.gmc
-            || vol.sprite_enable != 0
+    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes) {
+        if let Some(vop) = utsushi_ipc::mpeg4::parse_vop_header(&vol, bytes)
+            && vop.is_keyframe()
+            && !(vop.coding_type == utsushi_ipc::mpeg4::VopType::I && vop.coded)
         {
-            return Err("VOL accepte hors bornes F.6b".to_owned());
+            return Err("is_keyframe sans type I code".to_owned());
         }
-        // Coherence : un paquet contenant ce meme VOL ne doit pas echouer si unique et identique.
-        let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
+        if vol.validate_supported().is_ok() {
+            if vol.shape != 0
+                || vol.width == 0
+                || vol.height == 0
+                || vol.width > utsushi_ipc::limits::MAX_DIMENSION
+                || vol.height > utsushi_ipc::limits::MAX_DIMENSION
+                || !vol.width.is_multiple_of(2)
+                || !vol.height.is_multiple_of(2)
+                || vol.chroma_format_idc != 1
+                || vol.bits_per_pixel != 8
+                || vol.interlaced
+                || vol.quarter_sample
+                || vol.gmc
+                || vol.sprite_enable != 0
+            {
+                return Err("VOL accepte hors bornes F.6b".to_owned());
+            }
+            let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
+            if utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix).is_err() {
+                return Err("validate_packet_vols a echoue sur son propre VOL valide".to_owned());
+            }
+            let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
+        }
     }
     Ok(())
 }
