@@ -1,7 +1,7 @@
 //! Choix du format de sous-titres par le **contenu** (jamais par l'extension, menace 1) et branchement des analyseurs
-//! disponibles (lot ST.9) : SRT, WebVTT, ASS/SSA et PGS (`.sup`) pour un fichier externe ; SRT, WebVTT, ASS, tx3g et PGS
-//! pour les blocs d'une piste de conteneur (le lecteur de blocs est ST.7 pour MKV, ST.8 pour MP4 : ici une
-//! [`TrackData`] déjà lue).
+//! disponibles (lots ST.9 et ST.14) : SRT, WebVTT, ASS/SSA et PGS (`.sup`) pour un fichier externe ; SRT, WebVTT, ASS,
+//! tx3g, PGS et VobSub pour les blocs d'une piste de conteneur (le lecteur de blocs est ST.7 pour MKV, ST.8 pour MP4 :
+//! ici une [`TrackData`] déjà lue).
 //!
 //! Aucune erreur ne porte d'extrait du fichier : un `ErrorCode` seulement.
 
@@ -14,6 +14,7 @@ use super::pgs::{MAX_PGS_STREAM_BYTES, PgsDecoder, PgsError, parse_pgs_sup};
 use super::srt::{SrtError, parse_srt};
 use super::text::{MAX_TAGS_PER_FILE, MAX_TEXT_BYTES, decode_text};
 use super::tx3g;
+use super::vobsub::{MAX_SUB_BYTES, VobSubDecoder, VobSubError};
 use super::webvtt::{WebVttError, parse_webvtt};
 
 /// Octets du début du fichier examinés pour reconnaître le format.
@@ -144,6 +145,13 @@ fn pgs_code(error: &PgsError) -> ErrorCode {
     }
 }
 
+fn vobsub_code(error: &VobSubError) -> ErrorCode {
+    match error {
+        VobSubError::IdxTooLarge | VobSubError::SubTooLarge | VobSubError::SpuTooLarge => ErrorCode::LimitExceeded,
+        VobSubError::InvalidIdx => ErrorCode::CorruptMedia,
+    }
+}
+
 // ---- Pistes de conteneur ---------------------------------------------------------------------------------------
 
 /// Un bloc (MKV) ou un échantillon (MP4) d'une piste de sous-titres, tel que le lecteur de conteneur le rend : le
@@ -206,6 +214,16 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
             let mut decoder = PgsDecoder::new();
             for block in &track.blocks {
                 decoder.push_mkv_block(block.start_ms, &block.data).map_err(|e| pgs_code(&e))?;
+            }
+            Ok(TrackCues::Images(decoder.finish()))
+        }
+        Codec::VobSub => {
+            if total > MAX_SUB_BYTES {
+                return Err(ErrorCode::LimitExceeded);
+            }
+            let mut decoder = VobSubDecoder::from_codec_private(&track.codec_private).map_err(|e| vobsub_code(&e))?;
+            for block in &track.blocks {
+                decoder.push_mkv_block(block.start_ms, &block.data).map_err(|e| vobsub_code(&e))?;
             }
             Ok(TrackCues::Images(decoder.finish()))
         }

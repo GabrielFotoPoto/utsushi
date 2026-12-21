@@ -5,8 +5,8 @@
 use utsushi_analyze::subtitles::image::{Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::pgs::{
     MAX_EPOCH_OBJECTS, MAX_EPOCH_PALETTES, MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_LIVE_INDEXED_BYTES,
-    MAX_PGS_BLOCK_BYTES, MAX_PGS_STREAM_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS, SEG_WDS,
-    parse_pgs_sup, ycbcr_to_rgba_premultiplied,
+    MAX_PGS_BLOCK_BYTES, MAX_PGS_STREAM_BYTES, MAX_TOTAL_EMITTED_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS,
+    SEG_PCS, SEG_PDS, SEG_WDS, parse_pgs_sup, ycbcr_to_rgba_premultiplied,
 };
 
 /// Empaquete un segment au format `.sup` (`"PG"` + PTS 90 kHz + DTS 0 + type + len + payload).
@@ -962,4 +962,98 @@ fn given_plus_de_max_epoch_palettes_then_rejet_atomique_sans_muter_l_epoque() {
     let cues = dec.finish();
     assert_eq!(cues.len(), 1);
     assert_eq!((cues[0].start_ms, cues[0].end_ms), (6_000, 7_000));
+}
+
+// =================================================================================================
+// Lot ST.14 : plafond cumule global 64 Mio (MAX_TOTAL_EMITTED_BYTES) et is_partially_read()
+// =================================================================================================
+
+#[test]
+fn given_flux_pgs_sain_when_decode_then_is_partially_read_faux_et_total_emitted_positif() {
+    let mut dec = PgsDecoder::new();
+    let rle = encode_rle_solid(4, 2, 1);
+    let mut show = Vec::new();
+    show.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 1, 0x80, 0, &[PcsObj { object_id: 0, window_id: 0, x: 10, y: 10, crop: None }]),
+    ));
+    show.extend_from_slice(&mkv_segment(SEG_WDS, &build_wds(&[(0, 10, 10, 4, 2)])));
+    show.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)])));
+    show.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, 4, 2, &rle)));
+    show.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000, &show).expect("bloc valide");
+
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 2, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(2_500, &clear).expect("clear valide");
+
+    assert!(!dec.is_partially_read(), "flux sain ne doit pas etre marque partiellement lu");
+    assert!(dec.total_emitted_bytes() > 0, "les octets emis doivent etre comptes apres fermeture de cue");
+    assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
+    let debug = format!("{dec:?}");
+    assert!(debug.contains("total_emitted_bytes"), "Debug doit exposer total_emitted_bytes : {debug}");
+
+    let drained = dec.drain_cues();
+    assert_eq!(drained.len(), 1);
+    // drain_cues() ne remet jamais total_emitted_bytes a zero.
+    assert!(dec.total_emitted_bytes() > 0);
+}
+
+#[test]
+fn given_flux_pgs_depassant_64_mio_cumules_malgre_drain_cues_then_ecarte_avant_allocation_et_partiellement_lu() {
+    let mut dec = PgsDecoder::new();
+    // Objet 2000x1000 (2 000 000 pixels ~= 1,91 Mio) : 40 cues = ~76 Mio > 64 Mio.
+    let w = 2_000u16;
+    let h = 1_000u16;
+    let rle = encode_rle_solid(w, h, 1);
+    let mut show = Vec::new();
+    show.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(2_000, 1_080, 1, 0x80, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    show.extend_from_slice(&mkv_segment(SEG_WDS, &build_wds(&[(0, 0, 0, w, h)])));
+    show.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)])));
+    show.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, w, h, &rle)));
+    show.extend_from_slice(&mkv_segment(SEG_END, &[]));
+
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(2_000, 1_080, 2, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+
+    let mut total_drained_bytes = 0usize;
+    let mut total_drained_cues = 0usize;
+    for i in 0..40u64 {
+        let start = i * 2_000 + 1_000;
+        dec.push_mkv_block(start, &show).expect("bloc valide");
+        dec.push_mkv_block(start + 1_000, &clear).expect("clear valide");
+        for cue in dec.drain_cues() {
+            total_drained_cues += 1;
+            for img in &cue.images {
+                total_drained_bytes += img.pixels.len() + img.palette.len() * 4;
+            }
+        }
+        assert!(
+            dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES,
+            "total_emitted_bytes ne doit jamais depasser 64 Mio (iteration {i})"
+        );
+    }
+
+    // Chaque cue emise fait 2000*1000 pixels (index 1) + palette compactee de 2 entrees (2 * 4 = 8 octets)
+    // = 2 000 008 octets. En phase 1, PgsDecoder projette 2 000 000 + 256 * 4 = 2 001 024 octets avant compactage :
+    // 33 cues sont emises (32 * 2 000 008 + 2 001 024 = 66 001 280 <= 64 Mio ; la 34e projetterait 68 001 288 > 64 Mio)
+    // et 40 - 33 = 7 display sets sont ecartes pour budget.
+    let bytes_per_cue = usize::from(w) * usize::from(h) + 2 * 4;
+    let expected_cues = 33usize;
+
+    assert!(dec.is_partially_read(), "depassement de 64 Mio cumules doit marquer la piste partiellement lue");
+    assert_eq!(
+        dec.budget_discarded_display_sets(),
+        (40 - expected_cues) as u64,
+        "exactement 7 display sets excedentaires doivent etre ecartes pour budget"
+    );
+    assert_eq!(total_drained_cues, expected_cues, "exactement 33 cues doivent etre emises sous le plafond de 64 Mio");
+    assert_eq!(total_drained_bytes, expected_cues * bytes_per_cue);
+    assert_eq!(dec.total_emitted_bytes(), expected_cues * bytes_per_cue);
+    assert!(dec.total_emitted_bytes() <= MAX_TOTAL_EMITTED_BYTES);
 }
