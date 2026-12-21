@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
-- Reprise bornee sur trame MP3 abimee dans un AVI (`crates/utsushi-audio/src/{avi,decode}.rs`) : une trame MP3 a en-tete valide mais contenu illisible (echec de decodage Symphonia) est remplacee par un silence de meme duree (`samples_per_frame` echantillons a 0.0 par canal) afin de preserver les horodatages ; un en-tete de trame abime declenche une resynchronisation bornee (`MAX_RESYNC_BYTES = 64 Kio`, O(n) sans retour arriere) sur la prochaine paire d'en-tetes valides de memes caracteristiques (version MPEG, couche Layer III, frequence, canaux) avec silence de duree equivalente ; au-dela de `MAX_CONSECUTIVE_CORRUPT_FRAMES = 8` / `MAX_CORRUPT_FRAMES = 32` ou `MAX_RESYNC_BYTES`, ou en cas de changement reel de frequence/canaux, le flux echoue en `CorruptMedia` exact. Tests : `crates/utsushi-audio/tests/avi_mp3.rs`.
+- Reprise bornee sur trame MP3 abimee dans un AVI (`crates/utsushi-audio/src/{avi,decode}.rs`) : une trame MP3 a en-tete valide mais contenu illisible (echec de decodage Symphonia) est remplacee par un silence de meme duree (`samples_per_frame` echantillons a 0.0 par canal) afin de preserver les horodatages ; un en-tete de trame abime declenche une resynchronisation bornee (`MAX_RESYNC_BYTES = 64 Kio`, O(n) sans relecture) sur la prochaine paire d'en-tetes valides de memes caracteristiques (version MPEG, couche Layer III, frequence, canaux) avec silence de duree equivalente ; au-dela de `MAX_CONSECUTIVE_CORRUPT_FRAMES = 8` / `MAX_CONSECUTIVE_DECODE_ERRORS = 8` ou `MAX_RESYNC_BYTES`, ou en cas de changement reel de frequence/canaux, le flux echoue en `CorruptMedia` exact. Tests : `crates/utsushi-audio/tests/avi_mp3.rs`.
 
 ### Ajouté
 

@@ -1679,39 +1679,6 @@ fn fix_mp3_exceeding_corrupt_frame_or_resync_limits_returns_corrupt_media() {
     }
     assert_eq!(err, Some(ErrorCode::CorruptMedia), "rafale de trames abimees -> CorruptMedia");
 
-    // 3a-bis. Trop de trames abimees non consecutives (> MAX_CORRUPT_FRAMES = 32) -> CorruptMedia
-    let mut scattered = Vec::new();
-    for _ in 0..35 {
-        scattered.push(ok.clone());
-        scattered.push(bad_payload.clone());
-    }
-    scattered.push(ok.clone());
-    let avi_scattered = build_avi_with_mp3(&AviAudioSpec {
-        format_tag: 0x0055,
-        channels: 2,
-        sample_rate: 48_000,
-        avg_bytes_per_sec: 16_000,
-        block_align: 1152,
-        scale: 1152,
-        rate: 48_000,
-        sample_size: 0,
-        chunks: &scattered,
-        with_idx1: true,
-    });
-    let mut s_scat = AudioDecoderSession::open_bytes(avi_scattered, Some("avi")).expect("ouverture avant dispersees");
-    let mut err_scat = None;
-    loop {
-        match s_scat.next_block(&mut buf) {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(e) => {
-                err_scat = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(err_scat, Some(ErrorCode::CorruptMedia), "cumul > MAX_CORRUPT_FRAMES -> CorruptMedia");
-
     // 3b. Aucun en-tete valide dans MAX_RESYNC_BYTES (70 Kio de bruit entre deux trames valides) -> CorruptMedia
     let mut too_far = vec![ok.clone(), ok.clone(), vec![0x55; 70 * 1024], ok.clone(), ok];
     let avi_far = build_avi_with_mp3(&AviAudioSpec {
@@ -1787,5 +1754,99 @@ fn fix_mp3_hostile_fake_headers_linear_time_and_bounded_memory() {
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "resync hostile doit rester lineaire et rapide (ecoule={elapsed:?})"
+    );
+}
+
+/// Retrait cumul 32 : GIVEN un flux long contenant 200 trames abimees isolees (100 en-tetes abimes +
+/// 100 contenus illisibles, chacune suivie de 2 trames valides) WHEN on le lit jusqu'au bout
+/// THEN aucune erreur `CorruptMedia`, decalage final mesure < 1 trame (0 echantillon), et le nombre total
+/// d'octets lus sur la source reste borne par la taille du flux (0 relecture quadratique).
+#[test]
+fn fix_mp3_200_isolated_damaged_frames_play_to_end_linear_io_and_drift_under_one_frame() {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use symphonia::core::formats::FormatReader;
+    use symphonia::core::io::MediaSource;
+    use utsushi_audio::avi::AviAudioReader;
+
+    struct ByteCountingSource {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: Arc<AtomicU64>,
+    }
+    impl Read for ByteCountingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for ByteCountingSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl MediaSource for ByteCountingSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    let ok = make_mp3_frame_48k_stereo(9);
+    let mut bad_payload = ok.clone();
+    corrupt_mp3_payload_keep_header(&mut bad_payload);
+    let mut bad_hdr = ok.clone();
+    bad_hdr[0] = 0x00;
+    bad_hdr[1] = 0xAA;
+
+    // 2 trames valides initiales + 200 trames abimees isolees (chacune suivie de 2 trames valides) = 602 trames.
+    let mut chunks = Vec::with_capacity(602);
+    chunks.push(ok.clone());
+    chunks.push(ok.clone());
+    for i in 0..200 {
+        if i % 2 == 0 {
+            chunks.push(bad_hdr.clone());
+        } else {
+            chunks.push(bad_payload.clone());
+        }
+        chunks.push(ok.clone());
+        chunks.push(ok.clone());
+    }
+    let expected_total_frames = (chunks.len() as u64) * 1152;
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+    let avi_len = avi.len() as u64;
+
+    // 1. Lecture complete via AudioDecoderSession : va jusqu'au bout sans CorruptMedia et decalage < 1 trame.
+    let mut session = AudioDecoderSession::open_bytes(avi.clone(), Some("avi")).expect("ouverture 200 trames abimees");
+    let (total_frames, pts_list, _) = drain_all(&mut session);
+    let drift = total_frames.abs_diff(expected_total_frames);
+    assert!(drift < 1152, "decalage final doit etre < 1 trame (mesure={drift})");
+    assert_eq!(drift, 0, "decalage final attendu = 0 echantillon");
+    assert!(pts_list.windows(2).all(|w| w[1] > w[0]), "PTS strictement croissants");
+
+    // 2. Mesure exacte des octets lus sur la source : aucune relecture quadratique (<= taille du fichier + 1 chunk initial).
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let src = ByteCountingSource { inner: Cursor::new(avi), bytes_read: Arc::clone(&bytes_read) };
+    let mut reader = AviAudioReader::open(Box::new(src), None).expect("ouverture AviAudioReader");
+    while reader.next_packet().expect("lecture paquet").is_some() {}
+    let total_bytes_read = bytes_read.load(Ordering::Relaxed);
+    assert!(
+        total_bytes_read <= avi_len + 4096,
+        "aucune relecture quadratique : total_bytes_read={total_bytes_read} > avi_len+4096 ({})",
+        avi_len + 4096
     );
 }

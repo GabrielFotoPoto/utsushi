@@ -50,8 +50,6 @@ const MAX_MOVI_CHUNKS: u32 = 2_000_000;
 const MAX_RESYNC_BYTES: usize = 64 * 1024;
 /// Nombre maximal d'octets ignores consecutivement lors d'une recherche de syncword MP3 initiale.
 const MAX_SYNC_SKIP_BYTES: usize = 64 * 1024;
-/// Nombre maximal de trames MP3 abimees (resynchronisations ou echecs de decodage) tolerees sur un flux.
-pub(crate) const MAX_CORRUPT_FRAMES: u32 = 32;
 /// Nombre maximal de trames MP3 abimees consecutives avant refus en `CorruptMedia`.
 pub(crate) const MAX_CONSECUTIVE_CORRUPT_FRAMES: u32 = 8;
 /// Taille maximale d'un paquet de silence synthetique (en echantillons par canal, borne la file `pending`).
@@ -148,7 +146,6 @@ pub struct AviAudioReader {
     stream_locked: bool,
     frames_read: u64,
     total_frame_bytes: u64,
-    corrupt_frames: u32,
     consecutive_corrupt_frames: u32,
     pending_silence_samples: u64,
     /// Index du prochain chunk a lire (ou en cours de lecture partielle).
@@ -352,7 +349,6 @@ impl AviAudioReader {
             stream_locked: false,
             frames_read: 0,
             total_frame_bytes: 0,
-            corrupt_frames: 0,
             consecutive_corrupt_frames: 0,
             pending_silence_samples: 0,
             chunk_idx: 0,
@@ -421,7 +417,6 @@ impl AviAudioReader {
         self.current_sample = 0;
         self.frames_read = 0;
         self.total_frame_bytes = 0;
-        self.corrupt_frames = 0;
         self.consecutive_corrupt_frames = 0;
         self.pending_silence_samples = 0;
         self.buf_chunks.clear();
@@ -437,7 +432,6 @@ impl AviAudioReader {
         self.current_sample = pos.sample_ts;
         self.frames_read = if pos.sample_ts > 0 { 1 } else { 0 };
         self.total_frame_bytes = 0;
-        self.corrupt_frames = 0;
         self.consecutive_corrupt_frames = 0;
         self.pending_silence_samples = 0;
         self.buf_chunks.clear();
@@ -519,12 +513,9 @@ impl AviAudioReader {
             if let Some(info2) = parse_mp3_header(hdr2)
                 && self.matches_stream(info2)
             {
-                self.corrupt_frames = self.corrupt_frames.saturating_add(1);
                 self.consecutive_corrupt_frames = self.consecutive_corrupt_frames.saturating_add(1);
-                if self.corrupt_frames > MAX_CORRUPT_FRAMES
-                    || self.consecutive_corrupt_frames > MAX_CONSECUTIVE_CORRUPT_FRAMES
-                {
-                    return Err(SymphoniaError::DecodeError("avi mp3 trop de trames abimees"));
+                if self.consecutive_corrupt_frames > MAX_CONSECUTIVE_CORRUPT_FRAMES {
+                    return Err(SymphoniaError::DecodeError("avi mp3 trop de trames abimees consecutives"));
                 }
                 let lost = self.estimate_lost_samples(skipped, self.current_chunk_pos());
                 return Ok(lost);

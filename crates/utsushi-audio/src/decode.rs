@@ -78,9 +78,8 @@ pub struct AudioDecoderSession {
     /// Index AVI audio deja calcule lors de la premiere ouverture (evite tout re-parcours `idx1`/`movi`
     /// lors de `reopen_demuxer` ou `select_track`).
     avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
-    /// Erreurs de decodage consecutives et cumulees sur le flux courant (reprise bornee MP3 AVI).
+    /// Erreurs de decodage consecutives sur le flux courant (reprise bornee MP3 AVI).
     consecutive_decode_errors: u32,
-    total_decode_errors: u32,
 }
 
 /// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
@@ -188,7 +187,6 @@ impl AudioDecoderSession {
             reopen,
             avi_index,
             consecutive_decode_errors: 0,
-            total_decode_errors: 0,
         };
 
         if start_us > 0 {
@@ -330,7 +328,6 @@ impl AudioDecoderSession {
         self.eof = out_of_range;
         self.priming_remaining = frames_a_jeter;
         self.consecutive_decode_errors = 0;
-        self.total_decode_errors = 0;
         Ok(())
     }
 
@@ -426,11 +423,7 @@ impl AudioDecoderSession {
                             }
                             Err(SymphoniaError::DecodeError(_)) => {
                                 self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
-                                self.total_decode_errors = self.total_decode_errors.saturating_add(1);
-                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS
-                                    || (self.avi_index.is_some()
-                                        && self.total_decode_errors > crate::avi::MAX_CORRUPT_FRAMES)
-                                {
+                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 // Reprise bornee MP3 dans AVI : une trame a en-tete valide mais contenu illisible
