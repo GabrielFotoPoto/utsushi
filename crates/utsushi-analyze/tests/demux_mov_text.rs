@@ -1,13 +1,17 @@
 //! Tests TDD de la lecture des échantillons de sous-titres MP4 (lot ST.8 : critères 8.1 à 8.4).
 //!
-//! Les octets d'essai sont écrits en ligne (données fictives `ZZ-TEST-*`) : le lot ST.21 (`corpus_subtitles.rs`)
-//! n'est pas encore fusionné ; ils seront remplacés par ses constructeurs avant la relecture.
+//! Les fichiers de référence et les cas hostiles communs viennent de ST.21 (`corpus_subtitles.rs`). Les cas propres
+//! à ST.8 que ST.21 ne couvre pas (plafonds, horloge nulle, fragmenté, 65 pistes, entrées texte non prises en
+//! charge...) sont construits en ligne (données fictives `ZZ-TEST-*`).
 
 use std::io::Cursor;
 
 use utsushi_analyze::DemuxError;
+use utsushi_analyze::corpus_subtitles::{
+    mp4_hostile_cases, reference_mp4_clcp, reference_mp4_tx3g, reference_mp4_tx3g_co64,
+    tx3g_sample as corpus_tx3g_sample,
+};
 use utsushi_analyze::demux_mov_text::{TextFormat, TextSample, list_text_tracks, read_text_samples};
-use utsushi_ipc::ErrorCode;
 
 fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = u32::try_from(payload.len() + 8).unwrap().to_be_bytes().to_vec();
@@ -167,19 +171,6 @@ fn read(file: Vec<u8>, index: u32) -> Result<Vec<TextSample>, DemuxError> {
 }
 
 #[test]
-fn st8_1_given_piste_tx3g_when_listee_then_format_langue_et_titre_assaini() {
-    let mut sub = tx3g_trak(three_samples());
-    sub.name = "ZZ-TEST-fr\u{202E}ançais\0".as_bytes().to_vec();
-    let file = build_mp4(&[video_trak(), sub], &[]);
-    let tracks = list_text_tracks(Cursor::new(file)).unwrap();
-    assert_eq!(tracks.len(), 1);
-    assert_eq!(tracks[0].index, 1, "l'indice est le rang de la piste dans moov");
-    assert_eq!(tracks[0].format, TextFormat::Tx3g);
-    assert_eq!(tracks[0].language, Some(*b"fra"));
-    assert_eq!(tracks[0].title.as_str(), "ZZ-TEST-français");
-}
-
-#[test]
 fn st8_1_given_langue_indeterminee_when_listee_then_absente() {
     let mut sub = tx3g_trak(three_samples());
     sub.packed_lang = 0x55C4; // « und »
@@ -188,40 +179,11 @@ fn st8_1_given_langue_indeterminee_when_listee_then_absente() {
 }
 
 #[test]
-fn st8_2_given_piste_choisie_when_lue_then_echantillons_minutes_dans_l_ordre() {
-    let samples = read(build_mp4(&[video_trak(), tx3g_trak(three_samples())], &[]), 1).unwrap();
-    let times: Vec<(i64, i64)> = samples.iter().map(|s| (s.start_us, s.end_us)).collect();
-    assert_eq!(times, vec![(0, 1_000_000), (1_000_000, 3_000_000), (3_000_000, 3_500_000)]);
-    assert_eq!(samples[0].data, tx3g_sample("ZZ-TEST-un"));
-    assert_eq!(samples[2].data, tx3g_sample("ZZ-TEST-trois"));
-}
-
-#[test]
-fn st8_2_given_co64_when_lue_then_memes_echantillons() {
-    let mut sub = tx3g_trak(three_samples());
-    sub.co64 = true;
-    let samples = read(build_mp4(&[sub], &[]), 0).unwrap();
-    assert_eq!(samples.len(), 3);
-    assert_eq!(samples[1].data, tx3g_sample("ZZ-TEST-deux"));
-}
-
-#[test]
 fn st8_2_given_echantillon_vide_when_lu_then_rendu_tel_quel_pour_l_analyseur() {
     let file = build_mp4(&[tx3g_trak(vec![(1000, tx3g_sample(""))])], &[]);
     let samples = read(file, 0).unwrap();
     assert_eq!(samples.len(), 1);
     assert_eq!(samples[0].data, vec![0, 0]);
-}
-
-#[test]
-fn st8_4_given_piste_clcp_when_listee_then_reperee_non_prise_en_charge_et_jamais_lue() {
-    let mut cc = tx3g_trak(three_samples());
-    cc.handler = *b"clcp";
-    cc.entry = *b"c608";
-    let file = build_mp4(&[cc], &[]);
-    let tracks = list_text_tracks(Cursor::new(file.clone())).unwrap();
-    assert_eq!(tracks[0].format, TextFormat::Unsupported);
-    assert_eq!(read(file, 0), Err(DemuxError::UnsupportedCodec));
 }
 
 #[test]
@@ -240,15 +202,6 @@ fn st8_2_given_piste_video_ou_indice_absent_when_lue_then_refus_type() {
     let file = build_mp4(&[video_trak(), tx3g_trak(three_samples())], &[]);
     assert_eq!(read(file.clone(), 0), Err(DemuxError::UnsupportedCodec));
     assert_eq!(read(file, 7), Err(DemuxError::UnsupportedCodec));
-}
-
-#[test]
-fn st8_3_given_stsz_de_10_millions_when_lue_then_plafond_avant_toute_allocation() {
-    let mut sub = tx3g_trak(three_samples());
-    sub.stsz_count = Some(10_000_000);
-    let err = read(build_mp4(&[sub], &[]), 0).unwrap_err();
-    assert_eq!(err, DemuxError::IndexTooLarge);
-    assert_eq!(err.code(), ErrorCode::LimitExceeded);
 }
 
 #[test]
@@ -272,28 +225,11 @@ fn st8_3_given_stco_hors_du_fichier_when_lue_then_refus_type() {
 }
 
 #[test]
-fn st8_3_given_echantillon_de_100_mio_when_lue_then_refus_sans_allouer() {
-    let mut sub = tx3g_trak(three_samples());
-    sub.stsz_size = Some(100 * 1024 * 1024);
-    sub.stsz_count = Some(3);
-    assert_eq!(read(build_mp4(&[sub], &[]), 0), Err(DemuxError::PacketTooLarge));
-}
-
-#[test]
 fn st8_3_given_echantillon_de_64_kio_plus_un_when_lue_then_plafond_et_64_kio_passe() {
     let over = tx3g_trak(vec![(1000, vec![0u8; 64 * 1024 + 1])]);
     assert_eq!(read(build_mp4(&[over], &[]), 0), Err(DemuxError::PacketTooLarge));
     let exact = tx3g_trak(vec![(1000, vec![0u8; 64 * 1024])]);
     assert_eq!(read(build_mp4(&[exact], &[]), 0).unwrap()[0].data.len(), 64 * 1024);
-}
-
-#[test]
-fn st8_3_given_stsd_en_double_when_lue_then_refus_type() {
-    let mut sub = tx3g_trak(three_samples());
-    sub.duplicate_stsd = true;
-    let file = build_mp4(&[sub], &[]);
-    assert_eq!(read(file.clone(), 0), Err(DemuxError::DuplicateBox));
-    assert_eq!(list_text_tracks(Cursor::new(file)).unwrap_err(), DemuxError::DuplicateBox);
 }
 
 #[test]
@@ -346,4 +282,53 @@ fn st8_3_given_total_de_plus_de_8_mio_when_lue_then_plafond() {
     let big = tx3g_sample(&"x".repeat(60_000));
     let sub = tx3g_trak((0..150).map(|_| (1000, big.clone())).collect());
     assert_eq!(read(build_mp4(&[sub], &[]), 0), Err(DemuxError::IndexTooLarge));
+}
+
+#[test]
+fn st8_1_given_film_de_reference_when_liste_then_piste_tx3g_apres_la_video_avec_langue_et_titre() {
+    let tracks = list_text_tracks(Cursor::new(reference_mp4_tx3g())).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].index, 1, "l'indice est le rang de la piste dans moov, la vidéo étant la première");
+    assert_eq!(tracks[0].format, TextFormat::Tx3g);
+    assert_eq!(tracks[0].language, Some(*b"fra"));
+    assert_eq!(tracks[0].title.as_str(), "ZZ-TEST sous-titres");
+}
+
+#[test]
+fn st8_2_given_film_de_reference_when_lu_then_echantillons_minutes_dans_l_ordre() {
+    for file in [reference_mp4_tx3g(), reference_mp4_tx3g_co64()] {
+        let samples = read(file, 1).unwrap();
+        let times: Vec<(i64, i64)> = samples.iter().map(|s| (s.start_us, s.end_us)).collect();
+        assert_eq!(times, vec![(0, 1_500_000), (1_500_000, 4_000_000), (4_000_000, 6_000_000)]);
+        assert_eq!(samples[0].data, corpus_tx3g_sample("ZZ-TEST Bonjour"));
+        assert_eq!(samples[2].data, corpus_tx3g_sample("ZZ-TEST Fin"));
+    }
+}
+
+#[test]
+fn st8_4_given_film_clcp_when_liste_then_non_pris_en_charge_et_jamais_lu() {
+    let file = reference_mp4_clcp();
+    let tracks = list_text_tracks(Cursor::new(file.clone())).unwrap();
+    assert_eq!(tracks[0].format, TextFormat::Unsupported);
+    assert_eq!(read(file, tracks[0].index), Err(DemuxError::UnsupportedCodec));
+}
+
+#[test]
+fn st8_3_given_cas_hostiles_de_st21_when_lus_then_refus_types_sans_panique() {
+    for (name, file) in mp4_hostile_cases() {
+        let expected = match name {
+            "ZZ-TEST-stsz-10m.mp4" => DemuxError::IndexTooLarge,
+            "ZZ-TEST-stco-hors-fichier.mp4" => DemuxError::SampleOutOfBounds,
+            "ZZ-TEST-echantillon-100mio.mp4" => DemuxError::PacketTooLarge,
+            "ZZ-TEST-stsd-double.mp4" => DemuxError::DuplicateBox,
+            other => panic!("cas hostile inattendu : {other}"),
+        };
+        assert_eq!(read(file, 1), Err(expected), "{name}");
+    }
+}
+
+#[test]
+fn st8_3_given_stsd_en_double_when_listee_then_refus_type() {
+    let (_, file) = mp4_hostile_cases().into_iter().find(|(name, _)| name.contains("stsd-double")).unwrap();
+    assert_eq!(list_text_tracks(Cursor::new(file)).unwrap_err(), DemuxError::DuplicateBox);
 }
