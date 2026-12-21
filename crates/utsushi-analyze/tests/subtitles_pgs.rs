@@ -4,8 +4,9 @@
 
 use utsushi_analyze::subtitles::image::{Rgba, SubtitleRect};
 use utsushi_analyze::subtitles::pgs::{
-    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PGS_BLOCK_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS,
-    SEG_WDS, parse_pgs_sup, ycbcr_to_rgba_premultiplied,
+    MAX_EPOCH_OBJECTS, MAX_EPOCH_PALETTES, MAX_IMAGE_CUES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_LIVE_INDEXED_BYTES,
+    MAX_PGS_BLOCK_BYTES, MAX_PGS_STREAM_BYTES, PgsDecoder, PgsError, SEG_END, SEG_ODS, SEG_PCS, SEG_PDS, SEG_WDS,
+    parse_pgs_sup, ycbcr_to_rgba_premultiplied,
 };
 
 /// Empaquete un segment au format `.sup` (`"PG"` + PTS 90 kHz + DTS 0 + type + len + payload).
@@ -642,4 +643,277 @@ fn given_entete_sup_invalide_ou_tronque_then_erreur_typee_sans_fuite() {
     assert_eq!(parse_pgs_sup(b""), Ok(Vec::new()));
     let msg = PgsError::InvalidHeader.to_string();
     assert!(!msg.contains("NOT_A_PG_STREAM"));
+}
+
+// --- Budget memoire 32 Mio, ODS sans pre-reservation, atomicite et plafonds ----------------------
+
+#[test]
+fn given_ods_11_octets_annoncant_1_mio_sans_donnees_then_ecarte_sans_reservation_ni_panique() {
+    let mut dec = PgsDecoder::new();
+    // ODS premier fragment de 11 octets annoncant data_len = MAX_PGS_BLOCK_BYTES (1 Mio) avec 0 octet RLE.
+    let mut fake_ods = Vec::with_capacity(11);
+    fake_ods.extend_from_slice(&0u16.to_be_bytes());
+    fake_ods.push(0); // version
+    fake_ods.push(0x80); // first (pas last)
+    let len = MAX_PGS_BLOCK_BYTES;
+    fake_ods.push(((len >> 16) & 0xFF) as u8);
+    fake_ods.push(((len >> 8) & 0xFF) as u8);
+    fake_ods.push((len & 0xFF) as u8);
+    fake_ods.extend_from_slice(&2u16.to_be_bytes());
+    fake_ods.extend_from_slice(&2u16.to_be_bytes());
+    assert_eq!(fake_ods.len(), 11);
+
+    // Un second ODS dans le meme display set annoncant aussi 1 Mio doit faire depasser la somme 1 Mio.
+    let mut fake_ods_2 = fake_ods.clone();
+    fake_ods_2[1] = 1; // object_id = 1
+
+    let mut block = Vec::new();
+    block.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 1, 0x80, 0, &[])));
+    block.extend_from_slice(&mkv_segment(SEG_ODS, &fake_ods));
+    block.extend_from_slice(&mkv_segment(SEG_ODS, &fake_ods_2));
+    block.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000, &block).expect("ne panique pas");
+
+    assert_eq!(dec.discarded_display_sets(), 1);
+    assert_eq!(dec.live_indexed_bytes(), 0);
+    assert!(dec.finish().is_empty());
+}
+
+#[test]
+fn given_beaucoup_d_objets_4_mpx_when_decodes_then_plafonne_a_32_mio_vivants() {
+    // Chaque objet fait 2000 x 2000 = 4_000_000 octets (4 Mpx).
+    // 8 objets = 32_000_000 octets <= 32 Mio (33_554_432) ; le 9e (36_000_000) doit etre ecarte.
+    let rle_4mpx = encode_rle_solid(2000, 2000, 1);
+    assert!(rle_4mpx.len() < 32_000, "RLE d'un rectangle uniforme tres compact");
+
+    let mut dec = PgsDecoder::new();
+    for obj_id in 0u16..12 {
+        let state = if obj_id == 0 { 0x80 } else { 0x00 };
+        let mut block = Vec::new();
+        block.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(2000, 2000, obj_id + 1, state, 0, &[])));
+        if obj_id == 0 {
+            block.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(1, 235, 128, 128, 255)])));
+        }
+        block.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(obj_id, 0, 2000, 2000, &rle_4mpx)));
+        block.extend_from_slice(&mkv_segment(SEG_END, &[]));
+        dec.push_mkv_block(u64::from(obj_id + 1) * 1_000, &block).expect("ne panique pas");
+        assert!(
+            dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES,
+            "budget 32 Mio depasse a obj_id={obj_id} : {}",
+            dec.live_indexed_bytes()
+        );
+    }
+
+    assert_eq!(dec.live_indexed_bytes(), 8 * 4_000_000);
+    assert_eq!(dec.budget_discarded_display_sets(), 4);
+    assert_eq!(dec.discarded_display_sets(), 4);
+}
+
+#[test]
+fn given_beaucoup_de_cues_4_mpx_when_rendues_then_plafonne_a_32_mio_et_cues_precedentes_conservees() {
+    // Un objet 2000x2000 = 4_000_000 octets dans l'epoque + des cues 2000x2000 = 4_000_000 octets chacune.
+    // L'epoque garde 4_000_000 octets, donc au plus 7 cues (28_000_000) peuvent coexister avec l'objet (total 32_000_000 <= 32 Mio).
+    let rle_4mpx = encode_rle_solid(2000, 2000, 1);
+    let mut dec = PgsDecoder::new();
+
+    // Epoque initiale definissant objet 0 (4 Mpx) + premiere cue a t=1000.
+    let mut first = Vec::new();
+    first.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(2000, 2000, 1, 0x80, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    first.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(1, 235, 128, 128, 255)])));
+    first.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, 2000, 2000, &rle_4mpx)));
+    first.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000, &first).expect("premiere cue");
+
+    // 10 cues supplementaires reemployant objet 0 (chacune ferme la precedente et en ouvre une nouvelle).
+    for i in 1u64..=10 {
+        let mut next = Vec::new();
+        next.extend_from_slice(&mkv_segment(
+            SEG_PCS,
+            &build_pcs(
+                2000,
+                2000,
+                (i + 1) as u16,
+                0x00,
+                0,
+                &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }],
+            ),
+        ));
+        next.extend_from_slice(&mkv_segment(SEG_END, &[]));
+        dec.push_mkv_block((i + 1) * 1_000, &next).expect("ne panique pas");
+        assert!(
+            dec.live_indexed_bytes() <= MAX_LIVE_INDEXED_BYTES,
+            "budget 32 Mio depasse a i={i} : {}",
+            dec.live_indexed_bytes()
+        );
+    }
+
+    // Effacement final pour fermer la derniere cue ouverte.
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(2000, 2000, 99, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(20_000, &clear).expect("clear");
+
+    assert!(dec.budget_discarded_display_sets() > 0, "les cues au-dela de 32 Mio doivent etre ecartees");
+    let cues = dec.finish();
+    assert_eq!(
+        cues.len(),
+        7,
+        "les 7 cues valides precedentes (28 Mpx + 4 Mpx objet <= 32 Mio) doivent etre conservees"
+    );
+    let total_cue_bytes: usize = cues.iter().flat_map(|c| &c.images).map(|img| img.pixels.len()).sum();
+    assert!(total_cue_bytes <= MAX_LIVE_INDEXED_BYTES);
+}
+
+#[test]
+fn given_plus_de_50_000_cues_1x1_when_decodees_then_garde_50_000_premieres_et_compte_le_reste() {
+    let mut dec = PgsDecoder::new();
+    let rle_1x1 = encode_rle_solid(1, 1, 1);
+
+    // Epoque initiale : objet 0 de 1x1 pixel (1 octet/cue -> 50 000 octets << 32 Mio).
+    let mut init = Vec::new();
+    init.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 1, 0x80, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    init.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(1, 235, 128, 128, 255)])));
+    init.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, 1, 1, &rle_1x1)));
+    init.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000, &init).expect("init");
+
+    let pcs_reuse = build_pcs(1920, 1080, 2, 0x00, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]);
+    let mut reuse_block = Vec::new();
+    reuse_block.extend_from_slice(&mkv_segment(SEG_PCS, &pcs_reuse));
+    reuse_block.extend_from_slice(&mkv_segment(SEG_END, &[]));
+
+    // Total : 1 (init) + (MAX_IMAGE_CUES + 4) = 50 005 cues soumises (5 en trop).
+    let extra = 5usize;
+    for i in 1..(MAX_IMAGE_CUES + extra) {
+        dec.push_mkv_block(1_000 + (i as u64) * 10, &reuse_block).expect("ne perd jamais les cues precedentes");
+    }
+
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 3, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(1_000 + ((MAX_IMAGE_CUES + extra) as u64) * 10, &clear).expect("clear");
+
+    assert_eq!(dec.dropped_cues(), extra as u64);
+    assert_eq!(dec.budget_discarded_display_sets(), 0);
+    let cues = dec.finish();
+    assert_eq!(cues.len(), MAX_IMAGE_CUES);
+    assert_eq!(cues[0].start_ms, 1_000);
+    assert_eq!(cues[0].end_ms, 1_010);
+}
+
+#[test]
+fn given_flux_sup_superieur_64_mio_then_refuse_stream_too_large() {
+    let huge = vec![0u8; MAX_PGS_STREAM_BYTES + 1];
+    assert_eq!(parse_pgs_sup(&huge), Err(PgsError::StreamTooLarge));
+}
+
+#[test]
+fn given_plus_de_max_epoch_objects_then_rejet_atomique_sans_muter_l_epoque() {
+    let mut dec = PgsDecoder::new();
+    let rle_1x1 = encode_rle_solid(1, 1, 1);
+
+    // Remplir exactement MAX_EPOCH_OBJECTS (64) objets dans l'epoque avec palette 0.
+    for id in 0..MAX_EPOCH_OBJECTS {
+        let state = if id == 0 { 0x80 } else { 0x00 };
+        let mut block = Vec::new();
+        block.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, (id + 1) as u16, state, 0, &[])));
+        if id == 0 {
+            block.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(0, 0, &[(1, 235, 128, 128, 255)])));
+        }
+        block.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(id as u16, 0, 1, 1, &rle_1x1)));
+        block.extend_from_slice(&mkv_segment(SEG_END, &[]));
+        dec.push_mkv_block(((id + 1) as u64) * 100, &block).expect("objet dans le plafond");
+    }
+    assert_eq!(dec.discarded_display_sets(), 0);
+
+    // Display set qui ajoute une 2e palette (palette 1) ET un 65e objet (depasse MAX_EPOCH_OBJECTS).
+    // Par atomicite, la palette 1 ne doit PAS etre ajoutee a l'epoque !
+    let mut overflow = Vec::new();
+    overflow.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 100, 0x00, 1, &[])));
+    overflow.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(1, 0, &[(1, 235, 128, 128, 255)])));
+    overflow.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(MAX_EPOCH_OBJECTS as u16, 0, 1, 1, &rle_1x1)));
+    overflow.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(10_000, &overflow).expect("ne panique pas");
+    assert_eq!(dec.discarded_display_sets(), 1);
+
+    // Verifier l'atomicite : palette 1 ne doit PAS exister dans l'epoque.
+    let mut check_pal1 = Vec::new();
+    check_pal1.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 101, 0x00, 1, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    check_pal1.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(11_000, &check_pal1).expect("ne panique pas");
+    assert_eq!(dec.discarded_display_sets(), 2, "palette 1 ne devait pas avoir ete ecrite dans l'epoque");
+
+    // Verifier que palette 0 et objet 0 sont toujours intacts.
+    let mut check_ok = Vec::new();
+    check_ok.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 102, 0x00, 0, &[PcsObj { object_id: 0, window_id: 0, x: 0, y: 0, crop: None }]),
+    ));
+    check_ok.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(12_000, &check_ok).expect("cue valide");
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 103, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(13_000, &clear).expect("clear");
+
+    let cues = dec.finish();
+    assert_eq!(cues.len(), 1);
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (12_000, 13_000));
+}
+
+#[test]
+fn given_plus_de_max_epoch_palettes_then_rejet_atomique_sans_muter_l_epoque() {
+    let mut dec = PgsDecoder::new();
+    let rle_1x1 = encode_rle_solid(1, 1, 1);
+
+    // Remplir exactement MAX_EPOCH_PALETTES (8) palettes dans l'epoque avec objet 0.
+    for pal_id in 0..MAX_EPOCH_PALETTES {
+        let state = if pal_id == 0 { 0x80 } else { 0x00 };
+        let mut block = Vec::new();
+        block.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, (pal_id + 1) as u16, state, 0, &[])));
+        block.extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(pal_id as u8, 0, &[(1, 235, 128, 128, 255)])));
+        if pal_id == 0 {
+            block.extend_from_slice(&mkv_segment(SEG_ODS, &build_ods_single(0, 0, 1, 1, &rle_1x1)));
+        }
+        block.extend_from_slice(&mkv_segment(SEG_END, &[]));
+        dec.push_mkv_block(((pal_id + 1) as u64) * 100, &block).expect("palette dans le plafond");
+    }
+    assert_eq!(dec.discarded_display_sets(), 0);
+
+    // 9e palette + fenetre 0 : doit etre rejete atomiquement (la fenetre 0 ne doit pas etre ajoutee).
+    let mut overflow = Vec::new();
+    overflow.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 50, 0x00, 0, &[])));
+    overflow.extend_from_slice(&mkv_segment(SEG_WDS, &build_wds(&[(0, 0, 0, 10, 10)])));
+    overflow
+        .extend_from_slice(&mkv_segment(SEG_PDS, &build_pds(MAX_EPOCH_PALETTES as u8, 0, &[(1, 235, 128, 128, 255)])));
+    overflow.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(5_000, &overflow).expect("ne panique pas");
+    assert_eq!(dec.discarded_display_sets(), 1);
+
+    // Si fenetre 0 avait ete ajoutee, window_id = 1 serait refusee ; comme l'epoque n'a aucune fenetre,
+    // la composition avec window_id = 1 et palette 0 reussit toujours.
+    let mut check_ok = Vec::new();
+    check_ok.extend_from_slice(&mkv_segment(
+        SEG_PCS,
+        &build_pcs(1920, 1080, 51, 0x00, 0, &[PcsObj { object_id: 0, window_id: 1, x: 0, y: 0, crop: None }]),
+    ));
+    check_ok.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(6_000, &check_ok).expect("cue valide");
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&mkv_segment(SEG_PCS, &build_pcs(1920, 1080, 52, 0x00, 0, &[])));
+    clear.extend_from_slice(&mkv_segment(SEG_END, &[]));
+    dec.push_mkv_block(7_000, &clear).expect("clear");
+
+    let cues = dec.finish();
+    assert_eq!(cues.len(), 1);
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (6_000, 7_000));
 }

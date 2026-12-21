@@ -6,7 +6,8 @@
 //!
 //! Garanties de securite (cadrage ST.5 et section 4.3) :
 //! - `#![forbid(unsafe_code)]` (au niveau de la crate) ;
-//! - verification de toutes les dimensions et tailles **avant** toute reservation memoire ;
+//! - controle des dimensions, tailles et du budget cumule de 32 Mio de pixels indexes vivants
+//!   **avant** toute allocation de tampon d'image ;
 //! - un ensemble d'affichage invalide est ecarte sans panique, les suivants restent lus ;
 //! - aucune donnee brute du flux n'apparait dans les messages d'erreur ni dans `Debug`.
 
@@ -20,6 +21,8 @@ pub use super::image::{MAX_CUE_DURATION_MS, MAX_IMAGE_PIXELS, MAX_IMAGES_PER_CUE
 pub const MAX_PGS_BLOCK_BYTES: usize = 1024 * 1024;
 /// Volume maximal d'octets lus sur un flux / une fenetre PGS (64 Mio, section 4.3).
 pub const MAX_PGS_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Budget cumule maximal d'octets de pixels indexes vivants (objets d'epoque + cues retenues, 32 Mio, section 4.3).
+pub const MAX_LIVE_INDEXED_BYTES: usize = 32 * 1024 * 1024;
 /// Dimension maximale (largeur ou hauteur) d'une image ou d'un canevas PGS (section 4.3).
 pub const MAX_IMAGE_DIM: u16 = 4_096;
 const _: () = assert!(MAX_IMAGE_DIM as u32 == MAX_IMAGE_DIM_U32);
@@ -65,8 +68,6 @@ pub enum PgsError {
     InvalidHeader,
     /// Segment tronque ou longueur depassant la fin du flux.
     TruncatedSegment,
-    /// Trop de cues produites ([`MAX_IMAGE_CUES`]).
-    TooManyCues,
 }
 
 impl fmt::Display for PgsError {
@@ -76,7 +77,6 @@ impl fmt::Display for PgsError {
             PgsError::BlockTooLarge => "un bloc PGS depasse la taille maximale autorisee",
             PgsError::InvalidHeader => "en-tete de segment PGS invalide",
             PgsError::TruncatedSegment => "segment PGS tronque",
-            PgsError::TooManyCues => "le flux PGS contient trop d'images",
         };
         f.write_str(msg)
     }
@@ -162,6 +162,30 @@ struct EpochState {
     palettes: BTreeMap<u8, PgsPalette>,
     windows: BTreeSet<u8>,
     objects: BTreeMap<u16, DecodedObject>,
+    objects_bytes: usize,
+}
+
+impl EpochState {
+    fn clear(&mut self) {
+        self.palettes.clear();
+        self.windows.clear();
+        self.objects.clear();
+        self.objects_bytes = 0;
+    }
+
+    fn remove_object(&mut self, obj_id: u16) {
+        if let Some(old) = self.objects.remove(&obj_id) {
+            self.objects_bytes = self.objects_bytes.saturating_sub(old.pixels.len());
+        }
+    }
+
+    fn insert_object(&mut self, obj_id: u16, obj: DecodedObject) {
+        let new_len = obj.pixels.len();
+        if let Some(old) = self.objects.insert(obj_id, obj) {
+            self.objects_bytes = self.objects_bytes.saturating_sub(old.pixels.len());
+        }
+        self.objects_bytes = self.objects_bytes.saturating_add(new_len);
+    }
 }
 
 #[derive(Default)]
@@ -169,6 +193,7 @@ struct DisplaySetBuilder {
     active: bool,
     invalid: bool,
     bytes: usize,
+    pending_rle_expected_bytes: usize,
     pcs: Option<ParsedPcs>,
     windows: BTreeSet<u8>,
     palettes: BTreeMap<u8, PgsPalette>,
@@ -180,6 +205,7 @@ impl DisplaySetBuilder {
         self.active = false;
         self.invalid = false;
         self.bytes = 0;
+        self.pending_rle_expected_bytes = 0;
         self.pcs = None;
         self.windows.clear();
         self.palettes.clear();
@@ -187,14 +213,22 @@ impl DisplaySetBuilder {
     }
 }
 
+fn cue_indexed_bytes(cue: &ImageCue) -> usize {
+    cue.images.iter().map(|img| img.pixels.len()).sum()
+}
+
 /// Decodeur PGS incremental par segments ou blocs d'ensemble d'affichage.
 pub struct PgsDecoder {
     epoch: EpochState,
     ds: DisplaySetBuilder,
     cues: Vec<ImageCue>,
+    cues_indexed_bytes: usize,
     open_cue: Option<ImageCue>,
+    open_cue_indexed_bytes: usize,
     total_bytes_read: usize,
     discarded_display_sets: u64,
+    budget_discarded_display_sets: u64,
+    dropped_cues: u64,
 }
 
 impl Default for PgsDecoder {
@@ -208,8 +242,11 @@ impl fmt::Debug for PgsDecoder {
         f.debug_struct("PgsDecoder")
             .field("cues_len", &self.cues.len())
             .field("has_open_cue", &self.open_cue.is_some())
+            .field("live_indexed_bytes", &self.live_indexed_bytes())
             .field("total_bytes_read", &self.total_bytes_read)
             .field("discarded_display_sets", &self.discarded_display_sets)
+            .field("budget_discarded_display_sets", &self.budget_discarded_display_sets)
+            .field("dropped_cues", &self.dropped_cues)
             .finish()
     }
 }
@@ -222,16 +259,38 @@ impl PgsDecoder {
             epoch: EpochState::default(),
             ds: DisplaySetBuilder::default(),
             cues: Vec::new(),
+            cues_indexed_bytes: 0,
             open_cue: None,
+            open_cue_indexed_bytes: 0,
             total_bytes_read: 0,
             discarded_display_sets: 0,
+            budget_discarded_display_sets: 0,
+            dropped_cues: 0,
         }
     }
 
-    /// Nombre d'ensembles d'affichage invalides ecartes depuis le debut du flux.
+    /// Nombre d'ensembles d'affichage invalides ou hors budget ecartes depuis le debut du flux.
     #[must_use]
     pub fn discarded_display_sets(&self) -> u64 {
         self.discarded_display_sets
+    }
+
+    /// Nombre d'ensembles d'affichage ecartes pour depassement du budget memoire ([`MAX_LIVE_INDEXED_BYTES`]).
+    #[must_use]
+    pub fn budget_discarded_display_sets(&self) -> u64 {
+        self.budget_discarded_display_sets
+    }
+
+    /// Nombre de cues ignorees apres atteinte du plafond [`MAX_IMAGE_CUES`].
+    #[must_use]
+    pub fn dropped_cues(&self) -> u64 {
+        self.dropped_cues
+    }
+
+    /// Nombre total d'octets de pixels indexes vivants (objets d'epoque + cues retenues).
+    #[must_use]
+    pub fn live_indexed_bytes(&self) -> usize {
+        self.epoch.objects_bytes.saturating_add(self.cues_indexed_bytes).saturating_add(self.open_cue_indexed_bytes)
     }
 
     /// Injecte un segment PGS brut (tel que contenu dans un bloc MKV `S_HDMV/PGS` ou un `.sup`).
@@ -268,7 +327,7 @@ impl PgsDecoder {
             if !payload.is_empty() {
                 self.ds.invalid = true;
             }
-            self.finalize_display_set()?;
+            self.finalize_display_set();
             return Ok(());
         }
 
@@ -305,7 +364,7 @@ impl PgsDecoder {
                 }
             }
             SEG_ODS => {
-                if !parse_ods(payload, &mut self.ds.pending_ods) {
+                if !parse_ods(payload, &mut self.ds.pending_ods, &mut self.ds.pending_rle_expected_bytes) {
                     self.ds.invalid = true;
                 }
             }
@@ -351,10 +410,17 @@ impl PgsDecoder {
     #[must_use]
     pub fn finish(mut self) -> Vec<ImageCue> {
         if let Some(mut cue) = self.open_cue.take() {
+            let cue_bytes = self.open_cue_indexed_bytes;
+            self.open_cue_indexed_bytes = 0;
             let fallback_end = cue.start_ms.saturating_add(DEFAULT_OPEN_CUE_DURATION_MS).min(MAX_TIME_MS);
-            if fallback_end > cue.start_ms && self.cues.len() < MAX_IMAGE_CUES {
-                cue.end_ms = fallback_end;
-                self.cues.push(cue);
+            if fallback_end > cue.start_ms {
+                if self.cues.len() < MAX_IMAGE_CUES {
+                    cue.end_ms = fallback_end;
+                    self.cues.push(cue);
+                    self.cues_indexed_bytes = self.cues_indexed_bytes.saturating_add(cue_bytes);
+                } else {
+                    self.dropped_cues = self.dropped_cues.saturating_add(1);
+                }
             }
         }
         self.cues
@@ -367,106 +433,214 @@ impl PgsDecoder {
         }
     }
 
-    fn close_open_cue(&mut self, end_ms: u64) -> Result<(), PgsError> {
+    fn discard_budget_display_set(&mut self) {
+        if self.ds.active {
+            self.discarded_display_sets = self.discarded_display_sets.saturating_add(1);
+            self.budget_discarded_display_sets = self.budget_discarded_display_sets.saturating_add(1);
+            self.ds.reset();
+        }
+    }
+
+    fn close_open_cue(&mut self, end_ms: u64) {
         let Some(mut cue) = self.open_cue.take() else {
-            return Ok(());
+            return;
         };
+        let cue_bytes = self.open_cue_indexed_bytes;
+        self.open_cue_indexed_bytes = 0;
         if end_ms <= cue.start_ms {
             // Horodatage non croissant : la cue precedente n'a pas de duree positive, on l'ecarte.
-            return Ok(());
+            return;
         }
         let clamped_end = end_ms.min(cue.start_ms.saturating_add(MAX_CUE_DURATION_MS)).min(MAX_TIME_MS);
         if clamped_end <= cue.start_ms {
-            return Ok(());
+            return;
         }
         if self.cues.len() >= MAX_IMAGE_CUES {
-            return Err(PgsError::TooManyCues);
+            self.dropped_cues = self.dropped_cues.saturating_add(1);
+            return;
         }
         cue.end_ms = clamped_end;
         self.cues.push(cue);
-        Ok(())
+        self.cues_indexed_bytes = self.cues_indexed_bytes.saturating_add(cue_bytes);
     }
 
-    fn finalize_display_set(&mut self) -> Result<(), PgsError> {
+    fn finalize_display_set(&mut self) {
         if !self.ds.active {
-            return Ok(());
+            return;
         }
 
         if self.ds.invalid {
             self.discard_active_display_set();
-            return Ok(());
+            return;
         }
 
         let Some(pcs) = self.ds.pcs.take() else {
             self.discard_active_display_set();
-            return Ok(());
+            return;
         };
 
-        // Verifier que tous les ODS de ce display set sont complets et decoder leur RLE.
-        let mut decoded_ods: Vec<(u16, DecodedObject)> = Vec::with_capacity(self.ds.pending_ods.len());
-        for (&obj_id, pending) in &self.ds.pending_ods {
+        let is_epoch_start = pcs.state == COMP_STATE_EPOCH_START;
+
+        // Phase 1 (atomique, sans mutation ni allocation) : verifier toutes les bornes, le RLE et le budget 32 Mio.
+        let final_windows = if is_epoch_start {
+            self.ds.windows.len()
+        } else {
+            let added = self.ds.windows.iter().filter(|id| !self.epoch.windows.contains(id)).count();
+            self.epoch.windows.len().saturating_add(added)
+        };
+        if final_windows > MAX_WINDOWS {
+            self.discard_active_display_set();
+            return;
+        }
+
+        let final_palettes = if is_epoch_start {
+            self.ds.palettes.len()
+        } else {
+            let added = self.ds.palettes.keys().filter(|id| !self.epoch.palettes.contains_key(id)).count();
+            self.epoch.palettes.len().saturating_add(added)
+        };
+        if final_palettes > MAX_EPOCH_PALETTES {
+            self.discard_active_display_set();
+            return;
+        }
+
+        let final_objects = if is_epoch_start {
+            self.ds.pending_ods.len()
+        } else {
+            let added = self.ds.pending_ods.keys().filter(|id| !self.epoch.objects.contains_key(id)).count();
+            self.epoch.objects.len().saturating_add(added)
+        };
+        if final_objects > MAX_EPOCH_OBJECTS {
+            self.discard_active_display_set();
+            return;
+        }
+
+        let mut new_ods_bytes = 0usize;
+        for pending in self.ds.pending_ods.values() {
             if !pending.complete || pending.rle_data.len() != pending.expected_rle_len {
                 self.discard_active_display_set();
-                return Ok(());
+                return;
             }
-            let Some(pixels) = decode_rle(&pending.rle_data, pending.width, pending.height) else {
+            let Some(area) = check_dimensions(pending.width, pending.height) else {
                 self.discard_active_display_set();
-                return Ok(());
+                return;
             };
-            decoded_ods.push((obj_id, DecodedObject { width: pending.width, height: pending.height, pixels }));
-        }
-
-        // L'ensemble d'affichage est syntaxiquement valide : on met a jour l'etat de l'epoque.
-        if pcs.state == COMP_STATE_EPOCH_START {
-            self.epoch.palettes.clear();
-            self.epoch.windows.clear();
-            self.epoch.objects.clear();
-        }
-
-        for win_id in std::mem::take(&mut self.ds.windows) {
-            if !self.epoch.windows.contains(&win_id) && self.epoch.windows.len() >= MAX_WINDOWS {
+            if !validate_rle(&pending.rle_data, pending.width, pending.height) {
                 self.discard_active_display_set();
-                return Ok(());
+                return;
             }
-            self.epoch.windows.insert(win_id);
+            let Some(next) = new_ods_bytes.checked_add(area) else {
+                self.discard_budget_display_set();
+                return;
+            };
+            new_ods_bytes = next;
         }
 
-        for (pal_id, pal) in std::mem::take(&mut self.ds.palettes) {
-            if !self.epoch.palettes.contains_key(&pal_id) && self.epoch.palettes.len() >= MAX_EPOCH_PALETTES {
-                self.discard_active_display_set();
-                return Ok(());
+        let kept_epoch_bytes = if is_epoch_start {
+            0
+        } else {
+            let replaced: usize = self
+                .ds
+                .pending_ods
+                .keys()
+                .filter_map(|id| self.epoch.objects.get(id))
+                .map(|obj| obj.pixels.len())
+                .sum();
+            self.epoch.objects_bytes.saturating_sub(replaced)
+        };
+        let Some(projected_epoch_bytes) = kept_epoch_bytes.checked_add(new_ods_bytes) else {
+            self.discard_budget_display_set();
+            return;
+        };
+
+        let will_keep_open_cue = self.open_cue.as_ref().is_some_and(|cue| {
+            if pcs.pts_ms <= cue.start_ms || self.cues.len() >= MAX_IMAGE_CUES {
+                return false;
             }
-            self.epoch.palettes.insert(pal_id, pal);
+            let clamped_end = pcs.pts_ms.min(cue.start_ms.saturating_add(MAX_CUE_DURATION_MS)).min(MAX_TIME_MS);
+            clamped_end > cue.start_ms
+        });
+        let projected_cues_len = self.cues.len().saturating_add(usize::from(will_keep_open_cue));
+        let projected_cues_bytes = if will_keep_open_cue {
+            self.cues_indexed_bytes.saturating_add(self.open_cue_indexed_bytes)
+        } else {
+            self.cues_indexed_bytes
+        };
+
+        let composed_cue_bytes = if pcs.objects.is_empty() || projected_cues_len >= MAX_IMAGE_CUES {
+            0
+        } else {
+            estimate_composed_cue_bytes(&pcs, &self.ds.pending_ods, &self.epoch, is_epoch_start).unwrap_or(0)
+        };
+
+        let Some(projected_total) =
+            projected_cues_bytes.checked_add(projected_epoch_bytes).and_then(|v| v.checked_add(composed_cue_bytes))
+        else {
+            self.discard_budget_display_set();
+            return;
+        };
+        if projected_total > MAX_LIVE_INDEXED_BYTES {
+            self.discard_budget_display_set();
+            return;
         }
 
-        for (obj_id, obj) in decoded_ods {
-            if !self.epoch.objects.contains_key(&obj_id) && self.epoch.objects.len() >= MAX_EPOCH_OBJECTS {
-                self.discard_active_display_set();
-                return Ok(());
-            }
-            self.epoch.objects.insert(obj_id, obj);
-        }
+        // Phase 2 : toutes les bornes et le budget sont valides ; fermer la cue ouverte puis appliquer l'epoque.
+        self.close_open_cue(pcs.pts_ms);
 
+        let ds_windows = std::mem::take(&mut self.ds.windows);
+        let ds_palettes = std::mem::take(&mut self.ds.palettes);
+        let ds_pending_ods = std::mem::take(&mut self.ds.pending_ods);
         self.ds.reset();
 
-        // Fermer l'image precedente a l'instant de ce PCS (effacement ou remplacement).
-        self.close_open_cue(pcs.pts_ms)?;
+        if is_epoch_start {
+            self.epoch.clear();
+        } else {
+            // Liberer les objets remplaces avant d'allouer les nouveaux pour rester sous 32 Mio en pointe.
+            for &obj_id in ds_pending_ods.keys() {
+                self.epoch.remove_object(obj_id);
+            }
+        }
+
+        for win_id in ds_windows {
+            self.epoch.windows.insert(win_id);
+        }
+        for (pal_id, pal) in ds_palettes {
+            self.epoch.palettes.insert(pal_id, pal);
+        }
+        for (obj_id, pending) in ds_pending_ods {
+            let remaining = MAX_LIVE_INDEXED_BYTES.saturating_sub(self.live_indexed_bytes());
+            let Some(pixels) = decode_rle(&pending.rle_data, pending.width, pending.height, remaining) else {
+                self.discarded_display_sets = self.discarded_display_sets.saturating_add(1);
+                self.budget_discarded_display_sets = self.budget_discarded_display_sets.saturating_add(1);
+                return;
+            };
+            self.epoch.insert_object(obj_id, DecodedObject { width: pending.width, height: pending.height, pixels });
+        }
 
         if pcs.objects.is_empty() {
             // Effacement d'ecran (critere 5.2).
-            return Ok(());
+            return;
         }
 
-        // Composer les objets sur la palette de ce PCS.
-        match compose_cue(&pcs, &self.epoch) {
-            Some(cue) => {
+        if self.cues.len() >= MAX_IMAGE_CUES {
+            self.dropped_cues = self.dropped_cues.saturating_add(1);
+            return;
+        }
+
+        let remaining = MAX_LIVE_INDEXED_BYTES.saturating_sub(self.live_indexed_bytes());
+        match compose_cue(&pcs, &self.epoch, remaining) {
+            ComposeResult::Ok(cue) => {
+                self.open_cue_indexed_bytes = cue_indexed_bytes(&cue);
                 self.open_cue = Some(cue);
             }
-            None => {
+            ComposeResult::BudgetExceeded => {
+                self.discarded_display_sets = self.discarded_display_sets.saturating_add(1);
+                self.budget_discarded_display_sets = self.budget_discarded_display_sets.saturating_add(1);
+            }
+            ComposeResult::Invalid => {
                 self.discarded_display_sets = self.discarded_display_sets.saturating_add(1);
             }
         }
-        Ok(())
     }
 }
 
@@ -638,7 +812,11 @@ fn parse_pds(payload: &[u8], out: &mut BTreeMap<u8, PgsPalette>) -> bool {
     true
 }
 
-fn parse_ods(payload: &[u8], pending_map: &mut BTreeMap<u16, PendingOds>) -> bool {
+fn parse_ods(
+    payload: &[u8],
+    pending_map: &mut BTreeMap<u16, PendingOds>,
+    pending_rle_expected_bytes: &mut usize,
+) -> bool {
     if payload.len() < 4 {
         return false;
     }
@@ -668,11 +846,17 @@ fn parse_ods(payload: &[u8], pending_map: &mut BTreeMap<u16, PendingOds>) -> boo
         }
         let width = u16::from_be_bytes([payload[7], payload[8]]);
         let height = u16::from_be_bytes([payload[9], payload[10]]);
-        // Controle des dimensions AVANT toute reservation.
+        // Controle des dimensions AVANT toute allocation.
         if check_dimensions(width, height).is_none() {
             return false;
         }
         let expected_rle_len = data_len - 4;
+        let Some(next_expected) = pending_rle_expected_bytes.checked_add(expected_rle_len) else {
+            return false;
+        };
+        if next_expected > MAX_PGS_BLOCK_BYTES {
+            return false;
+        }
         let frag = &payload[11..];
         if frag.len() > expected_rle_len {
             return false;
@@ -681,8 +865,10 @@ fn parse_ods(payload: &[u8], pending_map: &mut BTreeMap<u16, PendingOds>) -> boo
             return false;
         }
 
-        let mut rle_data = Vec::with_capacity(expected_rle_len);
+        // Ne jamais pre-reserver `expected_rle_len` sur la seule foi de l'en-tete ODS.
+        let mut rle_data = Vec::new();
         rle_data.extend_from_slice(frag);
+        *pending_rle_expected_bytes = next_expected;
         pending_map
             .insert(object_id, PendingOds { version, width, height, expected_rle_len, rle_data, complete: is_last });
         true
@@ -712,13 +898,13 @@ fn parse_ods(payload: &[u8], pending_map: &mut BTreeMap<u16, PendingOds>) -> boo
     }
 }
 
-/// Decompresse un tampon RLE PGS en une image 8 bits indexee de taille `width * height`.
-/// Verifie les bornes avant toute reservation et rejette tout surplus ou manque de pixels.
-fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
-    let total = check_dimensions(width, height)?;
+/// Parcourt un tampon RLE PGS ; si `out` est `None`, valide sans allouer de memoire.
+fn run_rle(rle: &[u8], width: u16, height: u16, mut out: Option<&mut [u8]>) -> bool {
+    if check_dimensions(width, height).is_none() {
+        return false;
+    }
     let w = usize::from(width);
     let h = usize::from(height);
-    let mut pixels = vec![0u8; total];
 
     let mut i = 0usize;
     let mut row = 0usize;
@@ -729,22 +915,24 @@ fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
         i += 1;
         if b0 != 0 {
             if row >= h || col >= w {
-                return None;
+                return false;
             }
-            pixels[row * w + col] = b0;
+            if let Some(pixels) = out.as_deref_mut() {
+                pixels[row * w + col] = b0;
+            }
             col += 1;
             continue;
         }
 
         if i >= rle.len() {
-            return None;
+            return false;
         }
         let b1 = rle[i];
         i += 1;
         if b1 == 0 {
             // Fin de ligne (EOL).
             if row >= h || col != w {
-                return None;
+                return false;
             }
             row += 1;
             col = 0;
@@ -755,7 +943,7 @@ fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
             0 => (usize::from(b1 & 0x3F), 0u8),
             1 => {
                 if i >= rle.len() {
-                    return None;
+                    return false;
                 }
                 let b2 = rle[i];
                 i += 1;
@@ -763,7 +951,7 @@ fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
             }
             2 => {
                 if i >= rle.len() {
-                    return None;
+                    return false;
                 }
                 let color = rle[i];
                 i += 1;
@@ -771,7 +959,7 @@ fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
             }
             _ => {
                 if i + 1 >= rle.len() {
-                    return None;
+                    return false;
                 }
                 let b2 = rle[i];
                 let color = rle[i + 1];
@@ -781,19 +969,93 @@ fn decode_rle(rle: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
         };
 
         if run_len == 0 || row >= h {
-            return None;
+            return false;
         }
-        let end_col = col.checked_add(run_len)?;
+        let Some(end_col) = col.checked_add(run_len) else {
+            return false;
+        };
         if end_col > w {
-            return None;
+            return false;
         }
-        let start = row * w + col;
-        pixels[start..start + run_len].fill(color);
+        if let Some(pixels) = out.as_deref_mut() {
+            let start = row * w + col;
+            pixels[start..start + run_len].fill(color);
+        }
         col = end_col;
     }
 
     // Exactement width * height pixels decodes (avec ou sans EOL final sur la derniere ligne).
-    if (row == h && col == 0) || (row == h - 1 && col == w) { Some(pixels) } else { None }
+    (row == h && col == 0) || (row == h - 1 && col == w)
+}
+
+fn validate_rle(rle: &[u8], width: u16, height: u16) -> bool {
+    run_rle(rle, width, height, None)
+}
+
+/// Decompresse un tampon RLE PGS en une image 8 bits indexee de taille `width * height`.
+/// Verifie les bornes et le budget memoire restant avant toute allocation.
+fn decode_rle(rle: &[u8], width: u16, height: u16, max_bytes: usize) -> Option<Vec<u8>> {
+    let total = check_dimensions(width, height)?;
+    if total > max_bytes {
+        return None;
+    }
+    let mut pixels = vec![0u8; total];
+    run_rle(rle, width, height, Some(&mut pixels)).then_some(pixels)
+}
+
+fn estimate_composed_cue_bytes(
+    pcs: &ParsedPcs,
+    pending_ods: &BTreeMap<u16, PendingOds>,
+    epoch: &EpochState,
+    is_epoch_start: bool,
+) -> Option<usize> {
+    if pcs.objects.is_empty() {
+        return Some(0);
+    }
+    let mut min_x = u16::MAX;
+    let mut min_y = u16::MAX;
+    let mut max_x = 0u16;
+    let mut max_y = 0u16;
+
+    for comp in &pcs.objects {
+        let (obj_w, obj_h) = if let Some(pending) = pending_ods.get(&comp.object_id) {
+            (pending.width, pending.height)
+        } else if !is_epoch_start {
+            let obj = epoch.objects.get(&comp.object_id)?;
+            (obj.width, obj.height)
+        } else {
+            return None;
+        };
+        let (width, height) = match comp.crop {
+            None => (obj_w, obj_h),
+            Some((cx, cy, cw, ch)) => {
+                if cx.checked_add(cw).is_none_or(|end| end > obj_w) || cy.checked_add(ch).is_none_or(|end| end > obj_h)
+                {
+                    return None;
+                }
+                (cw, ch)
+            }
+        };
+        let end_x = comp.x.checked_add(width)?;
+        let end_y = comp.y.checked_add(height)?;
+        if end_x > pcs.canvas_width || end_y > pcs.canvas_height {
+            return None;
+        }
+        min_x = min_x.min(comp.x);
+        min_y = min_y.min(comp.y);
+        max_x = max_x.max(end_x);
+        max_y = max_y.max(end_y);
+    }
+
+    let out_w = max_x.checked_sub(min_x)?;
+    let out_h = max_y.checked_sub(min_y)?;
+    check_dimensions(out_w, out_h)
+}
+
+enum ComposeResult {
+    Ok(ImageCue),
+    BudgetExceeded,
+    Invalid,
 }
 
 struct ResolvedRect<'a> {
@@ -806,8 +1068,10 @@ struct ResolvedRect<'a> {
     obj: &'a DecodedObject,
 }
 
-fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
-    let palette = epoch.palettes.get(&pcs.palette_id)?;
+fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState, max_bytes: usize) -> ComposeResult {
+    let Some(palette) = epoch.palettes.get(&pcs.palette_id) else {
+        return ComposeResult::Invalid;
+    };
 
     let mut rects: Vec<ResolvedRect<'_>> = Vec::with_capacity(pcs.objects.len());
     let mut min_x = u16::MAX;
@@ -816,10 +1080,12 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
     let mut max_y = 0u16;
 
     for comp in &pcs.objects {
-        let obj = epoch.objects.get(&comp.object_id)?;
+        let Some(obj) = epoch.objects.get(&comp.object_id) else {
+            return ComposeResult::Invalid;
+        };
         // Si des fenetres sont definies dans l'epoque, verifier que la fenetre referencee existe.
         if !epoch.windows.is_empty() && !epoch.windows.contains(&comp.window_id) {
-            return None;
+            return ComposeResult::Invalid;
         }
         let (src_x, src_y, width, height) = match comp.crop {
             None => (0, 0, obj.width, obj.height),
@@ -827,15 +1093,19 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
                 if cx.checked_add(cw).is_none_or(|end| end > obj.width)
                     || cy.checked_add(ch).is_none_or(|end| end > obj.height)
                 {
-                    return None;
+                    return ComposeResult::Invalid;
                 }
                 (cx, cy, cw, ch)
             }
         };
-        let end_x = comp.x.checked_add(width)?;
-        let end_y = comp.y.checked_add(height)?;
+        let Some(end_x) = comp.x.checked_add(width) else {
+            return ComposeResult::Invalid;
+        };
+        let Some(end_y) = comp.y.checked_add(height) else {
+            return ComposeResult::Invalid;
+        };
         if end_x > pcs.canvas_width || end_y > pcs.canvas_height {
-            return None;
+            return ComposeResult::Invalid;
         }
 
         // Verifier que tous les pixels utilises referent une entree definie de la palette (critere 5.3).
@@ -844,7 +1114,7 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
             let row_start = (usize::from(src_y) + dy) * obj_w + usize::from(src_x);
             for &idx in &obj.pixels[row_start..row_start + usize::from(width)] {
                 if !palette.defined[usize::from(idx)] {
-                    return None;
+                    return ComposeResult::Invalid;
                 }
             }
         }
@@ -857,12 +1127,21 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
     }
 
     if rects.is_empty() {
-        return None;
+        return ComposeResult::Invalid;
     }
 
-    let out_w = max_x.checked_sub(min_x)?;
-    let out_h = max_y.checked_sub(min_y)?;
-    let out_area = check_dimensions(out_w, out_h)?;
+    let Some(out_w) = max_x.checked_sub(min_x) else {
+        return ComposeResult::Invalid;
+    };
+    let Some(out_h) = max_y.checked_sub(min_y) else {
+        return ComposeResult::Invalid;
+    };
+    let Some(out_area) = check_dimensions(out_w, out_h) else {
+        return ComposeResult::Invalid;
+    };
+    if out_area > max_bytes {
+        return ComposeResult::BudgetExceeded;
+    }
 
     let mut out_palette: Vec<Rgba> = palette.entries.to_vec();
     let mut pixels: Vec<u8>;
@@ -876,9 +1155,12 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
         pixels = rects[0].obj.pixels.clone();
     } else {
         // Choisir un index transparent (alpha == 0) pour le fond de la boite englobante.
-        let bg_idx = (0..MAX_PALETTE_ENTRIES)
+        let Some(bg_idx) = (0..MAX_PALETTE_ENTRIES)
             .find(|&i| palette.defined[i] && palette.entries[i].a == 0)
-            .or_else(|| (0..MAX_PALETTE_ENTRIES).find(|&i| !palette.defined[i]))?;
+            .or_else(|| (0..MAX_PALETTE_ENTRIES).find(|&i| !palette.defined[i]))
+        else {
+            return ComposeResult::Invalid;
+        };
         out_palette[bg_idx] = Rgba::default();
 
         pixels = vec![bg_idx as u8; out_area];
@@ -905,7 +1187,7 @@ fn compose_cue(pcs: &ParsedPcs, epoch: &EpochState) -> Option<ImageCue> {
     let max_idx = pixels.iter().copied().max().unwrap_or(0);
     out_palette.truncate(usize::from(max_idx) + 1);
 
-    Some(ImageCue {
+    ComposeResult::Ok(ImageCue {
         start_ms: pcs.pts_ms,
         end_ms: pcs.pts_ms,
         images: vec![PalettedImage {

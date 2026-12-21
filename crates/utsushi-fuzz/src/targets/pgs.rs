@@ -1,7 +1,7 @@
 //! Cible de fuzz pour le decodeur PGS (lot ST.5).
 
 use utsushi_analyze::subtitles::image::ImageCue;
-use utsushi_analyze::subtitles::pgs::{MAX_IMAGE_CUES, PgsDecoder, parse_pgs_sup};
+use utsushi_analyze::subtitles::pgs::{MAX_IMAGE_CUES, MAX_LIVE_INDEXED_BYTES, PgsDecoder, parse_pgs_sup};
 
 use crate::harness::Target;
 
@@ -22,8 +22,15 @@ fn check_pgs_cues(cues: &[ImageCue]) -> Result<(), String> {
     if cues.len() > MAX_IMAGE_CUES {
         return Err("nombre de cues PGS accepte hors bornes".to_owned());
     }
+    let mut total_indexed_bytes = 0usize;
     for cue in cues {
         cue.validate().map_err(|e| format!("invariant PGS viole : {e}"))?;
+        for img in &cue.images {
+            total_indexed_bytes = total_indexed_bytes.saturating_add(img.pixels.len());
+        }
+    }
+    if total_indexed_bytes > MAX_LIVE_INDEXED_BYTES {
+        return Err("budget memoire cumule des cues PGS depasse".to_owned());
     }
     Ok(())
 }
