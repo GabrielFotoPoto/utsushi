@@ -658,6 +658,32 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
         chapters: vec![],
     }));
+    // Sonde AVI MPEG-4 Part 2 (protocole v9, lot F.6b).
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Avi,
+        duration_ms: 3_000,
+        video: Some(utsushi_ipc::VideoInfo {
+            width: 512,
+            height: 272,
+            codec: Codec::Mpeg4Part2,
+            pixel_format: PixelFormat::Unknown,
+            sar: None,
+            rotation: Rotation::Deg0,
+        }),
+        tracks: vec![TrackInfo {
+            kind: TrackKind::Video,
+            language: None,
+            title: Title::sanitized("ZZ-TEST"),
+            codec: Codec::Mpeg4Part2,
+            channels: 0,
+            sample_rate: 0,
+            default: true,
+            track_id: 1,
+            forced: false,
+            hearing_impaired: false,
+        }],
+        chapters: vec![],
+    }));
     messages
         .iter()
         .filter_map(|message| {

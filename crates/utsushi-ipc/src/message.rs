@@ -107,6 +107,7 @@ wire_enum! {
         Tx3g = 19,
         Pgs = 20,
         VobSub = 21,
+        Mpeg4Part2 = 22,
     }
 }
 
