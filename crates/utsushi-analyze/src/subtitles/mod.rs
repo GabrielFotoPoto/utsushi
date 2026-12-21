@@ -1,5 +1,6 @@
-//! Analyseurs de sous-titres (lot sous-titres). Aucun reseau, aucune police.
+//! Analyseurs de sous-titres externes et socle commun (lot sous-titres). Aucun reseau, aucune police, aucune image.
 
+pub mod ass;
 pub mod cue;
 pub mod image;
 pub mod pgs;
