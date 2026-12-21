@@ -46,6 +46,7 @@ export component MenuWindow inherits Window {
     pure function label-of(kind: string) -> string {
         kind == "open" ? Texts.menu-open-file
         : kind == "open-folder" ? Texts.menu-open-folder
+        : kind == "open-subtitles" ? Texts.menu-open-subtitles
         : kind == "audio-submenu" ? Texts.menu-audio
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "properties" ? Texts.menu-properties
@@ -54,12 +55,16 @@ export component MenuWindow inherits Window {
 
     // Texte de la ligne : l'intitule brut d'une piste (jamais interprete), sinon le texte de l'action.
     pure function text-of(row: MenuRow) -> string {
-        row.kind == "audio-track" ? row.label : root.label-of(row.kind)
+        row.kind == "audio-track" ? row.label
+        : row.kind == "subtitles-track" ? row.label + " (" + Texts.menu-subtitles-external + ")"
+        : root.label-of(row.kind)
     }
 
     // Ligne de raison sous une ligne non activable.
     pure function note-of(row: MenuRow) -> string {
-        row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail) : Texts.menu-no-playlist
+        row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
+        : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
+        : Texts.menu-no-playlist
     }
 
     public function take-focus() { scope.focus(); }
@@ -88,7 +93,7 @@ export component MenuWindow inherits Window {
                     border-color: Theme.focus;
                     accessible-role: list-item;
                     accessible-label: root.text-of(row) + (row.unavailable ? ", " + root.note-of(row) : "");
-                    accessible-checkable: row.kind == "toggle-playlist" || row.kind == "audio-track";
+                    accessible-checkable: row.kind == "toggle-playlist" || row.kind == "audio-track" || row.kind == "subtitles-track";
                     accessible-checked: row.checked;
                     accessible-enabled: !row.unavailable;
                     accessible-action-default => { root.activated(index); }
@@ -107,7 +112,7 @@ export component MenuWindow inherits Window {
                             // La case : cochee, vide, ou absente (les deux entrees d'ouverture n'en ont pas).
                             Rectangle {
                                 width: root.check-size;
-                                if row.kind == "toggle-playlist" || row.kind == "audio-track" : Rectangle {
+                                if row.kind == "toggle-playlist" || row.kind == "audio-track" || row.kind == "subtitles-track" : Rectangle {
                                     width: root.check-size;
                                     height: root.check-size;
                                     border-width: 2px;

@@ -979,3 +979,48 @@ msgstr "Ordre : Aléatoire"
 
 msgid "Ordre : Séquentiel"
 msgstr "Ordre : Séquentiel"
+
+msgid "Sous-titres illisibles"
+msgstr "Sous-titres illisibles"
+
+msgid "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+msgstr "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."
+
+msgid "Sous-titres sur le réseau refusés"
+msgstr "Sous-titres sur le réseau refusés"
+
+msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+msgstr "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
+
+msgid "Fichier de sous-titres trop grand"
+msgstr "Fichier de sous-titres trop grand"
+
+msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+msgstr "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+
+msgid "Fichier de sous-titres invalide"
+msgstr "Fichier de sous-titres invalide"
+
+msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+msgstr "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
+
+msgid "Sous-titres indisponibles"
+msgstr "Sous-titres indisponibles"
+
+msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+msgstr "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
+
+msgid "Ouvrir un fichier de sous-titres..."
+msgstr "Ouvrir un fichier de sous-titres..."
+
+msgid "ouvrez d'abord une vidéo"
+msgstr "ouvrez d'abord une vidéo"
+
+msgid "externe"
+msgstr "externe"
+
+msgid "Sous-titres SRT (*.srt)"
+msgstr "Sous-titres SRT (*.srt)"
+
+msgid "Ouvrir un fichier de sous-titres"
+msgstr "Ouvrir un fichier de sous-titres"

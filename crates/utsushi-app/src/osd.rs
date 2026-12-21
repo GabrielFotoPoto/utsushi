@@ -122,6 +122,11 @@ impl Overlay {
         self.window.set_detail(message.as_ref().map_or("", OsdMessage::detail).into());
     }
 
+    /// Le sous-titre courant (texte brut, jamais interprété), ou rien. Le texte est posé tel quel dans la fenêtre.
+    pub fn set_subtitle(&self, text: Option<&str>) {
+        self.window.set_subtitle(text.unwrap_or("").into());
+    }
+
     /// Place la fenêtre sur `rect` et la montre (sans activation) ou la cache. Vrai si la fenêtre système existe et que
     /// c'est fait ; faux si elle n'existe pas encore : la demande est gardée et [`Overlay::settle`] la termine.
     pub fn place(&self, rect: Rect, visible: bool) -> bool {

@@ -36,3 +36,4 @@ pub mod sizing;
 pub mod smtc;
 pub mod snap;
 pub mod snapping;
+pub mod subtitles;

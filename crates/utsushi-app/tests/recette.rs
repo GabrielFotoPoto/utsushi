@@ -307,6 +307,7 @@ impl Player {
         let _ = std::fs::remove_dir_all(&root);
         let local = root.join("local");
         std::fs::create_dir_all(&local).expect("dossier temporaire");
+        commun::assert_children_readable_by_appcontainer();
         let mut command = Command::new(env!("CARGO_BIN_EXE_utsushi"));
         command
             .current_dir(&root)

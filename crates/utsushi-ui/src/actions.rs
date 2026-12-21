@@ -109,6 +109,8 @@ pub enum ActionId {
     OpenContextMenu,
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
     NextAudioTrack,
+    /// Ouvre le sélecteur de fichier de sous-titres (lot T.2b) ; sans vidéo, ne fait rien. Aucune touche par défaut.
+    OpenSubtitles,
     /// Ouvre ou ferme l'écran « Raccourcis clavier » : F1, Maj+?, bouton « ? ».
     Shortcuts,
     /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
@@ -120,7 +122,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 61] = [
+    pub const ALL: [ActionId; 62] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -178,6 +180,7 @@ impl ActionId {
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
         ActionId::NextAudioTrack,
+        ActionId::OpenSubtitles,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
         ActionId::Properties,
@@ -244,6 +247,7 @@ impl ActionId {
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
             ActionId::NextAudioTrack => "next-audio-track",
+            ActionId::OpenSubtitles => "open-subtitles",
             ActionId::Shortcuts => "shortcuts",
             ActionId::CloseShortcuts => "close-shortcuts",
             ActionId::Properties => "properties",
@@ -782,10 +786,17 @@ mod tests {
         }
     }
 
+    /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
+    /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
+    const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
+
     #[test]
     fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {
         let table = table();
         for action in ActionId::ALL {
+            if MENU_ONLY.contains(&action) {
+                continue;
+            }
             assert!(!table.inputs_of(action).is_empty(), "{} n'a aucune entrée", action.name());
         }
     }
@@ -933,6 +944,9 @@ mod tests {
         // C21 : toutes les fonctions du lot sont atteignables sans souris.
         let table = ActionTable::standard().unwrap();
         for action in ActionId::ALL {
+            if MENU_ONLY.contains(&action) {
+                continue;
+            }
             let inputs = table.inputs_of(action);
             assert!(inputs.iter().any(|input| matches!(input, Input::Key(..))), "{action:?} n'a aucune touche");
         }

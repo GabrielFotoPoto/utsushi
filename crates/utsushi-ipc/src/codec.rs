@@ -10,8 +10,8 @@ use crate::error::IpcError;
 use crate::limits::*;
 use crate::message::{
     AudioRingInit, ChapterInfo, Codec, ColorMatrix, Container, ErrorCode, Kind, Message, PixelFormat, PoolInit,
-    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
-    VideoInfo,
+    ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title,
+    TrackInfo, TrackKind, VideoInfo,
 };
 
 /// Marqueur de la poignée de main : écarte un flux qui n'est pas du protocole.
@@ -24,7 +24,11 @@ impl Kind {
 
     /// Taille maximale de la trame de ce message (étiquette et charge).
     fn max_frame_len(self) -> usize {
-        if matches!(self, Kind::Probe | Kind::SubtitleCues) { MAX_FRAME_LEN } else { MAX_CONTROL_FRAME_LEN }
+        if matches!(self, Kind::Probe | Kind::SubtitleCues | Kind::SubtitleImageData) {
+            MAX_FRAME_LEN
+        } else {
+            MAX_CONTROL_FRAME_LEN
+        }
     }
 }
 
@@ -129,6 +133,36 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&frames.to_le_bytes());
         }
         Message::SubtitleCues { last, cues } => encode_cues(*last, cues, out),
+        Message::OpenSubtitles { epoch, file_handle, aux_handle, track_id, format_hint } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&file_handle.to_le_bytes());
+            out.extend_from_slice(&aux_handle.to_le_bytes());
+            out.extend_from_slice(&track_id.to_le_bytes());
+            out.push(format_hint.to_wire());
+        }
+        Message::SubtitleWindow { epoch, from_ms, to_ms } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&from_ms.to_le_bytes());
+            out.extend_from_slice(&to_ms.to_le_bytes());
+        }
+        Message::SubtitleImage(h) => {
+            out.extend_from_slice(&h.epoch.to_le_bytes());
+            out.extend_from_slice(&h.start_ms.to_le_bytes());
+            out.extend_from_slice(&h.end_ms.to_le_bytes());
+            for v in [h.x, h.y, h.width, h.height, h.canvas_width, h.canvas_height, h.palette_len] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&h.data_len.to_le_bytes());
+        }
+        Message::SubtitleImageData { epoch, index, bytes } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&index.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Message::SubtitleWindowDone { epoch, from_ms } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&from_ms.to_le_bytes());
+        }
     }
     let len = out.len() - start - 4;
     // Les bornes de `validate()` garantissent la taille, sauf pour un lot de cues : sa taille dépend du texte.
@@ -146,11 +180,20 @@ fn encode_cues(last: bool, cues: &[SubtitleCue], out: &mut Vec<u8>) {
     for cue in cues {
         out.extend_from_slice(&cue.start_ms.to_le_bytes());
         out.extend_from_slice(&cue.end_ms.to_le_bytes());
+        out.push(cue.alignment | u8::from(cue.truncated) << 4);
         out.push(cue.lines.len() as u8);
         for line in &cue.lines {
             out.push(line.spans.len() as u8);
             for span in &line.spans {
-                out.push(u8::from(span.bold) | u8::from(span.italic) << 1 | u8::from(span.underline) << 2);
+                out.push(
+                    u8::from(span.bold)
+                        | u8::from(span.italic) << 1
+                        | u8::from(span.underline) << 2
+                        | u8::from(span.color.is_some()) << 3,
+                );
+                if let Some(color) = span.color {
+                    out.extend_from_slice(&color.to_le_bytes()[..3]);
+                }
                 out.extend_from_slice(&(span.text.len() as u16).to_le_bytes());
                 out.extend_from_slice(span.text.as_bytes());
             }
@@ -271,6 +314,36 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
             Message::AudioBlockRelease { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()? }
         }
         Kind::SubtitleCues => decode_cues(&mut r)?,
+        Kind::OpenSubtitles => Message::OpenSubtitles {
+            epoch: r.u32()?,
+            file_handle: r.u64()?,
+            aux_handle: r.u64()?,
+            track_id: r.u32()?,
+            format_hint: Codec::from_wire(r.u8()?).ok_or(IpcError::InvalidField("codec"))?,
+        },
+        Kind::SubtitleWindow => Message::SubtitleWindow { epoch: r.u32()?, from_ms: r.i64()?, to_ms: r.i64()? },
+        Kind::SubtitleImage => Message::SubtitleImage(SubtitleImageHeader {
+            epoch: r.u32()?,
+            start_ms: r.i64()?,
+            end_ms: r.i64()?,
+            x: r.u16()?,
+            y: r.u16()?,
+            width: r.u16()?,
+            height: r.u16()?,
+            canvas_width: r.u16()?,
+            canvas_height: r.u16()?,
+            palette_len: r.u16()?,
+            data_len: r.u32()?,
+        }),
+        Kind::SubtitleImageData => {
+            let (epoch, index) = (r.u32()?, r.u16()?);
+            let rest = r.remaining();
+            if rest == 0 || rest > MAX_IMAGE_CHUNK {
+                return Err(IpcError::InvalidField("image_chunk"));
+            }
+            Message::SubtitleImageData { epoch, index, bytes: r.take(rest)?.to_vec() }
+        }
+        Kind::SubtitleWindowDone => Message::SubtitleWindowDone { epoch: r.u32()?, from_ms: r.i64()? },
     };
     r.finish(kind)?;
     msg.validate()?;
@@ -360,6 +433,11 @@ fn decode_cues(r: &mut Cursor) -> Result<Message, IpcError> {
     let mut cues = Vec::with_capacity(count);
     for _ in 0..count {
         let (start_ms, end_ms) = (r.i64()?, r.i64()?);
+        let flags = r.u8()?;
+        let (alignment, truncated) = (flags & 0x0F, flags & 0x10 != 0);
+        if alignment > 9 || flags & 0xE0 != 0 {
+            return Err(IpcError::InvalidField("cue_alignment"));
+        }
         let line_count = usize::from(r.u8()?);
         if line_count > MAX_CUE_LINES {
             return Err(IpcError::InvalidField("cue_lines"));
@@ -375,9 +453,15 @@ fn decode_cues(r: &mut Cursor) -> Result<Message, IpcError> {
             let mut spans = Vec::with_capacity(span_count);
             for _ in 0..span_count {
                 let style = r.u8()?;
-                if style & !0b111 != 0 {
+                if style & !0b1111 != 0 {
                     return Err(IpcError::InvalidField("style"));
                 }
+                let color = if style & 8 != 0 {
+                    let rgb = r.take(3)?;
+                    Some(u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]))
+                } else {
+                    None
+                };
                 let len = usize::from(r.u16()?);
                 bytes_total += len;
                 if len == 0 || bytes_total > MAX_CUE_TEXT_BYTES {
@@ -389,11 +473,12 @@ fn decode_cues(r: &mut Cursor) -> Result<Message, IpcError> {
                     bold: style & 1 != 0,
                     italic: style & 2 != 0,
                     underline: style & 4 != 0,
+                    color,
                 });
             }
             lines.push(SubtitleLine { spans });
         }
-        cues.push(SubtitleCue { start_ms, end_ms, lines });
+        cues.push(SubtitleCue { start_ms, end_ms, alignment, truncated, lines });
     }
     Ok(Message::SubtitleCues { last, cues })
 }
@@ -533,6 +618,11 @@ fn io_error(e: io::Error) -> IpcError {
 struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
+    /// Octets restants.
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], IpcError> {
         let (head, tail) = self.0.split_at_checked(n).ok_or(IpcError::Truncated)?;
         self.0 = tail;

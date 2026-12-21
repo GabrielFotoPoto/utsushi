@@ -42,7 +42,9 @@ mod watchdog;
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub use acl_repair::repair_packaged_in_for_test;
 pub use acl_repair::{DELIVERABLE_EXES, RefusalReason, RepairError, RepairOutcome, repair_packaged_executables};
-pub use appcontainer::{AppContainerProfile, TokenInfo, ensure_appcontainer_profile, profile_ac_dir};
+pub use appcontainer::{
+    AppContainerProfile, TokenInfo, ensure_appcontainer_profile, is_exe_readable_by_appcontainer, profile_ac_dir,
+};
 pub use appx::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,

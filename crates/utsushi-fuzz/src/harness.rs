@@ -15,6 +15,8 @@ pub struct Target {
     pub seeds: fn() -> Vec<Vec<u8>>,
     /// `Err` : un invariant est violé (la cible ne doit ni paniquer ni se bloquer, quelle que soit l'entrée).
     pub check: fn(&[u8]) -> Result<(), String>,
+    /// `true` pour une cible vide en attente d'analyseur : sautée sans attendre le budget.
+    pub skeleton: bool,
 }
 
 pub struct Config {
@@ -44,6 +46,9 @@ pub struct Report {
 
 /// Fait tourner une cible jusqu'au premier défaut ou jusqu'au budget (temps ou itérations).
 pub fn fuzz(target: &Target, config: &Config) -> Report {
+    if target.skeleton {
+        return Report { target: target.name, iterations: 0, failure: None };
+    }
     let seeds = (target.seeds)();
     assert!(!seeds.is_empty(), "la cible {} n'a aucune entrée de départ", target.name);
     let mut rng = Rng::new(config.seed ^ name_hash(target.name));
@@ -170,10 +175,25 @@ mod tests {
 
     #[test]
     fn given_une_cible_sans_defaut_when_on_la_fait_tourner_then_le_budget_est_consomme_sans_echec() {
-        let target = Target { name: "ok", seeds: one_seed, check: |_| Ok(()) };
+        let target = Target { name: "ok", seeds: one_seed, check: |_| Ok(()), skeleton: false };
         let report = fuzz(&target, &config(None));
         assert!(report.failure.is_none());
         assert_eq!(report.iterations, 1000);
+    }
+
+    #[test]
+    fn given_une_cible_squelette_when_on_la_fait_tourner_then_elle_est_sautee_sans_attendre_le_budget() {
+        let target = Target {
+            name: "squelette",
+            seeds: one_seed,
+            check: |_| panic!("le controle d'un squelette ne doit pas etre appele"),
+            skeleton: true,
+        };
+        let started = Instant::now();
+        let report = fuzz(&target, &config(None));
+        assert!(report.failure.is_none());
+        assert_eq!(report.iterations, 0);
+        assert!(started.elapsed() < Duration::from_secs(1), "squelette trop lent : {:?}", started.elapsed());
     }
 
     #[test]
@@ -186,6 +206,7 @@ mod tests {
                 assert_ne!(bytes, b"abcdef", "entree interdite");
                 Ok(())
             },
+            skeleton: false,
         };
         let report = fuzz(&target, &config(Some(dir.clone())));
         let failure = report.failure.expect("le panic doit etre signale");
@@ -198,7 +219,7 @@ mod tests {
 
     #[test]
     fn given_un_invariant_viole_when_on_la_fait_tourner_then_la_raison_est_donnee_sans_panic() {
-        let target = Target { name: "invariant", seeds: one_seed, check: |_| Err("viole".to_owned()) };
+        let target = Target { name: "invariant", seeds: one_seed, check: |_| Err("viole".to_owned()), skeleton: false };
         let report = fuzz(&target, &config(None));
         assert_eq!(report.failure.unwrap().reason, "viole");
         assert_eq!(report.iterations, 0);
@@ -209,7 +230,7 @@ mod tests {
         fn refuse_les_longues(bytes: &[u8]) -> Result<(), String> {
             if bytes.len() > 20 { Err(format!("{bytes:?}")) } else { Ok(()) }
         }
-        let target = Target { name: "rejeu", seeds: one_seed, check: refuse_les_longues };
+        let target = Target { name: "rejeu", seeds: one_seed, check: refuse_les_longues, skeleton: false };
         let (a, b) = (fuzz(&target, &config(None)), fuzz(&target, &config(None)));
         assert_eq!(a.failure.map(|f| (f.iteration, f.input)), b.failure.map(|f| (f.iteration, f.input)));
     }

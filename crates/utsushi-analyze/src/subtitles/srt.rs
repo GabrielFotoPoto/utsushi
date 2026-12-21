@@ -2,18 +2,13 @@
 
 use std::fmt;
 
+pub use super::cue::{
+    Cue, CueLine, CueSpan, MAX_CUE_DURATION_MS, MAX_CUE_LINES, MAX_CUE_TEXT_BYTES, MAX_CUES, MAX_TIME_MS,
+};
+use super::text::{MAX_TEXT_BYTES, TextError, decode_text, normalize_newlines, sanitize_segment};
+
 /// Taille maximale du fichier SRT externe (8 Mio).
-pub const MAX_SRT_BYTES: usize = 8 * 1024 * 1024;
-/// Nombre maximal de cues d'un fichier.
-pub const MAX_CUES: usize = 50_000;
-/// Nombre maximal de lignes de texte par cue.
-pub const MAX_CUE_LINES: usize = 10;
-/// Taille maximale en octets UTF-8 du texte d'une cue.
-pub const MAX_CUE_TEXT_BYTES: usize = 2_048;
-/// Duree maximale d'une cue (une heure).
-pub const MAX_CUE_DURATION_MS: u64 = 60 * 60 * 1_000;
-/// Position maximale d'un horodatage (sept jours).
-pub const MAX_TIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const MAX_SRT_BYTES: usize = MAX_TEXT_BYTES;
 /// Profondeur maximale d'imbrication des balises b/i/u.
 pub const MAX_TAG_DEPTH: usize = 16;
 /// Nombre maximal de balises analysees dans un fichier.
@@ -72,64 +67,13 @@ impl fmt::Display for SrtError {
 
 impl std::error::Error for SrtError {}
 
-/// Fragment de texte d'une ligne de sous-titre, avec les attributs SRT minimaux.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CueSpan {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-}
-
-/// Ligne de texte brut d'une cue.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CueLine {
-    pub spans: Vec<CueSpan>,
-}
-
-impl CueLine {
-    /// Texte brut de la ligne, sans balisage.
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for span in &self.spans {
-            out.push_str(&span.text);
-        }
-        out
-    }
-}
-
-/// Cue SRT assainie.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cue {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub lines: Vec<CueLine>,
-}
-
-impl Cue {
-    /// Texte brut de la cue, lignes jointes par un saut de ligne.
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for (index, line) in self.lines.iter().enumerate() {
-            if index > 0 {
-                out.push('\n');
-            }
-            out.push_str(&line.plain_text());
-        }
-        out
-    }
-}
-
 /// Analyse un fichier SRT en memoire. Toute entree hostile produit une erreur typee ou un texte assaini.
 pub fn parse_srt(bytes: &[u8]) -> Result<Vec<Cue>, SrtError> {
     if bytes.is_empty() {
         return Err(SrtError::Empty);
     }
-    if bytes.len() > MAX_SRT_BYTES {
-        return Err(SrtError::TooLarge);
-    }
-    let decoded = decode_bytes(bytes);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let decoded = decode_text(bytes, MAX_SRT_BYTES).map_err(|TextError::TooLarge| SrtError::TooLarge)?;
+    let normalized = normalize_newlines(&decoded);
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     let mut tag_count = 0usize;
@@ -166,82 +110,6 @@ pub fn parse_srt(bytes: &[u8]) -> Result<Vec<Cue>, SrtError> {
         return Err(SrtError::InvalidCue);
     }
     Ok(cues)
-}
-
-fn decode_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => decode_windows_1252(bytes),
-    }
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    let mut out: String = char::decode_utf16(chunks.iter().map(|chunk| {
-        if little_endian { u16::from_le_bytes([chunk[0], chunk[1]]) } else { u16::from_be_bytes([chunk[0], chunk[1]]) }
-    }))
-    .map(|result| result.unwrap_or('\u{FFFD}'))
-    .collect();
-    if !remainder.is_empty() {
-        out.push('\u{FFFD}');
-    }
-    out
-}
-
-const CP1252_80_9F: [Option<char>; 32] = [
-    Some('\u{20AC}'),
-    None,
-    Some('\u{201A}'),
-    Some('\u{0192}'),
-    Some('\u{201E}'),
-    Some('\u{2026}'),
-    Some('\u{2020}'),
-    Some('\u{2021}'),
-    Some('\u{02C6}'),
-    Some('\u{2030}'),
-    Some('\u{0160}'),
-    Some('\u{2039}'),
-    Some('\u{0152}'),
-    None,
-    Some('\u{017D}'),
-    None,
-    None,
-    Some('\u{2018}'),
-    Some('\u{2019}'),
-    Some('\u{201C}'),
-    Some('\u{201D}'),
-    Some('\u{2022}'),
-    Some('\u{2013}'),
-    Some('\u{2014}'),
-    Some('\u{02DC}'),
-    Some('\u{2122}'),
-    Some('\u{0161}'),
-    Some('\u{203A}'),
-    Some('\u{0153}'),
-    None,
-    Some('\u{017E}'),
-    Some('\u{0178}'),
-];
-
-fn decode_windows_1252(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        let c = match byte {
-            0x80..=0x9F => CP1252_80_9F[usize::from(byte - 0x80)].unwrap_or('\u{FFFD}'),
-            _ => char::from(byte),
-        };
-        out.push(c);
-    }
-    out
 }
 
 fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
@@ -284,7 +152,7 @@ fn parse_block(lines: &[&str], tag_count: &mut usize) -> Result<Cue, SrtError> {
     if cue_lines.is_empty() {
         return Err(SrtError::InvalidCue);
     }
-    Ok(Cue { start_ms, end_ms, lines: cue_lines })
+    Ok(Cue { start_ms, end_ms, lines: cue_lines, alignment: None })
 }
 
 fn parse_timing_line(line: &str) -> Result<(u64, u64), SrtError> {
@@ -436,37 +304,10 @@ fn push_span(spans: &mut Vec<CueSpan>, text: &str, style_stack: &[StyleTag]) {
         && last.bold == bold
         && last.italic == italic
         && last.underline == underline
+        && last.color.is_none()
     {
         last.text.push_str(text);
         return;
     }
-    spans.push(CueSpan { text: text.to_owned(), bold, italic, underline });
-}
-
-fn sanitize_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for c in segment.chars() {
-        if c == '\t' {
-            out.push(' ');
-            continue;
-        }
-        let code = c as u32;
-        let remove = code <= 0x1F
-            || (0x7F..=0x9F).contains(&code)
-            || (0x2028..=0x2029).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2061..=0x2064).contains(&code)
-            || (0x2066..=0x2069).contains(&code)
-            || (0x200B..=0x200D).contains(&code)
-            || code == 0x2060
-            || (0xE0000..=0xE007F).contains(&code)
-            || code == 0x180E
-            || code == 0x3164
-            || code == 0xFFA0
-            || code == 0xFEFF;
-        if !remove {
-            out.push(c);
-        }
-    }
-    out
+    spans.push(CueSpan { text: text.to_owned(), bold, italic, underline, color: None });
 }
