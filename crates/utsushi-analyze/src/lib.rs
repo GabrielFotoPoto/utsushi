@@ -40,6 +40,7 @@ mod isobmff;
 pub mod limits;
 mod probe;
 mod serve;
+mod serve_subtitles;
 pub mod subtitles;
 
 pub use demux_mov::{DemuxError, DemuxPacket, DemuxTrackInfo, MovDemuxer};
@@ -47,4 +48,5 @@ pub use demux_stream::{DemuxStreamConfig, serve_demux_stdio, serve_demux_stream}
 pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};
+pub use serve_subtitles::serve_subtitles;
 pub use subtitles::srt::{Cue, CueLine, CueSpan, SrtError, parse_srt};

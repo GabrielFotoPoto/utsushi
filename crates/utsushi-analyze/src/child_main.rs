@@ -1,8 +1,11 @@
 //! `utsushi-analyze-child` : le processus d'analyse livré, lancé par le principal (`utsushi-process`).
 //!
-//! Deux modes sur ses tubes hérités (`stdin` / `stdout`, C35) :
+//! Trois modes sur ses tubes hérités (`stdin` / `stdout`, C35) :
 //! - sans argument : reçoit la poignée du fichier dans `Open`, sonde par cette poignée seulement,
 //!   répond `Probe` ou `Error` puis s'arrête ;
+//! - `--subtitles` : exige le même confinement (AppContainer `utsushi.analyze`, `Policies::STRICT`), reçoit la poignée
+//!   d'un fichier SRT dans `Open`, lit au plus 8 Mio, l'analyse et répond des lots de cues (`SubtitleCues`) ou un `Error`
+//!   typé, puis s'arrête (lot T.2b) ;
 //! - `--demux-stream` : exige le confinement AppContainer `utsushi.analyze` et `Policies::STRICT`
 //!   (vérifiés sur le jeton noyau Windows), sonde puis sert le démultiplexage continu v1 (`StreamInit`,
 //!   `VideoPacket`, `Eos`, `Cancel`, `Credit`, `Seek`) jusqu'à fermeture du tube.
@@ -18,6 +21,13 @@
 
 #![forbid(unsafe_code)]
 
+/// Le mode demandé sur la ligne de commande (aucun : analyse de média sans confinement exigé).
+#[cfg(windows)]
+enum Mode {
+    Subtitles,
+    Demux(Option<u64>),
+}
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::io;
@@ -32,14 +42,15 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mode = match (args.next(), args.next(), args.next(), args.next()) {
         (None, None, None, None) => None,
-        (Some(flag), None, None, None) if flag == "--demux-stream" => Some(None),
+        (Some(flag), None, None, None) if flag == "--subtitles" => Some(Mode::Subtitles),
+        (Some(flag), None, None, None) if flag == "--demux-stream" => Some(Mode::Demux(None)),
         (Some(flag), Some(pipe_flag), Some(pipe_val), None)
             if flag == "--demux-stream" && pipe_flag == "--packet-pipe" =>
         {
             let Ok(val) = pipe_val.to_string_lossy().parse::<u64>() else {
                 return ExitCode::from(2);
             };
-            Some(Some(val))
+            Some(Mode::Demux(Some(val)))
         }
         _ => return ExitCode::from(2),
     };
@@ -53,7 +64,12 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(4);
     }
     let served = match mode {
-        Some(Some(pipe_handle)) => match child_side::take_handed_pipe_duplex(pipe_handle) {
+        Some(Mode::Subtitles) => utsushi_analyze::serve_subtitles(
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            child_side::take_handed_file,
+        ),
+        Some(Mode::Demux(Some(pipe_handle))) => match child_side::take_handed_pipe_duplex(pipe_handle) {
             Ok((pkt_in, pkt_out)) => utsushi_analyze::serve_demux_stream(
                 io::stdin(),
                 io::stdout(),
@@ -64,7 +80,7 @@ fn main() -> std::process::ExitCode {
             ),
             Err(_) => return ExitCode::from(3),
         },
-        Some(None) => utsushi_analyze::serve_demux_stdio(
+        Some(Mode::Demux(None)) => utsushi_analyze::serve_demux_stdio(
             io::stdin(),
             io::stdout(),
             utsushi_analyze::DemuxStreamConfig::default(),
