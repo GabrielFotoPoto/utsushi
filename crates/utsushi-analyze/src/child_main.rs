@@ -19,6 +19,9 @@
 //! de protocole ou tube rompu, 4 recherche de DLL non restreinte ou confinement `utsushi.analyze` /
 //! `Policies::STRICT` absent en mode `--demux-stream`. L'erreur standard est fermée par le principal :
 //! rien n'est affiché, aucun chemin ni texte venu du fichier ne sort du processus.
+//!
+//! Sur macOS (sous-lot M.4 de `docs/LOT-MACOS.md`), tous les modes exigent le confinement (code 4 sinon), le fichier
+//! arrive par le canal du principal, et `--demux-stream` n'existe pas encore (code 2) : il vient avec le décodage (M.5).
 
 #![forbid(unsafe_code)]
 
@@ -98,8 +101,41 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS : le fils se confine lui-même avant de lire quoi que ce soit, puis sert la sonde ou les sous-titres. Le
+/// principal prouve ce confinement auprès du système avant de lui parler.
+#[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
-    // Le lot 1 vise Windows seul : le confinement des fils (job object, poignées dupliquées) n'existe pas ailleurs.
+    use std::io;
+    use std::process::ExitCode;
+
+    use utsushi_process::{ChildRole, child_side};
+
+    let mut args = std::env::args_os().skip(1);
+    let role = match (args.next(), args.next()) {
+        (None, None) => ChildRole::Analyze,
+        (Some(flag), None) if flag == "--subtitles" => ChildRole::Subtitles,
+        _ => return ExitCode::from(2),
+    };
+    let Ok(channel) = child_side::confine(role) else {
+        return ExitCode::from(child_side::EXIT_NOT_CONFINED);
+    };
+    let open = |file_handle| channel.take_announced_file(file_handle);
+    let served = if role == ChildRole::Subtitles {
+        // Pas encore de lecteur de pistes de conteneur, comme sous Windows.
+        utsushi_analyze::serve_subtitles_session(io::stdin(), &mut io::stdout().lock(), open, |_, _| {
+            Err(utsushi_ipc::ErrorCode::UnsupportedSubtitle)
+        })
+    } else {
+        utsushi_analyze::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), open)
+    };
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(3),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() -> std::process::ExitCode {
+    // Aucun confinement des fils n'existe ailleurs : rien n'est servi.
     std::process::ExitCode::from(1)
 }
