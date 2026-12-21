@@ -1,5 +1,5 @@
 //! C25 à C29 : reprise de lecture, fichiers récents, désactivation, effacement, purge, journal. Données fictives.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod commun;
 
@@ -21,6 +21,18 @@ fn b() -> &'static Path {
 
 fn prefs_file(extra: &str) -> Vec<u8> {
     format!("version = 1\n{extra}").into_bytes()
+}
+
+/// Le même fichier écrit autrement : casse, et barres obliques sous Windows.
+fn other_form(path: &str) -> String {
+    let swapped: String =
+        path.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+    if cfg!(windows) { swapped.replace('\\', "/") } else { swapped }
+}
+
+/// Fichier fictif numéroté, à côté de `FILE_A`.
+fn numbered(i: u64) -> String {
+    FILE_A.replace("film-secret", &i.to_string())
 }
 
 // ----- C25 : valeurs par défaut, message de première utilisation -----
@@ -65,14 +77,14 @@ fn c25_les_recents_gardent_dix_entrees_du_plus_recent_au_plus_ancien_sans_doublo
     let dir = TempDir::new();
     let mut store = Store::open(dir.path(), NOW);
     for i in 0..12u64 {
-        store.note_opened(Path::new(&format!(r"C:\Videos\ZZ-TEST-{i}.mp4")), NOW + i).expect("récent");
+        store.note_opened(Path::new(&numbered(i)), NOW + i).expect("récent");
     }
-    store.note_opened(Path::new(r"c:/videos/zz-test-5.MP4"), NOW + 100).expect("doublon");
+    store.note_opened(Path::new(&other_form(&numbered(5))), NOW + 100).expect("doublon");
     let paths: Vec<_> = store.recents().iter().map(|e| e.path.clone()).collect();
     assert_eq!(paths.len(), 10);
-    assert_eq!(paths[0], "c:/videos/zz-test-5.MP4", "le doublon remonte, casse et barres ignorées");
+    assert_eq!(paths[0], other_form(&numbered(5)), "le doublon remonte, casse et barres ignorées");
     assert_eq!(paths.iter().filter(|p| p.to_lowercase().contains("zz-test-5")).count(), 1);
-    assert_eq!(paths[1], r"C:\Videos\ZZ-TEST-11.mp4");
+    assert_eq!(paths[1], numbered(11));
     assert!(
         !paths.iter().any(|p| p.ends_with("ZZ-TEST-0.mp4") || p.ends_with("ZZ-TEST-1.mp4")),
         "les plus anciens sont partis"
@@ -246,7 +258,7 @@ fn c27_l_identifiant_est_le_hmac_sha256_de_la_cle_locale_de_32_octets() {
 
     let key = dir.read("resume.key");
     assert_eq!(key.len(), 32, "clé locale de 32 octets");
-    let expected = hmac_sha256(&key, br"c:\videos\zz-test-film-secret.mp4").expect("hmac");
+    let expected = hmac_sha256(&key, FILE_A.to_lowercase().as_bytes()).expect("hmac");
     let expected_hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
     let text = String::from_utf8(dir.read("resume.dat")).expect("texte");
     let mut lines = text.lines();
@@ -258,7 +270,7 @@ fn c27_l_identifiant_est_le_hmac_sha256_de_la_cle_locale_de_32_octets() {
     // Même fichier écrit autrement (casse, barres obliques) : même identifiant.
     let key32: [u8; 32] = key.as_slice().try_into().expect("32 octets");
     let id = identify(&key32, a()).expect("id");
-    assert_eq!(identify(&key32, Path::new("C:/VIDEOS/zz-test-film-secret.MP4")).expect("id"), id);
+    assert_eq!(identify(&key32, Path::new(&other_form(FILE_A))).expect("id"), id);
     assert_ne!(identify(&key32, b()).expect("id"), id);
 }
 
@@ -575,4 +587,32 @@ fn le_debug_du_store_ne_montre_ni_la_cle_ni_un_chemin() {
         assert!(!contains_ci(shown.as_bytes(), marker), "Debug contient {marker:?}");
     }
     assert!(!contains_ci(shown.as_bytes(), &dir.path().to_string_lossy()), "le dossier de données apparaît");
+}
+
+// ----- CM21 : droits des fichiers sur macOS (docs/LOT-MACOS.md) -----
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cm21_seul_le_compte_de_l_utilisateur_lit_les_donnees() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let mut store = Store::open(dir.path(), NOW);
+    store.note_opened(a(), NOW).expect("récent");
+    store.save_position(a(), 1, NOW).expect("reprise");
+    store.set_preferences(Preferences::default()).expect("réglages");
+    store.report(utsushi_store::Event::CryptoFailed);
+    let mode = |path: &Path| std::fs::metadata(path).expect("droits").permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.path()), 0o700);
+    let names = dir.names();
+    assert_eq!(names.len(), 5, "{names:?}");
+    for name in names {
+        assert_eq!(mode(&dir.file(&name)), 0o600, "{name}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cm21_le_dossier_de_donnees_est_celui_des_applications_de_l_utilisateur() {
+    let dir = utsushi_store::default_dir().expect("dossier");
+    assert!(dir.ends_with("Library/Application Support/Utsushi") && dir.is_absolute());
 }

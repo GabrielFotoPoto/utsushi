@@ -4,7 +4,6 @@
 //! Rien n'est écrit en mode privé, ni quand l'option correspondante est désactivée, ni tant qu'un fichier de
 //! préférences refusé attend la décision de l'utilisateur (C26, C31, C32, C43).
 
-use crate::cng;
 use crate::error::StoreError;
 use crate::exclusions::{self, ExclusionError, ExclusionFault, ExclusionList};
 use crate::fsio::{self, Loaded};
@@ -13,6 +12,7 @@ use crate::journal::{Event, Journal};
 use crate::prefs::{self, Preferences, PrefsFault, SCHEMA, Schema, WindowPlacement};
 use crate::recent::{self, RecentEntry, RecentList};
 use crate::resume::{self, ResumeCache, ResumeEntry};
+use crate::system_crypto;
 use std::path::{Path, PathBuf};
 
 const PREFS_FILE: &str = "preferences.toml";
@@ -47,13 +47,23 @@ pub enum SaveOutcome {
     NotWritten(NotWritten),
 }
 
-/// Le dossier de données de l'utilisateur : `%LOCALAPPDATA%\Utsushi\`.
+/// Le dossier de données de l'utilisateur : `%LOCALAPPDATA%\Utsushi\`, ou `~/Library/Application Support/Utsushi/`.
 pub fn default_dir() -> Result<PathBuf, StoreError> {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or(StoreError::NoDataDir)?;
+    let base = data_root().ok_or(StoreError::NoDataDir)?;
     if !base.is_absolute() {
         return Err(StoreError::NoDataDir);
     }
     Ok(base.join("Utsushi"))
+}
+
+#[cfg(windows)]
+fn data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn data_root() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join("Library/Application Support"))
 }
 
 /// Ce que rend l'ajout d'un dossier à la liste d'exclusion.
@@ -73,7 +83,7 @@ pub struct Store {
     prefs: Preferences,
     fault: Option<PrefsFault>,
     first_use: bool,
-    key: Option<[u8; cng::KEY_LEN]>,
+    key: Option<[u8; system_crypto::KEY_LEN]>,
     resume: ResumeCache,
     recents: RecentList,
     exclusions: ExclusionList,
@@ -346,11 +356,11 @@ impl Store {
         Ok(())
     }
 
-    fn ensure_key(&mut self) -> Result<[u8; cng::KEY_LEN], StoreError> {
+    fn ensure_key(&mut self) -> Result<[u8; system_crypto::KEY_LEN], StoreError> {
         if let Some(key) = self.key {
             return Ok(key);
         }
-        let key = cng::random_key().inspect_err(|_| self.journal.record(Event::CryptoFailed, self.clock))?;
+        let key = system_crypto::random_key().inspect_err(|_| self.journal.record(Event::CryptoFailed, self.clock))?;
         self.write("key", KEY_FILE, &key)?;
         self.key = Some(key);
         Ok(key)
@@ -575,9 +585,9 @@ impl Store {
             let _ = fsio::remove_if_exists(&path);
             return;
         }
-        match fsio::read_bounded(&self.dir.join(KEY_FILE), cng::KEY_LEN) {
+        match fsio::read_bounded(&self.dir.join(KEY_FILE), system_crypto::KEY_LEN) {
             Loaded::Absent => {}
-            Loaded::Bytes(bytes) => match <[u8; cng::KEY_LEN]>::try_from(bytes.as_slice()) {
+            Loaded::Bytes(bytes) => match <[u8; system_crypto::KEY_LEN]>::try_from(bytes.as_slice()) {
                 Ok(key) => self.key = Some(key),
                 Err(_) => self.discard(CacheKind::Key),
             },

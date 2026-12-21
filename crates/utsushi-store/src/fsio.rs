@@ -17,7 +17,8 @@ pub(crate) enum Loaded {
 pub(crate) fn read_bounded(path: &Path, max: usize) -> Loaded {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Absent,
+        // macOS distingue un dossier parent qui est un fichier ; Windows répond « introuvable ».
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Loaded::Absent,
         Err(_) => return Loaded::Unreadable,
     };
     let Ok(meta) = file.metadata() else {
@@ -41,11 +42,11 @@ pub(crate) fn read_bounded(path: &Path, max: usize) -> Loaded {
 /// Écrit `bytes` dans `dir/name` : fichier temporaire du même dossier, vidé sur le disque, puis renommé
 /// par-dessus le fichier final. Un échec laisse l'ancien contenu intact.
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
-    fs::create_dir_all(dir)?;
+    create_private_dir(dir)?;
     let temp = dir.join(format!("{name}.tmp"));
     remove_if_exists(&temp)?;
     let written = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = private_file().write(true).create_new(true).open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -55,6 +56,24 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), S
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Crée le dossier de données. Sur macOS, seul le compte de l'utilisateur y entre ; sous Windows, les droits du profil
+/// s'appliquent.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(target_os = "macos")]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
+}
+
+/// De quoi créer un fichier que seul le compte de l'utilisateur lit (macOS ; sous Windows, droits du profil).
+pub(crate) fn private_file() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// Supprime un fichier ; l'absence n'est pas une erreur.

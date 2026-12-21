@@ -1,7 +1,7 @@
 //! Préférences v3 (lot ST.12) : style des sous-titres et langue préférée. Critères 12.1 (mémorisation, mode privé), 12.2
 //! (CT25 à CT27 : écriture explicite seulement, valeur mal formée), 12.4 (fichier hostile) et 12.5 (migration depuis v2,
 //! en mémoire, sans toucher au fichier). Données fictives uniquement.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod commun;
 

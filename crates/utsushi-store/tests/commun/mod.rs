@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const NOW: u64 = 1_800_000_000;
 pub const DAY: u64 = 24 * 3600;
 /// Fichier de synthèse : le nom est un marqueur qu'aucun fichier de données ne doit contenir.
-pub const FILE_A: &str = r"C:\Videos\ZZ-TEST-film-secret.mp4";
-pub const FILE_B: &str = r"D:\Autre dossier\ZZ-TEST-serie.mkv";
+pub const FILE_A: &str =
+    if cfg!(windows) { r"C:\Videos\ZZ-TEST-film-secret.mp4" } else { "/Videos/ZZ-TEST-film-secret.mp4" };
+pub const FILE_B: &str =
+    if cfg!(windows) { r"D:\Autre dossier\ZZ-TEST-serie.mkv" } else { "/Autre dossier/ZZ-TEST-serie.mkv" };
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 

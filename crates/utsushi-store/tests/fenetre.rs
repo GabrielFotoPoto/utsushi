@@ -1,6 +1,6 @@
 //! Sous-lot 2.6 : fenêtre (position, taille, toujours au-dessus, plein écran au démarrage) dans les préférences v2.
 //! C87 (rien d'écrit en mode privé), C91 (migration v1 vers v2), C105 (aucune clé de zoom). Données fictives.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod commun;
 

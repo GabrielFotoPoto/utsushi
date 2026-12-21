@@ -1,5 +1,5 @@
 //! D5 : HMAC-SHA256 par Windows CNG et clé locale de 32 octets. Vecteurs de la RFC 4231.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use utsushi_store::crypto::{KEY_LEN, hmac_sha256, random_key};
 

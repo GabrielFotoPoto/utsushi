@@ -1,5 +1,5 @@
 //! Mémorisation du volume : préférences v2 (`volume`), valeur absente ou invalide, écriture sobre, mode privé.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod commun;
 
